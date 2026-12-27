@@ -1,0 +1,59 @@
+"""The step plan of a scenario: the prelude and the scenario steps, as the runner runs them and as the
+comparison expects them in every lane's result. Standard library only."""
+
+# Makes both worlds deterministic before any chunk is generated: no animals at chunk generation, spawn
+# exactly at the spawn point, no weather, no random ticks. The first command sets the game time base.
+import os
+
+PRELUDE = [
+    "time query gametime",
+    "gamerule spawn_mobs false",
+    "gamerule respawn_radius 0",
+    "gamerule advance_weather false",
+    "gamerule random_tick_speed 0",
+]
+OPTIONS = ("expect", "settle", "note", "phase")
+
+
+def runs_folder() -> str:
+    """Where lab runs write their results. It is under scratch/, which x570-run does not sync: a cache
+    sync from another machine during a run would replace trace files that the proxy still writes."""
+    cache = os.environ.get("COAGULATE_CACHE", os.path.expanduser("~/.cache/coagulate"))
+    return os.environ.get("COAGULATE_RUNS", os.path.join(cache, "scratch", "harness", "runs"))
+
+
+def steps(scenario: dict) -> list:
+    """The steps in run order: the prelude (scenario "prelude" or PRELUDE), then the scenario steps."""
+    prelude = scenario.get("prelude", PRELUDE)
+    return [{"rcon": command, "phase": "prelude"} for command in prelude] + list(scenario.get("steps", []))
+
+
+def expected(scenario: dict) -> list:
+    """What each result record must say about its step: step number, phase, kind, input and expect."""
+    out = []
+    for index, step in enumerate(steps(scenario)):
+        kind = next(k for k in step if k not in OPTIONS)
+        record = {"step": index, "phase": step.get("phase", "steps"), "kind": kind, "input": step[kind]}
+        if "expect" in step:
+            record["expect"] = step["expect"]
+        out.append(record)
+    return out
+
+
+def check(scenario: dict, records: list) -> list:
+    """Problems of one lane's step records against the plan: a step that is not the planned one, a
+    missing step (the run stopped) or a step that the plan does not have."""
+    plan = expected(scenario)
+    problems = []
+    for index, wanted in enumerate(plan):
+        if index >= len(records):
+            problems.append(f"{len(plan) - index} planned step(s) did not run (from step {index})")
+            break
+        got = {k: records[index].get(k) for k in wanted}
+        if "expect" not in wanted and "expect" in records[index]:
+            got["expect"] = records[index]["expect"]
+        if got != wanted:
+            problems.append(f"step {index}: planned {wanted}, ran {got}")
+    if len(records) > len(plan):
+        problems.append(f"{len(records) - len(plan)} step(s) that the plan does not have (from step {len(plan)})")
+    return problems

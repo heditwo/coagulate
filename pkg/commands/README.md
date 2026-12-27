@@ -48,12 +48,12 @@ Entities and players are `u64` handles that the host chooses (for example the en
 | Files | Content |
 |---|---|
 | `reader.blood`, `fail.blood` | Brigadier StringReader with vanilla errors; failures and the `<--[HERE]` context |
-| `text.blood`, `text_codec.blood`, `resolve.blood`, `number.blood`, `feedback.blood` | Text components (NBT and SNBT forms, resolution), Java number formats, shared message helpers |
+| `text.blood`, `text_codec.blood`, `resolve.blood`, `feedback.blood` | Text components (NBT and SNBT forms, resolution), shared message helpers. Java number text comes from `core.java_double`, `core.java_float` and `core.java_fixed` |
 | `tree.blood`, `dispatch.blood` | Tree access, Brigadier parse, context chains |
 | `args.blood`, `args_item.blood`, `args_resource.blood`, `selector.blood`, `range.blood`, `blocks.blood`, `ident.blood`, `slots.blood`, `nbtpath.blood`, `snbt*.blood` | Argument parsers |
 | `engine.blood`, `run.blood` | The execution queue and the entry point `perform` |
 | `source.blood`, `host.blood`, `state.blood`, `persist.blood` | Command source, the host trait, command-owned state and its save files |
-| `selection.blood`, `scores.blood`, `fastmap.blood`, `mth.blood` | Selector, coordinate and score holder resolution; Java iteration orders and math |
+| `selection.blood`, `scores.blood`, `fastmap.blood` | Selector, coordinate and score holder resolution; Java iteration orders. Java math and casts come from `core` (`core.floor`, `core.java_d2i`, `core.mth_sin`, ...) |
 | `functions.blood`, `schedule.blood`, `execute.blood` | Functions and macros, schedule, execute |
 | `cmd_<command>.blood` | One command (or one command family, such as `cmd_admin.blood` for the server lists) per file |
 | `suggest.blood` | Tab completion (`commands_packet_tests.blood` checks the Commands packet that the server sends) |

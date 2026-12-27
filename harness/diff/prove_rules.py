@@ -5,7 +5,7 @@ For vanilla-vs-vanilla runs (orchestrate.py --self), it compares each run once w
 (must give no difference) and once per rule with that rule switched off. A rule is proven when
 switching it off makes vanilla differ from vanilla. A rule that is not proven must be removed.
 
-Usage: python3 -m harness.diff.prove_rules [run folders]   (default: every folder in ~/.cache/coagulate/diff/self/)
+Usage: python3 -m harness.diff.prove_rules [run folders]   (default: every folder in <runs folder>/self/, see harness.diff.plan.runs_folder)
 Exit status: 0 if the baseline is clean and every rule is proven.
 """
 
@@ -18,6 +18,7 @@ import sys
 
 from harness.diff import canon
 from harness.diff import compare_runs
+from harness.diff import plan
 
 
 def random_pitch_sounds(folders: list, missing: list | None = None) -> set:
@@ -101,10 +102,13 @@ def main() -> None:
     parser.add_argument("runs", nargs="*")
     parser.add_argument("--json", help="write the results to this file")
     args = parser.parse_args()
-    cache = os.environ.get("COAGULATE_CACHE", os.path.expanduser("~/.cache/coagulate"))
-    runs = args.runs or sorted(glob.glob(os.path.join(cache, "diff", "self", "*")))
+    runs = args.runs or sorted(glob.glob(os.path.join(plan.runs_folder(), "self", "*")))
     if not runs:
-        print("no vanilla-vs-vanilla runs; make one with: python3 -m harness.diff.orchestrate --self --out ~/.cache/coagulate/diff/self/<name>")
+        print("no vanilla-vs-vanilla runs; make one with: harness/diff/self_check.sh")
+        sys.exit(1)
+    empty = [run for run in runs if not glob.glob(os.path.join(run, "*", "scenario.json"))]
+    if empty:
+        print(f"no scenario folders in: {', '.join(empty)}")
         sys.exit(1)
     canon.DISABLED.clear()
     baseline = diffs_for(runs)

@@ -15,9 +15,11 @@ import json
 import os
 import re
 import sys
+import uuid as uuidlib
 from dataclasses import dataclass, field
 
 
+from harness.joinkit import commands
 from harness.joinkit import decoders
 from harness.joinkit.wire import DecodeError, Reader, Unsupported, offline_uuid
 
@@ -65,14 +67,39 @@ RULES = {
                  "each connection; the server id and the authenticate flag are kept.",
     "client_key": "Online login, client Key packet: the client's key exchange reply is random for each connection; "
                   "only its length is kept.",
-    "chat_session": "Chat Session Update from the client: session id, expiry, public key and signature come from a new "
-                    "player certificate for each connection; only the lengths of the key and the signature are kept.",
-    "vanilla_unstable": "A scenario with \"reference_runs\": 2 runs vanilla twice (java-ref and java-ref-2). A difference "
-                        "between Coagulate and java-ref is masked only at the exact places (cells: a block position, a chunk "
-                        "packet, or the whole value) where java-ref and java-ref-2 also differ, and only if Coagulate's value "
-                        "there is java-ref-2's value. Trace checks, decode errors, run errors and expectations are never "
-                        "masked. Normal world generation needs this: vanilla's trees, falling blocks, fluid ticks and light "
-                        "near chunk borders change from run to run.",
+    "unsigned_chat_time": "Player Chat with the body that the server makes itself (vanilla SignedMessageBody.unsigned: "
+                          "no signature, salt 0, no last-seen messages; /say from the console, unsigned chat in offline "
+                          "mode): the timestamp is the server's wall clock, so it becomes t1, t2, ... in order of first "
+                          "appearance in the trace. Every other Player Chat keeps its timestamp; content and every other "
+                          "byte are kept, and every recipient of the n-th occurrence of one message must get the same "
+                          "timestamp (trace check).",
+    "advancement_layout": "Update Advancements: the x and y of each advancement in the client's tree are vanilla's "
+                          "layout of the tree, which differs between runs; they are left out. Parent, display, "
+                          "requirements and progress are kept.",
+    "latency_timing": "Player Info Update with only latencies: vanilla sends it every 600 ticks, so the step in which it "
+                      "arrives depends on wall-clock time; it is compared as part of the whole trace, not per step. "
+                      "Its content is kept.",
+    "unordered_gamerule_nodes": "Commands: the children of the gamerule literal (one per game rule) come in another "
+                                "order in each vanilla run; they are sorted. The whole tree, every other child order and "
+                                "vanilla's breadth-first node numbering (trace check) are kept.",
+    "unordered_game_rule_values": "Game Rule Values: vanilla writes a HashMap keyed by ResourceKey (identity hash), so "
+                                  "the order changes per run; entries are sorted. Every rule and value is kept.",
+    "respawn_head_yaw": "Add Entity of a player that this client already saw (a respawn): the head yaw is left out; "
+                        "the new player entity starts with a random head yaw. Position, body rotation, data and the "
+                        "first Add Entity of each player are kept.",
+    "tick_stats": "Award Statistics: the values of the custom statistics that count ticks (play_time, "
+                  "total_world_time, time_since_death, time_since_rest) depend on when the client asks; they are "
+                  "left out. Every other statistic and value is kept.",
+    "chat_session": "Chat Session Update from the client, and the same chat session in Player Info Update (initialize "
+                    "chat): session id, expiry, public key and signature come from a new player certificate for each "
+                    "connection; only the lengths of the key and the signature are kept.",
+    "vanilla_unstable": "A scenario with \"reference_runs\": N runs vanilla N times (java-ref, java-ref-2, ...). A "
+                        "difference between Coagulate and java-ref is masked only at the exact places (cells: a block "
+                        "position, a chunk packet, or the whole value) where java-ref and another vanilla run also differ, "
+                        "and only if Coagulate's value there is that vanilla run's value. A remaining cell at a place where "
+                        "vanilla varies is reported as a third value with the vanilla values. Trace checks, decode errors, "
+                        "run errors and expectations are never masked. Normal world generation needs this: features "
+                        "across chunk borders, fluid ticks and light depend on vanilla's chunk task order.",
     "rcon_timing": "RCON 'tick query': the measured times are left out.",
     "game_time_base": "RCON 'The game time is N tick(s)': N is made relative to the first game time query of "
                       "the scenario.",
@@ -95,6 +122,9 @@ PERIODIC = {"set_time"}
 
 # Sound events with a random pitch in vanilla, found and proven by prove_rules.py (random_pitch_sounds).
 RANDOM_PITCH_SOUNDS: frozenset = frozenset({
+    "minecraft:block.chest.close",
+    "minecraft:block.chest.open",
+    "minecraft:entity.arrow.hit",
     "minecraft:entity.item.pickup",
 })
 
@@ -116,11 +146,187 @@ def sound_name(holder) -> str:
 
 
 ITEM_ENTITY_TYPE = 74  # minecraft:item in the 26.4.1 entity type registry
+_PLAYER_TYPE: list = []
+
+
+def player_entity_type() -> int:
+    """minecraft:player in the entity type registry (from the vanilla report; -1 without it)."""
+    if not _PLAYER_TYPE:
+        names = _registry_names("minecraft:entity_type")
+        _PLAYER_TYPE.append(names.index("minecraft:player") if "minecraft:player" in names else -1)
+    return _PLAYER_TYPE[0]
 ITEM_MOTION = {"set_entity_motion", "move_entity_pos", "move_entity_pos_rot", "move_entity_rot", "entity_position_sync"}
 DROPPED = {"keep_alive", "chunk_batch_start", "chunk_batch_finished", "chunk_batch_received"}
 
 
 PLAYSOUND = re.compile(r"(?:^|\brun\s+)playsound\s+(\S+)")
+
+
+CUSTOM_STAT_TYPE = 8   # minecraft:custom in the stat_type registry
+TICK_STATS = {"minecraft:play_time", "minecraft:total_world_time", "minecraft:time_since_death",
+              "minecraft:time_since_rest"}
+_CUSTOM_STATS: list = []
+
+
+def _registry_names(registry: str) -> list:
+    path = os.path.join(os.environ.get("COAGULATE_CACHE", os.path.expanduser("~/.cache/coagulate")),
+                        "datagen", "26.4.1", "generated", "reports", "registries.json")
+    if not os.path.isfile(path):
+        return []
+    with open(path) as handle:
+        entries = json.load(handle)[registry]["entries"]
+    return [name for name, _ in sorted(entries.items(), key=lambda e: e[1]["protocol_id"])]
+
+
+def _commands(ctx: "Context", body: bytes):
+    r = Reader(body)
+    r.varint()
+    packet = commands.decode(r)
+    r.end("commands")
+    problem = commands_enumeration_problem(packet)
+    if problem:
+        ctx.problems.append(problem)
+    nodes = [dict(node, children=list(node["children"])) for node in packet["nodes"]]
+    if on("unordered_gamerule_nodes"):
+        for child in nodes[packet["root"]]["children"]:
+            if nodes[child]["flags"] & 3 == 1 and nodes[child]["name"] == "gamerule":
+                nodes[child]["children"].sort(key=lambda i: (nodes[i]["flags"] & 3, nodes[i]["name"] or ""))
+    return _flat_graph(nodes, packet["root"])
+
+
+def _flat_graph(nodes: list, root: int) -> list:
+    """The node graph renumbered breadth-first (as vanilla numbers it) after the gamerule sort: every
+    field of every node, including all flag bits, with children and redirect as new indices. Shared
+    nodes stay shared; nodes that the root does not reach keep their place at the end."""
+    order, seen, queue = [], set(), [root]
+    while queue:
+        index = queue.pop(0)
+        if index in seen:
+            continue
+        seen.add(index)
+        order.append(index)
+        queue.extend(nodes[index]["children"])
+        if nodes[index]["redirect"] is not None:
+            queue.append(nodes[index]["redirect"])
+    order += [i for i in range(len(nodes)) if i not in seen]
+    new = {old: position for position, old in enumerate(order)}
+    out = []
+    for old in order:
+        node = nodes[old]
+        out.append(dict(node, children=[new[child] for child in node["children"]],
+                        redirect=None if node["redirect"] is None else new[node["redirect"]]))
+    return out
+
+
+def commands_enumeration_problem(packet: dict) -> str | None:
+    """Vanilla numbers the nodes breadth-first from the root (children in their order, then the redirect;
+    ClientboundCommandsPacket.enumerateNodes). The canonical tree has no indices, so this check keeps
+    the node order strict."""
+    nodes, order, seen, queue = packet["nodes"], [], set(), [packet["root"]]
+    while queue:
+        index = queue.pop(0)
+        if index in seen:
+            continue
+        seen.add(index)
+        order.append(index)
+        queue.extend(nodes[index]["children"])
+        if nodes[index]["redirect"] is not None:
+            queue.append(nodes[index]["redirect"])
+    if order != list(range(len(nodes))):
+        first = next((i for i, n in enumerate(order) if i != n), len(order))
+        return f"commands: nodes are not in vanilla's breadth-first order (first at position {first})"
+    return None
+
+
+def _award_stats(body: bytes) -> list:
+    if not _CUSTOM_STATS:
+        _CUSTOM_STATS.extend(_registry_names("minecraft:custom_stat") or ["?"])
+    r = Reader(body)
+    r.varint()
+    out = []
+    for _ in range(r.count(1 << 16)):
+        kind, stat, value = r.varint(), r.varint(), r.varint()
+        name = _CUSTOM_STATS[stat] if kind == CUSTOM_STAT_TYPE and 0 <= stat < len(_CUSTOM_STATS) else None
+        out.append([kind, stat, None if name in TICK_STATS and on("tick_stats") else value])
+    r.end("award_stats")
+    return out
+
+
+def _remap_uuids(ctx: "Context", value):
+    """Entity UUIDs inside a text component (hover events: four ints) go through the uuid rule."""
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            if key in ("uuid", "id") and isinstance(item, list) and len(item) == 4 and all(isinstance(v, int) for v in item):
+                packed = b"".join((v & 0xFFFFFFFF).to_bytes(4, "big") for v in item)
+                found = uuidlib.UUID(bytes=packed)
+                out[key] = ctx.uuid(found) if str(found) in ctx.entity_uuids else item
+            elif key == "insertion" and isinstance(item, str) and item in ctx.entity_uuids:
+                # Vanilla puts the entity's UUID as the click insertion of its name; only the UUID of an
+                # entity that this client was shown is mapped.
+                out[key] = ctx.uuid(uuidlib.UUID(item))
+            else:
+                out[key] = _remap_uuids(ctx, item)
+        return out
+    if isinstance(value, list):
+        return [_remap_uuids(ctx, item) for item in value]
+    return value
+
+
+def _player_chat(ctx: "Context", body: bytes) -> dict:
+    r = Reader(body)
+    r.varint()
+    global_index, sender, index = r.varint(), r.uuid(), r.varint()
+    signature = r.take(256).hex() if r.bool() else None
+    content = r.string(256)
+    timestamp, salt = r.long(), r.long()
+    rest = _hex_tail(r)
+    # Only vanilla's server-made body (SignedMessageBody.unsigned): no signature, salt 0, no last-seen
+    # messages. Its timestamp is Instant.now() on the server.
+    if signature is None and salt == 0 and rest.startswith("00"):
+        key = json.dumps((str(sender), index, content, rest))
+        occurrence = sum(1 for k, _, _ in ctx.chat_times if k == key)
+        ctx.chat_times.append((key, occurrence, timestamp))
+        if on("unsigned_chat_time"):
+            timestamp = ctx.chat_tokens.setdefault(timestamp, f"t{len(ctx.chat_tokens) + 1}")
+    return {"global_index": global_index, "sender": ctx.uuid(sender), "index": index, "signature": signature,
+            "content": content, "timestamp": timestamp, "salt": salt, "rest": rest}
+
+
+def _session_key(session) -> list:
+    """(session id, expiry, public key, signature) as comparable text."""
+    session_id, expiry, key, signature = session
+    return [str(session_id), expiry, bytes(key).hex(), bytes(signature).hex()]
+
+
+def chat_session_problems(traces: dict) -> list:
+    """Within one lane: the chat session that the server shows for a player in Player Info Update must be
+    the one that this player's client sent in Chat Session Update (the random values are left out of the
+    comparison between lanes, so they are checked here)."""
+    sent = {str(offline_uuid(player)): c.session_sent for player, c in traces.items() if c.session_sent}
+    problems = []
+    for player, canonical in sorted(traces.items()):
+        for player_uuid, session in canonical.sessions_seen:
+            if player_uuid in sent and session != sent[player_uuid]:
+                problems.append(f"{player} sees another chat session for {player_uuid} than that client sent")
+            elif player_uuid not in sent:
+                problems.append(f"{player} sees a chat session for {player_uuid}, but no client sent one")
+    return problems
+
+
+def chat_time_problems(traces: dict) -> list:
+    """Recipient consistency for server-made Player Chat: traces is {player: Canonical} of one server. The
+    n-th occurrence of one message (same sender, index, content and other bytes) must have the same
+    timestamp for every recipient."""
+    seen: dict = {}
+    problems = []
+    for player, canonical in sorted(traces.items()):
+        for key, occurrence, timestamp in canonical.chat_times:
+            first = seen.setdefault((key, occurrence), (player, timestamp))
+            if first[0] != player and first[1] != timestamp:
+                problems.append(f"unsigned Player Chat {json.loads(key)[2]!r} (occurrence {occurrence + 1}): timestamp "
+                                f"{first[1]} for {first[0]}, {timestamp} for {player}")
+    return problems
 
 
 def command_sounds(commands: list) -> dict:
@@ -179,6 +385,9 @@ class Event:
 class Canonical:
     events: list = field(default_factory=list)
     problems: list = field(default_factory=list)   # trace checks that fail on their own
+    chat_times: list = field(default_factory=list)  # (message key, timestamp) of unsigned Player Chat
+    session_sent: object = None
+    sessions_seen: list = field(default_factory=list)
 
 
 def _hex_tail(r: Reader) -> str:
@@ -197,6 +406,14 @@ class Context:
         self.center = (0, 0)
         self.items: set = set()
         self.step = 0
+        self.chat_times: list = []
+        self.chat_tokens: dict = {}
+        self.problems: list = []        # trace checks found while a packet is canonicalised
+        self.players_added: dict = {}   # player UUID -> entity id of its last Add Entity
+        self.removed: set = set()       # entity ids that a Remove Entities removed
+        self.entity_uuids: set = set()  # UUIDs that an Add Entity or Player Info showed
+        self.session_sent = None        # the chat session that this client sent (Chat Session Update)
+        self.sessions_seen: list = []   # (player uuid, chat session) from Player Info Update
         self.command_sounds: dict = {}   # step -> sound events that a playsound command of that step names
 
     def entity(self, entity_id: int):
@@ -277,26 +494,55 @@ def canonical_s2c(ctx: Context, state: str, name: str, body: bytes):
     if name == "player_info_update":
         entries = []
         for entry in value:
+            raw_uuid = str(entry["uuid"])
+            ctx.entity_uuids.add(raw_uuid)
             entry = dict(entry, uuid=ctx.uuid(entry["uuid"]))
             if on("player_latency"):
                 entry.pop("latency", None)
+            if entry.get("chat"):
+                ctx.sessions_seen.append((raw_uuid, _session_key(entry["chat"])))
+            if entry.get("chat") and on("chat_session"):
+                # The chat session of the player's client: new random session id, key and signature, and an
+                # expiry from the certificate time, for each connection (rule chat_session).
+                entry["chat"] = {"public_key_length": len(entry["chat"][2]), "signature_length": len(entry["chat"][3])}
             entries.append(entry)
         return entries
     if name == "update_advancements":
-        if not on("advancement_time") and not on("unordered_advancements"):
+        if not on("advancement_time") and not on("unordered_advancements") and not on("advancement_layout"):
             return {"hex": body[1:].hex()}
         progress = value["progress"]
         if on("advancement_time"):
             progress = {k: {c: v is not None for c, v in crit.items()} for k, crit in progress.items()}
+        added = value["added"]
+        if on("advancement_layout"):
+            added = [{k: v for k, v in a.items() if k not in ("x", "y")} for a in added]
         if on("unordered_advancements"):
             progress = {k: dict(sorted(crit.items())) for k, crit in sorted(progress.items())}
-            return dict(value, progress=progress, added=sorted(value["added"], key=lambda a: a["id"]),
+            return dict(value, progress=progress, added=sorted(added, key=lambda a: a["id"]),
                         removed=sorted(value["removed"]))
-        return dict(value, progress=progress)
+        return dict(value, progress=progress, added=added)
     if name == "update_attributes":
         entity, attributes = value
         items = [[a, base, sorted(mods) if on("unordered_attributes") else mods] for a, base, mods in attributes]
         return {"entity": ctx.entity(entity), "attributes": sorted(items) if on("unordered_attributes") else items}
+    if name == "commands":
+        return _commands(ctx, body)
+    if name == "game_rule_values":
+        r = Reader(body)
+        r.varint()
+        values = [[r.identifier(), r.string()] for _ in range(r.count(1024))]
+        r.end("game_rule_values")
+        if len({k for k, _ in values}) != len(values):
+            # A map has each key once; with a key twice the order matters, so nothing is sorted.
+            ctx.problems.append("game_rule_values: a game rule is sent twice")
+            return values
+        return sorted(values) if on("unordered_game_rule_values") else values
+    if name == "award_stats":
+        return _award_stats(body)
+    if name == "open_screen":
+        return dict(value, title=_remap_uuids(ctx, value["title"]))
+    if name == "player_chat":
+        return _player_chat(ctx, body)
     if name == "sound":
         return _sound(ctx, value)
     if name == "sound_entity":
@@ -317,8 +563,13 @@ def canonical_s2c(ctx: Context, state: str, name: str, body: bytes):
     if name == "add_entity":
         r = Reader(body)
         r.varint()
-        entity = ctx.entity(r.varint())
-        uuid = ctx.uuid(r.uuid())
+        raw_entity = r.varint()
+        # The id is in use again, so an earlier removal of it no longer counts as respawn evidence.
+        ctx.removed.discard(raw_entity)
+        entity = ctx.entity(raw_entity)
+        raw_uuid = r.uuid()
+        ctx.entity_uuids.add(str(raw_uuid))
+        uuid = ctx.uuid(raw_uuid)
         kind = r.varint()
         position = [r.double(), r.double(), r.double()]
         velocity_start = r.pos
@@ -327,6 +578,15 @@ def canonical_s2c(ctx: Context, state: str, name: str, body: bytes):
         rotation = [r.byte(), r.byte(), r.byte()]
         data = r.varint()
         r.end("add_entity")
+        if kind == player_entity_type():
+            # A respawned player is a new entity (new entity id) whose head yaw starts random
+            # (LivingEntity), sent before the first rotation update (self run coverage-client: 78 vs -11).
+            # Only with that evidence: the same UUID, an earlier entity id that was removed, and a new id.
+            # Tracking again (same id) keeps the head yaw.
+            earlier = ctx.players_added.get(str(raw_uuid))
+            if earlier is not None and earlier in ctx.removed and earlier != raw_entity and on("respawn_head_yaw"):
+                rotation[2] = None
+            ctx.players_added[str(raw_uuid)] = raw_entity
         if kind == ITEM_ENTITY_TYPE:
             if on("entity_spawn_jitter"):
                 position, velocity, rotation[1] = [int(v // 1) for v in position], None, None
@@ -334,6 +594,7 @@ def canonical_s2c(ctx: Context, state: str, name: str, body: bytes):
         return {"entity": entity, "uuid": uuid, "type": kind, "position": position, "velocity": velocity,
                 "rotation": rotation, "data": data}
     if name == "remove_entities":
+        ctx.removed.update(value)
         return [ctx.entity(e) for e in value]
     if name == "entity_event":
         return [ctx.entity(value[0]), value[1]]
@@ -402,10 +663,13 @@ def canonical_c2s(ctx: Context, state: str, name: str, body: bytes, problems: li
         return {"id": value}
     if state == "login" and name == "key" and on("client_key"):
         return {"length": len(body) - r.pos}
-    if name == "chat_session_update" and on("chat_session"):
-        r.take(16 + 8)
-        public = len(r.bytes_prefixed(512))
-        return {"public_key_length": public, "signature_length": len(r.bytes_prefixed(4096))}
+    if name == "chat_session_update":
+        sent = (str(r.uuid()), r.long(), r.bytes_prefixed(512), r.bytes_prefixed(4096))
+        r.end("chat_session_update")
+        ctx.session_sent = _session_key(sent)
+        if on("chat_session"):
+            return {"public_key_length": len(sent[2]), "signature_length": len(sent[3])}
+        return {"hex": body[1:].hex()}
     if name == "accept_teleportation":
         teleport = r.varint()
         if teleport not in ctx.teleports:
@@ -477,5 +741,11 @@ def canonicalize(path_or_records, players, starts: list | None = None, commands:
             continue
         if name in PERIODIC and on("timestamps"):
             step = -1
+        elif name == "player_info_update" and on("latency_timing") and payload \
+                and all(set(e) <= {"uuid", "latency"} for e in payload):
+            step = -1
         out.events.append(Event(step, direction, state, name, payload, record["seq"]))
+    out.chat_times = ctx.chat_times
+    out.session_sent, out.sessions_seen = ctx.session_sent, ctx.sessions_seen
+    out.problems += ctx.problems
     return out

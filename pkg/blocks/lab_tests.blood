@@ -46,34 +46,102 @@ priv fn scenario_names() -> Vec<str> needs { std.sys.Fs } {
     names
 }
 
+/// The steps of a scenario file, as the runner logs them: commands, "tick N" and "save".
+priv fn scenario_steps(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        out.push(if line == "observe" { "save" } else { line.clone() })
+    }
+    out
+}
+
+/// The steps that a run logged in log.txt ("<command> => <reply>", "tick N", "save => ...").
+priv fn logged_steps(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if line.starts_with("save =>") {
+            out.push("save")
+        } else if line.starts_with("/") {
+            let parts = line.split(" => ")
+            out.push(parts[0].clone())
+        } else {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+/// The newest run (named by its UTC time) that captured every scenario with exactly the steps
+/// of its current file. The scenarios share one world in vanilla and in the replay, so all of them
+/// must come from the same run.
+priv fn select_run(traces: str, scenarios: [(str, str)]) -> Option<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(traces)? } catch { std.sys.IoError { .. } => return .None }
+    let runs: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with("2") { runs.push(e.name.clone()) }
+    }
+    runs.sort()
+    let i: u64 = runs.len()
+    while i > 0 {
+        i -= 1
+        let run = "$traces/${runs[i]}"
+        let complete = loop (k: u64 = 0) {
+            if k >= scenarios.len() { break true }
+            let log = try { std.sys.Fs.read_text("$run/${scenarios[k].0}/log.txt")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => break false }
+            if logged_steps(log) != scenario_steps(scenarios[k].1) { break false }
+            continue(k + 1)
+        }
+        if complete { return .Some(run) }
+    }
+    .None
+}
+
+/// Whether any run folder exists.
+priv fn any_run(traces: str) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(traces)? } catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        if e.name.starts_with("2") { return true }
+    }
+    false
+}
+
 priv fn int_at(words: Vec<str>, i: u64) -> i32 {
     (std.num.parse_i64(words[i]) ?? 0).to_i32()
 }
 
-/// The states of chunk (0, 0) in a saved observation, from y 192 to 223 (sections 12 and 13).
-priv fn saved_states(dir: str) -> Vec<u32> needs { std.sys.Fs } {
-    let bytes = try { std.sys.Fs.read("$dir/r.0.0.mca")? } catch { std.sys.IoError { .. } => return [] }
-    let r = try { anvil.Region.parse(bytes)? } catch { anvil.RegionFault.HeaderTruncated { .. } => return [] }
+/// The states of chunk (0, 0) in a saved observation, from y 192 to 223 (sections 12 and 13),
+/// or why they cannot be read.
+priv fn saved_states(dir: str) -> Result<Vec<u32>, str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read("$dir/r.0.0.mca")? } catch { std.sys.IoError { .. } => return .Err("no region file r.0.0.mca") }
+    let r = try { anvil.Region.parse(bytes)? } catch { anvil.RegionFault.HeaderTruncated { .. } => return .Err("truncated region header") }
     let root = try { r.read(0, anvil.ReadOptions {})? } catch { f => {
         let _ = dbg("$f")
-        return []
+        return .Err("chunk 0, 0 does not decode")
     } }
-    let .Some(c) = root else { return [] }
+    let .Some(c) = root else { return .Err("no chunk 0, 0 in the region") }
     let chunk = try { anvil.Chunk.from_nbt(c)? } catch { e => {
         let _ = dbg("$e")
-        return []
+        return .Err("chunk 0, 0 does not fit the chunk model")
     } }
     let out: Vec<u32> = Vec.filled(2 * 4096, 0)
     for s in chunk.sections {
         let si: i32 = s.y.to_i32() - 12
         if si < 0 || si >= 2 { continue }
         let .Some(states) = s.block_states else { continue }
-        let ids: Vec<u32> = [vanilla.block.parse_state("$p") ?? 0 for p in states.palette]
+        let ids: Vec<u32> = []
+        for p in states.palette {
+            let .Some(id) = vanilla.block.parse_state("$p") else { return .Err("unknown palette state $p") }
+            ids.push(id)
+        }
         for i in 0..4096 {
             out[si.to_u64() * 4096 + i] = ids[states.index_at(i)]
         }
     }
-    out
+    .Ok(out)
 }
 
 priv fn describe(state: u32) -> str {
@@ -89,10 +157,25 @@ test "golden: scenarios match the vanilla traces" {
         let level = air_level()
         let bad: Vec<str> = []
         let compared: u64 = 0
+        let observations: u64 = 0
+        let scenarios: Vec<(str, str)> = []
         for name in scenario_names() {
-            let text = try { std.sys.Fs.read_text("tools/oracles/blocks/scenarios/$name.txt")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
-            let captured = try { std.sys.Fs.exists("$traces/$name/log.txt")? } catch { std.sys.IoError { .. } => false }
-            if !captured { continue }
+            let text = try { std.sys.Fs.read_text("tools/oracles/blocks/scenarios/$name.txt")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => {
+                bad.push("$name: the scenario file cannot be read")
+                continue
+            } }
+            scenarios.push((name.clone(), text))
+        }
+        let run: str = if select_run(traces, scenarios.view_of()) is .Some(r) { r } else {
+            // Without captures the test has nothing to check; with captures, one run must cover
+            // every scenario as it is now, or the fixtures are stale.
+            assert !any_run(traces)
+            return
+        }
+        for sc in scenarios {
+            let name: str = sc.0.clone()
+            let text: str = sc.1.clone()
+            let dir = "$run/$name"
             let index: u64 = 0
             for raw in text.lines() {
                 let line = raw.trim()
@@ -114,8 +197,15 @@ test "golden: scenarios match the vanilla traces" {
                         cx.tick_block_entities(mut level, true)
                     }
                 } else if words[0] == "observe" {
-                    let want = saved_states("$traces/$name/$index")
-                    if want.is_empty() { return }
+                    observations += 1
+                    let want: Vec<u32> = match saved_states("$dir/$index") {
+                        .Ok(v) => v,
+                        .Err(why) => {
+                            bad.push("$name obs $index: $why in $dir/$index")
+                            index += 1
+                            continue
+                        },
+                    }
                     for i in 0..want.len() {
                         let y: i32 = (i / 256).to_i32() + 192
                         if y < 199 || y > 215 { continue }
@@ -133,6 +223,7 @@ test "golden: scenarios match the vanilla traces" {
         }
         for b in bad { let _ = dbg(b.clone()) }
         assert bad.is_empty()
-        assert compared == 0 || compared > 10000
+        assert observations > 0
+        assert compared == observations * 17 * 256
     }
 }

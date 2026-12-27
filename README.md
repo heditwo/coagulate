@@ -50,3 +50,8 @@ python3 tools/codegen/gen.py     # generate pkg/vanilla from the reports (run th
 ## Rules for vanilla files
 
 The repository must not contain Mojang files or data derived from them: no server jar, no mappings, no decompiled code, no generated reports, no assets. Tools put these files in `~/.cache/coagulate/`, outside the repository.
+## License
+
+Coagulate is licensed under the GNU General Public License, version 2 only (GPL-2.0-only). See `LICENSE`.
+
+Some code is derived from OpenJDK HotSpot (GPL-2.0-only) so that Java's `Math` functions give bit-exact results. Those files keep the upstream copyright and licence notices and name the OpenJDK revision they come from.

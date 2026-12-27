@@ -1,0 +1,256 @@
+/// Jukeboxes: vanilla JukeboxBlock, JukeboxBlockEntity and JukeboxSongPlayer (server side). The
+/// song plays while the block entity has `ticks_since_song_started`, as vanilla saves it.
+namespace blocks
+
+/// A jukebox song (the jukebox_song registry entry).
+@derive(Copy)
+priv struct Song {
+    id: u32
+    /// JukeboxSong.lengthInTicks.
+    length: i64
+    comparator: i32
+}
+
+/// The number after `"key":` in minified JSON, or 0.
+priv fn json_number(json: str, key: str) -> f64 {
+    let marker: str = "\"${key}\":"
+    let at: u64 = try { json.find(marker)? } catch { std.NotFound { .. } => return 0.0 }
+    let i: u64 = at + marker.len()
+    let negative: bool = i < json.len() && json.byte(i) == '-'
+    if negative { i += 1 }
+    let value: f64 = 0.0
+    while i < json.len() && json.byte(i) >= '0' && json.byte(i) <= '9' {
+        value = value * 10.0 + (json.byte(i) - '0').to_f64()
+        i += 1
+    }
+    if i < json.len() && json.byte(i) == '.' {
+        i += 1
+        let scale: f64 = 0.1
+        while i < json.len() && json.byte(i) >= '0' && json.byte(i) <= '9' {
+            value += (json.byte(i) - '0').to_f64() * scale
+            scale /= 10.0
+            i += 1
+        }
+    }
+    if negative { -value } else { value }
+}
+
+/// JukeboxSong.fromStack: the song of a stack with the jukebox_playable component.
+priv fn song_of(level: world.Level, item: nbt.Compound) -> Option<Song> needs { Host } {
+    if is_empty_item(item) { return .None }
+    let name: str = GameplayHost.jukebox_song(level, item)
+    if name == "" { return .None }
+    let reg = vanilla.Registry.by_name("jukebox_song") ?? vanilla.Registry.BLOCK
+    let .Some(id) = reg.entry_id(name) else { return .None }
+    let .Some(json) = vanilla.data.get("jukebox_song", name) else { return .None }
+    let seconds: f32 = json_number(json, "length_in_seconds").to_f32()
+    let length: i64 = std.f32.ceil(seconds * 20.0).to_i64()
+    .Some(Song { id, length, comparator: json_number(json, "comparator_output").to_i32() })
+}
+
+priv fn record_item(data: nbt.Compound) -> nbt.Compound {
+    match data.get_compound("RecordItem") {
+        .Some(c) => c.to_owned(),
+        .None => nbt.Compound.new(),
+    }
+}
+
+/// JukeboxSongPlayer.isPlaying.
+priv fn is_playing(data: nbt.Compound) -> bool {
+    data.contains("ticks_since_song_started")
+}
+
+/// Whether the jukebox at a position plays a song (JukeboxBlock.ownSignal is 15 then).
+pub fn jukebox_playing(level: world.Level, x: i32, y: i32, z: i32) -> bool {
+    match peek_block_entity(level, x, y, z) {
+        .Some(d) => is_playing(d),
+        .None => false,
+    }
+}
+
+/// JukeboxBlock.ownSignal.
+pub fn jukebox_signal(level: world.Level, x: i32, y: i32, z: i32) -> i32 {
+    if jukebox_playing(level, x, y, z) { 15 } else { 0 }
+}
+
+/// JukeboxBlockEntity.getComparatorOutput.
+pub fn jukebox_comparator_output(level: world.Level, x: i32, y: i32, z: i32) -> i32 needs { Host } {
+    let .Some(data) = peek_block_entity(level, x, y, z) else { return 0 }
+    match song_of(level, record_item(data)) {
+        .Some(s) => s.comparator,
+        .None => 0,
+    }
+}
+
+/// JukeboxBlockEntity.isInPlaylistMode: a container block in the jukebox_containers tag above
+/// (a chest only when it is single).
+pub fn Context.jukebox_in_playlist_mode(cx: Context, level: world.Level, x: i32, y: i32, z: i32) -> bool {
+    let above: u32 = get(level, x, y + 1, z)
+    if !cx.tags.has("minecraft:jukebox_containers", above) || !has_block_entity(level, x, y + 1, z) { return false }
+    if cx.kind(above) is .Chest | .TrappedChest | .CopperChest | .WeatheringCopperChest { return prop(above, "type") == "single" }
+    true
+}
+
+/// JukeboxBlock.withUpdatedPlaylistMode (updateShape).
+pub fn Context.jukebox_with_playlist_mode(cx: Context, level: world.Level, state: u32, x: i32, y: i32, z: i32) -> u32 {
+    with_prop(state, "playlist_mode", if cx.jukebox_in_playlist_mode(level, x, y, z) { "true" } else { "false" })
+}
+
+/// JukeboxBlock.neighborChanged.
+pub fn Context.jukebox_neighbor_changed(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    let updated: u32 = cx.jukebox_with_playlist_mode(level, state, x, y, z)
+    if updated != state { let _ = cx.set(mut level, x, y, z, updated, UPDATE_CLIENTS) }
+}
+
+/// JukeboxBlockEntity.shouldLoop.
+priv fn Context.jukebox_should_loop(cx: Context, level: world.Level, x: i32, y: i32, z: i32, data: nbt.Compound) -> bool needs { Host } {
+    let item = record_item(data)
+    !is_empty_item(item) && GameplayHost.jukebox_song(level, item) != "" && cx.jukebox_in_playlist_mode(level, x, y, z)
+}
+
+/// JukeboxBlockEntity.onSongChanged.
+priv fn Context.jukebox_song_changed(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32) needs { Host } {
+    let .Some(data) = block_entity_data(mut level, x, y, z) else { return }
+    if !is_playing(data) && cx.jukebox_should_loop(level, x, y, z, data) { cx.jukebox_advance_playlist(mut level, x, y, z, true) }
+    cx.update_neighbors_at(mut level, x, y, z, block_of(state_of("minecraft:jukebox")))
+}
+
+/// JukeboxSongPlayer.play.
+priv fn Context.jukebox_play(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, song: Song) needs { Host } {
+    let .Some(data) = block_entity_data(mut level, x, y, z) else { return }
+    data.put_long("ticks_since_song_started", 0)
+    save_block_entity(mut level, x, y, z, data)
+    level.emit(.Level { event: 1010, x, y, z, data: song.id.to_i32(), global: false, except: 0 })
+    cx.jukebox_song_changed(mut level, x, y, z)
+}
+
+/// JukeboxSongPlayer.stop.
+priv fn Context.jukebox_stop(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32) needs { Host } {
+    let .Some(data) = block_entity_data(mut level, x, y, z) else { return }
+    if !is_playing(data) { return }
+    let _ = data.remove("ticks_since_song_started")
+    save_block_entity(mut level, x, y, z, data)
+    EntityHost.game_event(mut level, "minecraft:jukebox_stop_play", x, y, z, -1)
+    level.emit(.Level { event: 1011, x, y, z, data: 0, global: false, except: 0 })
+    cx.jukebox_song_changed(mut level, x, y, z)
+}
+
+/// JukeboxBlockEntity.setTheItem.
+pub fn Context.jukebox_set_item(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, item: nbt.Compound) needs { Host } {
+    let .Some(data) = block_entity_data(mut level, x, y, z) else { return }
+    let inserted: bool = !is_empty_item(item)
+    if inserted { data.put("RecordItem", nbt.Tag.compound(item.clone())) } else { let _ = data.remove("RecordItem") }
+    save_block_entity(mut level, x, y, z, data)
+    let song: Option<Song> = song_of(level, item)
+    let state: u32 = get(level, x, y, z)
+    if cx.kind(state) is .Jukebox {
+        let _ = cx.set(mut level, x, y, z, with_prop(state, "has_record", if inserted { "true" } else { "false" }), UPDATE_CLIENTS)
+        if !inserted || !cx.jukebox_in_playlist_mode(level, x, y, z) { EntityHost.game_event(mut level, "minecraft:block_change", x, y, z, -1) }
+    }
+    match song {
+        .Some(s) => if inserted { cx.jukebox_play(mut level, x, y, z, s) } else { cx.jukebox_stop(mut level, x, y, z) },
+        .None => cx.jukebox_stop(mut level, x, y, z),
+    }
+}
+
+/// JukeboxPlayable.tryInsertIntoJukebox on the server, for a stack with the jukebox_playable
+/// component. Answers whether one item went in (the caller consumes it and awards
+/// Stats.PLAY_RECORD); false means TRY_WITH_EMPTY_HAND.
+pub fn Context.jukebox_insert(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, item: nbt.Compound, player: i32) -> bool needs { Host } {
+    let state: u32 = get(level, x, y, z)
+    if block_of(state) != block_of(state_of("minecraft:jukebox")) || prop(state, "has_record") == "true" { return false }
+    if has_block_entity(level, x, y, z) {
+        cx.jukebox_set_item(mut level, x, y, z, with_count(item, 1))
+        EntityHost.game_event(mut level, "minecraft:block_change", x, y, z, player)
+    }
+    true
+}
+
+/// The item position of JukeboxBlockEntity.popOutTheItem.
+priv fn Context.jukebox_pop_position(cx: Context, mut level: world.Level, x: i32, y: i32, z: i32) -> (f64, f64, f64) {
+    if cx.jukebox_in_playlist_mode(level, x, y, z) {
+        return (x.to_f64() + 0.5, y.to_f64() + 2.2f32.to_f64(), z.to_f64() + 0.5)
+    }
+    let ox: f32 = (level.rng.next_float() - 0.5) * 0.7
+    let oz: f32 = (level.rng.next_float() - 0.5) * 0.7
+    (x.to_f64() + 0.5 + ox.to_f64(), y.to_f64() + 1.01, z.to_f64() + 0.5 + oz.to_f64())
+}
+
+/// JukeboxBlockEntity.popOutTheItem (JukeboxBlock.useWithoutItem with a record).
+pub fn Context.jukebox_pop_out(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32) needs { Host } {
+    let .Some(data) = block_entity_data(mut level, x, y, z) else { return }
+    let item = record_item(data)
+    if is_empty_item(item) { return }
+    cx.jukebox_set_item(mut level, x, y, z, nbt.Compound.new())
+    let p = cx.jukebox_pop_position(mut level, x, y, z)
+    EntityHost.spawn_item(mut level, p.0, p.1, p.2, item)
+    cx.jukebox_song_changed(mut level, x, y, z)
+}
+
+/// JukeboxBlockEntity.preRemoveSideEffects: the block entity is already out of the level, so
+/// the state check of notifyItemChangedInJukebox fails and only the song stops.
+pub fn Context.jukebox_removed(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, old: u32, data: nbt.Compound) needs { Host } {
+    let item = record_item(data)
+    if is_empty_item(item) { return }
+    if is_playing(data) {
+        EntityHost.game_event(mut level, "minecraft:jukebox_stop_play", x, y, z, -1)
+        level.emit(.Level { event: 1011, x, y, z, data: 0, global: false, except: 0 })
+        cx.update_neighbors_at(mut level, x, y, z, block_of(old))
+    }
+    let p = cx.jukebox_pop_position(mut level, x, y, z)
+    EntityHost.spawn_item(mut level, p.0, p.1, p.2, item)
+    cx.update_neighbors_at(mut level, x, y, z, block_of(old))
+}
+
+/// JukeboxBlockEntity.tickWithRecord with JukeboxSongPlayer.tick.
+pub fn Context.jukebox_tick_with_record(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32) needs { Host } {
+    let .Some(data) = block_entity_data(mut level, x, y, z) else { return }
+    if !is_playing(data) {
+        if cx.jukebox_should_loop(level, x, y, z, data) { cx.jukebox_advance_playlist(mut level, x, y, z, true) }
+        return
+    }
+    let .Some(song) = song_of(level, record_item(data)) else { return }
+    let ticks: i64 = data.get_i64("ticks_since_song_started") ?? 0
+    if ticks >= song.length + 20 {
+        cx.jukebox_stop(mut level, x, y, z)
+        return
+    }
+    if ticks % 20 == 0 {
+        EntityHost.game_event(mut level, "minecraft:jukebox_play", x, y, z, -1)
+        let higher: f64 = if cx.jukebox_should_loop(level, x, y, z, data) { 1.0 } else { 0.0 }
+        let color: f32 = level.rng.next_int_bound(4).to_f32() / 24.0
+        WorldHost.send_particles(mut level, "minecraft:note", x.to_f64() + 0.5, y.to_f64() + (1.2f32.to_f64() + higher), z.to_f64() + 0.5, 0, color.to_f64(), 0.0, 0.0, 1.0)
+    }
+    let .Some(now) = block_entity_data(mut level, x, y, z) else { return }
+    now.put_long("ticks_since_song_started", ticks + 1)
+    save_block_entity(mut level, x, y, z, now)
+}
+
+/// JukeboxBlockEntity.findNextPlaylistPosition.
+priv fn next_playlist_position(level: world.Level, x: i32, y: i32, z: i32, size: i32, start: i32) -> i32 needs { Host } {
+    if size <= 0 { return -1 }
+    let from: i32 = std.num.max(-1, std.num.min(start, size))
+    for offset in 1..(size + 1) {
+        let slot: i32 = (from + offset) % size
+        if GameplayHost.jukebox_song(level, GameplayHost.container_item(level, x, y + 1, z, slot)) != "" { return slot }
+    }
+    -1
+}
+
+/// JukeboxBlockEntity.tryToAdvancePlaylist (also tickWithoutRecord with `replay` false).
+pub fn Context.jukebox_advance_playlist(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, replay: bool) needs { Host } {
+    let size: i32 = GameplayHost.container_size(level, x, y + 1, z)
+    if size < 0 { return }
+    let .Some(data) = block_entity_data(mut level, x, y, z) else { return }
+    let start: i32 = (data.get_i64("playlist_position") ?? -1).to_i32()
+    let next: i32 = next_playlist_position(level, x, y, z, size, start)
+    if next >= 0 { data.put_int("playlist_position", next) } else { let _ = data.remove("playlist_position") }
+    save_block_entity(mut level, x, y, z, data)
+    if next >= 0 {
+        let record = GameplayHost.container_item(level, x, y + 1, z, next)
+        GameplayHost.container_set_item(mut level, x, y + 1, z, next, record_item(data))
+        cx.jukebox_set_item(mut level, x, y, z, record)
+    } else if replay {
+        cx.jukebox_set_item(mut level, x, y, z, record_item(data))
+    }
+}

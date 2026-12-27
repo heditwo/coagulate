@@ -12,7 +12,9 @@ The `nbt` package reads and writes Minecraft NBT (Named Binary Tag) data. It is 
 | `decode.blood` | Binary decoder, file form and network form |
 | `encode.blood` | Binary encoder, file form and network form |
 | `snbt_write.blood` | SNBT writer |
-| `snbt_parse.blood` | SNBT parser |
+| `snbt_grammar.blood` | SNBT parser (vanilla `SnbtGrammar`), `SnbtError` |
+| `snbt_strings.blood` | SNBT quoted strings, escapes, `uuid(..)` text |
+| `snbt_names.blood` | Unicode character names for `\N{name}` escapes (generated) |
 | `*_tests.blood` | Tests |
 
 ## Tag tree
@@ -26,7 +28,7 @@ c.put("pos", nbt.Tag.list([.Double { value: 1.0 }, .Double { value: 64.0 }]))
 let tag = nbt.Tag.compound(move c)
 ```
 
-A `List` has an element type (`kind`). An empty list keeps its element type, so the encoder writes the type that the decoder read. `ByteArray` keeps raw `u8` bytes. NBT bytes are signed: use `to_i8()`.
+A `List` can hold items of different types, as in vanilla 26.4.1. Its `kind` is the element type on the wire: the shared item type, or `Compound` for mixed items, where each item that is not a plain compound is written as `{"": item}` and read back without the wrapper. An empty list is written with element type `End`, as vanilla does. `ByteArray` keeps raw `u8` bytes. NBT bytes are signed: use `to_i8()`.
 
 `==` compares the structure. The order of compound entries counts. Floats compare by bits.
 
@@ -73,14 +75,30 @@ The decoder accepts what Java `DataInput.readUTF` accepts: overlong 2-byte and 3
 
 `to_snbt(tag)` gives compact text, for example `{name:"Bananrama",count:3b}`. `to_snbt_pretty(tag, indent)` adds line breaks. `Tag` and `Compound` implement `std.Show` with the compact form.
 
-`parse_snbt(text)` and `parse_snbt_compound(text)` read SNBT for test fixtures. They accept compounds, lists, `[B;..]`, `[I;..]`, `[L;..]`, quoted and unquoted strings, `true`, `false`, number suffixes `b s i l f d`, signs, `_` separators, `0x` and `0b` prefixes, and `u`/`s` signedness marks (`255ub` is `-1b`). Escapes: `\\ \" \' \n \t \r \b \f \s \xNN \uNNNN \UNNNNNNNN`.
+The SNBT parser is the vanilla 26.4.1 `SnbtGrammar`. It is the only SNBT parser in Coagulate: commands and test fixtures use it.
 
-Differences from vanilla SNBT:
+| Function | Vanilla | Use |
+|---|---|---|
+| `read_snbt(text, start) -> Result<(Tag, u64), SnbtError>` | `TagParser.parseAsArgument` | Reads one value at byte offset `start`. Gives the tag and the byte offset after it. Use it for command arguments. |
+| `parse_snbt_full(text) -> Result<Tag, SnbtError>` | `TagParser.parseFully` | Reads one value that fills all of `text`. Whitespace after the value is allowed. |
+| `parse_snbt(text) -> Tag fails { SnbtError }` | `TagParser.parseFully` | The same as `parse_snbt_full`, for use with `?`. |
+| `parse_snbt_compound(text) -> Compound fails { SnbtError }` | `TagParser.parseCompoundFully` | The value must be a compound. |
 
-- Heterogeneous lists and SNBT operations (`bool(..)`, `uuid(..)`) are not supported. A list with items of different types is an error.
-- `NaNf`, `Infinityf`, `-Infinityf` and the `d` forms are accepted, because the writer uses them for non-finite floats.
-- A `0x` or `0b` number without a signedness mark may use the unsigned range of its type (`0xFFFFFFFF` is `-1`).
-- `END` is the text of `Tag.End`. The parser does not read it.
+The parser reads compounds, lists with items of different types, `[B;..]`, `[I;..]`, `[L;..]`, quoted and unquoted strings, `true` and `false` (any case), number suffixes `b s i l f d`, signs, `_` separators, `0x` and `0b` prefixes, `u` and `s` signedness marks (`255ub` is `-1b`), and the operations `bool(..)` and `uuid(..)`. Escapes: `\\ \" \' \n \t \r \b \f \s \xNN \uNNNN \UNNNNNNNN \N{name}`.
+
+A failure is `SnbtError { at, key, arg }`:
+
+- `at` is the byte offset of the cursor in `text`.
+- `key` is the vanilla translation key of the message, for example `snbt.parser.number_parse_failure` or `argument.literal.incorrect`.
+- `arg` is the single argument of the message, or `""` when the message has no argument.
+
+The parser gives the same key, argument and cursor as vanilla. When the value is not a compound, `parse_snbt_compound` fails with the key `argument.nbt.expected.compound` and `at` 0, because vanilla gives no cursor.
+
+Notes:
+
+- A Blood `str` cannot hold a lone UTF-16 surrogate. A lone `\uD800` escape becomes U+FFFD.
+- The parser refuses values that nest deeper than 512 levels, so that hostile text cannot use all of the stack. Vanilla has no limit.
+- The writer gives `NaNf`, `Infinityd`, `-0.0d`, empty keys as `""` and `END` for `Tag.End`. Vanilla SNBT does not read these forms back: `NaNf` is read as a string, and `-0.0d` as `0.0d`.
 
 ## Decisions
 
@@ -97,5 +115,7 @@ blood test pkg/nbt
 blood test pkg/nbt/property_tests.blood --seeds 0:3000
 blood test pkg/nbt/property_tests.blood --fuzz 40s
 ```
+
+The SNBT corpus test compares the parser with replies of the vanilla server in `~/.cache/coagulate/commands-lab/snbt/corpus.jsonl`. When the file is not there, the test stops and passes.
 
 The test vectors are written by hand from the NBT specification and from `research/15-packet-framing-vectors.md`. The package has no Mojang files and no files from other projects.

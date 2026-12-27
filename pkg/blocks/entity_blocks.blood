@@ -1,0 +1,238 @@
+/// The blocks with a block entity and no menu (signs, bells, campfires, jukeboxes, decorated
+/// pots, chiseled bookshelves) and the skulls and beds: the shared dispatch, the block entity
+/// fields that vanilla does not save, and the item stack helpers for the saved NBT.
+namespace blocks
+
+/// The block entity fields that vanilla keeps only in memory. Each entry has the generation of
+/// the block entity ticker, so a new block entity at the same position starts clean.
+pub struct EntityMemory {
+    priv bells: Map<i64, Bell> = Map.new()
+    priv sign_editors: Map<i64, SignEditor> = Map.new()
+}
+
+/// The generation of the ticker at a position, or -1 when there is none.
+pub fn Context.ticker_generation(cx: Context, x: i32, y: i32, z: i32) -> i64 {
+    cx.ticker_at.lookup(pos_key(x, y, z)) ?? -1
+}
+
+/// The saved data of the block entity at a position (a copy).
+priv fn block_entity_data(mut level: world.Level, x: i32, y: i32, z: i32) -> Option<nbt.Compound> {
+    match level.block_entity(x, y, z) {
+        .Some(be) => .Some(be.data.clone()),
+        .None => .None,
+    }
+}
+
+/// The saved data of the block entity at a position, without loading a chunk.
+priv fn peek_block_entity(level: world.Level, x: i32, y: i32, z: i32) -> Option<nbt.Compound> {
+    let .Some(chunk) = level.chunks.get_view(world.chunk_key(x >> 4, z >> 4)) else { return .None }
+    let .Some(be) = chunk.block_entities.get_view(world.block_entity_key(x, y, z)) else { return .None }
+    .Some(be.data.clone())
+}
+
+/// Replaces the saved data of the block entity at a position (BlockEntity.setChanged).
+priv fn save_block_entity(mut level: world.Level, x: i32, y: i32, z: i32, data: nbt.Compound) {
+    let .Some(be) = level.block_entity(x, y, z) else { return }
+    level.put_block_entity(x, y, z, world.BlockEntity { kind: be.kind.clone(), data: data.clone() })
+}
+
+/// Level.sendBlockUpdated with the same state: clients get the block entity update tag.
+/// SWITCH: call level.send_block_updated(x, y, z) here when pkg/world has it.
+priv fn send_block_updated(mut level: world.Level, x: i32, y: i32, z: i32) {}
+
+// ---- Item stacks in saved NBT (ItemStack.CODEC: id, count, components) ----
+
+/// ItemStack.isEmpty.
+pub fn is_empty_item(item: nbt.Compound) -> bool {
+    let id: str = item_id(item)
+    id == "" || id == "minecraft:air" || item_count(item) <= 0
+}
+
+pub fn item_id(item: nbt.Compound) -> str {
+    match item.get_str("id") {
+        .Some(s) => s.to_owned(),
+        .None => "",
+    }
+}
+
+/// The count of a stack; the codec default is 1.
+pub fn item_count(item: nbt.Compound) -> i32 {
+    (item.get_i64("count") ?? 1).to_i32()
+}
+
+/// A copy of the stack with another count (ItemStack.copyWithCount).
+pub fn with_count(item: nbt.Compound, count: i32) -> nbt.Compound {
+    let c = item.clone()
+    c.put_int("count", count)
+    c
+}
+
+/// ItemStack.getMaxStackSize: the max_stack_size component, else the item default.
+pub fn item_max_stack(item: nbt.Compound) -> i32 {
+    if item.get_compound("components") is .Some(components) {
+        if components.get_i64("minecraft:max_stack_size") is .Some(n) { return n.to_i32() }
+    }
+    let reg = vanilla.Registry.by_name("item") ?? vanilla.Registry.BLOCK
+    let .Some(id) = reg.entry_id(item_id(item)) else { return 64 }
+    (vanilla.item.max_stack_size(id) ?? 64).to_i32()
+}
+
+/// ItemStack.isSameItemSameComponents.
+pub fn same_item_same_components(a: nbt.Compound, b: nbt.Compound) -> bool {
+    if item_id(a) != item_id(b) { return false }
+    let ca: nbt.Compound = match a.get_compound("components") { .Some(c) => c.to_owned(), .None => nbt.Compound.new() }
+    let cb: nbt.Compound = match b.get_compound("components") { .Some(c) => c.to_owned(), .None => nbt.Compound.new() }
+    ca.equivalent(cb)
+}
+
+/// ContainerHelper.loadAllItems: `size` slots, an empty compound for an empty slot.
+pub fn items_of(data: nbt.Compound, size: u64) -> Vec<nbt.Compound> {
+    let out: Vec<nbt.Compound> = []
+    for _ in 0..size {
+        out.push(nbt.Compound.new())
+    }
+    let .Some(list) = data.get_list("Items") else { return out }
+    for t in list {
+        let .Some(entry) = t.as_compound() else { continue }
+        let .Some(slot) = entry.get_i64("Slot") else { continue }
+        let s: u64 = (slot & 255).to_u64()
+        if s >= size { continue }
+        let item = entry.to_owned()
+        let _ = item.remove("Slot")
+        out[s] = item
+    }
+    out
+}
+
+/// ContainerHelper.saveAllItems with alwaysPutTag: the non-empty slots with their Slot byte.
+pub fn put_items(mut data: nbt.Compound, items: [nbt.Compound]) {
+    let list: Vec<nbt.Tag> = []
+    for i in 0..items.len() {
+        if is_empty_item(items[i]) { continue }
+        let e = nbt.Compound.new()
+        e.put_byte("Slot", i.to_i32().to_i8())
+        for en in items[i].entries() {
+            e.put(en.key, en.value.clone())
+        }
+        list.push(nbt.Tag.compound(move e))
+    }
+    if list.is_empty() {
+        data.put("Items", nbt.Tag.empty_list(.End))
+    } else {
+        data.put("Items", nbt.Tag.list(move list))
+    }
+}
+
+/// Containers.dropContents for a list of stacks at a block. Empty stacks also go to the host,
+/// because vanilla takes the random position for them too.
+priv fn drop_contents(mut level: world.Level, x: i32, y: i32, z: i32, items: [nbt.Compound]) needs { Host } {
+    for item in items {
+        EntityHost.drop_item_stack(mut level, x.to_f64(), y.to_f64(), z.to_f64(), item)
+    }
+}
+
+/// AbstractContainerMenu.getRedstoneSignalFromContainer for stacks in a container of
+/// `container_max` stack size.
+priv fn container_signal(items: [nbt.Compound], container_max: i32) -> i32 {
+    let total: f32 = 0.0
+    for item in items {
+        if is_empty_item(item) { continue }
+        total += item_count(item).to_f32() / std.num.min(container_max, item_max_stack(item)).to_f32()
+    }
+    total /= items.len().to_f32()
+    lerp_discrete(total, 0, 15)
+}
+
+/// Mth.lerpDiscrete.
+priv fn lerp_discrete(alpha: f32, p0: i32, p1: i32) -> i32 {
+    p0 + std.f32.floor(alpha * (p1 - p0 - 1).to_f32()).to_i32() + (if alpha > 0.0 { 1 } else { 0 })
+}
+
+// ---- Dispatch ----
+
+/// BlockBehaviour.updateShape for the blocks of this group.
+pub fn Context.entity_block_update_shape(cx: Context, level: world.Level, state: u32, x: i32, y: i32, z: i32, dir: u64, neighbor: u32) -> u32 {
+    match cx.kind(state) {
+        .Bell => cx.bell_update_shape(level, state, x, y, z, dir, neighbor),
+        .Campfire => if dir == DOWN { cx.campfire_with_signal_fire(state, neighbor) } else { state },
+        .Jukebox => cx.jukebox_with_playlist_mode(level, state, x, y, z),
+        .Bed | .StrawBed => bed_update_shape(state, dir, neighbor),
+        _ => state,
+    }
+}
+
+/// BlockBehaviour.neighborChanged for the blocks of this group.
+pub fn Context.entity_block_neighbor_changed(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    match cx.kind(state) {
+        .Bell => cx.bell_neighbor_changed(mut level, state, x, y, z),
+        .Jukebox => cx.jukebox_neighbor_changed(mut level, state, x, y, z),
+        .Skull | .WallSkull | .PiglinWallSkull | .WitherSkull | .WitherWallSkull | .PlayerHead | .PlayerWallHead => cx.skull_neighbor_changed(mut level, state, x, y, z),
+        _ => {},
+    }
+}
+
+/// BlockBehaviour.useWithoutItem for the jukebox and the decorated pot (the other blocks of
+/// this group need the hit position: see `sign_use`, `bell_on_hit` and `bookshelf_hit_slot`).
+pub fn Context.entity_block_use(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, player: Player) -> Interaction needs { Host } {
+    match cx.kind(state) {
+        .Jukebox => {
+            if prop(state, "has_record") != "true" || !has_block_entity(level, x, y, z) { return .Pass }
+            cx.jukebox_pop_out(mut level, x, y, z)
+            .Success
+        },
+        .DecoratedPot => cx.pot_use_without_item(mut level, state, x, y, z, player.entity),
+        _ => .Pass,
+    }
+}
+
+/// BlockEntity.triggerEvent (through BaseEntityBlock.triggerEvent) for bells and decorated pots.
+pub fn Context.entity_block_trigger_event(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, a: i32, b: i32) -> bool needs { Host } {
+    if !has_block_entity(level, x, y, z) { return false }
+    match cx.kind(state) {
+        .Bell => a == 1 && cx.bell_trigger_event(mut level, x, y, z),
+        .DecoratedPot => a == 1 && b >= 0 && b < 2,
+        _ => false,
+    }
+}
+
+/// The block entity tickers of this group (LevelChunk.BoundTickingBlockEntity.tick).
+pub fn Context.entity_block_tick(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    if !has_block_entity(level, x, y, z) || !cx.has_ticker(level, state) { return }
+    match cx.kind(state) {
+        .StandingSign | .WallSign | .CeilingHangingSign | .WallHangingSign => cx.sign_tick(level, x, y, z),
+        .Bell => cx.bell_tick(mut level, x, y, z),
+        .Campfire => if prop(state, "lit") == "true" { cx.campfire_cook_tick(mut level, x, y, z) } else { campfire_cooldown_tick(mut level, x, y, z) },
+        .Jukebox => if prop(state, "has_record") == "true" { cx.jukebox_tick_with_record(mut level, x, y, z) } else { cx.jukebox_advance_playlist(mut level, x, y, z, false) },
+        _ => {},
+    }
+}
+
+/// BlockState.getAnalogOutputSignal for the blocks of this group, or `.None` for other blocks.
+pub fn Context.entity_block_analog_output(cx: Context, level: world.Level, state: u32, x: i32, y: i32, z: i32) -> Option<i32> needs { Host } {
+    match cx.kind(state) {
+        .Jukebox => .Some(jukebox_comparator_output(level, x, y, z)),
+        .DecoratedPot => .Some(pot_analog_output(level, x, y, z)),
+        .ChiseledBookShelf => .Some(bookshelf_analog_output(level, x, y, z)),
+        _ => .None,
+    }
+}
+
+/// LevelChunk.setBlockState when the block entity `be` of `old` goes:
+/// BlockEntity.preRemoveSideEffects when `side_effects` (no UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS),
+/// then BlockEntity.setRemoved. Call it after the level has the new state.
+pub fn Context.block_entity_removed(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, old: u32, be: world.BlockEntity, side_effects: bool) needs { Host } {
+    let key: i64 = pos_key(x, y, z)
+    let _ = cx.entity_memory.bells.remove(key)
+    let _ = cx.entity_memory.sign_editors.remove(key)
+    match cx.kind(old) {
+        .Campfire => if side_effects { drop_contents(mut level, x, y, z, items_of(be.data, 4)) },
+        .ChiseledBookShelf => if side_effects { drop_contents(mut level, x, y, z, items_of(be.data, 6)) },
+        .DecoratedPot => if side_effects { drop_contents(mut level, x, y, z, [pot_item(be.data)]) },
+        .Jukebox => {
+            if side_effects { cx.jukebox_removed(mut level, x, y, z, old, be.data) }
+            EntityHost.game_event(mut level, "minecraft:jukebox_stop_play", x, y, z, -1)
+            level.emit(.Level { event: 1011, x, y, z, data: 0, global: false, except: 0 })
+        },
+        _ => {},
+    }
+}

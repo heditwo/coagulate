@@ -49,16 +49,8 @@ import time
 
 from harness.joinkit import decoders
 from harness.joinkit.bot import Bot, BotError
+from harness.diff import plan
 
-# Makes both worlds deterministic before any chunk is generated: no animals at chunk generation, spawn
-# exactly at the spawn point, no weather, no random ticks. The first command sets the game time base.
-PRELUDE = [
-    "time query gametime",
-    "gamerule spawn_mobs false",
-    "gamerule respawn_radius 0",
-    "gamerule advance_weather false",
-    "gamerule random_tick_speed 0",
-]
 DEFAULT_SETTLE = 0.3
 # After a join, the server keeps sending chunks; wait for them, so that the next step's window and
 # the chunk count do not depend on load speed.
@@ -133,7 +125,7 @@ def load_scenario(path: str) -> dict:
     with open(path) as handle:
         scenario = json.load(handle)
     scenario.setdefault("name", os.path.splitext(os.path.basename(path))[0])
-    scenario.setdefault("prelude", PRELUDE)
+    scenario.setdefault("prelude", plan.PRELUDE)
     for index, step in enumerate(scenario["steps"]):
         kinds = [k for k in step if k not in ("expect", "settle", "note")]
         if len(kinds) != 1:
@@ -152,7 +144,7 @@ class Runner:
 
     def run(self, scenario: dict) -> dict:
         started = time.time()
-        steps = [{"rcon": c, "phase": "prelude"} for c in scenario["prelude"]] + scenario["steps"]
+        steps = plan.steps(scenario)
         error = None
         for index, step in enumerate(steps):
             record = {"step": index, "phase": step.get("phase", "steps"), "start": time.time()}

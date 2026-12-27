@@ -16,4 +16,5 @@ The vanilla 26.4.1 light engine: a port of `LightEngine`, `BlockLightEngine`, `S
 
 ## Known gaps
 
-- None known. The server does not call the engine yet (see the server integration in `pkg/blocks`).
+- The server must run the engine before it saves chunks and once per tick (`Engine.run`), so that the light of the last block changes is in the saved chunk. With that, the harness persistence scenario gives the same saved light as vanilla.
+- Light update packets for changed sections (`take_changed_sections`) are not sent by the server yet.

@@ -119,6 +119,11 @@ class Monitor(threading.Thread):
         }
 
 
+def test_passed(reply: str) -> bool:
+    """True only for vanilla's success reply of 'execute if block' ('Test passed', maybe with a count)."""
+    return isinstance(reply, str) and reply.startswith("Test passed")
+
+
 class Session:
     def __init__(self, args: argparse.Namespace):
         self.args = args
@@ -321,6 +326,9 @@ class Session:
     def fixed_view(self, name: str) -> None:
         """Screenshots for the server comparison: always the same position, rotation and wait, with
         and without the HUD, so that only what the server sent can change the picture."""
+        # Dropped items get a random start in vanilla, so two vanilla runs show them at other places
+        # (client vanilla-vs-vanilla run 20261227T072929Z). Item drops are compared in the packet scenarios.
+        self.rcon_command("kill @e[type=minecraft:item]")
         self.rcon_command(f"tp {self.args.username} 0.5 {FEET} 0.5 0 30")
         time.sleep(FIXED_VIEW_WAIT)
         shots = {"hud": self.screenshot(f"fixed-{name}")}
@@ -383,7 +391,7 @@ class Session:
         # block (0, PLATFORM_TOP, 1). After it is broken, the ray hits the far wall of the hole, so a
         # placed block fills the same position.
         self.rcon_command(f"tp {name} 0.5 {FEET} 0.5 0 60")
-        self.rcon_command(f"give {name} minecraft:dirt 4")
+        given = self.rcon_command(f"give {name} minecraft:dirt 4")
         time.sleep(1.5)
         target = f"0 {PLATFORM_TOP} 1"
         before = self.rcon_command(f"execute if block {target} minecraft:grass_block")
@@ -392,12 +400,15 @@ class Session:
         self.xdo("mouseup", "1")
         time.sleep(1)
         broken = self.rcon_command(f"execute if block {target} minecraft:air")
-        self.step("break_block", "passed" in broken.lower(), target=target, before=before, after=broken,
+        # The grass check matters: a target that is already air would pass the air check without a break.
+        broke = test_passed(before) and test_passed(broken)
+        self.step("break_block", broke, target=target, before=before, after=broken, give=given,
                   screenshot=self.screenshot("break"))
         self.xdo("click", "3")
         time.sleep(1)
         placed = self.rcon_command(f"execute if block {target} minecraft:dirt")
-        self.step("place_block", "passed" in placed.lower(), target=target, after=placed,
+        held = self.rcon_command(f"data get entity {name} SelectedItem")
+        self.step("place_block", broke and test_passed(placed), target=target, after=placed, held_after=held,
                   screenshot=self.screenshot("place"))
 
     def analyse_log(self) -> None:

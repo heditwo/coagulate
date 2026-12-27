@@ -5,7 +5,9 @@ Standard library only. The server runs in its own compose project (default coagu
 harness/compose.yaml (service java-ref, the lab flat world). The game is frozen with /tick freeze;
 each scenario runs its commands and steps the game tick by tick. An observation saves the world
 (save-all flush) and copies the region files of the scenario's chunks to
-~/.cache/coagulate/blocks-traces/<scenario>/<index>/ (Mojang-derived output: never in Git).
+~/.cache/coagulate/blocks-traces/<UTC time of the run>/<scenario>/<index>/ (Mojang-derived output:
+never in Git). Each run has its own folder: other jobs that sync ~/.cache/coagulate to the x570 at
+the same time can then not replace new traces with old copies.
 
 Scenario file format (tools/oracles/blocks/scenarios/*.txt), one item per line:
   # comment
@@ -37,9 +39,11 @@ class Lab:
         self.container = f"{project}-java-ref-1"
         # The default lab config, except that the server never pauses: the scenarios run with no
         # player for longer than pause-when-empty-seconds, and a paused server ignores /tick step.
-        config = os.path.join(CACHE, "lab", "blocks")
+        default = subprocess.run([sys.executable, "-m", "harness.config.render", "default"], cwd=REPO,
+                                 capture_output=True, text=True, check=True).stdout.strip()
+        config = os.path.join(REPO, "harness", ".lab", "blocks")
         os.makedirs(config, exist_ok=True)
-        with open(os.path.join(CACHE, "lab", "default", "server.properties")) as f:
+        with open(os.path.join(default, "server.properties")) as f:
             props = [l for l in f.read().splitlines() if not l.startswith("pause-when-empty-seconds=")]
         with open(os.path.join(config, "server.properties"), "w") as f:
             f.write("\n".join(props + ["pause-when-empty-seconds=0"]) + "\n")
@@ -134,8 +138,7 @@ def main():
         if n.endswith(".txt")
     )
     files = [os.path.abspath(f) for f in files]
-    if not args.scenarios:
-        shutil.rmtree(args.out, ignore_errors=True)
+    run_dir = os.path.join(args.out, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
     lab = Lab(args.project)
     lab.up()
     try:
@@ -150,7 +153,7 @@ def main():
         # Random ticks use the level random, which no replay can follow.
         lab.rcon("gamerule random_tick_speed 0")
         for f in files:
-            run_scenario(lab, os.path.abspath(f), args.out)
+            run_scenario(lab, os.path.abspath(f), run_dir)
     finally:
         if not args.keep:
             lab.down()

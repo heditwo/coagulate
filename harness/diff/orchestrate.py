@@ -17,8 +17,11 @@ import io
 import time
 
 from harness.config import render
+from harness.diff import plan
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The proxy writes a trace's end line when both sides have closed; on a loaded machine that can take long.
+TRACE_WAIT = 180
 HARNESS = os.path.dirname(HERE)
 SERVERS = ("java-ref", "coagulate")
 WORLD_DIR = {"java-ref": "/data/world", "coagulate": os.environ.get("COAGULATE_WORLD_DIR", "/data/world")}
@@ -48,6 +51,25 @@ def fresh_server(server: str, env) -> None:
     compose("up", "-d", "--wait", server, env=env)
 
 
+def output_folder_problem(out: str) -> str | None:
+    """A run writes into a new or empty folder only, so that no result of an earlier run can stay."""
+    if os.path.exists(out) and (not os.path.isdir(out) or os.listdir(out)):
+        return f"the output folder {out} is not empty; use a new folder"
+    return None
+
+
+def lane_failed(folder: str, label: str, server: str, error: str, env) -> None:
+    """Writes the result of a lane that could not run, with the server log next to it."""
+    lane = os.path.join(folder, label)
+    os.makedirs(lane, exist_ok=True)
+    with open(os.path.join(lane, "result.json"), "w") as handle:
+        json.dump({"scenario": os.path.basename(folder), "server": server, "error": error[-2000:], "steps": [],
+                   "bots": {}}, handle, indent=1)
+    log = compose("logs", "--no-color", server, check=False, capture=True, env=env)
+    with open(os.path.join(lane, "server.log"), "wb") as handle:
+        handle.write(log.stdout or b"")
+
+
 def copy_world(server: str, target: str, env) -> str | None:
     """Copies the world folder out of the server container (works for volumes and tmpfs)."""
     source = WORLD_DIR[server]
@@ -65,14 +87,16 @@ def copy_world(server: str, target: str, env) -> str | None:
     return None
 
 
-def collect_traces(out: str, server: str, result: dict, label: str) -> None:
-    """Moves the proxy traces of this run to <server>/traces/<player>.jsonl, matched by client port."""
+def collect_traces(out: str, server: str, result: dict, label: str, started: float) -> None:
+    """Moves the proxy traces of this run to <server>/traces/<player>.jsonl, matched by client port and by
+    a start time after this lane began (two lanes can use the same proxy and the same port). Traces that
+    stay are moved to proxy-traces/unmatched, so that a later lane never takes them."""
     folder = os.path.join(out, "proxy-traces", server)
     ports = {str(bot["local_port"]): name for name, bot in result.get("bots", {}).items() if bot.get("local_port")}
     target = os.path.join(out, result["scenario"], label, "traces")
     os.makedirs(target, exist_ok=True)
     # The proxy writes the end line when both sides have closed; on a loaded machine that can take a while.
-    deadline = time.time() + 60
+    deadline = time.time() + TRACE_WAIT
     while ports and time.time() < deadline:
         for path in glob.glob(os.path.join(folder, "*.jsonl")):
             with open(path) as handle:
@@ -81,17 +105,26 @@ def collect_traces(out: str, server: str, result: dict, label: str) -> None:
                 continue
             header = json.loads(lines[0])
             port = header.get("peer", "").rsplit(":", 1)[-1]
-            if port in ports and lines[-1].startswith('{"type":"end"'):
+            begun = datetime.datetime.fromisoformat(header.get("started", "1970-01-01T00:00:00+00:00")).timestamp()
+            if port in ports and begun >= started and lines[-1].startswith('{"type":"end"'):
                 shutil.move(path, os.path.join(target, f"{ports.pop(port)}.jsonl"))
         if ports:
             time.sleep(0.2)
     for name in ports.values():
         print(f"  warning: no trace for {name} on {server}", file=sys.stderr)
+    unmatched = os.path.join(out, "proxy-traces", "unmatched")
+    for path in glob.glob(os.path.join(folder, "*.jsonl")):
+        os.makedirs(unmatched, exist_ok=True)
+        shutil.move(path, os.path.join(unmatched, f"{label}-{os.path.basename(path)}"))
 
 
 def run(args) -> int:
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out = os.path.abspath(args.out or os.path.join(os.path.expanduser("~/.cache/coagulate/diff"), stamp))
+    out = os.path.abspath(args.out or os.path.join(plan.runs_folder(), stamp))
+    problem = output_folder_problem(out)
+    if problem:
+        print(f"orchestrate: {problem}", file=sys.stderr)
+        return 2
     os.makedirs(out, exist_ok=True)
     env = dict(os.environ, COAGULATE_DIFF_OUT=out, HOST_UID=str(os.getuid()), HOST_GID=str(os.getgid()))
     scenarios = []
@@ -119,12 +152,19 @@ def run(args) -> int:
         os.makedirs(folder, exist_ok=True)
         shutil.copy(path, os.path.join(folder, "scenario.json"))
         scenario_lanes = list(lanes)
-        if definition.get("reference_runs", 1) >= 2:
-            # A second vanilla run gives the vanilla_unstable mask (canon.RULES).
-            scenario_lanes.insert(1, ("java-ref-2", "java-ref"))
+        # More vanilla runs give the vanilla_unstable mask (canon.RULES): java-ref-2, java-ref-3, ...
+        for extra in range(2, definition.get("reference_runs", 1) + 1):
+            scenario_lanes.insert(extra - 1, (f"java-ref-{extra}", "java-ref"))
         for label, server in scenario_lanes:
             print(f"-- {name} on {server}" + (f" (as {label})" if label != server else ""), flush=True)
-            fresh_server(server, env)
+            try:
+                fresh_server(server, env)
+            except RuntimeError as error:
+                # A server that does not start fails this lane (run failure in the comparison), not the run.
+                lane_failed(folder, label, server, f"server did not start: {error}", env)
+                print(f"  {server} did not start", file=sys.stderr)
+                continue
+            lane_started = time.time()
             relative = os.path.relpath(path, os.path.join(HARNESS, "scenarios"))
             completed = compose("--profile", "diff", "run", "--rm", "-T", "diff-runner",
                                 "--scenario", f"/scenarios/{relative}", "--server", server,
@@ -132,18 +172,23 @@ def run(args) -> int:
                                 check=False, capture=True, env=env)
             result_path = os.path.join(folder, label, "result.json")
             if completed.returncode != 0 or not os.path.isfile(result_path):
-                print(f"  runner failed: {completed.stderr.decode(errors='replace')[-600:]}", file=sys.stderr)
+                error = completed.stderr.decode(errors="replace")[-2000:]
+                print(f"  runner failed: {error[-600:]}", file=sys.stderr)
+                lane_failed(folder, label, server, f"runner failed (exit {completed.returncode}): {error}", env)
                 continue
             with open(result_path) as handle:
                 result = json.load(handle)
-            collect_traces(out, server, result, label)
+            collect_traces(out, server, result, label, lane_started)
             if any("save" in step for step in definition["steps"]):
                 error = copy_world(server, os.path.join(folder, label, "world"), env)
                 if error:
                     print(f"  world copy failed on {server}: {error}", file=sys.stderr)
+    unmatched = os.path.join(out, "proxy-traces", "unmatched")
+    if os.path.isdir(unmatched):
+        shutil.move(unmatched, os.path.join(out, "unmatched-traces"))
     shutil.rmtree(os.path.join(out, "proxy-traces"), ignore_errors=True)
     latest = os.path.join(os.path.dirname(out), "latest")
-    if os.path.dirname(out) == os.path.expanduser("~/.cache/coagulate/diff") and not args.self:
+    if os.path.dirname(out) == plan.runs_folder() and not args.self:
         if os.path.islink(latest) or os.path.exists(latest):
             os.remove(latest)
         os.symlink(os.path.basename(out), latest)
@@ -159,7 +204,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("scenarios", nargs="*", help="scenario files or folders (default: harness/scenarios)")
     parser.add_argument("--servers", default=",".join(SERVERS))
-    parser.add_argument("--out", help="run folder (default: ~/.cache/coagulate/diff/<UTC time>)")
+    parser.add_argument("--out", help="run folder (default: harness.diff.plan.runs_folder()/<UTC time>)")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--lab-profile", help="use this lab profile for every scenario (default: the scenario's own)")
     parser.add_argument("--self", action="store_true", help="run vanilla in both lanes (harness self-check)")

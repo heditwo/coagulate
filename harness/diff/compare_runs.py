@@ -22,6 +22,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 from harness.diff import canon
+from harness.diff import plan
 from harness.diff.records import cell, diff
 
 REFERENCE, CANDIDATE = "java-ref", "coagulate"
@@ -52,18 +53,19 @@ def normalize_output(step: dict, state: dict):
 
 def lane_failures(scenario: str, definition: dict, results: dict, dirs: dict) -> list:
     """Failures of one lane on its own. They fail the scenario even when both lanes fail the same way,
-    because then nothing was compared: a runner error, or fewer scenario steps than the plan has."""
+    because then nothing was compared: a runner error, or step records that are not exactly the plan
+    (harness.diff.plan: prelude and steps, step numbers, kinds, inputs, expectations, length)."""
     out = []
-    planned = len(definition.get("steps", []))
     for server in (REFERENCE, CANDIDATE):
         result = results[server]
         if result.get("error"):
             out.append(diff(scenario, "run", f"{dirs[server]}/error", server=dirs[server], detail=result["error"]))
-        done = sum(1 for step in result.get("steps", []) if step.get("phase", "steps") != "prelude")
-        if done < planned:
-            out.append(diff(scenario, "run", f"{dirs[server]}/incomplete", server=dirs[server],
-                            detail=f"{done} of {planned} scenario steps ran"))
+        for problem in plan.check(definition, result.get("steps", [])):
+            out.append(diff(scenario, "run", f"{dirs[server]}/plan", server=dirs[server], detail=problem))
     return out
+
+
+STEP_PLAN = ("step", "phase", "kind", "input")
 
 
 def compare_steps(scenario: str, results: dict) -> list:
@@ -86,6 +88,13 @@ def compare_steps(scenario: str, results: dict) -> list:
             continue
         a, b = ref_steps[index], cand_steps[index]
         label = f"step {index} {a['kind']}: {json.dumps(a['input'])[:80]}"
+        plan_a = [a.get(k) for k in STEP_PLAN]
+        plan_b = [b.get(k) for k in STEP_PLAN]
+        if plan_a != plan_b:
+            # The two results did not run the same step here: nothing at this index can be compared.
+            diffs.append(diff(scenario, "run", f"step {index}", field="misaligned",
+                              detail=f"{dict(zip(STEP_PLAN, plan_a))} vs {dict(zip(STEP_PLAN, plan_b))}"))
+            continue
         na, nb = normalize_output(a, states[REFERENCE]), normalize_output(b, states[CANDIDATE])
         for server, step, value in ((REFERENCE, a, na), (CANDIDATE, b, nb)):
             if step.get("error"):
@@ -140,11 +149,14 @@ def paths(a, b, prefix: str = "", limit: int = 3) -> list:
     return [(prefix or "value", a, b)]
 
 
-def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon.Canonical, steps: list) -> list:
+def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon.Canonical, steps: list,
+                   labels: dict | None = None) -> list:
+    """labels: the lane folder of each side (the candidate side is java-ref-N for the vanilla mask)."""
     diffs = []
+    labels = labels or {REFERENCE: REFERENCE, CANDIDATE: CANDIDATE}
     for server, canonical in ((REFERENCE, ref), (CANDIDATE, cand)):
         for problem in canonical.problems:
-            diffs.append(diff(scenario, "trace-check", f"{server}/{player}", server=server, detail=problem))
+            diffs.append(diff(scenario, "trace-check", f"{labels[server]}/{player}", server=labels[server], detail=problem))
     by_step = collections.defaultdict(lambda: ([], []))
     for side, canonical in enumerate((ref, cand)):
         for event in canonical.events:
@@ -326,7 +338,7 @@ def _compare_scenario(folder: str, candidate_dir: str) -> dict:
     for server in (REFERENCE, CANDIDATE):
         path = os.path.join(folder, dirs[server], "result.json")
         if not os.path.isfile(path):
-            return {"scenario": scenario, "diffs": [diff(scenario, "run", f"{server}/missing", detail=f"no {path}")],
+            return {"scenario": scenario, "diffs": [diff(scenario, "run", f"{dirs[server]}/missing", detail=f"no {path}")],
                     "unstable": [], "negative_control": False}
         with open(path) as handle:
             results[server] = json.load(handle)
@@ -342,10 +354,14 @@ def _compare_scenario(folder: str, candidate_dir: str) -> dict:
             path = os.path.join(folder, dirs[server], "traces", f"{player}.jsonl")
             if os.path.isfile(path):
                 canonicals[(server, player)] = canon.canonicalize(path, players, starts, commands)
+    for server in (REFERENCE, CANDIDATE):
+        lane = {p: c for (s, p), c in canonicals.items() if s == server}
+        for problem in canon.chat_time_problems(lane) + canon.chat_session_problems(lane):
+            diffs.append(diff(scenario, "trace-check", f"{dirs[server]}/chat", server=dirs[server], detail=problem))
     for player in players:
         if (REFERENCE, player) in canonicals and (CANDIDATE, player) in canonicals:
             diffs += compare_traces(scenario, player, canonicals[(REFERENCE, player)], canonicals[(CANDIDATE, player)],
-                                    results[REFERENCE]["steps"])
+                                    results[REFERENCE]["steps"], dirs)
         else:
             lanes = [dirs[s] for s in (REFERENCE, CANDIDATE) if (s, player) not in canonicals]
             diffs.append(diff(scenario, "run", f"traces/{player}", detail=f"no trace in {', '.join(lanes)}"))
@@ -363,13 +379,42 @@ def _compare_scenario(folder: str, candidate_dir: str) -> dict:
         diffs.append(diff(scenario, "world", "world folder", field="missing",
                           detail="only one server produced a saved world"))
     unstable = []
-    if candidate_dir == CANDIDATE and os.path.isfile(os.path.join(folder, SECOND_REFERENCE, "result.json")):
-        diffs, unstable = mask_vanilla_unstable(diffs, compare_scenario(folder, SECOND_REFERENCE)["diffs"])
+    if candidate_dir == CANDIDATE:
+        evidence = []
+        for lane, lane_diffs in reference_lane_diffs(folder, definition):
+            failures = [d for d in lane_diffs if _is_failure(d)]
+            if failures:
+                # A failed vanilla lane is no evidence for the mask, and its failure fails the scenario.
+                diffs += [dict(d, key=f"{lane}: {d['key']}") for d in failures]
+            else:
+                evidence += [dict(d, lane=lane) for d in lane_diffs]
+        if evidence:
+            diffs, unstable = mask_vanilla_unstable(diffs, evidence)
     return {"scenario": scenario, "diffs": diffs, "unstable": unstable,
             "negative_control": bool(definition.get("negative_control"))}
 
 
 SECOND_REFERENCE = "java-ref-2"
+
+
+def reference_lane_diffs(folder: str, definition: dict) -> list:
+    """(lane, diffs of java-ref against that lane) for exactly the extra vanilla lanes that the scenario
+    declares ("reference_runs": N gives java-ref-2 ... java-ref-N). A declared lane without a result and
+    an extra lane that the scenario does not declare are run failures."""
+    declared = [f"java-ref-{index}" for index in range(2, int(definition.get("reference_runs", 1)) + 1)]
+    out = []
+    for lane in declared:
+        out.append((lane, compare_scenario(folder, lane)["diffs"]))
+    present = sorted(d for d in os.listdir(folder) if d.startswith("java-ref-") and os.path.isdir(os.path.join(folder, d)))
+    for lane in present:
+        if lane not in declared:
+            out.append((lane, [diff(os.path.basename(folder.rstrip("/")), "run", f"{lane}/undeclared",
+                                    detail="a vanilla lane that the scenario does not declare (reference_runs)")]))
+    return out
+
+
+def _is_failure(d: dict) -> bool:
+    return d["kind"] in NEVER_MASKED or d.get("field") == "error"
 
 
 def step_commands(steps: list) -> list:
@@ -386,32 +431,62 @@ NEVER_MASKED = {"run", "expect", "trace-check"}
 
 
 def mask_vanilla_unstable(diffs: list, vanilla_diffs: list) -> tuple[list, list]:
-    """Rule vanilla_unstable: a difference is masked only where a vanilla-vs-vanilla run (java-ref against
-    java-ref-2) shows it too: the same difference (kind, key, field, player, step), at the same exact
-    place (cell: a block position, a chunk, or the whole value), with the same java-ref value and a
-    Coagulate value equal to java-ref-2's. Other cells of the same difference stay (for example a stable
-    block in a chunk where one other block varies in vanilla)."""
+    """Rule vanilla_unstable: vanilla_diffs are the comparisons of java-ref with each extra vanilla run
+    (java-ref-2, java-ref-3, ...). A cell of a difference (kind, key, field, player, step) is masked only
+    when one of those comparisons has the same cell: the same place, the same java-ref value, and the
+    Coagulate value equal to that vanilla run's value. Other cells stay. A remaining cell at a place where
+    vanilla varies is a "third value": the difference lists it with the vanilla values."""
     if not canon.on("vanilla_unstable"):
         return diffs, []
-    allowed = collections.defaultdict(set)
+    allowed = collections.defaultdict(dict)
+    varying = collections.defaultdict(dict)
     for v in vanilla_diffs:
         if v["kind"] not in NEVER_MASKED and v.get("field") != "error":
-            allowed[_mask_key(v)].update(_cell_key(c) for c in v.get("cells", []))
+            for item in v.get("cells", []):
+                allowed[_mask_key(v)].setdefault(_cell_key(item), v.get("lane", "java-ref-2"))
+                values = varying[_mask_key(v)].setdefault(json.dumps(item[0]), set())
+                values.update(_shown(item))
     kept, masked = [], []
     for d in diffs:
         cells = d.get("cells") or []
         if d["kind"] in NEVER_MASKED or d.get("field") == "error" or not cells:
             kept.append(d)
             continue
-        remaining = [c for c in cells if _cell_key(c) not in allowed[_mask_key(d)]]
+        key = _mask_key(d)
+        remaining = [c for c in cells if _cell_key(c) not in allowed[key]]
+        third = [dict({"place": c[0], "coagulate": _shown(c)[-1], "vanilla": sorted(varying[key][json.dumps(c[0])])},
+                      **({"chunk": [c[0][0] >> 4, c[0][2] >> 4]} if _is_block(c[0]) else {}))
+                 for c in remaining if json.dumps(c[0]) in varying[key]]
+        hidden = [c for c in cells if c not in remaining]
+        evidence = [{"place": c[0], "values": _shown(c), "vanilla_lane": allowed[key][_cell_key(c)]} for c in hidden]
         if not remaining:
-            masked.append(d)
-        elif len(remaining) < len(cells):
-            kept.append(dict(d, cells=remaining, count=len(remaining), masked_cells=len(cells) - len(remaining)))
-            masked.append(dict(d, cells=[c for c in cells if c not in remaining]))
-        else:
-            kept.append(d)
+            masked.append(dict(d, evidence=evidence))
+            continue
+        out = dict(d)
+        if len(remaining) < len(cells):
+            out.update(cells=remaining, count=len(remaining), masked_cells=len(cells) - len(remaining))
+            masked.append(dict(d, cells=hidden, evidence=evidence))
+        if third:
+            out["third_values"] = third
+        kept.append(out)
     return kept, masked
+
+
+def _is_block(place) -> bool:
+    return isinstance(place, list) and len(place) == 3 and all(isinstance(v, int) for v in place)
+
+
+def _shown(item: list) -> list:
+    """The readable values of a cell (java-ref value, other value) if it has them, else the hashes."""
+    return [str(v) for v in (item[3:5] if len(item) >= 5 else item[1:3])]
+
+
+def _masked_entry(d: dict) -> dict:
+    """A masked difference for the report: where it is and which vanilla run shows the same value there."""
+    evidence = d.get("evidence", [])
+    out = {k: d.get(k) for k in ("kind", "key", "field", "player", "step")}
+    out.update(cells=len(evidence), evidence=evidence[:20])
+    return out
 
 
 def _brief(d: dict) -> dict:
@@ -423,7 +498,7 @@ def _brief(d: dict) -> dict:
 
 
 def _cell_key(item: list) -> str:
-    return json.dumps(item, sort_keys=True)
+    return json.dumps(item[:3], sort_keys=True)
 
 
 def main() -> None:
@@ -437,7 +512,10 @@ def main() -> None:
     folders = sorted(os.path.join(args.run, d) for d in os.listdir(args.run)
                      if os.path.isfile(os.path.join(args.run, d, "scenario.json")))
     report = {"run": args.run, "scenarios": [], "stale_known": []}
-    all_ok = True
+    # A run folder without scenarios compared nothing: that is a failure, not a pass.
+    all_ok = bool(folders)
+    if not folders:
+        print(f"FAIL: no scenario folders in {args.run}")
     scenarios_run = set()
     for folder in folders:
         with open(os.path.join(folder, "scenario.json")) as handle:
@@ -459,7 +537,8 @@ def main() -> None:
             ok = not unknown
             unknown = [_brief(d) for d in unknown]
             entry = {"scenario": result["scenario"], "ok": ok, "known": len(known_diffs), "unknown": unknown,
-                     "known_ids": sorted({d["known"] for d in known_diffs}), "unstable_in_vanilla": len(result.get("unstable", []))}
+                     "known_ids": sorted({d["known"] for d in known_diffs}), "unstable_in_vanilla": len(result.get("unstable", [])),
+                     "masked_in_vanilla": [_masked_entry(d) for d in result.get("unstable", [])]}
             if args.verbose:
                 entry["known_diffs"] = known_diffs
         all_ok = all_ok and ok

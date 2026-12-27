@@ -109,7 +109,7 @@ def _cells(field: str, a, b, chunk: tuple) -> list:
             sa = sb = None
         if sa is not None and sa != sb:
             y0 = int(field.split("/")[1]) * 16
-            return [cell([chunk[0] * 16 + (i & 15), y0 + (i >> 8), chunk[1] * 16 + ((i >> 4) & 15)], x, y)
+            return [cell([chunk[0] * 16 + (i & 15), y0 + (i >> 8), chunk[1] * 16 + ((i >> 4) & 15)], x, y, show=True)
                     for i, (x, y) in enumerate(zip(sa, sb)) if x != y]
     return [cell([chunk[0], chunk[1], field], a, b)]
 

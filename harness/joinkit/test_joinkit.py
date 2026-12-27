@@ -28,6 +28,16 @@ def vanilla_traces() -> list[str]:
     return sorted(p for p in glob.glob(os.path.join(TRACE_DIR, "*.jsonl")) if not os.path.islink(p))
 
 
+def vanilla_traces_or_skip(test: unittest.TestCase) -> list[str]:
+    """Skips only when the trace folder does not exist; a folder with no traces is a failure, so that a
+    broken capture never looks like a passed test."""
+    if not os.path.isdir(TRACE_DIR):
+        test.skipTest(f"no vanilla trace folder {TRACE_DIR}")
+    traces = vanilla_traces()
+    test.assertTrue(traces, f"{TRACE_DIR} has no trace files")
+    return traces
+
+
 class WireTest(unittest.TestCase):
     def test_varint_vectors(self):
         vectors = {0: "00", 1: "01", 127: "7f", 128: "8001", 255: "ff01", 25565: "ddc701",
@@ -383,9 +393,7 @@ class OnlineProxyTest(unittest.TestCase):
 
 class GoldenTraceTest(unittest.TestCase):
     def test_vanilla_traces_decode(self):
-        traces = vanilla_traces()
-        if not traces:
-            self.skipTest(f"no vanilla traces in {TRACE_DIR}")
+        traces = vanilla_traces_or_skip(self)
         for path in traces:
             with self.subTest(trace=os.path.basename(path)):
                 report = check_trace(path)
@@ -394,9 +402,7 @@ class GoldenTraceTest(unittest.TestCase):
                 self.assertGreater(report["chunks_received"], 0)
 
     def test_corrupt_chunk_is_detected(self):
-        traces = vanilla_traces()
-        if not traces:
-            self.skipTest(f"no vanilla traces in {TRACE_DIR}")
+        traces = vanilla_traces_or_skip(self)
         world = decoders.World()
         with open(traces[-1]) as handle:
             for line in handle:

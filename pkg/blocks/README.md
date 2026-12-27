@@ -2,16 +2,25 @@
 
 Block behaviour of the vanilla 26.4.1 server: `Level.setBlock` and its update flow, neighbour and shape updates, redstone, fluids, pistons, block events, block entity tickers for moving pistons, and the block side of the commands `/setblock` and `/fill`.
 
+## Ownership
+
+The redstone lead owns the redstone files: redstone.blood, diode.blood, signal.blood, switches.blood, observer.blood, pistons.blood, plates.blood, tripwire.blood, note.blood, rails.blood, rail_state.blood and their tests. The blocks lead owns the rest of the package, including the shared dispatch (behaviour.blood), Level.setBlock (updater.blood), the data tables, Host, fluids, plants and the other blocks.
+
 ## Public API
 
 - `Context.vanilla(dimension, seed)`: one context for each dimension. It owns the light engine (`cx.light`, see `pkg/light`).
 - Block changes: `cx.set(mut level, x, y, z, state, flags)`, `cx.set_block(..., flags, limit)`, `cx.destroy_block`, `cx.remove_block`. Use these instead of `world.Level.set_block` in game logic.
 - Commands: `cx.setblock_command`, `cx.fill_command`, `named_properties`.
-- Player actions: `cx.use_without_item`, `cx.gate_use` (needs the player facing), `cx.note_attack`, `cx.hook_placed`, `cx.ice_player_destroyed`.
-- Entity hooks: `cx.plate_entity_inside`, `cx.tripwire_entity_inside`, `cx.detector_rail_entity_inside`, `cx.farmland_fall_on`.
+- Player actions: `cx.use_without_item(mut level, state, x, y, z, Player { entity, facing, may_build, creative })` answers an `Interaction` (`Pass`, `Success`, `Consume`, `Fail`) for levers, buttons, repeaters, comparators, doors, trapdoors, fence gates, note blocks and moving pistons. Also `cx.note_attack`, `cx.hook_placed` and `cx.piston_placed` (setPlacedBy), and `cx.ice_player_destroyed`.
+- Placement: `cx.can_survive(level, state, x, y, z)` is BlockBehaviour.canSurvive for every block class.
+- Entity hooks: `cx.plate_entity_inside`, `cx.tripwire_entity_inside`, `cx.detector_rail_entity_inside`, `cx.farmland_fall_on`, `cx.dripleaf_entity_inside`, `cx.dripleaf_projectile_hit`, `cx.falling_landed` (Fallable.onLand).
 - Tick, in the order of `ServerLevel.tick`: `cx.run_block_ticks`, `cx.run_fluid_ticks`, then for each ticking chunk `cx.random_tick_chunk` (after the precipitation part), `cx.run_block_events`, then after the entities `cx.tick_block_entities(mut level, runs)`, then `cx.light.run(level)`.
+- Block entities without menus: signs (`cx.sign_placed`, `cx.sign_use`, `cx.sign_use_item`, `cx.sign_update` for the Sign Update packet), bells (`cx.bell_on_hit`), campfires (`cx.campfire_place_food`, `cx.campfire_extinguish`), jukeboxes (`cx.jukebox_insert`, `cx.jukebox_pop_out`), decorated pots (`cx.pot_insert`), chiseled bookshelves (`cx.bookshelf_add_book`, `cx.bookshelf_remove_book`), skulls, beds (`cx.bed_placed`). Block entity tickers run in vanilla Level.blockEntityTickers order (`cx.tick_block_entities`); a chunk loaded from disk registers its tickers with `cx.register_loaded_block_entities`.
+- Mob spawn block checks (`spawn_predicates.blood`, written by the worldgen lead; positions come through a block getter `block: (i32, i32, i32) -> u32`): `spawn_placement_of(type_id)` (SpawnPlacements type and heightmap), `cx.is_valid_spawn_on(type_id, state)` (BlockStateBase.isValidSpawn), `cx.is_burning_block`, `immune_block_tag`, `cx.is_block_dangerous`, `cx.is_valid_empty_spawn_block` (NaturalSpawner.isValidEmptySpawnBlock), `is_pathfindable_land`, `cx.spawn_position_ok` (SpawnPlacements.isSpawnPositionOk), `adjust_spawn_y`, `cx.creature_rule_blocks_ok` (block parts of the creature spawn rules; none for a rule it does not cover), `creature_rule_needs_light`, `cx.walk_target_block_value`, `walk_light_cost`, `spawn_box`, `entity_box`, `contains_any_liquid`, `spawn_obstruction_ok` (Mob.checkSpawnObstruction), `no_block_collision`.
+- Randomness: every draw uses `world.Level.rng` (vanilla Level.random); sound seeds come from `world.Level.sound_seeds` (Level.soundSeedGenerator).
+- Weather: `cx.tick_precipitation(mut level, x, top_y, z, raining, max_snow, ColumnClimate { cold_below, top, below })` is ServerLevel.tickPrecipitation for the MOTION_BLOCKING heightmap position of a column: ice on still water at an edge, snow layers, and cauldrons filling. The server gives the biome climate (Biome.coldEnoughToSnow below the heightmap position, Biome.getPrecipitationAt at both positions).
 - Level state that the server sets: `cx.sky_darken`, `cx.difficulty`, `cx.fire_spread_radius`, `cx.fast_lava`, `cx.water_source_conversion`, `cx.lava_source_conversion`.
-- Side effects that other packages own go through the service `Host` (drops, game events, entity queries, block event packets, piston entity movement). `Host.Quiet` does nothing.
+- Side effects that other packages own go through three services, one per owner: `EntityHost` (entities lead: drops, item entities, entity queries and spawns, game events), `GameplayHost` (gameplay lead: containers and comparator values, recipes, item components, tickers of block entities with menus, tree growth) and `WorldHost` (server lead: packets, weather, player positions, environment attributes, tree growth, sign click commands). Code in this package asks for all three with the bundle `needs { Host }`; `Host.Quiet` bundles the three do-nothing layers. Each service keeps a `.Quiet` layer, so a new op never breaks another owner's layer.
 
 ## Decisions
 
@@ -22,7 +31,8 @@ Block behaviour of the vanilla 26.4.1 server: `Level.setBlock` and its update fl
 
 ## Known gaps
 
-- Not ported yet: droppers, dispensers, hoppers, crafters, gravity blocks (falling block entities), brittle ice, nether portal blocks, sculk, and smaller blocks. Helpers are porting connection shapes (walls, fences, panes, stairs, chests) and vines, growing plants, dripleaf, dripstone, scaffolding, chorus, bamboo and coral.
-- Placement states (`getStateForPlacement`), `playerWillDestroy`, explosions, bone meal.
-- Weather: precipitation (snow and ice forming, cauldrons) is not ported.
-- The collision shape of a moving piston comes from its block entity in vanilla. Here it is empty.
+- Not ported yet: brittle ice, nether portal blocks, turtle eggs, sniffer eggs, frogspawn; block entities without menus: spawners, trial spawners, vaults, sculk sensors, catalysts and shriekers, beehives, conduits, end gateways, brushable blocks, creaking hearts, banners' patterns beyond survival. Redstone (droppers, dispensers, hoppers, crafters) belongs to the redstone lead.
+- A decorated pot does not unpack its loot table when it is removed.
+- Placement states (`getStateForPlacement`, owned by gameplay), `playerWillDestroy`, explosions, bone meal.
+- Shapes that depend on the position (offset blocks) and the collision shape of a moving piston (empty here).
+- A falling stalactite needs its damage per distance; the Host op has only `hurts`.

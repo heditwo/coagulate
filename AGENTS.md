@@ -23,6 +23,8 @@ Vanilla Minecraft Java Edition 26.4.1 is the specification. Coagulate must be id
 
 ## Workflow
 
+- Never sit idle. After a report, continue at once with the next open item in your area (docs/parity.md, docs/review.md, your own gap list). If an item is blocked on another lead, switch to another item and keep the blocked one on your list. You do not need the orchestrator's reply to continue.
+
 - Run `blood check` and `blood test <your package path>` after each change. Run `blood lint` and `python3 tools/check_architecture.py` before you finish. A change is ready when `tools/check.sh` passes.
 - Write property tests (`(seed: u64, mut t: std.Tape)` or `pkg/verify`) for every decoder. Decoders get untrusted input: a runtime trap stops the whole server, so never index, slice or do arithmetic on untrusted values without a bound check. Return typed failures instead.
 - Use known-good byte vectors from the research notes in tests.
