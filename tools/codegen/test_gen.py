@@ -109,5 +109,51 @@ class ConcurrentCacheTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(out_dir, "stamp-fake.sha256")))
 
 
+class GeneratedFilesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def script(self, body):
+        path = os.path.join(self.tmp.name, "extra.py")
+        with open(path, "w") as f:
+            f.write("import os, sys\nout = sys.argv[1]\n" + body)
+        return path
+
+    def test_files_are_added(self):
+        files = {"package.blood": "x"}
+        gen.add_generated_files(files, self.script("open(os.path.join(out, 'hotspot_math.blood'), 'w').write('m')\n"), self.tmp.name)
+        self.assertEqual(files, {"package.blood": "x", "hotspot_math.blood": "m"})
+
+    def test_missing_script_is_skipped(self):
+        files = {"package.blood": "x"}
+        gen.add_generated_files(files, os.path.join(self.tmp.name, "absent.py"), self.tmp.name)
+        self.assertEqual(files, {"package.blood": "x"})
+
+    def test_failures_fail(self):
+        from generator.common import GenError
+        with self.assertRaises(Exception):
+            gen.add_generated_files({}, self.script("sys.exit(3)\n"), self.tmp.name)
+        with self.assertRaises(GenError):
+            gen.add_generated_files({}, self.script(""), self.tmp.name)
+        with self.assertRaises(GenError):
+            gen.add_generated_files({"package.blood": "x"}, self.script("open(os.path.join(out, 'package.blood'), 'w').write('y')\n"), self.tmp.name)
+        with self.assertRaises(GenError):
+            gen.add_generated_files({}, self.script("open(os.path.join(out, 'notes.txt'), 'w').write('y')\n"), self.tmp.name)
+
+
+class CaptureCheckTest(unittest.TestCase):
+    def test_present_capture_without_records_fails(self):
+        from generator.common import GenError
+        from generator.model import check_registry_capture
+        with self.assertRaises(GenError):
+            check_registry_capture("empty.jsonl", 0, 0, 601)
+        with self.assertRaises(GenError):
+            check_registry_capture("partial.jsonl", 601, 600, 601)
+        check_registry_capture("complete.jsonl", 601, 601, 601)
+
+
 if __name__ == "__main__":
     unittest.main()

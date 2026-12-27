@@ -67,6 +67,32 @@ def write_tree(out_dir, files):
         shutil.rmtree(backup, ignore_errors=True)
 
 
+# Bit-exact HotSpot x86-64 Math functions, translated at build time from a pinned OpenJDK download
+# (owned by the worldgen lead). The translation is never committed: it exists only in pkg/vanilla.
+HOTSPOT_MATH = os.path.join(REPO, "tools", "oracles", "worldgen", "libm", "gen.py")
+
+
+def add_generated_files(files, script, cache):
+    """Runs a generator script that another area owns, with an empty staging folder as its only
+    argument, and adds the .blood files it writes there to the package. Its files are part of the
+    content hash and of the one-step replacement of pkg/vanilla. A failure of the script fails
+    gen.py; only a missing script (its branch is not merged yet) is skipped."""
+    if not os.path.isfile(script):
+        print("warning: %s is missing; pkg/vanilla has no files from it" % os.path.relpath(script, REPO), file=sys.stderr)
+        return
+    os.makedirs(os.path.join(cache, "tmp"), exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="vanilla-extra-", dir=os.path.join(cache, "tmp")) as staging:
+        subprocess.run([sys.executable, script, staging], check=True, cwd=REPO, env=dict(os.environ, MISE_QUIET="1"))
+        names = sorted(os.listdir(staging))
+        check(names, "%s wrote no files" % script)
+        for name in names:
+            path = os.path.join(staging, name)
+            check(name.endswith(".blood") and os.path.isfile(path), "%s wrote %s, not a .blood file" % (script, name))
+            check(name not in files, "%s wrote %s, which gen.py also writes" % (script, name))
+            with open(path, encoding="utf-8") as f:
+                files[name] = f.read()
+
+
 def source_files(root):
     return sorted(os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs if not f.endswith(".pyc"))
 
@@ -200,6 +226,7 @@ def main():
         if name.endswith(".blood"):
             with open(os.path.join(TEMPLATES, name), encoding="utf-8") as f:
                 files[name] = f.read()
+    add_generated_files(files, HOTSPOT_MATH, args.cache)
     digest = hashlib.sha256()
     for name in sorted(files):
         digest.update(name.encode() + b"\0" + files[name].encode() + b"\0")

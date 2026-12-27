@@ -11,6 +11,7 @@ step "architecture" python3 tools/check_architecture.py
 step "blood check" blood check
 step "blood test" blood test
 step "blood lint" blood lint
+step "blood build" blood build coagulate.main -o build/coagulate
 step "python tests (harness)" python3 -m unittest discover -s harness -t . -p 'test_*.py' -q
 step "python tests (codegen)" python3 -m unittest discover -s tools/codegen -p 'test_*.py' -q
 

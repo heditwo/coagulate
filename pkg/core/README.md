@@ -33,3 +33,7 @@ Shared primitives for all layers (L0). Pure code: no IO, no capabilities, no dep
 | `random.blood` | `LegacyRandom`: Java's LegacyRandomSource with vanilla's float/double units and gaussian |
 
 These are verified through pkg/entity's golden tests (physics traces against vanilla).
+
+## Java number text
+
+`java_number.blood`: `java_double(v)` and `java_float(v)` give Java's `Double.toString` and `Float.toString` (shortest digits, plain form for 1e-3 <= |v| < 1e7, else `d.dddE<exp>`). `java_fixed(v, digits)` gives `String.format("%.<digits>f", v)`. Vanilla uses these forms in messages, SNBT and codec error texts.

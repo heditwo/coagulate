@@ -1,14 +1,14 @@
 namespace protocol
 
 // Golden tests against packets captured from the vanilla 26.4.1 server by the harness proxy
-// (~/.cache/coagulate/traces, never in Git). The `coagulate` folder holds our own server's output
-// and is not ground truth, so it is skipped. Each known packet is decoded and encoded again; the
+// (~/.cache/coagulate/traces, never in Git). Only the vanilla folders are read: see
+// is_vanilla_trace_folder. Each known packet is decoded and encoded again; the
 // bytes must be identical. Without the cache the tests pass with nothing to check.
 
 @derive(Copy, Eq, Show)
 enum Outcome { Same, Unknown, Mismatch, Failed(DecodeError), EncodeFailed }
 
-fn roundtrip(state: str, serverbound: bool, payload: [u8]) -> Outcome {
+fn roundtrip(state: str, serverbound: bool, payload: [u8], s: component.Schemas) -> Outcome {
     let again: Result<Vec<u8>, DecodeError> = if state == "handshake" {
         try { (Handshake.from_payload(payload)?.payload() ?? []) }
     } else if state == "login" && serverbound {
@@ -20,15 +20,15 @@ fn roundtrip(state: str, serverbound: bool, payload: [u8]) -> Outcome {
     } else if state == "configuration" {
         try { (decode_configuration_clientbound(payload)?.payload() ?? []) }
     } else if state == "play" && serverbound {
-        try { (decode_play_serverbound(payload)?.payload() ?? []) }
+        try { (decode_play_serverbound_with(payload, s)?.payload_with(s) ?? []) }
     } else if state == "play" {
-        try { (decode_play_clientbound(payload)?.payload() ?? []) }
+        try { (decode_play_clientbound_with(payload, s)?.payload_with(s) ?? []) }
     } else {
         return .Unknown
     }
     match again {
         .Ok(bytes) => if bytes.is_empty() { .EncodeFailed } else if same(bytes, payload) { .Same } else { .Mismatch },
-        .Err(e) => if e == .UnknownPacket { .Unknown } else { .Failed(e) },
+        .Err(e) => .Failed(e),
     }
 }
 
@@ -44,19 +44,32 @@ fn field(line: [u8], key: str) -> Option<str> {
     try { .Some(std.json.Cursor.new(line).field(key)?.as_str()?) } catch { std.json.Bad { .. } => .None }
 }
 
+/// Hex text to bytes; `.None` for an odd length or a character that is not a hex digit, so a bad
+/// record never becomes an empty body.
+fn strict_hex(text: str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 { return .None }
+    let out = std.bytes.Bytes.new()
+    let n = try { out.push_hex_decoded(text)? } catch { std.Malformed { .. } => return .None }
+    if n * 2 != text.len() { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
 fn parse_line(line: [u8]) -> Option<Captured> {
     let state = try { std.json.Cursor.new(line).field("state")?.as_str()? } catch { std.json.Bad { .. } => return .None }
     let name = field(line, "name") ?? "?"
     if field(line, "hex") is .Some(full) {
         let dir = try { std.json.Cursor.new(line).field("dir")?.as_str()? } catch { std.json.Bad { .. } => return .None }
-        return .Some(Captured { name, state, serverbound: dir == "c2s", payload: hex(full) })
+        let .Some(payload) = strict_hex(full) else { return .None }
+        if payload.is_empty() { return .None }
+        return .Some(Captured { name, state, serverbound: dir == "c2s", payload })
     }
     let body = try { std.json.Cursor.new(line).field("body")?.as_str()? } catch { std.json.Bad { .. } => return .None }
     let direction = try { std.json.Cursor.new(line).field("direction")?.as_str()? } catch { std.json.Bad { .. } => return .None }
     let id = try { std.json.Cursor.new(line).field("id")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+    let .Some(body_bytes) = strict_hex(body) else { return .None }
     let w = Writer.new()
     w.var_int(id.to_i32())
-    w.bytes(hex(body))
+    w.bytes(body_bytes)
     .Some(Captured { name, state, serverbound: direction == "serverbound", payload: w.into_vec() })
 }
 
@@ -80,6 +93,13 @@ fn diff_trace_files(home: str, mut out: Vec<str>) needs { std.sys.Fs } {
     }
 }
 
+/// Only folders recorded from the vanilla server are ground truth. An allow-list, because the
+/// folder with our own server's output was named `coagula` before the project rename and
+/// `coagulate` after it.
+fn is_vanilla_trace_folder(name: str) -> bool {
+    name == "java-ref" || name == "java-ref-online" || name == "codegen"
+}
+
 fn trace_files() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<str> = []
     let .Some(home) = std.sys.Env.var("HOME") else { return out }
@@ -87,7 +107,7 @@ fn trace_files() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let root = std.path.join(home, ".cache/coagulate/traces")
     let dirs = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return out }
     for d in dirs {
-        if d.name == "coagulate" { continue }
+        if !is_vanilla_trace_folder(d.name) { continue }
         let sub = std.path.join(root, d.name)
         let files = try { std.sys.Fs.list(sub)? } catch { std.sys.IoError { .. } => [] }
         for f in files {
@@ -97,39 +117,126 @@ fn trace_files() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     out
 }
 
-fn read_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } => {
-            let _ = dbg("cannot read trace ${path}")
-            return []
-        },
+/// What one trace line is: a packet frame, a valid record without a packet (header, end,
+/// empty line), or a record that should be a frame but does not parse.
+enum TraceLine {
+    Frame(Captured),
+    Metadata,
+    Malformed,
+}
+
+fn is_valid_json(line: str) -> bool {
+    (try std.json.decode<std.json.Value>(line)).is_ok()
+}
+
+/// Frame lines can be megabytes of hex, so only short records get a full JSON parse; a frame
+/// must end with `}` and every field it uses must parse.
+fn classify_line(line: str) -> TraceLine {
+    let text = line.trim()
+    if text.is_empty() { return .Metadata }
+    if !text.ends_with("}") { return .Malformed }
+    let bytes = std.bytes.of_str(text)
+    let kind = field(bytes, "type")
+    let is_frame = match kind {
+        .Some(k) => k == "frame",
+        .None => field(bytes, "state").is_some(),
     }
-    text.lines()
+    if !is_frame { return if is_valid_json(text) { .Metadata } else { .Malformed } }
+    match parse_line(bytes) {
+        .Some(c) => .Frame(c),
+        .None => .Malformed,
+    }
+}
+
+/// All trace input: how many files there were, the ones that could not be read, the lines that
+/// should be frames but do not parse, and the frames.
+struct TraceScan {
+    files: u64,
+    unreadable: Vec<str>,
+    malformed: Vec<str>,
+    frames: Vec<Captured>,
+}
+
+fn TraceScan.new() -> TraceScan { TraceScan { files: 0, unreadable: [], malformed: [], frames: [] } }
+
+/// The frame count in an end record (`{"type":"end","frames":N}`), if the line is one.
+fn end_frames(line: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(line)
+    if !(field(bytes, "type") is .Some(k) && k == "end") { return .None }
+    try { .Some(std.json.Cursor.new(bytes).field("frames")?.as_u64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn TraceScan.add_lines(mut t: TraceScan, path: str, lines: [str]) {
+    let n: u64 = 0
+    let frames: u64 = 0
+    for line in lines {
+        n += 1
+        match classify_line(line) {
+            .Frame(c) => {
+                t.frames.push(c)
+                frames += 1
+            },
+            .Metadata => if end_frames(line) is .Some(want) {
+                if want != frames { t.malformed.push("${path}:${n}: end record says ${want} frames, the file has ${frames}") }
+            },
+            .Malformed => t.malformed.push("${path}:${n}"),
+        }
+    }
+}
+
+/// The trace cache is optional: with no trace files the tests have nothing to check. When files
+/// exist, every one must be readable and every frame record must parse.
+fn TraceScan.is_present(t: TraceScan) -> bool { t.files > 0 }
+
+fn TraceScan.is_clean(t: TraceScan) -> bool {
+    for u in t.unreadable { let _ = dbg("unreadable trace: ${u}") }
+    for m in t.malformed { let _ = dbg("malformed trace record: ${m}") }
+    t.unreadable.is_empty() && t.malformed.is_empty() && !t.frames.is_empty()
+}
+
+fn scan_traces() -> TraceScan needs { std.sys.Env, std.sys.Fs } {
+    let t = TraceScan.new()
+    for path in trace_files() {
+        t.files += 1
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                t.unreadable.push(path.clone())
+                continue
+            },
+        }
+        t.add_lines(path, text.lines())
+    }
+    t
 }
 
 test "captured vanilla packets re-encode to identical bytes" {
     provide { std.sys.Host } {
+        let s = component.Schemas.vanilla()
+        let scan = scan_traces()
+        if !scan.is_present() {
+            let _ = dbg("golden: no trace cache, nothing to check")
+            return
+        }
+        assert scan.is_clean()
         let checked: u64 = 0
         let unknown: u64 = 0
         let bad: Vec<str> = []
         let covered: Set<str> = Set.new()
-        for path in trace_files() {
-            for line in read_lines(path) {
-                let .Some(c) = parse_line(std.bytes.of_str(line)) else { continue }
-                match roundtrip(c.state, c.serverbound, c.payload) {
-                    .Same => {
-                        checked += 1
-                        let _ = covered.insert(c.name.clone())
-                    },
-                    .Unknown => unknown += 1,
-                    o => if bad.len() < 20 { bad.push("${c.state} ${c.name} ${o}") },
-                }
+        for c in scan.frames {
+            match roundtrip(c.state, c.serverbound, c.payload, s) {
+                .Same => {
+                    checked += 1
+                    let _ = covered.insert(c.name.clone())
+                },
+                .Unknown => unknown += 1,
+                o => if bad.len() < 20 { bad.push("${c.state} ${c.name} ${o}") },
             }
         }
         let _ = dbg("golden: ${checked} same, ${unknown} not modelled")
         for b in bad { let _ = dbg(b.clone()) }
         assert bad.is_empty()
-        if checked > 0 {
+        assert checked > 0
+        {
             for name in ["hello", "login_finished", "login_acknowledged", "client_information", "select_known_packs", "registry_data", "update_tags", "login", "player_position", "level_chunk_with_light", "player_info_update", "set_default_spawn_position", "game_event", "accept_teleportation", "player_loaded", "chunk_batch_received", "set_entity_data", "update_attributes", "container_set_content", "recipe_book_settings", "block_update", "level_event", "add_entity", "remove_entities", "set_entity_motion", "use_item_on", "player_action", "set_creative_mode_slot", "set_carried_item", "block_changed_ack", "section_blocks_update", "block_destruction", "player_info_remove", "punch", "swing_animation", "recipe_book_add", "update_recipes", "move_entity_pos", "rotate_head", "entity_position_sync", "set_equipment", "sound", "waypoint", "update_advancements", "commands"] {
                 if !covered.contains(name) { let _ = dbg("not covered: ${name}") }
                 assert covered.contains(name)
@@ -145,39 +252,113 @@ test "captured chunk sections decode and re-encode" {
         let blocks = ContainerFormat.block_states()
         let biome_count = (vanilla.Registry.by_name("worldgen/biome") ?? vanilla.Registry.BLOCK).len()
         let biomes = ContainerFormat.biomes_for(biome_count.to_u64())
+        let scan = scan_traces()
+        if !scan.is_present() { return }
+        assert scan.is_clean()
         let chunks: u64 = 0
         let bad: u64 = 0
-        for path in trace_files() {
-            for line in read_lines(path) {
-                let .Some(c) = parse_line(std.bytes.of_str(line)) else { continue }
-                if c.name != "level_chunk_with_light" { continue }
-                let res: Result<bool, DecodeError> = try {
-                    let .ChunkDataAndLight(p) = decode_play_clientbound(c.payload)? else { fail DecodeError.UnknownPacket }
-                    let s = decode_sections(p.data, OVERWORLD_SECTIONS, blocks, biomes)?
-                    same(encode_sections(s) ?? [], p.data)
-                }
-                chunks += 1
-                if !(res is .Ok(true)) {
-                    bad += 1
-                    let _ = dbg(res)
-                }
+        for c in scan.frames {
+            if c.name != "level_chunk_with_light" { continue }
+            let res: Result<bool, DecodeError> = try {
+                let .ChunkDataAndLight(p) = decode_play_clientbound(c.payload)? else { fail DecodeError.UnknownPacket }
+                let s = decode_sections(p.data, OVERWORLD_SECTIONS, blocks, biomes)?
+                same(encode_sections(s) ?? [], p.data)
+            }
+            chunks += 1
+            if !(res is .Ok(true)) {
+                bad += 1
+                let _ = dbg(res)
             }
         }
         let _ = dbg("chunks: ${chunks} checked, ${bad} bad")
         assert bad == 0
+        assert chunks > 0
     }
 }
 
 /// Every captured payload (packet id and body) of one packet, from all vanilla traces. Empty
 /// when the trace cache is absent. Use it in golden tests:
-/// `provide { std.sys.Host } { for p in captured("play", false, "boss_event") { ... } }`.
-fn captured(state: str, serverbound: bool, name: str) -> Vec<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+/// `let idx = capture_index()` once, then `for p in captured(idx, "play", false, "boss_event")`.
+/// All vanilla frames, read once per test. When trace files exist but some cannot be read or
+/// parsed, the calling test fails.
+fn capture_index() -> TraceScan needs { std.sys.Env, std.sys.Fs } {
+    let scan = scan_traces()
+    if scan.is_present() { assert scan.is_clean() }
+    scan
+}
+
+fn captured(idx: TraceScan, state: str, serverbound: bool, name: str) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
-    for path in trace_files() {
-        for line in read_lines(path) {
-            let .Some(c) = parse_line(std.bytes.of_str(line)) else { continue }
-            if c.state == state && c.serverbound == serverbound && c.name == name { out.push(c.payload) }
-        }
+    for c in idx.frames {
+        if c.state == state && c.serverbound == serverbound && c.name == name { out.push(c.payload.clone()) }
     }
     out
+}
+
+test "trace lines: frames, metadata and malformed records" {
+    let header = r#"{"type":"header","server":"java-ref","protocol":779}"#
+    let end = r#"{"type":"end","frames":1}"#
+    let good = r#"{"type":"frame","dir":"s2c","state":"play","name":"bundle_delimiter","hex":"00"}"#
+    let codegen = r#"{"state":"login","direction":"serverbound","id":0,"name":"minecraft:hello","body":"00"}"#
+    let truncated = r#"{"type":"frame","dir":"s2c","state":"pl"#
+    let no_hex = r#"{"type":"frame","dir":"s2c","state":"play","name":"x"}"#
+    assert classify_line(header) is .Metadata
+    assert classify_line(end) is .Metadata
+    assert classify_line("") is .Metadata
+    assert classify_line(good) is .Frame(_)
+    assert classify_line(codegen) is .Frame(_)
+    assert classify_line(truncated) is .Malformed
+    assert classify_line(no_hex) is .Malformed
+    let bad_body_hex = r#"{"type":"frame","dir":"s2c","state":"play","name":"bundle_delimiter","hex":"00zz"}"#
+    let odd_hex = r#"{"type":"frame","dir":"s2c","state":"play","name":"bundle_delimiter","hex":"000"}"#
+    let empty_hex = r#"{"type":"frame","dir":"s2c","state":"play","name":"bundle_delimiter","hex":""}"#
+    let bad_codegen_body = r#"{"state":"login","direction":"serverbound","id":3,"name":"minecraft:login_acknowledged","body":"x1"}"#
+    let good_codegen_empty = r#"{"state":"login","direction":"serverbound","id":3,"name":"minecraft:login_acknowledged","body":""}"#
+    assert classify_line(bad_body_hex) is .Malformed
+    assert classify_line(odd_hex) is .Malformed
+    assert classify_line(empty_hex) is .Malformed
+    assert classify_line(bad_codegen_body) is .Malformed
+    assert classify_line(good_codegen_empty) is .Frame(_)
+    assert strict_hex("0a0B") == .Some([10, 11])
+    assert strict_hex("0g").is_none()
+}
+
+test "trace scan: end record frame counts" {
+    let good = r#"{"type":"frame","dir":"s2c","state":"play","name":"bundle_delimiter","hex":"00"}"#
+    let right = TraceScan.new()
+    right.files = 1
+    right.add_lines("a.jsonl", [good.clone(), good.clone(), r#"{"type":"end","frames":2,"errors":[]}"#])
+    assert right.is_clean()
+    let wrong = TraceScan.new()
+    wrong.files = 1
+    wrong.add_lines("b.jsonl", [good.clone(), r#"{"type":"end","frames":3,"errors":[]}"#])
+    assert !wrong.is_clean()
+    assert wrong.malformed.len() == 1
+}
+
+test "trace scan: an empty capture is clean only when other captures have frames" {
+    let header = r#"{"type":"header","server":"java-ref","protocol":779}"#
+    let good = r#"{"type":"frame","dir":"s2c","state":"play","name":"bundle_delimiter","hex":"00"}"#
+    let only_meta = TraceScan.new()
+    only_meta.files = 1
+    only_meta.add_lines("empty.jsonl", [header.clone()])
+    assert only_meta.is_present()
+    assert !only_meta.is_clean()
+    let mixed = TraceScan.new()
+    mixed.files = 2
+    mixed.add_lines("empty.jsonl", [header.clone()])
+    mixed.add_lines("good.jsonl", [header.clone(), good.clone()])
+    assert mixed.is_clean()
+    let broken = TraceScan.new()
+    broken.files = 1
+    broken.add_lines("bad.jsonl", [header.clone(), good.clone(), r#"{"type":"frame","#])
+    assert !broken.is_clean()
+    assert broken.malformed.len() == 1
+    let unreadable = TraceScan.new()
+    unreadable.files = 1
+    unreadable.unreadable.push("gone.jsonl")
+    unreadable.add_lines("good.jsonl", [good.clone()])
+    assert !unreadable.is_clean()
+    let absent = TraceScan.new()
+    assert !absent.is_present()
 }

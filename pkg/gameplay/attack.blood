@@ -1,0 +1,289 @@
+// Player attacks: ServerGamePacketListenerImpl.handleAttack and Player.attack (attack strength,
+// critical hits, sprint knockback, sweep, enchantment damage and knockback, weapon durability,
+// post-attack enchantment effects). The entity code describes the target and applies the result
+// to entities that are not players; a target player of the game is hurt here.
+namespace gameplay
+
+/// The attacked entity as the entity code sees it.
+pub struct AttackTarget {
+    /// Id, type, position, name, living flag; `player` is set for a player of the game.
+    pub entity: SourceEntity
+    /// LivingEntity.getHealth before the attack (0 for other entities).
+    pub health: f32 = 0.0
+    /// The entity height (Entity.getY(0.5) for the damage particles).
+    pub height: f64 = 1.8
+    /// Entity.isAttackable and not skipAttackInteraction.
+    pub attackable: bool = true
+    /// An item entity, an experience orb, the player itself or an arrow that cannot be attacked:
+    /// vanilla disconnects the player.
+    pub invalid: bool = false
+    /// The living entities in the target box inflated by (1, 0.25, 1) for a sweep, without the
+    /// player and the target. The entity code leaves out marker armor stands and allies.
+    pub nearby: Vec<SourceEntity> = []
+}
+
+/// A hit that the entity code applies to an entity that is not a player of the game:
+/// hurtServer(source, damage), and when it was hurt, knockback(power, dir_x, dir_z) for a living
+/// entity or push(-dir_x * power... ) as Player.causeExtraKnockback. Report back with
+/// attack_finish.
+pub struct AttackHit {
+    pub target: i32
+    pub source: DamageSource
+    pub damage: f32
+    /// Knockback power and direction (Mth.sin(yaw), -Mth.cos(yaw)); 0 power for none.
+    pub knockback: f32
+    pub dir_x: f64
+    pub dir_z: f64
+}
+
+/// The state of an attack between attack_start and attack_finish.
+pub struct AttackPlan {
+    pub player: u64
+    pub target: AttackTarget
+    pub hit: AttackHit
+    pub base_damage: f32
+    pub magic_boost: f32
+    pub strength_scale: f32
+    pub full_strength: bool
+    pub critical: bool
+    pub sweep: bool
+    pub knockback_attack: bool
+}
+
+/// What the attack did after the target hurt.
+pub struct AttackOutcome {
+    /// Sweep hits for nearby entities that are not players (vanilla knocks them back with 0.4
+    /// when hurt, then runs their post-attack effects with post_attack_on_entity).
+    pub sweep_hits: Vec<AttackHit>
+    /// Post-attack enchantment effects for entities that are not players.
+    pub effects: Vec<TargetEffect>
+}
+
+/// Player.getCurrentItemAttackStrengthDelay.
+pub fn PlayerState.attack_strength_delay(p: PlayerState) -> f32 {
+    (1.0 / p.attribute("minecraft:attack_speed") * 20.0).to_f32()
+}
+
+/// Player.getAttackStrengthScale.
+pub fn PlayerState.attack_strength_scale(p: PlayerState, a: f32) -> f32 {
+    std.f32.clamp((p.combat.attack_strength_ticker.to_f32() + a) / p.attack_strength_delay(), 0.0, 1.0)
+}
+
+/// Player.cannotAttackWithItem: the minimum_attack_charge component.
+pub fn Game.cannot_attack_with(g: Game, p: PlayerState, st: component.Stack, tolerance: i32) -> bool {
+    let .Some(d) = g.items.component_by_name("minecraft:minimum_attack_charge") else { return false }
+    let .Some(v) = g.items.get(st, d.id) else { return false }
+    let required = (v.as_f64() ?? 0.0).to_f32()
+    let optimistic = (p.combat.attack_strength_ticker + tolerance).to_f32() / p.attack_strength_delay()
+    required > 0.0 && optimistic < required
+}
+
+/// ItemStack.getDamageSource: the damage_type component, else player_attack.
+pub fn Game.attack_source(g: Game, p: PlayerState, weapon: component.Stack) -> DamageSource {
+    let kind: str = if g.items.component_by_name("minecraft:damage_type") is .Some(d) {
+        if g.items.get(weapon, d.id) is .Some(v) { (v.as_str() ?? "minecraft:player_attack").to_owned() } else { "minecraft:player_attack" }
+    } else { "minecraft:player_attack" }
+    entity_damage(kind, p.as_source())
+}
+
+/// The loot facts of an attack target.
+priv fn Game.target_info(g: Game, t: SourceEntity) -> loot.EntityInfo { source_loot_entity(g, t) }
+
+/// EnchantmentHelper.modifyDamage with the player's weapon (ServerPlayer.getEnchantedDamage).
+pub fn Game.enchanted_damage(mut g: Game, p: PlayerState, target: SourceEntity, damage: f32, src: DamageSource) -> f32 {
+    let weapon = p.inventory.selected_stack()
+    g.item_damage_value(weapon, "minecraft:damage", g.target_info(target), src, damage)
+}
+
+/// LivingEntity.getKnockback: attack_knockback and the knockback enchantments, halved.
+pub fn Game.attack_knockback(mut g: Game, p: PlayerState, target: SourceEntity, src: DamageSource) -> f32 {
+    let base = p.attribute("minecraft:attack_knockback").to_f32()
+    let weapon = p.inventory.selected_stack()
+    g.item_damage_value(weapon, "minecraft:knockback", g.target_info(target), src, base) / 2.0
+}
+
+priv fn Game.server_side_sound(mut g: Game, mut level: world.Level, p: PlayerState, name: str) {
+    if sound_id_of(name) is .Some(sid) { g.sound_at_player(mut level, p, sid, 1.0, 1.0, 0) }
+}
+
+/// handleAttack and the first half of Player.attack, up to the hurt of the target. Answers
+/// .None when nothing is hit. A target player of the game is hurt and finished here: the
+/// result then has `finished` set.
+pub fn Game.attack_start(mut g: Game, mut level: world.Level, player: u64, target: AttackTarget) -> Option<AttackPlan> {
+    let .Some(found) = g.take_player(player) else { return .None }
+    let p = found
+    let plan = g.plan_attack(mut level, mut p, target.clone())
+    g.put_player(p)
+    plan
+}
+
+priv fn Game.plan_attack(mut g: Game, mut level: world.Level, mut p: PlayerState, move target: AttackTarget) -> Option<AttackPlan> {
+    if p.is_spectator() { return .None }
+    if target.invalid {
+        p.kick_requested = true
+        return .None
+    }
+    let weapon = p.inventory.selected_stack()
+    if g.cannot_attack_with(p, weapon, 5) { return .None }
+    if !target.attackable { return .None }
+    let base = p.attribute("minecraft:attack_damage").to_f32()
+    let src = g.attack_source(p, weapon)
+    let scale = p.attack_strength_scale(0.5)
+    let magic = scale * (g.enchanted_damage(p, target.entity, base, src) - base)
+    base *= 0.2 + scale * scale * 0.8
+    p.combat.attack_strength_ticker = 0
+    if !(base > 0.0 || magic > 0.0) { return .None }
+    let full = scale > 0.9
+    let knockback_attack = p.combat.sprinting && full
+    if knockback_attack { g.server_side_sound(mut level, p, "minecraft:entity.player.attack.knockback") }
+    let critical = full && p.combat.fall_distance > 0.0 && !p.on_ground && !p.combat.on_climbable && !p.combat.in_water
+        && !p.has_effect("minecraft:blindness") && !p.combat.passenger && target.entity.living && !p.combat.sprinting
+    if critical { base *= 1.5 }
+    let total = base + magic
+    let sweep = false
+    if full && !critical && !knockback_attack && p.on_ground {
+        let speed_sq = p.combat.known_motion_x * p.combat.known_motion_x + p.combat.known_motion_z * p.combat.known_motion_z
+        let max_speed = (p.attribute("minecraft:movement_speed").to_f32() * 2.5).to_f64()
+        if speed_sq < max_speed * max_speed { sweep = item_is(weapon, "minecraft:swords") }
+    }
+    let rad = (p.yaw * (std.f32.PI / 180.0)).to_f64()
+    let hit = AttackHit {
+        target: target.entity.id, source: src.clone(), damage: total,
+        knockback: g.attack_knockback(p, target.entity, src) + (if knockback_attack { 0.5 } else { 0.0 }),
+        dir_x: core.mth_sin(rad).to_f64(), dir_z: -core.mth_cos(rad).to_f64(),
+    }
+    .Some(AttackPlan { player: p.id, target, hit, base_damage: base, magic_boost: magic, strength_scale: scale, full_strength: full, critical, sweep, knockback_attack })
+}
+
+/// Player.attack on a target: the whole attack when the target is a player of the game, else
+/// the plan for the entity code (hurt the target with plan.hit, then call attack_finish).
+pub fn Game.attack(mut g: Game, mut level: world.Level, player: u64, target: AttackTarget) -> Option<AttackPlan> {
+    let .Some(plan) = g.attack_start(mut level, player, target) else { return .None }
+    let .Some(victim) = plan.target.entity.player else { return .Some(plan) }
+    let .Some(found) = g.take_player(victim) else { return .Some(plan) }
+    let v = found
+    let old = (v.combat.motion_x, v.combat.motion_y, v.combat.motion_z)
+    let hurt = g.hurt_player(mut level, mut v, plan.hit.source, plan.hit.damage)
+    if hurt {
+        if plan.hit.knockback > 0.0 { g.knockback(mut v, plan.hit.knockback.to_f64(), plan.hit.dir_x, plan.hit.dir_z) }
+        // Player.causeExtraKnockback: the victim's client gets the motion now, and the server
+        // keeps the old motion.
+        if v.combat.sync_velocity {
+            v.combat.sync_velocity = false
+            g.emit(.PlayerMotion { player: v.id, x: v.combat.motion_x, y: v.combat.motion_y, z: v.combat.motion_z })
+            v.combat.motion_x = old.0
+            v.combat.motion_y = old.1
+            v.combat.motion_z = old.2
+        }
+    }
+    let after = v.health
+    g.flush_living(mut v)
+    g.put_player(v)
+    let _ = g.attack_finish(mut level, plan, hurt, after)
+    .None
+}
+
+/// The second half of Player.attack after the target hurt: knockback side effects on the
+/// attacker, sweep, sounds, particles, weapon durability, post-attack effects and exhaustion.
+pub fn Game.attack_finish(mut g: Game, mut level: world.Level, plan: AttackPlan, was_hurt: bool, target_health_after: f32) -> AttackOutcome {
+    let out = AttackOutcome { sweep_hits: [], effects: [] }
+    let .Some(found) = g.take_player(plan.player) else { return out }
+    let p = found
+    if !was_hurt {
+        g.server_side_sound(mut level, p, "minecraft:entity.player.attack.nodamage")
+        g.put_player(p)
+        return out
+    }
+    if plan.hit.knockback > 0.0 {
+        p.combat.motion_x *= 0.6
+        p.combat.motion_z *= 0.6
+        p.combat.sprinting = false
+    }
+    if plan.sweep { g.sweep_attack(mut level, mut p, plan, mut out) }
+    if plan.critical {
+        g.server_side_sound(mut level, p, "minecraft:entity.player.attack.crit")
+        g.emit(.Animate { player: p.id, entity: plan.target.entity.id, action: 1 })
+    }
+    if !plan.critical && !plan.sweep {
+        g.server_side_sound(mut level, p, if plan.full_strength { "minecraft:entity.player.attack.strong" } else { "minecraft:entity.player.attack.weak" })
+    }
+    if plan.magic_boost > 0.0 { g.emit(.Animate { player: p.id, entity: plan.target.entity.id, action: 2 }) }
+    // LivingEntity.setLastHurtMob: only a living target counts.
+    p.combat.last_hurt_mob = if plan.target.entity.living { .Some(plan.target.entity.clone()) } else { .None }
+    p.combat.last_hurt_mob_timestamp = p.combat.tick_count
+    let weapon = p.inventory.selected_stack()
+    let item_hurt_enemy = plan.target.entity.living && component.weapon_of(g.items, weapon).is_some()
+    g.post_attack_effects(mut level, mut p, plan.target.entity, plan.target.entity.player.is_some(), plan.hit.source, .Some(weapon.clone()), mut out.effects)
+    if !weapon.is_empty() && plan.target.entity.living && item_hurt_enemy {
+        if component.weapon_of(g.items, weapon) is .Some(w) { g.hurt_and_break_slot(mut level, mut p, .MainHand, w.item_damage_per_attack) }
+    }
+    if plan.target.entity.living {
+        let actual = plan.target.health - target_health_after
+        if actual > 2.0 {
+            let t = plan.target.entity
+            g.emit(.Particles { particle: "minecraft:damage_indicator", x: t.x, y: t.y + plan.target.height * 0.5, z: t.z, count: (actual.to_f64() * 0.5).to_i32(), dx: 0.1, dy: 0.0, dz: 0.1, speed: 0.2 })
+        }
+    }
+    p.cause_food_exhaustion(0.1)
+    g.flush_living(mut p)
+    g.put_player(p)
+    out
+}
+
+/// Player.doSweepAttack.
+priv fn Game.sweep_attack(mut g: Game, mut level: world.Level, mut p: PlayerState, plan: AttackPlan, mut out: AttackOutcome) {
+    g.server_side_sound(mut level, p, "minecraft:entity.player.attack.sweep")
+    let sweep_damage = 1.0 + p.attribute("minecraft:sweeping_damage_ratio").to_f32() * plan.base_damage
+    for n in plan.target.nearby {
+        if n.player == .Some(p.id) || n.id == plan.target.entity.id { continue }
+        let dx = n.x - p.x
+        let dy = n.y - p.y
+        let dz = n.z - p.z
+        if dx * dx + dy * dy + dz * dz >= 9.0 { continue }
+        let damage = g.enchanted_damage(p, n, sweep_damage, plan.hit.source) * plan.strength_scale
+        let hit = AttackHit { target: n.id, source: plan.hit.source.clone(), damage, knockback: 0.4, dir_x: plan.hit.dir_x, dir_z: plan.hit.dir_z }
+        if n.player is .Some(other) {
+            if g.take_player(other) is .Some(found) {
+                let v = found
+                if g.hurt_player(mut level, mut v, hit.source, damage) {
+                    g.knockback(mut v, 0.4, hit.dir_x, hit.dir_z)
+                    g.post_attack_effects(mut level, mut v, n, true, hit.source, .Some(p.inventory.selected_stack()), mut out.effects)
+                }
+                g.flush_living(mut v)
+                g.put_player(v)
+                continue
+            }
+        }
+        out.sweep_hits.push(hit)
+    }
+    let rad = (p.yaw * (std.f32.PI / 180.0)).to_f64()
+    let dx = -core.mth_sin(rad).to_f64()
+    let dz = core.mth_cos(rad).to_f64()
+    g.emit(.Particles { particle: "minecraft:sweep_attack", x: p.x + dx, y: p.y + 0.9, z: p.z + dz, count: 0, dx, dy: 0.0, dz, speed: 0.0 })
+}
+
+/// EnchantmentHelper.doPostAttackEffects for a sweep victim that is not a player, after the
+/// entity code hurt it.
+pub fn Game.post_attack_on_entity(mut g: Game, mut level: world.Level, player: u64, victim: SourceEntity, src: DamageSource) -> Vec<TargetEffect> {
+    let out: Vec<TargetEffect> = []
+    let .Some(found) = g.take_player(player) else { return out }
+    let p = found
+    g.post_attack_effects(mut level, mut p, victim, false, src, .Some(p.inventory.selected_stack()), mut out)
+    g.flush_living(mut p)
+    g.put_player(p)
+    out
+}
+
+/// EnchantmentHelper.doPostAttackEffects when a mob hits a player (thorns on the player's armor
+/// and the mob weapon's effects): call it after Game.hurt succeeded.
+pub fn Game.post_attack_on_player(mut g: Game, mut level: world.Level, player: u64, src: DamageSource) -> Vec<TargetEffect> {
+    let out: Vec<TargetEffect> = []
+    let .Some(found) = g.take_player(player) else { return out }
+    let p = found
+    let me = p.as_source()
+    let weapon: Option<component.Stack> = if src.causing is .Some(c) { if c.living { .Some(c.weapon.clone()) } else { .None } } else { .None }
+    g.post_attack_effects(mut level, mut p, me, true, src, weapon, mut out)
+    g.flush_living(mut p)
+    g.put_player(p)
+    out
+}

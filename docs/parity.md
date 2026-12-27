@@ -15,8 +15,8 @@ The orchestrator keeps this file. Status: `missing`, `partial`, `verified` (chec
 | World generation: overworld noise, biomes, carvers, features, structures (seed-exact) | worldgen | missing (flat only) |
 | Nether, End, portals, dimension travel | worldgen, gameplay | missing |
 | Lighting engine (sky and block light, saved light) | blocks | missing |
-| Block behaviour: block updates, shapes, scheduled and random ticks, fluids, gravity, plants, fire | blocks | missing |
-| Redstone and all redstone components | blocks | missing |
+| Block behaviour: block updates, shapes, scheduled and random ticks, fluids, gravity, plants, fire | blocks | partial (water and lava spreading match vanilla tick by tick in lab scenarios) |
+| Redstone and all redstone components | redstone | partial (wire, torches, lamps, repeaters, levers and pistons match vanilla tick by tick in lab scenarios) |
 | Chunk system: loading, ticking, saving, forced chunks, view and simulation distance | server | partial |
 | Anvil storage, `level.dat`, player data, stats, advancements files | nbt/anvil, server | partial |
 | Players: movement validation, multiplayer visibility, tab list, skins | server, entities | partial |

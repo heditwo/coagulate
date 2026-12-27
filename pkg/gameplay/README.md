@@ -36,9 +36,9 @@ Dependencies: `component` (stacks and data components), `item` (stack rules), `w
 | Food tick, natural regeneration, set_health, experience and set_experience | done |
 | Use item: books (open_book), equippable swap, eating and drinking | done; bows, crossbows, tridents and the other item uses missing |
 | Loot tables and predicates | done: block drops through pkg/loot (loot_glue.blood) |
-| Block placement | done for every block class, unit tests; block updates through pkg/blocks still missing |
+| Block placement | done for every block class, unit tests; block changes go through pkg/blocks (neighbour and shape updates) |
 | Special crafting recipes, furnaces, brewing, anvils, enchanting, other menus | missing |
-| Combat, damage, effects, death and respawn | missing (damage formulas started in combat_rules.blood) |
+| Combat, damage, effects, death and respawn | done, unit tests (combat_tests.blood); no vanilla comparison yet. Model: effect_list.blood (EffectList, also for mobs), effects.blood, damage.blood, enchant_effects.blood, equipment.blood, consume_effects.blood, death.blood, attack.blood, living.blood |
 | Signs, books editing, villager trading, attack | missing |
 | Server integration | done: server/game/gameplay.blood routes the packets and sends the events; item entities from drops wait for the entities lead |
 | Arm swings (LivingEntity.swing, SwingState) for use and punch | done |

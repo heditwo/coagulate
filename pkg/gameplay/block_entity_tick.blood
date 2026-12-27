@@ -1,0 +1,207 @@
+// The state of block entities that tick or feed menu data (furnaces, brewing stands, beacons,
+// crafters, lecterns), its saved form, and the block entity phase of the tick.
+//
+// Tick order: vanilla ticks block entities in the order they joined the level's ticker list. Coagulate
+// ticks them chunk by chunk in the level's chunk order, and in each chunk in the order of its block
+// entity map. Within one tick each block entity ticks once.
+namespace gameplay
+
+pub enum Machine {
+    Furnace(FurnaceState)
+    Brewing(BrewingState)
+    Beacon(BeaconState)
+    Crafter(CrafterState)
+    Lectern(LecternState)
+}
+
+/// One loaded block entity state. `dirty` means BlockEntity.setChanged: the saved form must be
+/// written to the level.
+pub struct MachineEntry {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub kind: str
+    pub state: Machine
+    pub dirty: bool = false
+}
+
+priv fn machine_of(kind: str, data: nbt.Compound, s: component.Schemas) -> Option<Machine> {
+    if kind == "minecraft:furnace" || kind == "minecraft:blast_furnace" || kind == "minecraft:smoker" { return .Some(.Furnace(load_furnace(data))) }
+    if kind == "minecraft:brewing_stand" { return .Some(.Brewing(load_brewing(data, s))) }
+    if kind == "minecraft:beacon" { return .Some(.Beacon(load_beacon(data))) }
+    if kind == "minecraft:crafter" { return .Some(.Crafter(load_crafter(data))) }
+    if kind == "minecraft:lectern" { return .Some(.Lectern(load_lectern(data, s))) }
+    .None
+}
+
+/// The data slot values that a machine gives its menu.
+pub fn machine_data(e: MachineEntry) -> Vec<i32> {
+    match e.state {
+        .Furnace(f) => [f.lit_remaining, f.lit_total, f.cook_spent, f.cook_total],
+        .Brewing(b) => [b.brew_time, b.fuel, b.total_brew_time, b.total_fuel],
+        .Beacon(b) => [b.levels, encode_effect(b.primary), encode_effect(b.secondary)],
+        .Crafter(c) => crafter_data(c),
+        .Lectern(l) => [l.page],
+    }
+}
+
+/// Loads the state of the block entity at a position when it is not loaded yet.
+pub fn Game.load_machine(mut g: Game, mut level: world.Level, x: i32, y: i32, z: i32) {
+    let key = block_key(x, y, z)
+    if g.machines.contains(key) { return }
+    let .Some(be) = level.block_entity(x, y, z) else { return }
+    let .Some(state) = machine_of(be.kind, be.data, g.items) else { return }
+    g.machines.insert(key, MachineEntry { x, y, z, kind: be.kind.clone(), state })
+}
+
+pub fn Game.take_machine(mut g: Game, key: i64) -> Option<MachineEntry> { g.machines.remove(key) }
+
+pub fn Game.put_machine(mut g: Game, key: i64, move e: MachineEntry) { g.machines.insert(key, e) }
+
+pub fn Game.mark_machine(mut g: Game, key: i64) {
+    let .Some(found) = g.machines.remove(key) else { return }
+    let e = found
+    e.dirty = true
+    g.machines.insert(key, e)
+}
+
+/// Writes the changed machine states into their block entities.
+pub fn Game.save_machines(mut g: Game, mut level: world.Level) {
+    let keys: Vec<i64> = g.machines.keys()
+    for key in keys {
+        let .Some(found) = g.machines.remove(key) else { continue }
+        let e = found
+        if e.dirty {
+            if level.block_entity(e.x, e.y, e.z) is .Some(be) {
+                let b = be
+                if b.kind == e.kind {
+                    save_machine(g.items, e, mut b.data)
+                    level.put_block_entity(e.x, e.y, e.z, b)
+                }
+            }
+            e.dirty = false
+        }
+        g.machines.insert(key, e)
+    }
+}
+
+priv fn save_machine(s: component.Schemas, e: MachineEntry, mut data: nbt.Compound) {
+    match e.state {
+        .Furnace(f) => save_furnace(f, mut data),
+        .Brewing(b) => save_brewing(b, mut data),
+        .Beacon(b) => save_beacon(b, mut data),
+        .Crafter(c) => save_crafter(c, mut data),
+        .Lectern(l) => save_lectern(s, l, mut data),
+    }
+}
+
+priv fn ticks(kind: str) -> bool {
+    kind == "minecraft:furnace" || kind == "minecraft:blast_furnace" || kind == "minecraft:smoker"
+        || kind == "minecraft:brewing_stand" || kind == "minecraft:beacon"
+}
+
+/// The block entity phase of the level tick for gameplay block entities: furnaces, brewing stands
+/// and beacons tick, then changed containers and states go back to the block entities.
+pub fn Game.tick_block_entities(mut g: Game, mut cx: blocks.Context, mut level: world.Level) needs { blocks.Host } {
+    g.game_time = level.game_time
+    g.apply_block_actions(mut cx, mut level)
+    g.check_menu_blocks(mut level)
+    let found: Vec<(i32, i32, i32, str)> = []
+    for ck in level.keys() {
+        let .Some(chunk) = level.chunks.get_view(ck) else { continue }
+        let chunk_x = chunk.x
+        let chunk_z = chunk.z
+        chunk.block_entities.for_each { k, be =>
+            if ticks(be.kind) {
+                let (x, y, z) = world.block_entity_pos(chunk_x, chunk_z, k)
+                found.push((x, y, z, be.kind.clone()))
+            }
+        }
+    }
+    // A state whose block entity is gone or changed type is dropped.
+    let keys: Vec<i64> = g.machines.keys()
+    for key in keys {
+        let .Some(e) = g.machines.get_view(key) else { continue }
+        let (x, y, z) = (e.x, e.y, e.z)
+        let kind = e.kind.clone()
+        let alive = if level.block_entity(x, y, z) is .Some(be) { be.kind == kind } else { false }
+        if !alive { let _ = g.machines.remove(key) }
+    }
+    for (x, y, z, kind) in found {
+        g.load_machine(mut level, x, y, z)
+        let key = block_key(x, y, z)
+        let .Some(entry) = g.take_machine(key) else { continue }
+        let e = entry
+        let (next, changed) = match e.state {
+            .Furnace(f) => {
+                let st = f.clone()
+                let c = g.tick_furnace(mut cx, mut level, x, y, z, kind, mut st)
+                (Machine.Furnace(st), c)
+            },
+            .Brewing(b) => {
+                let st = b.clone()
+                let c = g.tick_brewing(mut cx, mut level, x, y, z, mut st)
+                (Machine.Brewing(st), c)
+            },
+            .Beacon(b) => {
+                let st = b.clone()
+                let c = g.tick_beacon(mut level, x, y, z, mut st)
+                (Machine.Beacon(st), c)
+            },
+            _ => (e.state.clone(), false),
+        }
+        e.state = next
+        if changed { e.dirty = true }
+        g.put_machine(key, e)
+    }
+    g.save_block_containers(mut level)
+}
+
+/// BaseContainerBlockEntity.getLootContext: block state, block entity and the block center.
+pub fn Game.machine_context(g: Game, mut level: world.Level, x: i32, y: i32, z: i32) -> loot.Context {
+    let state = level.block_at(x, y, z)
+    let be: Option<loot.BlockEntityInfo> = match level.block_entity(x, y, z) {
+        .Some(b) => .Some(block_entity_info(b)),
+        .None => .None,
+    }
+    loot.Context {
+        origin: .Some(loot.Pos3 { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5 }),
+        block_state: .Some(state),
+        block_entity: be,
+        random: loot.Random.of_legacy(g.random),
+    }
+}
+
+/// ResolvableInt.getFromItem: a field of a component in codec form, else the default.
+pub fn Game.resolve_int(g: Game, st: component.Stack, kind: u32, field: str, default: i32, mut ctx: loot.Context) -> i32 {
+    let .Some(t) = g.items.get(st, kind) else { return default }
+    let .Some(c) = t.as_compound() else { return default }
+    let .Some(v) = c.get(field) else { return default }
+    loot.context_int(g.items, v, default, mut ctx)
+}
+
+pub fn Game.resolve_float(g: Game, st: component.Stack, kind: u32, field: str, default: f32, mut ctx: loot.Context) -> f32 {
+    let .Some(t) = g.items.get(st, kind) else { return default }
+    let .Some(c) = t.as_compound() else { return default }
+    let .Some(v) = c.get(field) else { return default }
+    loot.context_float(g.items, v, default, mut ctx)
+}
+
+/// Item.getCraftingRemainder as a stack.
+pub fn remainder_of(item_id_: u32) -> Option<component.Stack> {
+    let (id, count) = vanilla.item.crafting_remainder(item_id_)?
+    .Some(component.Stack.of(id, count.to_i32()))
+}
+
+/// Containers.dropItemStack at a block position.
+pub fn Game.container_drop(mut g: Game, x: i32, y: i32, z: i32, move st: component.Stack) {
+    if st.is_empty() { return }
+    g.emit(.ContainerDrop { x: x.to_f64(), y: y.to_f64(), z: z.to_f64(), stack: st })
+}
+
+pub fn get_int_or(c: nbt.Compound, key: str, default: i32) -> i32 { (c.get_i64(key) ?? default.to_i64()).to_i32() }
+
+pub fn get_float_or(c: nbt.Compound, key: str, default: f32) -> f32 {
+    let .Some(t) = c.get(key) else { return default }
+    (t.as_f64() ?? default.to_f64()).to_f32()
+}

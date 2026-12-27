@@ -35,6 +35,7 @@ python3 tools/codegen/gen.py
 
 - If the data generator output is missing, `gen.py` runs `tools/vanilla/datagen.sh` first (on the x570 through `x570-run`, see below). This downloads the server jar and needs Java 25 from `mise.toml`. Use `--no-datagen` to stop with an error instead.
 - The run takes approximately 0.3 seconds. The output is deterministic: the same input gives the same files. The last line shows a SHA-256 of all files. `pkg/vanilla/README.md` also records it.
+- Files from other areas' generators: `gen.py` runs `tools/oracles/worldgen/libm/gen.py` (the worldgen lead's translation of the HotSpot x86-64 `Math` functions from a pinned OpenJDK download) with an empty staging folder as its only argument. It adds the `.blood` files that the script writes there to `pkg/vanilla/`, before the content hash and the one-step replacement. The script must write only flat `.blood` files with names that `gen.py` does not use, and exit with a non-zero status on failure, which fails `gen.py`. If the script file does not exist (its branch is not merged yet), `gen.py` prints a warning and continues. The translated code is never committed.
 - `gen.py` writes into a temporary folder and then replaces `pkg/vanilla/` in one step. Files that do not change keep their time stamps.
 
 Options:
@@ -122,7 +123,7 @@ If `join-core-level4.jsonl` and `join-empty-level4.jsonl` exist, `gen.py` takes 
 - The child order of command nodes (`--commands-trace`). Brigadier keeps children in registration order. The report sorts them by name.
 - The key order of NBT compounds (`--registry-trace`). Each key order comes from the field order of a codec and from Java `HashMap` buckets.
 
-All values still come from the data generator output. Without captures, the generator uses the report child order and the Java `HashMap` bucket order with alphabetical ties. `pkg/vanilla/README.md` records the source of each order. Use `--no-commands-trace` and `--no-registry-trace` to switch this off.
+All values still come from the data generator output. Without captures, the generator uses the report child order and the Java `HashMap` bucket order with alphabetical ties. `pkg/vanilla/README.md` records the source of each order. Use `--no-commands-trace` and `--no-registry-trace` to switch this off. A capture that is present but has no records is an error, not a fallback: the Commands capture must hold a Commands packet, and the Registry Data capture must hold every synced entry with full NBT, equal to the generated NBT (601 of 601 today). The golden test `registry data and commands match the vanilla capture` also fails for a present capture that does not hold one Registry Data packet for each synced registry (34) and exactly one Commands packet; only an absent file skips it.
 
 ### Results (26.4.1)
 

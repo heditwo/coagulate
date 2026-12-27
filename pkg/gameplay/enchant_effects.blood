@@ -1,0 +1,477 @@
+// The enchantment effect engine: the effect components of the data-driven enchantments
+// (Enchantment.modifyDamageProtection, modifyDamage, modifyKnockback, modifyArmorEffectivness,
+// modifyDurabilityChange, isImmuneToDamage, doPostAttack, tick, mob experience) and
+// EnchantmentHelper's iteration over items and equipment. Conditions and level-based values
+// come from pkg/loot.
+namespace gameplay
+
+/// EquipmentSlot.VALUES: the order of EnchantmentHelper.runIterationOnEquipment.
+pub fn equipment_slots() -> Vec<EquipmentSlot> { [.MainHand, .OffHand, .Feet, .Legs, .Chest, .Head, .Body, .Saddle] }
+
+/// EquipmentSlot.getSerializedName.
+pub fn EquipmentSlot.name(e: EquipmentSlot) -> str {
+    match e {
+        .MainHand => "mainhand",
+        .OffHand => "offhand",
+        .Feet => "feet",
+        .Legs => "legs",
+        .Chest => "chest",
+        .Head => "head",
+        .Body => "body",
+        .Saddle => "saddle",
+    }
+}
+
+/// LivingEntity.getItemBySlot for a player.
+pub fn PlayerState.equipment(p: PlayerState, slot: EquipmentSlot) -> component.Stack {
+    if slot == .MainHand { p.inventory.selected_stack() } else { p.inventory.get(slot.inventory_slot()) }
+}
+
+/// EquipmentSlotGroup.test.
+pub fn slot_group_matches(group: str, slot: EquipmentSlot) -> bool {
+    let g = if group.starts_with("minecraft:") { group[10..].clone() } else { group.clone() }
+    if g == "any" { return true }
+    if g == "hand" { return slot == .MainHand || slot == .OffHand }
+    if g == "armor" { return slot.is_humanoid_armor() || slot == .Body }
+    g == slot.name()
+}
+
+/// One enchantment on a stack with its data.
+pub struct EnchantmentOn {
+    pub id: str
+    pub level: i32
+    pub data: nbt.Compound
+}
+
+/// The ENCHANTMENTS component of a stack with the data of each enchantment, in component order.
+pub fn enchantments_on(s: component.Schemas, st: component.Stack) -> Vec<EnchantmentOn> {
+    let out: Vec<EnchantmentOn> = []
+    if st.is_empty() { return out }
+    let .Some(view) = s.get(st, vanilla.id.data_component_type.ENCHANTMENTS) else { return out }
+    let t = view.to_owned()
+    let .Some(levels) = loot.enchantment_levels(t) else { return out }
+    for e in levels.entries() {
+        let level = (e.value.as_i64() ?? 0).to_i32()
+        if level <= 0 { continue }
+        let .Some(data) = loot.enchantment_data(e.key) else { continue }
+        let .Some(c) = data.as_compound() else { continue }
+        out.push(EnchantmentOn { id: e.key.clone(), level, data: c.to_owned() })
+    }
+    out
+}
+
+/// Enchantment.matchingSlot.
+pub fn enchantment_matches_slot(data: nbt.Compound, slot: EquipmentSlot) -> bool {
+    let .Some(groups) = data.get_list("slots") else { return false }
+    for grp in groups {
+        if slot_group_matches(grp.as_str() ?? "", slot) { return true }
+    }
+    false
+}
+
+/// Enchantment.getEffects: the list of one effect component.
+pub fn enchantment_effects(data: nbt.Compound, component_name: str) -> Vec<nbt.Tag> {
+    let out: Vec<nbt.Tag> = []
+    let .Some(effects) = data.get_compound("effects") else { return out }
+    let .Some(list) = effects.get_list(component_name) else { return out }
+    for x in list { out.push(x.clone()) }
+    out
+}
+
+/// EnchantmentHelper.has(stack, component): an enchantment on the stack has the effect component.
+pub fn has_enchantment_effect(s: component.Schemas, st: component.Stack, component_name: str) -> bool {
+    for e in enchantments_on(s, st) {
+        if e.data.get_compound("effects") is .Some(effects) {
+            if effects.contains(component_name) { return true }
+        }
+    }
+    false
+}
+
+/// The loot entity facts of a damage source entity.
+pub fn source_loot_entity(g: Game, e: SourceEntity) -> loot.EntityInfo {
+    if e.player is .Some(id) {
+        if g.players.get_view(id) is .Some(p) { return g.loot_entity(p) }
+    }
+    let equipment = Vec.filled(8, component.Stack.empty())
+    equipment[loot.EQUIP_MAINHAND] = e.main_hand.clone()
+    loot.EntityInfo { kind: e.kind.clone(), pos: loot.Pos3 { x: e.x, y: e.y, z: e.z }, living: e.living, equipment }
+}
+
+pub fn Game.damage_source_info(g: Game, src: DamageSource) -> loot.DamageSourceInfo {
+    let direct: Option<loot.EntityInfo> = if src.direct is .Some(e) { .Some(source_loot_entity(g, e)) } else { .None }
+    let causing: Option<loot.EntityInfo> = if src.causing is .Some(e) { .Some(source_loot_entity(g, e)) } else { .None }
+    loot.DamageSourceInfo { kind: src.kind.clone(), direct, source: causing }
+}
+
+/// Enchantment.damageContext: the victim, the enchantment level, the victim position and the damage source.
+pub fn Game.damage_context(g: Game, victim: loot.EntityInfo, src: DamageSource, level: i32) -> loot.Context {
+    let direct: Option<loot.EntityInfo> = if src.direct is .Some(e) { .Some(source_loot_entity(g, e)) } else { .None }
+    let causing: Option<loot.EntityInfo> = if src.causing is .Some(e) { .Some(source_loot_entity(g, e)) } else { .None }
+    loot.Context {
+        origin: .Some(victim.pos),
+        this_entity: .Some(victim.clone()),
+        attacking_entity: causing,
+        direct_attacking_entity: direct,
+        damage_source: .Some(g.damage_source_info(src)),
+        enchantment_level: .Some(level),
+        random: loot.Random.of_legacy(g.random),
+    }
+}
+
+/// Enchantment.itemContext: the tool and the enchantment level.
+pub fn Game.item_context(g: Game, st: component.Stack, level: i32) -> loot.Context {
+    loot.Context { tool: .Some(st.clone()), enchantment_level: .Some(level), random: loot.Random.of_legacy(g.random) }
+}
+
+/// Enchantment.entityContext: the entity, the enchantment level and the entity position.
+pub fn Game.entity_context(g: Game, e: loot.EntityInfo, level: i32) -> loot.Context {
+    loot.Context { origin: .Some(e.pos), this_entity: .Some(e.clone()), enchantment_level: .Some(level), random: loot.Random.of_legacy(g.random) }
+}
+
+/// ConditionalEffect.matches: no requirements, or the requirements pass. The game random
+/// continues from the context random.
+priv fn Game.effect_matches(mut g: Game, effect: nbt.Compound, move ctx: loot.Context) -> bool {
+    let .Some(req) = effect.get("requirements") else { return true }
+    ctx.random = loot.Random.of_legacy(g.random)
+    let ok = loot.condition(g.items, req.to_owned(), mut ctx)
+    g.random = ctx.random.legacy
+    ok
+}
+
+/// EnchantmentValueEffect.process with the game random.
+priv fn Game.process_value(mut g: Game, effect: nbt.Tag, level: i32, value: f32) -> f32 {
+    let r = loot.Random.of_legacy(g.random)
+    let v = loot.value_effect(effect, level, value, mut r)
+    g.random = r.legacy
+    v
+}
+
+/// The value effects of one component of one enchantment in a context.
+priv fn Game.apply_value_effects(mut g: Game, data: nbt.Compound, component_name: str, level: i32, ctx: loot.Context, value: f32) -> f32 {
+    let v = value
+    for x in enchantment_effects(data, component_name) {
+        let .Some(xc) = x.as_compound() else { continue }
+        if !g.effect_matches(xc.to_owned(), ctx.clone()) { continue }
+        let .Some(effect) = xc.get("effect") else { continue }
+        v = g.process_value(effect.to_owned(), level, v)
+    }
+    v
+}
+
+/// EnchantmentHelper.getDamageProtection over the victim's equipment.
+pub fn Game.damage_protection(mut g: Game, p: PlayerState, src: DamageSource) -> f32 {
+    let victim = g.loot_entity(p)
+    let total: f32 = 0.0
+    for slot in equipment_slots() {
+        let st = p.equipment(slot)
+        for e in enchantments_on(g.items, st) {
+            if !enchantment_matches_slot(e.data, slot) { continue }
+            let ctx = g.damage_context(victim, src, e.level)
+            total = g.apply_value_effects(e.data, "minecraft:damage_protection", e.level, ctx, total)
+        }
+    }
+    total
+}
+
+/// EnchantmentHelper.isImmuneToDamage: a damage_immunity effect matches.
+pub fn Game.immune_by_enchantment(mut g: Game, p: PlayerState, src: DamageSource) -> bool {
+    let victim = g.loot_entity(p)
+    let immune = false
+    for slot in equipment_slots() {
+        let st = p.equipment(slot)
+        for e in enchantments_on(g.items, st) {
+            if !enchantment_matches_slot(e.data, slot) { continue }
+            for x in enchantment_effects(e.data, "minecraft:damage_immunity") {
+                let .Some(xc) = x.as_compound() else { continue }
+                let ctx = g.damage_context(victim, src, e.level)
+                if g.effect_matches(xc.to_owned(), ctx) { immune = true }
+            }
+        }
+    }
+    immune
+}
+
+/// The damage-filtered value of one component over the enchantments of an item
+/// (EnchantmentHelper.modifyDamage, modifyKnockback, modifyArmorEffectiveness, modifyFallBasedDamage).
+pub fn Game.item_damage_value(mut g: Game, st: component.Stack, component_name: str, victim: loot.EntityInfo, src: DamageSource, value: f32) -> f32 {
+    let v = value
+    for e in enchantments_on(g.items, st) {
+        let ctx = g.damage_context(victim, src, e.level)
+        v = g.apply_value_effects(e.data, component_name, e.level, ctx, v)
+    }
+    v
+}
+
+/// EnchantmentHelper.modifyArmorEffectiveness with the player as victim.
+pub fn Game.armor_effectiveness(mut g: Game, p: PlayerState, src: DamageSource, weapon: component.Stack, fraction: f32) -> f32 {
+    let victim = g.loot_entity(p)
+    g.item_damage_value(weapon, "minecraft:armor_effectiveness", victim, src, fraction)
+}
+
+/// EnchantmentHelper.processDurabilityChange: the item_damage effects (unbreaking) on the
+/// durability that a use costs.
+pub fn Game.process_durability_change(mut g: Game, st: component.Stack, amount: i32) -> i32 {
+    let v = amount.to_f32()
+    for e in enchantments_on(g.items, st) {
+        let ctx = g.item_context(st, e.level)
+        v = g.apply_value_effects(e.data, "minecraft:item_damage", e.level, ctx, v)
+    }
+    java_f2i(v)
+}
+
+/// EnchantmentHelper.modifyDurabilityToRepairFromXp: the repair_with_xp effects (mending) on the
+/// durability that an amount of experience repairs.
+pub fn Game.durability_to_repair_from_xp(mut g: Game, st: component.Stack, amount: i32) -> i32 {
+    let v = amount.to_f32()
+    for e in enchantments_on(g.items, st) {
+        let ctx = g.item_context(st, e.level)
+        v = g.apply_value_effects(e.data, "minecraft:repair_with_xp", e.level, ctx, v)
+    }
+    std.num.max(0, java_f2i(v))
+}
+
+/// EnchantmentHelper.processMobExperience: the mob_experience effects of the killer's equipment.
+pub fn Game.process_mob_experience(mut g: Game, p: PlayerState, amount: i32) -> i32 {
+    let killer = g.loot_entity(p)
+    let v = amount.to_f32()
+    for slot in equipment_slots() {
+        let st = p.equipment(slot)
+        for e in enchantments_on(g.items, st) {
+            if !enchantment_matches_slot(e.data, slot) { continue }
+            let ctx = g.entity_context(killer, e.level)
+            v = g.apply_value_effects(e.data, "minecraft:mob_experience", e.level, ctx, v)
+        }
+    }
+    java_f2i(v)
+}
+
+/// Java's (int) cast of a float.
+pub fn java_f2i(v: f32) -> i32 { java_d2i(v.to_f64()) }
+
+/// An entity effect of an enchantment for an entity that is not a player of the game. The entity
+/// code applies it.
+pub enum EntityEffect {
+    AddEffect { effect: Effect }
+    Damage { source: DamageSource, amount: f32 }
+    Ignite { seconds: f32 }
+    Exhaustion { amount: f32 }
+    /// Other effects (apply_impulse, explode, summon_entity, replace_block, run_function,
+    /// spawn_particles, ...) in codec form with the enchantment level.
+    Data { effect: nbt.Tag, level: i32 }
+}
+
+/// An entity effect and the entity it is for.
+pub struct TargetEffect {
+    pub target: i32
+    pub effect: EntityEffect
+}
+
+/// The target of an entity effect: a player of the game, or another entity.
+pub enum EffectTarget {
+    Player { id: u64 }
+    Entity { entity: SourceEntity }
+}
+
+/// The item that an entity effect can damage (EnchantedItemInUse): a player slot.
+pub struct ItemInUse {
+    pub owner: Option<u64>
+    pub slot: Option<EquipmentSlot>
+}
+
+/// Enchantment.doPostAttack: the post_attack effects of the victim's equipment (enchanted =
+/// victim) and of the weapon (enchanted = attacker). `victim_player` is the victim when it is a
+/// player of the game; `p` is a player who is out of the map now (the attacker or the victim).
+pub fn Game.post_attack_effects(mut g: Game, mut level: world.Level, mut p: PlayerState, victim: SourceEntity, victim_player: bool, src: DamageSource, weapon: Option<component.Stack>, mut out: Vec<TargetEffect>) {
+    let victim_info = if victim_player && victim.player == .Some(p.id) { g.loot_entity(p) } else { source_loot_entity(g, victim) }
+    if victim_player && victim.player == .Some(p.id) {
+        for slot in equipment_slots() {
+            let st = p.equipment(slot)
+            for e in enchantments_on(g.items, st) {
+                if !enchantment_matches_slot(e.data, slot) { continue }
+                g.run_post_attack(mut level, mut p, e, "victim", victim, victim_info, src, ItemInUse { owner: .Some(p.id), slot: .Some(slot) }, mut out)
+            }
+        }
+    }
+    let .Some(w) = weapon else { return }
+    let attacker_is_p = if src.causing is .Some(c) { c.player == .Some(p.id) } else { false }
+    if src.causing.is_none() { return }
+    for e in enchantments_on(g.items, w) {
+        if !enchantment_matches_slot(e.data, .MainHand) { continue }
+        let owner: Option<u64> = if attacker_is_p { .Some(p.id) } else { .None }
+        g.run_post_attack(mut level, mut p, e, "attacker", victim, victim_info, src, ItemInUse { owner, slot: .Some(.MainHand) }, mut out)
+    }
+}
+
+priv fn Game.run_post_attack(mut g: Game, mut level: world.Level, mut p: PlayerState, e: EnchantmentOn, enchanted: str, victim: SourceEntity, victim_info: loot.EntityInfo, src: DamageSource, item_in_use: ItemInUse, mut out: Vec<TargetEffect>) {
+    for x in enchantment_effects(e.data, "minecraft:post_attack") {
+        let .Some(xc) = x.as_compound() else { continue }
+        if (xc.get_str("enchanted") ?? "") != enchanted { continue }
+        let ctx = g.damage_context(victim_info, src, e.level)
+        if !g.effect_matches(xc.to_owned(), ctx) { continue }
+        let affected = (xc.get_str("affected") ?? "victim").to_owned()
+        let target: Option<SourceEntity> = if affected == "attacker" { src.causing.clone() } else if affected == "damaging_entity" { src.direct.clone() } else { .Some(victim.clone()) }
+        let .Some(t) = target else { continue }
+        let .Some(effect) = xc.get("effect") else { continue }
+        g.apply_entity_effect(mut level, mut p, effect.to_owned(), e.level, t, item_in_use, mut out)
+    }
+}
+
+/// EnchantmentEntityEffect.apply on a target. A player target in the game (or `p`) gets the
+/// effect at once; other entities get a TargetEffect.
+pub fn Game.apply_entity_effect(mut g: Game, mut level: world.Level, mut p: PlayerState, effect: nbt.Tag, ench_level: i32, target: SourceEntity, item_in_use: ItemInUse, mut out: Vec<TargetEffect>) {
+    let .Some(c) = effect.as_compound() else { return }
+    let kind = (c.get_str("type") ?? "").to_owned()
+    let k = if kind.starts_with("minecraft:") { kind[10..].clone() } else { kind.clone() }
+    if k == "all_of" {
+        if c.get_list("effects") is .Some(list) {
+            for x in list { g.apply_entity_effect(mut level, mut p, x.clone(), ench_level, target, item_in_use, mut out) }
+        }
+        return
+    }
+    if k == "change_item_damage" {
+        let amount = if c.get("amount") is .Some(a) { loot.level_value(a.to_owned(), ench_level) } else { 0.0 }
+        if item_in_use.owner == .Some(p.id) {
+            if item_in_use.slot is .Some(slot) {
+                let st = p.equipment(slot)
+                if g.items.has(st, vanilla.id.data_component_type.MAX_DAMAGE) && g.items.has(st, vanilla.id.data_component_type.DAMAGE) {
+                    g.hurt_and_break_slot(mut level, mut p, slot, amount.to_i32())
+                }
+            }
+        }
+        return
+    }
+    if k == "play_sound" {
+        g.enchantment_sound(mut level, c.to_owned(), ench_level, target)
+        return
+    }
+    let is_p = target.player == .Some(p.id)
+    let tc: EntityEffect = if k == "apply_mob_effect" {
+        let .Some(e) = g.random_mob_effect(c.to_owned(), ench_level) else { return }
+        .AddEffect { effect: e }
+    } else if k == "damage_entity" {
+        let lo = if c.get("min_damage") is .Some(a) { loot.level_value(a.to_owned(), ench_level) } else { 0.0 }
+        let hi = if c.get("max_damage") is .Some(a) { loot.level_value(a.to_owned(), ench_level) } else { 0.0 }
+        let amount = random_between_f(mut g.random, lo, hi)
+        let owner: Option<SourceEntity> = if item_in_use.owner is .Some(o) {
+            if o == p.id { .Some(p.as_source()) } else if g.players.get_view(o) is .Some(op) { .Some(op.as_source()) } else { .None }
+        } else { .None }
+        let kind_name = (c.get_str("damage_type") ?? "minecraft:generic").to_owned()
+        .Damage { source: DamageSource { kind: kind_name, direct: owner.clone(), causing: owner }, amount }
+    } else if k == "ignite" {
+        .Ignite { seconds: if c.get("duration") is .Some(a) { loot.level_value(a.to_owned(), ench_level) } else { 0.0 } }
+    } else if k == "apply_exhaustion" {
+        .Exhaustion { amount: if c.get("amount") is .Some(a) { loot.level_value(a.to_owned(), ench_level) } else { 0.0 } }
+    } else {
+        .Data { effect: effect.clone(), level: ench_level }
+    }
+    if is_p {
+        g.apply_to_player(mut level, mut p, tc, target.id, mut out)
+        return
+    }
+    if target.player is .Some(other) {
+        if g.take_player(other) is .Some(found) {
+            let op = found
+            g.apply_to_player(mut level, mut op, tc, target.id, mut out)
+            g.flush_living(mut op)
+            g.put_player(op)
+            return
+        }
+    }
+    out.push(TargetEffect { target: target.id, effect: tc })
+}
+
+priv fn Game.apply_to_player(mut g: Game, mut level: world.Level, mut p: PlayerState, move e: EntityEffect, id: i32, mut out: Vec<TargetEffect>) {
+    match e {
+        .AddEffect { effect } => { let _ = g.add_player_effect(mut level, mut p, effect.clone()) },
+        .Damage { source, amount } => { let _ = g.hurt_player(mut level, mut p, source, amount) },
+        .Exhaustion { amount } => p.cause_food_exhaustion(amount),
+        _ => out.push(TargetEffect { target: id, effect: e }),
+    }
+}
+
+/// Mth.randomBetween(random, min, max).
+pub fn random_between_f(mut r: core.LegacyRandom, lo: f32, hi: f32) -> f32 { r.next_float() * (hi - lo) + lo }
+
+/// ApplyMobEffect: one random effect of the set with a random duration and amplifier.
+priv fn Game.random_mob_effect(mut g: Game, c: nbt.Compound, level: i32) -> Option<Effect> {
+    let ids: Vec<str> = []
+    if c.get("to_apply") is .Some(set) {
+        if set.as_str() is .Some(text) {
+            if text.starts_with("#") {
+                let tag = text[1..].clone()
+                for n in vanilla.data.tag("mob_effect", tag) { ids.push(n.clone()) }
+                if ids.is_empty() {
+                    let reg = vanilla.Registry.MOB_EFFECT
+                    if vanilla.config.tag_index(reg, tag) is .Some(ti) {
+                        for id in vanilla.config.tag_entries(reg, ti) { ids.push(reg.entry_name(id) ?? "") }
+                    }
+                }
+            } else {
+                ids.push(text.to_owned())
+            }
+        } else if set.as_list() is .Some(items) {
+            for x in items { ids.push((x.as_str() ?? "").to_owned()) }
+        }
+    }
+    if ids.is_empty() { return .None }
+    let pick = ids[g.random.next_int_bound(ids.len().to_i32()).to_u64()].clone()
+    let ticks = java_round(random_between_f(mut g.random, level_field(c, "min_duration", level), level_field(c, "max_duration", level)) * 20.0)
+    let amplifier = std.num.max(0, java_round(random_between_f(mut g.random, level_field(c, "min_amplifier", level), level_field(c, "max_amplifier", level))))
+    .Some(new_effect(pick, ticks, amplifier, false, true, true))
+}
+
+/// A LevelBasedValue field of an effect, 0 when absent.
+pub fn level_field(c: nbt.Compound, name: str, level: i32) -> f32 {
+    if c.get(name) is .Some(a) { loot.level_value(a.to_owned(), level) } else { 0.0 }
+}
+
+/// Math.round(float): the nearest int, halves up.
+pub fn java_round(v: f32) -> i32 { java_d2i((v.to_f64() + 0.5).floor()) }
+
+/// FloatProvider.sample: a constant or uniform provider. Coagulate gap: clamped_normal and
+/// trapezoid give their lower bound.
+pub fn sample_float(v: nbt.Tag, mut r: core.LegacyRandom) -> f32 {
+    if v.as_f64() is .Some(n) { return n.to_f32() }
+    let .Some(c) = v.as_compound() else { return 0.0 }
+    let kind = (c.get_str("type") ?? "").to_owned()
+    if kind == "minecraft:constant" || kind == "constant" { return level_field(c, "value", 0) }
+    let lo = if c.get("min_inclusive") is .Some(t) { (t.as_f64() ?? 0.0).to_f32() } else if c.get("min") is .Some(t) { (t.as_f64() ?? 0.0).to_f32() } else { 0.0 }
+    let hi = if c.get("max_exclusive") is .Some(t) { (t.as_f64() ?? 0.0).to_f32() } else if c.get("max") is .Some(t) { (t.as_f64() ?? 0.0).to_f32() } else { lo }
+    if kind == "minecraft:uniform" || kind == "uniform" { return r.next_float() * (hi - lo) + lo }
+    lo
+}
+
+/// PlaySoundEffect: the sound for the enchantment level at the target.
+priv fn Game.enchantment_sound(mut g: Game, mut level: world.Level, c: nbt.Compound, ench_level: i32, target: SourceEntity) {
+    let sounds: Vec<nbt.Tag> = []
+    if c.get("sound") is .Some(s) {
+        if s.as_list() is .Some(items) { for x in items { sounds.push(x.clone()) } } else { sounds.push(s.to_owned()) }
+    }
+    if sounds.is_empty() { return }
+    let index = std.num.clamp(ench_level - 1, 0, (sounds.len() - 1).to_i32()).to_u64()
+    let .Some(sid) = sound_holder_id(sounds[index]) else { return }
+    let volume = if c.get("volume") is .Some(v) { sample_float(v.to_owned(), mut g.random) } else { 1.0 }
+    let pitch = if c.get("pitch") is .Some(v) { sample_float(v.to_owned(), mut g.random) } else { 1.0 }
+    let category: u32 = if target.player.is_some() { 7 } else { 5 }
+    let seed = g.random.next_long()
+    level.emit(.Sound { sound: sid, category, x: target.x, y: target.y, z: target.z, volume, pitch, seed, except: 0 })
+}
+
+/// EnchantmentHelper.tickEffects: the tick effects of the equipment on the player.
+pub fn Game.tick_enchantment_effects(mut g: Game, mut level: world.Level, mut p: PlayerState) {
+    let out: Vec<TargetEffect> = []
+    for slot in equipment_slots() {
+        let st = p.equipment(slot)
+        for e in enchantments_on(g.items, st) {
+            if !enchantment_matches_slot(e.data, slot) { continue }
+            for x in enchantment_effects(e.data, "minecraft:tick") {
+                let .Some(xc) = x.as_compound() else { continue }
+                let ctx = g.entity_context(g.loot_entity(p), e.level)
+                if !g.effect_matches(xc.to_owned(), ctx) { continue }
+                let .Some(effect) = xc.get("effect") else { continue }
+                g.apply_entity_effect(mut level, mut p, effect.to_owned(), e.level, p.as_source(), ItemInUse { owner: .Some(p.id), slot: .Some(slot) }, mut out)
+            }
+        }
+    }
+}

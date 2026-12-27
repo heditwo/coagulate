@@ -119,6 +119,13 @@ def default_registry_trace(cache):
     return path if os.path.isfile(path) else None
 
 
+def check_registry_capture(path, captured, matches, total):
+    """A capture that gives the NBT key order must hold every synced entry with full NBT, and the
+    generated NBT must equal it. A present capture with no such packets is an error, not a fallback."""
+    check(captured > 0, "%s has no Registry Data packets with NBT" % path)
+    check(matches == total, "%s: %d of %d registry entries equal to the capture" % (path, matches, total))
+
+
 def read_trace_registry_nbt(path):
     """Entry NBT bytes by (registry, entry) from full-NBT Registry Data packets in a capture."""
     out = {}
@@ -227,6 +234,9 @@ def build_model(gen_dir, version, commands_trace=None, registry_trace=None):
                "entries": entries, "default": None, "nbt": nbt}
         m.registries.append(reg)
         m.synced.append(reg)
+    if registry_trace:
+        check_registry_capture(registry_trace, len(trace_nbt), m.registry_nbt_matches,
+                               sum(len(r["entries"]) for r in m.synced))
     m.by_name = {r["name"]: r for r in m.registries}
     for r in m.registries:
         r["index"] = m.registries.index(r)

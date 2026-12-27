@@ -1,0 +1,468 @@
+// The mob effects of one living entity: MobEffectInstance (update, tick, hidden effects) and the
+// effect map of LivingEntity (addEffect, forceAddEffect, removeEffect, removeAllEffects,
+// tickEffects). The model does not know the entity: each call answers what happened, and the
+// caller (players here, mobs in pkg/entity) applies it.
+namespace gameplay
+
+/// MobEffectInstance.INFINITE_DURATION.
+pub const INFINITE_DURATION: i32 = -1
+
+/// The active effects of an entity in the order they were added.
+pub struct EffectList {
+    pub effects: Vec<Effect> = []
+}
+
+/// What a change of the effect list means for the entity.
+pub enum EffectEvent {
+    /// LivingEntity.onEffectAdded: add the attribute modifiers, send Update Mob Effect with blend,
+    /// play the effect's added sound (effect_added_sound).
+    Added { effect: Effect }
+    /// LivingEntity.onEffectUpdated: with `refresh`, replace the attribute modifiers and check the
+    /// health limits; send Update Mob Effect without blend.
+    Updated { effect: Effect, refresh: bool }
+    /// LivingEntity.onEffectsRemoved: remove the modifiers, send Remove Mob Effect.
+    Removed { effect: Effect }
+    /// MobEffect.onEffectStarted (each addEffect, also when nothing changed): absorption sets the
+    /// absorption to at least 4 * (amplifier + 1).
+    Started { id: str, amplifier: i32 }
+}
+
+/// What MobEffect.applyEffectTick does this tick. The caller applies it.
+pub enum EffectAction {
+    Nothing
+    /// Regeneration: heal when the health is below the maximum.
+    HealIfHurt { amount: f32 }
+    /// Poison: magic damage when the health is above `min_health`.
+    HurtIfAbove { kind: str, amount: f32, min_health: f32 }
+    /// Wither and instant damage.
+    Hurt { kind: str, amount: f32 }
+    /// Instant health.
+    Heal { amount: f32 }
+    /// Hunger (players only).
+    Exhaustion { amount: f32 }
+    /// Saturation: FoodData.eat(food, modifier) (players only).
+    Eat { food: i32, modifier: f32 }
+    /// Absorption: the effect ends when the absorption amount is 0.
+    EndUnlessAbsorbing
+    /// Freezing: Entity.freezeForTicks(ticks).
+    Freeze { ticks: i32 }
+    /// Bad omen: start a raid omen in a village (needs the world); raid omen: start the raid.
+    Omen { id: str, amplifier: i32 }
+}
+
+/// The first half of MobEffectInstance.tickServer for one effect.
+pub enum TickStep {
+    /// The effect is not in the list (an earlier effect removed it).
+    Gone
+    /// No duration is left: call tick_end(id, false).
+    Expired
+    /// Apply the action, then call tick_end(id, keep) with keep false when the action ended it.
+    Apply { action: EffectAction }
+}
+
+pub fn effect_registry_id(name: str) -> Option<u32> { vanilla.Registry.MOB_EFFECT.entry_id(name) }
+
+pub fn effect_class_of(id: str) -> str {
+    let .Some(n) = effect_registry_id(id) else { return "MobEffect" }
+    vanilla.effect.effect_class(n) ?? "MobEffect"
+}
+
+pub fn Effect.is_infinite(e: Effect) -> bool { e.duration == INFINITE_DURATION }
+
+priv fn Effect.has_remaining(e: Effect) -> bool { e.is_infinite() || e.duration > 0 }
+
+/// MobEffectInstance.isShorterDurationThan.
+priv fn shorter_than(a: Effect, b: Effect) -> bool {
+    !a.is_infinite() && (a.duration < b.duration || b.is_infinite())
+}
+
+/// The copy constructor `new MobEffectInstance(other)`: the details without the hidden effect.
+priv fn details_copy(e: Effect) -> Effect {
+    Effect { id: e.id.clone(), amplifier: e.amplifier, duration: e.duration, ambient: e.ambient, show_particles: e.show_particles, show_icon: e.show_icon }
+}
+
+/// The MobEffectInstance constructor: the amplifier is clamped to 0..255.
+pub fn new_effect(id: str, duration: i32, amplifier: i32, ambient: bool, show_particles: bool, show_icon: bool) -> Effect {
+    Effect { id: id.clone(), amplifier: std.num.clamp(amplifier, 0, 255), duration, ambient, show_particles, show_icon }
+}
+
+/// MobEffectInstance.update: takes the stronger or longer effect and keeps the other one hidden.
+/// Answers whether the client must know of the change.
+pub fn Effect.update(mut e: Effect, take: Effect) -> bool {
+    let changed = false
+    if take.amplifier > e.amplifier {
+        if shorter_than(take, e) {
+            let previous_hidden = std.mem.take(mut e.hidden)
+            let hidden = details_copy(e)
+            hidden.hidden = previous_hidden
+            e.hidden = [hidden]
+        }
+        e.amplifier = take.amplifier
+        e.duration = take.duration
+        changed = true
+    } else if shorter_than(e, take) {
+        if take.amplifier == e.amplifier {
+            e.duration = take.duration
+            changed = true
+        } else if e.hidden.is_empty() {
+            e.hidden = [details_copy(take)]
+        } else {
+            for h in mut e.hidden { let _ = h.update(take) }
+        }
+    }
+    if (!take.ambient && e.ambient) || changed {
+        e.ambient = take.ambient
+        changed = true
+    }
+    if take.show_particles != e.show_particles {
+        e.show_particles = take.show_particles
+        changed = true
+    }
+    if take.show_icon != e.show_icon {
+        e.show_icon = take.show_icon
+        changed = true
+    }
+    changed
+}
+
+/// MobEffectInstance.withScaledDuration (potion_duration_scale).
+pub fn Effect.scaled(e: Effect, scale: f32) -> Effect {
+    let out = e.clone()
+    if !e.is_infinite() && e.duration != 0 {
+        out.duration = std.num.max((e.duration.to_f32() * scale).floor().to_i32(), 1)
+    }
+    out
+}
+
+/// MobEffectInstance.tickDownDuration.
+priv fn tick_down(mut e: Effect) {
+    for h in mut e.hidden { tick_down(mut h) }
+    if !e.is_infinite() && e.duration != 0 { e.duration -= 1 }
+}
+
+/// MobEffectInstance.downgradeToHiddenEffect.
+priv fn downgrade_to_hidden(mut e: Effect) -> bool {
+    if e.duration != 0 || e.hidden.is_empty() { return false }
+    let hidden = std.mem.take(mut e.hidden)
+    for h in hidden {
+        e.amplifier = h.amplifier
+        e.duration = h.duration
+        e.ambient = h.ambient
+        e.show_particles = h.show_particles
+        e.show_icon = h.show_icon
+        e.hidden = h.hidden.clone()
+    }
+    true
+}
+
+/// The flags of Update Mob Effect: 1 ambient, 2 visible, 4 show icon, 8 blend.
+pub fn effect_flags(e: Effect, blend: bool) -> u8 {
+    let f: u8 = 0
+    if e.ambient { f = f | 1 }
+    if e.show_particles { f = f | 2 }
+    if e.show_icon { f = f | 4 }
+    if blend { f = f | 8 }
+    f
+}
+
+pub fn EffectList.index(l: EffectList, id: str) -> Option<u64> {
+    for i in 0..l.effects.len() {
+        if l.effects[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn EffectList.get(l: EffectList, id: str) -> Option<Effect> {
+    let .Some(i) = l.index(id) else { return .None }
+    .Some(l.effects[i].clone())
+}
+
+pub fn EffectList.has(l: EffectList, id: str) -> bool { l.index(id).is_some() }
+
+/// The amplifier of an active effect, -1 without it.
+pub fn EffectList.amplifier(l: EffectList, id: str) -> i32 {
+    let .Some(i) = l.index(id) else { return -1 }
+    l.effects[i].amplifier
+}
+
+/// LivingEntity.canBeAffected: the immune_to_* entity type tags of an entity type.
+pub fn can_be_affected(entity_type: str, id: str) -> bool {
+    let tag = if id == "minecraft:infested" { "minecraft:immune_to_infested" } else if id == "minecraft:freezing" { "minecraft:immune_to_freezing" }
+        else if id == "minecraft:oozing" { "minecraft:immune_to_oozing" } else if id == "minecraft:regeneration" { "minecraft:immune_to_regeneration" }
+        else if id == "minecraft:poison" { "minecraft:immune_to_poison" } else if id == "minecraft:wither" { "minecraft:immune_to_wither" }
+        else if id == "minecraft:weakness" { "minecraft:immune_to_weakness" } else { "" }
+    if tag.is_empty() { return true }
+    !entity_type_is(entity_type, tag)
+}
+
+/// Whether an entity type is in an entity type tag.
+pub fn entity_type_is(entity_type: str, tag: str) -> bool {
+    let reg = vanilla.Registry.ENTITY_TYPE
+    let .Some(t) = vanilla.config.tag_index(reg, tag) else { return false }
+    let .Some(id) = reg.entry_id(entity_type) else { return false }
+    vanilla.config.tag_entries(reg, t).contains(id)
+}
+
+/// LivingEntity.addEffect after canBeAffected. `changed` is the return value of addEffect.
+pub fn EffectList.add(mut l: EffectList, move e: Effect, mut events: Vec<EffectEvent>) -> bool {
+    let id = e.id.clone()
+    let amplifier = e.amplifier
+    let changed = false
+    match l.index(id) {
+        .None => {
+            l.effects.push(e.clone())
+            events.push(.Added { effect: e })
+            changed = true
+        },
+        .Some(i) => {
+            if l.effects[i].update(e) {
+                events.push(.Updated { effect: l.effects[i].clone(), refresh: true })
+                changed = true
+            }
+        },
+    }
+    events.push(.Started { id, amplifier })
+    changed
+}
+
+/// LivingEntity.forceAddEffect after canBeAffected: replaces the effect without the update rules.
+pub fn EffectList.force_add(mut l: EffectList, move e: Effect, mut events: Vec<EffectEvent>) {
+    match l.index(e.id) {
+        .None => {
+            l.effects.push(e.clone())
+            events.push(.Added { effect: e })
+        },
+        .Some(i) => {
+            l.effects[i] = e.clone()
+            events.push(.Updated { effect: e, refresh: true })
+        },
+    }
+}
+
+/// LivingEntity.removeEffect.
+pub fn EffectList.remove(mut l: EffectList, id: str, mut events: Vec<EffectEvent>) -> bool {
+    let .Some(i) = l.index(id) else { return false }
+    let e = l.effects[i].clone()
+    let _ = try l.effects.remove(i)
+    events.push(.Removed { effect: e })
+    true
+}
+
+/// LivingEntity.removeAllEffects.
+pub fn EffectList.remove_all(mut l: EffectList, mut events: Vec<EffectEvent>) -> bool {
+    if l.effects.is_empty() { return false }
+    let all = std.mem.take(mut l.effects)
+    for e in all { events.push(.Removed { effect: e.clone() }) }
+    true
+}
+
+/// The effect ids in tick order, taken before the tick (tickEffects iterates the effect map).
+pub fn EffectList.ids(l: EffectList) -> Vec<str> {
+    let ids: Vec<str> = []
+    for e in l.effects { ids.push(e.id.clone()) }
+    ids
+}
+
+/// MobEffectInstance.tickServer, first half. `tick_count` is Entity.tickCount (infinite effects
+/// tick on it). `inverted` is LivingEntity.isInvertedHealAndHarm (undead mobs).
+pub fn EffectList.tick_start(l: EffectList, id: str, tick_count: i32, inverted: bool) -> TickStep {
+    let .Some(i) = l.index(id) else { return .Gone }
+    let e = l.effects[i]
+    if !e.has_remaining() { return .Expired }
+    let count = if e.is_infinite() { tick_count } else { e.duration }
+    if !should_apply_effect_tick(id, count, e.amplifier) { return .Apply { action: .Nothing } }
+    .Apply { action: effect_action(id, e.amplifier, inverted) }
+}
+
+/// MobEffectInstance.tickServer, second half, and the rest of LivingEntity.tickEffects.
+pub fn EffectList.tick_end(mut l: EffectList, id: str, keep: bool, mut events: Vec<EffectEvent>) {
+    let .Some(i) = l.index(id) else { return }
+    if !keep || !l.effects[i].has_remaining() {
+        let _ = l.remove(id, mut events)
+        return
+    }
+    let e = l.effects[i].clone()
+    tick_down(mut e)
+    if downgrade_to_hidden(mut e) { events.push(.Updated { effect: e.clone(), refresh: true }) }
+    if !e.has_remaining() {
+        l.effects[i] = e
+        let _ = l.remove(id, mut events)
+        return
+    }
+    if e.duration % 600 == 0 { events.push(.Updated { effect: e.clone(), refresh: false }) }
+    l.effects[i] = e
+}
+
+/// MobEffect.shouldApplyEffectTickThisTick for each effect class.
+pub fn should_apply_effect_tick(id: str, tick_count: i32, amplifier: i32) -> bool {
+    let cls = effect_class_of(id)
+    let shift = std.num.clamp(amplifier, 0, 31)
+    if cls == "RegenerationMobEffect" { return interval_tick(50 >> shift, tick_count) }
+    if cls == "PoisonMobEffect" { return interval_tick(25 >> shift, tick_count) }
+    if cls == "WitherMobEffect" { return interval_tick(40 >> shift, tick_count) }
+    if cls == "HungerMobEffect" || cls == "AbsorptionMobEffect" || cls == "BadOmenMobEffect" || cls == "FreezingMobEffect" { return true }
+    if cls == "HealOrHarmMobEffect" || cls == "SaturationMobEffect" { return tick_count >= 1 }
+    if cls == "RaidOmenMobEffect" { return tick_count == 1 }
+    false
+}
+
+priv fn interval_tick(interval: i32, tick_count: i32) -> bool {
+    if interval > 0 { tick_count % interval == 0 } else { true }
+}
+
+/// Java's `a << b` on int: the shift count is masked to 5 bits and the result wraps.
+@overflow(wrap)
+pub fn java_shl(a: i32, b: i32) -> i32 { a << (b & 31) }
+
+/// MobEffect.applyEffectTick for each effect class, as an action.
+pub fn effect_action(id: str, amplifier: i32, inverted: bool) -> EffectAction {
+    let cls = effect_class_of(id)
+    if cls == "RegenerationMobEffect" { return .HealIfHurt { amount: 1.0 } }
+    if cls == "PoisonMobEffect" { return .HurtIfAbove { kind: "minecraft:magic", amount: 1.0, min_health: 1.0 } }
+    if cls == "WitherMobEffect" { return .Hurt { kind: "minecraft:wither", amount: 1.0 } }
+    if cls == "HungerMobEffect" { return .Exhaustion { amount: 0.005 * (amplifier + 1).to_f32() } }
+    if cls == "AbsorptionMobEffect" { return .EndUnlessAbsorbing }
+    if cls == "SaturationMobEffect" { return .Eat { food: amplifier + 1, modifier: 1.0 } }
+    if cls == "FreezingMobEffect" { return .Freeze { ticks: 1 } }
+    if cls == "BadOmenMobEffect" || cls == "RaidOmenMobEffect" { return .Omen { id: id.clone(), amplifier } }
+    if cls == "HealOrHarmMobEffect" {
+        let harm = id == "minecraft:instant_damage"
+        if harm == inverted { return .Heal { amount: std.num.max(java_shl(4, amplifier), 0).to_f32() } }
+        return .Hurt { kind: "minecraft:magic", amount: java_shl(6, amplifier).to_f32() }
+    }
+    .Nothing
+}
+
+/// HealOrHarmMobEffect.applyInstantaneousEffect (potions, splash potions): the heal or the
+/// damage scaled by `scale`; other instant effects act as their tick. A damage with a source
+/// entity is `minecraft:indirect_magic`.
+pub fn instantaneous_action(id: str, amplifier: i32, scale: f64, inverted: bool, has_source: bool) -> EffectAction {
+    if effect_class_of(id) != "HealOrHarmMobEffect" { return effect_action(id, amplifier, inverted) }
+    let harm = id == "minecraft:instant_damage"
+    if harm == inverted { return .Heal { amount: java_d2i(scale * java_shl(4, amplifier).to_f64() + 0.5).to_f32() } }
+    let kind = if has_source { "minecraft:indirect_magic" } else { "minecraft:magic" }
+    .Hurt { kind, amount: java_d2i(scale * java_shl(6, amplifier).to_f64() + 0.5).to_f32() }
+}
+
+/// MobEffect.soundOnAdded: the sound event name, empty without one.
+pub fn effect_added_sound(id: str) -> str {
+    if id == "minecraft:bad_omen" { return "minecraft:event.mob_effect.bad_omen" }
+    if id == "minecraft:trial_omen" { return "minecraft:event.mob_effect.trial_omen" }
+    if id == "minecraft:raid_omen" { return "minecraft:event.mob_effect.raid_omen" }
+    if id == "minecraft:freezing" { return "minecraft:event.mob_effect.freezing" }
+    ""
+}
+
+/// Java's (int) cast of a double.
+pub fn java_d2i(v: f64) -> i32 {
+    if v != v { return 0 }
+    if v >= 2147483647.0 { return 2147483647 }
+    if v <= -2147483648.0 { return -2147483648 }
+    v.to_i32()
+}
+
+/// The low 32 bits of a long as a Java int.
+pub fn java_int(v: i64) -> i32 {
+    let u = v.to_u64() & 0xFFFFFFFF
+    (if u >= 0x80000000 { u.to_i64() - 0x100000000 } else { u.to_i64() }).to_i32()
+}
+
+/// The attribute modifiers of an effect (MobEffect.createModifiers) as Modifier values.
+pub fn effect_modifiers(e: Effect) -> Vec<Modifier> {
+    let out: Vec<Modifier> = []
+    let .Some(effect) = effect_registry_id(e.id) else { return out }
+    for m in vanilla.effect.modifiers(effect, std.num.max(e.amplifier, 0).to_u32()) {
+        let attribute = vanilla.Registry.ATTRIBUTE.entry_name(m.attribute) ?? ""
+        let operation = match m.operation {
+            .AddValue => "add_value",
+            .AddMultipliedBase => "add_multiplied_base",
+            .AddMultipliedTotal => "add_multiplied_total",
+        }
+        out.push(Modifier { attribute, id: m.id.clone(), amount: m.amount, operation })
+    }
+    out
+}
+
+/// One particle of an effect: `minecraft:entity_effect` with an ARGB colour, or a plain particle
+/// type (`color` is 0).
+pub struct EffectParticle {
+    pub particle: str
+    pub color: i32
+}
+
+/// MobEffect.createParticleOptions.
+pub fn effect_particle(e: Effect) -> EffectParticle {
+    if e.id == "minecraft:trial_omen" { return EffectParticle { particle: "minecraft:trial_omen", color: 0 } }
+    if e.id == "minecraft:raid_omen" { return EffectParticle { particle: "minecraft:raid_omen", color: 0 } }
+    let rgb = (vanilla.effect.color(effect_registry_id(e.id) ?? 0) ?? 0).to_i64()
+    let alpha: i64 = if e.ambient { 38 } else { 255 }
+    EffectParticle { particle: "minecraft:entity_effect", color: java_int((alpha << 24) | (rgb & 0xFFFFFF)) }
+}
+
+/// The DATA_EFFECT_PARTICLES list (LivingEntity.updateSynchronizedMobEffectParticles).
+pub fn EffectList.particles(l: EffectList) -> Vec<EffectParticle> {
+    let out: Vec<EffectParticle> = []
+    for e in l.effects {
+        if e.show_particles { out.push(effect_particle(e)) }
+    }
+    out
+}
+
+/// LivingEntity.areAllEffectsAmbient (DATA_EFFECT_AMBIENCE_ID).
+pub fn EffectList.all_ambient(l: EffectList) -> bool {
+    for e in l.effects {
+        if e.show_particles && !e.ambient { return false }
+    }
+    true
+}
+
+/// MobEffectInstance.CODEC.
+pub fn effect_to_tag(e: Effect) -> nbt.Tag {
+    let c = details_tag(e)
+    c.put_string("id", e.id)
+    nbt.Tag.compound(c)
+}
+
+priv fn details_tag(e: Effect) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.put_byte("amplifier", std.num.clamp(e.amplifier, 0, 255).to_i8())
+    c.put_int("duration", e.duration)
+    c.put_bool("ambient", e.ambient)
+    c.put_bool("show_particles", e.show_particles)
+    c.put_bool("show_icon", e.show_icon)
+    for h in e.hidden { c.put("hidden_effect", nbt.Tag.compound(details_tag(h))) }
+    c
+}
+
+pub fn effect_from_tag(t: nbt.Tag) -> Option<Effect> {
+    let c = t.as_compound()?
+    let id = (c.get_str("id")?).to_owned()
+    if effect_registry_id(id).is_none() { return .None }
+    .Some(details_from(id, c.to_owned()))
+}
+
+priv fn details_from(id: str, c: nbt.Compound) -> Effect {
+    let particles = (c.get_i64("show_particles") ?? 1) != 0
+    let icon = (c.get_i64("show_icon") ?? (if particles { 1 } else { 0 })) != 0
+    let amplifier = ((c.get_i64("amplifier") ?? 0).to_u64() & 255).to_i32()
+    let e = new_effect(id, (c.get_i64("duration") ?? 0).to_i32(), amplifier, (c.get_i64("ambient") ?? 0) != 0, particles, icon)
+    if c.get_compound("hidden_effect") is .Some(h) { e.hidden = [details_from(id, h.to_owned())] }
+    e
+}
+
+/// The saved `active_effects` list.
+pub fn EffectList.to_tag(l: EffectList) -> nbt.Tag {
+    let list: Vec<nbt.Tag> = []
+    for e in l.effects { list.push(effect_to_tag(e)) }
+    nbt.Tag.list(list)
+}
+
+/// Reads `active_effects`; unknown effects are skipped.
+pub fn effect_list_from_tag(t: nbt.Tag) -> EffectList {
+    let l = EffectList {}
+    let .Some(items) = t.as_list() else { return l }
+    for x in items {
+        if effect_from_tag(x) is .Some(e) { l.effects.push(e) }
+    }
+    l
+}

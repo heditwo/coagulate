@@ -1,0 +1,251 @@
+// Player death and respawn: ServerPlayer.die, the death message of the CombatTracker
+// (DamageSource.getLocalizedDeathMessage, fall variants), the death drops (keepInventory,
+// vanishing curse, experience) and the reset of PlayerList.respawn and ServerPlayer.restoreFrom.
+namespace gameplay
+
+priv fn translate(key: str, move args: Vec<nbt.Tag>) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put_string("translate", key)
+    if !args.is_empty() { c.put("with", nbt.Tag.list(args)) }
+    nbt.Tag.compound(c)
+}
+
+/// LivingEntity.getKillCredit: the last player that hurt the victim, else the last mob.
+pub fn PlayerState.kill_credit(p: PlayerState) -> Option<SourceEntity> {
+    if p.combat.last_hurt_by_player is .Some(e) { return .Some(e.clone()) }
+    if p.combat.last_hurt_by_mob is .Some(e) { return .Some(e.clone()) }
+    .None
+}
+
+/// ItemStack.getDisplayName: the hover name in square brackets with the rarity colour and the
+/// item tooltip. Coagulate gap: the rarity is the rarity component without the enchantment bump.
+pub fn item_display_name(s: component.Schemas, st: component.Stack) -> nbt.Tag {
+    let inner = nbt.Compound.new()
+    inner.put_string("text", "")
+    let name: nbt.Tag = if s.component_by_name("minecraft:custom_name") is .Some(d) {
+        if s.get(st, d.id) is .Some(v) { v.to_owned() } else { translate(item_description_id(st), []) }
+    } else { translate(item_description_id(st), []) }
+    inner.put("extra", nbt.Tag.list([name]))
+    inner.put_bool("italic", true)
+    let out = nbt.Compound.new()
+    out.put_string("translate", "chat.square_brackets")
+    out.put("with", nbt.Tag.list([nbt.Tag.compound(inner)]))
+    let rarity: str = if s.component_by_name("minecraft:rarity") is .Some(d) {
+        if s.get(st, d.id) is .Some(v) { (v.as_str() ?? "common").to_owned() } else { "common" }
+    } else { "common" }
+    let color = if rarity == "uncommon" { "yellow" } else if rarity == "rare" { "aqua" } else if rarity == "epic" { "light_purple" } else { "white" }
+    out.put_string("color", color)
+    let hover = nbt.Compound.new()
+    hover.put_string("action", "show_item")
+    hover.put_string("id", vanilla.Registry.ITEM.entry_name(st.item) ?? "minecraft:air")
+    if st.count != 1 { hover.put_int("count", st.count) }
+    out.put("hover_event", nbt.Tag.compound(hover))
+    nbt.Tag.compound(out)
+}
+
+priv fn item_description_id(st: component.Stack) -> str {
+    let name = vanilla.Registry.ITEM.entry_name(st.item) ?? "minecraft:air"
+    let path = if name.starts_with("minecraft:") { name[10..].clone() } else { name.clone() }
+    let block_name = "minecraft:$path"
+    if vanilla.block.by_name(block_name).is_some() && vanilla.item.item_class(st.item) == .Some("BlockItem") { return "block.minecraft.$path" }
+    "item.minecraft.$path"
+}
+
+priv fn has_custom_name(s: component.Schemas, st: component.Stack) -> bool {
+    if st.is_empty() { return false }
+    let .Some(d) = s.component_by_name("minecraft:custom_name") else { return false }
+    s.has(st, d.id)
+}
+
+/// DamageSource.getLocalizedDeathMessage.
+priv fn Game.localized_death_message(g: Game, p: PlayerState, src: DamageSource) -> nbt.Tag {
+    let key = "death.attack.${damage_type(src.kind).message_id}"
+    let victim = p.display_name()
+    if src.causing.is_none() && src.direct.is_none() {
+        if p.kill_credit() is .Some(k) { return translate("$key.player", [victim, k.name.clone()]) }
+        return translate(key, [victim])
+    }
+    let name = if src.causing is .Some(c) { c.name.clone() } else if src.direct is .Some(d) { d.name.clone() } else { nbt.Tag.string("") }
+    let held = if src.causing is .Some(c) { if c.living { c.main_hand.clone() } else { component.Stack.empty() } } else { component.Stack.empty() }
+    if has_custom_name(g.items, held) { return translate("$key.item", [victim, name, item_display_name(g.items, held)]) }
+    translate(key, [victim, name])
+}
+
+/// CombatTracker.getMostSignificantFall.
+priv fn most_significant_fall(entries: Vec<CombatEntry>) -> Option<CombatEntry> {
+    let result: Option<CombatEntry> = .None
+    let alternative: Option<CombatEntry> = .None
+    let alt_damage: f32 = 0.0
+    let best_fall: f32 = 0.0
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let fake = entry.source.is("minecraft:always_most_significant_fall")
+        let fall = if fake { std.f32.MAX } else { entry.fall_distance }
+        if (entry.source.is("minecraft:is_fall") || fake) && fall > 0.0 && (result.is_none() || fall > best_fall) {
+            result = if i > 0 { .Some(entries[i - 1].clone()) } else { .Some(entry.clone()) }
+            best_fall = fall
+        }
+        if !entry.fell_from.is_empty() && (alternative.is_none() || entry.damage > alt_damage) {
+            alternative = .Some(entry.clone())
+            alt_damage = entry.damage
+        }
+    }
+    if best_fall > 5.0 && result.is_some() { return result }
+    if alt_damage > 5.0 && alternative.is_some() { return alternative }
+    .None
+}
+
+/// CombatTracker.getMessageForAssistedFall.
+priv fn Game.assisted_fall(g: Game, move victim: nbt.Tag, attacker: SourceEntity, move name: nbt.Tag, with_item: str, without_item: str) -> nbt.Tag {
+    let held = if attacker.living { attacker.main_hand.clone() } else { component.Stack.empty() }
+    if has_custom_name(g.items, held) { return translate(with_item, [victim, name, item_display_name(g.items, held)]) }
+    translate(without_item, [victim, name])
+}
+
+/// CombatTracker.getFallMessage.
+priv fn Game.fall_message(g: Game, p: PlayerState, knock_off: CombatEntry, killer: Option<SourceEntity>) -> nbt.Tag {
+    let victim = p.display_name()
+    let src = knock_off.source
+    if !src.is("minecraft:is_fall") && !src.is("minecraft:always_most_significant_fall") {
+        let killer_name: Option<nbt.Tag> = if killer is .Some(k) { .Some(k.name.clone()) } else { .None }
+        if src.causing is .Some(a) {
+            let different = if killer_name is .Some(kn) { !kn.equivalent(a.name) } else { true }
+            if different { return g.assisted_fall(victim.clone(), a, a.name.clone(), "death.fell.assist.item", "death.fell.assist") }
+        }
+        if killer is .Some(k) { return g.assisted_fall(victim.clone(), k, k.name.clone(), "death.fell.finish.item", "death.fell.finish") }
+        return translate("death.fell.killer", [victim])
+    }
+    let location = if knock_off.fell_from.is_empty() { "generic" } else { knock_off.fell_from.clone() }
+    translate("death.fell.accident.$location", [victim])
+}
+
+/// CombatTracker.getDeathMessage.
+pub fn Game.death_message(g: Game, p: PlayerState) -> nbt.Tag {
+    let n = p.combat.entries.len()
+    if n == 0 { return translate("death.attack.generic", [p.display_name()]) }
+    let killing = p.combat.entries[n - 1].clone()
+    let kind = damage_type(killing.source.kind)
+    if kind.death_message_type == "fall_variants" {
+        if most_significant_fall(p.combat.entries) is .Some(knock_off) { return g.fall_message(p, knock_off, killing.source.causing) }
+    }
+    if kind.death_message_type == "intentional_game_design" {
+        let key = "death.attack.${kind.message_id}"
+        let link = nbt.Compound.new()
+        link.put_string("translate", "chat.square_brackets")
+        link.put("with", nbt.Tag.list([translate("$key.link", [])]))
+        let click = nbt.Compound.new()
+        click.put_string("action", "open_url")
+        click.put_string("url", "https://bugs.mojang.com/browse/MCPE-28723")
+        link.put("click_event", nbt.Tag.compound(click))
+        let hover = nbt.Compound.new()
+        hover.put_string("action", "show_text")
+        hover.put_string("value", "MCPE-28723")
+        link.put("hover_event", nbt.Tag.compound(hover))
+        return translate("$key.message", [p.display_name(), nbt.Tag.compound(link)])
+    }
+    g.localized_death_message(p, killing.source)
+}
+
+/// ServerPlayer.die.
+pub fn Game.die(mut g: Game, mut level: world.Level, mut p: PlayerState, src: DamageSource) {
+    if g.rules.show_death_messages {
+        let message = g.death_message(p)
+        g.emit(.PlayerCombatKill { player: p.id, message: message.clone() })
+        g.emit(.SystemMessage { player: p.id, text: message.clone(), overlay: false })
+        for id in g.players.keys_view() {
+            g.events.push(.SystemMessage { player: id, text: message.clone(), overlay: false })
+        }
+    } else {
+        g.emit(.PlayerCombatKill { player: p.id, message: nbt.Tag.string("") })
+    }
+    if !p.is_spectator() { g.drop_all_death_loot(mut level, mut p, src) }
+    level.emit(.EntityEvent { entity: p.id.to_i32(), event: 3, except: 0 })
+    g.recheck_combat(mut p)
+    p.combat.last_death = .Some((level.dimension.name.clone(), p.x.floor().to_i32(), p.y.floor().to_i32(), p.z.floor().to_i32()))
+}
+
+/// LivingEntity.dropAllDeathLoot for a player: the loot table (none for players), the
+/// inventory (Player.dropEquipment) and the experience (always dropped).
+pub fn Game.drop_all_death_loot(mut g: Game, mut level: world.Level, mut p: PlayerState, src: DamageSource) {
+    if !g.rules.keep_inventory {
+        for i in 0..CONTAINER_SIZE {
+            let st = p.inventory.get(i)
+            if !st.is_empty() && has_enchantment_effect(g.items, st, "minecraft:prevent_equipment_drop") { p.inventory.set(i, component.Stack.empty()) }
+        }
+        for i in 0..CONTAINER_SIZE {
+            let st = p.inventory.get(i)
+            if st.is_empty() { continue }
+            g.drops.push(Drop { player: p.id, stack: st, thrown: false, randomly: true })
+            p.inventory.set(i, component.Stack.empty())
+        }
+    }
+    let base = if !g.rules.keep_inventory && !p.is_spectator() { std.num.min(p.xp_level.saturating_mul(7), 100) } else { 0 }
+    let amount = base
+    if src.causing is .Some(k) {
+        if k.player is .Some(kid) {
+            if kid != p.id {
+                if g.take_player(kid) is .Some(found) {
+                    let killer = found
+                    amount = g.process_mob_experience(killer, base)
+                    g.put_player(killer)
+                }
+            } else {
+                amount = g.process_mob_experience(p, base)
+            }
+        }
+    }
+    if amount > 0 { g.emit(.SpawnExperience { x: p.x, y: p.y, z: p.z, amount }) }
+}
+
+/// The client command "perform respawn": PlayerList.respawn with ServerPlayer.restoreFrom(old,
+/// false) for a dead player. The server finds the respawn position (bed, respawn anchor or world
+/// spawn, findRespawnPositionAndUseSpawnBlock) and sends Respawn, the position and the level
+/// data; gameplay resets the player and gives the Respawn and Set Experience events.
+pub fn Game.respawn(mut g: Game, player: u64, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> bool {
+    let .Some(found) = g.take_player(player) else { return false }
+    let p = found
+    if p.health > 0.0 {
+        g.put_player(p)
+        return false
+    }
+    let keep = g.rules.keep_inventory || p.is_spectator()
+    p.modifiers = []
+    p.effects = []
+    if !keep {
+        p.inventory.items = Vec.filled(CONTAINER_SIZE, component.Stack.empty())
+        p.inventory.selected = 0
+        p.xp_level = 0
+        p.xp_total = 0
+        p.xp_progress = 0.0
+        p.score = 0
+    }
+    p.food = 20
+    p.saturation = 5.0
+    p.exhaustion = 0.0
+    p.food_timer = 0
+    p.open_menu = .None
+    p.inventory_menu = inventory_menu()
+    p.using_item = false
+    p.use_item = component.Stack.empty()
+    p.use_remaining = 0
+    p.dig = new_dig_state()
+    let old = std.mem.replace(mut p.combat, CombatState {})
+    p.combat.name = old.name
+    p.combat.display_name = old.display_name
+    p.combat.last_death = old.last_death
+    p.health = p.max_health()
+    p.last_sent_health = -1.0
+    p.last_sent_food = -1
+    p.last_sent_xp = -1
+    p.x = x
+    p.y = y
+    p.z = z
+    p.yaw = yaw
+    p.pitch = pitch
+    p.on_ground = true
+    if g.rules.hardcore { p.game_mode = SPECTATOR }
+    g.emit(.Respawn { player: p.id, x, y, z, yaw, pitch, keep_data: false })
+    g.emit(.SetExperience { player: p.id, progress: p.xp_progress, level: p.xp_level, total: p.xp_total })
+    g.put_player(p)
+    true
+}

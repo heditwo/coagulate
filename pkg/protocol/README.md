@@ -25,7 +25,7 @@ Wire codec for Minecraft Java Edition 26.4.1 (protocol 779). Pure code: no IO, n
 | `play/chunks.blood` | Center chunk, chunk data and light |
 | `play/world_state.blood` | Difficulty, world border, time, ticking state |
 | `play/messages.blood` | System chat and server data |
-| `comp_parts/` | Values inside data components, one file for each group (predicates, consumables, combat, media, decoration, profile, values) |
+| `items.blood` | Item stacks in packets: `Reader.stack` / `Writer.stack` and the other stack forms of pkg/component, `SetCreativeModeSlot` |
 | `chunk.blood` | Paletted containers, chunk sections, heightmaps, light data |
 | `text.blood` | Network NBT text components |
 | `bitset.blood` | Java BitSet |
@@ -50,7 +50,9 @@ Packet ids come from `pkg/vanilla` (`vanilla.packet.*`). For each state and dire
 |---|---|---|
 | `LoginClientbound`, `LoginServerbound` | `p.payload()` | `decode_login_clientbound`, `decode_login_serverbound` |
 | `ConfigurationClientbound`, `ConfigurationServerbound` | `p.payload()` | `decode_configuration_*` |
-| `PlayClientbound`, `PlayServerbound` | `p.payload()` | `decode_play_*` |
+| `PlayClientbound`, `PlayServerbound` | `p.payload_with(s)`, `p.payload()` | `decode_play_*_with(payload, s)`, `decode_play_*` |
+
+Item stacks use the codecs of pkg/component (`component.Stack`, `component.HashedStack`). A packet with item stacks or particles needs `s = component.Schemas.vanilla()`. Build it one time and use the `_with` functions. `payload()` and `decode_play_*` without `s` build the schemas again for each such packet: this is the slow path.
 
 `payload()` gives the packet id and the fields. A decoder refuses an id that it does not model with `UnknownPacket`. `PlayClientbound.Raw` sends a packet that has no model.
 
