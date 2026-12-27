@@ -18,7 +18,11 @@ Dependencies: `component` (stacks and data components), `item` (stack rules), `w
 
 ## Decisions
 
+- One ordered event stream: every packet that gameplay causes, also level events, sounds, block destruction stages and entity events (`Event.World`), goes into `events` at the point where vanilla sends it. The server sends them in that order (`World.gameplay_flush`). Gameplay never writes to the level event queue. Menu actions that change blocks (`queue_action`) keep their place among the events.
+- Each player has vanilla's own random source (`PlayerState.random`, Entity.random), seeded by the server at the join and not saved. Gameplay uses it where vanilla uses `this.random` or `entity.getRandom()` of the player, and `Game.random` where vanilla uses the level random or the thread-safe random of sound seeds.
+
 - Item stacks are values, not shared references. Where vanilla changes a stack in place (`grow`, `shrink`, `setCount` on the stack in a slot), the code writes the new stack back to its slot.
+- Block entities that pkg/blocks reaches through GameplayHost live only in the level's block entity data; gameplay's copies (`Game.blocks`, `Game.machines`) remember the data they last read or wrote (`seen`), are read again by `Game.refresh_block_caches` at the start of each gameplay call when the level data differs, and are written back at the end of each call (block_entity_tick.blood).
 - Each player always has the inventory menu (container id 0). An open menu replaces it as the current menu until it closes.
 
 ## Status
@@ -33,12 +37,21 @@ Dependencies: `component` (stacks and data components), `item` (stack rules), `w
 | Digging: destroy progress, delayed destroy, tool rules, durability, unbreaking | done, no vanilla comparison yet |
 | Advancements: tree, layout, visibility, listeners in HashMap order, rewards, Update Advancements | done; first tick byte-equal to vanilla |
 | Recipe book: Recipe Book Add with vanilla entry bodies | done; first tick byte-equal to vanilla |
+| Advancements file (`advancement_file.blood`): save and load in vanilla's order and Gson format | done; criteria and progress order follow Java HashMap, LinkedHashMap and fastutil set order |
+| Location trigger (`trigger_location`, every 20 ticks): biome from the server, block states from the level | done; light, sky and structures are not given to the predicates (Coagulate gap) |
+| Recipe book in the player data (`recipe_book.blood`): `recipeBook` and the join Recipe Book Settings and Recipe Book Add | done; Coagulate gap: vanilla keeps recipes in identity hash sets with an order that changes between runs, Coagulate keeps the order they came in |
 | Food tick, natural regeneration, set_health, experience and set_experience | done |
 | Use item: books (open_book), equippable swap, eating and drinking | done; bows, crossbows, tridents and the other item uses missing |
 | Loot tables and predicates | done: block drops through pkg/loot (loot_glue.blood) |
 | Block placement | done for every block class, unit tests; block changes go through pkg/blocks (neighbour and shape updates) |
-| Special crafting recipes, furnaces, brewing, anvils, enchanting, other menus | missing |
+| Block menus: furnace family, brewing stand, beacon, enchanting table, anvil, grindstone, smithing table, stonecutter, loom, cartography table, hopper, dispenser, dropper, shulker box, crafter, lectern | done, unit tests (block_menus_tests.blood); container open counts (lid animations, barrel open state, sounds) missing |
+| pkg/blocks' GameplayHost (block_hooks.blood, block_store.blood, machine_tick.blood, hopper.blood, container_loot.blood; the server's GameplayHooks layer) | furnaces, brewing stands, hoppers and crafters tick in pkg/blocks' ticker loop on the block entity data; container size, getItem, setItem, comparator values (containers, lectern, crafter), campfire recipes, jukebox songs, loot unpacking. Gaps: block state changes and setChanged from host ops have no light, neighbour, shape or comparator updates (the ops get no pkg/blocks context); hoppers do not reach item entities, minecarts, composters or other packages' containers; getItem and comparator reads do not unpack loot tables; loot unpacking has no player luck and keeps chest random sequences per run; beacons tick in gameplay's order; grow_tree does nothing (failing tests in server/game/gameplay_host_tests.blood) |
+| Special crafting recipes (map cloning, firework stars, banner duplication, repairs and the others) | missing |
 | Combat, damage, effects, death and respawn | done, unit tests (combat_tests.blood); no vanilla comparison yet. Model: effect_list.blood (EffectList, also for mobs), effects.blood, damage.blood, enchant_effects.blood, equipment.blood, consume_effects.blood, death.blood, attack.blood, living.blood |
-| Signs, books editing, villager trading, attack | missing |
-| Server integration | done: server/game/gameplay.blood routes the packets and sends the events; item entities from drops wait for the entities lead |
+| Player attacks (attack.blood) and mob hits on players | done; spear stab missing |
+| Book editing, villager trading | missing (signs are the blocks lead's) |
+| Command support (command_api.blood: recipes, advancements, experience, effects, attributes, damage, kill, swing, enchant, spawnpoint, give, clear, player NBT) | done, unit tests; the commands lead wires them |
+| Player attributes (AttributeMap): saved, synced through the tracker (Update Attributes), pairing data | done; join and two-player traces byte-equal |
+| Respawn packets, teleports, effect particles, level particles, sleeping | missing (events exist, the server side is not wired) |
+| Server integration | done: server/game/gameplay.blood routes the packets and sends gameplay's ordered event stream; item entities from drops are the entities lead's (lead/entities) |
 | Arm swings (LivingEntity.swing, SwingState) for use and punch | done |

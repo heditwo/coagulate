@@ -22,12 +22,29 @@ from generator.extracted import emit_entity_details, emit_extracted_misc, emit_s
 from generator.files import locked, replace_file
 from generator.harness import write_harness_json
 from generator.items import emit_items, emit_lang, load_lang
-from generator.model import build_model, default_commands_trace, default_registry_trace, load_extract, load_version
+from generator.model import (build_model, check_commands_capture, default_commands_trace, default_registry_trace,
+                             load_extract, load_registry_nbt, load_version)
 from generator.protocol import emit_ids, emit_package, emit_packets, emit_registries, emit_version
 from generator.recipes import emit_recipes
 
 
 # ---------------------------------------------------------------- main
+
+def check_tree(out_dir, files):
+    """0 when out_dir holds exactly these files with this content, else 1 with the differences."""
+    have = set(os.listdir(out_dir)) if os.path.isdir(out_dir) else set()
+    stale = sorted(n for n in files if n not in have or open(os.path.join(out_dir, n), encoding="utf-8").read() != files[n])
+    extra = sorted(have - set(files))
+    for name in stale:
+        print("stale: %s" % name, file=sys.stderr)
+    for name in extra:
+        print("not made by gen.py: %s" % name, file=sys.stderr)
+    if stale or extra:
+        print("%s is out of date: run python3 tools/codegen/gen.py" % out_dir, file=sys.stderr)
+        return 1
+    print("%s is up to date" % out_dir)
+    return 0
+
 
 def write_tree(out_dir, files):
     """Replaces out_dir with the files. The old folder stays complete until the new one is in place:
@@ -65,32 +82,6 @@ def write_tree(out_dir, files):
         raise
     if backup is not None:
         shutil.rmtree(backup, ignore_errors=True)
-
-
-# Bit-exact HotSpot x86-64 Math functions, translated at build time from a pinned OpenJDK download
-# (owned by the worldgen lead). The translation is never committed: it exists only in pkg/vanilla.
-HOTSPOT_MATH = os.path.join(REPO, "tools", "oracles", "worldgen", "libm", "gen.py")
-
-
-def add_generated_files(files, script, cache):
-    """Runs a generator script that another area owns, with an empty staging folder as its only
-    argument, and adds the .blood files it writes there to the package. Its files are part of the
-    content hash and of the one-step replacement of pkg/vanilla. A failure of the script fails
-    gen.py; only a missing script (its branch is not merged yet) is skipped."""
-    if not os.path.isfile(script):
-        print("warning: %s is missing; pkg/vanilla has no files from it" % os.path.relpath(script, REPO), file=sys.stderr)
-        return
-    os.makedirs(os.path.join(cache, "tmp"), exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="vanilla-extra-", dir=os.path.join(cache, "tmp")) as staging:
-        subprocess.run([sys.executable, script, staging], check=True, cwd=REPO, env=dict(os.environ, MISE_QUIET="1"))
-        names = sorted(os.listdir(staging))
-        check(names, "%s wrote no files" % script)
-        for name in names:
-            path = os.path.join(staging, name)
-            check(name.endswith(".blood") and os.path.isfile(path), "%s wrote %s, not a .blood file" % (script, name))
-            check(name not in files, "%s wrote %s, which gen.py also writes" % (script, name))
-            with open(path, encoding="utf-8") as f:
-                files[name] = f.read()
 
 
 def source_files(root):
@@ -157,12 +148,14 @@ def main():
     ap.add_argument("--no-datagen", action="store_true", help="fail instead of running tools/vanilla/datagen.sh")
     ap.add_argument("--extract", help="extractor output (default: <cache>/extract/<version>)")
     ap.add_argument("--no-extract", action="store_true", help="fail instead of running tools/codegen/extractor/extract.sh")
+    ap.add_argument("--check", action="store_true",
+                    help="write nothing; exit 1 when the output folder differs from what gen.py makes (stale pkg/vanilla)")
     ap.add_argument("--local-jvm", action="store_true",
                     help="run datagen.sh and extract.sh on this machine (default: on the x570 through x570-run)")
     ap.add_argument("--commands-trace", help="vanilla capture (capture.py JSONL) with a level-4 Commands packet; "
-                    "its child order replaces the report order (default: <cache>/traces/codegen/join-core-level4.jsonl "
-                    "if it exists)")
-    ap.add_argument("--no-commands-trace", action="store_true", help="keep the report child order")
+                    "the generated body must equal it (default: <cache>/traces/codegen/join-core-level4.jsonl "
+                    "when present)")
+    ap.add_argument("--no-commands-trace", action="store_true", help="do not check the Commands body against a capture")
     ap.add_argument("--registry-trace", help="vanilla capture with full-NBT Registry Data; its compound key order "
                     "replaces the computed hash order (default: <cache>/traces/codegen/join-empty-level4.jsonl "
                     "if it exists)")
@@ -183,21 +176,25 @@ def main():
     registry_trace = None if args.no_registry_trace else (args.registry_trace or default_registry_trace(args.cache))
     extract_dir = args.extract or os.path.join(args.cache, "extract", args.version)
     extractor = os.path.join(REPO, "tools", "codegen", "extractor")
-    entity_nbt = os.path.join(extractor, "entity_nbt.py")
-    extractor_sources = [p for p in source_files(extractor) if p != entity_nbt]
+    lab = os.path.join(extractor, "lab.py")
+    extractor_sources = [p for p in source_files(extractor) if not p.endswith(".py")]
     if not args.extract:
-        # Worktrees on different branches share the cache: each extractor version gets its own folder.
+        # Worktrees on different branches share the cache: each version of the extractor and of the
+        # lab captures gets its own folder, so that no branch runs a tool again over another's output.
         extract_dir = os.path.join(args.cache, "extract", args.version, "by-source",
-                                   source_digest(extractor_sources)[:16])
+                                   source_digest(source_files(extractor))[:16])
         os.makedirs(extract_dir, exist_ok=True)
     ensure_tool_output(args, extract_dir, "extract", "blocks.json", extractor_sources,
                        ["tools/codegen/extractor/extract.sh", args.version, extract_dir])
-    ensure_tool_output(args, extract_dir, "entity_nbt", "entity_nbt.json", [entity_nbt],
-                       ["python3", "tools/codegen/extractor/entity_nbt.py", "--version", args.version,
-                        "--extract-dir", extract_dir])
+    for capture in ("entity_nbt", "block_entity_nbt"):
+        ensure_tool_output(args, extract_dir, capture, capture + ".json", [os.path.join(extractor, capture + ".py"), lab],
+                           ["python3", "tools/codegen/extractor/%s.py" % capture, "--version", args.version,
+                            "--extract-dir", extract_dir])
     try:
-        m = build_model(gen_dir, version, trace, registry_trace)
+        m = build_model(gen_dir, version, load_registry_nbt(extract_dir), registry_trace)
         load_extract(m, extract_dir)
+        if trace:
+            check_commands_capture(m, trace, 4)
     except GenError as e:
         sys.exit("gen.py: " + str(e))
     src = "Minecraft %s data generator output" % args.version
@@ -226,7 +223,6 @@ def main():
         if name.endswith(".blood"):
             with open(os.path.join(TEMPLATES, name), encoding="utf-8") as f:
                 files[name] = f.read()
-    add_generated_files(files, HOTSPOT_MATH, args.cache)
     digest = hashlib.sha256()
     for name in sorted(files):
         digest.update(name.encode() + b"\0" + files[name].encode() + b"\0")
@@ -237,9 +233,11 @@ def main():
         "Make it again with `python3 tools/codegen/gen.py`.\n\n"
         "The public API, the data sources, the decisions and the known gaps are in `tools/codegen/README.md`.\n\n"
         "- Version: %s (protocol %d, data version %d)\n- Command child order: %s\n"
-        "- NBT compound key order: %s (%d of 601 entries equal to the capture)\n- Content SHA-256: %s\n"
+        "- NBT compound key order: %s\n- Content SHA-256: %s\n"
         % (version["name"], version["protocol_version"], version["world_version"], m.commands_order_source,
-           m.registry_order_source, m.registry_nbt_matches, digest.hexdigest()))
+           m.registry_order_source, digest.hexdigest()))
+    if args.check:
+        sys.exit(check_tree(args.out, files))
     write_tree(args.out, files)
     write_harness_json(m, extract_dir, gen_dir)
     if not args.extract:

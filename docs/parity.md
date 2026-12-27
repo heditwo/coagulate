@@ -11,9 +11,9 @@ The orchestrator keeps this file. Status: `missing`, `partial`, `verified` (chec
 | Online mode: Microsoft session server, encryption (26.4 X25519 + AES-CFB8) | protocol, harness | partial (crypto with vectors, no live test) |
 | Chat, signed chat, chat types, secure profile | protocol, commands | missing |
 | Server brand "vanilla", default `server.properties`, server files and folders | server | partial |
-| Real vanilla client joins and plays (lab test) | harness | missing |
+| Real vanilla client joins and plays (lab test) | harness | partial (client completes its session on vanilla; fixed-view screenshots proven by a vanilla-against-vanilla client run, 12 of 12 views equal; Coagulate passes join, white list, walk, look and inventory; chat and block placing fail) |
 | World generation: overworld noise, biomes, carvers, features, structures (seed-exact) | worldgen | missing (flat only) |
-| Nether, End, portals, dimension travel | worldgen, gameplay | missing |
+| Nether, End, portals, dimension travel | codegen (levels, portals, travel), worldgen (generation) | missing |
 | Lighting engine (sky and block light, saved light) | blocks | missing |
 | Block behaviour: block updates, shapes, scheduled and random ticks, fluids, gravity, plants, fire | blocks | partial (water and lava spreading match vanilla tick by tick in lab scenarios) |
 | Redstone and all redstone components | redstone | partial (wire, torches, lamps, repeaters, levers and pistons match vanilla tick by tick in lab scenarios) |
@@ -32,5 +32,5 @@ The orchestrator keeps this file. Status: `missing`, `partial`, `verified` (chec
 | Advancements, recipes unlock, statistics, scoreboards, teams, bossbars | commands, gameplay | missing |
 | Weather, time, game rules, difficulty, world border | server | partial |
 | Data packs, functions, `/reload` | commands | missing |
-| Performance at vanilla tick rate under load | harness | missing |
+| Performance at vanilla tick rate under load | harness | partial (harness/load runs the same seeded swarm on both servers; no results yet) |
 | In-game parity test suite: deterministic test mode, interaction scenarios, coverage matrix, vanilla code coverage | testsuite | missing |

@@ -5,7 +5,8 @@ export MISE_QUIET=1
 here="$(cd "$(dirname "$0")" && pwd)"
 base="$HOME/.cache/coagulate/datagen/26.4.1"
 jar="$base/versions/26.4.1/server-26.4.1.jar"
-out="$HOME/.cache/coagulate/worldgen-oracle"
+# One class folder per checkout: worktrees share the cache, and their oracle sources can differ.
+out="$HOME/.cache/coagulate/worldgen-oracle/$(printf %s "$here" | sha1sum | cut -c1-12)"
 vectors="$HOME/.cache/coagulate/worldgen-vectors"
 mkdir -p "$out" "$vectors"
 cp="$jar:$(find "$base/libraries" -name '*.jar' | sort | tr '\n' ':')"

@@ -8,6 +8,7 @@ import json
 import os
 import socket
 import struct
+import typing
 import uuid
 import zlib
 
@@ -221,6 +222,47 @@ def _nbt_payload(r: Reader, kind: int, depth: int):
         return [struct.unpack(">i", r.take(4))[0] for _ in range(_nbt_len(r))]
     if kind == 12:
         return [struct.unpack(">q", r.take(8))[0] for _ in range(_nbt_len(r))]
+    raise DecodeError(f"bad NBT tag type {kind}")
+
+
+NBT_TYPES = (None, "byte", "short", "int", "long", "float", "double", "byte_array", "string", "list", "compound",
+             "int_array", "long_array")
+
+
+class Tag(typing.NamedTuple):
+    """One NBT tag with its type kept: number width, array kind, list element type (also for an empty
+    list) and the order of list elements and compound entries. A compound's value is a dict of Tag, a list's
+    value is a list of Tag, an array's value is a list of int (byte arrays signed, as in the file)."""
+    type: str
+    value: object
+    element: str | None = None
+
+
+def typed_nbt_payload(r: Reader, kind: int, depth: int = 0) -> Tag:
+    if depth > 512:
+        raise DecodeError("NBT is nested too deep")
+    if kind == 9:
+        item = r.ubyte()
+        length = r.int()
+        if length < 0 or length > 1 << 24:
+            raise DecodeError(f"bad NBT list length {length}")
+        if item == 0 and length:
+            raise DecodeError("NBT list of TAG_End is not empty")
+        if item >= len(NBT_TYPES):
+            raise DecodeError(f"bad NBT tag type {item}")
+        return Tag("list", [typed_nbt_payload(r, item, depth + 1) for _ in range(length)], NBT_TYPES[item] or "end")
+    if kind == 10:
+        out = {}
+        while True:
+            item = r.ubyte()
+            if item == 0:
+                return Tag("compound", out)
+            name = _nbt_string(r)
+            out[name] = typed_nbt_payload(r, item, depth + 1)
+    if kind == 7:
+        return Tag("byte_array", [b - 256 if b > 127 else b for b in r.take(_nbt_len(r))])
+    if 1 <= kind < len(NBT_TYPES):
+        return Tag(NBT_TYPES[kind], _nbt_payload(r, kind, depth))
     raise DecodeError(f"bad NBT tag type {kind}")
 
 

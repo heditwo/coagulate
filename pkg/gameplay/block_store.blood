@@ -1,0 +1,383 @@
+// The containers that gameplay owns, read and written on the saved form of their block entities
+// in the level (vanilla Container, WorldlyContainer and CompoundContainer for double chests), and
+// their comparator values. pkg/blocks reaches them through BlockHooks.
+namespace gameplay
+
+/// Container.getMaxStackSize: every container that gameplay owns keeps vanilla's default.
+priv const CONTAINER_MAX: i32 = 99
+
+/// The size of a block entity type that is a Container gameplay owns, or 0.
+pub fn container_kind_size(kind: str) -> u64 {
+    if kind == "minecraft:chest" || kind == "minecraft:trapped_chest" || kind == "minecraft:barrel" || kind == "minecraft:shulker_box" { return 27 }
+    if kind == "minecraft:hopper" { return 5 }
+    if kind == "minecraft:dispenser" || kind == "minecraft:dropper" || kind == "minecraft:crafter" { return 9 }
+    if is_furnace_kind(kind) { return 3 }
+    if kind == "minecraft:brewing_stand" { return 5 }
+    0
+}
+
+pub fn is_furnace_kind(kind: str) -> bool {
+    kind == "minecraft:furnace" || kind == "minecraft:blast_furnace" || kind == "minecraft:smoker"
+}
+
+/// RandomizableContainerBlockEntity: getItem, setItem and removeItem unpack the loot table first.
+priv fn is_randomizable(kind: str) -> bool {
+    kind == "minecraft:chest" || kind == "minecraft:trapped_chest" || kind == "minecraft:barrel" || kind == "minecraft:shulker_box"
+        || kind == "minecraft:hopper" || kind == "minecraft:dispenser" || kind == "minecraft:dropper" || kind == "minecraft:crafter"
+}
+
+/// The block entity at a position without loading a chunk (the ops that read get an immutable level).
+pub fn peek_block_entity(level: world.Level, x: i32, y: i32, z: i32) -> Option<world.BlockEntity> {
+    let chunk = level.chunks.get_view(world.chunk_key(x >> 4, z >> 4))?
+    let be = chunk.block_entities.get_view(world.block_entity_key(x, y, z))?
+    .Some(be.to_owned())
+}
+
+/// The block state at a position without loading a chunk.
+pub fn peek_state(level: world.Level, x: i32, y: i32, z: i32) -> u32 { blocks.get(level, x, y, z) }
+
+/// ContainerHelper.loadAllItems: the "Items" list of saved block entity data.
+pub fn stacks_from_data(s: component.Schemas, data: nbt.Compound, size: u64) -> Vec<component.Stack> {
+    let items = Vec.filled(size, component.Stack.empty())
+    let .Some(list) = data.get_list("Items") else { return items }
+    for e in list {
+        let .Some(c) = e.as_compound() else { continue }
+        let slot = (c.get_i64("Slot") ?? 0).to_u8().to_u64()
+        if slot >= size { continue }
+        if (try component.Stack.from_codec(s, e)).ok() is .Some(st) { items[slot] = st }
+    }
+    items
+}
+
+/// ContainerHelper.saveAllItems: the "Items" list, slots in order, empty stacks left out.
+pub fn items_tag(s: component.Schemas, items: [component.Stack]) -> nbt.Tag {
+    let list: Vec<nbt.Tag> = []
+    for i in 0..items.len() {
+        let st = items[i]
+        if st.is_empty() { continue }
+        let t = st.to_codec(s)
+        let .Some(c) = t.as_compound() else { continue }
+        let e = nbt.Compound.new()
+        e.put_byte("Slot", i.to_u8().to_i8())
+        for x in c.entries() { e.put(x.key, x.value.clone()) }
+        list.push(nbt.Tag.compound(e))
+    }
+    if list.is_empty() { nbt.Tag.empty_list(.End) } else { nbt.Tag.list(list) }
+}
+
+/// A stack as vanilla's saved item compound, or an empty compound for an empty stack.
+pub fn stack_compound(s: component.Schemas, st: component.Stack) -> nbt.Compound {
+    if st.is_empty() { return nbt.Compound.new() }
+    let t = st.to_codec(s)
+    match t.as_compound() {
+        .Some(c) => c.to_owned(),
+        .None => nbt.Compound.new(),
+    }
+}
+
+/// A saved item compound as a stack; anything that does not decode is the empty stack.
+pub fn compound_stack(s: component.Schemas, item: nbt.Compound) -> component.Stack {
+    if item.is_empty() { return component.Stack.empty() }
+    (try component.Stack.from_codec(s, nbt.Tag.compound(item.clone()))).ok() ?? component.Stack.empty()
+}
+
+/// Container.getMaxStackSize(stack).
+priv fn container_max(s: component.Schemas, st: component.Stack) -> i32 {
+    std.num.min(CONTAINER_MAX, item.max_stack_size(s, st))
+}
+
+/// ItemStack.getMaxStackSize, with the empty stack's 64.
+pub fn stack_max(s: component.Schemas, st: component.Stack) -> i32 {
+    if st.is_empty() { 64 } else { item.max_stack_size(s, st) }
+}
+
+// ---- Containers on block entity data ----
+
+/// One block entity of a container.
+pub struct InvPart {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub kind: str
+    pub size: u64
+    /// BlockEntity.setChanged ran: the part goes back to the level.
+    pub changed: bool = false
+    /// AbstractFurnaceBlockEntity.setItem put a different item into the input slot.
+    pub input_changed: bool = false
+    /// CrafterBlockEntity.setItem enabled these disabled slots.
+    pub enabled: Vec<u64> = []
+}
+
+/// A block container as HopperBlockEntity.getContainerAt sees it: one block entity, or the two
+/// halves of a double chest (CompoundContainer, first half first). The items are a copy that
+/// write_inv puts back.
+pub struct Inv {
+    pub parts: Vec<InvPart>
+    pub items: Vec<component.Stack>
+    /// The disabled slots of a crafter.
+    pub disabled: Vec<bool> = []
+    /// HopperBlockEntity.cooldownTime of a hopper ("TransferCooldown").
+    pub cooldown: i32 = -1
+    pub cooldown_changed: bool = false
+}
+
+pub fn Inv.size(inv: Inv) -> u64 { inv.items.len() }
+
+pub fn Inv.kind(inv: Inv) -> str { inv.parts[0].kind.clone() }
+
+/// Container.isEmpty.
+pub fn Inv.is_empty(inv: Inv) -> bool { inv.items.all { st => st.is_empty() } }
+
+priv fn Inv.part_of(inv: Inv, slot: u64) -> u64 {
+    if inv.parts.len() > 1 && slot >= inv.parts[0].size { 1 } else { 0 }
+}
+
+/// Container.setItem: the stack is limited to the container's stack size, and the block
+/// entity hooks run (a furnace input resets the cooking, a crafter slot gets enabled).
+pub fn Inv.set(mut inv: Inv, s: component.Schemas, slot: u64, move st: component.Stack) {
+    if slot >= inv.items.len() { return }
+    let kind = inv.kind()
+    let old = inv.items[slot].clone()
+    let limited = if !st.is_empty() && st.count > container_max(s, st) { st.with_count(container_max(s, st)) } else { st }
+    if is_furnace_kind(kind) && slot == 0 {
+        let same = !limited.is_empty() && component.same_item_same_components(old, limited)
+        if !same {
+            inv.parts[0].input_changed = true
+            inv.parts[0].changed = true
+        }
+    }
+    if kind == "minecraft:crafter" && slot < inv.disabled.len() && inv.disabled[slot] {
+        inv.disabled[slot] = false
+        inv.parts[0].enabled.push(slot)
+    }
+    inv.items[slot] = limited
+}
+
+/// BlockEntity.setChanged of the part that holds a slot (CompoundContainer.setChanged: both).
+pub fn Inv.mark(mut inv: Inv) {
+    for k in 0..inv.parts.len() { inv.parts[k].changed = true }
+}
+
+/// The container at a position for the ops that read (no loot unpack, no chunk load).
+pub fn peek_inv(s: component.Schemas, level: world.Level, x: i32, y: i32, z: i32) -> Option<Inv> {
+    let be = peek_block_entity(level, x, y, z)?
+    let size = container_kind_size(be.kind)
+    if size == 0 { return .None }
+    .Some(inv_of(s, InvPart { x, y, z, kind: be.kind.clone(), size }, be.data))
+}
+
+priv fn inv_of(s: component.Schemas, move part: InvPart, data: nbt.Compound) -> Inv {
+    let items = stacks_from_data(s, data, part.size)
+    let disabled: Vec<bool> = if part.kind == "minecraft:crafter" { load_crafter(data).disabled } else { [] }
+    let cooldown = get_int_or(data, "TransferCooldown", -1)
+    Inv { parts: [part], items, disabled, cooldown }
+}
+
+/// The container of one block entity, after RandomizableContainer.unpackLootTable.
+pub fn load_inv(s: component.Schemas, mut level: world.Level, mut mem: BlockMemory, x: i32, y: i32, z: i32) -> Option<Inv> {
+    let found = level.block_entity(x, y, z)?
+    let size = container_kind_size(found.kind)
+    if size == 0 { return .None }
+    if is_randomizable(found.kind) { unpack_loot(s, mut level, mut mem, x, y, z) }
+    let be = level.block_entity(x, y, z)?
+    .Some(inv_of(s, InvPart { x, y, z, kind: be.kind.clone(), size }, be.data))
+}
+
+/// Puts the changed parts back into their block entities.
+pub fn write_inv(s: component.Schemas, recipes: Recipes, mut level: world.Level, inv: Inv) {
+    let offset: u64 = 0
+    for part in inv.parts {
+        let start = offset
+        offset += part.size
+        let hopper_time = inv.cooldown_changed && part.kind == "minecraft:hopper"
+        if !part.changed && part.enabled.is_empty() && !hopper_time { continue }
+        let .Some(found) = level.block_entity(part.x, part.y, part.z) else { continue }
+        let be = found
+        if be.kind != part.kind { continue }
+        let items: Vec<component.Stack> = []
+        for i in start..offset { items.push(inv.items[i].clone()) }
+        if part.changed { be.data.put("Items", items_tag(s, items)) }
+        if hopper_time { be.data.put_int("TransferCooldown", inv.cooldown) }
+        if part.input_changed { furnace_input_reset(s, recipes, mut be.data, part.kind, items[0]) }
+        if !part.enabled.is_empty() {
+            let c = load_crafter(be.data)
+            for slot in part.enabled { c.disabled[slot] = false }
+            save_crafter(c, mut be.data)
+        }
+        level.put_block_entity(part.x, part.y, part.z, be)
+    }
+}
+
+/// AbstractFurnaceBlockEntity.setItem on the input slot with another item: getTotalCookTime and
+/// a new cooking timer.
+pub fn furnace_input_reset(s: component.Schemas, recipes: Recipes, mut data: nbt.Compound, kind: str, input: component.Stack) {
+    let f = load_furnace(data)
+    f.cook_total = match find_cooking(recipes, furnace_recipe_type(kind), input) {
+        .Some(i) => total_cook_time(recipes.all[i], f.speed),
+        .None => 200,
+    }
+    f.cook_spent = 0
+    save_furnace(f, mut data)
+}
+
+// ---- Double chests ----
+
+/// ChestBlock.getBlockType: 0 single, 1 first (right), 2 second (left).
+priv fn chest_part(state: u32) -> i32 {
+    match vanilla.block.value(state, "type") {
+        .Some(t) => if t == "right" { 1 } else if t == "left" { 2 } else { 0 },
+        .None => 0,
+    }
+}
+
+/// ChestBlock.isChestBlockedAt: a redstone conductor above. Coagulate gap: a sitting cat on the
+/// chest does not block it (entities are not visible to the host).
+priv fn chest_blocked(level: world.Level, x: i32, y: i32, z: i32) -> bool {
+    vanilla.block.flag(peek_state(level, x, y + 1, z), .RedstoneConductor)
+}
+
+/// ChestBlock.getContainer through DoubleBlockCombiner.combineWithNeigbour: the position of the
+/// other half when the chest is double, `.None` for a single chest, or no container at all
+/// (the outer `.None`) when `blocked` counts and a half is blocked.
+priv fn chest_halves(level: world.Level, state: u32, x: i32, y: i32, z: i32, check_blocked: bool) -> Option<Option<(i32, i32, i32)>> {
+    if check_blocked && chest_blocked(level, x, y, z) { return .None }
+    let part = chest_part(state)
+    if part == 0 { return .Some(.None) }
+    let (ox, oz) = chest_connected_offset(state)
+    let nx = x + ox
+    let nz = z + oz
+    let other = peek_state(level, nx, y, nz)
+    if vanilla.block.block_of(other) != vanilla.block.block_of(state) { return .Some(.None) }
+    let other_part = chest_part(other)
+    if other_part == 0 || other_part == part || vanilla.block.value(other, "facing") != vanilla.block.value(state, "facing") { return .Some(.None) }
+    if check_blocked && chest_blocked(level, nx, y, nz) { return .None }
+    let .Some(be) = peek_block_entity(level, nx, y, nz) else { return .Some(.None) }
+    if container_kind_size(be.kind) != 27 { return .Some(.None) }
+    .Some(.Some((nx, y, nz)))
+}
+
+/// ChestBlock.getConnectedDirection as an x, z step.
+pub fn chest_connected_offset(state: u32) -> (i32, i32) {
+    let facing = vanilla.block.value(state, "facing") ?? "north"
+    let h: i32 = if facing == "north" { 0 } else if facing == "east" { 1 } else if facing == "south" { 2 } else { 3 }
+    let left = vanilla.block.value(state, "type") == .Some("left")
+    let dir: i32 = if left { (h + 1) % 4 } else { (h + 3) % 4 }
+    match dir {
+        0 => (0, -1),
+        1 => (1, 0),
+        2 => (0, 1),
+        _ => (-1, 0),
+    }
+}
+
+priv fn is_chest_block(state: u32) -> bool {
+    let cls = vanilla.block.block_class(vanilla.block.block_of(state) ?? 0) ?? ""
+    cls == "ChestBlock" || cls == "TrappedChestBlock" || cls == "CopperChestBlock" || cls == "WeatheringCopperChestBlock"
+}
+
+/// The container that a hopper reaches at a position (HopperBlockEntity.getBlockContainer):
+/// a double chest as one container. Coagulate gap: composters (WorldlyContainerHolder) and the
+/// containers of other packages (jukeboxes, chiseled bookshelves, decorated pots) and of entities
+/// are not reached.
+pub fn hopper_inv_at(s: component.Schemas, mut level: world.Level, mut mem: BlockMemory, x: i32, y: i32, z: i32) -> Option<Inv> {
+    let state = level.block_at(x, y, z)
+    let inv = load_inv(s, mut level, mut mem, x, y, z)?
+    if !is_chest_block(state) { return .Some(inv) }
+    let .Some(halves) = chest_halves(level, state, x, y, z, false) else { return .Some(inv) }
+    let .Some((nx, ny, nz)) = halves else { return .Some(inv) }
+    let .Some(other) = load_inv(s, mut level, mut mem, nx, ny, nz) else { return .Some(inv) }
+    .Some(if chest_part(state) == 1 { join_invs(inv, other) } else { join_invs(other, inv) })
+}
+
+priv fn join_invs(move first: Inv, move second: Inv) -> Inv {
+    let parts: Vec<InvPart> = []
+    let items: Vec<component.Stack> = []
+    for p in first.parts { parts.push(p.clone()) }
+    for p in second.parts { parts.push(p.clone()) }
+    for st in first.items { items.push(st.clone()) }
+    for st in second.items { items.push(st.clone()) }
+    Inv { parts, items }
+}
+
+// ---- Comparator values ----
+
+/// AbstractContainerMenu.getRedstoneSignalFromContainer.
+pub fn container_signal(s: component.Schemas, items: [component.Stack]) -> i32 {
+    if items.is_empty() { return 0 }
+    let total: f32 = 0.0
+    for st in items {
+        if !st.is_empty() { total += st.count.to_f32() / container_max(s, st).to_f32() }
+    }
+    total /= items.len().to_f32()
+    (total * 14.0).to_f64().floor().to_i32() + (if total > 0.0 { 1 } else { 0 })
+}
+
+/// BlockState.getAnalogOutputSignal of the blocks whose comparator value gameplay owns.
+/// Coagulate gap: vanilla's getItem unpacks a loot table first; the host reads the level without
+/// changing it here, so a container with a loot table reads 0 until something unpacks it.
+pub fn block_analog_output(s: component.Schemas, level: world.Level, state: u32, x: i32, y: i32, z: i32) -> i32 {
+    let block = vanilla.block.block_of(state) ?? 0
+    let cls = vanilla.block.block_class(block) ?? ""
+    if is_chest_block(state) {
+        let .Some(halves) = chest_halves(level, state, x, y, z, true) else { return 0 }
+        let .Some(inv) = peek_inv(s, level, x, y, z) else { return 0 }
+        let .Some((nx, ny, nz)) = halves else { return container_signal(s, inv.items) }
+        let .Some(other) = peek_inv(s, level, nx, ny, nz) else { return container_signal(s, inv.items) }
+        let both = if chest_part(state) == 1 { join_invs(inv, other) } else { join_invs(other, inv) }
+        return container_signal(s, both.items)
+    }
+    if cls == "LecternBlock" {
+        if vanilla.block.value(state, "has_book") != .Some("true") { return 0 }
+        let .Some(be) = peek_block_entity(level, x, y, z) else { return 0 }
+        if be.kind != "minecraft:lectern" { return 0 }
+        return lectern_signal(s, load_lectern(be.data, s))
+    }
+    let .Some(inv) = peek_inv(s, level, x, y, z) else { return 0 }
+    if inv.kind() == "minecraft:crafter" { return crafter_signal(inv) }
+    container_signal(s, inv.items)
+}
+
+/// LecternBlockEntity.getRedstoneSignal.
+pub fn lectern_signal(s: component.Schemas, l: LecternState) -> i32 {
+    let progress: f32 = if l.page_count > 1 { l.page.to_f32() / (l.page_count.to_f32() - 1.0) } else { 1.0 }
+    let has_book = s.has(l.book, vanilla.id.data_component_type.WRITABLE_BOOK_CONTENT) || s.has(l.book, vanilla.id.data_component_type.WRITTEN_BOOK_CONTENT)
+    (progress * 14.0).to_f64().floor().to_i32() + (if has_book { 1 } else { 0 })
+}
+
+/// CrafterBlockEntity.getRedstoneSignal: the slots that hold an item or are disabled.
+priv fn crafter_signal(inv: Inv) -> i32 {
+    let count: i32 = 0
+    for i in 0..inv.items.len() {
+        let disabled = i < inv.disabled.len() && inv.disabled[i]
+        if !inv.items[i].is_empty() || disabled { count += 1 }
+    }
+    count
+}
+
+// ---- The host's Container access ----
+
+/// Container.getContainerSize of the block entity at a position, or -1 when it is not a
+/// container that gameplay owns.
+pub fn block_container_size(level: world.Level, x: i32, y: i32, z: i32) -> i32 {
+    let .Some(be) = peek_block_entity(level, x, y, z) else { return -1 }
+    let size = container_kind_size(be.kind)
+    if size == 0 { -1 } else { size.to_i32() }
+}
+
+/// Container.getItem. Coagulate gap: a loot table is not unpacked first (see block_analog_output).
+pub fn block_container_item(s: component.Schemas, level: world.Level, x: i32, y: i32, z: i32, slot: i32) -> nbt.Compound {
+    let .Some(inv) = peek_inv(s, level, x, y, z) else { return nbt.Compound.new() }
+    if slot < 0 || slot.to_u64() >= inv.size() { return nbt.Compound.new() }
+    stack_compound(s, inv.items[slot.to_u64()])
+}
+
+/// Container.setItem. Coagulate gap: BlockEntity.setChanged does not reach the comparators
+/// (Level.updateNeighbourForOutputSignal needs pkg/blocks' context, which the host op does not get).
+pub fn block_container_set_item(s: component.Schemas, recipes: Recipes, mut level: world.Level, mut mem: BlockMemory, x: i32, y: i32, z: i32, slot: i32, item: nbt.Compound) {
+    let .Some(found) = load_inv(s, mut level, mut mem, x, y, z) else { return }
+    let inv = found
+    if slot < 0 || slot.to_u64() >= inv.size() { return }
+    inv.set(s, slot.to_u64(), compound_stack(s, item))
+    inv.mark()
+    write_inv(s, recipes, mut level, inv)
+}

@@ -50,7 +50,7 @@ Entities and players are `u64` handles that the host chooses (for example the en
 | `reader.blood`, `fail.blood` | Brigadier StringReader with vanilla errors; failures and the `<--[HERE]` context |
 | `text.blood`, `text_codec.blood`, `resolve.blood`, `feedback.blood` | Text components (NBT and SNBT forms, resolution), shared message helpers. Java number text comes from `core.java_double`, `core.java_float` and `core.java_fixed` |
 | `tree.blood`, `dispatch.blood` | Tree access, Brigadier parse, context chains |
-| `args.blood`, `args_item.blood`, `args_resource.blood`, `selector.blood`, `range.blood`, `blocks.blood`, `ident.blood`, `slots.blood`, `nbtpath.blood`, `snbt*.blood` | Argument parsers |
+| `args.blood`, `args_item.blood`, `args_resource.blood`, `selector.blood`, `range.blood`, `blocks.blood`, `ident.blood`, `slots.blood`, `nbtpath.blood`, `snbt_args.blood` | Argument parsers (SNBT values through `nbt.read_snbt`, the vanilla SnbtGrammar in `pkg/nbt`) |
 | `engine.blood`, `run.blood` | The execution queue and the entry point `perform` |
 | `source.blood`, `host.blood`, `state.blood`, `persist.blood` | Command source, the host trait, command-owned state and its save files |
 | `selection.blood`, `scores.blood`, `fastmap.blood` | Selector, coordinate and score holder resolution; Java iteration orders. Java math and casts come from `core` (`core.floor`, `core.java_d2i`, `core.mth_sin`, ...) |
@@ -68,8 +68,8 @@ execute: as, at, positioned, rotated, facing, align, anchored, in, store (score,
 
 - Not yet ported: datapack, reload, debug, jfr, perf, fetchprofile (vanilla answers it later, from another thread), item, loot, place, waypoint.
 - Most entity and player commands are tested against vanilla only for their errors; their effects need the server's `Host` and are tested with the real client after the server integration.
-- Styled number formats set by `scoreboard ... numberformat styled` keep no style; empty command storage compounds stay in memory (vanilla removes them; the save file is the same).
-- execute: summon, on, positioned over, if/unless items and slots.
+- Styled number formats set by `scoreboard ... numberformat styled` keep no style.
+- execute: if/unless items and slots. `execute positioned over` needs the server's `Host.heightmap_height` (the blocks lead's live heightmaps; until then it answers that the position is not loaded). `execute on` needs the server's `Host.entity_relation` (the entities lead's relation data). The server implements neither `Host.entity_relation` nor `Host.vehicle` yet, so on the server no relation answers; only test hosts that implement them cover the redirect.
 - Argument parsers: inline loot tables, predicates and providers are checked only in part, and not against the command's context keys (`argument.resource.validation_failed`); some item component error texts come from `component` and differ from vanilla's codec texts.
 - Text components: `nbt` contents resolve to empty text; invalid selector patterns inside `selector` or `score` components fail when the component is resolved, not when it is parsed.
 - SNBT: a string with a lone surrogate escape (such as `"\uD83D"`) becomes U+FFFD, because `nbt` strings cannot hold lone surrogates.

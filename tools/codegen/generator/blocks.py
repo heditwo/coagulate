@@ -61,7 +61,9 @@ def emit_block_properties(m, src):
                PUSH_REACTIONS.index(s["push_reaction"]),
                sounds.index(s["sound_set"]) + 1 if s["sound_set"] else 0,
                instruments.index(s["instrument"]), fluids[s["fluid"]], s["fluid_amount"], s["face_sturdy"], flags,
-               path_types.index(s["path_type_raw"]))
+               path_types.index(s["path_type_raw"]),
+               sum(1 << i for i, v in enumerate(s["pathfindable"]) if v),
+               sum(1 << i for i, v in enumerate(s["heightmap_opaque"]) if v))
         if rec not in prop_index:
             prop_index[rec] = len(props)
             props.append(rec)
@@ -81,6 +83,8 @@ def emit_block_properties(m, src):
         out.append(int_array(name, "u8", list(cols[col]), 40))
     out.append(int_array("P_STURDY", "u32", list(cols[9]), 16))
     out.append(int_array("P_PATH_TYPE", "u8", list(cols[11]), 40))
+    out.append(int_array("P_PATHFINDABLE", "u8", list(cols[12]), 40))
+    out.append(int_array("P_HEIGHTMAP_OPAQUE", "u8", list(cols[13]), 40))
     out.append(str_array("PATH_TYPE_NAME", path_types, 4))
     out.append(int_array("P_FLAGS", "u32", list(cols[10]), 16))
     out.append(str_array("SOUND_SET_NAME", sounds, 4))

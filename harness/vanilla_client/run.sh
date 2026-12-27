@@ -13,6 +13,8 @@
 #   CLIENT_SELF=1                       vanilla against vanilla: java-ref twice, each with a new world
 #                                       (the second as java-ref-2); proves that the compared
 #                                       screenshots repeat in vanilla
+#   CLIENT_TRACE=0                      connect the client directly (default: through the recording proxy,
+#                                       traces in <run>/<label>/traces/*.jsonl, same format as the diff traces)
 #   KEEP_LAB=1                          do not remove the private project at the end
 set -euo pipefail
 export MISE_QUIET=1
@@ -99,8 +101,29 @@ for lane in "${lanes[@]}"; do
     compose up -d --wait mocksession
   fi
   compose up -d --wait "$server"
+  target="$server"
+  if [[ "${CLIENT_TRACE:-1}" == "1" ]]; then
+    # The recording proxy (harness/joinkit/proxy.py) also ends the encryption in online mode, so the
+    # traces hold the real client's serverbound packets: ground truth for the serverbound decoders.
+    mkdir -p "$out/proxy"
+    COAGULATE_TRACE_DIR="$out/proxy" compose up -d --wait --force-recreate "proxy-$server"
+    target="proxy-$server"
+  fi
   COAGULATE_CLIENT_OUT="$out" compose run --rm vanilla-client \
-    --server "$server:25565" --rcon "$server:25575" --label "$label" "${client_auth[@]}" || status=1
+    --server "$target:25565" --rcon "$server:25575" --label "$label" "${client_auth[@]}" || status=1
+  if [[ "$target" != "$server" ]]; then
+    # The proxy writes a trace's end line when both sides have closed.
+    compose stop -t 30 "proxy-$server" >/dev/null 2>&1 || true
+    compose logs --no-color "proxy-$server" > "$out/proxy.log" 2>&1 || true
+    compose rm -sf "proxy-$server" >/dev/null 2>&1 || true
+    mkdir -p "$out/traces"
+    find "$out/proxy" -name '*.jsonl' -exec mv -t "$out/traces" {} + 2>/dev/null || true
+    rm -rf "$out/proxy"
+    if ! compgen -G "$out/traces/*.jsonl" >/dev/null; then
+      echo "no proxy trace for $label" >&2
+      status=1
+    fi
+  fi
   compose logs --no-color "$server" > "$out/server.log" 2>&1 || true
   compose stop "$server" >/dev/null
 done

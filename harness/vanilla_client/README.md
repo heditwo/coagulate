@@ -28,7 +28,9 @@ The run uses the compose project `coagulate-client` (never `coagulate-lab`). It 
 
 Vanilla against vanilla: `CLIENT_SELF=1 harness/vanilla_client/run.sh` runs `java-ref` twice, each with a new world, and compares the fixed views of the two runs. It must pass; it proves that the compared screenshots repeat in vanilla.
 
-Output: `~/.cache/coagulate/client-runs/<UTC time>/` (`latest` is a link). Per server: `report.json`, `client.log` (client standard output), `game/` (game folder with `logs/latest.log` and `options.txt`), `screenshots/`, `server.log`. At the top: `report.json` (summary), `compare-fixed-*.json` and `diff-fixed-*.png` (red tiles are different, dark pixels are masked). These files contain data from Mojang programs: they stay in the cache.
+Output: `~/.cache/coagulate/client-runs/<UTC time>/` (`latest` is a link). Per server: `report.json`, `client.log` (client standard output), `game/` (game folder with `logs/latest.log` and `options.txt`), `screenshots/`, `server.log`, `traces/*.jsonl` and `proxy.log`. At the top: `report.json` (summary), `compare-fixed-*.json` and `diff-fixed-*.png` (red tiles are different, dark pixels are masked). These files contain data from Mojang programs: they stay in the cache.
+
+The client connects through the recording proxy (`harness/joinkit/proxy.py`, service `proxy-<server>`), which also ends the encryption in online mode. So `traces/` holds every packet in both directions, in the format of the differential traces, including the serverbound packets that only a real client sends. `CLIENT_TRACE=0` connects the client directly. A lane without a trace fails the run.
 
 ## Session steps
 

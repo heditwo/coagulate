@@ -14,6 +14,8 @@ Scenario file format (tools/oracles/blocks/scenarios/*.txt), one item per line:
   /command            an RCON command (positions relative to nothing: write absolute coordinates)
   tick N              run N game ticks with /tick step
   observe             save and copy the region files
+  restart             stop the server (it saves), start it again, wait for the scenario area, and
+                      freeze the game again; the chunks then load from the saved files
 The pkg/blocks golden tests replay the same file and compare every observation.
 """
 
@@ -66,6 +68,31 @@ class Lab:
         out = sh(["docker", "exec", self.container, "sh", "-c", script, command]).stdout.strip()
         return out
 
+    def wait_for_area(self):
+        # Keep the scenario area loaded, and wait until it is, before freezing the game.
+        self.rcon("forceload add -16 -16 47 47")
+        deadline = time.time() + 120
+        while not all("passed" in self.rcon(f"execute if loaded {x} 200 {z}") for x in (-16, 0, 16, 32, 47) for z in (-16, 0, 16, 32, 47)):
+            if time.time() > deadline:
+                raise SystemExit("scenario area did not load")
+            time.sleep(0.5)
+        self.rcon("tick freeze")
+
+    def restart(self):
+        os.chdir(HARNESS)
+        self.compose("stop", "-t", "300", "java-ref")
+        self.compose("up", "-d", "--wait", "java-ref")
+        deadline = time.time() + 300
+        while True:
+            try:
+                self.rcon("time query gametime")
+                break
+            except subprocess.CalledProcessError:
+                if time.time() > deadline:
+                    raise SystemExit("the server did not answer after the restart")
+                time.sleep(1)
+        self.wait_for_area()
+
     def game_time(self):
         out = self.rcon("time query gametime")
         return int("".join(c for c in out if c.isdigit()) or "0")
@@ -114,6 +141,9 @@ def run_scenario(lab, path, out_root):
                 if lab.game_time() != before + 1:
                     raise SystemExit(f"tick step ran more than one tick (from {before} to {lab.game_time()})")
             log.append(line)
+        elif line == "restart":
+            lab.restart()
+            log.append(line)
         elif line == "observe":
             log.append(f"save => {lab.rcon('save-all flush')}")
             lab.copy_region(os.path.join(out, str(index)))
@@ -142,14 +172,7 @@ def main():
     lab = Lab(args.project)
     lab.up()
     try:
-        # Keep the scenario area loaded, and wait until it is, before freezing the game.
-        lab.rcon("forceload add -16 -16 47 47")
-        deadline = time.time() + 120
-        while not all("passed" in lab.rcon(f"execute if loaded {x} 200 {z}") for x in (-16, 0, 16, 32, 47) for z in (-16, 0, 16, 32, 47)):
-            if time.time() > deadline:
-                raise SystemExit("scenario area did not load")
-            time.sleep(0.5)
-        lab.rcon("tick freeze")
+        lab.wait_for_area()
         # Random ticks use the level random, which no replay can follow.
         lab.rcon("gamerule random_tick_speed 0")
         for f in files:

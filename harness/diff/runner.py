@@ -44,6 +44,7 @@ Step kinds (one key per step, plus optional "expect", "settle" and "note"):
 import argparse
 import json
 import os
+import re
 import sys
 import time
 
@@ -55,6 +56,10 @@ DEFAULT_SETTLE = 0.3
 # After a join, the server keeps sending chunks; wait for them, so that the next step's window and
 # the chunk count do not depend on load speed.
 JOIN_SETTLE = 2.0
+# Ping Request values of the step barrier (one per step, the same on every server) and the wait for the Pong.
+BARRIER_PING = plan.BARRIER_PING
+BARRIER_TIMEOUT = 15.0
+BARRIER_GAME_TIME = re.compile(r"The game time is -?\d+ tick\(s\)")
 
 
 class Rcon:
@@ -64,6 +69,7 @@ class Rcon:
         self.struct = struct
         self.sock = socket.create_connection((host, port), timeout=15)
         self.next_id = 1
+        self.broken = ""
         self._send(3, password)
         if self._receive()[0] == -1:
             raise PermissionError("RCON authentication failed")
@@ -91,8 +97,21 @@ class Rcon:
         return request_id, body[8:-2].decode("utf-8", "replace")
 
     def command(self, text: str) -> str:
-        self._send(2, text)
-        return self._receive()[1]
+        """Runs a command and returns the reply. A timeout or a reply to another request breaks the
+        connection for good, so that a late reply can never become the answer to a later command."""
+        if self.broken:
+            raise ConnectionError(f"RCON connection unusable: {self.broken}")
+        try:
+            # A send that times out may have written part of a frame, so the stream is unusable too.
+            request_id = self._send(2, text)
+            reply_id, body = self._receive()
+        except (OSError, ConnectionError) as error:
+            self.broken = f"{type(error).__name__}: {error}"
+            raise
+        if reply_id != request_id:
+            self.broken = f"reply {reply_id} to request {request_id}"
+            raise ConnectionError(f"RCON reply {reply_id} does not answer request {request_id}")
+        return body
 
 
 _REGISTRIES: dict | None = None
@@ -160,9 +179,15 @@ class Runner:
             settle = step.get("settle", JOIN_SETTLE if kind == "join" else DEFAULT_SETTLE if self.bots else 0.0)
             if settle:
                 time.sleep(settle)
+            if self.bots:
+                try:
+                    record["end_game_time"] = self.barrier(index)
+                except Exception as failure:  # a step without a known end makes the lane unusable
+                    record["error"] = f"barrier: {type(failure).__name__}: {failure}"
+                    error = record["error"]
             record["end"] = time.time()
             self.records.append(record)
-            if "error" in record and kind in ("join",):
+            if "error" in record and (kind in ("join",) or error):
                 error = record["error"]
                 break
         bots = {}
@@ -172,6 +197,21 @@ class Runner:
             bot.close()
         return {"scenario": scenario["name"], "server": self.args.server, "started": started,
                 "finished": time.time(), "steps": self.records, "bots": bots, "error": error}
+
+    def barrier(self, step: int) -> str:
+        """Ends a step only after the server has run what the step sent and the players have received
+        the answers: an RCON 'time query gametime' (its reply comes after the main-thread tasks queued before
+        it; it sends nothing to players, not even to operators), then a Ping Request from each player, whose
+        Pong Response comes on the same connection after the packets sent before it. Returns the game time
+        reply, which tells in which tick the step ended. Any failure raises: the step boundary is then
+        unknown."""
+        reply = self.rcon.command("time query gametime")
+        if not BARRIER_GAME_TIME.fullmatch(reply):
+            raise ConnectionError(f"the game time query answered {reply!r}")
+        for name, bot in sorted(self.bots.items()):
+            if bot.alive():
+                bot.sync(BARRIER_PING + step, BARRIER_TIMEOUT)
+        return reply
 
     def bot(self, name: str) -> Bot:
         if name not in self.bots:

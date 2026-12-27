@@ -1,0 +1,254 @@
+// Vanilla's container components as slot collections: ContainerComponentManipulator and the
+// Mutable forms of ItemContainerContents, BundleContents and ChargedProjectiles.
+namespace loot
+
+/// ItemStackTemplate.create from its codec form (a map, or an item id alone).
+priv fn template_stack(sch: component.Schemas, t: nbt.Tag) -> component.Stack {
+    if t.as_str() is .Some(id) {
+        let .Some(item) = sch.item_id(with_ns(id.to_owned())) else { return component.Stack.empty() }
+        return component.Stack.of(item, 1)
+    }
+    (try component.Stack.from_codec(sch, t)).ok() ?? component.Stack.empty()
+}
+
+/// ContainerComponent.itemCopies of a component on a stack; nothing when the stack has none.
+/// ItemContainerContents keeps its empty slots up to the last slot index.
+pub fn component_items(sch: component.Schemas, st: component.Stack, kind: u32) -> Vec<component.Stack> {
+    let out: Vec<component.Stack> = []
+    let .Some(value) = sch.get(st, kind) else { return out }
+    let .Some(list) = value.as_list() else { return out }
+    if kind != vanilla.id.data_component_type.CONTAINER {
+        for x in list { out.push(template_stack(sch, x)) }
+        return out
+    }
+    let size: u64 = 0
+    for x in list {
+        if container_slot(x) is .Some(i) { size = std.num.max(size, i + 1) }
+    }
+    for _ in 0..size { out.push(component.Stack.empty()) }
+    for x in list {
+        let .Some(i) = container_slot(x) else { continue }
+        let .Some(c) = x.as_compound() else { continue }
+        if c.get("item") is .Some(item) { out[i] = template_stack(sch, item) }
+    }
+    out
+}
+
+priv fn container_slot(t: nbt.Tag) -> Option<u64> {
+    let c = t.as_compound()?
+    let i = c.get("slot")?.as_i64()?
+    if i < 0 || i > 255 { return .None }
+    .Some(i.to_u64())
+}
+
+/// A fraction of a bundle (org.apache.commons.lang3.math.Fraction), always in lowest terms.
+@derive(Copy, Eq, Show)
+priv struct Frac {
+    num: i64
+    den: i64
+}
+
+priv const FRAC_ZERO: Frac = Frac { num: 0, den: 1 }
+
+priv fn gcd(a: i64, b: i64) -> i64 {
+    let x = if a < 0 { -a } else { a }
+    let y = if b < 0 { -b } else { b }
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    if x == 0 { 1 } else { x }
+}
+
+/// The reduced fraction, or None when it does not fit Fraction's int fields (vanilla's
+/// ArithmeticException).
+priv fn frac(num: i64, den: i64) -> Option<Frac> {
+    let g = gcd(num, den)
+    let n = num / g
+    let d = den / g
+    if d < 0 { return frac(-n, -d) }
+    let limit: i64 = 2147483647
+    if n > limit || n < -limit || d > limit { return .None }
+    .Some(Frac { num: n, den: d })
+}
+
+priv fn Frac.add(a: Frac, b: Frac) -> Option<Frac> { frac(a.num * b.den + b.num * a.den, a.den * b.den) }
+
+priv fn Frac.sub(a: Frac, b: Frac) -> Option<Frac> { frac(a.num * b.den - b.num * a.den, a.den * b.den) }
+
+priv fn Frac.times(a: Frac, count: i32) -> Option<Frac> { frac(a.num * count.to_i64(), a.den) }
+
+priv fn Frac.at_most_one(a: Frac) -> bool { a.num <= a.den }
+
+priv fn Frac.below_one(a: Frac) -> bool { a.num < a.den }
+
+/// BundleContents.getWeight: a nested bundle weighs its contents plus 1/16, bees weigh 1, other
+/// items 1 / max stack size. None is the DataResult error of an excessive weight.
+priv fn item_weight(sch: component.Schemas, st: component.Stack) -> Option<Frac> {
+    if sch.get(st, vanilla.id.data_component_type.BUNDLE_CONTENTS).is_some() {
+        let inner = content_weight(sch, component_items(sch, st, vanilla.id.data_component_type.BUNDLE_CONTENTS))?
+        return inner.add(Frac { num: 1, den: 16 })
+    }
+    if sch.get(st, vanilla.id.data_component_type.BEES) is .Some(bees) {
+        if bees.as_list() is .Some(list) {
+            if !list.is_empty() { return .Some(Frac { num: 1, den: 1 }) }
+        }
+    }
+    frac(1, std.num.max(item.max_stack_size(sch, st), 1).to_i64())
+}
+
+/// BundleContents.computeContentWeight.
+priv fn content_weight(sch: component.Schemas, items: [component.Stack]) -> Option<Frac> {
+    let total = FRAC_ZERO
+    for st in items {
+        let w = item_weight(sch, st)?
+        total = total.add(w.times(st.count)?)?
+    }
+    .Some(total)
+}
+
+/// BundleContents.canItemBeInBundle: shulker boxes do not fit (BlockItem.canFitInsideContainerItems).
+priv fn fits_in_bundle(sch: component.Schemas, st: component.Stack) -> bool {
+    !st.is_empty() && !sch.item_name(st.item).ends_with("shulker_box")
+}
+
+/// BundleContents.Mutable.getWeightWithAddedItems.
+priv fn weight_with(sch: component.Schemas, weight: Frac, st: component.Stack) -> Option<Frac> {
+    if !fits_in_bundle(sch, st) { return .None }
+    let w = item_weight(sch, st)?
+    let next = weight.add(w.times(st.count)?)?
+    if next.at_most_one() { .Some(next) } else { .None }
+}
+
+/// ContainerComponent.Mutable of one of the three components.
+priv struct Mutable {
+    kind: u32
+    items: Vec<component.Stack>
+    weight: Frac = FRAC_ZERO
+    /// BundleContents.Mutable.needsFlattening.
+    flatten: bool = false
+}
+
+/// ContainerComponent.asMutable of the component on a stack (its empty value when it has none).
+/// A bundle whose weight is an error starts empty.
+priv fn mutable_of(sch: component.Schemas, st: component.Stack, kind: u32) -> Mutable {
+    let items = component_items(sch, st, kind)
+    if kind != vanilla.id.data_component_type.BUNDLE_CONTENTS { return Mutable { kind, items } }
+    let .Some(weight) = content_weight(sch, items) else { return Mutable { kind, items: [] } }
+    Mutable { kind, items, weight }
+}
+
+priv fn is_bundle(m: Mutable) -> bool { m.kind == vanilla.id.data_component_type.BUNDLE_CONTENTS }
+
+/// SimpleMutableContainer.setItem, with BundleContents.Mutable's weight check.
+priv fn mutable_set(mut m: Mutable, sch: component.Schemas, i: u64, move st: component.Stack) -> bool {
+    if i >= m.items.len() { return false }
+    if !is_bundle(m) {
+        m.items[i] = st
+        return true
+    }
+    let current = m.items[i].clone()
+    let adjusted = if current.is_empty() {
+        m.weight
+    } else {
+        let .Some(w) = item_weight(sch, current) else { return false }
+        let .Some(stacked) = w.times(current.count) else { return false }
+        let .Some(rest) = m.weight.sub(stacked) else { return false }
+        rest
+    }
+    let next = if st.is_empty() { adjusted } else {
+        let .Some(w) = weight_with(sch, adjusted, st) else { return false }
+        w
+    }
+    m.items[i] = st
+    m.weight = next
+    m.flatten = true
+    true
+}
+
+/// GrowableMutableContainer.canInsertNewSlots.
+priv fn mutable_can_insert(m: Mutable) -> bool {
+    if m.kind == vanilla.id.data_component_type.CONTAINER { return m.items.len() < 256 }
+    if m.kind == vanilla.id.data_component_type.CHARGED_PROJECTILES { return m.items.len() < 1024 }
+    m.weight.below_one()
+}
+
+/// GrowableMutableContainer.addSlotWithItem and its overrides.
+priv fn mutable_add(mut m: Mutable, sch: component.Schemas, mut items: ItemProvider) -> bool {
+    if m.kind == vanilla.id.data_component_type.CONTAINER {
+        m.items.push(items.next())
+        return true
+    }
+    if !items.find_next_non_empty() { return false }
+    if m.kind == vanilla.id.data_component_type.CHARGED_PROJECTILES {
+        m.items.push(items.next())
+        return true
+    }
+    let .Some(next) = weight_with(sch, m.weight, items.peek()) else { return false }
+    m.items.push(items.next())
+    m.weight = next
+    m.flatten = true
+    true
+}
+
+/// BundleContents.Mutable.mergeIdenticalStacks.
+priv fn bundle_merge(mut m: Mutable, sch: component.Schemas) {
+    if !m.flatten { return }
+    let i: u64 = 0
+    while i < m.items.len() {
+        let st = m.items[i].clone()
+        if st.is_empty() {
+            remove_at(mut m.items, i)
+            continue
+        }
+        if same_stack_after(sch, m.items, st, i + 1) is .Some(j) {
+            let merged = st.with_count(st.count + m.items[j].count)
+            m.items[j] = merged
+            remove_at(mut m.items, i)
+            continue
+        }
+        i += 1
+    }
+    m.flatten = false
+}
+
+/// BundleContents.Mutable.findStackIndexWithinRange to the end of the list.
+priv fn same_stack_after(sch: component.Schemas, items: [component.Stack], st: component.Stack, from: u64) -> Option<u64> {
+    if !item.is_stackable(sch, st) { return .None }
+    for j in from..items.len() {
+        if component.same_item_same_components(items[j], st) { return .Some(j) }
+    }
+    .None
+}
+
+priv fn remove_at(mut items: Vec<component.Stack>, i: u64) {
+    let rest: Vec<component.Stack> = []
+    for j in 0..items.len() {
+        if j != i { rest.push(items[j].clone()) }
+    }
+    items = rest
+}
+
+/// ContainerComponent.Mutable.toImmutable in codec form.
+priv fn mutable_tag(mut m: Mutable, sch: component.Schemas) -> nbt.Tag {
+    if is_bundle(m) { bundle_merge(mut m, sch) }
+    let list: Vec<nbt.Tag> = []
+    if m.kind == vanilla.id.data_component_type.CONTAINER {
+        for i in 0..m.items.len() {
+            if m.items[i].is_empty() { continue }
+            let c = nbt.Compound.new()
+            c.put_int("slot", i.to_i32())
+            c.put("item", m.items[i].to_codec(sch))
+            list.push(nbt.Tag.compound(c))
+        }
+    } else {
+        for st in m.items {
+            if !st.is_empty() { list.push(st.to_codec(sch)) }
+        }
+    }
+    let value = nbt.Tag.list(list)
+    let .Some(def) = sch.component(m.kind) else { return value }
+    let node = def.node
+    (try sch.normalize(node, value)).ok() ?? value
+}

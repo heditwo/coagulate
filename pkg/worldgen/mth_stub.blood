@@ -1,0 +1,247 @@
+// Coagulate code, not derived from OpenJDK: the machine model that the generated HotSpot stub
+// translations (mth_stub_{sin,cos,pow}_N.blood, mth_stub_data.blood) run on.
+
+/// A model of the x86-64 machine state that the HotSpot libm stubs use: SSE registers with two
+/// 64-bit lanes, 32-bit and 64-bit general registers, the flags of the last instruction that sets
+/// them, the stack frame and the constant tables. `mth_stub_{sin,cos,pow}_N.blood` run the stubs on it, so
+/// that `Math.sin`, `Math.cos` and `Math.pow` give the bits that the vanilla server gets on
+/// x86-64 (the stubs differ from correctly rounded results in the last bit for some inputs), with
+/// all their special cases.
+///
+/// `dpow` starts from the `rcpps` approximate reciprocal, which is not the same on every CPU.
+/// `rcp32` gives the full `rcpps` result from a table measured on AMD Zen 2, the machine of the
+/// oracle (tools/oracles/worldgen/rcpps_table.c).
+namespace worldgen
+
+priv const STUB_DATA_BASE: u64 = 0x100000
+priv const STUB_STACK: u64 = 0x40000000
+
+/// The registers of a stub: the SSE registers as low and high lanes, the general registers and the flags.
+pub struct StubState {
+    pub xmm0l: u64 = 0
+    pub xmm0h: u64 = 0
+    pub xmm1l: u64 = 0
+    pub xmm1h: u64 = 0
+    pub xmm2l: u64 = 0
+    pub xmm2h: u64 = 0
+    pub xmm3l: u64 = 0
+    pub xmm3h: u64 = 0
+    pub xmm4l: u64 = 0
+    pub xmm4h: u64 = 0
+    pub xmm5l: u64 = 0
+    pub xmm5h: u64 = 0
+    pub xmm6l: u64 = 0
+    pub xmm6h: u64 = 0
+    pub xmm7l: u64 = 0
+    pub xmm7h: u64 = 0
+    pub rax: u64 = 0
+    pub rbx: u64 = 0
+    pub rcx: u64 = 0
+    pub rdx: u64 = 0
+    pub rsi: u64 = 0
+    pub rdi: u64 = 0
+    pub r8: u64 = 0
+    pub r9: u64 = 0
+    pub r10: u64 = 0
+    pub r11: u64 = 0
+    pub rsp: u64 = 0
+    pub fl: StubFlags
+}
+
+pub fn StubState.new() -> StubState { StubState { rsp: STUB_STACK, fl: StubFlags.none() } }
+
+/// The flags of the last instruction that set them.
+@derive(Copy)
+pub struct StubFlags {
+    res: u64
+    zf: bool
+    sf: bool
+    cf: bool
+    of: bool
+}
+
+pub fn StubFlags.none() -> StubFlags { StubFlags { res: 0, zf: false, sf: false, cf: false, of: false } }
+
+priv fn sign32(v: u64) -> bool { (v >> 31) & 1 == 1 }
+
+@overflow(wrap)
+priv fn flags_sub32(a: u64, b: u64) -> StubFlags {
+    let r = (a - b) & 0xFFFFFFFF
+    StubFlags { res: r, zf: r == 0, sf: sign32(r), cf: a < b, of: sign32(a) != sign32(b) && sign32(r) != sign32(a) }
+}
+
+@overflow(wrap)
+priv fn flags_add32(a: u64, b: u64) -> StubFlags {
+    let full = a + b
+    let r = full & 0xFFFFFFFF
+    StubFlags { res: r, zf: r == 0, sf: sign32(r), cf: full > 0xFFFFFFFF, of: sign32(a) == sign32(b) && sign32(r) != sign32(a) }
+}
+
+@overflow(wrap)
+priv fn flags_sub64(a: u64, b: u64) -> StubFlags {
+    let r = a - b
+    let sa = (a >> 63) == 1
+    let sb = (b >> 63) == 1
+    let sr = (r >> 63) == 1
+    StubFlags { res: r, zf: r == 0, sf: sr, cf: a < b, of: sa != sb && sr != sa }
+}
+
+priv fn flags_logic32(r: u64) -> StubFlags { StubFlags { res: r & 0xFFFFFFFF, zf: (r & 0xFFFFFFFF) == 0, sf: sign32(r), cf: false, of: false } }
+
+/// `sar` (0), `shr` (1) and `shl` (2) on 32 bits; a zero count changes nothing.
+@overflow(wrap)
+priv fn flags_shift32(prev: StubFlags, kind: i32, a: u64, count: u64) -> StubFlags {
+    if count == 0 { return StubFlags { res: a, zf: prev.zf, sf: prev.sf, cf: prev.cf, of: prev.of } }
+    let r: u64 = 0
+    let cf = false
+    if kind == 2 {
+        r = (a << count) & 0xFFFFFFFF
+        cf = (a >> (32 - count)) & 1 == 1
+    } else if kind == 1 {
+        r = a >> count
+        cf = (a >> (count - 1)) & 1 == 1
+    } else {
+        let s = if sign32(a) { (a | 0xFFFFFFFF00000000).to_i64() } else { a.to_i64() }
+        r = (s >> count.to_i64()).to_u64() & 0xFFFFFFFF
+        cf = (s >> (count - 1).to_i64()) & 1 == 1
+    }
+    StubFlags { res: r, zf: r == 0, sf: sign32(r), cf, of: prev.of }
+}
+
+@overflow(wrap)
+priv fn flags_add64(a: u64, b2: u64) -> StubFlags {
+    let r = a + b2
+    let sa = (a >> 63) == 1
+    let sb = (b2 >> 63) == 1
+    let sr = (r >> 63) == 1
+    StubFlags { res: r, zf: r == 0, sf: sr, cf: r < a, of: sa == sb && sr != sa }
+}
+
+/// `sbb`: subtraction with the borrow of the last flags.
+@overflow(wrap)
+priv fn flags_sbb64(a: u64, b2: u64, borrow: bool) -> StubFlags {
+    let c: u64 = if borrow { 1 } else { 0 }
+    let r = a - b2 - c
+    let sa = (a >> 63) == 1
+    let sb = (b2 >> 63) == 1
+    let sr = (r >> 63) == 1
+    StubFlags { res: r, zf: r == 0, sf: sr, cf: a < b2 || (a - b2) < c, of: sa != sb && sr != sa }
+}
+
+priv fn flags_logic64(r: u64) -> StubFlags { StubFlags { res: r, zf: r == 0, sf: (r >> 63) == 1, cf: false, of: false } }
+
+/// `shr` (1) and `shl` (2) on 64 bits; a zero count changes nothing.
+@overflow(wrap)
+priv fn flags_shift64(prev: StubFlags, kind: i32, a: u64, count: u64) -> StubFlags {
+    if count == 0 { return StubFlags { res: a, zf: prev.zf, sf: prev.sf, cf: prev.cf, of: prev.of } }
+    let r = if kind == 2 { a << count } else { a >> count }
+    let cf = if kind == 2 { (a >> (64 - count)) & 1 == 1 } else { (a >> (count - 1)) & 1 == 1 }
+    StubFlags { res: r, zf: r == 0, sf: (r >> 63) == 1, cf, of: prev.of }
+}
+
+/// `cvttsd2si` to 32 bits: truncation, and the integer indefinite value out of range.
+priv fn trunc32(v: f64) -> u64 {
+    if std.f64.is_nan(v) || v >= 2147483648.0 || v <= -2147483649.0 { return 0x80000000 }
+    (v.to_i64() & 0xFFFFFFFF).to_u64()
+}
+
+/// `cvttsd2si` to 64 bits.
+priv fn trunc64(v: f64) -> u64 {
+    if std.f64.is_nan(v) || v >= 9223372036854775808.0 || v < -9223372036854775808.0 { return 0x8000000000000000 }
+    v.to_i64().to_u64()
+}
+
+/// `bsr`: the index of the highest set bit; the destination keeps its value for 0.
+priv fn flags_bsr(src: u64, dst: u64) -> StubFlags {
+    if src == 0 { return StubFlags { res: dst, zf: true, sf: false, cf: false, of: false } }
+    let i: u64 = 63
+    while (src >> i) & 1 == 0 { i -= 1 }
+    StubFlags { res: i, zf: false, sf: false, cf: false, of: false }
+}
+
+priv fn signed32(v: u64) -> i32 { (v & 0xFFFFFFFF).to_u32().to_i32() }
+
+priv fn f(v: u64) -> f64 { std.f64.from_bits(v) }
+
+priv fn b(v: f64) -> u64 { v.to_bits() }
+
+priv fn shuf_word(lo: u64, hi: u64, imm: i64, i: i64) -> u64 {
+    let k = (imm >> (2 * i)) & 3
+    if k == 0 { lo & 0xFFFFFFFF } else if k == 1 { lo >> 32 } else if k == 2 { hi & 0xFFFFFFFF } else { hi >> 32 }
+}
+
+/// `pshufd`: each 32-bit word of the result takes the word of the source that `imm` selects.
+priv fn shuf(lo: u64, hi: u64, imm: i64) -> (u64, u64) {
+    (shuf_word(lo, hi, imm, 0) | (shuf_word(lo, hi, imm, 1) << 32), shuf_word(lo, hi, imm, 2) | (shuf_word(lo, hi, imm, 3) << 32))
+}
+
+priv fn srl_d(v: u64, n: u64) -> u64 { ((v & 0xFFFFFFFF) >> n) | (((v >> 32) >> n) << 32) }
+
+@overflow(wrap)
+priv fn add_d(a: u64, b2: u64) -> u64 { ((a + b2) & 0xFFFFFFFF) | ((((a >> 32) + (b2 >> 32)) & 0xFFFFFFFF) << 32) }
+
+/// `mulss`: the low 32 bits as floats; the other bits stay.
+priv fn mul_ss(a: u64, b2: u64) -> u64 {
+    let p = std.f32.from_bits((a & 0xFFFFFFFF).to_u32()) * std.f32.from_bits((b2 & 0xFFFFFFFF).to_u32())
+    (a & 0xFFFFFFFF00000000) | p.to_bits().to_u64()
+}
+
+/// The CPU whose `rcpps` the pow stub uses: AMD Zen 2 (0, the oracle) or Intel (1).
+pub const CPU_AMD: i32 = 0
+pub const CPU_INTEL: i32 = 1
+
+priv fn rcp_step(cpu: i32, m: u32) -> u64 {
+    let n = if cpu == CPU_INTEL { RCP_INTEL_M.len() } else { RCP_AMD_M.len() }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        let step = if cpu == CPU_INTEL { RCP_INTEL_M[mid] } else { RCP_AMD_M[mid] }
+        if step <= m { lo = mid } else { hi = mid }
+    }
+    if cpu == CPU_INTEL { RCP_INTEL_R[lo].to_u64() } else { RCP_AMD_R[lo].to_u64() }
+}
+
+/// `rcpps` of one float, from the measured table of results for each mantissa.
+priv fn rcp32(v: u64, cpu: i32) -> u64 {
+    let sign = v & 0x80000000
+    let e = (v >> 23) & 0xFF
+    let m = (v & 0x7FFFFF).to_u32()
+    if e == 0 { return sign | 0x7F800000 }
+    if e == 255 { return if m == 0 { sign } else { v | 0x400000 } }
+    let r = rcp_step(cpu, m)
+    let re = ((r >> 23) & 0xFF).to_i64() + 127 - e.to_i64()
+    if re <= 0 { return sign }
+    sign | (re.to_u64() << 23) | (r & 0x7FFFFF)
+}
+
+priv fn rcp_ps(v: u64, cpu: i32) -> u64 { rcp32(v & 0xFFFFFFFF, cpu) | (rcp32(v >> 32, cpu) << 32) }
+
+/// The stack frame and the constant tables of the stub, by address.
+pub struct StubMemory {
+    stack: Vec<u32>
+}
+
+pub fn StubMemory.new() -> StubMemory { StubMemory { stack: Vec.filled(16, 0u32) } }
+
+@overflow(wrap)
+pub fn StubMemory.read32(p: StubMemory, addr: u64) -> u64 {
+    if addr >= STUB_STACK { return p.stack[(addr - STUB_STACK) / 4].to_u64() }
+    STUB_DATA[(addr - STUB_DATA_BASE) / 4].to_u64()
+}
+
+@overflow(wrap)
+pub fn StubMemory.read64(p: StubMemory, addr: u64) -> u64 { p.read32(addr) | (p.read32(addr + 4) << 32) }
+
+@overflow(wrap)
+pub fn StubMemory.read16(p: StubMemory, addr: u64) -> u64 { (p.read32(addr & ~3u64) >> ((addr & 3) * 8)) & 0xFFFF }
+
+@overflow(wrap)
+pub fn StubMemory.write32(mut p: StubMemory, addr: u64, v: u64) { p.stack[(addr - STUB_STACK) / 4] = (v & 0xFFFFFFFF).to_u32() }
+
+@overflow(wrap)
+pub fn StubMemory.write64(mut p: StubMemory, addr: u64, v: u64) {
+    p.write32(addr, v)
+    p.write32(addr + 4, v >> 32)
+}
+

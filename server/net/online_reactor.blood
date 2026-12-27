@@ -1,0 +1,244 @@
+namespace coagulate.reactor
+
+priv fn login_frame(r: Reactor, mut auth: coagulate.online.Auth, mut login: coagulate.online.Login, token: u64, mut c: Conn, body: [u8]) -> coagulate.session.Outcome {
+    let .Ok(packet) = try protocol.decode_login_serverbound(body) else { return .Drop }
+    match login.stage {
+        .Hello => {
+            let .Start(start) = packet else { return .Drop }
+            if !coagulate.offline.valid_name(start.name) {
+                return coagulate.online.refuse(mut c.outbox, "multiplayer.disconnect.invalid_player_data")
+            }
+            c.game.name = start.name.clone()
+            login.stage = .Preparing
+            auth.preparing.push(token)
+            .Open
+        },
+        .Key => {
+            let .Key(response) = packet else { return .Drop }
+            let .Some(digest) = login.exchange(c.game.name, response) else { return .Drop }
+            if auth.prevent_proxy && c.peer_ip.is_empty() {
+                return coagulate.online.refuse(mut c.outbox, "multiplayer.disconnect.unverified_username")
+            }
+            let ip = if auth.prevent_proxy { c.peer_ip.clone() } else { "" }
+            auth.pending.push(coagulate.online.Request { token, name: c.game.name.clone(), digest, ip })
+            .Open
+        },
+        .Options => {
+            if packet != .OptionsApplied { return .Drop }
+            login.stage = .Active
+            login.decrypt(mut c.inbox, 0)
+            login.finish(mut c.game, r.status, r.policy, mut c.outbox)
+        },
+        _ => .Drop,
+    }
+}
+
+pub fn feed_game(r: Reactor, mut auth: coagulate.online.Auth, token: u64, mut c: Conn, mut events: Vec<coagulate.session.Event>) -> coagulate.session.Outcome {
+    if !r.policy.online_mode || c.game.state == .Handshaking || c.game.state == .Status {
+        let result = coagulate.session.feed(mut c.game, mut c.inbox, r.status, r.policy, r.assets, mut c.outbox, mut events)
+        if result != .Open || !r.policy.online_mode || c.game.state != .Login { return result }
+    }
+    let login = auth.logins.remove(token) ?? coagulate.online.Login {}
+    defer auth.logins.insert(token, move login)
+    // Session writers append directly, including shared configuration frames. Encrypt only the new range.
+    let start = c.outbox.len()
+    defer login.encrypt(mut c.outbox, start)
+    loop {
+        if c.game.state != .Login {
+            let at = events.len()
+            let result = coagulate.session.feed(mut c.game, mut c.inbox, r.status, r.policy, r.assets, mut c.outbox, mut events)
+            if at < events.len() && events[at] is .Join(found) {
+                let joined = found.clone()
+                joined.properties = std.mem.take(mut login.properties)
+                events[at] = .Join(joined)
+            }
+            return result
+        }
+        let .Ok(split) = try protocol.split_frame_bounded(c.inbox, coagulate.session.MAX_PRE_LOGIN_PACKET) else { return .Drop }
+        let .Frame { start: from, end } = split else { return .Open }
+        let payload = protocol.decode_frame_body(c.inbox.view_of()[from..end], c.game.compression) ?? { return .Drop }
+        c.inbox.consume(end)
+        let result = login_frame(r, mut auth, mut login, token, mut c, payload)
+        if result != .Open { return result }
+        continue
+    }
+}
+
+priv struct Answer {
+    token: u64
+    profile: Option<coagulate.online.Profile>
+    unavailable: bool
+}
+
+priv enum AuthJob {
+    Verify(coagulate.online.Request, coagulate.online.Services)
+    Refresh
+}
+
+priv enum AuthResult {
+    Checked(Answer)
+    Refreshed(Option<coagulate.online.Services>)
+}
+
+priv struct Worker {
+    waker: std.sys.Waker
+    discovery: Option<str>
+    jobs: std.sync.Receiver<AuthJob>
+    results: std.sync.Sink<AuthResult>
+}
+
+priv fn Worker.release(move w: Worker) {
+    let Worker { waker, jobs, results, discovery: _ } = w
+    waker.release()
+    jobs.release()
+    results.release()
+}
+
+priv fn work(move w: Worker) needs { std.sys.Process } {
+    defer Worker.release(move w)
+    loop {
+        let .Ok(job) = try w.jobs.recv() else { break }
+        let result: AuthResult = match job {
+            .Refresh => .Refreshed(coagulate.online.discover_at(w.discovery)),
+            .Verify(request, service) => {
+                let answer = Answer { token: request.token, profile: .None, unavailable: true }
+                if (try service.verify(request.name, request.digest, request.ip)) is .Ok(profile) {
+                    answer.profile = profile
+                    answer.unavailable = false
+                }
+                .Checked(answer)
+            },
+        }
+        if w.results.send(move result).is_err() { break }
+        w.waker.wake()
+        continue
+    }
+}
+
+priv struct Pool {
+    jobs: std.sync.Channel<AuthJob>
+    results: std.sync.Channel<AuthResult>
+    threads: Vec<std.sys.Thread<()>>
+}
+
+priv fn start_auth(mut poll: std.sys.Poller, enabled: bool, discovery: Option<str>) -> Pool needs { std.sys.Threads, std.sys.Process } {
+    let jobs: std.sync.Channel<AuthJob> = std.sync.Channel.new(32)
+    let results: std.sync.Channel<AuthResult> = std.sync.Channel.new(32)
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    let count: u64 = if enabled { 2 } else { 1 }
+    for _ in 0..count {
+        let .Ok(waker) = try poll.waker(std.sys.Token { raw: WAKE }) else { break }
+        let w = Worker { waker, discovery: discovery.clone(), jobs: jobs.with_receiver { rx => rx.share() }, results: results.sink() }
+        match std.sys.Thread.spawn(move w, std.sys.Thread.Options {}, { move arg => work(move arg) }) {
+            .Ok(thread) => threads.push_linear(move thread),
+            .Err(error) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = error
+                Worker.release(move arg)
+            },
+        }
+    }
+    Pool { jobs, results, threads }
+}
+
+priv fn stop_auth(move pool: Pool) {
+    let Pool { jobs, results, threads } = pool
+    jobs.close()
+    results.close()
+    threads.drain_with { move thread => std.sys.Thread.join(move thread) }
+    jobs.release()
+    results.release()
+}
+
+priv fn accept_answer(mut login: coagulate.online.Login, mut c: Conn, answer: Answer) -> coagulate.session.Outcome {
+    if login.stage != .Checking { return .Drop }
+    if answer.unavailable { return coagulate.online.refuse(mut c.outbox, "multiplayer.disconnect.authservers_down") }
+    let .Some(profile) = answer.profile else {
+        return coagulate.online.refuse(mut c.outbox, "multiplayer.disconnect.unverified_username")
+    }
+    c.game.name = profile.name.clone()
+    c.game.uuid = profile.uuid
+    login.properties = profile.properties.clone()
+    login.stage = .Options
+    if coagulate.online.send(mut c.outbox, .ApplyOptions(protocol.ApplyOptions { options: protocol.OPTION_ENCRYPTION })) { .Open } else { .Drop }
+}
+
+priv fn complete_auth(mut auth: coagulate.online.Auth, mut r: Reactor, mut poll: std.sys.Poller, answer: Answer) needs { std.sys.Poll, std.sys.Net } {
+    if !auth.logins.contains(answer.token) { return }
+    let .Some(conn) = r.conns.remove(answer.token) else {
+        auth.remove(answer.token)
+        return
+    }
+    let login = auth.logins.remove(answer.token) ?? coagulate.online.Login {}
+    let c = conn
+    if !c.finishing {
+        match accept_answer(mut login, mut c, answer) {
+            .Drop => c.closed = true,
+            .Finish => c.finishing = true,
+            .Open => {},
+        }
+    }
+    auth.logins.insert(answer.token, move login)
+    settle(mut r, mut poll, answer.token, move c)
+}
+
+fn publish_services(mut auth: coagulate.online.Auth, mut r: Reactor, requests: std.sync.Channel<coagulate.tick.Request>) {
+    if r.shutting_down || !r.deferred.is_empty() { return }
+    let .Some(update) = auth.pending_services else { return }
+    // Token zero has no socket. A key refresh must wait behind packets signed under the previous keys.
+    if r.backlog.send(requests, 0, .Services(update.clone())) {
+        auth.pending_services = .None
+    }
+}
+
+pub fn pump_auth(mut auth: coagulate.online.Auth, mut r: Reactor, mut poll: std.sys.Poller, pool: Pool, now: u64, requests: std.sync.Channel<coagulate.tick.Request>) needs { std.sys.Poll, std.sys.Net, std.sys.Random } {
+    let expired: Vec<u64> = []
+    let gone: Vec<u64> = []
+    auth.logins.for_each { token, login =>
+        if r.conns.get_view(token) is .Some(c) {
+            if !c.finishing && (c.game.state == .Login || c.game.state == .LoginAck) && login.started > 0 && now > login.started && now - login.started >= 30000000000 {
+                expired.push(token)
+            }
+        } else { gone.push(token) }
+    }
+    for token in gone { auth.remove(token) }
+    for token in expired {
+        let .Some(c) = r.conns.remove(token) else { continue }
+        let kick = std.bytes.Bytes.new()
+        c.closed = coagulate.online.refuse(mut kick, "multiplayer.disconnect.slow_login") == .Drop
+        auth.push_game(token, mut c.outbox, kick.view_of())
+        c.finishing = true
+        settle(mut r, mut poll, token, move c)
+    }
+    for token in move std.mem.take(mut auth.preparing) {
+        let .Some(conn) = r.conns.remove(token) else { continue }
+        let c = conn
+        let login = auth.logins.remove(token) ?? coagulate.online.Login {}
+        if !auth.challenge(mut login, now, mut c.outbox) { c.closed = true }
+        auth.logins.insert(token, move login)
+        settle(mut r, mut poll, token, move c)
+    }
+    loop {
+        let .Ok(result) = pool.results.try_recv() else { break }
+        match result {
+            .Checked(answer) => complete_auth(mut auth, mut r, mut poll, answer),
+            .Refreshed(service) => {
+                auth.discovery.update(service, now)
+                if service.is_some() && auth.discovery.services is .Some(s) {
+                    auth.pending_services = .Some(s.clone())
+                }
+            },
+        }
+        continue
+    }
+    publish_services(mut auth, mut r, requests)
+    if !pool.threads.is_empty() && auth.discovery.due(now) {
+        auth.discovery.refreshing = pool.jobs.try_send(AuthJob.Refresh).is_ok()
+    }
+    for job in move std.mem.take(mut auth.pending) {
+        let token = job.token
+        if !pool.threads.is_empty() && auth.discovery.services is .Some(service) {
+            if pool.jobs.try_send(AuthJob.Verify(job, service.clone())).is_ok() { continue }
+        }
+        complete_auth(mut auth, mut r, mut poll, Answer { token, profile: .None, unavailable: true })
+    }
+}

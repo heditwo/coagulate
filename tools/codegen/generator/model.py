@@ -3,9 +3,9 @@
 import json
 import os
 
-from .commands import argument_properties
+from .commands import argument_properties, commands_body
 from .common import check, list_json, load_json, NONE16, NONE32, short_name, sort_key
-from .nbt import read_nbt, rounded, SERVER_ONLY_FIELDS, strip_attributes, TAG_COMPOUND, TAG_LIST, to_tag, write_payload
+from .nbt import read_nbt, TAG_COMPOUND, write_payload
 from .trace import parse_commands, parse_registry_body
 from .wire import varint, wire_string
 
@@ -92,9 +92,9 @@ def read_trace_commands(path):
     return body
 
 
-def apply_trace_child_order(m, path):
-    body = read_trace_commands(path)
-    nodes, root = parse_commands(m, body)
+def trace_child_order(m, path):
+    """Child names by node path, in the order of the Commands packet in a capture."""
+    nodes, root = parse_commands(m, read_trace_commands(path))
     names = {}
     queue = [(root, ())]
     seen = set()
@@ -105,13 +105,46 @@ def apply_trace_child_order(m, path):
         seen.add(i)
         names[p] = [nodes[c]["name"] for c in nodes[i]["children"]]
         queue.extend((c, p + (nodes[c]["name"],)) for c in nodes[i]["children"])
+    return names
+
+
+def apply_child_order(m, names, source):
+    """Sorts the children of each node by the order in names (node path -> child names). Nodes and
+    children that names does not list (feature-gated ones) keep the report order after the others."""
     for n in m.nodes:
-        wire = names.get(n["path"])
-        if wire is None:
+        order = names.get(n["path"])
+        if order is None:
             continue
-        rank = {name: k for k, name in enumerate(wire)}
+        rank = {name: k for k, name in enumerate(order)}
         n["children"].sort(key=lambda c: (rank.get(m.nodes[c]["name"], len(rank)), m.nodes[c]["name"]))
-    m.commands_order_source = os.path.basename(path)
+    m.commands_order_source = source
+
+
+# Command nodes whose child order changes from one vanilla run to the next. gamerule: GameRuleCommand
+# registers the rules in GameRules.visitGameRuleTypes order, a Reference2ObjectOpenHashMap keyed by
+# identity. Proof: the level-4 captures of five vanilla runs (traces/codegen, traces/java-ref)
+# give five different orders. The generator uses the game rule registry order, one order that
+# vanilla can send, so that pkg/vanilla does not change between extractor runs.
+RUN_ORDERED_NODES = [("gamerule",)]
+
+
+def fixed_run_order(m):
+    rules = []
+    for name in m.by_name["minecraft:game_rule"]["entries"]:
+        rules += [short_name(name), name]
+    return {("gamerule",): rules}
+
+
+def check_commands_capture(m, path, level):
+    """A present Commands capture must equal the generated body at its permission level. For the
+    RUN_ORDERED_NODES only, the comparison takes the capture's own order."""
+    captured = trace_child_order(m, path)
+    source = m.commands_order_source
+    apply_child_order(m, {p: captured[p] for p in RUN_ORDERED_NODES if p in captured}, source)
+    body = commands_body(m, level)
+    apply_child_order(m, fixed_run_order(m), source)
+    check(body == read_trace_commands(path), "%s: the generated level %d Commands body differs from the capture" % (path, level))
+    m.commands_order_source = source + ", equal to %s apart from the gamerule order" % os.path.basename(path)
 
 
 def default_registry_trace(cache):
@@ -140,26 +173,55 @@ def read_trace_registry_nbt(path):
     return out
 
 
-def reorder_like(tag, model):
-    """Put compound keys of tag in the order of model (a typed tree from read_nbt) when the keys agree."""
-    t, v = tag
-    if t == TAG_COMPOUND and model[0] == TAG_COMPOUND:
-        mine = dict(v)
-        theirs = dict(model[1])
-        if sorted(mine) == sorted(theirs):
-            return (t, [(k, reorder_like(mine[k], theirs[k])) for k, _ in model[1]])
-        return (t, [(k, reorder_like(x, theirs[k]) if k in theirs else x) for k, x in v])
-    if t == TAG_LIST and model[0] == TAG_LIST and len(v) == len(model[1]):
-        return (t, [reorder_like(x, y) for x, y in zip(v, model[1])])
-    return tag
-
-
 def default_commands_trace(cache):
     path = os.path.join(cache, "traces", "codegen", "join-core-level4.jsonl")
     return path if os.path.isfile(path) else None
 
 
-def build_model(gen_dir, version, commands_trace=None, registry_trace=None):
+# Registry Data maps that vanilla fills by identity hash, so their key order changes from one run to
+# the next (environment attributes of biomes and dimension types, timeline tracks).
+RUN_ORDERED_MAPS = {"worldgen/biome": "attributes", "dimension_type": "attributes", "timeline": "tracks"}
+
+
+def load_registry_nbt(extract_dir):
+    """Registry Data entry NBT as vanilla encodes it (extractor registry_nbt.json): (registry, entry) -> bytes."""
+    out = {}
+    for registry, entries in load_json(os.path.join(extract_dir, "registry_nbt.json")).items():
+        for name, hex_body in entries:
+            out[(registry, name)] = bytes.fromhex(hex_body)
+    return out
+
+
+def encode_tag(tag):
+    blob = bytearray([tag[0]])
+    write_payload(blob, tag)
+    return bytes(blob)
+
+
+def sort_run_ordered_map(tag, registry):
+    key = RUN_ORDERED_MAPS.get(registry)
+    if key is None or tag[0] != TAG_COMPOUND:
+        return tag
+    return (TAG_COMPOUND, [(k, (TAG_COMPOUND, sorted(v[1])) if k == key and v[0] == TAG_COMPOUND else v) for k, v in tag[1]])
+
+
+def with_map_order(tag, like, registry):
+    """tag with the keys of its run-dependent map (RUN_ORDERED_MAPS) in the order of the same map in
+    like. Vanilla fills these maps by identity hash, so their order changes from run to run."""
+    key = RUN_ORDERED_MAPS.get(registry)
+    if key is None or tag[0] != TAG_COMPOUND or like[0] != TAG_COMPOUND:
+        return tag
+    mine, theirs = dict(tag[1]), dict(like[1])
+    if key not in mine or key not in theirs or mine[key][0] != TAG_COMPOUND:
+        return tag
+    inner = dict(mine[key][1])
+    order = [k for k, _ in theirs[key][1]]
+    if sorted(inner) != sorted(order):
+        return tag
+    return (TAG_COMPOUND, [(k, (TAG_COMPOUND, [(o, inner[o]) for o in order]) if k == key else v) for k, v in tag[1]])
+
+
+def build_model(gen_dir, version, vanilla_nbt, registry_trace=None):
     m = Model()
     m.version = version
     reports = os.path.join(gen_dir, "reports")
@@ -198,33 +260,31 @@ def build_model(gen_dir, version, commands_trace=None, registry_trace=None):
     m.synced = []
     m.dimensions = []
     trace_nbt = read_trace_registry_nbt(registry_trace) if registry_trace else {}
-    m.registry_order_source = os.path.basename(registry_trace) if registry_trace else "hash order"
+    m.registry_order_source = "extractor (RegistrySynchronization.packRegistries)"
+    if registry_trace:
+        m.registry_order_source += ", checked against %s" % os.path.basename(registry_trace)
     m.registry_nbt_matches = 0
     for path in SYNCED_REGISTRIES:
         check(("minecraft:" + path) not in registries, path + " is also a static registry")
         files = list_json(os.path.join(data, path))
         check(files, "no data for synced registry " + path)
         files.sort(key=lambda f: sort_key(f[0]))
-        strip = SERVER_ONLY_FIELDS.get(path, [])
         entries, nbt = [], []
+        check(sorted(n for r, n in vanilla_nbt if r == "minecraft:" + path) == sorted("minecraft:" + rel for rel, _ in files),
+              "the vanilla network NBT of %s has other entries than the data pack" % path)
         for rel, full in files:
-            value = load_json(full)
             if path == "dimension_type":
-                m.dimensions.append(dict(value))
-            if isinstance(value, dict):
-                for field in strip:
-                    value.pop(field, None)
-                strip_attributes(path, value)
-            tag = to_tag(value, path)
-            vanilla = trace_nbt.get(("minecraft:" + path, "minecraft:" + rel))
-            if vanilla is not None:
-                tag = reorder_like(tag, read_nbt(vanilla))
-            blob = bytes([tag[0]])
-            blob = bytearray(blob)
-            write_payload(blob, tag)
-            blob = bytes(blob)
-            check(read_nbt(blob) == rounded(tag), "NBT round trip failed: " + full)
-            if vanilla is not None and vanilla == blob:
+                m.dimensions.append(load_json(full))
+            entry_key = ("minecraft:" + path, "minecraft:" + rel)
+            raw = vanilla_nbt[entry_key]
+            tag = read_nbt(raw)
+            check(encode_tag(tag) == raw, "the NBT writer does not reproduce the vanilla bytes of %s %s" % entry_key)
+            # Vanilla's own encoding, with the run-dependent map in sorted key order (one order that
+            # vanilla can send), so that the output does not depend on the extractor run.
+            tag = sort_run_ordered_map(tag, path)
+            blob = encode_tag(tag)
+            captured = trace_nbt.get(entry_key)
+            if captured is not None and encode_tag(with_map_order(read_nbt(captured), tag, path)) == blob:
                 m.registry_nbt_matches += 1
             entries.append("minecraft:" + rel)
             nbt.append(blob)
@@ -235,8 +295,10 @@ def build_model(gen_dir, version, commands_trace=None, registry_trace=None):
         m.registries.append(reg)
         m.synced.append(reg)
     if registry_trace:
-        check_registry_capture(registry_trace, len(trace_nbt), m.registry_nbt_matches,
-                               sum(len(r["entries"]) for r in m.synced))
+        total = sum(len(r["entries"]) for r in m.synced)
+        check_registry_capture(registry_trace, len(trace_nbt), m.registry_nbt_matches, total)
+        m.registry_order_source += " (%d of %d entries equal apart from the attribute and track map order)" % (
+            m.registry_nbt_matches, total)
     m.by_name = {r["name"]: r for r in m.registries}
     for r in m.registries:
         r["index"] = m.registries.index(r)
@@ -426,8 +488,6 @@ def build_model(gen_dir, version, commands_trace=None, registry_trace=None):
             by_path[path] = cidx
             m.nodes[idx]["children"].append(cidx)
     m.commands_order_source = "report"
-    if commands_trace:
-        apply_trace_child_order(m, commands_trace)
     for n in m.nodes:
         if n["redirect"] is not None:
             target = tuple(n["redirect"])
@@ -439,6 +499,9 @@ def build_model(gen_dir, version, commands_trace=None, registry_trace=None):
 
 
 def load_extract(m, extract_dir):
+    order = {tuple(x["path"]): x["children"] for x in load_json(os.path.join(extract_dir, "commands_order.json"))}
+    order.update(fixed_run_order(m))
+    apply_child_order(m, order, "extractor (SuggestionBox of the dedicated server)")
     blocks = load_json(os.path.join(extract_dir, "blocks.json"))
     check(len(blocks["states"]) == m.state_count, "extracted state count differs from blocks.json")
     check([b["name"] for b in blocks["blocks"]] == m.by_name["minecraft:block"]["entries"],
@@ -453,6 +516,10 @@ def load_extract(m, extract_dir):
         pairs = sorted(x["component_snbt"])
         check("{" + ",".join('"%s":%s' % (k, v) for k, v in pairs) + "}" == x["components_snbt"],
               "item %s: default components SNBT cannot be rebuilt from its parts" % x["name"])
+    m.x_block_entity_nbt = load_json(os.path.join(extract_dir, "block_entity_nbt.json"))
+    check([x["type"] for x in m.x_block_entity_nbt["types"]] == sorted(m.by_name["minecraft:block_entity_type"]["entries"]),
+          "block_entity_nbt.json does not cover exactly the block entity types")
+    check(all("error" not in x for x in m.x_block_entity_nbt["types"]), "block_entity_nbt.json has errors")
     m.x_entity_nbt = load_json(os.path.join(extract_dir, "entity_nbt.json"))
     for x in m.x_entity_nbt["entities"]:
         check(x["name"] in m.by_name["minecraft:entity_type"]["ids"], "entity_nbt.json: unknown type " + x["name"])
@@ -464,6 +531,12 @@ def load_extract(m, extract_dir):
     check([x["name"] for x in m.x_entity_details["types"]] == m.by_name["minecraft:entity_type"]["entries"],
           "extracted entity detail order differs")
     m.x_game_rules = load_json(os.path.join(extract_dir, "game_rules.json"))
+    m.x_enums = load_json(os.path.join(extract_dir, "enums.json"))
+    check([t["id"] for t in m.x_enums["heightmap_types"]] == list(range(len(m.x_enums["heightmap_types"]))),
+          "heightmap type ids are not their ordinals")
+    check([t["id"] for t in m.x_enums["path_types"]] == list(range(len(m.x_enums["path_types"]))),
+          "path type ids are not their ordinals")
+    check([t["name"] for t in m.x_enums["path_types"]] == m.x_blocks["path_types"], "path type lists differ")
     check([x["name"] for x in m.x_game_rules] == m.by_name["minecraft:game_rule"]["entries"], "extracted game rule order differs")
     m.x_cp = load_json(os.path.join(extract_dir, "components_particles.json"))
     check([x["name"] for x in m.x_cp["components"]] == m.by_name["minecraft:data_component_type"]["entries"],

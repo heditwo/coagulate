@@ -1,0 +1,410 @@
+// The 20 TPS game loop. It runs on its own thread and owns the World; the reactor talks to it
+// only through bounded channels.
+namespace coagulate.tick
+
+pub const TICK_NS: u64 = 50000000
+/// Like vanilla, a loop more than 2 s late drops the missed ticks instead of running them.
+pub const MAX_LAG_NS: u64 = 2000000000
+
+pub enum Request {
+    Services(coagulate.online.Services)
+    Command { conn: u64, request_id: i32, line: str }
+    /// A client finished configuration.
+    Join { conn: u64, joined: coagulate.session.Joined }
+    Play { conn: u64, packet: coagulate.inbound.PlayIn }
+    /// A connection of a joined player ended.
+    Leave { conn: u64 }
+    Shutdown
+}
+
+pub enum Reply {
+    CommandOutput { conn: u64, request_id: i32, text: str }
+    Players { online: u64, max: u64 }
+    /// Framed packets for a game connection; `close` ends it after them.
+    Send { conn: u64, bytes: Vec<u8>, close: bool }
+    Stopped { ticks: u64 }
+}
+
+priv const UNSENT_RETRY_NS: u64 = 1000000
+
+const UNSENT_BYTE_LIMIT: u64 = 8 * 1024 * 1024
+
+pub struct Completion {
+    ticks: u64
+    remaining: std.VecDeque<Reply>
+}
+
+pub struct Link {
+    unsent_bytes: u64 = 0
+    requests: std.sync.Receiver<Request>
+    replies: std.sync.Sink<Reply>
+    waker: std.sys.Waker
+    world: coagulate.game.World
+    unsent: std.VecDeque<Reply> = std.VecDeque.new()
+}
+
+@derive(Copy, Eq, Show)
+pub struct Schedule {
+    deadline: u64
+    skipped: u64
+}
+
+/// The deadline after a tick that was due at `deadline` and ended at `now`, for ticks
+/// `interval` nanoseconds apart.
+pub fn next_deadline(deadline: u64, now: u64, interval: u64) -> Schedule {
+    let next = deadline + interval
+    if now > next && now - next > MAX_LAG_NS {
+        let behind = now - next
+        Schedule { deadline: now, skipped: behind / interval }
+    } else {
+        Schedule { deadline: next, skipped: 0 }
+    }
+}
+
+priv fn payload_size(reply: Reply) -> u64 {
+    match reply {
+        .Send { bytes, .. } => bytes.len(),
+        .CommandOutput { text, .. } => text.len(),
+        _ => 0,
+    }
+}
+
+fn Link.backpressured(link: Link) -> bool {
+    link.unsent_bytes >= UNSENT_BYTE_LIMIT || link.unsent.len() >= coagulate.REPLY_QUEUE
+}
+
+priv fn queue_reply(mut link: Link, move reply: Reply) {
+    let deferred = if link.unsent.is_empty() {
+        match link.replies.try_send(reply) {
+            .Ok(()) => return,
+            .Err(.Full { item }) | .Err(.Closed { item }) => item,
+        }
+    } else { reply }
+    link.unsent_bytes += payload_size(deferred)
+    link.unsent.push_back(deferred)
+}
+
+/// A closed channel leaves the entire unsent suffix for the reactor to collect from Completion.
+pub fn Link.send_unsent(mut link: Link) -> bool {
+    if link.unsent.is_empty() {
+        return true
+    }
+    loop {
+        let .Some(reply) = link.unsent.pop_front() else { break }
+        let size = payload_size(reply)
+        match link.replies.try_send(reply) {
+            .Ok(()) => {
+                link.unsent_bytes -= size
+                continue
+            },
+            .Err(.Full { item }) => {
+                link.unsent.push_front(item)
+                break
+            },
+            .Err(.Closed { item }) => {
+                link.unsent.push_front(item)
+                return false
+            },
+        }
+    }
+    link.waker.wake()
+    true
+}
+
+priv fn send_reply(mut link: Link, move reply: Reply) {
+    queue_reply(mut link, reply)
+    link.waker.wake()
+}
+
+priv fn flush(mut link: Link, move out: Vec<coagulate.game.Outgoing>) {
+    if out.is_empty() {
+        return
+    }
+    // The reactor assumes a close reply has already removed the player. Leaving can send more packets.
+    let failed: Vec<u64> = []
+    while !out.is_empty() {
+        for o in move std.mem.take(mut out) {
+            let coagulate.game.Outgoing { conn, bytes, close, encode_error } = o
+            if failed.contains(conn) { continue }
+            if encode_error is .Some(error) {
+                failed.push(conn)
+                link.world.leave_because(conn, "Packet encoding failed: ${error}", mut out)
+            }
+            queue_reply(mut link, .Send { conn, bytes, close })
+        }
+    }
+    link.waker.wake()
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000
+}
+
+/// Vanilla's save log for the three levels.
+priv fn log_level_saves() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for name in ["minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"] {
+        coagulate.log.info("Server thread", "Saving chunks for level 'ServerLevel[world]'/${name}")
+    }
+}
+
+/// True when the save wrote everything.
+priv fn save_world(mut link: Link) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    link.world.core.save_request = 0
+    let problem: str = try { let _ = link.world.save(wall_ms())?; "" } catch {
+        std.sys.IoError { path, kind } => "${path}: ${kind}",
+        coagulate.persist.ChunkSaveError { message } => message,
+    }
+    if !problem.is_empty() {
+        coagulate.log.error("Server thread", "Cannot save the world: ${problem}")
+        return false
+    }
+    true
+}
+
+priv fn write_ops(mut link: Link) needs { std.sys.Fs, std.sys.Stdio } {
+    link.world.core.ops_changed = false
+    let path = link.world.core.settings.ops_path.clone()
+    if path.is_empty() {
+        return
+    }
+    let written = try std.sys.Fs.write_atomic(path, std.bytes.of_str(coagulate.game.ops_json(link.world.core.ops)))
+    if written is .Err(e) {
+        std.sys.Stdio.eprintln("[coagulate] Cannot write ${path}: ${e}")
+    }
+}
+
+priv fn tick_interval(link: Link) -> u64 {
+    (1000000000.0 / link.world.core.tick_rate).to_u64()
+}
+
+priv fn report_players(mut link: Link, before: u64) {
+    let online = link.world.players.len()
+    if online != before {
+        send_reply(mut link, .Players { online, max: link.world.core.settings.max_players })
+    }
+}
+
+/// Handles one request. Answers whether the loop must stop.
+priv fn flush_logs(mut link: Link) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for line in move std.mem.take(mut link.world.core.logs) {
+        coagulate.log.info("Server thread", line)
+    }
+    let files = std.mem.take(mut link.world.core.files)
+    let written = try coagulate.game.write_files(files)
+    if written is .Err(e) {
+        coagulate.log.error("Server thread", "Cannot save player data: ${e}")
+    }
+}
+
+/// whitelist on/off writes server.properties; whitelist reload reads whitelist.json again.
+priv fn white_list_files(mut link: Link) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if link.world.core.whitelist_reload {
+        link.world.core.whitelist_reload = false
+        link.world.core.whitelist = coagulate.game.parse_whitelist(std.bytes.to_str(std.sys.Fs.read(coagulate.serverfiles.WHITELIST) ?? []) ?? "")
+    }
+    if link.world.core.white_list_changed {
+        link.world.core.white_list_changed = false
+        let path = link.world.core.properties_path.clone()
+        if path.is_empty() {
+            return
+        }
+        let loaded = try coagulate.properties.load(path)
+        let .Ok(props) = loaded else { return }
+        let p = props
+        p.set("white-list", if link.world.core.white_list { "true" } else { "false" })
+        let t = coagulate.timefmt.now()
+        let date = coagulate.timefmt.java_date(coagulate.timefmt.local(t), coagulate.timefmt.zone_name(coagulate.timefmt.offset(t)))
+        let written = try std.sys.Fs.write_atomic(path, std.bytes.of_str(p.render_dated("Minecraft server properties", date)))
+        if written is .Err(e) {
+            coagulate.log.error("Server thread", "Cannot save server.properties: ${e}")
+        }
+    }
+}
+
+/// The saved file of a joining player, when the world has one.
+priv fn saved_player(link: Link, uuid: core.Uuid) -> Option<coagulate.game.SavedPlayer> needs { std.sys.Fs } {
+    let dir = link.world.core.settings.world_dir.clone()
+    if dir.is_empty() {
+        return .None
+    }
+    let data = std.sys.Fs.read(coagulate.game.player_data_path(dir, uuid)) ?? []
+    if data.is_empty() {
+        return .None
+    }
+    let stats = std.bytes.to_str(std.sys.Fs.read(coagulate.game.player_stats_path(dir, uuid)) ?? []) ?? ""
+    let advancements = std.bytes.to_str(std.sys.Fs.read(coagulate.game.player_advancements_path(dir, uuid)) ?? []) ?? ""
+    coagulate.game.read_player(data, stats, advancements)
+}
+
+priv fn finish_command(mut link: Link) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let reply = if link.world.core.save_request > 0 {
+        let saved = save_world(mut link)
+        link.world.finish_save_command(saved)
+    } else { "" }
+    if link.world.core.ops_changed { write_ops(mut link) }
+    white_list_files(mut link)
+    reply
+}
+
+fn handle(mut link: Link, move request: Request) -> bool needs { blocks.Host, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let before = link.world.players.len()
+    let out: Vec<coagulate.game.Outgoing> = []
+    let stop = match request {
+        .Command { conn, request_id, line } => {
+            link.world.prepare_profiles(line, .None)
+            let text = link.world.perform_command(line)
+            text.push(finish_command(mut link))
+            for message in link.world.core.admin {
+                coagulate.log.info("Server thread", "System chat: [Rcon: ${message}]")
+            }
+            send_reply(mut link, .CommandOutput { conn, request_id, text })
+            link.world.core.stopping
+        },
+        .Join { conn, joined } => {
+            match saved_player(link, joined.uuid) {
+                .Some(s) => link.world.join_saved(conn, joined, .Some(s), now_ms(), mut out),
+                .None => link.world.join(conn, joined, now_ms(), mut out),
+            }
+            false
+        },
+        .Play { conn, packet } => {
+            if packet is .Raw { id, body } && coagulate.chat_wire.command_line(id, body) is .Some(line) {
+                link.world.prepare_profiles(line, .Some(conn))
+            }
+            link.world.core.wall_ms = wall_ms()
+            link.world.play(conn, packet, now_ms(), mut out)
+            let _ = finish_command(mut link)
+            link.world.core.stopping
+        },
+        .Leave { conn } => {
+            link.world.leave(conn, mut out)
+            false
+        },
+        .Services(services) => {
+            link.world.profile_services = .Some(services.clone())
+            if link.world.chat.settings.online { link.world.chat.settings.keys = services.keys.player_certificates.clone() }
+            false
+        },
+        .Shutdown => true,
+    }
+    link.world.command_profiles.clear()
+    link.world.chat.drain_commands(mut out)
+    flush(mut link, out)
+    flush_logs(mut link)
+    report_players(mut link, before)
+    stop
+}
+
+const DUE_REQUEST_BATCH: u64 = 64
+
+fn run_requests(mut link: Link, deadline: u64) -> bool needs { blocks.Host, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let served: u64 = 0
+    loop {
+        let now = std.sys.Clock.now()
+        if !link.send_unsent() { break true }
+        if link.backpressured() {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        // Once a tick is due, a busy queue must still let the world advance.
+        let due = if now >= deadline || link.world.core.sprint_remaining > 0 { 0u64 } else { deadline - now }
+        if due == 0 && served >= DUE_REQUEST_BATCH { break false }
+        // Kept replies are retried soon.
+        let wait = if !link.unsent.is_empty() && due > UNSENT_RETRY_NS { UNSENT_RETRY_NS } else { due }
+        let got = link.requests.recv_timeout(wait)
+        match move got {
+            .Ok(request) => {
+                if due == 0 { served += 1 }
+                if handle(mut link, request.clone()) {
+                    break true
+                }
+                continue
+            },
+            .Err(.Timeout) => {
+                if std.sys.Clock.now() >= deadline || link.world.core.sprint_remaining > 0 {
+                    break false
+                }
+                continue
+            },
+            .Err(_) => break true,
+        }
+    }
+}
+
+/// Runs ticks until a `stop` command, a `Shutdown` request, or a closed request channel. Between
+/// ticks it runs requests as they come, as vanilla runs tasks while it waits for the next tick.
+pub fn run(move link: Link) -> Completion needs { blocks.Host, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    link.world.core.wall_ms = wall_ms()
+    link.world.core.zone_offset = coagulate.timefmt.offset(coagulate.timefmt.now())
+    send_reply(mut link, .Players { online: link.world.players.len(), max: link.world.core.settings.max_players })
+
+    let ticks = loop (deadline: u64 = std.sys.Clock.now() + TICK_NS, ticks: u64 = 0) {
+        let stop = run_requests(mut link, deadline)
+        if stop {
+            break ticks
+        }
+        let before = link.world.players.len()
+        let out: Vec<coagulate.game.Outgoing> = []
+        link.world.core.wall_ms = wall_ms()
+        link.world.core.zone_offset = coagulate.timefmt.offset(coagulate.timefmt.now())
+        let started = std.sys.Clock.now()
+        link.world.tick(now_ms(), mut out)
+        flush(mut link, out)
+        flush_logs(mut link)
+        report_players(mut link, before)
+        if ticks == 0 {
+            // Vanilla saves the levels once right after it starts.
+            log_level_saves()
+            let _ = save_world(mut link)
+        }
+        link.world.core.ticks_until_autosave -= 1
+        if link.world.core.ticks_until_autosave <= 0 {
+            // Vanilla's autosave is silent; with save-off it saves only level data and players.
+            link.world.core.ticks_until_autosave = coagulate.game.autosave_interval(link.world.core.tick_rate)
+            let chunks = link.world.core.autosave
+            let mode = if chunks { coagulate.game.SaveMode.Autosave } else { coagulate.game.SaveMode.LevelDataOnly }
+            let problem: str = try { let _ = link.world.save_with(wall_ms(), mode)?; "" } catch {
+                std.sys.IoError { path, kind } => "${path}: ${kind}",
+                coagulate.persist.ChunkSaveError { message } => message,
+            }
+            if !problem.is_empty() {
+                coagulate.log.error("Server thread", "Cannot save the world: ${problem}")
+            }
+        }
+        let written = try link.world.write_pending_chunks(wall_ms())
+        if written is .Err(e) {
+            coagulate.log.error("Server thread", "Cannot save chunks: ${e}")
+        }
+        let ended = std.sys.Clock.now()
+        link.world.record_tick_time(ended - started)
+        let schedule = next_deadline(deadline, ended, tick_interval(link))
+        continue(schedule.deadline, ticks + 1)
+    }
+    let out: Vec<coagulate.game.Outgoing> = []
+    link.world.kick_all(coagulate.game.translated("multiplayer.disconnect.server_shutdown"), mut out)
+    flush(mut link, out)
+    // Vanilla saves everything when it stops, also with save-off.
+    coagulate.log.info("Server thread", "Stopping server")
+    coagulate.log.info("Server thread", "Saving players")
+    coagulate.log.info("Server thread", "Saving worlds")
+    log_level_saves()
+    let _ = save_world(mut link)
+    send_reply(mut link, .Stopped { ticks })
+    // The reactor drains the closed channel before delivering the rest in order.
+    let remaining = std.mem.take(mut link.unsent)
+    Link.release(move link)
+    Completion { ticks, remaining }
+}
+
+pub fn Link.release(move link: Link) {
+    let Link { requests, replies, waker, world: _, unsent: _, unsent_bytes: _ } = link
+    replies.close()
+    waker.wake()
+    requests.release()
+    replies.release()
+    waker.release()
+}

@@ -14,6 +14,10 @@ PRELUDE = [
 ]
 OPTIONS = ("expect", "settle", "note", "phase")
 
+# Ping Request value base of the step barrier: the runner sends BARRIER_PING + step index after each step,
+# and canon uses the Ping Request and Pong Response with these values as exact step boundaries in a trace.
+BARRIER_PING = 0x7A100000
+
 
 def runs_folder() -> str:
     """Where lab runs write their results. It is under scratch/, which x570-run does not sync: a cache

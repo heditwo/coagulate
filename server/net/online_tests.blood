@@ -1,0 +1,441 @@
+namespace coagulate.reactor
+
+priv fn auth_conn() -> Conn {
+    Conn { fd: -1, kind: .Game, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), last_active: 0, game: coagulate.session.Session { state: .Login, protocol: protocol.PROTOCOL_VERSION } }
+}
+
+priv fn auth_reactor() -> Reactor {
+    Reactor {
+        settings: Settings { rcon_password: "", max_connections: 10, idle_timeout_ns: 1000000000, rcon_idle_timeout_ns: 1000000000 },
+        status: coagulate.session.StatusInfo { online_players: 0, max_players: 10, motd: "" },
+        policy: coagulate.session.JoinPolicy { online_mode: true },
+    }
+}
+
+priv fn queue_login(mut c: Conn, packet: protocol.LoginServerbound) -> bool {
+    let .Ok(body) = try packet.payload() else { return false }
+    coagulate.session.push_payload(mut c.inbox, body, protocol.Compression.disabled())
+}
+
+priv fn next_login(mut data: std.bytes.Bytes) -> Option<protocol.LoginClientbound> {
+    let .Ok(.Frame { start, end }) = try protocol.split_frame_bounded(data, 32767) else { return .None }
+    let result = (try protocol.decode_login_clientbound(data.view_of()[start..end])).ok()
+    data.consume(end)
+    result
+}
+
+test "online login checks proof and identity and switches both streams at Options Applied" {
+    provide { std.sys.Host } {
+        let r = auth_reactor()
+        let auth = coagulate.online.Auth {}
+        auth.prevent_proxy = true
+        let c = auth_conn()
+        c.game.state = .Handshaking
+        let hello = protocol.Handshake { protocol_version: protocol.PROTOCOL_VERSION, server_address: "localhost", server_port: 25565, intent: .Login }
+        assert coagulate.session.push_payload(mut c.inbox, hello.payload() ?? [], protocol.Compression.disabled())
+        c.peer_ip = "192.0.2.1"
+        let events: Vec<coagulate.session.Event> = []
+        assert queue_login(mut c, .Start(protocol.LoginStart { name: "alex", uuid: core.Uuid.nil() }))
+        assert feed_game(r, mut auth, 9, mut c, mut events) == .Open
+        assert auth.preparing == [9]
+        let login = auth.logins.remove(9) ?? coagulate.online.Login {}
+        assert auth.challenge(mut login, 42, mut c.outbox)
+        let .Some(.Key(key)) = next_login(mut c.outbox) else { assert false
+            return }
+        let client = crypto.X25519KeyPair.from_random([5u8; 32])?
+        let shared = client.shared_secret(crypto.decode_x25519_spki(key.server_key)?)?
+        let keys = crypto.LoginKeys.derive(shared, key.salt, "alex", protocol.PROTOCOL_VERSION)?
+        let der = crypto.encode_x25519_spki(client.public)
+        let sig = keys.expected_signature(protocol.PROTOCOL_VERSION, key.salt, true, key.server_key, "alex", der)
+        let streams = keys.client_ciphers(sig)
+        let response = protocol.KeyResponse { client_key: der[0..44].to_vec(), signature: sig[0..32].to_vec() }
+        let bad = login.clone()
+        auth.logins.insert(9, move login)
+        let invalid = response.clone()
+        invalid.signature.items.set(0, sig[0] ^ 1)
+        assert bad.exchange("alex", invalid).is_none()
+        assert queue_login(mut c, .Key(response))
+        assert feed_game(r, mut auth, 9, mut c, mut events) == .Open
+        assert auth.pending.len() == 1
+        assert auth.pending[0].digest == keys.server_hash(key.server_key, der)
+        assert auth.pending[0].ip == c.peer_ip
+        assert c.outbox.is_empty()
+        let uuid = core.Uuid { hi: 1, lo: 2 }
+        let props: Vec<protocol.ProfileProperty> = [protocol.ProfileProperty { name: "textures", value: "opaque", signature: .Some("proof") }]
+        let profile = coagulate.online.Profile { uuid, name: "Alex", properties: props.clone() }
+        let checking = auth.logins.remove(9) ?? coagulate.online.Login {}
+        assert accept_answer(mut checking, mut c, Answer { token: 9, profile: .Some(profile), unavailable: false }) == .Open
+        assert next_login(mut c.outbox) == .Some(.ApplyOptions(protocol.ApplyOptions { options: protocol.OPTION_ENCRYPTION }))
+        auth.logins.insert(9, move checking)
+        assert queue_login(mut c, .OptionsApplied)
+        let at = c.inbox.len()
+        assert queue_login(mut c, .Acknowledged)
+        let end = c.inbox.len()
+        let part = c.inbox.slice_mut(at, end)
+        streams.outbound.encrypt_in_place(mut part)
+        let last = c.inbox.view_of()[end - 1]
+        let first = std.bytes.Bytes.new()
+        first.push_bytes(c.inbox.view_of()[0..end - 1])
+        c.inbox = first
+        assert feed_game(r, mut auth, 9, mut c, mut events) == .Open
+        assert c.game.state == .LoginAck
+        let size = c.outbox.len()
+        let wire = c.outbox.slice_mut(0, size)
+        streams.inbound.decrypt_in_place(mut wire)
+        assert next_login(mut c.outbox) == .Some(.SetCompression(protocol.SetCompression { threshold: 256 }))
+        let .Some(.Success(success)) = next_login(mut c.outbox) else { assert false
+            return }
+        assert success.uuid == uuid && success.name == "Alex" && success.properties == props
+        assert success.options == protocol.OPTION_COMPRESSION
+        let offset = c.inbox.len()
+        c.inbox.push_byte(last)
+        auth.decrypt(9, mut c.inbox, offset)
+        assert feed_game(r, mut auth, 9, mut c, mut events) == .Open
+        assert c.game.state == .KnownPacks
+        let expected = std.bytes.Bytes.new()
+        assert coagulate.session.push_configuration_start(c.game, r.policy, mut expected)
+        let compression = c.game.compression
+        assert coagulate.session.push_payload(mut r.assets.known, coagulate.packets.finish_configuration(), compression)
+        expected.push_bytes(r.assets.known.view_of())
+        for packet in [protocol.ConfigurationServerbound.KnownPacks(protocol.KnownPacks.vanilla()), protocol.ConfigurationServerbound.AcknowledgeFinish] {
+            assert coagulate.session.push_payload(mut c.inbox, packet.payload()?, compression)
+        }
+        let length = c.inbox.len()
+        let input = c.inbox.slice_mut(0, length)
+        streams.outbound.encrypt_in_place(mut input)
+        auth.decrypt(9, mut c.inbox, 0)
+        assert feed_game(r, mut auth, 9, mut c, mut events) == .Open
+        assert c.game.state == .Play && c.game.known_core
+        assert events.len() == 1
+        let .Join(joined) = events[0] else { assert false; return }
+        assert joined.uuid == uuid && joined.properties == props
+        let kick = std.bytes.Bytes.new()
+        let reason = coagulate.game.translated("multiplayer.disconnect.server_shutdown")
+        assert coagulate.session.push_payload(mut kick, coagulate.packets.disconnect(.Play, reason)?, compression)
+        expected.push_bytes(kick.view_of())
+        auth.push_game(9, mut c.outbox, kick.view_of())
+        let total = c.outbox.len()
+        assert total == expected.len()
+        let output = c.outbox.slice_mut(0, total)
+        streams.inbound.decrypt_in_place(mut output)
+        assert c.outbox.view_of().eq(expected.view_of())
+        let original = std.bytes.Bytes.new()
+        assert coagulate.session.push_payload(mut original, coagulate.packets.finish_configuration(), compression)
+        assert r.assets.known.view_of().eq(original.view_of())
+    }
+}
+
+test "failed session lookup never enables encryption" {
+    for unavailable in [true, false] {
+        let c = auth_conn()
+        let login = coagulate.online.Login { stage: .Checking }
+        assert accept_answer(mut login, mut c, Answer { token: 1, profile: .None, unavailable }) == .Finish
+        let .Some(.Disconnect(d)) = next_login(mut c.outbox) else { assert false
+            return }
+        let reason = if unavailable { "authservers_down" } else { "unverified_username" }
+        assert d.reason_json == coagulate.session.json_translate("multiplayer.disconnect.${reason}", [])
+        assert c.outbox.is_empty()
+    }
+}
+
+test "online login rejects unexpected packets without activating a cipher" (seed: u64, mut t: std.Tape) {
+    let c = auth_conn()
+    let r = auth_reactor()
+    let auth = coagulate.online.Auth {}
+    let data = t.bytes(512)
+    let login = coagulate.online.Login {}
+    let _ = login_frame(r, mut auth, mut login, seed, mut c, data)
+    assert login.streams.is_empty()
+}
+test "online key rotation keeps the session id and pending challenges" {
+    provide { std.sys.Host } {
+        let a = coagulate.online.Auth {}
+        let first = coagulate.online.Login {}
+        let first_out = std.bytes.Bytes.new()
+        let second = coagulate.online.Login {}
+        let second_out = std.bytes.Bytes.new()
+        let third = coagulate.online.Login {}
+        let third_out = std.bytes.Bytes.new()
+        assert a.challenge(mut first, 1, mut first_out)
+        assert a.challenge(mut second, 1000000000, mut second_out)
+        assert a.challenge(mut third, 61000000000, mut third_out)
+        assert first.session_id == third.session_id
+        assert first.keys[0].public == second.keys[0].public
+        assert first.keys[0].public != third.keys[0].public
+        assert first.salt != second.salt
+        a.logins.insert(1, move first)
+        a.logins.insert(2, move second)
+        a.remove(1)
+        assert a.session_id == .Some(third.session_id)
+        a.remove(2)
+        assert a.session_id.is_none()
+    }
+}
+
+test "online authentication emits the vanilla options, compression and signed profile bytes" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let custom = std.sys.Env.var("COAGULATE_LOGIN_TRACE")
+        let path = custom ?? std.path.join(home, ".cache/coagulate/traces/java-ref/online-login-Steve_Mock.jsonl")
+        if custom.is_none() && !(std.sys.Fs.exists(path)?) { return }
+        let trace = std.sys.Fs.read_text(path)?
+        let expected = std.bytes.Bytes.new()
+        let c = auth_conn()
+        let r = auth_reactor()
+        let login = coagulate.online.Login { stage: .Checking }
+        let names: Vec<str> = []
+        let .Some(frames) = coagulate.online.capture(trace, true) else { assert false; return }
+        for frame in move frames {
+            let name = frame.name.clone()
+            if name == "chat_session_update" {
+                let data = frame.body
+                let packet = protocol.decode_play_serverbound(data)?
+                assert coagulate.chat_wire.from_packet(packet) is .Some(.Session(_))
+                names.push(name)
+                break
+            }
+            if frame.state != "login" { continue }
+            names.push(name.clone())
+            if name != "apply_options" && name != "setup_compression" && name != "login_finished" { continue }
+            let body = frame.body
+            assert coagulate.session.push_payload(mut expected, body, protocol.Compression.disabled())
+            match protocol.decode_login_clientbound(body)? {
+                .SetCompression(p) => r.policy.compression_threshold = p.threshold,
+                .Success(p) => {
+                    assert p.properties.find_index({ prop => prop.name == "textures" && prop.signature.is_some() }).is_some()
+                    login.session_id = p.session_id
+                    let profile = coagulate.online.Profile { uuid: p.uuid, name: p.name.clone(), properties: p.properties.clone() }
+                    assert accept_answer(mut login, mut c, Answer { token: 1, profile: .Some(profile), unavailable: false }) == .Open
+                    assert login.finish(mut c.game, r.status, r.policy, mut c.outbox) == .Open
+                },
+                .ApplyOptions(_) => {},
+                _ => { assert false },
+            }
+        }
+        assert names == ["hello", "key", "key", "apply_options", "options_applied", "setup_compression", "login_finished", "login_acknowledged", "chat_session_update"]
+        assert std.bytes.Bytes.into_vec(move expected) == std.bytes.Bytes.into_vec(move c.outbox)
+    }
+}
+
+test "authentication workers wake the reactor after publishing results" {
+    provide { std.sys.Poll.Live, std.sys.Threads.Live, std.sys.SystemProcess } {
+        let poll = std.sys.Poll.open()?
+        let tick = poll.waker(std.sys.Token { raw: WAKE })?
+        let pool = start_auth(mut poll, true, .Some("invalid"))
+        assert pool.threads.len() == 2
+        assert pool.jobs.try_send(AuthJob.Refresh).is_ok()
+        let events = Vec.with_capacity(std.sys.POLL_BATCH)
+        let ready = std.sys.Poll.wait(mut poll, mut events, .Some(2000000000)) ?? 0
+        assert ready > 0 && events[0].token.raw == WAKE
+        assert pool.results.try_recv() is .Ok(.Refreshed(.None))
+        stop_auth(move pool)
+        tick.release()
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
+test "a full tick queue defers departures and shutdown without blocking the reactor" {
+    let r = auth_reactor()
+    let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move requests)
+    assert requests.try_send(.Leave { conn: 1 }).is_ok()
+    r.deferred.push_back(.Leave { conn: 2 })
+    begin_shutdown(mut r, requests)
+    assert requests.try_recv() is .Ok(.Leave { conn: 1 })
+    flush_requests(mut r, requests)
+    assert requests.try_recv() is .Ok(.Leave { conn: 2 })
+    flush_requests(mut r, requests)
+    assert requests.try_recv() is .Ok(.Shutdown)
+    flush_requests(mut r, requests)
+    assert requests.len() == 0
+}
+
+test "a service refresh waits behind queued play packets even when a channel slot opens" {
+    let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move requests)
+    let r = auth_reactor()
+    let auth = coagulate.online.Auth {}
+    auth.pending_services = .Some(coagulate.online.test_services())
+    assert requests.try_send(.Leave { conn: 1 }).is_ok()
+    assert r.backlog.send(requests, 7, .Play { conn: 7, packet: .KeepAlive(42) })
+    assert requests.try_recv() is .Ok(.Leave { conn: 1 })
+    publish_services(mut auth, mut r, requests)
+    assert auth.pending_services.is_none()
+    assert r.backlog.send(requests, 7, .Play { conn: 7, packet: .KeepAlive(43) })
+    flush_requests(mut r, requests)
+    assert requests.try_recv() is .Ok(.Play { conn: 7, packet: .KeepAlive(42) })
+    flush_requests(mut r, requests)
+    assert requests.try_recv() is .Ok(.Services(_))
+    flush_requests(mut r, requests)
+    assert requests.try_recv() is .Ok(.Play { conn: 7, packet: .KeepAlive(43) })
+    assert r.backlog.waiting() == 0 && !r.backlog.holds(0) && !r.backlog.holds(7)
+}
+
+test "movement behind another connection reaches gameplay before the next interaction" {
+    provide { std.sys.MemFs, blocks.Host.Quiet } {
+        let r = auth_reactor()
+        let c = auth_conn()
+        c.game.state = .Play
+        c.joined = true
+        let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        assert requests.try_send(.Leave { conn: 1 }).is_ok()
+        assert r.backlog.send(requests, 2, .Leave { conn: 2 })
+
+        let world = coagulate.game.World.new(coagulate.game.Settings { seed: 42, max_players: 4 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        let out: Vec<coagulate.game.Outgoing> = []
+        world.join(7, coagulate.session.Joined { name: "Alex", uuid: core.offline_uuid("Alex"), view_distance: 2 }, 0, mut out)
+        world.play(7, .PlayerLoaded, 1, mut out)
+        world.play(7, .AcceptTeleportation(1), 1, mut out)
+        let x = world.players[0].x + 8.0
+        let y = world.players[0].y
+        let z = world.players[0].z
+        let movement = protocol.Writer.new()
+        movement.var_int(vanilla.packet.play.serverbound.MOVE_PLAYER_POS.to_i32())
+        movement.f64(x)
+        movement.f64(y)
+        movement.f64(z)
+        movement.u8(1)
+        assert coagulate.session.push_payload(mut c.inbox, movement.view_of(), c.game.compression)
+        let use_on = protocol.Writer.new()
+        use_on.var_int(vanilla.packet.play.serverbound.USE_ITEM_ON.to_i32())
+        use_on.var_int(0)
+        use_on.position(core.BlockPos { x: x.to_i32(), y: y.to_i32() - 1, z: z.to_i32() })?
+        use_on.var_int(1)
+        use_on.f32(0.5)
+        use_on.f32(1.0)
+        use_on.f32(0.5)
+        use_on.bool(false)
+        use_on.bool(false)
+        use_on.var_int(42)
+        assert coagulate.session.push_payload(mut c.inbox, use_on.view_of(), c.game.compression)
+        process(mut r, 7, mut c, requests)
+        assert !c.closed && r.backlog.holds(7) && r.backlog.waiting() == 3
+        assert requests.try_recv() is .Ok(.Leave { conn: 1 })
+        flush_requests(mut r, requests)
+        assert requests.try_recv() is .Ok(.Leave { conn: 2 })
+        flush_requests(mut r, requests)
+        assert r.backlog.holds(7)
+        let .Ok(.Play { conn: 7, packet: .Move(m) }) = requests.try_recv() else { assert false; return }
+        world.play(7, .Move(m), 2, mut out)
+        flush_requests(mut r, requests)
+        assert !r.backlog.holds(7) && r.backlog.waiting() == 0
+        let .Ok(.Play { conn: 7, packet }) = requests.try_recv() else { assert false; return }
+        world.play(7, packet, 2, mut out)
+        let .Some(player) = world.gameplay.take_player(world.players[0].entity_id.to_u64()) else { assert false; return }
+        assert player.ack_up_to == 42
+        assert player.x == x && player.y == y && player.z == z
+    }
+}
+
+test "a saturated reactor delivers movement, keep alives and chat acknowledgements in order" {
+    provide { std.sys.MemFs } {
+        let r = auth_reactor()
+        let c = auth_conn()
+        c.game.state = .Play
+        c.joined = true
+        let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        assert requests.try_send(.Play { conn: 7, packet: .KeepAlive(0) }).is_ok()
+        let movement = protocol.Writer.new()
+        movement.var_int(vanilla.packet.play.serverbound.MOVE_PLAYER_STATUS_ONLY.to_i32())
+        movement.u8(0)
+        assert coagulate.session.push_payload(mut c.inbox, movement.view_of(), c.game.compression)
+        process(mut r, 7, mut c, requests)
+        assert r.backlog.holds(7) && !c.closed
+        let ack = vanilla.packet.play.serverbound.CHAT_ACK.to_i32()
+        for i in 1..17 {
+            let w = protocol.Writer.new()
+            if i % 2 == 1 {
+                w.var_int(vanilla.packet.play.serverbound.KEEP_ALIVE.to_i32())
+                w.i64(i.to_i64())
+            } else {
+                w.var_int(ack)
+                w.var_int(i.to_i32())
+            }
+            assert coagulate.session.push_payload(mut c.inbox, w.view_of(), c.game.compression)
+        }
+        process(mut r, 7, mut c, requests)
+        assert !c.closed && r.backlog.waiting() == 17
+        assert requests.try_recv() is .Ok(.Play { conn: 7, packet: .KeepAlive(0) })
+        flush_requests(mut r, requests)
+        assert requests.try_recv() is .Ok(.Play { conn: 7, packet: .Move(_) })
+        for i in 1..17 {
+            flush_requests(mut r, requests)
+            let .Ok(.Play { conn: 7, packet }) = requests.try_recv() else { assert false; return }
+            if i % 2 == 1 {
+                assert packet == .KeepAlive(i.to_i64())
+            } else {
+                assert packet == .Raw { id: ack, body: [i.to_u8()] }
+            }
+        }
+        assert r.backlog.waiting() == 0
+        requests.close()
+        let last = protocol.Writer.new()
+        last.var_int(vanilla.packet.play.serverbound.KEEP_ALIVE.to_i32())
+        last.i64(17)
+        assert coagulate.session.push_payload(mut c.inbox, last.view_of(), c.game.compression)
+        process(mut r, 7, mut c, requests)
+        assert c.closed
+    }
+}
+
+test "a closed game channel ends pending request retries" {
+    let r = auth_reactor()
+    let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move requests)
+    assert requests.try_send(.Leave { conn: 1 }).is_ok()
+    assert r.backlog.send(requests, 7, .Play { conn: 7, packet: .KeepAlive(42) })
+    assert r.backlog.waiting() == 1
+    requests.close()
+    flush_requests(mut r, requests)
+    assert r.stopped
+    assert r.backlog.waiting() == 1 && r.backlog.holds(7)
+}
+
+test "full request and reply channels drain before a queued join, click, leave and shutdown" {
+    provide { std.sys.MemFs, std.sys.Poll.Live, std.sys.Net.Live } {
+        let poll = std.sys.Poll.open()?
+        let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+        let replies: std.sync.Channel<coagulate.tick.Reply> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        defer std.sync.Channel.release(move replies)
+        let r = auth_reactor()
+        let c = auth_conn()
+        c.game.state = .FinishAck
+        c.game.name = "Alex"
+        let join = protocol.Writer.new()
+        join.var_int(vanilla.packet.configuration.serverbound.FINISH_CONFIGURATION.to_i32())
+        assert coagulate.session.push_payload(mut c.inbox, join.view_of(), c.game.compression)
+        let id = vanilla.packet.play.serverbound.CONTAINER_CLICK.to_i32()
+        let click = protocol.Writer.new()
+        click.var_int(id)
+        let body: Vec<u8> = [0, 1, 0, 9, 0, 0, 0, 0]
+        click.bytes(body)
+        assert coagulate.session.push_payload(mut c.inbox, click.view_of(), c.game.compression)
+        assert requests.try_send(.Leave { conn: 1 }).is_ok()
+        assert replies.try_send(.Players { online: 4, max: 10 }).is_ok()
+        process(mut r, 7, mut c, requests)
+        assert c.joined && !c.closed && r.backlog.waiting() == 2
+        r.deferred.push_back(.Leave { conn: 7 })
+        begin_shutdown(mut r, requests)
+        relieve_pressure(mut r, mut poll, replies, requests)
+        assert r.status.online_players == 4 && requests.len() == 1
+        assert replies.try_send(.Players { online: 3, max: 10 }).is_ok()
+        assert requests.try_recv() is .Ok(.Leave { conn: 1 })
+        relieve_pressure(mut r, mut poll, replies, requests)
+        assert r.status.online_players == 3
+        assert r.backlog.holds(7) && !r.backlog.holds(1)
+        assert requests.try_recv() is .Ok(.Join { conn: 7, .. })
+        flush_requests(mut r, requests)
+        let .Ok(.Play { conn: 7, packet }) = requests.try_recv() else { assert false; return }
+        assert packet == .Gameplay { id, body }
+        assert !r.backlog.holds(7)
+        flush_requests(mut r, requests)
+        assert requests.try_recv() is .Ok(.Leave { conn: 7 })
+        flush_requests(mut r, requests)
+        assert requests.try_recv() is .Ok(.Shutdown)
+        assert r.backlog.waiting() == 0
+        std.sys.Poll.close(mut poll)?
+    }
+}

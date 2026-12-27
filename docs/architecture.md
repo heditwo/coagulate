@@ -31,6 +31,7 @@ flowchart BT
         item[item: stacks and data components]
     end
     subgraph L4["L4 Game systems"]
+        chat[chat: sessions, signed messages, acknowledgements and decoration]
         light[light]
         loot[loot: loot tables, predicates, number providers]
         blocks[blocks: block behaviour, fluids, redstone]
@@ -45,6 +46,8 @@ flowchart BT
     L1 --> L0
     L2 --> L1
     L3 --> L1
+    chat --> core
+    chat --> crypto
     L4 --> L3
     L5 --> L4
     L5 --> L2
@@ -56,8 +59,10 @@ flowchart BT
 | L1 Vanilla data | `vanilla` (generated, gitignored) | L0 | L2 and up |
 | L2 Formats | `component`, `protocol`, `anvil` | L0, L1, and `component` (for `protocol` and `anvil`) | L3 and up |
 | L3 Game model | `world`, `item` | L0, L1, L2 `component` | `protocol`, `anvil`, L4, L5 |
-| L4 Game systems | `light`, `loot`, `blocks`, `worldgen`, `combat`, `gameplay`, `entity`, `commands` | L0, L1, L2 `component`, L3, and earlier L4 packages in this order: `light` < `loot` < `blocks` < `worldgen` < `combat` < `gameplay` < `entity` < `commands` | `protocol`, `anvil`, later L4 packages, L5 |
+| L4 Game systems | `chat`, `light`, `loot`, `blocks`, `worldgen`, `gameplay`, `entity`, `commands` | L0, L1, L2 `component`, L3, and earlier L4 packages in this order: `chat` < `light` < `loot` < `blocks` < `worldgen` < `combat` < `gameplay` < `entity` < `commands` | `protocol`, `anvil`, later L4 packages, L5 |
 | L5 Application | `server` (package `coagulate`) | everything | nothing depends on it |
+
+`chat` depends only on `core` and `crypto`. The server converts chat packets to domain inputs and maps the results to packets in `server/net/`.
 
 ### Why game systems do not import `protocol` or `anvil`
 
@@ -71,8 +76,6 @@ This gives three benefits:
 Item stacks are special: packets carry them, and their wire form has no length prefix, so `protocol` must decode them fully. `component` holds the data component values, schemas and the stack codecs (wire, NBT, hash). It sits in L2 so that `protocol`, `anvil` and `item` all use the same single codec. `item` (L3) holds stack behaviour on top of it.
 
 Shared primitives that both sides need (UUID, identifier, block position, chunk position, vectors) live in `core`, not in `protocol`.
-
-`combat` is a small package with the damage formulas. It is planned to merge into `gameplay`.
 
 `pkg/vanilla` is generated: the size and README rules do not apply to it. Its documentation is `tools/codegen/README.md`.
 

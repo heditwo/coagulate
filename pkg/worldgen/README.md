@@ -10,28 +10,34 @@ Seed-exact world generation for Minecraft Java Edition 26.4.1. Vanilla is the sp
 
 ## Parity ladder
 
-Each level uses the levels above it. A level is "verified" only when its tests compare it with vanilla vectors or vanilla chunks.
+Each level uses the levels above it. A level is "verified" only when its tests compare it with vanilla vectors or vanilla chunks. The results are from `blood test pkg/worldgen` on the x570 (AMD Zen 2, the CPU of the oracle) on 27 December 2026 (129 of 129 tests pass).
 
 | Level | Files | Tests | Status |
 |---|---|---|---|
-| 1. RNG and Java math | `rng.blood`, `mth.blood`, `mth_log.blood` | `rng_tests.blood` | verified |
+| 1. RNG and Java math | `rng.blood`, `mth.blood`, `mth_log.blood`, `mth_trig.blood`, `mth_stub*.blood` | `rng_tests.blood`, `feature_tests.blood` (trig) | verified |
 | 2. Noise | `noise.blood` | `density_tests.blood` (noises) | verified |
 | 3. Density functions | `df.blood`, `interval.blood`, `state.blood`, `density.blood`, `density_volume.blood`, `density_upscale.blood`, `volume.blood` | `density_tests.blood` | verified (7 noise settings) |
-| 4. Biomes and spawn | `climate.blood`, `biome_presets.blood`, `biome.blood`, `spawn.blood` | `biome_tests.blood`, `spawn_tests.blood` | verified |
-| 5. Terrain | `terrain.blood`, `material.blood`, `generator.blood`, `carver.blood`, `structure_beard.blood` | `terrain_tests.blood` | verified (5 presets and dimensions, with structure beards) |
-| 6. Structure placement and starts | `structure_set.blood`, `structure.blood`, `structure_start.blood`, `jigsaw.blood`, `template.blood`, `pieces*.blood` | `structure_set_tests.blood`, `structure_start_tests.blood`, `template_tests.blood` | verified, except the starts in progress |
-| 7. Features | `feature.blood`, `feature_sort.blood`, `feature_dispatch.blood`, `feature_*.blood`, `tree_*.blood`, `blockpred.blood`, `ruletest.blood`, `providers.blood`, `survive.blood`, `update_shape.blood`, `region.blood` | `feature_sort_tests.blood`, `feature_tests.blood`, `tree_tests.blood` | feature order verified; feature placement in progress |
-| 8. Structure pieces in the world | `structure_step.blood`, `pieces_place.blood`, `template_place.blood`, `template_processor.blood`, `template_rotation.blood` | `feature_tests.blood` | in progress |
-| 9. Chunk pipeline (server entry point) | `chunkgen.blood`, `generate.blood`, `end_gateways.blood`, `data.blood`, `blocks.blood` | `end_gateways_tests.blood` | API ready; complete when levels 7 and 8 are |
+| 4. Biomes and spawn origin | `climate.blood`, `biome_presets.blood`, `biome.blood`, `spawn.blood` | `biome_tests.blood`, `spawn_tests.blood` | verified |
+| 5. Terrain | `terrain.blood`, `material.blood`, `generator.blood`, `carver.blood`, `structure_beard.blood` | `terrain_tests.blood`, `feature_tests.blood` (terrain) | verified: ChunkOracle chunks (5 presets and dimensions, with beards of villages, trail ruins, trial chambers and nether fossils) and the 54 terrain chunks of the feature vectors |
+| 6. Structure placement and starts | `structure_set.blood`, `structure.blood`, `structure_start.blood`, `structure_nbt.blood`, `jigsaw.blood`, `template.blood`, `pieces.blood`, `pieces_<structure>.blood` | `structure_set_tests.blood`, `structure_start_tests.blood`, `template_tests.blood` | verified: placement (1.1 million chunks), starts and NBT round trip of every structure type, reference sets |
+| 7. Features | `feature.blood`, `feature_sort.blood`, `feature_dispatch.blood`, `feature_*.blood`, `tree_*.blood`, `blockpred.blood`, `ruletest.blood`, `providers.blood`, `survive.blood`, `update_shape*.blood`, `region.blood` | `feature_sort_tests.blood`, `feature_tests.blood`, `tree_tests.blood` | verified: feature order, all single-chunk targets (end 8, overworld 41, nether 7), full and counts modes |
+| 8. Structure pieces in the world | `structure_step.blood`, `pieces_place*.blood`, `pieces_draw.blood`, `template_place.blood`, `template_processor.blood`, `template_rotation.blood` | `structure_vector_tests.blood`, `structure_place_tests.blood` | verified: blocks, block entity data and entities of the structure vector targets in every structure type |
+| 9. Chunk pipeline (server entry point) | `chunkgen.blood`, `generate.blood`, `end_gateways.blood`, `data.blood`, `blocks.blood` | `end_gateways_tests.blood` | API ready; levels 5 to 8 verified on the vectors |
+| 9b. World spawn | `generate.blood` (`setInitialSpawn` helpers), `bonus_chest.blood` | `initial_spawn_tests.blood`, `bonus_chest_tests.blood` | verified: the spawn search finds vanilla's saved spawn of seed 12345 (96 145 -32); the bonus chest is placed with the spawn loot table (not compared with vanilla yet) |
+| 10. First mobs (`SPAWN` status) | `mob_spawn.blood`, `mob_spawn_rules.blood` | `mob_spawn_tests.blood` | verified: 276 targets (222 overworld mobs of 16 types, 12 striders); input is vanilla's blocks and light. The block predicates (pkg/blocks) are verified for all 37840 states in pkg/blocks |
 
 ## Files
 
 | File | Content |
 |---|---|
 | `rng.blood` | Legacy LCG, Xoroshiro128++, `WorldgenRandom`, positional factories, seed helpers |
-| `mth.blood` | Java and `Mth` arithmetic (floor, lerp, sine table, Java min/max/clamp) |
-| `mth_log.blood` | `Math.log` as the HotSpot x86-64 intrinsic computes it |
-| `noise.blood` | Perlin, smeared Perlin, simplex, `NoiseStack`, `NormalNoise` |
+| `mth.blood` | Java and `Mth` arithmetic (floor, lerp, sine table, `getSeed`, Java min/max/clamp), `java_sin` |
+| `mth_log.blood` | `java_log`: `Math.log` as the HotSpot x86-64 stub computes it (derived from OpenJDK; see "Provenance") |
+| `mth_trig.blood` | `java_cos` and the entry points of the HotSpot `sin`, `cos` and `pow` stubs |
+| `mth_stub.blood` | The x86-64 machine model that the generated stubs run on (Coagulate code) |
+| `mth_stub_sin_N.blood`, `mth_stub_cos_N.blood`, `mth_stub_pow_N.blood`, `mth_stub_data.blood` | The HotSpot `dsin`, `dcos` and `dpow` stubs and their constant tables, generated by tools/oracles/worldgen/stub_gen.py (derived from OpenJDK; see "Provenance") |
+| `mth_stub_rcp_amd.blood`, `mth_stub_rcp_intel.blood` | The `rcpps` results that Coagulate measured on AMD Zen 2 and Intel (not from OpenJDK) |
+| `noise.blood` | Perlin, smeared Perlin, simplex, `NoiseStack`, `NormalNoise`, `java_pow` |
 | `interval.blood` | `Interval` range analysis (it changes which samplers vanilla compiles) |
 | `data.blood` | Data pack files and JSON helpers |
 | `df.blood` | Density function trees (interned, so equal trees have equal ids), parser, ranges, domain axes |
@@ -48,48 +54,89 @@ Each level uses the levels above it. A level is "verified" only when its tests c
 | `terrain.blood` | `NoiseChunk`, `Aquifer`, `NoiseColumn`, terrain chunk output |
 | `generator.blood` | `NoiseBasedChunkGenerator`: settings and the terrain step with carvers |
 | `carver.blood` | Cave and canyon carvers, `CarvingMask` |
+| `structure_beard.blood` | `Beardifier`: the terrain adaptation of structures |
 | `providers.blood` | Int, float and height providers |
 | `spawn.blood` | `NoiseSpawnFinder` |
-| `feature_sort.blood` | `FeatureSorter` |
 | `region.blood` | Proto chunks, heightmaps, block tags, `WorldGenRegion` |
 | `chunkgen.blood` | `WorldGen`: one dimension's chunk steps |
-| `generate.blood` | `ChunkPipeline`: the server entry point (chunks to `world.Chunk`, spawn column) |
-| `end_gateways.blood` | The gateway order of the dragon fight |
+| `generate.blood` | `ChunkPipeline`, the server entry point: `raise` (one pyramid step), `export` and `generate` (to `GeneratedChunk`), `spawn` and `region_random` (the `SPAWN` status), `forget_except`, structure NBT save and load, and the `setInitialSpawn` helpers (`spawn_column`, `spawn_origin_chunk`, `initial_spawn_spiral`, `spawn_pos_in_chunk`, `level_respawn_pos`) |
+| `end_gateways.blood` | The order in which the dragon fight opens the End gateways |
+| `biome_weather.blood` | `BiomeWeather`: biome climates and `Biome.coldEnoughToSnow` / `getPrecipitationAt` for the server's precipitation tick, without a generator |
+| `locate_biome.blood` | `/locate biome`: `BiomeSource.findClosestBiome3d` (`Mth.outFromOrigin`, `BlockPos.spiralAround`) |
+| `locate_structure.blood` | `/locate structure`: `ChunkGenerator.findNearestMapStructure` with the `StructureCheck` rules and the server's saved chunk starts |
+| `bonus_chest.blood` | `place_bonus_chest_at_spawn`: the `minecraft:bonus_chest` feature that `setInitialSpawn` places on the server level |
+| `structure_set.blood` | Structure sets and `StructurePlacement` (`ChunkGeneratorStructureState`) |
+| `structure.blood` | `BoundingBox`, `Direction`, `Rotation`, `Mirror` and the template transforms |
+| `structure_start.blood` | The `STRUCTURE_STARTS` and `STRUCTURE_REFERENCES` steps |
+| `structure_nbt.blood` | The saved form of structure starts and pieces (`StructureStart.createTag` and `load`, the chunk "structures" compound) |
+| `structure_step.blood` | The `FEATURES` step with its structure part (`applyBiomeDecoration`) |
+| `jigsaw.blood` | Template pools, pool elements and `JigsawPlacement` |
+| `template.blood` | `StructureTemplate`: the vanilla template NBT, palettes, jigsaw blocks and entities |
+| `template_place.blood` | `StructureTemplate.placeInWorld`, `processBlockInfos`, `StructurePlaceSettings` |
+| `template_processor.blood` | Structure processors and their per-block step |
+| `template_rotation.blood` | `BlockState.rotate` and `mirror` for each block class |
+| `pieces.blood` | Structure pieces and starts, `findCollisionPiece`, `JigsawJunction` |
+| `pieces_draw.blood` | The block helpers of `StructurePiece` for hand-built pieces |
+| `pieces_scattered.blood` | Single-piece and template structures: temples, swamp hut, igloo, buried treasure, shipwrecks, ocean ruins, nether fossils |
+| `pieces_ruined_portal.blood` | `RuinedPortalStructure` and its piece data |
+| `pieces_mineshaft.blood`, `pieces_fortress.blood`, `pieces_stronghold.blood`, `pieces_monument.blood`, `pieces_end_city.blood`, `pieces_mansion.blood`, `pieces_mansion_grid.blood` | The starts and piece layout of these structures |
+| `pieces_place.blood` | `StructureStart.placeInChunk` and the dispatch of `postProcess` to the piece types |
+| `pieces_place_desert.blood`, `pieces_place_scattered.blood`, `pieces_place_portal.blood`, `pieces_place_mineshaft.blood`, `pieces_place_fortress.blood`, `pieces_place_stronghold.blood`, `pieces_place_template.blood` | `postProcess` of these piece types |
+| `pieces_place_monument.blood`, `pieces_place_monument_walls.blood`, `pieces_place_monument_rooms.blood`, `pieces_place_monument_rooms2.blood` | The ocean monument building, its outer parts and its rooms |
 | `feature.blood` | Decoration step, placement modifiers, block state providers |
+| `feature_sort.blood` | `FeatureSorter` |
 | `feature_dispatch.blood` | Feature type dispatcher and the selector features |
-| `feature_*.blood` | Feature types |
-| `blockpred.blood` | Block predicates |
-| `ruletest.blood` | Rule tests |
-| `survive.blood` | `canSurvive` rules for generated blocks |
-| `update_shape.blood` | `BlockState.updateShape` for generated blocks, `StructureTemplate.updateShapeAtEdge`, direction helpers |
+| `feature_util.blood` | Helpers that several features share (`Util.shuffle`, shuffled directions) |
+| `feature_simple.blood` | `freeze_top_layer`, `spring_feature`, `block_column`, `disk`, `single_block_pillar` |
+| `feature_misc.blood` | `monster_room`, `underwater_magma`, `vines`, `blue_ice`, `block_pile` and other small features |
+| `feature_shapes.blood` | Shape features: bamboo, chorus, End platforms, islands and gateways, deltas, spikes, huge mushrooms, corals and others |
+| `feature_patch.blood` | `vegetation_patch`, `waterlogged_vegetation_patch`, `root_system` |
+| `feature_ore.blood` | `ore` and `scattered_ore` |
+| `feature_iceberg.blood` | `iceberg` and `geode` |
+| `feature_fungus.blood` | `huge_fungus` and `lake` |
+| `feature_crevasse.blood` | `crevasse` |
+| `feature_speleothem.blood` | Pointed dripstone, icicles and sulfur spikes (`speleothem`, `speleothem_cluster`, `large_speleothem`) |
+| `feature_multiface.blood` | `MultifaceBlock` placement, `MultifaceSpreader`, `multiface_growth` |
+| `feature_sculk.blood` | `sculk_patch` (`SculkSpreader`) |
+| `feature_end.blood` | `end_spike`, `end_podium`, `stepped_column_cluster`, `bonus_chest` |
+| `feature_template.blood` | `template` and `fossil` features |
 | `feature_tree.blood` | `tree` and `fallen_tree` features, Java `HashSet` order of the tree position sets, leaf distances |
 | `tree_trunk.blood` | Trunk placers and root placers |
 | `tree_foliage.blood` | Foliage placers |
 | `tree_decorator.blood` | Tree decorators |
+| `blockpred.blood` | Block predicates |
+| `ruletest.blood` | Rule tests |
+| `survive.blood` | `canSurvive` rules for generated blocks |
+| `update_shape.blood` | `BlockState.updateShape` for generated blocks, `StructureTemplate.updateShapeAtEdge`, direction helpers |
+| `update_shape_building.blood` | `updateShape` of building blocks: slabs, stairs, fences, bars, panes, gates, doors, chests and others |
+| `update_shape_wall.blood` | `WallBlock.updateShape` |
+| `mob_spawn.blood` | `SPAWN` status: creature lists of the biomes, `NaturalSpawner.spawnMobsForChunkGeneration`, the boundary with the entity package |
+| `mob_spawn_rules.blood` | `SpawnLevel`: the region as the level of the SPAWN rules, and the light parts of the creature rules; the block predicates are in pkg/blocks (`spawn_predicates.blood`) |
+| `vectors_support_tests.blood` | Shared helpers of the vector tests (reading `~/.cache/coagulate/worldgen-vectors`) |
 
-## Parity status
+## Known gaps
 
-| Level | Status |
-|---|---|
-| RNG (all kinds, forks, positional, seeds) | verified against vectors |
-| `Mth` sine table | verified (65536 entries) |
-| `Math.log` (Gaussian draws, climate search) | verified against vectors from an Intel and an AMD machine |
-| Noises (all 64, point and volume paths) | verified |
-| Density functions, all 7 noise settings, point and volume paths | verified |
-| Biomes (climate, R-tree, all sources, noise and per-block chunk biomes, zoom) | verified against vectors |
-| Spawn origin search (`NoiseSpawnFinder`) | verified against vectors |
-| Feature order (`FeatureSorter`) | verified against vectors |
-| Terrain, aquifers, surface rules, ore veins, carvers (all 5 presets and dimensions) | verified against vanilla chunks (ChunkOracle) |
-| Structure beards (Beardifier) in terrain | hooked in; acceptance test not run yet |
-| Tree position set order (`HashSet<BlockPos>`) | verified against vectors (300 sets) |
-| Features (trees, decorators, `updateShape`) | written, not verified yet: the feature oracle is in progress |
-| Structure placement and starts | see the structure files; fortress, stronghold and mansion in progress |
-| Structure pieces in the world | missing |
+- **`SPAWN` needs the server's light.** `ChunkPipeline.spawn` takes a light function, because the light engine belongs to the server; `raise(STATUS_SPAWN)` fails and tells the caller to use `spawn`. The tests use vanilla's light for each chunk, so the light engine of the server must give the same values. In vanilla, the light near a chunk edge depends on the order in which chunks generate. The step stops before `finalizeSpawn`, which belongs to the entity package. Camels, horses, donkeys and mules have no vectors yet (their rules are the verified animal rules).
+
+## Provenance
+
+Coagulate is GPL-2.0-only. These files are derived from OpenJDK (GPL-2.0-only) and keep the upstream copyright and licence notice in their header comment, with the commit and source path:
+
+| Files | OpenJDK commit | Source (src/hotspot/cpu/x86/) | SHA-256 |
+|---|---|---|---|
+| `mth_stub_sin_N.blood`, `mth_stub_data.blood` | 6c48f4ed707bf0b15f9b6098de30db8aae6fa40f (tag jdk-25+36) | `stubGenerator_x86_64_sin.cpp` | 4bae3349eb354d8b3c756cd49b241e6a27c6e314ccea1df2f9252c5f5c06c5bf |
+| `mth_stub_cos_N.blood`, `mth_stub_data.blood` | 6c48f4ed707bf0b15f9b6098de30db8aae6fa40f (tag jdk-25+36) | `stubGenerator_x86_64_cos.cpp` | 2fc27bea204d43110f4287272a3b119a5350ad8c714a6e33711991f1626aa12e |
+| `mth_stub_pow_N.blood`, `mth_stub_data.blood` | 6c48f4ed707bf0b15f9b6098de30db8aae6fa40f (tag jdk-25+36) | `stubGenerator_x86_64_pow.cpp` | 500a674f0ddc1e51230e206ac39a7872977b662c4a920edef1bdc07e31ae2388 |
+| `mth_stub_data.blood` | 6c48f4ed707bf0b15f9b6098de30db8aae6fa40f (tag jdk-25+36) | `stubGenerator_x86_64_constants.cpp` | df72447825c1764105bca086cf941d222d6aca1526b788ef70b1b168665c7ce8 |
+| `mth_log.blood` (`_L_tbl`, constants and steps of `dlog`) | 2a8e3b8e66651cc6ba2f9c53aae32dde41e72a21 (no release tag recorded; the latest change of the file on master when it was fetched on 2026-12-26) | `stubGenerator_x86_64_log.cpp` | 5df7b1b37127fa5ddd4bd01c7da843106e4997fdbd987c84db95cf43d9b6cec7 |
+
+The generated stub files are written by tools/oracles/worldgen/stub_gen.py, which pins the commit and checks each source's SHA-256 (see tools/oracles/worldgen/README.md). `mth_stub.blood`, `mth_trig.blood` and the `rcpps` tables (`mth_stub_rcp_*.blood`, `RCP_STEPS` in `mth_log.blood`) are Coagulate code and measurements, not derived from OpenJDK.
 
 ## Decisions
 
 - Density values are `f32` and every expression keeps the vanilla evaluation order. Blood does not contract `a * b + c` into FMA (checked).
 - Caches are kept faithful: a cache hit can return a value from the volume path, which can differ from the point path.
-- `Math.log` is not `StrictMath.log`: HotSpot replaces it with the Intel LIBM stub, which differs in the last bit for about 5% of inputs. The stub starts from the CPU's `rcpps` reciprocal, which differs between Intel and AMD, but the final values were equal for 3 million sampled inputs.
+- `Math.log`, `sin`, `cos` and `pow` are not their `StrictMath` versions: HotSpot replaces them with the Intel LIBM stubs, which differ in the last bit for some inputs. The stubs start from the CPU's `rcpps` reciprocal, which differs between Intel and AMD. For `log` the final values were equal for 3 million sampled inputs; for `pow` about 17 inputs in a million differ by one ulp, and the port uses the AMD table (the oracle machine).
+- `SPAWN` reads the light of the server's light engine, so `ChunkPipeline.spawn` takes a light function and `raise` refuses `STATUS_SPAWN`. The step stops before `finalizeSpawn`: it gives the mobs in vanilla order (`ChunkSpawn`), and the entity package makes them (see `mob_spawn.blood`). The creature spawn rules never draw from the region random, so `finalizeSpawn` can draw from it in list order.
 - Proto chunk ticks keep one tick per position and type and no delay, as `ProtoChunkTicks` saves them.
 - The volume path and the point path of each sampler are both ported, because vanilla uses both and they can give different floats (for example `upscale`).

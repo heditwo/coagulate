@@ -1,0 +1,446 @@
+// The level tick parts of the World that commands also read: the weather cycle, the clock, chunk
+// and block change dispatch, and the tick time record. Commands themselves run in pkg/commands
+// (server/game/commands.blood).
+namespace coagulate.game
+
+pub const OVERWORLD_NAME: str = "minecraft:overworld"
+pub const DAY_TICKS: i64 = 24000
+pub const FORCELOAD_LIMIT: i64 = 256
+
+/// Whether commands see the chunk as loaded: near a force-loaded chunk, or in a player's view.
+pub fn World.chunk_loaded(w: World, cx: i32, cz: i32) -> bool {
+    w.chunks.map.is_full(cx, cz)
+}
+
+// ---- setblock and fill ----
+
+// ---- execute and data ----
+
+// ---- forceload ----
+
+// ---- difficulty ----
+
+// ---- tick ----
+
+priv fn ms_text(ns: u64) -> str {
+    let tenths = (ns + 50000) / 100000
+    "${tenths / 10}.${tenths % 10}ms"
+}
+
+priv fn percentile(sorted: Vec<u64>, pct: u64) -> u64 {
+    if sorted.is_empty() {
+        return 0
+    }
+    let i = std.num.min((sorted.len() * pct) / 100, sorted.len() - 1)
+    sorted[i]
+}
+
+pub fn World.status_text(w: World) -> str {
+    if w.core.sprint_remaining > 0 {
+        "The game is sprinting"
+    } else if w.core.frozen {
+        "The game is frozen"
+    } else {
+        "The game is running normally"
+    }
+}
+
+// ---- gamerule ----
+
+// ---- time and weather ----
+
+/// Time markers of the minecraft:overworld clock (ticks into the day).
+pub fn marker_ticks(name: str) -> Option<i64> {
+    let short = if name.starts_with("minecraft:") { name[10..].clone() } else { name.clone() }
+    if short == "day" { .Some(1000) } else if short == "noon" { .Some(6000) } else if short == "night" { .Some(13000) } else if short == "midnight" { .Some(18000) } else { .None }
+}
+
+// ---- the game tick ----
+
+/// UniformInt.of(min, max).sample with the level random.
+pub fn World.uniform(mut w: World, min: i64, max: i64) -> i64 {
+    w.level.rng.int_between_inclusive(min.to_i32(), max.to_i32()).to_i64()
+}
+
+/// The level state that block behaviour reads: difficulty and the game rules it uses.
+// TODO(environment attributes): skyDarken = 15 - SKY_LIGHT_LEVEL of the dimension's timeline and
+// weather (Level.updateSkyBrightness); it stays 0 (full day light) until the timeline data is in.
+priv fn World.sync_block_settings(mut w: World) {
+    w.blocks.difficulty = w.core.settings.difficulty.to_i32()
+    w.blocks.fire_spread_radius = w.core.rules.int("fire_spread_radius_around_player").to_i32()
+    w.blocks.water_source_conversion = w.core.rules.flag("water_source_conversion")
+    w.blocks.lava_source_conversion = w.core.rules.flag("lava_source_conversion")
+}
+
+/// Vanilla's ServerLevel.advanceWeatherCycle for the overworld.
+pub fn World.advance_weather(mut w: World) {
+    let was_raining = w.core.rain_level > 0.2
+    if w.core.rules.flag("advance_weather") {
+        if w.core.clear_time > 0 {
+            w.core.clear_time -= 1
+            w.core.thunder_time = if w.core.thundering { 0 } else { 1 }
+            w.core.rain_time = if w.core.raining { 0 } else { 1 }
+            w.core.thundering = false
+            w.core.raining = false
+        } else {
+            if w.core.thunder_time > 0 {
+                w.core.thunder_time -= 1
+                if w.core.thunder_time == 0 {
+                    w.core.thundering = !w.core.thundering
+                }
+            } else if w.core.thundering {
+                w.core.thunder_time = w.uniform(3600, 15600)
+            } else {
+                w.core.thunder_time = w.uniform(12000, 180000)
+            }
+            if w.core.rain_time > 0 {
+                w.core.rain_time -= 1
+                if w.core.rain_time == 0 {
+                    w.core.raining = !w.core.raining
+                }
+            } else if w.core.raining {
+                w.core.rain_time = w.uniform(12000, 24000)
+            } else {
+                w.core.rain_time = w.uniform(12000, 180000)
+            }
+        }
+    }
+    let old_thunder = w.core.thunder_level
+    w.core.thunder_level = std.num.clamp(w.core.thunder_level + (if w.core.thundering { 0.01f32 } else { -0.01f32 }), 0.0f32, 1.0f32)
+    let old_rain = w.core.rain_level
+    w.core.rain_level = std.num.clamp(w.core.rain_level + (if w.core.raining { 0.01f32 } else { -0.01f32 }), 0.0f32, 1.0f32)
+    if old_rain != w.core.rain_level {
+        w.core.weather_events.push((7, w.core.rain_level))
+    }
+    if old_thunder != w.core.thunder_level {
+        w.core.weather_events.push((8, w.core.thunder_level))
+    }
+    let raining_now = w.core.rain_level > 0.2
+    if was_raining != raining_now {
+        w.core.weather_events.push((if was_raining { 2u8 } else { 1u8 }, 0.0))
+        w.core.weather_events.push((7, w.core.rain_level))
+        w.core.weather_events.push((8, w.core.thunder_level))
+    }
+}
+
+/// One step of game time, unless the game is frozen (then only while stepping). Answers whether
+/// game time moved.
+pub fn World.advance(mut w: World, mut out: Vec<Outgoing>) -> bool needs { blocks.Host } {
+    let run = !w.core.frozen || w.core.step_remaining > 0
+    if w.core.frozen && w.core.step_remaining > 0 {
+        w.core.step_remaining -= 1
+        if w.core.step_remaining == 0 {
+            w.core.pending_ticking_step = true
+        }
+    }
+    if w.core.sprint_remaining > 0 {
+        w.core.sprint_remaining -= 1
+    }
+    if run {
+        w.core.game_time += 1
+        if w.core.rules.flag("advance_time") {
+            w.core.clock += 1
+        }
+        w.advance_weather()
+        w.sync_level_view()
+        // ServerLevel.tick: scheduled block and fluid ticks, the chunk source, then block events;
+        // entities and block entities come after them (World.tick).
+        w.level.game_time = w.core.game_time.to_i64()
+        w.sync_block_settings()
+        w.blocks.run_block_ticks(mut w.level)
+        w.blocks.run_fluid_ticks(mut w.level)
+        w.tick_chunks()
+        w.blocks.run_block_events(mut w.level)
+    }
+    // ServerLevel.tick: a level without players or forced chunks stops its entities and block
+    // entities 300 ticks after the last one went.
+    if w.players.len() > 0 || w.chunks.map.keeps_active() {
+        w.core.empty_time = 0
+    }
+    if run {
+        w.core.empty_time += 1
+    }
+    w.send_state_changes(mut out)
+    run
+}
+
+/// ServerLevel.tick after the entities: block entities, then the light updates of the tick.
+pub fn World.finish_level_tick(mut w: World, run: bool, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    if w.level_active() {
+        w.blocks.tick_block_entities(mut w.level, run)
+        // Piston block entities push entities inside their tick (moveCollidedEntities).
+        w.drain_entity_requests(mut out)
+    }
+    w.run_light()
+}
+
+/// Entities and block entities tick (ServerLevel's emptyTime below 300).
+pub fn World.level_active(w: World) -> bool {
+    w.core.empty_time < EMPTY_LEVEL_TICKS
+}
+
+pub const EMPTY_LEVEL_TICKS: u64 = 300
+
+/// The clocks as the join and ServerClockManager.createFullSyncPacket send them.
+pub fn World.clock_states(w: World) -> Vec<coagulate.packets.Clock> {
+    let rate: f32 = if w.core.rules.flag("advance_time") { 1.0 } else { 0.0 }
+    // Clock 1 is minecraft:the_end, which follows the game time; clock 0 is the overworld day.
+    [coagulate.packets.Clock { id: 1, ticks: w.core.game_time.to_i64(), rate }, coagulate.packets.Clock { id: 0, ticks: w.core.clock, rate }]
+}
+
+/// MinecraftServer.onGameRuleChanged: the packets a game rule sends when a command sets it
+/// (also to the same value).
+pub fn World.rule_changed(mut w: World, name: str, value: i64) {
+    let on = value != 0
+    let per_player: Vec<Option<Vec<u8>>> = []
+    for i in 0..w.players.len() {
+        let packet: Option<Vec<u8>> = match name {
+            "reduced_debug_info" => .Some(coagulate.packets.entity_event(w.players[i].entity_id, if on { 22u8 } else { 23u8 })),
+            "limited_crafting" => .Some(coagulate.packets.game_event(12, if on { 1.0 } else { 0.0 })),
+            "immediate_respawn" => .Some(coagulate.packets.game_event(11, if on { 1.0 } else { 0.0 })),
+            "advance_time" => .Some(coagulate.packets.set_time(w.core.game_time.to_i64(), w.clock_states())),
+            _ => .None,
+        }
+        per_player.push(packet)
+    }
+    for i in 0..w.players.len() {
+        if per_player[i] is .Some(p) {
+            w.players[i].outbox.push(p.clone())
+        }
+    }
+}
+
+pub fn World.send_state_changes(mut w: World, mut out: Vec<Outgoing>) {
+    w.send_disconnects(mut out)
+    let payloads: Vec<Vec<u8>> = []
+    if w.core.pending_ticking_state {
+        w.core.pending_ticking_state = false
+        payloads.push(coagulate.packets.ticking_state(w.core.tick_rate.to_f32(), w.core.frozen))
+    }
+    if w.core.pending_ticking_step {
+        w.core.pending_ticking_step = false
+        payloads.push(coagulate.packets.ticking_step(w.core.step_remaining.to_i32()))
+    }
+    if w.core.pending_clock {
+        w.core.pending_clock = false
+        let rate: f32 = if w.core.rules.flag("advance_time") { 1.0 } else { 0.0 }
+        let clocks: Vec<coagulate.packets.Clock> = [coagulate.packets.Clock { id: 0, ticks: w.core.clock, rate }]
+        payloads.push(coagulate.packets.set_time(w.core.game_time.to_i64(), clocks))
+    }
+    if w.core.pending_difficulty {
+        w.core.pending_difficulty = false
+        payloads.push(coagulate.packets.change_difficulty(w.core.settings.difficulty, false))
+    }
+    for (event, value) in move std.mem.take(mut w.core.weather_events) {
+        payloads.push(coagulate.packets.game_event(event, value))
+    }
+    for p in move payloads {
+        broadcast(w, mut out, p)
+    }
+    for i in 0..w.players.len() {
+        if w.players[i].encode_error is .Some(error) {
+            out.push(failed_send(w.players[i].conn, error))
+        } else if !w.players[i].outbox.is_empty() {
+            let own = std.mem.take(mut w.players[i].outbox)
+            send(w.core, mut out, w.players[i].conn, own)
+        }
+    }
+}
+
+/// Sends the level's pending events as vanilla's PlayerList.broadcast does at the moment they
+/// happen: to the players within range of the position, except the player who caused them;
+/// global level events go to everyone. Entity events go to the entity's trackers and itself.
+pub fn World.dispatch_events(mut w: World, mut out: Vec<Outgoing>) {
+    for e in w.level.take_events() {
+        w.send_world_event(e, mut out)
+    }
+}
+
+/// Sends one level event, sound, block destruction or block event now, as vanilla's
+/// PlayerList.broadcast does inside the action that causes it: players within the range of the
+/// position, except the player who caused it; global level events go to everyone. Use it for
+/// events that must keep their place among the other packets of an action. An entity event goes
+/// at once to the players that track the entity, then to the entity itself if it is a player
+/// (Level.broadcastEntityEvent, ServerChunkCache.broadcastAndSend).
+pub fn World.send_world_event(mut w: World, move e: world.Event, mut out: Vec<Outgoing>) {
+    let (payload, x, y, z, range, except, everyone): (Vec<u8>, f64, f64, f64, f64, u64, bool) = match e {
+        .Level { event, x, y, z, data, global, except } => (coagulate.packets.level_event(event, x, y, z, data, global), x.to_f64(), y.to_f64(), z.to_f64(), 64.0, except, global),
+        .Sound { sound, category, x, y, z, volume, pitch, seed, except } => (coagulate.packets.sound(sound, protocol.SoundSource.from_id(category.to_i32()) ?? .Master, x, y, z, volume, pitch, seed), x, y, z, sound_range(sound, volume), except, false),
+        .BlockDestruction { breaker, x, y, z, stage, except } => {
+            // ServerLevel.destroyBlockProgress: within 32 blocks, never to the breaker.
+            let _ = except
+            (coagulate.packets.block_destruction(breaker, x, y, z, stage), x.to_f64(), y.to_f64(), z.to_f64(), 32.0, breaker.to_u64(), false)
+        },
+        .BlockEvent { x, y, z, block, a, b } => (coagulate.packets.block_event(x, y, z, a, b, block), x.to_f64(), y.to_f64(), z.to_f64(), 64.0, 0u64, false),
+        .EntityEvent { entity, event, except } => {
+            w.send_entity_event(entity, event, except, mut out)
+            return
+        },
+    }
+    for i in 0..w.players.len() {
+        let q = w.players[i]
+        if except != 0 && q.entity_id.to_u64() == except {
+            continue
+        }
+        let dx = q.x - x
+        let dy = q.y - y
+        let dz = q.z - z
+        if everyone || dx * dx + dy * dy + dz * dz < range * range {
+            send(w.core, mut out, q.conn, [payload.clone()])
+        }
+    }
+}
+
+priv fn World.send_entity_event(mut w: World, entity: i32, event: u8, except: u64, mut out: Vec<Outgoing>) {
+    let payload = coagulate.packets.entity_event(entity, event)
+    let receivers: Vec<u64> = []
+    match w.players.find_index({ p => p.entity_id == entity }) {
+        .Some(i) => {
+            for c in w.players[i].tracking.seen_by {
+                receivers.push(c)
+            }
+            receivers.push(w.players[i].conn)
+        },
+        .None => {
+            if w.entity_tracking.trackers.get_view(entity) is .Some(tr) {
+                for pid in tr.seen_by {
+                    if w.players.find_index({ p => p.entity_id == pid }) is .Some(k) {
+                        receivers.push(w.players[k].conn)
+                    }
+                }
+            }
+        },
+    }
+    for c in receivers {
+        let skip = except != 0 && w.players.find_index({ p => p.conn == c && p.entity_id.to_u64() == except }).is_some()
+        if !skip {
+            send(w.core, mut out, c, [payload.clone()])
+        }
+    }
+}
+
+/// SoundEvent.getRange: the fixed range of the sound event, else 16 blocks, more for louder
+/// sounds.
+priv fn sound_range(sound: u32, volume: f32) -> f64 {
+    let _ = sound
+    // TODO(codegen data): sound events with a fixed range.
+    (if volume > 1.0 { 16.0 * volume } else { 16.0f32 }).to_f64()
+}
+
+priv fn section_key(x: i32, y: i32, z: i32) -> i64 {
+    ((x.to_i64() & 0x3FFFFF) << 42) | ((z.to_i64() & 0x3FFFFF) << 20) | (y.to_i64() & 0xFFFFF)
+}
+
+/// Sends the block changes of the last commands to the players that have those chunks: one Block
+/// Update for a single change in a section, a Section Blocks Update for more.
+pub fn World.flush_changes(mut w: World, mut out: Vec<Outgoing>) {
+    for o in move std.mem.take(mut w.core.chunk_out) {
+        out.push(o)
+    }
+    w.dispatch_events(mut out)
+    let lights = w.light_updates()
+    for l in lights {
+        send(w.core, mut out, l.0, [l.1.clone()])
+    }
+    let changes = w.level.take_changes()
+    for c in changes {
+        w.systems_block_changed(c.x, c.y, c.z, c.old, c.state)
+        let key = world.chunk_key(c.x >> 4, c.z >> 4)
+        if w.chunks.map.is_full(c.x >> 4, c.z >> 4) && !w.chunks.eager.contains(key) {
+            w.chunks.eager.push(key)
+        }
+    }
+    if !changes.is_empty() {
+        w.send_block_changes(changes, mut out)
+    }
+}
+
+/// ChunkHolder.broadcastChanges: per chunk, the changed sections from the bottom up; a section
+/// with one change gets Block Update, more get Section Blocks Update in ShortOpenHashSet order.
+/// States come from the level at the end of the tick.
+priv fn World.send_block_changes(mut w: World, changes: Vec<world.Change>, mut out: Vec<Outgoing>) {
+    let chunks: Vec<i64> = []
+    let sections: Vec<Vec<(i32, ShortSet)>> = []
+    for c in changes {
+        w.systems_block_changed(c.x, c.y, c.z, c.old, c.state)
+        let key = world.chunk_key(c.x >> 4, c.z >> 4)
+        let k = match chunks.find_index({ o => o == key }) {
+            .Some(k) => k,
+            .None => {
+                chunks.push(key)
+                sections.push([])
+                chunks.len() - 1
+            },
+        }
+        let sy = c.y >> 4
+        let at = match sections[k].find_index({ e => e.0 == sy }) {
+            .Some(j) => j,
+            .None => {
+                sections[k].push((sy, ShortSet {}))
+                sections[k].len() - 1
+            },
+        }
+        let packed = (((c.x & 15) << 8) | ((c.z & 15) << 4) | (c.y & 15)).to_u16()
+        sections[k][at].1.add(packed)
+    }
+    let groups: Vec<Vec<world.Change>> = []
+    for k in 0..chunks.len() {
+        let sorted = sections[k].clone()
+        sorted.sort_by_key { e => e.0 }
+        let cx = changes_chunk_x(changes, chunks[k])
+        for (sy, set) in sorted {
+            let (bx, bz) = cx
+            let g: Vec<world.Change> = []
+            for v in set.values() {
+                let x = bx * 16 + (v >> 8).to_i32()
+                let y = sy * 16 + (v & 15).to_i32()
+                let z = bz * 16 + ((v >> 4) & 15).to_i32()
+                let state = w.level.block_at(x, y, z)
+                g.push(world.Change { x, y, z, state, old: state, flags: 0 })
+            }
+            groups.push(g)
+        }
+    }
+    for i in 0..w.players.len() {
+        let payloads: Vec<Vec<u8>> = []
+        for g in groups {
+            let first = g[0]
+            if !w.players[i].sent.contains(world.chunk_key(first.x >> 4, first.z >> 4)) {
+                continue
+            }
+            if g.len() == 1 {
+                payloads.push(coagulate.packets.block_update(first.x, first.y, first.z, first.state))
+            } else {
+                payloads.push(coagulate.packets.section_blocks_update(g))
+            }
+            // ChunkHolder.broadcastBlockEntityIfNeeded, in the order of the changes.
+            for c in g {
+                if w.level.block_entity(c.x, c.y, c.z) is .Some(be) {
+                    if world.sends_update_packet(be.kind) {
+                        payloads.push(coagulate.packets.block_entity_data(c.x, c.y, c.z, be.kind, world.update_tag(be, c.state)))
+                    }
+                }
+            }
+        }
+        if !payloads.is_empty() {
+            send(w.core, mut out, w.players[i].conn, payloads)
+        }
+    }
+}
+
+priv fn changes_chunk_x(changes: Vec<world.Change>, key: i64) -> (i32, i32) {
+    for c in changes {
+        if world.chunk_key(c.x >> 4, c.z >> 4) == key {
+            return (c.x >> 4, c.z >> 4)
+        }
+    }
+    (0, 0)
+}
+
+/// Records how long the last tick took, for `tick query`.
+pub fn World.record_tick_time(mut w: World, ns: u64) {
+    w.core.tick_times.push(ns)
+    if w.core.tick_times.len() > 100 {
+        w.core.tick_times = w.core.tick_times.view_of()[1..].to_vec()
+    }
+}

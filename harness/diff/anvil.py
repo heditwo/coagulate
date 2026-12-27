@@ -12,7 +12,7 @@ import sys
 import zlib
 
 
-from harness.joinkit.wire import DecodeError, Reader, _nbt_payload
+from harness.joinkit.wire import DecodeError, Reader, _nbt_payload, typed_nbt_payload
 
 REGION_NAME = re.compile(r"^r\.(-?\d+)\.(-?\d+)\.mca$")
 
@@ -31,24 +31,27 @@ def unwrap_lists(value):
     return value
 
 
-def read_named_nbt(data: bytes):
+def read_named_nbt(data: bytes, typed: bool = False):
+    """The root compound as plain Python values (numbers of every width as int or float, lists and arrays
+    as lists, mixed lists unwrapped), or with typed=True as harness.joinkit.wire.Tag values that keep every
+    tag type and the saved form (mixed lists stay wrapped)."""
     r = Reader(data)
     kind = r.ubyte()
     if kind != 10:
         raise AnvilError(f"root tag is type {kind}, not a compound")
     r.take(r.ushort())
-    value = _nbt_payload(r, kind, 0)
+    value = typed_nbt_payload(r, kind) if typed else _nbt_payload(r, kind, 0)
     if r.remaining():
         raise AnvilError(f"{r.remaining()} bytes after the root tag")
-    return unwrap_lists(value)
+    return value if typed else unwrap_lists(value)
 
 
-def read_nbt_file(path: str):
+def read_nbt_file(path: str, typed: bool = False):
     with open(path, "rb") as handle:
         data = handle.read()
     if data[:2] == b"\x1f\x8b":
         data = gzip.decompress(data)
-    return read_named_nbt(data)
+    return read_named_nbt(data, typed)
 
 
 def lz4_block(data: bytes, size: int) -> bytes:
@@ -152,10 +155,13 @@ def lz4_java_stream(data: bytes) -> bytes:
 
 
 def decompress(kind: int, data: bytes) -> bytes:
-    if kind == 1:
-        return gzip.decompress(data)
-    if kind == 2:
-        return zlib.decompress(data)
+    try:
+        if kind == 1:
+            return gzip.decompress(data)
+        if kind == 2:
+            return zlib.decompress(data)
+    except (OSError, EOFError, zlib.error) as error:
+        raise AnvilError(f"chunk data does not decompress: {error}") from None
     if kind == 3:
         return data
     if kind == 4:
@@ -163,7 +169,7 @@ def decompress(kind: int, data: bytes) -> bytes:
     raise AnvilError(f"chunk compression type {kind} is not supported")
 
 
-def read_region(path: str) -> dict:
+def read_region(path: str, typed: bool = False) -> dict:
     """Returns {(chunk x, chunk z): chunk NBT} for one region file."""
     match = REGION_NAME.match(os.path.basename(path))
     if not match:
@@ -197,10 +203,28 @@ def read_region(path: str) -> dict:
         else:
             payload = decompress(kind, data[start + 5:start + 4 + length])
         try:
-            chunks[(cx, cz)] = read_named_nbt(payload)
+            chunks[(cx, cz)] = read_named_nbt(payload, typed)
         except DecodeError as error:
             raise AnvilError(f"{path}: chunk {cx},{cz}: {error}") from None
     return chunks
+
+
+def external_chunks(path: str) -> set:
+    """(chunk x, chunk z) of the chunks that a region file stores in external c.X.Z.mcc files."""
+    match = REGION_NAME.match(os.path.basename(path))
+    if not match:
+        return set()
+    rx, rz = int(match.group(1)), int(match.group(2))
+    with open(path, "rb") as handle:
+        data = handle.read()
+    out = set()
+    for index in range(1024 if len(data) >= 8192 else 0):
+        entry = struct.unpack(">I", data[index * 4:index * 4 + 4])[0]
+        offset = entry >> 8
+        start = offset * 4096
+        if offset >= 2 and start + 5 <= len(data) and data[start + 4] & 0x80:
+            out.add((rx * 32 + index % 32, rz * 32 + index // 32))
+    return out
 
 
 def region_folder(world: str, dimension: str = "minecraft:overworld", kind: str = "region") -> str:
@@ -208,14 +232,15 @@ def region_folder(world: str, dimension: str = "minecraft:overworld", kind: str 
     return os.path.join(world, "dimensions", namespace, path, kind)
 
 
-def read_chunks(world: str, dimension: str = "minecraft:overworld", kind: str = "region") -> dict:
+def read_chunks(world: str, dimension: str = "minecraft:overworld", kind: str = "region",
+                typed: bool = False) -> dict:
     folder = region_folder(world, dimension, kind)
     chunks = {}
     if not os.path.isdir(folder):
         return chunks
     for name in sorted(os.listdir(folder)):
         if REGION_NAME.match(name):
-            chunks.update(read_region(os.path.join(folder, name)))
+            chunks.update(read_region(os.path.join(folder, name), typed))
     return chunks
 
 

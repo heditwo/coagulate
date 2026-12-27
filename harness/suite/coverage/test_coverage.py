@@ -1,0 +1,147 @@
+import csv
+import hashlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from harness.suite.coverage import changes, prepare, recording, report
+from harness.suite.lab import check_recordings
+
+
+class CoverageTests(unittest.TestCase):
+    def test_class_delta(self):
+        def run(count):
+            metric = {"line": {"covered": count}}
+            return {"version": "v", "classes": {"world.A": metric, "other.B": metric}}
+        self.assertEqual(list(changes.changes(run(1), run(5), "world.")), [(4, "world.A")])
+        self.assertEqual(list(changes.changes(run(1), run(1), "world.")), [])
+        with self.assertRaisesRegex(ValueError, "No classes"):
+            list(changes.changes(run(1), run(1), "missing."))
+        with self.assertRaises(ValueError):
+            list(changes.changes(run(1), run(1) | {"version": "other"}, ""))
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    @patch("urllib.request.urlopen")
+    def test_install_verifies_download_and_reuses_cache(self, fetch):
+        path = self.root / "suite/jacoco.jar"
+        args = path, "agent", "runtime", hashlib.sha256(b"good").hexdigest()
+        fetch.side_effect = [io.BytesIO(b"bad"), io.BytesIO(b"good")]
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            prepare.install(*args)
+        self.assertFalse(path.exists())
+        prepare.install(*args)
+        prepare.install(*args)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(path.read_bytes(), b"good")
+
+    def test_cached_bundle_and_filter(self):
+        data = io.BytesIO()
+        keep = "net/minecraft/server/Example$Nested.class"
+        with ZipFile(data, "w") as jar:
+            for name in (keep, "net/minecraftx/Test.class", "net/minecraft/data.json"):
+                jar.writestr(name, b"example")
+        outer = self.root / "jars" / report.VERSION / "server.jar"
+        outer.parent.mkdir(parents=True)
+        with ZipFile(outer, "w") as jar:
+            jar.writestr("META-INF/" + report.INNER, data.getvalue())
+        target = self.root / "filtered.jar"
+        with patch.object(report, "SHA256", hashlib.sha256(data.getvalue()).hexdigest()):
+            report.filter_classes(report.server_bytes(self.root), target)
+        with ZipFile(target) as filtered:
+            self.assertEqual(filtered.namelist(), [keep])
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            report.server_bytes(self.root)
+
+    def test_missing_recordings(self):
+        with self.assertRaisesRegex(ValueError, "No .exec"):
+            report.report(self.root)
+        (self.root / "one.exec").write_bytes(b"recording")
+        (self.root / "two.exec").touch()
+        with self.assertRaisesRegex(ValueError, "empty recording"):
+            report.report(self.root)
+
+    def test_coverage_replay_requires_all_and_only_requested_cases(self):
+        cases = self.root / "cases"
+        directory = self.root / "record"
+        cases.mkdir()
+        directory.mkdir()
+        with self.assertRaisesRegex(ValueError, "JaCoCo recordings"):
+            check_recordings(directory)
+        (cases / "one.json").touch()
+        (cases / "two.json").touch()
+        (directory / "one.exec").touch()
+        with self.assertRaisesRegex(ValueError, "two"):
+            check_recordings(directory)
+        (directory / "two.exec").touch()
+        (directory / "three.exec").touch()
+        with self.assertRaisesRegex(ValueError, "three"):
+            check_recordings(directory)
+
+    def test_one_session_and_executed_minecraft_probes_per_file(self):
+        header = bytes.fromhex("01c0c0100710 0001 61 0000000000000001 0000000000000002")
+        cls = bytes.fromhex("11 123456789abcdef0 000f") + b"net/minecraft/A"
+        valid = header + cls + b"\x03\x04"
+        a, b = self.root / "one.exec", self.root / "two.exec"
+        a.write_bytes(valid)
+        self.assertEqual(recording.session(a), b"a")
+        b.write_bytes(valid)
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            recording.check_sessions([a, b])
+        b.write_bytes(header.replace(b"a", b"b") + cls + b"\x81\x01" + bytes(16) + b"\x01")
+        recording.check_sessions([a, b])
+        for invalid in (valid + valid, header + cls + b"\x03\x00", header + cls + b"\x03\x80",
+                        valid.replace(b"net/", b"bad/"), header + cls + b"\xff" * 5,
+                        header + cls + b"\xff\xff\xff\xff\x07", valid + b"\x11"):
+            b.write_bytes(invalid)
+            with self.assertRaises(ValueError):
+                recording.check_sessions([a, b])
+        for size in range(len(valid)):
+            b.write_bytes(valid[:size])
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                recording.session(b)
+
+    def test_totals_without_classes(self):
+        (self.root / "coverage.xml").write_text('<report><counter type="CLASS" covered="1" missed="0"/></report>')
+        with self.assertRaisesRegex(ValueError, "No net.minecraft"):
+            report.summarize(self.root)
+
+    def test_partial_lines_and_overloads(self):
+        xml = self.root / "coverage.xml"
+        xml.write_text("""<report><package name="net/minecraft"><class name="net/minecraft/A">
+          <method name="run" desc="()V" line="5">
+            <counter type="INSTRUCTION" covered="2" missed="1"/>
+            <counter type="LINE" covered="1" missed="0"/>
+          </method>
+          <method name="run" desc="(I)V">
+            <counter type="INSTRUCTION" covered="0" missed="4"/>
+            <counter type="LINE" covered="0" missed="1"/>
+          </method>
+          <method name="done" desc="()V">
+            <counter type="INSTRUCTION" covered="2" missed="0"/>
+          </method></class>
+          <counter type="LINE" covered="2" missed="1"/></package>
+          <counter type="CLASS" covered="1" missed="0"/></report>""")
+        report.summarize(self.root)
+        summary = json.loads((self.root / "summary.json").read_text())
+        self.assertEqual(summary["packages"]["net.minecraft"]["line"]["covered"], 2)
+        self.assertIn("net.minecraft.A", summary["classes"])
+        report.publish(self.root)
+        html = (self.root / "index.html").read_text()
+        self.assertIn("net.minecraft.A.run(I)V", html)
+        self.assertNotIn("net.minecraft.A.run()V", html)
+        self.assertIn("<th>A</th>", html)
+        with (self.root / "gaps.csv").open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([row["descriptor"] for row in rows], ["(I)V", "()V"])
+        self.assertEqual(rows[1]["first_line"], "5")
+        xml.write_text("<report/>")
+        with self.assertRaisesRegex(ValueError, "No net.minecraft"):
+            report.summarize(self.root)

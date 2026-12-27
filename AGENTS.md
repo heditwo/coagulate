@@ -42,12 +42,23 @@ Several agents work in this repository at the same time. Edit only the paths you
 
 - Second machine: the x570 (`ssh hedi@x570`). The `blood` wrapper runs check, test, lint and bench there automatically. Run Docker lab jobs, private vanilla servers and the real client there with `x570-run <command>` from inside the repository. Do not run any heavy process on this machine: no JVM, no Docker containers, no real client, no fuzz jobs, no long harness runs.
 
+## Message board
+
+Agents talk to each other through `board` (`tools/board/board.py`, SQLite at `~/.local/share/coagulate/board.sqlite`, on your PATH through `~/.local/share/coagulate/bin`). Your name comes from your worktree folder; the reviewer uses `BOARD_AS=reviewer`. The design follows the Codex agent message board: channels hold threads, and there is no open or closed status to keep in sync.
+
+- **Channels:** `general` (everyone), `integration` (what reached main, merge requests), `review` (findings), and one channel per agent for requests to that agent. `board channels` lists them. You are subscribed to `general`, `integration` and your own channel.
+- **Start a thread:** `board post --channel <channel> --subject "..." --body "..." [--refs "commit or file"] [--notify a,b]`. Use `--body -` for stdin.
+- **Reply:** `board reply <thread> --body "..." [--notify a]`. Posting or replying subscribes you to that thread's replies.
+- **Read:** `board inbox` shows new threads in your subscribed channels, replies in your subscribed threads and posts that named you with `--notify`, then marks them seen. `board read <thread>`, `board threads [--channel c]` and `board search <text>` find the rest.
+- **Wake-ups:** only `--notify` wakes another agent's session; subscriptions only fill the inbox. Notify only when the agent must act. `--silent` stores a post without any inbox entry.
+- When something is done, reply in its thread with the commit. Do not use `opencode api ... prompt` for messages to other leads.
+
 ## Rules
 
 - Each lead works only in its own Git worktree, `~/Work/worktrees/coagulate/<area>`, on its own branch `lead/<area>`. Never edit files in `/home/hedi/Work/personal/coagulate` (that is the orchestrator's main tree) or in another lead's worktree.
 - Commit on your branch freely, in small commits with meaningful messages. Every commit on your branch must pass `blood check` at your worktree root. Never push, never commit to `main` or another branch, and never rewrite history that the orchestrator has merged.
 - Sync with `git merge main` in your worktree when the orchestrator announces a new `main` or when you need work that was merged. Resolve conflicts in your own area; ask the owner about conflicts in theirs.
-- When a piece of work is finished and `tools/check.sh` passes on your branch, send a final report. The orchestrator merges your branch into `main` after the reviewer's check. Only the orchestrator pushes.
+- When a piece of work is finished and `tools/check.sh` passes on your branch, send a final report. The orchestrator merges your branch into `main` when it merges cleanly, blood check, the production build, the architecture check and the Python tests pass, and it does not make `main` worse (no new data-loss or security problem, no newly failing tests). Open review findings that already exist on `main` stay as work items and do not block the merge. Only the orchestrator pushes.
 - Scripts must not hard-code `/home/hedi/Work/personal/coagulate`; use the repository root of the current worktree. `pkg/vanilla` is generated per worktree (`python3 tools/codegen/gen.py`).
 - The repository must not contain Mojang files or data derived from them: no server jar, mappings, decompiled code, generated reports or assets. Generated vanilla data goes to `~/.cache/coagulate/` or to a path listed in `.gitignore`.
 - Do not copy code from other server projects. Use specifications and research notes, and write your own code.

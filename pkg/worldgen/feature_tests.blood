@@ -49,13 +49,14 @@ priv fn feature_setup(pack: DataPack, dim: str, seed: i64) -> FeatureSetup fails
 }
 
 /// The TERRAIN chunks around a chunk, decorated with the FEATURES step of that chunk.
-priv fn decorate_single(move s: FeatureSetup, cx: i32, cz: i32, decorate: bool) -> (FeatureSetup, Region, str) {
+priv fn decorate_single(move s: FeatureSetup, cx: i32, cz: i32, decorate: bool, structures: bool) -> (FeatureSetup, Region, str) {
     let FeatureSetup { wg, data } = s
+    let terrain_error: str = ""
     let chunks: Vec<ProtoChunk> = []
     for dx in -1i32..=1 {
         for dz in -1i32..=1 {
             let c = try { wg.terrain(data.tags, cx + dx, cz + dz)? } catch { e => {
-                let _ = dbg("terrain error ${e.detail}")
+                if terrain_error == "" { terrain_error = "terrain of chunk ${cx + dx} ${cz + dz}: ${e.fault} ${e.detail}" }
                 ProtoChunk.new(cx + dx, cz + dz, wg.gen.level_min_y, wg.gen.level_height)
             } }
             chunks.push(c)
@@ -64,10 +65,10 @@ priv fn decorate_single(move s: FeatureSetup, cx: i32, cz: i32, decorate: bool) 
     let level = Region { center_x: cx, center_z: cz, radius: 1, write_radius: 1, seed: wg.seed, chunks, tags: data.tags.clone(), sea_level: wg.gen.sea_level }
     let random = wg.gen.rs.random_factory("minecraft:worldgen_region_random").at(cx * 16, 0, cz * 16)
     let w = FeatureWorld { level, data, anchors: wg.gen.rs.anchors, random }
-    let error: str = try {
-        if decorate { decorate_chunk(mut w)? }
+    let error: str = if terrain_error != "" { terrain_error } else { try {
+        if decorate && structures { wg.decorate(mut w)? } else if decorate { decorate_chunk(mut w)? }
         ""
-    } catch { e => "${e.fault} ${e.detail}" }
+    } catch { e => "${e.fault} ${e.detail}" } }
     let FeatureWorld { level: done, data: back, .. } = w
     (FeatureSetup { wg, data: back }, done, error)
 }
@@ -135,7 +136,7 @@ priv fn compare_record(c: ProtoChunk, f: Vec<str>) -> Option<str> {
         } }
         for p in sorted { got.push(pos_text(p)) }
     } else {
-        return .None
+        return .Some("unknown record kind $kind")
     }
     let expected: Vec<str> = []
     for i in 4..f.len() {
@@ -162,35 +163,305 @@ priv fn compare_record(c: ProtoChunk, f: Vec<str>) -> Option<str> {
 
 /// Decorates each target of a `single` vector file and compares the 3 x 3 chunks. Returns
 /// (targets checked, targets that differ).
-priv fn check_feature_file(name: str, decorate: bool) -> (u64, u64) needs { std.sys.Env, std.sys.Fs } {
-    let .Some(text) = vector_text(name) else { return (0, 0) }
-    // DataPack.vanilla() does not resolve the worldgen tags yet; the datagen folder has them.
-    let home = std.sys.Env.var("HOME") ?? ""
-    let read: Option<DataPack> = try { .Some(DataPack.read_dir("$home/.cache/coagulate/datagen/26.4.1/generated")?) } catch { _ => .None }
-    let .Some(pack) = read else { return (0, 0) }
+/// The oracle writes one record set per chunk: `blocks`, the six heightmaps, `post`, `ticks`,
+/// `fluidticks` and `blockentities`. A target needs exactly these records for each chunk within
+/// `radius` of the target chunk, each once; a missing, duplicated or foreign record means a
+/// truncated or malformed capture, and the target fails.
+priv fn expected_record_keys(cx: i32, cz: i32, radius: i32) -> Vec<str> {
+    let out: Vec<str> = []
+    for dx in -radius..=radius {
+        for dz in -radius..=radius {
+            let x = cx + dx
+            let z = cz + dz
+            out.push("$x $z blocks")
+            for h in heightmap_names() { out.push("$x $z heightmap $h") }
+            for k in ["post", "ticks", "fluidticks", "blockentities"] { out.push("$x $z $k") }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn strict_i64(s: str) -> Option<i64> {
+    let v = std.num.parse_i64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v)
+}
+
+priv fn strict_u64(s: str) -> Option<u64> {
+    let v = std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v)
+}
+
+/// "x,y,z" with three integers (block positions in records).
+priv fn valid_position(s: str) -> bool {
+    let p = s.split(",")
+    p.len() == 3 && strict_i64(p[0]).is_some() && strict_i64(p[1]).is_some() && strict_i64(p[2]).is_some()
+}
+
+/// Checks the shape of one capture record before anything compares or indexes it: the arity of
+/// each kind, the numbers (strictly parsed), the entry counts of list records and the positions.
+/// Returns what is wrong.
+pub fn validate_record(f: Vec<str>) -> Option<str> {
+    let kind = f[0]
+    let text = std.text.join(f, " ")
+    if kind == "target" {
+        if f.len() != 3 || strict_i64(f[1]).is_none() || strict_i64(f[2]).is_none() { return .Some("malformed target record: $text") }
+        return .None
+    }
+    let known: Vec<str> = ["blocks", "heightmap", "post", "ticks", "fluidticks", "blockentities", "entities", "entity", "benbt"]
+    if !known.contains(kind) { return .Some("unknown record kind: $text") }
+    if f.len() < 3 || strict_i64(f[1]).is_none() || strict_i64(f[2]).is_none() { return .Some("record without a chunk position: $text") }
+    if kind == "blocks" || kind == "heightmap" {
+        let start: u64 = if kind == "heightmap" { 4 } else { 3 }
+        if f.len() <= start { return .Some("truncated $kind record: $text") }
+        if kind == "heightmap" && heightmap_type(f[3]).is_none() { return .Some("unknown heightmap in: $text") }
+        for i in start..f.len() {
+            let t = f[i]
+            let star = t.find("*") catch { std.NotFound { .. } => return .Some("$kind token ${t} has no count") }
+            if strict_u64(t[0..star].clone()).is_none() || star + 1 >= t.len() { return .Some("$kind token ${t} is malformed") }
+            if kind == "heightmap" && strict_i64(t[star + 1..t.len()].clone()).is_none() { return .Some("heightmap value in ${t} is not a number") }
+        }
+        return .None
+    }
+    if kind == "post" || kind == "ticks" || kind == "fluidticks" || kind == "blockentities" {
+        if f.len() < 4 { return .Some("truncated $kind record: $text") }
+        let .Some(n) = strict_u64(f[3]) else { return .Some("$kind count ${f[3]} is not a count") }
+        if f.len() - 4 != n { return .Some("$kind record has ${f.len() - 4} entries for the count $n") }
+        for i in 4..f.len() {
+            let parts = f[i].split(",")
+            let ok = if kind == "ticks" || kind == "fluidticks" {
+                parts.len() == 5 && valid_position("${parts[0]},${parts[1]},${parts[2]}") && strict_i64(parts[4]).is_some()
+            } else { valid_position(f[i]) }
+            if !ok { return .Some("$kind entry ${f[i]} is malformed") }
+        }
+        return .None
+    }
+    if kind == "entities" {
+        if f.len() != 4 || strict_u64(f[3]).is_none() { return .Some("malformed entities record: $text") }
+        return .None
+    }
+    if kind == "entity" {
+        if f.len() < 5 || strict_u64(f[3]).is_none() { return .Some("malformed entity record: $text") }
+        return .None
+    }
+    if f.len() < 5 || !valid_position(f[3]) { return .Some("malformed benbt record: $text") }
+    .None
+}
+
+priv fn record_key(f: Vec<str>) -> str {
+    if f[0] == "heightmap" && f.len() > 3 { return "${f[1]} ${f[2]} heightmap ${f[3]}" }
+    if (f[0] == "benbt" || f[0] == "entity") && f.len() > 3 { return "${f[1]} ${f[2]} ${f[0]} ${f[3]}" }
+    "${f[1]} ${f[2]} ${f[0]}"
+}
+
+priv fn target_records_ok(name: str, x: i32, z: i32, keys: Vec<str>, radius: i32, nbt_records: Vec<Vec<str>>, nbt_required: bool) -> bool {
+    let got: Vec<str> = []
+    for k in keys {
+        if !is_nbt_record_key(k) { got.push(k.clone()) }
+    }
+    got.sort()
+    if got != expected_record_keys(x, z, radius) {
+        let _ = dbg("$name target $x $z: record set differs from the expected set (${keys.len()} records)")
+        return false
+    }
+    if nbt_records_complete(x, z, radius, nbt_records, nbt_required) is .Some(d) {
+        let _ = dbg("$name target $x $z: $d")
+        return false
+    }
+    true
+}
+
+/// A capture with entity and block entity records (`required`: structure captures and captures
+/// whose header names the `nbt` format, so that removed records fail) needs, for each chunk
+/// within `radius`: exactly one `entities` count record, `entity` records with the indices 0 to
+/// count - 1 each once, and exactly one `benbt` record for each position of the chunk's
+/// `blockentities` record. Older captures have none of these records and pass. Returns the first
+/// problem.
+pub fn nbt_records_complete(cx: i32, cz: i32, radius: i32, records: Vec<Vec<str>>, required: bool) -> Option<str> {
+    let has_nbt = loop (i: u64 = 0) {
+        if i >= records.len() { break false }
+        let k = records[i][0]
+        if k == "entities" || k == "entity" || k == "benbt" { break true }
+        continue(i + 1)
+    }
+    if !has_nbt && !required { return .None }
+    for dx in -radius..=radius {
+        for dz in -radius..=radius {
+            let x = "${cx + dx}"
+            let z = "${cz + dz}"
+            let counts: Vec<u64> = []
+            let indices: Vec<str> = []
+            let positions: Vec<str> = []
+            let listed: Vec<str> = []
+            let lists: u64 = 0
+            for r in records {
+                if r.len() < 4 || r[1] != x || r[2] != z { continue }
+                if r[0] == "entities" {
+                    if r.len() != 4 { return .Some("chunk $x $z: malformed entity count record") }
+                    let n = std.num.parse_u64(r[3].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => return .Some("chunk $x $z: entity count ${r[3]} is not a count") }
+                    counts.push(n)
+                }
+                else if r[0] == "entity" { indices.push(r[3].clone()) }
+                else if r[0] == "benbt" { positions.push(r[3].clone()) }
+                else if r[0] == "blockentities" {
+                    lists += 1
+                    for i in 4..r.len() { listed.push(r[i].clone()) }
+                }
+            }
+            if counts.len() != 1 { return .Some("chunk $x $z has ${counts.len()} entity count records, expected 1") }
+            if indices.len() != counts[0] { return .Some("chunk $x $z: ${indices.len()} entity records for the count ${counts[0]}") }
+            let expected: Vec<str> = []
+            for i in 0..counts[0] { expected.push("$i") }
+            let sorted_indices = indices.clone()
+            sorted_indices.sort()
+            expected.sort()
+            if sorted_indices != expected { return .Some("chunk $x $z: entity records ${std.text.join(indices, " ")} do not match the count ${counts[0]}") }
+            if lists != 1 { return .Some("chunk $x $z has $lists blockentities records, expected 1") }
+            let sorted_positions = positions.clone()
+            sorted_positions.sort()
+            listed.sort()
+            if sorted_positions != listed { return .Some("chunk $x $z: block entity NBT records ${std.text.join(positions, " ")} do not match the block entities ${std.text.join(listed, " ")}") }
+        }
+    }
+    .None
+}
+
+/// The records of block entity and entity NBT (and the entity count) are optional: older vectors
+/// do not have them.
+priv fn is_nbt_record_key(k: str) -> bool { k.contains(" benbt ") || k.contains(" entity ") || k.ends_with(" entities") }
+
+/// The SNBT that ends a `benbt` or `entity` record (after the first four fields).
+priv fn record_snbt(line: str) -> str {
+    let rest = line.clone()
+    for _ in 0..4 {
+        let i = rest.find(" ") catch { std.NotFound { .. } => return "" }
+        rest = rest[i + 1..rest.len()].clone()
+    }
+    rest
+}
+
+/// The entity keys that `Mob.finalizeSpawn` sets from the region random (left hand, the random
+/// follow range bonus, the variant of cats and other animals) and that placement does not set: finalizeSpawn belongs to the entity code.
+priv fn finalize_spawn_keys() -> Vec<str> { ["LeftHanded", "attributes", "variant"] }
+
+/// Every key that placement wrote must have the vanilla value. With `loaded`, keys that vanilla
+/// does not save are skipped: loading an entity drops the keys it does not know (old template data).
+priv fn nbt_subset_difference(got: nbt.Compound, want: nbt.Compound, what: str, loaded: bool) -> Option<str> {
+    for e in got.entries() {
+        if loaded && finalize_spawn_keys().contains(e.key) { continue }
+        let .Some(w) = want.get(e.key) else {
+            if loaded { continue }
+            return .Some("$what: key ${e.key} not in vanilla ${nbt.compound_to_snbt(want)}")
+        }
+        if e.value.equivalent(w.to_owned()) { continue }
+        // Loading normalizes the number types of template NBT (a short becomes the int field it fills).
+        let gn = e.value.as_f64()
+        if gn.is_some() && gn == w.as_f64() { continue }
+        return .Some("$what: ${e.key} got ${nbt.to_snbt(e.value)} expected ${nbt.to_snbt(w.to_owned())}")
+    }
+    .None
+}
+
+/// Compares the `entities`, `entity` and `benbt` records. Entities: the count, then for each
+/// entity in order its id, Pos and Rotation, and every other key that our placement writes and
+/// vanilla saves (vanilla saves the entity after loading and `finalizeSpawn`, with random UUIDs and
+/// attributes that placement does not set, and without the template keys it does not know). Block entities: every key that we write, and LootTable, LootTableSeed and SpawnData must
+/// be there when vanilla has them.
+priv fn compare_nbt_record(c: ProtoChunk, f: Vec<str>, line: str) -> Option<str> {
+    if f[0] == "entities" {
+        let n = int_field(f, 3).to_u64()
+        if c.entities.len() != n {
+            let ours: Vec<str> = []
+            for e in c.entities { ours.push(nbt.to_snbt(e).clone()) }
+            return .Some("entity count ${c.entities.len()} expected $n; ours ${std.text.join(ours, " ")}")
+        }
+        return .None
+    }
+    let want = try { nbt.parse_snbt_compound(record_snbt(line))? } catch { e => return .Some("bad SNBT in vector: $e") }
+    if f[0] == "entity" {
+        let i = int_field(f, 3).to_u64()
+        if i >= c.entities.len() { return .Some("entity $i missing: expected ${nbt.compound_to_snbt(want)}") }
+        let .Some(got) = c.entities[i].as_compound() else { return .Some("entity $i is not a compound") }
+        for k in ["id", "Pos", "Rotation"] {
+            // A shulker sentry gets a yaw from the unseeded entity random: placement writes none.
+            if k == "Rotation" && got.get(k).is_none() && got.get_str("id") == .Some("minecraft:shulker") { continue }
+            let .Some(g) = got.get(k) else { return .Some("entity $i has no $k: expected ${nbt.compound_to_snbt(want)}") }
+            let .Some(w) = want.get(k) else { return .Some("vanilla entity $i has no $k") }
+            if !g.equivalent(w.to_owned()) { return .Some("entity $i $k got ${nbt.to_snbt(g.to_owned())} expected ${nbt.to_snbt(w.to_owned())}") }
+        }
+        return nbt_subset_difference(got.to_owned(), want, "entity $i", true)
+    }
+    let p = f[3].split(",")
+    let key = pack_block_pos((std.num.parse_i64(p[0]) ?? 0).to_i32(), (std.num.parse_i64(p[1]) ?? 0).to_i32(), (std.num.parse_i64(p[2]) ?? 0).to_i32())
+    if !c.block_entities.contains(key) { return .Some("no block entity at ${f[3]}: expected ${nbt.compound_to_snbt(want)}") }
+    let found: Option<nbt.Compound> = loop (j: u64 = 0) {
+        if j >= c.block_entity_data.len() { break .None }
+        if c.block_entity_data[j].0 == key {
+            if c.block_entity_data[j].1.as_compound() is .Some(cc) { break .Some(cc.to_owned()) }
+        }
+        continue(j + 1)
+    }
+    let .Some(got) = found else { return .Some("block entity ${f[3]} has no data: expected ${nbt.compound_to_snbt(want)}") }
+    for k in ["LootTable", "LootTableSeed", "SpawnData"] {
+        if want.get(k).is_some() && got.get(k).is_none() { return .Some("block entity ${f[3]} has no $k: expected ${nbt.compound_to_snbt(want)}") }
+    }
+    nbt_subset_difference(got, want, "block entity ${f[3]}", false)
+}
+
+/// Only the targets with `index % parts == part` run, so that a large vector file can be split
+/// into tests that each stay inside the test time limit.
+priv fn check_feature_file(name: str, decorate: bool, part: u64, parts: u64) -> Option<(u64, u64)> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = vector_text(name) else { return .None }
+    check_feature_text(name, text, decorate, part, parts)
+}
+
+/// `check_feature_file` on the text of a capture.
+priv fn check_feature_text(name: str, text: str, decorate: bool, part: u64, parts: u64) -> Option<(u64, u64)> {
+    let pack = DataPack.vanilla()
     let lines = text.lines()
-    let meta = fields(lines[0])
+    let meta = meta_fields(name, lines, 4)
     let made: Option<FeatureSetup> = try { .Some(feature_setup(pack, meta[2], int_field(meta, 3))?) } catch { e => {
         let _ = dbg("$name: setup failed ${e.fault} ${e.detail}")
         .None
     } }
-    let .Some(setup) = made else { return (1, 1) }
+    let .Some(setup) = made else { return .Some((1, 1)) }
+    let structures = meta.len() > 6 && meta[6] == "structures"
+    let nbt_required = structures || meta.contains("nbt")
+    // The oracle makes "nostructures" vectors as a world with generate-structures=false: no
+    // starts, so no beards in the terrain either.
+    setup.wg.generate_structures = structures
     let checked: u64 = 0
     let bad: u64 = 0
     let decorated: Option<Region> = .None
     let target_bad = false
     let tx: i32 = 0
     let tz: i32 = 0
+    let index: u64 = 0
+    let keys: Vec<str> = []
+    let nbt_records: Vec<Vec<str>> = []
     for line in lines {
         let f = fields(line)
         if f[0] == "target" {
+            if validate_record(f) is .Some(d) {
+                let _ = dbg("$name: $d")
+                bad += 1
+                checked += 1
+                decorated = .None
+                continue
+            }
             if decorated.is_some() {
                 checked += 1
+                if !target_records_ok(name, tx, tz, keys, 1, nbt_records, nbt_required) { target_bad = true }
                 if target_bad { bad += 1 }
             }
+            keys = []
+            nbt_records = []
+            decorated = .None
+            index += 1
+            if (index - 1) % parts != part { continue }
             tx = int_field(f, 1).to_i32()
             tz = int_field(f, 2).to_i32()
-            let (next, r, error) = decorate_single(move setup, tx, tz, decorate)
+            let (next, r, error) = decorate_single(move setup, tx, tz, decorate, structures)
             setup = next
             target_bad = false
             if error != "" {
@@ -201,60 +472,209 @@ priv fn check_feature_file(name: str, decorate: bool) -> (u64, u64) needs { std.
             continue
         }
         let .Some(r) = decorated else { continue }
-        if f.len() < 3 { continue }
-        let .Some(i) = r.chunk_index(int_field(f, 1).to_i32(), int_field(f, 2).to_i32()) else { continue }
-        if compare_record(r.chunks[i], f) is .Some(d) {
+        if f[0] == "" { continue }
+        if validate_record(f) is .Some(d) {
+            target_bad = true
+            let _ = dbg("$name target $tx $tz: $d")
+            continue
+        }
+        keys.push(record_key(f))
+        if f[0] == "blockentities" || f[0] == "entities" || f[0] == "entity" || f[0] == "benbt" { nbt_records.push(f.clone()) }
+        let .Some(i) = r.chunk_index(int_field(f, 1).to_i32(), int_field(f, 2).to_i32()) else {
+            target_bad = true
+            let _ = dbg("$name target $tx $tz: record for chunk ${f[1]} ${f[2]} outside the region")
+            continue
+        }
+        let difference = if f[0] == "benbt" || f[0] == "entity" || f[0] == "entities" { compare_nbt_record(r.chunks[i], f, line) } else { compare_record(r.chunks[i], f) }
+        if difference is .Some(d) {
             target_bad = true
             let _ = dbg("$name target $tx $tz chunk ${f[1]} ${f[2]}: $d")
         }
     }
     if decorated.is_some() {
         checked += 1
+        if !target_records_ok(name, tx, tz, keys, 1, nbt_records, nbt_required) { target_bad = true }
         if target_bad { bad += 1 }
     }
-    (checked, bad)
+    .Some((checked, bad))
 }
 
-test "features of single chunks match vanilla (overworld)" {
+test "features of single chunks match vanilla (overworld, part 1 of 6)" {
     provide { std.sys.Host } {
-        let (c, b) = check_feature_file("feature-single-overworld-12345-nostructures.txt", true)
-        let _ = dbg("overworld: $c targets, $b differ")
+        let .Some(result) = check_feature_file("feature-single-overworld-12345-nostructures.txt", true, 0, 6) else { return }
+        let (c, b) = result
+        let _ = dbg("overworld part 1: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features of single chunks match vanilla (overworld, part 2 of 6)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_file("feature-single-overworld-12345-nostructures.txt", true, 1, 6) else { return }
+        let (c, b) = result
+        let _ = dbg("overworld part 2: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features of single chunks match vanilla (overworld, part 3 of 6)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_file("feature-single-overworld-12345-nostructures.txt", true, 2, 6) else { return }
+        let (c, b) = result
+        let _ = dbg("overworld part 3: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features of single chunks match vanilla (overworld, part 4 of 6)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_file("feature-single-overworld-12345-nostructures.txt", true, 3, 6) else { return }
+        let (c, b) = result
+        let _ = dbg("overworld part 4: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features of single chunks match vanilla (overworld, part 5 of 6)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_file("feature-single-overworld-12345-nostructures.txt", true, 4, 6) else { return }
+        let (c, b) = result
+        let _ = dbg("overworld part 5: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features of single chunks match vanilla (overworld, part 6 of 6)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_file("feature-single-overworld-12345-nostructures.txt", true, 5, 6) else { return }
+        let (c, b) = result
+        let _ = dbg("overworld part 6: $c targets, $b differ")
+        assert c > 0
         assert b == 0
     }
 }
 
 test "features of single chunks match vanilla (nether)" {
     provide { std.sys.Host } {
-        let (c, b) = check_feature_file("feature-single-nether-12345-nostructures.txt", true)
+        let .Some(result) = check_feature_file("feature-single-nether-12345-nostructures.txt", true, 0, 1) else { return }
+        let (c, b) = result
         let _ = dbg("nether: $c targets, $b differ")
+        assert c > 0
         assert b == 0
     }
 }
 
 test "features of single chunks match vanilla (end)" {
     provide { std.sys.Host } {
-        let (c, b) = check_feature_file("feature-single-end-12345-nostructures.txt", true)
+        let .Some(result) = check_feature_file("feature-single-end-12345-nostructures.txt", true, 0, 1) else { return }
+        let (c, b) = result
         let _ = dbg("end: $c targets, $b differ")
+        assert c > 0
         assert b == 0
     }
 }
 
-test "terrain chunks of the feature vectors match vanilla" {
+test "features and structure pieces of single chunks match vanilla (overworld, part 1 of 3)" {
     provide { std.sys.Host } {
-        let total: u64 = 0
-        let bad: u64 = 0
-        for dim in ["overworld", "nether", "end"] {
-            let (c, b) = check_feature_file("feature-terrain-$dim-12345-nostructures.txt", false)
-            total += c
-            bad += b
-        }
-        let _ = dbg("terrain: $total targets, $bad differ")
-        assert bad == 0
+        let .Some(result) = check_feature_file("feature-single-overworld-12345.txt", true, 0, 3) else { return }
+        let (c, b) = result
+        let _ = dbg("overworld with structures part 1: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features and structure pieces of single chunks match vanilla (overworld, part 2 of 3)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_file("feature-single-overworld-12345.txt", true, 1, 3) else { return }
+        let (c, b) = result
+        let _ = dbg("overworld with structures part 2: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features and structure pieces of single chunks match vanilla (overworld, part 3 of 3)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_file("feature-single-overworld-12345.txt", true, 2, 3) else { return }
+        let (c, b) = result
+        let _ = dbg("overworld with structures part 3: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "terrain chunks of the feature vectors match vanilla (overworld, part 1 of 4)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_file("feature-terrain-overworld-12345-nostructures.txt", false, 0, 4) else { return }
+        let (c, b) = result
+        let _ = dbg("terrain overworld: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "terrain chunks of the feature vectors match vanilla (overworld, part 2 of 4)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_file("feature-terrain-overworld-12345-nostructures.txt", false, 1, 4) else { return }
+        let (c, b) = result
+        let _ = dbg("terrain overworld: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "terrain chunks of the feature vectors match vanilla (overworld, part 3 of 4)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_file("feature-terrain-overworld-12345-nostructures.txt", false, 2, 4) else { return }
+        let (c, b) = result
+        let _ = dbg("terrain overworld: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "terrain chunks of the feature vectors match vanilla (overworld, part 4 of 4)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_file("feature-terrain-overworld-12345-nostructures.txt", false, 3, 4) else { return }
+        let (c, b) = result
+        let _ = dbg("terrain overworld: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "terrain chunks of the feature vectors match vanilla (nether)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_file("feature-terrain-nether-12345-nostructures.txt", false, 0, 1) else { return }
+        let (c, b) = result
+        let _ = dbg("terrain nether: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "terrain chunks of the feature vectors match vanilla (end)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_file("feature-terrain-end-12345-nostructures.txt", false, 0, 1) else { return }
+        let (c, b) = result
+        let _ = dbg("terrain end: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
     }
 }
 
 test "Math.sin, Math.cos and Math.pow match the Java values that features use" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host } { check_trig_vectors() }
+}
+
+priv fn check_trig_vectors() needs { std.sys.Env, std.sys.Fs } {
+    {
         let .Some(text) = vector_text("feature-trig.txt") else { return }
         let bad_sin: u64 = 0
         let bad_cos: u64 = 0
@@ -264,12 +684,16 @@ test "Math.sin, Math.cos and Math.pow match the Java values that features use" {
             let f = fields(line)
             if f.len() < 4 { continue }
             if f[0] == "pow" {
-                if java_pow(f64_field(f, 1), f64_field(f, 2)).to_bits() != int_field(f, 3).to_u64() { bad_pow += 1 }
+                let got = java_pow(f64_field(f, 1), f64_field(f, 2)).to_bits()
+                if got != int_field(f, 3).to_u64() {
+                    if bad_pow < 5 { let _ = dbg("pow(${f[1]}, ${f[2]}) got $got expected ${f[3]}") }
+                    bad_pow += 1
+                }
                 continue
             }
             let x = f64_field(f, 1)
             if java_sin(x).to_bits() != int_field(f, 2).to_u64() {
-                if bad_sin == 0 { first = "sin(${f[1]})" }
+                if bad_sin < 5 { first = "${first} sin(${f[1]})" }
                 bad_sin += 1
             }
             if java_cos(x).to_bits() != int_field(f, 3).to_u64() { bad_cos += 1 }
@@ -313,15 +737,16 @@ priv fn decorate_counted(mut w: FeatureWorld) -> Vec<str> fails { DataError } {
 
 /// Compares the set counts of each placed feature with a counts vector file; prints the first
 /// feature that differs for each target. Returns (targets, targets that differ).
-priv fn check_feature_counts(name: str) -> (u64, u64) needs { std.sys.Env, std.sys.Fs } {
-    let .Some(text) = vector_text(name) else { return (0, 0) }
-    let home = std.sys.Env.var("HOME") ?? ""
-    let read: Option<DataPack> = try { .Some(DataPack.read_dir("$home/.cache/coagulate/datagen/26.4.1/generated")?) } catch { _ => .None }
-    let .Some(pack) = read else { return (0, 0) }
+priv fn check_feature_counts(name: str) -> Option<(u64, u64)> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = vector_text(name) else { return .None }
+    let pack = DataPack.vanilla()
     let lines = text.lines()
-    let meta = fields(lines[0])
-    let made: Option<FeatureSetup> = try { .Some(feature_setup(pack, meta[2], int_field(meta, 3))?) } catch { _ => .None }
-    let .Some(setup) = made else { return (1, 1) }
+    let meta = meta_fields(name, lines, 4)
+    let made: Option<FeatureSetup> = try { .Some(feature_setup(pack, meta[2], int_field(meta, 3))?) } catch { e => {
+        let _ = dbg("$name: setup failed ${e.fault} ${e.detail}")
+        .None
+    } }
+    let .Some(setup) = made else { return .Some((1, 1)) }
     let checked: u64 = 0
     let bad: u64 = 0
     let expected: Vec<str> = []
@@ -336,7 +761,7 @@ priv fn check_feature_counts(name: str) -> (u64, u64) needs { std.sys.Env, std.s
             let (next, got, error) = counted_single(move setup, tx, tz)
             setup = next
             checked += 1
-            let first: str = error
+            let first: str = if error == "" && expected.is_empty() { "no feature records" } else { error }
             if first == "" {
                 for j in 0..std.num.max(got.len(), expected.len()) {
                     let g = got.get_cloned(j) ?? "-"
@@ -359,15 +784,19 @@ priv fn check_feature_counts(name: str) -> (u64, u64) needs { std.sys.Env, std.s
         }
         expected = []
     }
-    (checked, bad)
+    .Some((checked, bad))
 }
 
 priv fn counted_single(move s: FeatureSetup, cx: i32, cz: i32) -> (FeatureSetup, Vec<str>, str) {
     let FeatureSetup { wg, data } = s
+    let terrain_error: str = ""
     let chunks: Vec<ProtoChunk> = []
     for dx in -1i32..=1 {
         for dz in -1i32..=1 {
-            let c = try { wg.terrain(data.tags, cx + dx, cz + dz)? } catch { _ => ProtoChunk.new(cx + dx, cz + dz, wg.gen.level_min_y, wg.gen.level_height) }
+            let c = try { wg.terrain(data.tags, cx + dx, cz + dz)? } catch { e => {
+                if terrain_error == "" { terrain_error = "terrain of chunk ${cx + dx} ${cz + dz}: ${e.fault} ${e.detail}" }
+                ProtoChunk.new(cx + dx, cz + dz, wg.gen.level_min_y, wg.gen.level_height)
+            } }
             chunks.push(c)
         }
     }
@@ -375,10 +804,10 @@ priv fn counted_single(move s: FeatureSetup, cx: i32, cz: i32) -> (FeatureSetup,
     let random = wg.gen.rs.random_factory("minecraft:worldgen_region_random").at(cx * 16, 0, cz * 16)
     let w = FeatureWorld { level, data, anchors: wg.gen.rs.anchors, random }
     let got: Vec<str> = []
-    let error: str = try {
+    let error: str = if terrain_error != "" { terrain_error } else { try {
         got = decorate_counted(mut w)?
         ""
-    } catch { e => "${e.fault} ${e.detail}" }
+    } catch { e => "${e.fault} ${e.detail}" } }
     let FeatureWorld { data: back, .. } = w
     (FeatureSetup { wg, data: back }, got, error)
 }
@@ -388,7 +817,9 @@ test "feature set counts match vanilla per placed feature" {
         let total: u64 = 0
         let bad: u64 = 0
         for dim in ["overworld", "nether", "end"] {
-            let (c, b) = check_feature_counts("feature-counts-$dim-12345-nostructures.txt")
+            let .Some(result) = check_feature_counts("feature-counts-$dim-12345-nostructures.txt") else { continue }
+            let (c, b) = result
+            assert c > 0
             total += c
             bad += b
         }
@@ -401,14 +832,18 @@ test "feature set counts match vanilla per placed feature" {
 /// each over its own region, and the target chunk is compared.
 priv fn decorate_full(move s: FeatureSetup, cx: i32, cz: i32) -> (FeatureSetup, ProtoChunk, str) {
     let FeatureSetup { wg, data } = s
+    let terrain_error: str = ""
     let grid: Vec<ProtoChunk> = []
     for dx in -2i32..=2 {
         for dz in -2i32..=2 {
-            let c = try { wg.terrain(data.tags, cx + dx, cz + dz)? } catch { _ => ProtoChunk.new(cx + dx, cz + dz, wg.gen.level_min_y, wg.gen.level_height) }
+            let c = try { wg.terrain(data.tags, cx + dx, cz + dz)? } catch { e => {
+                if terrain_error == "" { terrain_error = "terrain of chunk ${cx + dx} ${cz + dz}: ${e.fault} ${e.detail}" }
+                ProtoChunk.new(cx + dx, cz + dz, wg.gen.level_min_y, wg.gen.level_height)
+            } }
             grid.push(c)
         }
     }
-    let error: str = ""
+    let error: str = terrain_error
     let d = data
     for ndx in -1i32..=1 {
         for ndz in -1i32..=1 {
@@ -443,26 +878,55 @@ priv fn decorate_full(move s: FeatureSetup, cx: i32, cz: i32) -> (FeatureSetup, 
     (FeatureSetup { wg, data: d }, target, error)
 }
 
-priv fn check_feature_full(name: str) -> (u64, u64) needs { std.sys.Env, std.sys.Fs } {
-    let .Some(text) = vector_text(name) else { return (0, 0) }
-    let home = std.sys.Env.var("HOME") ?? ""
-    let read: Option<DataPack> = try { .Some(DataPack.read_dir("$home/.cache/coagulate/datagen/26.4.1/generated")?) } catch { _ => .None }
-    let .Some(pack) = read else { return (0, 0) }
+/// Only the targets with `index % parts == part` run (each 3 x 3 decoration is slow), so a file
+/// can be split into tests that each stay inside the test time limit.
+priv fn check_feature_full(name: str, part: u64, parts: u64) -> Option<(u64, u64)> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = vector_text(name) else { return .None }
+    let pack = DataPack.vanilla()
     let lines = text.lines()
-    let meta = fields(lines[0])
-    let made: Option<FeatureSetup> = try { .Some(feature_setup(pack, meta[2], int_field(meta, 3))?) } catch { _ => .None }
-    let .Some(setup) = made else { return (1, 1) }
+    let meta = meta_fields(name, lines, 4)
+    let made: Option<FeatureSetup> = try { .Some(feature_setup(pack, meta[2], int_field(meta, 3))?) } catch { e => {
+        let _ = dbg("$name: setup failed ${e.fault} ${e.detail}")
+        .None
+    } }
+    let .Some(setup) = made else { return .Some((1, 1)) }
     let checked: u64 = 0
     let bad: u64 = 0
     let chunk: Option<ProtoChunk> = .None
     let target_bad = false
+    let keys: Vec<str> = []
+    let fx: i32 = 0
+    let fz: i32 = 0
+    let index: u64 = 0
     for line in lines {
         let f = fields(line)
         if f[0] == "target" {
+            index += 1
+            if (index - 1) % parts != part {
+                if chunk.is_some() {
+                    checked += 1
+                    if !target_records_ok(name, fx, fz, keys, 0, [], false) { target_bad = true }
+                    if target_bad { bad += 1 }
+                }
+                chunk = .None
+                keys = []
+                continue
+            }
+            if validate_record(f) is .Some(d) {
+                let _ = dbg("$name: $d")
+                bad += 1
+                checked += 1
+                chunk = .None
+                continue
+            }
             if chunk.is_some() {
                 checked += 1
+                if !target_records_ok(name, fx, fz, keys, 0, [], false) { target_bad = true }
                 if target_bad { bad += 1 }
             }
+            keys = []
+            fx = int_field(f, 1).to_i32()
+            fz = int_field(f, 2).to_i32()
             let (next, c, error) = decorate_full(move setup, int_field(f, 1).to_i32(), int_field(f, 2).to_i32())
             setup = next
             target_bad = error != ""
@@ -471,7 +935,18 @@ priv fn check_feature_full(name: str) -> (u64, u64) needs { std.sys.Env, std.sys
             continue
         }
         let .Some(c) = chunk else { continue }
-        if f.len() < 3 { continue }
+        if f[0] == "" { continue }
+        if validate_record(f) is .Some(d) {
+            target_bad = true
+            let _ = dbg("$name target $fx $fz: $d")
+            continue
+        }
+        keys.push(record_key(f))
+        if int_field(f, 1).to_i32() != fx || int_field(f, 2).to_i32() != fz {
+            target_bad = true
+            let _ = dbg("$name target $fx $fz: record for chunk ${f[1]} ${f[2]}")
+            continue
+        }
         if compare_record(c, f) is .Some(diff) {
             target_bad = true
             let _ = dbg("$name chunk ${f[1]} ${f[2]}: $diff")
@@ -479,21 +954,142 @@ priv fn check_feature_full(name: str) -> (u64, u64) needs { std.sys.Env, std.sys
     }
     if chunk.is_some() {
         checked += 1
+        if !target_records_ok(name, fx, fz, keys, 0, [], false) { target_bad = true }
         if target_bad { bad += 1 }
     }
-    (checked, bad)
+    .Some((checked, bad))
 }
 
-test "features of 3 x 3 decorated chunks match vanilla" {
+test "features of 3 x 3 decorated chunks match vanilla (overworld, part 1 of 5)" {
     provide { std.sys.Host } {
-        let total: u64 = 0
-        let bad: u64 = 0
-        for dim in ["overworld", "nether", "end"] {
-            let (c, b) = check_feature_full("feature-full-$dim-12345-nostructures.txt")
-            total += c
-            bad += b
+        let .Some(result) = check_feature_full("feature-full-overworld-12345-nostructures.txt", 0, 5) else { return }
+        let (c, b) = result
+        let _ = dbg("full overworld part 1: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features of 3 x 3 decorated chunks match vanilla (overworld, part 2 of 5)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_full("feature-full-overworld-12345-nostructures.txt", 1, 5) else { return }
+        let (c, b) = result
+        let _ = dbg("full overworld part 2: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features of 3 x 3 decorated chunks match vanilla (overworld, part 3 of 5)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_full("feature-full-overworld-12345-nostructures.txt", 2, 5) else { return }
+        let (c, b) = result
+        let _ = dbg("full overworld part 3: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features of 3 x 3 decorated chunks match vanilla (overworld, part 4 of 5)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_full("feature-full-overworld-12345-nostructures.txt", 3, 5) else { return }
+        let (c, b) = result
+        let _ = dbg("full overworld part 4: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features of 3 x 3 decorated chunks match vanilla (overworld, part 5 of 5)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_full("feature-full-overworld-12345-nostructures.txt", 4, 5) else { return }
+        let (c, b) = result
+        let _ = dbg("full overworld part 5: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features of 3 x 3 decorated chunks match vanilla (nether, part 1 of 2)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_full("feature-full-nether-12345-nostructures.txt", 0, 2) else { return }
+        let (c, b) = result
+        let _ = dbg("full nether part 1: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features of 3 x 3 decorated chunks match vanilla (nether, part 2 of 2)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_full("feature-full-nether-12345-nostructures.txt", 1, 2) else { return }
+        let (c, b) = result
+        let _ = dbg("full nether part 2: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features of 3 x 3 decorated chunks match vanilla (end, part 1 of 2)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_full("feature-full-end-12345-nostructures.txt", 0, 2) else { return }
+        let (c, b) = result
+        let _ = dbg("full end part 1: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+test "features of 3 x 3 decorated chunks match vanilla (end, part 2 of 2)" {
+    provide { std.sys.Host } {
+        let .Some(result) = check_feature_full("feature-full-end-12345-nostructures.txt", 1, 2) else { return }
+        let (c, b) = result
+        let _ = dbg("full end part 2: $c targets, $b differ")
+        assert c > 0
+        assert b == 0
+    }
+}
+
+// Vanilla Math.pow depends on the CPU: the rcpps of Intel and AMD give a result one ulp apart for
+// about 17 inputs in a million (measured on 1000000 samples). Coagulate uses the AMD table (the oracle machine); this test checks
+// that the two never differ by more than one ulp.
+test "Math.pow with the rcpps of Intel differs from AMD by at most one ulp" {
+    let r = Random.legacy(7)
+    let diffs: u64 = 0
+    for i in 0..200000 {
+        let kind = i % 5
+        let x = if kind == 0 { r.next_double() * 0.384 } else if kind == 1 { 2.718281828459045 } else if kind == 2 { java_exp_like(mut r) } else if kind == 3 { 1.0 + (r.next_double() - 0.5) * 0.2 } else { r.next_double() * 1000.0 }
+        let y = if kind == 0 { 1.3333333333333333 } else if kind == 1 { -(r.next_double() * 400.0) / 16.0 } else { (r.next_double() - 0.5) * 40.0 }
+        let a = hotspot_pow_on(x, y, CPU_AMD)
+        let b2 = hotspot_pow_on(x, y, CPU_INTEL)
+        if a.to_bits() != b2.to_bits() {
+            let d = if a.to_bits() > b2.to_bits() { a.to_bits() - b2.to_bits() } else { b2.to_bits() - a.to_bits() }
+            assert d == 1
+            if diffs < 5 { let _ = dbg("pow(${x.to_bits()}, ${y.to_bits()}) AMD ${a.to_bits()} Intel ${b2.to_bits()}") }
+            diffs += 1
         }
-        let _ = dbg("full: $total targets, $bad differ")
-        assert bad == 0
+    }
+    let _ = dbg("rcpps CPU differences: $diffs of 200000")
+    assert diffs < 100
+}
+
+priv fn java_exp_like(mut r: Random) -> f64 {
+    let e = (1023 + r.next_int_bound(140) - 70).to_u64()
+    std.f64.from_bits((e << 52) | (r.next_long().to_u64() & 0xFFFFFFFFFFFFF))
+}
+
+test "feature vector checks fail when the data pack has no worldgen data" {
+    let failed = try {
+        let _ = feature_setup(DataPack.new(), "overworld", 12345)?
+        false
+    } catch { DataError { .. } => true }
+    assert failed
+}
+
+test "feature vector checks report an absent vector file as not checked" {
+    provide { std.sys.Host } {
+        assert check_feature_file("feature-absent-file-for-test.txt", true, 0, 1).is_none()
+        assert check_feature_counts("feature-absent-file-for-test.txt").is_none()
+        assert check_feature_full("feature-absent-file-for-test.txt", 0, 1).is_none()
     }
 }

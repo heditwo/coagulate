@@ -1,6 +1,16 @@
 """Configuration phase bodies and flat world dimension data."""
 
 from .common import blood_bytes, blood_str, check, fit_type, header, int_array, MAX_BYTE_CONST, str_array
+from .wire import fnv1a, varint, wire_string
+
+
+def registry_data_body(reg, with_nbt):
+    """The Registry Data packet body of a synced registry, with or without entry NBT."""
+    out = bytearray(wire_string(reg["name"]) + varint(len(reg["entries"])))
+    for entry, nbt in zip(reg["entries"], reg["nbt"]):
+        out += wire_string(entry)
+        out += (b"\x01" + nbt) if with_nbt else b"\x00"
+    return bytes(out)
 
 
 def emit_config(m, src):
@@ -52,6 +62,9 @@ def emit_config(m, src):
     out.append(str_array("TAG_NAME", tag_names, 4))
     out.append(int_array("TAG_ENTRY_START", "u32", entry_start, 16))
     out.append(int_array("TAG_ENTRY", fit_type(entries), entries))
+    bodies = [registry_data_body(r, with_nbt) for r in m.synced for with_nbt in (False, True)]
+    out.append(int_array("REFERENCE_BODY_LEN", "u32", [len(b) for b in bodies], 8))
+    out.append("const REFERENCE_BODY_FNV: [u64; %d] = [%s]\n" % (len(bodies), ", ".join(str(fnv1a(b)) for b in bodies)))
     return "".join(out), sum(len(c) for c in chunks)
 
 

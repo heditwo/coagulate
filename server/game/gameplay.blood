@@ -10,6 +10,41 @@ pub fn new_gameplay(seed: i64) -> gameplay.Game {
     g
 }
 
+/// pkg/blocks' GameplayHost for the server: containers, comparator values, the tickers of
+/// furnaces, brewing stands, hoppers and crafters, campfire recipes, jukebox songs and container
+/// loot, on the block entity data in the level (pkg/gameplay block_hooks.blood). Coagulate gap:
+/// grow_tree does nothing, because pkg/worldgen places tree features only in its own generation
+/// region, not in a live level.
+pub layer GameplayHooks: blocks.GameplayHost needs { blocks.EntityHost } {
+    let state: std.sync.Mutex<gameplay.HostState> = std.sync.Mutex.new(gameplay.HostState {})
+    fn grow_tree(mut level: world.Level, x: i32, y: i32, z: i32, block: u32) {}
+    fn analog_output(level: world.Level, block: u32, x: i32, y: i32, z: i32, dir: u64) -> i32 {
+        state.with { h => gameplay.host_analog_output(mut h, level, block, x, y, z) }
+    }
+    fn tick_block_entity(mut level: world.Level, x: i32, y: i32, z: i32, block: u32) {
+        state.with { h => gameplay.host_tick_block_entity(mut h, mut level, x, y, z, block) }
+    }
+    fn campfire_recipe(level: world.Level, item: nbt.Compound) -> Option<blocks.CampfireRecipe> {
+        state.with { h => gameplay.host_campfire_recipe(mut h, item) }
+    }
+    fn jukebox_song(level: world.Level, item: nbt.Compound) -> str {
+        state.with { h => gameplay.host_jukebox_song(mut h, item) }
+    }
+    fn container_size(level: world.Level, x: i32, y: i32, z: i32) -> i32 { gameplay.block_container_size(level, x, y, z) }
+    fn container_item(level: world.Level, x: i32, y: i32, z: i32, slot: i32) -> nbt.Compound {
+        state.with { h => gameplay.host_container_item(mut h, level, x, y, z, slot) }
+    }
+    fn container_set_item(mut level: world.Level, x: i32, y: i32, z: i32, slot: i32, item: nbt.Compound) {
+        state.with { h => gameplay.host_container_set_item(mut h, mut level, x, y, z, slot, item) }
+    }
+    fn unpack_loot_table(mut level: world.Level, x: i32, y: i32, z: i32, player: i32) {
+        state.with { h => gameplay.host_unpack_loot_table(mut h, mut level, x, y, z) }
+    }
+    fn removed_container_loot(mut level: world.Level, x: i32, y: i32, z: i32, data: nbt.Compound, size: i32) -> Vec<nbt.Compound> {
+        state.with { h => gameplay.host_removed_container_loot(mut h, mut level, x, y, z, data, size) }
+    }
+}
+
 priv fn sb(name: str) -> i32 { (vanilla.packet.id(.Play, .Serverbound, name) ?? 9999).to_i32() }
 
 priv fn cb(name: str) -> i32 { (vanilla.packet.id(.Play, .Clientbound, name) ?? 0).to_i32() }
@@ -44,24 +79,65 @@ priv fn World.gameplay_sync(mut w: World, i: u64) {
     p.pitch = q.pitch
     p.on_ground = q.on_ground
     p.game_mode = q.game_mode
+    p.biome = coagulate.persist.biome_name(w.level.biome_at(q.x.floor().to_i32(), q.y.floor().to_i32(), q.z.floor().to_i32()))
     w.gameplay.put_player(p)
 }
 
-/// Adds the player to gameplay at the join: the saved fields, then the first Container Set
-/// Content into `payloads` (the join packets).
-pub fn World.gameplay_join(mut w: World, i: u64, saved: Option<nbt.Compound>, mut payloads: Vec<Vec<u8>>) {
-    let p = gameplay.PlayerState { id: gp_id(w, i) }
+/// Adds the player to gameplay at the join: the advancements file text (empty when there is no
+/// file), the saved fields, then Recipe Book Settings and Recipe Book Add into `payloads`.
+/// `random_seed` seeds the player's own random (Entity.random), which is not saved.
+pub fn World.gameplay_add(mut w: World, entity_id: i32, random_seed: i64, saved: Option<nbt.Compound>, advancements: str, mut payloads: Vec<Vec<u8>>) {
+    let p = gameplay.PlayerState { id: entity_id.to_u64(), random: gameplay.player_random(random_seed) }
+    w.gameplay.load_advancements_json(mut p, advancements)
     if saved is .Some(c) {
         p.load_inventory(w.gameplay.items, c)
         p.load_food(c)
         p.load_experience(c)
         p.load_living(c)
+        p.load_recipe_book(w.gameplay.recipes, c)
+    }
+    for e in p.initial_recipe_book() {
+        match try encode_event(w.gameplay.items, e) {
+            .Ok((_, payload)) => payloads.push(payload),
+            .Err(x) => w.core.logs.push("Failed to encode the join recipe book: ${x.message}"),
+        }
     }
     w.gameplay.put_player(p)
+}
+
+/// The rest of the join in gameplay, after gameplay_add: the first Container Set Content into
+/// `payloads`.
+pub fn World.gameplay_join(mut w: World, i: u64, mut payloads: Vec<Vec<u8>>, mut out: Vec<Outgoing>) {
     w.gameplay_sync(i)
     w.gameplay.join_sync(gp_id(w, i))
     if w.gameplay.players.get_view(gp_id(w, i)) is .Some(p) { w.gameplay.send_active_effects(p.clone()) }
-    w.gameplay_events(mut payloads, i)
+    w.gameplay_events(mut payloads, i, mut out)
+}
+
+/// Update Attributes with every syncable attribute of player `i` (ServerEntity.sendPairingData),
+/// for the tracker when another player starts to see this one. None when there is none.
+pub fn World.gameplay_pairing_attributes(w: World, i: u64) -> Option<Vec<u8>> fails { component.Invalid } {
+    let id = gp_id(w, i)
+    let snaps = w.gameplay.pairing_attributes(id)
+    if snaps.is_empty() { return .None }
+    let (_, payload) = encode_event(w.gameplay.items, .UpdateAttributes { player: id, attributes: snaps })?
+    .Some(payload)
+}
+
+/// Update Attributes with the attributes of player `i` that changed (ServerEntity.
+/// sendDirtyEntityData), for the tracker; None when none changed.
+pub fn World.gameplay_dirty_attributes(mut w: World, i: u64) -> Option<Vec<u8>> fails { component.Invalid } {
+    let id = gp_id(w, i)
+    let snaps = w.gameplay.take_dirty_attributes(id)
+    if snaps.is_empty() { return .None }
+    let (_, payload) = encode_event(w.gameplay.items, .UpdateAttributes { player: id, attributes: snaps })?
+    .Some(payload)
+}
+
+/// Records a connection whose packet failed to encode; World.gameplay_end_failed ends it.
+pub fn World.gameplay_fail_conn(mut w: World, conn: u64, why: str) {
+    w.core.logs.push("Failed to encode a packet for connection ${conn}: ${why}")
+    if !(w.gameplay_failed.any { f => f.0 == conn }) { w.gameplay_failed.push((conn, why.clone())) }
 }
 
 /// The selected hotbar slot (Set Held Slot at the join).
@@ -80,7 +156,15 @@ pub fn World.gameplay_fields(w: World, entity_id: i32) -> nbt.Compound {
     p.save_food(mut c)
     p.save_experience(mut c)
     p.save_living(mut c)
+    p.save_recipe_book(mut c)
     c
+}
+
+/// The advancements file text of the player with `entity_id`; empty when gameplay does not know
+/// the player.
+pub fn World.gameplay_advancements(w: World, entity_id: i32) -> str {
+    let .Some(p) = w.gameplay.players.get_view(entity_id.to_u64()) else { return "" }
+    w.gameplay.advancements_json(p, w.core.zone_offset)
 }
 
 pub fn World.gameplay_leave(mut w: World, entity_id: i32) {
@@ -90,7 +174,8 @@ pub fn World.gameplay_leave(mut w: World, entity_id: i32) {
 /// handlePunch: the arm swing of a left click.
 pub fn World.gameplay_punch(mut w: World, i: u64, mut out: Vec<Outgoing>) {
     w.gameplay.punch(gp_id(w, i))
-    w.gameplay_send(mut out)
+    w.gameplay_flush(mut out)
+    w.gameplay_end_failed(mut out)
 }
 
 /// The stacks a player shows to others, in vanilla's EquipmentSlot order: main hand, off hand,
@@ -102,13 +187,11 @@ pub fn World.worn(w: World, i: u64) -> Vec<component.Stack> {
         return out
     }
     for slot in [p.inventory.selected, 40u64, 36u64, 37u64, 38u64, 39u64] {
-        out.push(wire_slot(w.gameplay.items, p.inventory.get(slot)))
+        // An empty stack is shown as the empty stack, whatever its item.
+        let st = p.inventory.get(slot)
+        out.push(if st.is_empty() { component.Stack.empty() } else { st })
     }
     out
-}
-
-priv fn wire_slot(_s: component.Schemas, st: component.Stack) -> component.Stack {
-    if st.is_empty() { component.Stack.empty() } else { st.clone() }
 }
 
 /// One serverbound packet that gameplay owns. A body that does not decode is ignored.
@@ -117,6 +200,7 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
     let gated = packet_id == sb("player_action") || packet_id == sb("use_item_on") || packet_id == sb("use_item")
     if gated && !w.players[i].loaded { return }
     w.gameplay_sync(i)
+    w.gameplay.refresh_block_caches(mut w.level)
     let player = gp_id(w, i)
     let mark = w.level_event_mark()
     let r = protocol.Reader.new(body)
@@ -158,16 +242,21 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
         let .Some(enabled) = (try r.bool()).ok() else { return }
         w.gameplay.slot_state_changed(player, container, slot, enabled)
     }
+    // BlockEntity.setChanged: container contents reach the block entity data at once, before
+    // block code that the queued actions run can change the same block entities.
+    w.gameplay.save_block_containers(mut w.level)
     w.gameplay.apply_block_actions(mut w.blocks, mut w.level)
-    // BlockEntity.setChanged: container contents reach the block entity data at once.
+    w.gameplay.refresh_block_caches(mut w.level)
     w.gameplay.save_block_containers(mut w.level)
     w.gameplay_level_events(mark, mut out)
-    w.gameplay_send(mut out)
+    w.gameplay_flush(mut out)
+    w.gameplay_end_failed(mut out)
 }
 
 /// ServerPlayer.tick for each player, in the level's entity tick.
 pub fn World.gameplay_level_tick(mut w: World, mut out: Vec<Outgoing>) needs { blocks.Host } {
     w.gameplay.now_ms = w.core.wall_ms
+    w.gameplay.refresh_block_caches(mut w.level)
     let mark = w.level_event_mark()
     for i in 0..w.players.len() {
         w.gameplay_sync(i)
@@ -177,14 +266,16 @@ pub fn World.gameplay_level_tick(mut w: World, mut out: Vec<Outgoing>) needs { b
     w.gameplay.tick_block_entities(mut w.blocks, mut w.level)
     w.gameplay.save_block_containers(mut w.level)
     w.gameplay_level_events(mark, mut out)
-    w.gameplay_send(mut out)
+    w.gameplay_flush(mut out)
+    w.gameplay_end_failed(mut out)
 }
 
 /// ServerPlayer.doTick of one player, in its connection tick: the packets go to `payloads`.
-pub fn World.gameplay_connection_tick(mut w: World, i: u64, mut payloads: Vec<Vec<u8>>) {
+pub fn World.gameplay_connection_tick(mut w: World, i: u64, mut payloads: Vec<Vec<u8>>, mut out: Vec<Outgoing>) {
     w.gameplay_sync(i)
+    w.gameplay.refresh_block_caches(mut w.level)
     w.gameplay.player_connection_tick(mut w.level, gp_id(w, i))
-    w.gameplay_events(mut payloads, i)
+    w.gameplay_events(mut payloads, i, mut out)
 }
 
 priv fn World.level_event_mark(mut w: World) -> u64 {
@@ -195,91 +286,166 @@ priv fn World.level_event_mark(mut w: World) -> u64 {
 }
 
 /// Vanilla sends level events, sounds and block destruction stages at once, to the players near
-/// them; gameplay names players by entity id in `except` and `breaker`. Entity events stay for
-/// the server.
+/// them (the server's event dispatch).
 priv fn World.gameplay_level_events(mut w: World, mark: u64, mut out: Vec<Outgoing>) {
-    let events = w.level.take_events()
-    for k in 0..events.len() {
-        let e = events[k].clone()
-        if k < mark {
-            w.level.emit(e)
-            continue
-        }
-        match e {
-            .Level { event, x, y, z, data, global, except } => {
-                let payload = coagulate.packets.level_event(event, x, y, z, data, global)
-                w.send_near(payload, except, x.to_f64(), y.to_f64(), z.to_f64(), if global { -1.0 } else { 64.0 }, mut out)
-            },
-            .Sound { sound, category, x, y, z, volume, pitch, seed, except } => {
-                let source = protocol.SoundSource.from_id(category.to_i32()) ?? .Master
-                let payload = coagulate.packets.sound(sound, source, x, y, z, volume, pitch, seed)
-                w.send_near(payload, except, x, y, z, if volume > 1.0 { 16.0 * volume.to_f64() } else { 16.0 }, mut out)
-            },
-            .BlockDestruction { breaker, x, y, z, stage, .. } => {
-                let payload = block_destruction_payload(breaker, x, y, z, stage)
-                w.send_near(payload, breaker.to_u64(), x.to_f64(), y.to_f64(), z.to_f64(), 32.0, mut out)
-            },
-            .EntityEvent { .. } => w.level.emit(e),
-        }
-    }
+    let _ = mark
+    w.dispatch_events(mut out)
 }
 
-/// PlayerList.broadcast: the players closer than `range` (all with a negative range), except
-/// the player with entity id `except`.
-priv fn World.send_near(w: World, payload: Vec<u8>, except: u64, x: f64, y: f64, z: f64, range: f64, mut out: Vec<Outgoing>) {
+/// The connections that get a world event and its payload: PlayerList.broadcast distances
+/// (except the player with entity id `except` or `breaker`), entity events to the trackers of
+/// the entity, then the entity (broadcastEntityEvent).
+priv fn World.world_event_deliveries(w: World, e: world.Event) -> Vec<(u64, Vec<u8>)> {
+    let out: Vec<(u64, Vec<u8>)> = []
+    match e {
+        .Level { event, x, y, z, data, global, except } => {
+            let payload = coagulate.packets.level_event(event, x, y, z, data, global)
+            w.near(mut out, payload, except, x.to_f64(), y.to_f64(), z.to_f64(), if global { -1.0 } else { 64.0 })
+        },
+        .BlockEvent { x, y, z, block, a, b } => {
+            let payload = coagulate.packets.block_event(x, y, z, a, b, block)
+            w.near(mut out, payload, 0, x.to_f64(), y.to_f64(), z.to_f64(), 64.0)
+        },
+        .Sound { sound, category, x, y, z, volume, pitch, seed, except } => {
+            let source = protocol.SoundSource.from_id(category.to_i32()) ?? .Master
+            let payload = coagulate.packets.sound(sound, source, x, y, z, volume, pitch, seed)
+            w.near(mut out, payload, except, x, y, z, if volume > 1.0 { 16.0 * volume.to_f64() } else { 16.0 })
+        },
+        .BlockDestruction { breaker, x, y, z, stage, .. } => {
+            // A position outside the packed range has no packet; vanilla never makes one.
+            let .Some(payload) = (try block_destruction_payload(breaker, x, y, z, stage)).ok() else { return out }
+            w.near(mut out, payload, breaker.to_u64(), x.to_f64(), y.to_f64(), z.to_f64(), 32.0)
+        },
+        .EntityEvent { entity, event, except } => {
+            let payload = coagulate.packets.entity_event(entity, event)
+            for p in w.players {
+                if p.entity_id != entity { continue }
+                for c in p.tracking.seen_by { out.push((c, payload.clone())) }
+                if p.entity_id.to_u64() != except { out.push((p.conn, payload.clone())) }
+                break
+            }
+        },
+    }
+    out
+}
+
+priv fn World.near(w: World, mut out: Vec<(u64, Vec<u8>)>, payload: Vec<u8>, except: u64, x: f64, y: f64, z: f64, range: f64) {
     for p in w.players {
         if p.entity_id.to_u64() == except { continue }
         let dx = x - p.x
         let dy = y - p.y
         let dz = z - p.z
-        if range < 0.0 || dx * dx + dy * dy + dz * dz < range * range {
-            send(w.core, mut out, p.conn, [payload.clone()])
-        }
+        if range < 0.0 || dx * dx + dy * dy + dz * dz < range * range { out.push((p.conn, payload.clone())) }
     }
 }
 
-/// Sends the events of the last gameplay calls to their players. Items that players and blocks
+/// The connections that get one gameplay event and its payload, in vanilla's order
+/// (TrackedEntity.broadcastAndSend: the trackers first, then the player). An event that cannot
+/// be encoded fails, and no connection gets a part of it.
+priv fn World.event_deliveries(w: World, e: gameplay.Event) -> Vec<(u64, Vec<u8>)> fails { component.Invalid } {
+    if e is .World(we) { return w.world_event_deliveries(we) }
+    let out: Vec<(u64, Vec<u8>)> = []
+    let to_trackers = match e {
+        .LivingFlags { .. } | .Swing { .. } | .LivingData { .. } | .PlayerMotion { .. } | .DamageEvent { .. } | .EntityEventToOthers { .. } | .Animate { .. } | .UpdateAttributes { .. } => true,
+        _ => false,
+    }
+    let to_self = match e {
+        .Swing { to_self, .. } => to_self,
+        .EntityEventToOthers { .. } => false,
+        _ => true,
+    }
+    let (player, payload) = encode_event(w.gameplay.items, e)?
+    if payload.is_empty() { return out }
+    for p in w.players {
+        if p.entity_id.to_u64() != player { continue }
+        if to_trackers {
+            for c in p.tracking.seen_by { out.push((c, payload.clone())) }
+        }
+        if to_self { out.push((p.conn, payload.clone())) }
+        break
+    }
+    out
+}
+
+/// Sends the events of the last gameplay calls to their players, in the order gameplay made them.
+/// Code outside gameplay that calls gameplay (orb pickup, damage) and then sends its own packet
+/// calls this after that packet, so that the order is vanilla's. Items that players and blocks
 /// drop wait in `w.gameplay` for the item entities.
-priv fn World.gameplay_send(mut w: World, mut out: Vec<Outgoing>) {
+pub fn World.gameplay_flush(mut w: World, mut out: Vec<Outgoing>) {
     for e in w.gameplay.take_events() {
-        let to_trackers = match e {
-            .LivingFlags { .. } | .Swing { .. } | .LivingData { .. } | .PlayerMotion { .. } | .DamageEvent { .. } | .EntityEventToOthers { .. } | .Animate { .. } => true,
-            _ => false,
-        }
-        let to_self = match e {
-            .Swing { to_self, .. } => to_self,
-            .EntityEventToOthers { .. } => false,
-            _ => true,
-        }
-        let (player, payload) = encode_event(w.gameplay.items, e)
-        if payload.is_empty() { continue }
-        // TrackedEntity.broadcastAndSend: the trackers first, then the player.
-        for p in w.players {
-            if p.entity_id.to_u64() != player { continue }
-            if to_trackers {
-                for c in p.tracking.seen_by { send(w.core, mut out, c, [payload.clone()]) }
-            }
-            if to_self { send(w.core, mut out, p.conn, [payload.clone()]) }
-            break
+        match try w.event_deliveries(e.clone()) {
+            .Ok(list) => {
+                for (conn, payload) in list { send(w.core, mut out, conn, [payload.clone()]) }
+            },
+            .Err(x) => w.encode_failed(e, x.message, mut out),
         }
     }
 }
 
-/// The events of player `i` into `payloads`; the events of other players wait for the next send.
-priv fn World.gameplay_events(mut w: World, mut payloads: Vec<Vec<u8>>, i: u64) {
-    let own = gp_id(w, i)
-    let others: Vec<gameplay.Event> = []
+/// Vanilla's PacketEncoder throws on a value it cannot write; Connection.exceptionCaught then
+/// disconnects the player, who leaves the game as on any disconnect. No part of the packet goes
+/// out. The leave waits for World.gameplay_end_failed, because callers may iterate the players.
+priv fn World.encode_failed(mut w: World, e: gameplay.Event, why: str, mut out: Vec<Outgoing>) {
+    let player = event_player(e)
+    for p in w.players {
+        if p.entity_id.to_u64() != player { continue }
+        w.core.logs.push("Failed to encode a packet for ${p.name}: ${why}")
+        if !(w.gameplay_failed.any { f => f.0 == p.conn }) { w.gameplay_failed.push((p.conn, why.clone())) }
+        return
+    }
+}
+
+/// Disconnects the players whose packets failed to encode, once, at a point where nothing
+/// iterates the players: the disconnect packet with vanilla's generic reason, then World.leave
+/// (player files, peer updates). Coagulate gap: the reason quotes our failure text, not the
+/// Java exception text.
+pub fn World.gameplay_end_failed(mut w: World, mut out: Vec<Outgoing>) {
+    for (conn, why) in std.mem.take(mut w.gameplay_failed) {
+        if w.index_of(conn).is_none() { continue }
+        let c = nbt.Compound.new()
+        c.put_string("translate", "disconnect.genericReason")
+        c.put("with", nbt.Tag.list([nbt.Tag.string("Internal Exception: ${why}")]))
+        w.kick(conn, protocol.Text.from_tag(nbt.Tag.compound(move c)), mut out)
+    }
+}
+
+/// Sends the pending gameplay events through the players' outboxes, in event order: for code
+/// whose packets go out with the next tick in the outboxes (command feedback), so that gameplay's
+/// packets stay in order with them.
+pub fn World.gameplay_flush_to_outboxes(mut w: World) {
     for e in w.gameplay.take_events() {
-        let own_only = match e {
-            .LivingFlags { .. } | .Swing { .. } | .LivingData { .. } | .PlayerMotion { .. } | .DamageEvent { .. } | .EntityEventToOthers { .. } | .Animate { .. } => false,
-            _ => true,
-        }
-        let (player, payload) = encode_event(w.gameplay.items, e.clone())
-        if player == own && own_only {
-            if !payload.is_empty() { payloads.push(payload) }
-        } else {
-            others.push(e.clone())
+        match try w.event_deliveries(e.clone()) {
+            .Ok(list) => {
+                for (conn, payload) in list {
+                    for k in 0..w.players.len() {
+                        if w.players[k].conn == conn {
+                            w.players[k].outbox.push(payload.clone())
+                            break
+                        }
+                    }
+                }
+            },
+            .Err(x) => {
+                let none: Vec<Outgoing> = []
+                w.encode_failed(e, x.message, mut none)
+            },
         }
     }
-    w.gameplay.events = others
+}
+
+/// The events of a player's connection tick: its own packets go to `payloads` (sent with the
+/// rest of its tick), the packets for other connections go out at once; each connection keeps
+/// the order of the events.
+priv fn World.gameplay_events(mut w: World, mut payloads: Vec<Vec<u8>>, i: u64, mut out: Vec<Outgoing>) {
+    let own = w.players[i].conn
+    for e in w.gameplay.take_events() {
+        match try w.event_deliveries(e.clone()) {
+            .Ok(list) => {
+                for (conn, payload) in list {
+                    if conn == own { payloads.push(payload.clone()) } else { send(w.core, mut out, conn, [payload.clone()]) }
+                }
+            },
+            .Err(x) => w.encode_failed(e, x.message, mut out),
+        }
+    }
 }

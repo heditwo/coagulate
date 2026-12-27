@@ -1,0 +1,404 @@
+namespace worldgen
+
+// /locate against vanilla: locate-SEED.txt from tools/oracles/worldgen/locate_oracle.py, which runs
+// the commands on a private vanilla server. The first line is "meta locate SEED", then one line per
+// query: "KIND X Y Z TARGET found FOUND_ID FX FY FZ" (FY is "~" for structures) or
+// "KIND X Y Z TARGET none".
+
+/// The queries that the oracle was given for each seed, in order. Run the oracle with exactly
+/// these (see tools/oracles/worldgen/README.md); a capture must answer each of them once.
+priv const LOCATE_QUERIES: [str; 20] = [
+    "biome 0 64 0 minecraft:plains", "biome 0 64 0 minecraft:desert", "biome -1000 70 2500 minecraft:jungle",
+    "biome 5000 100 -3000 minecraft:mushroom_fields", "biome 0 -30 0 minecraft:deep_dark", "biome 300 64 -300 minecraft:lush_caves",
+    "biome 0 64 0 #minecraft:is_ocean", "biome 12345 64 -6789 minecraft:cherry_grove", "biome 0 64 0 minecraft:nether_wastes",
+    "biome -20000 200 20000 minecraft:snowy_slopes",
+    "structure 0 64 0 #minecraft:village", "structure 0 64 0 minecraft:village_plains", "structure 0 64 0 minecraft:stronghold",
+    "structure 3000 64 -2000 minecraft:stronghold", "structure 0 64 0 minecraft:monument", "structure -5000 64 5000 minecraft:mansion",
+    "structure 0 64 0 minecraft:fortress", "structure 1000 64 1000 minecraft:desert_pyramid", "structure 0 64 0 minecraft:trial_chambers",
+    "structure 0 64 0 minecraft:ancient_city",
+]
+
+priv fn locate_planned(key: str) -> bool {
+    for q in LOCATE_QUERIES {
+        if q == key { return true }
+    }
+    false
+}
+
+/// One answered query.
+priv struct LocateRow {
+    kind: str
+    x: i32
+    y: i32
+    z: i32
+    target: str
+    /// "none", or "FOUND_ID FX FZ" (structures) / "FOUND_ID FX FY FZ" (biomes).
+    answer: str
+}
+
+priv fn locate_int(text: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(text)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+}
+
+/// A block x or z coordinate, checked before narrowing.
+priv fn locate_xz(text: str) -> Option<i32> {
+    let .Some(v) = locate_int(text) else { return .None }
+    if v < -30000000 || v > 30000000 { return .None }
+    .Some(v.to_i32())
+}
+
+/// A block y coordinate (packed BlockPos range), checked before narrowing.
+priv fn locate_y(text: str) -> Option<i32> {
+    let .Some(v) = locate_int(text) else { return .None }
+    if v < -2048 || v > 2047 { return .None }
+    .Some(v.to_i32())
+}
+
+/// Parses a capture strictly: the header seed must be `seed`, every line must be one of the
+/// planned queries with an exact answer form, and every planned query must appear exactly once.
+/// Answers the rows in file order, or the first problem.
+priv fn parse_locate_capture(name: str, text: str, seed: i64) -> (Vec<LocateRow>, str) {
+    let rows: Vec<LocateRow> = []
+    let lines = text.lines()
+    let .Some(meta) = meta_fields_checked(lines, 3) else { return (rows, "$name: missing or short meta header") }
+    if meta.len() != 3 || meta[1] != "locate" { return (rows, "$name: bad header ${lines[0]}") }
+    let .Some(header_seed) = locate_int(meta[2]) else { return (rows, "$name: bad header seed ${meta[2]}") }
+    if header_seed != seed { return (rows, "$name: header seed $header_seed is not $seed") }
+    let seen: Map<str, bool> = Map.new()
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line == "" { continue }
+        let f = fields(line)
+        if f.len() < 6 { return (rows, "$name line $i: too few fields") }
+        let kind = f[0]
+        if kind != "biome" && kind != "structure" { return (rows, "$name line $i: bad kind $kind") }
+        let .Some(x) = locate_xz(f[1]) else { return (rows, "$name line $i: bad x ${f[1]}") }
+        let .Some(y) = locate_y(f[2]) else { return (rows, "$name line $i: bad y ${f[2]}") }
+        let .Some(z) = locate_xz(f[3]) else { return (rows, "$name line $i: bad z ${f[3]}") }
+        let key = "$kind $x $y $z ${f[4]}"
+        if !locate_planned(key) { return (rows, "$name line $i: $key is not a planned query") }
+        if seen.contains(key) { return (rows, "$name line $i: $key is answered twice") }
+        seen.insert(key, true)
+        let answer: str = if f[5] == "none" {
+            if f.len() != 6 { return (rows, "$name line $i: a none line has ${f.len()} fields") }
+            "none"
+        } else if f[5] == "found" {
+            if f.len() != 10 { return (rows, "$name line $i: a found line has ${f.len()} fields") }
+            let .Some(fx) = locate_xz(f[7]) else { return (rows, "$name line $i: bad found x ${f[7]}") }
+            let .Some(fz) = locate_xz(f[9]) else { return (rows, "$name line $i: bad found z ${f[9]}") }
+            if kind == "structure" {
+                if f[8] != "~" { return (rows, "$name line $i: a structure answer has y ${f[8]}, not ~") }
+                "${f[6]} $fx $fz"
+            } else {
+                let .Some(fy) = locate_y(f[8]) else { return (rows, "$name line $i: bad found y ${f[8]}") }
+                "${f[6]} $fx $fy $fz"
+            }
+        } else {
+            return (rows, "$name line $i: answer ${f[5]} is neither none nor found")
+        }
+        rows.push(LocateRow { kind: kind.clone(), x, y, z, target: f[4].clone(), answer })
+    }
+    for q in LOCATE_QUERIES {
+        if !seen.contains(q) { return (rows, "$name: planned query $q is missing") }
+    }
+    (rows, "")
+}
+
+/// The answers of a capture for one kind, checked against the pipeline; answers the number of
+/// queries checked and the first difference ("" when none).
+priv fn check_locate_file(seed: i64, kind: str) -> (u64, str) needs { std.sys.Env, std.sys.Fs } {
+    let name = "locate-$seed.txt"
+    let .Some(text) = vector_text(name) else { return (0, "") }
+    let (rows, problem) = parse_locate_capture(name, text, seed)
+    if problem != "" { return (0, problem) }
+    let pack = DataPack.vanilla()
+    let r: Option<(u64, str)> = try {
+        let p = ChunkPipeline.new("minecraft:normal", "minecraft:overworld", seed)?
+        let biomes = BiomeRegistry.from_pack(pack)?
+        let checked: u64 = 0
+        for row in rows {
+            if row.kind != kind { continue }
+            let target = row.target
+            let got: str = if kind == "biome" {
+                let wanted: Vec<bool> = Vec.filled(biomes.names.len(), false)
+                let list: Vec<str> = if target.starts_with("#") { pack.tag("worldgen/biome", target[1..target.len()].clone())? } else { [full_id(target)] }
+                for n in list { wanted[biomes.id(n)?.to_u64()] = true }
+                match p.locate_biome(row.x, row.y, row.z, { (b: u32) -> bool => wanted.get_cloned(b.to_u64()) ?? false }) {
+                    .Some(hit) => {
+                        let (bx, by, bz, b) = hit
+                        "${biomes.name(b)} $bx $by $bz"
+                    },
+                    .None => "none",
+                }
+            } else {
+                let list: Vec<str> = if target.starts_with("#") { pack.tag("worldgen/structure", target[1..target.len()].clone())? } else { [full_id(target)] }
+                match p.locate_structure(list, row.x, row.y, row.z, { (_cx: i32, _cz: i32) -> Option<(u8, nbt.Compound)> => .None }) {
+                    .Some(hit) => {
+                        let (id, sx, _, sz) = hit
+                        "$id $sx $sz"
+                    },
+                    .None => "none",
+                }
+            }
+            checked += 1
+            if got != row.answer { return (checked, "$name: $kind ${row.x} ${row.y} ${row.z} $target: got $got, vanilla ${row.answer}") }
+        }
+        .Some((checked, ""))
+    } catch { e => .Some((0, "$name: ${e.fault} ${e.detail}")) }
+    r ?? (0, "$name: no result")
+}
+
+priv fn locate_vector_test(seed: i64, kind: str) needs { std.sys.Env, std.sys.Fs } {
+    let (n, problem) = check_locate_file(seed, kind)
+    let _ = dbg("locate-$seed.txt $kind: checked $n")
+    if problem != "" { let _ = dbg(problem.clone()) }
+    assert problem == ""
+    // A present capture answers every planned query of the kind; an absent one checks nothing.
+    if vector_text("locate-$seed.txt").is_some() { assert n == 10 }
+}
+
+test "locate biome matches vanilla (seed 12345)" {
+    provide { std.sys.Host } { locate_vector_test(12345, "biome") }
+}
+
+test "locate biome matches vanilla (seed 42)" {
+    provide { std.sys.Host } { locate_vector_test(42, "biome") }
+}
+
+test "locate structure matches vanilla (seed 12345)" {
+    provide { std.sys.Host } { locate_vector_test(12345, "structure") }
+}
+
+test "locate structure matches vanilla (seed 42)" {
+    provide { std.sys.Host } { locate_vector_test(42, "structure") }
+}
+
+/// A complete capture for `seed` that answers every planned query with "none".
+priv fn planned_capture(seed: i64) -> str {
+    let out = "meta locate $seed\n"
+    for q in LOCATE_QUERIES { out = "$out$q none\n" }
+    out
+}
+
+test "locate captures with a duplicate, a wrong seed or a bad line are refused" {
+    let good = planned_capture(42)
+    let (rows, ok) = parse_locate_capture("t", good, 42)
+    assert ok == ""
+    assert rows.len() == 20
+    // A repeated query in place of a missing one.
+    let lines = good.lines()
+    let swapped = ""
+    for i in 0..lines.len() {
+        let line = if i == 2 { lines[1] } else { lines[i] }
+        swapped = "$swapped$line\n"
+    }
+    assert parse_locate_capture("t", swapped, 42).1 != ""
+    // The header seed differs from the expected seed (the file name's).
+    assert parse_locate_capture("t", good, 12345).1 != ""
+    assert parse_locate_capture("t", "", 42).1 != ""
+    assert parse_locate_capture("t", "meta locate", 42).1 != ""
+    // Exact answer forms and bounds.
+    let first = LOCATE_QUERIES[0]
+    let rest = good.replace("$first none\n", "")
+    assert parse_locate_capture("t", "$rest$first none extra\n", 42).1 != ""
+    assert parse_locate_capture("t", "$rest$first found minecraft:plains 1 2\n", 42).1 != ""
+    assert parse_locate_capture("t", "$rest$first found minecraft:plains 1 64 2\n", 42).1 == ""
+    let village = "structure 0 64 0 #minecraft:village"
+    let rest2 = good.replace("$village none\n", "")
+    assert parse_locate_capture("t", "$rest2$village found minecraft:village_plains 160 64 880\n", 42).1 != ""
+    assert parse_locate_capture("t", "$rest2$village found minecraft:village_plains 160 ~ 880\n", 42).1 == ""
+    assert parse_locate_capture("t", "$rest2$village found minecraft:village_plains 99999999999 ~ 880\n", 42).1 != ""
+    assert parse_locate_capture("t", "$rest2$village found minecraft:village_plains 1x ~ 880\n", 42).1 != ""
+    assert parse_locate_capture("t", "${good}biome 1 2 3 minecraft:plains none\n", 42).1 != ""
+}
+
+test "out_from_origin and spiral_around follow vanilla order" {
+    assert out_from_origin(64, -63, 321, 64) == [64, 128, 0, 192, 256, 320]
+    assert out_from_origin(-100, -63, 321, 64) == [-63, 1, 65, 129, 193, 257, 321]
+    let s = spiral_around(1)
+    assert s == [(0, 0), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+}
+
+/// `/locate structure` of `targets` from 0 64 0 (seed 12345), with a saved-chunk table that has one
+/// chunk: the found (x, z), `None` for "not found", or the error text.
+priv fn locate_with_saved(targets: Vec<str>, cx: i32, cz: i32, status: u8, tag: nbt.Compound) -> (Option<(i32, i32)>, str) {
+    let r: Option<(Option<(i32, i32)>, str)> = try {
+        let p = ChunkPipeline.new("minecraft:normal", "minecraft:overworld", 12345)?
+        let hit = p.locate_structure(targets, 0, 64, 0, { (x: i32, z: i32) -> Option<(u8, nbt.Compound)> => if x == cx && z == cz { .Some((status, tag.clone())) } else { .None } })
+        .Some((match hit {
+            .Some(h) => .Some((h.1, h.3)),
+            .None => .None,
+        }, ""))
+    } catch { e => .Some((.None, "failed ${e.fault} ${e.detail}")) }
+    r ?? (.None, "no result")
+}
+
+priv fn structures_tag(move starts: nbt.Compound) -> nbt.Compound { structures_tag_with(move starts, nbt.Compound.new()) }
+
+priv fn structures_tag_with(move starts: nbt.Compound, move references: nbt.Compound) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.put("starts", nbt.Tag.compound(move starts))
+    c.put("References", nbt.Tag.compound(move references))
+    c
+}
+
+/// The `References` of the doctored chunk from the evidence line
+/// "structures {References:{ID:[L;N,...],...},starts:{}}" (region_nbt.to_snbt), or `None` when the
+/// line is missing or not of that form.
+priv fn evidence_references(evidence: str) -> Option<nbt.Compound> {
+    let line = for l in evidence.lines() { if l.starts_with("structures ") { break l.clone() } } else { return .None }
+    let open = "References:{"
+    let at = try { line.find(open)? } catch { std.NotFound { .. } => return .None }
+    let rest: str = line[at + open.len()..line.len()].clone()
+    let close = try { rest.find("}")? } catch { std.NotFound { .. } => return .None }
+    let body: str = rest[0..close].clone()
+    let out = nbt.Compound.new()
+    if body == "" { return .Some(out) }
+    // Every entry is ID:[L;...]; the last entry's closing bracket ends the body.
+    if !body.ends_with("]") { return .None }
+    let inner: str = body[0..body.len() - 1].clone()
+    for e in inner.split("],") {
+        if e.contains("]") { return .None }
+        let mark = try { e.find(":[L;")? } catch { std.NotFound { .. } => return .None }
+        let key: str = e[0..mark].clone()
+        let values: Vec<i64> = []
+        let list: str = e[mark + 4..e.len()].clone()
+        if list != "" {
+            for v in list.split(",") {
+                if !v.ends_with("L") { return .None }
+                let .Some(n) = locate_int(v[0..v.len() - 1].clone()) else { return .None }
+                values.push(n)
+            }
+        }
+        out.put(key, nbt.Tag.LongArray { value: values })
+    }
+    .Some(out)
+}
+
+test "locate structure ignores saved starts before STRUCTURE_STARTS and keeps a saved start" {
+    // Vanilla finds village_plains at 160 ~ 880 (chunk 10 55) from 0 64 0 for seed 12345.
+    let (early, e1) = locate_with_saved(["minecraft:village_plains"], 10, 55, world.STATUS_STRUCTURE_STARTS, structures_tag(nbt.Compound.new()))
+    assert e1 == ""
+    assert early == .Some((160, 880))
+    let start = nbt.Compound.new()
+    start.put("id", nbt.Tag.string("minecraft:village_plains"))
+    let starts = nbt.Compound.new()
+    starts.put("minecraft:village_plains", nbt.Tag.compound(move start))
+    let (kept, e2) = locate_with_saved(["minecraft:village_plains"], 10, 55, world.STATUS_FULL, structures_tag(move starts))
+    assert e2 == ""
+    assert kept == .Some((160, 880))
+}
+
+/// The two queries of the saved-chunk capture (locate_saved_oracle.py).
+priv const LOCATE_SAVED_QUERIES: [str; 2] = ["structure 0 64 0 #minecraft:village", "structure 0 64 0 minecraft:village_plains"]
+
+/// A saved-chunk capture: "meta locate-saved SEED CX CZ STATUS" for seed 12345, then the two
+/// planned queries, each once, with exact answers. Answers (cx, cz, status, [(target, answer)]) or
+/// the first problem.
+priv fn parse_locate_saved(text: str) -> (i32, i32, u8, Vec<(str, Option<(i32, i32)>)>, str) {
+    let rows: Vec<(str, Option<(i32, i32)>)> = []
+    let lines = text.lines()
+    let .Some(meta) = meta_fields_checked(lines, 6) else { return (0, 0, 0, rows, "missing or short header") }
+    if meta.len() != 6 || meta[1] != "locate-saved" { return (0, 0, 0, rows, "bad header ${lines[0]}") }
+    if locate_int(meta[2]) != .Some(12345) { return (0, 0, 0, rows, "header seed ${meta[2]} is not 12345") }
+    let .Some(cx) = locate_int(meta[3]) else { return (0, 0, 0, rows, "bad chunk x") }
+    let .Some(cz) = locate_int(meta[4]) else { return (0, 0, 0, rows, "bad chunk z") }
+    if cx < -1875000 || cx > 1875000 || cz < -1875000 || cz > 1875000 { return (0, 0, 0, rows, "chunk out of range") }
+    let .Some(status) = world.status_of(meta[5]) else { return (0, 0, 0, rows, "unknown status ${meta[5]}") }
+    let seen: Vec<str> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line == "" { continue }
+        let f = fields(line)
+        if f.len() < 6 { return (0, 0, 0, rows, "line $i: too few fields") }
+        let key = "${f[0]} ${f[1]} ${f[2]} ${f[3]} ${f[4]}"
+        let planned = for q in LOCATE_SAVED_QUERIES { if q == key { break true } } else { false }
+        if !planned { return (0, 0, 0, rows, "line $i: $key is not a planned query") }
+        if seen.contains(key) { return (0, 0, 0, rows, "line $i: $key is answered twice") }
+        seen.push(key)
+        if f[5] == "none" {
+            if f.len() != 6 { return (0, 0, 0, rows, "line $i: a none line has ${f.len()} fields") }
+            rows.push((f[4].clone(), .None))
+        } else if f[5] == "found" && f.len() == 10 && f[8] == "~" {
+            let .Some(fx) = locate_xz(f[7]) else { return (0, 0, 0, rows, "line $i: bad x") }
+            let .Some(fz) = locate_xz(f[9]) else { return (0, 0, 0, rows, "line $i: bad z") }
+            if f[6] != "minecraft:village_plains" { return (0, 0, 0, rows, "line $i: found ${f[6]}") }
+            rows.push((f[4].clone(), .Some((fx, fz))))
+        } else {
+            return (0, 0, 0, rows, "line $i: bad answer")
+        }
+    }
+    if seen.len() != LOCATE_SAVED_QUERIES.len() { return (0, 0, 0, rows, "${seen.len()} of ${LOCATE_SAVED_QUERIES.len()} planned queries") }
+    (cx.to_i32(), cz.to_i32(), status, rows, "")
+}
+
+priv fn check_locate_saved() needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = vector_text("locate-saved-12345.txt") else { return }
+    let (cx, cz, status, rows, problem) = parse_locate_saved(text)
+    if problem != "" { let _ = dbg("locate-saved-12345.txt: $problem") }
+    assert problem == ""
+    // The evidence file kept with the capture must name the same chunk and status.
+    let .Some(evidence) = vector_text("locate-saved-12345-evidence.txt") else {
+        let _ = dbg("locate-saved-12345-evidence.txt is missing next to the capture")
+        assert false
+        return
+    }
+    let first = evidence.lines().get_cloned(0) ?? ""
+    assert first.starts_with("chunk $cx $cz status ${world.status_name(status)} ")
+    assert evidence.contains("starts:{}")
+    let refs = evidence_references(evidence)
+    if refs.is_none() { let _ = dbg("locate-saved-12345-evidence.txt: no readable References") }
+    assert refs.is_some()
+    let references = refs ?? nbt.Compound.new()
+    let _ = dbg("saved References of chunk $cx $cz: ${references.len()} entries")
+    for row in rows {
+        let (target, expected) = row
+        let list: Vec<str> = if target.starts_with("#") {
+            try { DataPack.vanilla().tag("worldgen/structure", target[1..target.len()].clone())? } catch { DataError { .. } => [] }
+        } else { [target.clone()] }
+        assert !list.is_empty()
+        let (got, error) = locate_with_saved(list, cx, cz, status, structures_tag_with(nbt.Compound.new(), references.clone()))
+        let _ = dbg("saved chunk $cx $cz without starts, $target: got $got, vanilla $expected")
+        assert error == ""
+        assert got == expected
+    }
+}
+
+test "locate structure matches vanilla with a saved chunk whose starts are empty" {
+    provide { std.sys.Host } { check_locate_saved() }
+}
+
+test "evidence References are read from the saved structures line" {
+    let refs = evidence_references("chunk 10 55 status minecraft:full\nstructures {References:{minecraft:village_plains:[L;236223201290L]},starts:{}}\n")
+    assert refs.is_some()
+    let c = refs ?? nbt.Compound.new()
+    assert c.len() == 1
+    match c.get("minecraft:village_plains") {
+        .Some(v) => match v {
+            .LongArray { value } => assert value == [236223201290],
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+    assert evidence_references("structures {References:{},starts:{}}").is_some()
+    assert evidence_references("structures {References:{a:[L;1x]},starts:{}}").is_none()
+    assert evidence_references("structures {starts:{}}").is_none()
+    assert evidence_references("structures {References:{minecraft:village_plains:[L;236223201290L},starts:{}}").is_none()
+    assert evidence_references("structures {References:{a:[L;1L],b:[L;2L},starts:{}}").is_none()
+    assert evidence_references("structures {References:{a:[L;1L],b:[L;2L]},starts:{}}").is_some()
+    assert evidence_references("no line").is_none()
+}
+
+test "saved-chunk locate captures that are malformed are refused" {
+    let good = "meta locate-saved 12345 10 55 minecraft:full\nstructure 0 64 0 #minecraft:village found minecraft:village_plains -144 ~ -832\nstructure 0 64 0 minecraft:village_plains found minecraft:village_plains -144 ~ -832\n"
+    let (cx, cz, status, rows, ok) = parse_locate_saved(good)
+    assert ok == ""
+    assert cx == 10 && cz == 55 && status == world.STATUS_FULL && rows.len() == 2
+    assert parse_locate_saved(good.replace("12345 10", "42 10")).4 != ""
+    assert parse_locate_saved(good.replace("minecraft:full", "minecraft:nonsense")).4 != ""
+    assert parse_locate_saved(good.replace(" ~ -832\nstructure 0 64 0 minecraft:village_plains", " ~ -832\nstructure 0 64 0 #minecraft:village")).4 != ""
+    assert parse_locate_saved(good.replace("-144 ~", "-144 64")).4 != ""
+    assert parse_locate_saved(good.replace("-144 ~", "-1x4 ~")).4 != ""
+    assert parse_locate_saved("meta locate-saved 12345 10 55 minecraft:full\nstructure 0 64 0 #minecraft:village none\n").4 != ""
+    assert parse_locate_saved("").4 != ""
+}

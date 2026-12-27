@@ -17,6 +17,10 @@ pub struct Listeners {
 pub struct PlayerAdvancements {
     /// Progress by advancement index; empty until started.
     pub progress: Map<u64, Vec<CriterionDone>> = Map.new()
+    /// The advancements in the order their progress started (a LinkedHashMap in vanilla).
+    pub order: Vec<u64> = []
+    /// The bucket count of each progress's criteria HashMap; the lists keep insertion order.
+    pub capacities: Map<u64, u64> = Map.new()
     pub visible: Set<u64> = Set.new()
     pub listeners: Map<str, Listeners> = Map.new()
     pub changed: Vec<u64> = []
@@ -29,20 +33,25 @@ pub fn new_player_advancements() -> PlayerAdvancements { PlayerAdvancements {} }
 
 priv fn criteria_of(a: Advancement) -> Vec<CriterionDone> {
     let out: Vec<CriterionDone> = []
-    let seen: Vec<str> = []
-    for g in a.requirements {
-        for n in g {
-            if !seen.contains(n) {
-                seen.push(n.clone())
-                out.push(CriterionDone { name: n.clone() })
-            }
-        }
-    }
+    for n in fastutil_set_order(a.requirements) { out.push(CriterionDone { name: n.clone() }) }
     out
 }
 
-priv fn PlayerAdvancements.start(mut pa: PlayerAdvancements, a: Advancements, i: u64) {
-    if !pa.progress.contains(i) { pa.progress.insert(i, criteria_of(a.all[i])) }
+/// PlayerAdvancements.getOrStartProgress.
+pub fn PlayerAdvancements.start(mut pa: PlayerAdvancements, a: Advancements, i: u64) {
+    if pa.progress.contains(i) { return }
+    let list = criteria_of(a.all[i])
+    pa.capacities.insert(i, java_map_capacity(list.len()))
+    pa.progress.insert(i, list)
+    pa.order.push(i)
+}
+
+/// The criteria of a progress in the iteration order of vanilla's HashMap, as indices.
+pub fn PlayerAdvancements.criteria_order(pa: PlayerAdvancements, i: u64) -> Vec<u64> {
+    let .Some(list) = pa.progress.get_view(i) else { return [] }
+    let hashes: Vec<i32> = []
+    for c in list { hashes.push(java_string_hash(c.name)) }
+    java_map_order_at(hashes, pa.capacities.get_cloned(i) ?? java_map_capacity(list.len()))
 }
 
 priv fn criterion_done(list: Vec<CriterionDone>, name: str) -> bool {
@@ -68,6 +77,13 @@ pub fn PlayerAdvancements.is_done(pa: PlayerAdvancements, a: Advancements, i: u6
 
 priv fn PlayerAdvancements.add_listener(mut pa: PlayerAdvancements, trigger: str, adv: u64, crit: str, adv_id: str) {
     let l = pa.listeners.remove(trigger) ?? Listeners {}
+    // The listeners are a HashSet: a key that is there already stays where it is.
+    for k in 0..l.keys.len() {
+        if l.order.alive[k] && l.keys[k].0 == adv && l.keys[k].1 == crit {
+            pa.listeners.insert(trigger.clone(), l)
+            return
+        }
+    }
     let h = (31u32.wrapping_mul(identifier_hash(adv_id).to_u32())).wrapping_add(java_string_hash(crit).to_u32()).to_i32()
     let _ = l.order.insert(h)
     l.keys.push((adv, crit.clone()))
@@ -145,18 +161,110 @@ pub fn Game.award(mut g: Game, mut p: PlayerState, i: u64, crit: str) -> bool {
         if !p.adv.changed.contains(i) { p.adv.changed.push(i) }
         if !was_done && p.adv.is_done(g.advancements, i) {
             g.grant_rewards(mut p, i)
+            if g.advancements.all[i].display is .Some(d) {
+                if d.announce_to_chat && g.rules.show_advancement_messages {
+                    let message = advancement_announcement(d, p.display_name())
+                    g.broadcast_system_message(message, false, p.id)
+                }
+            }
         }
     }
     if !was_done && p.adv.is_done(g.advancements, i) { p.adv.mark_visibility(g.advancements, i) }
     granted
 }
 
+/// AdvancementType.getChatColor.
+priv fn frame_color(frame: str) -> str { if frame == "challenge" { "dark_purple" } else { "green" } }
+
+/// A text component as a compound: a plain string is a text component without style.
+priv fn text_compound(t: nbt.Tag) -> nbt.Compound {
+    if t.as_str() is .Some(s) {
+        let c = nbt.Compound.new()
+        c.put_string("text", s)
+        return c
+    }
+    if t.as_compound() is .Some(c) { return c.to_owned() }
+    nbt.Compound.new()
+}
+
+/// Puts `items` after the siblings ("extra") of a text component, in codec key order.
+priv fn append_siblings(c: nbt.Compound, items: Vec<nbt.Tag>) -> nbt.Compound {
+    let extra: Vec<nbt.Tag> = []
+    if c.get_list("extra") is .Some(list) { for x in list { extra.push(x.clone()) } }
+    for x in items { extra.push(x.clone()) }
+    let out = c.clone()
+    out.put("extra", nbt.Tag.list(extra))
+    component.text_codec_order(out)
+}
+
+/// Advancement.decorateName: the title in square brackets in the frame colour, with the title
+/// and description as its hover text.
+pub fn advancement_chat_name(d: AdvDisplay) -> nbt.Tag {
+    let color = frame_color(d.frame)
+    let tooltip = text_compound(d.title)
+    // ComponentUtils.mergeStyles: a colour in the title wins.
+    if tooltip.get("color").is_none() { tooltip.put_string("color", color) }
+    tooltip = append_siblings(tooltip, [nbt.Tag.string("\n"), d.description.clone()])
+    let hover = nbt.Compound.new()
+    hover.put_string("action", "show_text")
+    hover.put("value", nbt.Tag.compound(tooltip))
+    let title = text_compound(d.title)
+    title.put("hover_event", nbt.Tag.compound(hover))
+    let out = nbt.Compound.new()
+    out.put_string("translate", "chat.square_brackets")
+    out.put("with", nbt.Tag.list([nbt.Tag.compound(component.text_codec_order(title))]))
+    out.put_string("color", color)
+    nbt.Tag.compound(out)
+}
+
+/// AdvancementType.createAnnouncement: "chat.type.advancement.<frame>" with the player's
+/// display name and the advancement's chat name.
+pub fn advancement_announcement(d: AdvDisplay, player_name: nbt.Tag) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put_string("translate", "chat.type.advancement.${d.frame}")
+    c.put("with", nbt.Tag.list([player_name.clone(), advancement_chat_name(d)]))
+    nbt.Tag.compound(c)
+}
+
+/// PlayerAdvancements.revoke.
+pub fn Game.revoke(mut g: Game, mut p: PlayerState, i: u64, crit: str) -> bool {
+    p.adv.start(g.advancements, i)
+    let was_done = p.adv.is_done(g.advancements, i)
+    let .Some(found) = p.adv.progress.remove(i) else { return false }
+    let list = found
+    let revoked = false
+    for k in 0..list.len() {
+        if list[k].name == crit && list[k].obtained.is_some() {
+            list[k].obtained = .None
+            revoked = true
+        }
+    }
+    p.adv.progress.insert(i, list)
+    if revoked {
+        p.adv.register(g.advancements, i)
+        if !p.adv.changed.contains(i) { p.adv.changed.push(i) }
+    }
+    if was_done && !p.adv.is_done(g.advancements, i) { p.adv.mark_visibility(g.advancements, i) }
+    revoked
+}
+
+/// The criteria of a started progress that are done (`done`) or not, in vanilla's HashMap order
+/// (AdvancementProgress.getCompletedCriteria and getRemainingCriteria).
+pub fn PlayerAdvancements.criteria_where(pa: PlayerAdvancements, i: u64, done: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(list) = pa.progress.get_view(i) else { return out }
+    for k in pa.criteria_order(i) {
+        if list[k].obtained.is_some() == done { out.push(list[k].name.clone()) }
+    }
+    out
+}
+
 /// AdvancementRewards.grant: experience, loot, recipes, function. Coagulate gap: loot and
 /// functions are not given yet.
 pub fn Game.grant_rewards(mut g: Game, mut p: PlayerState, i: u64) {
-    p.give_points(g.advancements.all[i].reward_experience)
+    g.give_experience_points(mut p, g.advancements.all[i].reward_experience)
     let recipes = g.advancements.all[i].reward_recipes.clone()
-    if !recipes.is_empty() { g.award_recipes(mut p, recipes) }
+    if !recipes.is_empty() { let _ = g.award_recipes(mut p, recipes) }
 }
 
 /// SimpleCriterionTrigger.trigger: the listeners of a trigger type, in HashMap order, that pass
@@ -237,10 +345,8 @@ pub fn Game.update_advancements_event(g: Game, p: PlayerState, reset: bool, adde
     for k in java_map_order(hashes) {
         let i = progress[k]
         let list = p.adv.progress.get_cloned(i) ?? []
-        let names: Vec<i32> = []
-        for c in list { names.push(java_string_hash(c.name)) }
         let crit: Vec<(str, Option<i64>)> = []
-        for ci in java_map_order(names) { crit.push((list[ci].name.clone(), list[ci].obtained)) }
+        for ci in p.adv.criteria_order(i) { crit.push((list[ci].name.clone(), list[ci].obtained)) }
         prog.push(AdvancementProgressEntry { id: g.advancements.all[i].id.clone(), criteria: crit })
     }
     .UpdateAdvancements { player: p.id, reset, added: entries, removed: gone, progress: prog, show }
@@ -318,6 +424,58 @@ pub fn Game.trigger_tick(mut g: Game, mut p: PlayerState) {
     g.trigger(mut p, "minecraft:tick") { cr => no_player_condition(cr.conditions) }
 }
 
+/// PlayerTrigger LOCATION (ServerPlayer.doTick every 20 ticks). `locations` are the world facts
+/// at the blocks that the player's location predicates read.
+pub fn Game.trigger_location(mut g: Game, mut p: PlayerState, locations: Vec<loot.LocationInfo>) {
+    if !p.adv.listeners.contains("minecraft:location") { return }
+    let ctx = g.player_context(p)
+    ctx.locations = locations.clone()
+    let schemas = g.items
+    g.trigger(mut p, "minecraft:location") { cr => player_condition_matches(schemas, cr.conditions, ctx) }
+}
+
+priv fn player_condition_matches(s: component.Schemas, cond: nbt.Tag, ctx: loot.Context) -> bool {
+    let .Some(c) = cond.as_compound() else { return true }
+    let .Some(player) = c.get("player") else { return true }
+    let local = ctx.clone()
+    loot.condition(s, player.to_owned(), mut local)
+}
+
+/// EffectsChangedTrigger: `source` is the entity that gave the effect.
+pub fn Game.trigger_effects_changed(mut g: Game, mut p: PlayerState, source: Option<u64>) {
+    if !p.adv.listeners.contains("minecraft:effects_changed") { return }
+    let ctx = g.player_context(p)
+    let effects = p.effects.clone()
+    let schemas = g.items
+    let has_source = source.is_some()
+    g.trigger(mut p, "minecraft:effects_changed") { cr => player_condition_matches(schemas, cr.conditions, ctx) && effects_changed_matches(cr.conditions, effects, has_source) }
+}
+
+priv fn effects_changed_matches(cond: nbt.Tag, effects: [Effect], has_source: bool) -> bool {
+    let .Some(c) = cond.as_compound() else { return true }
+    if c.get_compound("effects") is .Some(wanted) {
+        for w in wanted.entries() {
+            let id = component.full_id(w.key)
+            let found = loop (k: u64 = 0) {
+                if k >= effects.len() { break Option<Effect>.None }
+                if effects[k].id == id { break .Some(effects[k].clone()) }
+                continue(k + 1)
+            }
+            let .Some(e) = found else { return false }
+            let .Some(pred) = w.value.as_compound() else { continue }
+            if !in_bounds(pred.get("amplifier"), e.amplifier.to_i64()) || !in_bounds(pred.get("duration"), e.duration.to_i64()) { return false }
+            if pred.get_i64("ambient") is .Some(v) { if (v != 0) != e.ambient { return false } }
+            if pred.get_i64("visible") is .Some(v) { if (v != 0) != e.show_particles { return false } }
+        }
+    }
+    if c.contains("source") {
+        if !has_source { return false }
+        // Coagulate gap: the entity predicate of the source is not evaluated yet.
+        return false
+    }
+    true
+}
+
 priv fn no_player_condition(t: nbt.Tag) -> bool {
     let .Some(c) = t.as_compound() else { return true }
     !c.contains("player")
@@ -326,22 +484,42 @@ priv fn no_player_condition(t: nbt.Tag) -> bool {
 // ---- Recipe book ----
 
 /// ServerRecipeBook.addRecipes: new, not special recipes; one Recipe Book Add for all of them.
-pub fn Game.award_recipes(mut g: Game, mut p: PlayerState, recipes: [str]) {
+/// The number of recipe displays added.
+pub fn Game.award_recipes(mut g: Game, mut p: PlayerState, recipes: [str]) -> i32 {
     let entries: Vec<(u32, u8)> = []
     for r in recipes {
         if p.known_recipes.contains(r) { continue }
         let special = g.recipe_is_special(r)
         if special { continue }
-        let _ = p.known_recipes.insert(r.clone())
-        let _ = p.recipe_highlights.insert(r.clone())
+        p.known_recipes.push(r.clone())
+        if !p.recipe_highlights.contains(r) { p.recipe_highlights.push(r.clone()) }
         let notify = g.recipe_shows_notification(r)
         // Flags: 1 notification, 2 highlight.
         for d in vanilla.recipe.recipe_displays(r) { entries.push((d, if notify { 3 } else { 2 })) }
         g.trigger_recipe_unlocked(mut p, r)
     }
+    let count = entries.len().to_i32()
     if !entries.is_empty() {
         g.emit(.RecipeBookAdd { player: p.id, entries, replace: false })
     }
+    count
+}
+
+/// ServerRecipeBook.removeRecipes: known recipes leave the book and its highlights; one Recipe
+/// Book Remove for all of them. The number of recipe displays removed.
+pub fn Game.reset_recipes(mut g: Game, mut p: PlayerState, recipes: [str]) -> i32 {
+    let displays: Vec<u32> = []
+    for r in recipes {
+        if !p.known_recipes.contains(r) { continue }
+        p.known_recipes.retain { k => k != r }
+        p.recipe_highlights.retain { k => k != r }
+        for d in vanilla.recipe.recipe_displays(r) { displays.push(d) }
+    }
+    let count = displays.len().to_i32()
+    if !displays.is_empty() {
+        g.emit(.RecipeBookRemove { player: p.id, displays })
+    }
+    count
 }
 
 pub fn Game.recipe_is_special(g: Game, id: str) -> bool {

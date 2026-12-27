@@ -1,0 +1,256 @@
+// Slot source writes: SlotCollection.replaceSlotItems and modifySlots with vanilla's slot
+// selectors, for `item replace`, `item fill`, `item override` and `item modify`.
+namespace loot
+
+/// One wrapper of a SlotSelector: FilteringSelector or LimitingSelector.
+priv enum Layer {
+    Filter(nbt.Tag)
+    Limit { limit: i32, seen: i32 }
+}
+
+/// A SlotSelector chain: its wrappers (the last one is the outermost) on ANY_SLOT, or on a
+/// TrackingSlotSelector when `tracking` is set.
+priv struct Selector {
+    layers: Vec<Layer> = []
+    tracking: bool = false
+    selected: i32 = 0
+}
+
+/// What to do with each selected slot (the consumer of modifySlots).
+priv enum Op {
+    /// CountingModifier: the modifier on a copy of the stack, then SlotAccess.set.
+    Modify
+    /// FlatMapped.replaceSlotItems: replace the items inside the component of the stack.
+    ReplaceIn { kind: u32, sel: u64 }
+    /// FlatMapped.modifySlots: run `op` on the items inside the component of the stack.
+    ModifyIn { kind: u32, sel: u64, op: Op }
+}
+
+priv struct Walk {
+    items: ItemProvider
+    sels: Vec<Selector>
+    modifier: nbt.Tag
+    mctx: Context
+    changed: i32 = 0
+}
+
+/// ItemCommands.setItems for one target: SlotCollection.replaceSlotItems with the items and a
+/// TrackingSlotSelector. The caller restarts the items for each target, as vanilla does.
+pub fn replace_slots<H: SlotHost>(sch: component.Schemas, source: nbt.Tag, mut items: ItemProvider, ctx: Context, mut host: H) -> SlotChanges fails { SlotSourceError } {
+    check_slot_source(source)?
+    let c = collect(source, ctx, host)
+    let w = Walk { items: items.clone(), sels: [Selector { tracking: true }], modifier: nbt.Tag.compound(nbt.Compound.new()), mctx: Context {} }
+    let n = replace_in(sch, c, mut w, 0, mut host)
+    items.position = w.items.position
+    items.fallback = w.items.fallback
+    SlotChanges { selected: w.sels[0].selected, changed: n }
+}
+
+/// ItemCommands.modifyItems for one target: SlotCollection.modifySlots with a CountingModifier
+/// and a TrackingSlotSelector. `modifier` is the item modifier; `modifier_ctx` is its
+/// COMMAND_MODIFIER context (origin and this_entity).
+pub fn modify_slots<H: SlotHost>(sch: component.Schemas, source: nbt.Tag, modifier: nbt.Tag, ctx: Context, mut modifier_ctx: Context, mut host: H) -> SlotChanges fails { SlotSourceError } {
+    check_slot_source(source)?
+    let c = collect(source, ctx, host)
+    let w = Walk { items: ItemProvider.replace([]), sels: [Selector { tracking: true }], modifier: modifier.clone(), mctx: modifier_ctx.clone() }
+    modify_in(sch, c, mut w, 0, .Modify, mut host)
+    modifier_ctx.random = w.mctx.random
+    SlotChanges { selected: w.sels[0].selected, changed: w.changed }
+}
+
+/// SlotSelector.trySelectSlot of the chain `sel`, from the outermost wrapper in.
+priv fn Walk.select(mut w: Walk, sch: component.Schemas, sel: u64, st: component.Stack) -> bool {
+    let i = w.sels[sel].layers.len()
+    while i > 0 {
+        i -= 1
+        let layer = w.sels[sel].layers[i].clone()
+        match layer {
+            .Filter(f) => if !item_predicate(sch, f, st) { return false },
+            .Limit { limit, seen } => {
+                if seen >= limit { return false }
+                w.sels[sel].layers[i] = .Limit { limit, seen: seen + 1 }
+            },
+        }
+    }
+    if w.sels[sel].tracking { w.sels[sel].selected += 1 }
+    true
+}
+
+priv fn Walk.wrap(mut w: Walk, sel: u64, move layer: Layer) { w.sels[sel].layers.push(layer) }
+
+priv fn Walk.unwrap(mut w: Walk, sel: u64) {
+    let n = w.sels[sel].layers.len()
+    if n > 0 { w.sels[sel].layers.truncate(n - 1) }
+}
+
+/// A new ANY_SLOT chain, for the parent slots of a FlatMapped collection.
+priv fn Walk.fresh(mut w: Walk) -> u64 {
+    w.sels.push(Selector {})
+    w.sels.len() - 1
+}
+
+priv fn Walk.drop_fresh(mut w: Walk) {
+    let n = w.sels.len()
+    if n > 1 { w.sels.truncate(n - 1) }
+}
+
+/// ItemCommands.applyModifier: the modifier, then ItemStack.limitSize(getMaxStackSize).
+priv fn Walk.apply(mut w: Walk, sch: component.Schemas, move st: component.Stack) -> component.Stack {
+    let f = w.modifier.clone()
+    let out = apply_modifier(sch, f, st, mut w.mctx)
+    let max = item.max_stack_size(sch, out)
+    if !out.is_empty() && out.count > max { return out.with_count(max) }
+    out
+}
+
+/// SlotCollection.replaceSlotItems.
+priv fn replace_in<H: SlotHost>(sch: component.Schemas, c: Collected, mut w: Walk, sel: u64, mut host: H) -> i32 {
+    match c {
+        .Empty => 0,
+        .Slots(list) => {
+            let n: i32 = 0
+            for (o, s) in list {
+                if !w.items.has_next() { break }
+                let current = host.slot_get(o, s) ?? component.Stack.empty()
+                if w.select(sch, sel, current) {
+                    let next = w.items.next()
+                    if host.slot_set(o, s, next) { n += 1 }
+                }
+            }
+            n
+        },
+        .Concat(terms) => {
+            let n: i32 = 0
+            for t in terms { n += replace_in(sch, t, mut w, sel, mut host) }
+            n
+        },
+        .Filtered { inner, filter } => {
+            w.wrap(sel, .Filter(filter.clone()))
+            let n = replace_in(sch, inner, mut w, sel, mut host)
+            w.unwrap(sel)
+            n
+        },
+        .Limited { inner, limit } => {
+            w.wrap(sel, .Limit { limit, seen: 0 })
+            let n = replace_in(sch, inner, mut w, sel, mut host)
+            w.unwrap(sel)
+            n
+        },
+        .Contents { inner, kind, .. } => {
+            let before = w.changed
+            let parents = w.fresh()
+            modify_in(sch, inner, mut w, parents, .ReplaceIn { kind, sel }, mut host)
+            w.drop_fresh()
+            w.changed - before
+        },
+    }
+}
+
+/// SlotCollection.modifySlots.
+priv fn modify_in<H: SlotHost>(sch: component.Schemas, c: Collected, mut w: Walk, sel: u64, op: Op, mut host: H) {
+    match c {
+        .Empty => {},
+        .Slots(list) => {
+            for (o, s) in list {
+                let current = host.slot_get(o, s) ?? component.Stack.empty()
+                if w.select(sch, sel, current) { accept_host(sch, mut w, op, o, s, mut host) }
+            }
+        },
+        .Concat(terms) => {
+            for t in terms { modify_in(sch, t, mut w, sel, op, mut host) }
+        },
+        .Filtered { inner, filter } => {
+            w.wrap(sel, .Filter(filter.clone()))
+            modify_in(sch, inner, mut w, sel, op, mut host)
+            w.unwrap(sel)
+        },
+        .Limited { inner, limit } => {
+            w.wrap(sel, .Limit { limit, seen: 0 })
+            modify_in(sch, inner, mut w, sel, op, mut host)
+            w.unwrap(sel)
+        },
+        .Contents { inner, kind, .. } => {
+            let parents = w.fresh()
+            modify_in(sch, inner, mut w, parents, .ModifyIn { kind, sel, op: op.clone() }, mut host)
+            w.drop_fresh()
+        },
+    }
+}
+
+/// The consumer on a slot of the host.
+priv fn accept_host<H: SlotHost>(sch: component.Schemas, mut w: Walk, op: Op, o: SlotOwner, s: i32, mut host: H) {
+    let current = host.slot_get(o, s) ?? component.Stack.empty()
+    if op is .Modify {
+        let next = w.apply(sch, current)
+        if host.slot_set(o, s, next) { w.changed += 1 }
+        return
+    }
+    let next = w.inside(sch, current, op)
+    // Coagulate gap: vanilla changes its shared ItemStack.EMPTY for an empty parent slot.
+    if !current.is_empty() { host.slot_put(o, s, next) }
+}
+
+/// ContainerComponentManipulator.ComponentSlotCollection: `op` on the component of a stack;
+/// gives the stack with the changed component.
+priv fn Walk.inside(mut w: Walk, sch: component.Schemas, st: component.Stack, op: Op) -> component.Stack {
+    let m = match op {
+        .Modify => return st.clone(),
+        .ReplaceIn { kind, sel } => {
+            let m = mutable_of(sch, st, kind)
+            let n = w.replace_mutable(sch, mut m, sel)
+            w.changed += n
+            m
+        },
+        .ModifyIn { kind, sel, op: inner } => {
+            let m = mutable_of(sch, st, kind)
+            w.modify_mutable(sch, mut m, sel, inner)
+            m
+        },
+    }
+    if st.is_empty() { return st.clone() }
+    let out = st.clone()
+    let kind = m.kind
+    let value = mutable_tag(mut m, sch)
+    sch.set(mut out, kind, value)
+    out
+}
+
+/// SimpleMutableContainer.replaceSlotItems, then GrowableMutableContainer's new slots.
+priv fn Walk.replace_mutable(mut w: Walk, sch: component.Schemas, mut m: Mutable, sel: u64) -> i32 {
+    if is_bundle(m) { bundle_merge(mut m, sch) }
+    let n: i32 = 0
+    let i: u64 = 0
+    while i < m.items.len() && w.items.has_next() {
+        let current = m.items[i].clone()
+        if w.select(sch, sel, current) {
+            let next = w.items.next()
+            if mutable_set(mut m, sch, i, next) { n += 1 }
+        }
+        i += 1
+    }
+    while w.items.has_next() && mutable_can_insert(m) && w.select(sch, sel, component.Stack.empty()) && mutable_add(mut m, sch, mut w.items) {
+        n += 1
+    }
+    n
+}
+
+/// SimpleMutableContainer.modifySlots. Its SlotAccess.set always answers true, also when a
+/// bundle refuses the stack.
+priv fn Walk.modify_mutable(mut w: Walk, sch: component.Schemas, mut m: Mutable, sel: u64, op: Op) {
+    if is_bundle(m) { bundle_merge(mut m, sch) }
+    let i: u64 = 0
+    while i < m.items.len() {
+        let current = m.items[i].clone()
+        if w.select(sch, sel, current) {
+            if op is .Modify {
+                let next = w.apply(sch, current)
+                let _ = mutable_set(mut m, sch, i, next)
+                w.changed += 1
+            } else {
+                let next = w.inside(sch, current, op)
+                m.items[i] = next
+            }
+        }
+        i += 1
+    }
+}

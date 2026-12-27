@@ -37,3 +37,7 @@ These are verified through pkg/entity's golden tests (physics traces against van
 ## Java number text
 
 `java_number.blood`: `java_double(v)` and `java_float(v)` give Java's `Double.toString` and `Float.toString` (shortest digits, plain form for 1e-3 <= |v| < 1e7, else `d.dddE<exp>`). `java_fixed(v, digits)` gives `String.format("%.<digits>f", v)`. Vanilla uses these forms in messages, SNBT and codec error texts.
+
+## Java UTF-8 decoding
+
+`java_utf8.blood`: `java_utf8(bytes)` decodes UTF-8 as vanilla's Netty strings do: malformed input becomes U+FFFD by the rules at the top of the file. The tests check it against Netty 4.2.19 on Java 25.

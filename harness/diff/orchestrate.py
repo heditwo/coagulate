@@ -6,6 +6,7 @@ Runs on the host; uses docker compose in harness/. Standard library only.
 
 import argparse
 import datetime
+import fcntl
 import glob
 import json
 import os
@@ -41,6 +42,34 @@ def compose(*args, check=True, capture=False, env=None, stdin=None):
 def project_name(env) -> str:
     out = compose("config", "--format", "json", capture=True, env=env).stdout
     return json.loads(out)["name"]
+
+
+def lock_folder() -> str:
+    # Machine-local and not synced between machines: flock only protects processes on one machine.
+    return os.environ.get("COAGULATE_LOCK_DIR") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "coagulate", "locks")
+
+
+def lock_project(project: str):
+    """Takes the lock of one Compose project for the whole run, or returns None when another process has
+    it. Every reset (rm, volume rm, --force-recreate) happens under this lock, so two runs can never reset
+    each other's servers. The kernel releases it when the process ends, also after a crash."""
+    os.makedirs(lock_folder(), exist_ok=True)
+    handle = open(os.path.join(lock_folder(), f"compose-{project}.lock"), "a+")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.seek(0)
+        owner = handle.read().strip()
+        handle.close()
+        print(f"orchestrate: Compose project {project} is in use by another run ({owner or 'unknown'})",
+              file=sys.stderr)
+        return None
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"pid {os.getpid()} since {datetime.datetime.now(datetime.timezone.utc).isoformat()}\n")
+    handle.flush()
+    return handle
 
 
 def fresh_server(server: str, env) -> None:
@@ -99,15 +128,24 @@ def collect_traces(out: str, server: str, result: dict, label: str, started: flo
     deadline = time.time() + TRACE_WAIT
     while ports and time.time() < deadline:
         for path in glob.glob(os.path.join(folder, "*.jsonl")):
-            with open(path) as handle:
-                lines = handle.readlines()
+            try:
+                with open(path) as handle:
+                    lines = handle.readlines()
+            except FileNotFoundError:
+                # The proxy removes the file of a connection without frames (a status probe) after its
+                # end line, so a file that the glob saw can be gone now.
+                continue
             if not lines:
                 continue
             header = json.loads(lines[0])
             port = header.get("peer", "").rsplit(":", 1)[-1]
             begun = datetime.datetime.fromisoformat(header.get("started", "1970-01-01T00:00:00+00:00")).timestamp()
             if port in ports and begun >= started and lines[-1].startswith('{"type":"end"'):
-                shutil.move(path, os.path.join(target, f"{ports.pop(port)}.jsonl"))
+                try:
+                    shutil.move(path, os.path.join(target, f"{ports[port]}.jsonl"))
+                except FileNotFoundError:
+                    continue
+                ports.pop(port)
         if ports:
             time.sleep(0.2)
     for name in ports.values():
@@ -115,7 +153,10 @@ def collect_traces(out: str, server: str, result: dict, label: str, started: flo
     unmatched = os.path.join(out, "proxy-traces", "unmatched")
     for path in glob.glob(os.path.join(folder, "*.jsonl")):
         os.makedirs(unmatched, exist_ok=True)
-        shutil.move(path, os.path.join(unmatched, f"{label}-{os.path.basename(path)}"))
+        try:
+            shutil.move(path, os.path.join(unmatched, f"{label}-{os.path.basename(path)}"))
+        except FileNotFoundError:
+            pass
 
 
 def run(args) -> int:
@@ -125,8 +166,18 @@ def run(args) -> int:
     if problem:
         print(f"orchestrate: {problem}", file=sys.stderr)
         return 2
-    os.makedirs(out, exist_ok=True)
     env = dict(os.environ, COAGULATE_DIFF_OUT=out, HOST_UID=str(os.getuid()), HOST_GID=str(os.getgid()))
+    lock = lock_project(project_name(env))
+    if lock is None:
+        return 3
+    try:
+        return run_locked(args, out, env)
+    finally:
+        lock.close()
+
+
+def run_locked(args, out: str, env: dict) -> int:
+    os.makedirs(out, exist_ok=True)
     scenarios = []
     for item in args.scenarios or [os.path.join(HARNESS, "scenarios")]:
         scenarios += sorted(glob.glob(os.path.join(item, "*.json"))) if os.path.isdir(item) else [item]

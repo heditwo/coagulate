@@ -1,0 +1,247 @@
+// Player statistics: ServerStatsCounter, the file players/stats/<uuid>.json and Award Statistics.
+// Vanilla keeps the values in a fastutil Object2IntOpenHashMap and the changed statistics in a
+// HashSet. Both orders show in the file and in the packet, so both tables are kept here.
+namespace gameplay
+
+/// A statistic: its type (such as `minecraft:custom`) and its entry in the type's registry.
+pub struct Stat {
+    pub kind: str
+    pub key: str
+}
+
+pub fn Stat.custom(key: str) -> Stat { Stat { kind: "minecraft:custom", key: component.full_id(key) } }
+pub fn Stat.of(kind: str, key: str) -> Stat { Stat { kind: component.full_id(kind), key: component.full_id(key) } }
+
+/// Stat.buildName: the criterion name of the statistic, such as `minecraft.custom:minecraft.jump`.
+pub fn Stat.name(s: Stat) -> str { "${s.kind.replace(":", ".")}:${s.key.replace(":", ".")}" }
+
+/// The registry of the values of a stat type (Stats.makeRegistryStatType).
+pub fn stat_registry(kind: str) -> Option<vanilla.Registry> {
+    if kind == "minecraft:mined" { return .Some(vanilla.Registry.BLOCK) }
+    if kind == "minecraft:killed" || kind == "minecraft:killed_by" { return .Some(vanilla.Registry.ENTITY_TYPE) }
+    if kind == "minecraft:custom" { return .Some(vanilla.Registry.CUSTOM_STAT) }
+    for k in ["minecraft:crafted", "minecraft:used", "minecraft:broken", "minecraft:picked_up", "minecraft:dropped"] {
+        if kind == k { return .Some(vanilla.Registry.ITEM) }
+    }
+    .None
+}
+
+/// The network ids of Stat.STREAM_CODEC: the stat type and the entry in the type's registry.
+pub fn Stat.ids(s: Stat) -> Option<(u32, u32)> {
+    let reg = stat_registry(s.kind)?
+    .Some((vanilla.Registry.STAT_TYPE.entry_id(s.kind)?, reg.entry_id(s.key)?))
+}
+
+pub struct StatsCounter {
+    /// The Object2IntOpenHashMap: `stats` and `values` follow the indexes of its keys.
+    pub table: FastutilTable = FastutilTable {}
+    pub stats: Vec<Stat> = []
+    pub values: Vec<i32> = []
+    /// The dirty HashSet. Its table keeps its size when sendStats clears it.
+    pub dirty: JavaKeyOrder = JavaKeyOrder {}
+    /// The key index of each slot of `dirty`.
+    pub dirty_keys: Vec<u64> = []
+}
+
+pub fn StatsCounter.value(c: StatsCounter, s: Stat) -> i32 {
+    if c.table.find(s.name()) is .Some(k) { c.values[k] } else { 0 }
+}
+
+/// ServerStatsCounter.setValue.
+pub fn StatsCounter.set(mut c: StatsCounter, s: Stat, v: i32) {
+    let k = c.table.add(s.name())
+    if k == c.values.len() {
+        c.stats.push(s.clone())
+        c.values.push(v)
+    } else {
+        c.values[k] = v
+    }
+    c.mark_dirty(k)
+}
+
+/// StatsCounter.increment: the sum is a long, capped at Integer.MAX_VALUE, then cast to int.
+pub fn StatsCounter.increment(mut c: StatsCounter, s: Stat, count: i32) {
+    let sum = std.num.min(c.value(s).to_i64() + count.to_i64(), 2147483647)
+    c.set(s, java_l2i(sum))
+}
+
+priv fn java_l2i(v: i64) -> i32 {
+    let low = ((v % 4294967296) + 4294967296) % 4294967296
+    if low >= 2147483648 { (low - 4294967296).to_i32() } else { low.to_i32() }
+}
+
+priv fn StatsCounter.mark_dirty(mut c: StatsCounter, k: u64) {
+    if c.dirty_keys.contains(k) { return }
+    let _ = c.dirty.insert(java_string_hash(c.table.keys[k]))
+    c.dirty_keys.push(k)
+}
+
+/// markAllDirty, as PlayerList.placeNewPlayer calls it at the join.
+pub fn StatsCounter.mark_all_dirty(mut c: StatsCounter) {
+    for k in c.table.order() { c.mark_dirty(k) }
+}
+
+/// sendStats: the changed statistics in the order of the packet's Object2IntOpenHashMap, then
+/// the dirty set is cleared.
+pub fn StatsCounter.take_dirty(mut c: StatsCounter) -> Vec<(Stat, i32)> {
+    let to_send = FastutilTable {}
+    let picked: Vec<u64> = []
+    for slot in c.dirty.order() {
+        let k = c.dirty_keys[slot]
+        let _ = to_send.add(c.table.keys[k])
+        picked.push(k)
+    }
+    let out: Vec<(Stat, i32)> = []
+    for i in to_send.order() { out.push((c.stats[picked[i]].clone(), c.values[picked[i]])) }
+    c.dirty = JavaKeyOrder { capacity: c.dirty.capacity }
+    c.dirty_keys = []
+    out
+}
+
+/// ServerStatsCounter.toJson as Gson writes it. Coagulate writes the stat types in registry order:
+/// vanilla groups them in a HashMap keyed by the StatType objects, whose identity hashes (and so
+/// the order) change from run to run. Inside a type the order is vanilla's: a HashMap filled from
+/// a stream of the counter's entries, whose fastutil spliterator goes from the start of the table
+/// (the iterator goes from the end).
+pub fn StatsCounter.to_json(c: StatsCounter) -> str {
+    let order = c.table.order()
+    order.reverse()
+    let body = ""
+    let sep = "\n"
+    for t in 0..vanilla.Registry.STAT_TYPE.len() {
+        let kind = vanilla.Registry.STAT_TYPE.entry_name(t) ?? ""
+        let keys: Vec<u64> = []
+        let hashes: Vec<i32> = []
+        for k in order {
+            if c.stats[k].kind == kind {
+                keys.push(k)
+                hashes.push(java_string_hash(c.table.keys[k]))
+            }
+        }
+        if keys.is_empty() { continue }
+        body.push("${sep}    ${gson_string(kind)}: {")
+        let inner = "\n"
+        for i in java_map_order(hashes) {
+            let k = keys[i]
+            body.push("${inner}      ${gson_string(c.stats[k].key)}: ${c.values[k]}")
+            inner = ",\n"
+        }
+        body.push("\n    }")
+        sep = ",\n"
+    }
+    let stats = if body.is_empty() { "{}" } else { "{${body}\n  }" }
+    "{\n  \"stats\": ${stats},\n  \"DataVersion\": ${vanilla.DATA_VERSION}\n}"
+}
+
+/// ServerStatsCounter.parse of a stats file (empty text when there is none). Text that is not
+/// JSON gives no statistics. Unknown types, unknown entries and values that are not numbers are
+/// left out, as the codec's partial result keeps the others.
+pub fn stats_from_json(text: str) -> StatsCounter {
+    let c = StatsCounter {}
+    if text.is_empty() { return c }
+    let .Some(tag) = (try component.parse_json_tag(text)).ok() else { return c }
+    let .Some(root) = tag.as_compound() else { return c }
+    let .Some(stats) = root.get("stats") else { return c }
+    let .Some(groups) = stats.as_compound() else { return c }
+    // The codec's xmap fills a HashMap with one putAll per type, in file order.
+    let m = JavaKeyOrder { capacity: 0 }
+    let loaded: Vec<(Stat, i32)> = []
+    for g in groups.entries() {
+        let .Some(kind) = (try core.Identifier.parse(g.key)).ok() else { continue }
+        let .Some(reg) = stat_registry(kind.text()) else { continue }
+        let .Some(entries) = g.value.as_compound() else { continue }
+        let group: Vec<(Stat, i32)> = []
+        for e in entries.entries() {
+            let .Some(key) = (try core.Identifier.parse(e.key)).ok() else { continue }
+            if reg.entry_id(key.text()).is_none() { continue }
+            let .Some(v) = stat_int(e.value) else { continue }
+            group.push((Stat { kind: kind.text(), key: key.text() }, v))
+        }
+        if group.is_empty() { continue }
+        if m.capacity == 0 {
+            m.capacity = java_copy_capacity(group.len())
+        } else {
+            while group.len() > m.capacity * 3 / 4 { m.capacity *= 2 }
+        }
+        for entry in group {
+            let _ = m.insert(java_string_hash(entry.0.name()))
+            loaded.push(entry.clone())
+        }
+    }
+    c.table.reserve(loaded.len())
+    for i in m.order() {
+        let (s, v) = loaded[i].clone()
+        let _ = c.table.add(s.name())
+        c.stats.push(s)
+        c.values.push(v)
+    }
+    c
+}
+
+/// Number.intValue of a JSON number (a boolean is 1 or 0, as JsonOps reads it).
+priv fn stat_int(t: nbt.Tag) -> Option<i32> {
+    match t {
+        .Int { value } => .Some(value),
+        .Long { value } => .Some(java_l2i(value)),
+        .Double { value } => .Some(java_l2i(core.java_d2l(value))),
+        .Byte { value } => .Some(value.to_i32()),
+        _ => .None,
+    }
+}
+
+/// ServerPlayer.awardStat: adds to the statistic and to the scores of the objectives that have
+/// it as criterion.
+pub fn Game.award_stat(mut g: Game, mut p: PlayerState, s: Stat, count: i32) {
+    p.stats.increment(s, count)
+    g.emit(.StatScore { player: p.id, criterion: s.name(), add: .Some(count) })
+}
+
+/// ServerPlayer.resetStat: the statistic and the scores of its objectives go to 0 or are reset.
+pub fn Game.reset_stat(mut g: Game, mut p: PlayerState, s: Stat) {
+    p.stats.set(s, 0)
+    g.emit(.StatScore { player: p.id, criterion: s.name(), add: .None })
+}
+
+/// awardStat for code outside pkg/gameplay (entities, blocks): `player` is the entity id.
+pub fn Game.award_player_stat(mut g: Game, player: u64, s: Stat, count: i32) {
+    let .Some(found) = g.take_player(player) else { return }
+    let p = found
+    g.award_stat(mut p, s, count)
+    g.put_player(p)
+}
+
+/// The client command REQUEST_STATS: Award Statistics with the changed statistics.
+pub fn Game.request_stats(mut g: Game, player: u64) {
+    let .Some(found) = g.take_player(player) else { return }
+    let p = found
+    let out: Vec<(u32, u32, i32)> = []
+    for (s, v) in p.stats.take_dirty() {
+        if s.ids() is .Some((t, k)) { out.push((t, k, v)) }
+    }
+    g.emit(.AwardStats { player: p.id, stats: out })
+    g.put_player(p)
+}
+
+/// The join: the ServerPlayer constructor loads the stats file (empty text when there is none),
+/// then PlayerList.placeNewPlayer marks every statistic as changed.
+pub fn Game.load_stats_json(mut g: Game, player: u64, text: str) {
+    let .Some(found) = g.take_player(player) else { return }
+    let p = found
+    p.stats = stats_from_json(text)
+    p.stats.mark_all_dirty()
+    g.put_player(p)
+}
+
+/// The text of the player's stats file.
+pub fn Game.stats_json(g: Game, player: u64) -> str {
+    if g.players.get_view(player) is .Some(p) { p.stats.to_json() } else { "" }
+}
+
+/// ServerPlayer.doTick after the food tick: the time statistics.
+pub fn Game.award_tick_stats(mut g: Game, mut p: PlayerState) {
+    g.award_stat(mut p, Stat.custom("play_time"), 1)
+    g.award_stat(mut p, Stat.custom("total_world_time"), 1)
+    if !p.is_dead() { g.award_stat(mut p, Stat.custom("time_since_death"), 1) }
+    if p.crouching { g.award_stat(mut p, Stat.custom("sneak_time"), 1) }
+    g.award_stat(mut p, Stat.custom("time_since_rest"), 1)
+}

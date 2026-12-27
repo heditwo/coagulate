@@ -1,0 +1,153 @@
+namespace chat
+
+@derive(Copy, Eq, Show)
+enum Disconnect { ExpiredKey, InvalidSignature }
+
+fn Disconnect.key(e: Disconnect) -> str {
+    match e {
+        .ExpiredKey => "multiplayer.disconnect.expired_public_key",
+        .InvalidSignature => "multiplayer.disconnect.invalid_public_key_signature",
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum CommandError { Mismatch, Decode(DecodeError) }
+
+fn CommandError.key(e: CommandError) -> str {
+    match e {
+        .Mismatch => "chat.disabled.invalid_command_signature",
+        .Decode(error) => error.key(),
+    }
+}
+
+pub struct State {
+    pub mode: Visibility = .Enabled
+    priv messages: u64 = 0
+    priv commands: u64 = 0
+    priv verified: Option<VerifiedChatSession>,
+    priv chain: MessageChain,
+    priv unknown_argument: bool,
+    priv validator: LastSeenValidator,
+    priv cache: SignatureCache,
+    priv next_index: i32,
+}
+
+pub fn State.new() -> State {
+    State {
+        verified: .None,
+        chain: MessageChain.new(core.Uuid.nil(), core.Uuid.nil()),
+        unknown_argument: false,
+        validator: LastSeenValidator.new(),
+        cache: SignatureCache.new(),
+        next_index: 0,
+    }
+}
+
+pub fn State.with_mode(mode: Visibility) -> State {
+    let state = State.new()
+    state.mode = mode
+    state
+}
+
+pub fn State.tick(mut state: State) {
+    if state.messages > 0 { state.messages -= 1 }
+    if state.commands > 0 { state.commands -= 1 }
+}
+
+fn State.exceeded(mut state: State, command: bool, seconds: i32) -> bool {
+    let count = if command { state.commands } else { state.messages }
+    let charged = std.num.min(count, 4294967295) + 20
+    if command { state.commands = charged } else { state.messages = charged }
+    seconds > 0 && charged >= seconds.to_u64() * 20
+}
+
+pub fn State.session(s: State) -> Option<SessionUpdate> {
+    let .Some(key) = s.verified else { return .None }
+    .Some(SessionUpdate {
+        session_id: key.session_id,
+        expires_at: key.expires_at_ms,
+        public_key: key.key_der.clone(),
+        key_signature: key.key_signature.clone(),
+    })
+}
+
+fn State.update(mut s: State, sender: core.Uuid, packet: SessionUpdate, keys: [crypto.RsaPublicKey]) -> bool fails { Disconnect } {
+    if s.verified is .Some(old) {
+        if packet.expires_at < old.expires_at_ms { fail .ExpiredKey }
+        if packet.expires_at == old.expires_at_ms && packet.public_key == old.key_der && packet.key_signature == old.key_signature { return false }
+    }
+    if keys.is_empty() { return false }
+    let .Some(key) = verify_profile_key(sender, packet, keys) else { fail .InvalidSignature }
+    s.verified = .Some(key)
+    s.chain = MessageChain.new(sender, packet.session_id)
+    s.unknown_argument = false
+    true
+}
+
+fn State.ack(mut s: State, offset: i32) fails { Violation } {
+    s.validator.apply_offset(offset)?
+}
+
+fn State.seen(mut s: State, update: Acknowledgement) -> Vec<Vec<u8>> fails { Violation } {
+    s.validator.apply_update(update)?
+}
+
+fn State.decode(mut s: State, sender: core.Uuid, enforce: bool, now_ms: i64, signature: Option<Vec<u8>>, content: str, timestamp: i64, salt: i64, seen: Vec<Vec<u8>>) -> SignedMessage fails { DecodeError } {
+    let .Some(key) = s.verified else {
+        if enforce { fail .MissingProfileKey }
+        return SignedMessage.unsigned(sender, content, now_ms)
+    }
+    if s.unknown_argument && signature.is_some() && key.expires_at_ms >= now_ms { fail .ChainBroken }
+    s.chain.decode(key, now_ms, signature, content, timestamp, salt, seen)?
+}
+
+fn State.message(mut s: State, sender: core.Uuid, enforce: bool, now_ms: i64, packet: Message, seen: Vec<Vec<u8>>) -> SignedMessage fails { DecodeError } {
+    s.decode(sender, enforce, now_ms, packet.signature, packet.message, packet.timestamp, packet.salt, seen)?
+}
+
+fn State.command(mut s: State, sender: core.Uuid, enforce: bool, now_ms: i64, packet: SignedCommand, seen: Vec<Vec<u8>>, expected: [(str, str)]) -> Vec<(str, SignedMessage)> fails { CommandError } {
+    let result: Vec<(str, SignedMessage)> = []
+    if packet.arguments.is_empty() {
+        for arg in expected {
+            let msg = s.decode(sender, enforce, now_ms, .None, arg.1, packet.timestamp, packet.salt, seen) catch { e => fail .Decode(e) }
+            result.push((arg.0.clone(), msg))
+        }
+        return result
+    }
+    for entry in packet.arguments {
+        let .Some(i) = expected.find_index({ arg => arg.0 == entry.name }) else {
+            s.unknown_argument = s.verified.is_some()
+            fail .Mismatch
+        }
+        let msg = s.decode(sender, enforce, now_ms, .Some(entry.signature.clone()), expected[i].1, packet.timestamp, packet.salt, seen) catch { e => fail .Decode(e) }
+        if result.find_index({ arg => arg.0 == entry.name }) is .Some(previous) {
+            let _ = std.Vec.replace(mut result, previous, (entry.name.clone(), msg)) catch { std.NotFound { .. } => fail .Mismatch }
+        } else {
+            result.push((entry.name.clone(), msg))
+        }
+    }
+    for arg in expected {
+        if result.find_index({ pair => pair.0 == arg.0 }).is_none() { fail .Mismatch }
+    }
+    result
+}
+
+pub struct Delivery {
+    pub global_index: i32
+    pub previous: Vec<SignatureRef>
+}
+
+pub fn State.prepare(mut s: State, message: SignedMessage) -> Delivery {
+    let previous: Vec<SignatureRef> = []
+    for signature in message.last_seen { previous.push(s.cache.pack(signature)) }
+    let global_index = s.next_index
+    s.next_index = global_index.wrapping_add(1)
+    Delivery { global_index, previous }
+}
+
+pub fn State.track(mut s: State, message: SignedMessage) fails { Violation } {
+    if message.signature is .Some(signature) {
+        s.cache.push(message.last_seen, message.signature)
+        s.validator.add_pending(signature)?
+    }
+}

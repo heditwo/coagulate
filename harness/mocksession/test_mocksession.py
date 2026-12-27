@@ -6,7 +6,6 @@ cache is absent.
 """
 
 import base64
-import glob
 import json
 import os
 import shutil
@@ -142,13 +141,43 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/privacy/blocklist")[1], {"blockedProfiles": []})
 
 
+def bundled_classpath(bundler: str, folder: str) -> list:
+    """The jars that the vanilla server runs with: the libraries and the inner server jar that its bundler
+    lists (META-INF/libraries.list and versions.list), unpacked once into folder and checked by SHA-256.
+    This does not depend on what an earlier datagen run left in the cache."""
+    import hashlib
+    import zipfile
+    jars = []
+    with zipfile.ZipFile(bundler) as bundle:
+        for listing, prefix in (("META-INF/libraries.list", "META-INF/libraries/"),
+                                ("META-INF/versions.list", "META-INF/versions/")):
+            for line in bundle.read(listing).decode().splitlines():
+                if not line.strip():
+                    continue
+                digest, _, path = line.split("\t")
+                target = os.path.join(folder, path)
+                if not (os.path.isfile(target) and hashlib.sha256(open(target, "rb").read()).hexdigest() == digest):
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    data = bundle.read(prefix + path)
+                    if hashlib.sha256(data).hexdigest() != digest:
+                        raise AssertionError(f"{path} in {bundler} does not match its SHA-256")
+                    with open(target, "wb") as handle:
+                        handle.write(data)
+                jars.append(target)
+    return jars
+
+
 class AuthCheckTest(unittest.TestCase):
     def test_authlib_accepts_the_mock(self):
+        if os.environ.get("COAGULATE_ALLOW_JVM") != "1":
+            self.skipTest("starts a JVM: set COAGULATE_ALLOW_JVM=1 (the x570 and CI do; the main machine must not)")
         java = shutil.which("java")
-        libraries = glob.glob(os.path.join(CACHE, "datagen/26.4.1/libraries/**/*.jar"), recursive=True)
-        server_jar = os.path.join(CACHE, "datagen/26.4.1/versions/26.4.1/server-26.4.1.jar")
-        if not java or not libraries or not os.path.isfile(server_jar):
-            self.skipTest("needs java, authlib and the vanilla server jar in " + CACHE)
+        bundler = os.path.join(CACHE, "jars", "26.4.1", "server.jar")
+        if not java:
+            self.skipTest("needs java on the PATH")
+        if not os.path.isfile(bundler):
+            self.skipTest(f"needs the vanilla server jar {bundler} (tools/vanilla/fetch-jar.py)")
+        classpath = bundled_classpath(bundler, os.path.join(CACHE, "mocksession", "bundle"))
         mocksession.Handler.mock = mocksession.Mock(KEY, None, ["Alex_Mock"])
         mocksession.Handler.log_message = lambda *a: None
         server = ThreadingHTTPServer(("127.0.0.1", 0), mocksession.Handler)
@@ -158,7 +187,7 @@ class AuthCheckTest(unittest.TestCase):
         os.makedirs(workdir, exist_ok=True)
         try:
             result = subprocess.run(
-                [java, "-cp", os.pathsep.join(libraries + [server_jar]), os.path.join(HERE, "AuthCheck.java"),
+                [java, "-cp", os.pathsep.join(classpath), os.path.join(HERE, "AuthCheck.java"),
                  f"http://127.0.0.1:{server.server_address[1]}/minecraft/client", "Alex_Mock"],
                 cwd=workdir, capture_output=True, text=True, timeout=180, env=dict(os.environ, MISE_QUIET="1"))
         finally:

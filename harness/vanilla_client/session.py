@@ -385,6 +385,20 @@ class Session:
         echoed = self.wait_log(rf"\[CHAT\] <{re.escape(self.args.username)}> {re.escape(message)}", 8, start)
         self.step("chat", echoed, screenshot=shot, after=self.screenshot("chat-sent"))
 
+        player = re.escape(self.args.username)
+        for name, message, pattern in [
+            ("emote", "/me waves", rf"\[CHAT\] .*{player} waves"),
+            ("msg", f"/msg {self.args.username} hello again", r"\[CHAT\].*hello again"),
+            ("chain", "after commands", rf"\[CHAT\] <{player}> after commands"),
+        ]:
+            start = len(self.log_text())
+            self.xdo("key", "t")
+            time.sleep(1)
+            self.xdo("type", "--delay", "40", message)
+            time.sleep(0.5)
+            self.xdo("key", "Return")
+            self.step(name, self.wait_log(pattern, 6, start))
+
     def smoke_break_and_place(self) -> None:
         name = self.args.username
         # Looking south at pitch 60 from (0.5, FEET, 0.5), the crosshair is on the top of grass

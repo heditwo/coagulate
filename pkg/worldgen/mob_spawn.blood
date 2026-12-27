@@ -1,0 +1,216 @@
+/// The SPAWN chunk status: `NoiseBasedChunkGenerator.spawnOriginalMobs` and
+/// `NaturalSpawner.spawnMobsForChunkGeneration`. The step picks creatures from the biome at the
+/// top of the chunk's corner column and looks for places in the chunk with a `WorldgenRandom`
+/// seeded by the decoration seed of the chunk.
+///
+/// Boundary with the entity package: this step gives every entity that vanilla creates, in order
+/// (`ChunkSpawn`), with `accepted` false for the ones that `Mob.checkSpawnRules` or
+/// `checkSpawnObstruction` rejects (they still take an entity id). For each accepted one the
+/// entity package then does what vanilla does after `checkSpawnObstruction`: it makes the entity of the type
+/// (`EntityType.create` with reason `NATURAL`), puts it at the position with the yaw and pitch 0,
+/// runs `Mob.finalizeSpawn` with reason `CHUNK_GENERATION`, the difficulty at the mob's block and
+/// the `SpawnGroupData` of the previous mob of the same group (none for the first mob of a group),
+/// and adds the mob and its passengers to the chunk. `finalizeSpawn` draws from the region random
+/// (`ChunkPipeline.region_random`); the creature rules here never draw from it, so the entity
+/// package can draw in the order of the list.
+namespace worldgen
+
+/// One entry of the `creature` list of a biome's `natural_mob_spawns`.
+pub struct CreatureSpawner {
+    pub type_id: u32
+    pub weight: i32
+    pub count: IntProvider
+}
+
+/// The spawn facts of a dimension: the creature list and the world generation spawn probability
+/// of each biome (by biome id), and what the rules read from the dimension type and data pack.
+pub struct MobSpawnData {
+    /// `disable_mob_generation` of the noise settings.
+    pub disabled: bool
+    pub has_ceiling: bool
+    pub ambient_light: f32
+    pub creatures: Vec<Vec<CreatureSpawner>>
+    pub probability: Vec<f32>
+    pub polar_alternate: Vec<bool>
+    /// The block predicates (pkg/blocks).
+    pub blocks: blocks.Context
+}
+
+priv const NATURAL_MOB_SPAWNS: str = "minecraft:gameplay/natural_mob_spawns"
+priv const CREATURE_PROBABILITY: str = "minecraft:gameplay/creature_world_gen_spawn_probability"
+
+/// The value of an environment attribute entry. Every vanilla dimension type leaves both spawn
+/// attributes at their default, so `override` and `overlay` give the argument.
+priv fn attribute_value(v: std.json.Value) -> std.json.Value fails { DataError } {
+    let .Some(m) = json_opt(v, "modifier") else { return v.clone() }
+    let modifier = json_str(m)?
+    if modifier != "override" && modifier != "overlay" { fail DataError { fault: .UnknownType, detail: "attribute modifier $modifier for mob spawns" } }
+    json_field(v, "argument")?
+}
+
+pub fn MobSpawnData.new(pack: DataPack, preset: str, dimension: str) -> MobSpawnData fails { DataError } {
+    let dim = preset_stem(pack, preset, dimension)?
+    MobSpawnData.from_stem(pack, dim)?
+}
+
+pub fn MobSpawnData.from_stem(pack: DataPack, dim: std.json.Value) -> MobSpawnData fails { DataError } {
+    let generator = json_field(dim, "generator")?
+    let settings = pack.parse("worldgen/noise_settings", json_str(json_field(generator, "settings")?)?)?
+    let dim_type = pack.parse("dimension_type", json_str(json_field(dim, "type")?)?)?
+    if json_opt(dim_type, "attributes") is .Some(a) {
+        if json_opt(a, NATURAL_MOB_SPAWNS).is_some() || json_opt(a, CREATURE_PROBABILITY).is_some() {
+            fail DataError { fault: .UnknownType, detail: "dimension type spawn attributes" }
+        }
+    }
+    let names = pack.ids("worldgen/biome")
+    let creatures: Vec<Vec<CreatureSpawner>> = []
+    let probability: Vec<f32> = []
+    for name in names {
+        let b = pack.parse("worldgen/biome", name)?
+        let list: Vec<CreatureSpawner> = []
+        let chance: f32 = 0.1f32
+        if json_opt(b, "attributes") is .Some(attrs) {
+            if json_opt(attrs, NATURAL_MOB_SPAWNS) is .Some(spawns) {
+                let by_category = json_field(attribute_value(spawns)?, "spawns_by_category")?
+                if json_opt(by_category, "creature") is .Some(entries) {
+                    for i in 0..entries.len() {
+                        let .Some(e) = entries.at_view(i) else { continue }
+                        let entry = e.to_owned()
+                        let type_name = json_str(json_field(entry, "type")?)?
+                        let .Some(type_id) = vanilla.Registry.ENTITY_TYPE.entry_id(type_name) else { fail DataError { fault: .BadField, detail: "unknown entity type $type_name" } }
+                        list.push(CreatureSpawner { type_id, weight: json_i32(json_field(entry, "weight")?)?, count: IntProvider.parse(json_field(entry, "count")?)? })
+                    }
+                }
+            }
+            if json_opt(attrs, CREATURE_PROBABILITY) is .Some(c) { chance = json_f32(attribute_value(c)?)? }
+        }
+        creatures.push(list)
+        probability.push(chance)
+    }
+    let polar_alternate: Vec<bool> = Vec.filled(names.len(), false)
+    for n in pack.tag("worldgen/biome", "minecraft:polar_bears_spawn_on_alternate_blocks")? {
+        for i in 0..names.len() {
+            if full_id(names[i]) == n { polar_alternate[i] = true }
+        }
+    }
+    // The block predicates do not depend on the dimension; the context only needs one.
+    let type_name = full_id(json_str(json_field(dim, "type")?)?)
+    let dimension_of = if type_name == "minecraft:the_nether" { world.Dimension.nether() } else if type_name == "minecraft:the_end" { world.Dimension.end() } else { world.Dimension.overworld() }
+    MobSpawnData {
+        disabled: json_field(settings, "disable_mob_generation")?.as_bool() ?? false,
+        has_ceiling: json_field(dim_type, "has_ceiling")?.as_bool() ?? false,
+        ambient_light: json_f32(json_field(dim_type, "ambient_light")?)?,
+        creatures, probability, polar_alternate, blocks: blocks.Context.vanilla(dimension_of, 0),
+    }
+}
+
+/// A mob that the SPAWN step adds, before `finalizeSpawn` (see the boundary above).
+@derive(Copy, Eq, Show)
+pub struct ChunkSpawn {
+    pub type_id: u32
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    /// The mobs of one pick share their `SpawnGroupData`; groups count from 0 in pick order.
+    pub group: u32
+    /// False when vanilla creates the entity (and gives it an entity id) but `Mob.checkSpawnRules`
+    /// or `checkSpawnObstruction` rejects it: the entity package takes the id and adds nothing.
+    pub accepted: bool
+}
+
+/// The server facts that the step reads: the `spawnMobs` game rule and a peaceful difficulty.
+@derive(Copy)
+pub struct SpawnRules {
+    pub spawn_mobs: bool = true
+    pub peaceful: bool = false
+}
+
+priv fn heightmap_of(type_id: u32) -> u64 {
+    let name = vanilla.entity.spawn_heightmap(type_id) ?? "motion_blocking_no_leaves"
+    if name == "motion_blocking" { return HM_MOTION_BLOCKING }
+    if name == "ocean_floor" { return HM_OCEAN_FLOOR }
+    if name == "world_surface" { return HM_WORLD_SURFACE }
+    HM_MOTION_BLOCKING_NO_LEAVES
+}
+
+/// `NaturalSpawner.getTopNonCollidingPos`: the y of the spawn position in column (x, z).
+priv fn SpawnLevel.top_non_colliding_y(l: SpawnLevel, type_id: u32, x: i32, z: i32) -> i32 {
+    let y = l.level.height_at(heightmap_of(type_id), x, z)
+    if l.has_ceiling {
+        loop {
+            y -= 1
+            if is_air(l.state(x, y, z)) { break }
+        }
+        loop {
+            y -= 1
+            if !(is_air(l.state(x, y, z)) && y > l.level.min_y()) { break }
+        }
+    }
+    blocks.adjust_spawn_y(type_id, x, y, z, { (bx: i32, by: i32, bz: i32) -> u32 => l.level.get(bx, by, bz) })
+}
+
+@overflow(wrap)
+priv fn walk_step(mut random: Random) -> i32 {
+    let a = random.next_int_bound(5)
+    let b = random.next_int_bound(5)
+    a - b
+}
+
+/// The mobs that the SPAWN step adds to the center chunk of the region. `light` gives the raw
+/// brightness of a block with no sky darkening, as the light engine has it after the chunk's LIGHT
+/// step.
+pub fn spawn_chunk_mobs(move level: Region, data: MobSpawnData, rules: SpawnRules, light: (i32, i32, i32) -> i32) -> Vec<ChunkSpawn> fails { DataError } {
+    let out: Vec<ChunkSpawn> = []
+    if data.disabled || !rules.spawn_mobs { return out }
+    let l = SpawnLevel { level, blocks: data.blocks.clone(), has_ceiling: data.has_ceiling, ambient_light: data.ambient_light, polar_alternate: data.polar_alternate.clone(), peaceful: rules.peaceful }
+    let xo = l.level.center_x * 16
+    let zo = l.level.center_z * 16
+    let biome = l.level.biome(xo, l.level.min_y() + l.level.height() - 1, zo).to_u64()
+    let list = data.creatures.get_cloned(biome) ?? []
+    if list.is_empty() { return out }
+    let chance = data.probability[biome]
+    let weights: Vec<i32> = []
+    for s in list { weights.push(s.weight) }
+    let random = Random.worldgen(Random.legacy(0))
+    let _ = random.set_decoration_seed(l.level.seed, xo, zo)
+    let group: u32 = 0
+    while random.next_float() < chance {
+        let picked = list[weighted_pick(mut random, weights)].clone()
+        let t = picked.type_id
+        let count = picked.count.sample(mut random)
+        let x = xo + random.next_int_bound(16)
+        let z = zo + random.next_int_bound(16)
+        let start_x = x
+        let start_z = z
+        for _ in 0..std.num.max(0i32, count) {
+            let success = false
+            let attempts: i32 = 0
+            while !success && attempts < 4 {
+                attempts += 1
+                let y = l.top_non_colliding_y(t, x, z)
+                if vanilla.entity.flag(t, .CanSummon) && l.blocks.spawn_position_ok(t, x, y, z, { (bx: i32, by: i32, bz: i32) -> u32 => l.level.get(bx, by, bz) }) {
+                    let width = (vanilla.entity.width(t) ?? 0.0f32).to_f64()
+                    let fx = clamp_f64(x.to_f64(), xo.to_f64() + width, xo.to_f64() + 16.0 - width)
+                    let fz = clamp_f64(z.to_f64(), zo.to_f64() + width, zo.to_f64() + 16.0 - width)
+                    let bx = floor_i32(fx)
+                    let bz = floor_i32(fz)
+                    // A failed place or rule skips the walk to the next position, as `continue` does in vanilla.
+                    if !blocks.no_block_collision(blocks.spawn_box(t, fx, y.to_f64(), fz), { (qx: i32, qy: i32, qz: i32) -> u32 => l.level.get(qx, qy, qz) }) || !l.check_spawn_rules(t, bx, y, bz, light)? { continue }
+                    let yaw = random.next_float() * 360.0f32
+                    let accepted = l.mob_check_spawn_rules(t, bx, y, bz, light) && blocks.spawn_obstruction_ok(t, fx, y.to_f64(), fz, { (qx: i32, qy: i32, qz: i32) -> u32 => l.level.get(qx, qy, qz) })
+                    out.push(ChunkSpawn { type_id: t, x: fx, y: y.to_f64(), z: fz, yaw, group, accepted })
+                    if accepted { success = true }
+                }
+                x += walk_step(mut random)
+                z += walk_step(mut random)
+                while x < xo || x >= xo + 16 || z < zo || z >= zo + 16 {
+                    x = start_x + walk_step(mut random)
+                    z = start_z + walk_step(mut random)
+                }
+            }
+        }
+        group += 1
+    }
+    out
+}

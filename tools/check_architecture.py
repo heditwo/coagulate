@@ -14,7 +14,7 @@ LAYERS = {
     "vanilla": (1, 0),
     "component": (2, 0), "protocol": (2, 1), "anvil": (2, 1),
     "world": (3, 0), "item": (3, 0),
-    "light": (4, 0), "loot": (4, 1), "blocks": (4, 2), "worldgen": (4, 3), "combat": (4, 4), "gameplay": (4, 5), "entity": (4, 6), "commands": (4, 7),
+    "chat": (4, 0), "light": (4, 1), "loot": (4, 2), "blocks": (4, 3), "worldgen": (4, 4), "gameplay": (4, 5), "entity": (4, 6), "commands": (4, 7),
     "coagulate": (5, 0),
 }
 FORMATS = {"protocol", "anvil"}
@@ -37,6 +37,8 @@ def package_manifests() -> dict[str, tuple[Path, list[str], list[str]]]:
 
 def allowed(src: str, dst: str) -> bool:
     (src_layer, src_order), (dst_layer, dst_order) = LAYERS[src], LAYERS[dst]
+    if src == "chat":
+        return dst in {"core", "crypto"}
     if src_layer in (3, 4) and dst in FORMATS:
         return False
     if dst_layer < src_layer:

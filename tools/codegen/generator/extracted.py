@@ -226,4 +226,43 @@ def emit_extracted_misc(m, src):
     out.append(int_array("CATEGORY", "u8", [cats.index(x["category"].split("id=")[-1].rstrip("]")) for x in gr], 40))
     out.append(str_array("CATEGORY_NAME", cats, 4))
     out.append(int_array("ENABLED", "u8", [1 if x["vanilla_enabled"] else 0 for x in gr], 40))
+    out.append(int_array("HAS_MIN", "u8", [1 if "min" in x else 0 for x in gr], 40))
+    out.append(int_array("MIN", "i32", [x.get("min", 0) for x in gr], 20))
+    out.append(int_array("HAS_MAX", "u8", [1 if "max" in x else 0 for x in gr], 40))
+    out.append(int_array("MAX", "i32", [x.get("max", 0) for x in gr], 20))
+    en = m.x_enums
+    check(en["path_computation_types"] == ["LAND", "WATER", "AIR"], "PathComputationType changed: update vanilla.block.is_pathfindable")
+    mc = en["mob_categories"]
+    out.append("\nnamespace vanilla.entity\n\n")
+    out.append(str_array("MOB_CATEGORY_NAME", [x["name"] for x in mc], 4))
+    out.append(int_array("MOB_CATEGORY_MAX", "i32", [x["max_per_chunk"] for x in mc]))
+    out.append(int_array("MOB_CATEGORY_FRIENDLY", "u8", [1 if x["friendly"] else 0 for x in mc]))
+    out.append(int_array("MOB_CATEGORY_PERSISTENT", "u8", [1 if x["persistent"] else 0 for x in mc]))
+    out.append(int_array("MOB_CATEGORY_DESPAWN", "u32", [x["despawn_distance"] for x in mc]))
+    out.append(int_array("MOB_CATEGORY_NO_DESPAWN", "u32", [x["no_despawn_distance"] for x in mc]))
+    hm = en["heightmap_types"]
+    out.append("\nnamespace vanilla.heightmap\n\n")
+    out.append(str_array("TYPE_NAME", [x["name"] for x in hm], 3))
+    out.append(int_array("SEND_TO_CLIENT", "u8", [1 if x["send_to_client"] else 0 for x in hm]))
+    out.append(int_array("KEEP_AFTER_WORLDGEN", "u8", [1 if x["keep_after_worldgen"] else 0 for x in hm]))
+    out.append("\nnamespace vanilla.sound\n\n")
+    out.append(str_array("SOURCE_NAME", en["sound_sources"], 6))
+    be = {x["type"]: x for x in m.x_block_entity_nbt["types"]}
+    blocks = m.by_name["minecraft:block"]["ids"]
+    be_text, be_block, be_vstart, be_vary = [], [], [0], []
+    for name in m.by_name["minecraft:block_entity_type"]["entries"]:
+        x = be[name]
+        be_text.append(x.get("text", ""))
+        be_block.append(blocks[x["block"]])
+        be_vary.extend(x.get("varying", []))
+        be_vstart.append(len(be_vary))
+    out.append("\nnamespace vanilla.block_entity\n\n")
+    out.append(str_array("DEFAULT_NBT", be_text, 1))
+    out.append(int_array("DEFAULT_NBT_BLOCK", "u16", be_block))
+    out.append(int_array("DEFAULT_NBT_VARYING_START", "u32", be_vstart, 16))
+    out.append(str_array("DEFAULT_NBT_VARYING", be_vary, 3))
+    pt = en["path_types"]
+    out.append("\nnamespace vanilla.path\n\n")
+    out.append(str_array("TYPE_NAME", [x["name"] for x in pt], 4))
+    out.append(float_array("TYPE_MALUS", "f32", [x["malus"] for x in pt]))
     return "".join(out)

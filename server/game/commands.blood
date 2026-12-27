@@ -35,13 +35,18 @@ priv fn placeholder_tree() -> commands.Tree {
 /// Runs one console or RCON line through pkg/commands and returns the RCON reply: the plain text
 /// of each message, with no separator, as vanilla joins them.
 pub fn World.perform_command(mut w: World, line: str) -> str {
+    let src = commands.server_source(w, .Rcon)
+    w.perform_command_as(src, line)
+    w.commands.reply.clone()
+}
+
+fn World.perform_command_as(mut w: World, src: commands.Source, line: str) {
     w.commands.reply = ""
     w.core.admin.clear()
     w.level.game_time = w.core.game_time.to_i64()
     // perform needs the world and the command state at the same time.
     let tree = std.mem.replace(mut w.commands.tree, placeholder_tree())
     let state = std.mem.replace(mut w.commands.state, commands.State {})
-    let src = commands.server_source(w, .Rcon)
     commands.perform(mut w, mut state, tree, src, line)
     w.commands.tree = tree
     w.commands.state = state
@@ -51,13 +56,16 @@ pub fn World.perform_command(mut w: World, line: str) -> str {
             w.sync_forced_tickets()
         }
     }
-    w.commands.reply.clone()
 }
 
 // ---- Conversions ----
 
 priv fn to_command_uuid(u: core.Uuid) -> commands.Uuid {
     commands.Uuid { hi: u.hi, lo: u.lo }
+}
+
+priv fn from_command_uuid(u: commands.Uuid) -> core.Uuid {
+    core.Uuid { hi: u.hi, lo: u.lo }
 }
 
 priv fn to_core_uuid(u: commands.Uuid) -> core.Uuid {
@@ -80,7 +88,7 @@ priv fn is_overworld(dimension: str) -> bool {
 
 /// Player.getDisplayName: the name with a click that suggests "/tell <name> ", a hover that
 /// shows the player, and the name as insertion.
-priv fn player_display(name: str, uuid: core.Uuid) -> commands.Component {
+fn player_display(name: str, uuid: core.Uuid) -> commands.Component {
     let click = nbt.Compound.new()
     click.put_string("action", "suggest_command")
     click.put_string("command", "/tell ${name} ")
@@ -174,7 +182,7 @@ priv fn time_marker_names() -> Vec<str> {
 
 // ---- Helpers on the world ----
 
-priv fn World.player_index(w: World, e: u64) -> Option<u64> {
+fn World.player_index(w: World, e: u64) -> Option<u64> {
     let .Some(id) = handle_id(e) else { return .None }
     w.players.find_index({ p => p.entity_id == id })
 }
@@ -192,6 +200,7 @@ priv fn World.operator_level(w: World, u: core.Uuid) -> Option<i32> {
 
 /// A system message in a player's chat, sent on the next tick.
 priv fn World.send_system_chat(mut w: World, i: u64, msg: commands.Component) {
+    if w.players[i].chat.mode == .Hidden { return }
     w.players[i].outbox.push(coagulate.packets.system_chat_text(protocol.Text.from_tag(msg.to_tag())))
 }
 
@@ -241,8 +250,6 @@ priv fn World.teleport_player_to(mut w: World, i: u64, pos: commands.Vec3, y_rot
 
 /// ServerPlayer.setGameMode without the chat message (the gamemode command sends it).
 priv fn World.change_game_mode(mut w: World, i: u64, mode: u8) {
-    let old = w.players[i].game_mode
-    let id = w.players[i].entity_id
     let uuid = w.players[i].uuid
     w.players[i].game_mode = mode
     let flags = abilities_flags(mode)
@@ -253,9 +260,6 @@ priv fn World.change_game_mode(mut w: World, i: u64, mode: u8) {
     }
     w.players[i].outbox.push(coagulate.packets.game_event(3, mode.to_f32()))
     w.players[i].outbox.push(coagulate.packets.player_abilities(flags, 0.05, 0.1))
-    if (mode == 1) != (old == 1) {
-        w.players[i].outbox.push(coagulate.packets.interaction_ranges(id, mode == 1))
-    }
 }
 
 /// The permission level a player gets in the entity event 24 + level.
@@ -266,6 +270,14 @@ priv fn World.send_op_level(mut w: World, u: core.Uuid, level: i32) {
     // PlayerList.sendPlayerPermissionLevel: the level event, then the command tree of that level.
     w.players[i].outbox.push(coagulate.packets.entity_event(id, 24 + clamped))
     w.players[i].outbox.push(coagulate.packets.commands(clamped))
+}
+
+/// The server's dead flag follows gameplay's health after a command hurt or killed the player.
+priv fn World.sync_player_death(mut w: World, e: u64) {
+    let .Some(i) = w.player_index(e) else { return }
+    if w.gameplay.players.get_view(e) is .Some(p) {
+        if p.is_dead() { w.players[i].dead = true }
+    }
 }
 
 impl commands.Host for World {
@@ -289,8 +301,10 @@ impl commands.Host for World {
         let .Some(i) = h.player_index(player) else { return 0 }
         std.num.clamp(h.operator_level(h.players[i].uuid) ?? 0, 0, 4).to_u8()
     }
-    fn log_chat(mut h: World, msg: commands.ChatMessage) {
-        h.core.logs.push("[Not Secure] ${msg.decorated().plain()}")
+    fn log_chat(mut h: World, msg: commands.ChatMessage) { h.log_command_chat(msg) }
+    fn text_filtering(h: World, player: u64) -> bool { h.chat_filtering(player) }
+    fn send_chat(mut h: World, player: u64, msg: commands.ChatMessage, filtered: bool) -> bool {
+        h.send_command_chat(player, msg, filtered)
     }
     fn broadcast_system(mut h: World, msg: commands.Component) {
         h.core.logs.push("System chat: ${msg.plain()}")
@@ -338,7 +352,15 @@ impl commands.Host for World {
         out
     }
     fn entity(h: World, e: u64) -> Option<commands.EntityInfo> {
-        if h.player_index(e) is .Some(i) { return .Some(player_info(h.players[i])) }
+        if h.player_index(e) is .Some(i) {
+            let info = player_info(h.players[i])
+            // Experience lives in gameplay's player state.
+            if h.gameplay.players.get_view(e) is .Some(p) {
+                info.xp_level = p.xp_level
+                info.alive = !p.is_dead()
+            }
+            return .Some(info)
+        }
         let id = handle_id(e)?
         let found = h.entities.get(id)?
         .Some(entity_info(found))
@@ -359,10 +381,113 @@ impl commands.Host for World {
             .None => false,
         }
     }
+    // ---- Players: gameplay's player state ----
+    fn hurt(mut h: World, e: u64, damage_type: str, amount: f32, direct: Option<u64>, causing: Option<u64>, at: Option<commands.Vec3>) -> bool {
+        if h.player_index(e).is_none() { return false }
+        let src = gameplay.DamageSource {
+            kind: damage_type.clone(),
+            direct: match direct { .Some(d) => h.gameplay.player_source(d), .None => .None },
+            causing: match causing { .Some(c) => h.gameplay.player_source(c), .None => .None },
+            position: match at { .Some(p) => .Some((p.x, p.y, p.z)), .None => .None },
+        }
+        let hurt = h.gameplay.damage_player(mut h.level, e, src, amount)
+        h.sync_player_death(e)
+        h.gameplay_flush_to_outboxes()
+        hurt
+    }
+    fn swing(mut h: World, e: u64, offhand: bool, animation: str, duration: i32) {
+        if h.player_index(e).is_none() { return }
+        h.gameplay.swing_player(e, offhand, animation, duration)
+        h.gameplay_flush_to_outboxes()
+    }
+    fn enchant_main_hand(mut h: World, e: u64, enchantment: str, level: i32) -> (u8, str) {
+        if h.player_index(e).is_none() { return (2, "") }
+        let out = h.gameplay.enchant_main_hand(e, enchantment, level)
+        h.gameplay_flush_to_outboxes()
+        out
+    }
+    fn has_attribute(h: World, e: u64, attribute: str) -> bool { h.player_index(e).is_some() && h.gameplay.has_attribute(e, attribute) }
+    fn attribute_value(h: World, e: u64, attribute: str) -> f64 { h.gameplay.attribute_value(e, attribute) }
+    fn attribute_base(h: World, e: u64, attribute: str) -> f64 { h.gameplay.attribute_base(e, attribute) }
+    fn set_attribute_base(mut h: World, e: u64, attribute: str, value: f64) { h.gameplay.set_attribute_base(e, attribute, value) }
+    fn reset_attribute_base(mut h: World, e: u64, attribute: str) -> bool { h.gameplay.reset_attribute_base(e, attribute) }
+    fn attribute_modifier(h: World, e: u64, attribute: str, id: str) -> Option<f64> { h.gameplay.attribute_modifier(e, attribute, id) }
+    fn add_attribute_modifier(mut h: World, e: u64, attribute: str, id: str, amount: f64, operation: str) { h.gameplay.add_attribute_modifier(e, attribute, id, amount, operation) }
+    fn remove_attribute_modifier(mut h: World, e: u64, attribute: str, id: str) -> bool { h.gameplay.remove_attribute_modifier(e, attribute, id) }
+    fn add_effect(mut h: World, e: u64, effect: str, duration: i32, amplifier: i32, visible: bool, source: Option<u64>) -> bool {
+        if h.player_index(e).is_none() { return false }
+        let added = h.gameplay.add_effect_from(e, effect, duration, amplifier, visible, source)
+        h.gameplay_flush_to_outboxes()
+        added
+    }
+    fn remove_effect(mut h: World, e: u64, effect: str) -> bool {
+        if h.player_index(e).is_none() { return false }
+        let removed = h.gameplay.remove_effect_of(e, effect)
+        h.gameplay_flush_to_outboxes()
+        removed
+    }
+    fn remove_all_effects(mut h: World, e: u64) -> bool {
+        if h.player_index(e).is_none() { return false }
+        let removed = h.gameplay.remove_all_effects_of(e)
+        h.gameplay_flush_to_outboxes()
+        removed
+    }
+    fn clear_items(mut h: World, player: u64, predicate: Option<commands.ItemPredicate>, counting_only: bool, max: i32) -> i32 {
+        let matching: Vec<bool> = []
+        for st in h.gameplay.clear_candidates(player) {
+            matching.push(match predicate { .Some(p) => p.matches(h.gameplay.items, st), .None => true })
+        }
+        let n = h.gameplay.clear_items(player, matching, counting_only, max)
+        h.gameplay_flush_to_outboxes()
+        n
+    }
+    fn recipe_is_special(h: World, id: str) -> bool { h.gameplay.recipe_is_special(id) }
+    fn learnable_recipes(h: World) -> Vec<str> { h.gameplay.learnable_recipes() }
+    fn award_recipes(mut h: World, player: u64, recipes: Vec<str>) -> i32 {
+        let n = h.gameplay.award_recipes_by_id(player, recipes)
+        h.gameplay_flush_to_outboxes()
+        n
+    }
+    fn reset_recipes(mut h: World, player: u64, recipes: Vec<str>) -> i32 {
+        let n = h.gameplay.reset_recipes_by_id(player, recipes)
+        h.gameplay_flush_to_outboxes()
+        n
+    }
+    fn all_advancements(h: World) -> Vec<str> { h.gameplay.all_advancements() }
+    fn advancement_criteria(h: World, id: str) -> Vec<str> { h.gameplay.advancement_criteria(id) }
+    fn advancement_award(mut h: World, player: u64, id: str, grant: bool) -> bool { h.gameplay.advancement_award(player, id, grant) }
+    fn advancement_criterion(mut h: World, player: u64, id: str, criterion: str, grant: bool) -> bool { h.gameplay.advancement_criterion(player, id, criterion, grant) }
+    fn flush_advancements(mut h: World, player: u64, show: bool) {
+        h.gameplay.flush_advancements_by_id(player, show)
+        h.gameplay_flush_to_outboxes()
+    }
+    fn give_xp_points(mut h: World, player: u64, amount: i32) {
+        h.gameplay.give_xp_points(player, amount)
+        h.gameplay_flush_to_outboxes()
+    }
+    fn give_xp_levels(mut h: World, player: u64, amount: i32) {
+        h.gameplay.give_xp_levels(player, amount)
+        h.gameplay_flush_to_outboxes()
+    }
+    fn set_xp_points(mut h: World, player: u64, amount: i32) {
+        h.gameplay.set_xp_points(player, amount)
+        h.gameplay_flush_to_outboxes()
+    }
+    fn set_xp_levels(mut h: World, player: u64, amount: i32) {
+        h.gameplay.set_xp_levels(player, amount)
+        h.gameplay_flush_to_outboxes()
+    }
+    fn xp_progress(h: World, player: u64) -> f32 { h.gameplay.xp_progress(player) }
+    fn xp_needed_for_next_level(h: World, player: u64) -> i32 { h.gameplay.xp_needed_for_next_level(player) }
+    fn set_player_spawn(mut h: World, player: u64, dimension: str, pos: commands.BlockPos, yaw: f32, pitch: f32) {
+        h.gameplay.set_player_spawn(player, dimension, pos.x, pos.y, pos.z, yaw, pitch)
+        h.gameplay_flush_to_outboxes()
+    }
     fn kill(mut h: World, e: u64) {
-        if h.player_index(e) is .Some(i) {
-            h.players[i].dead = true
-            h.players[i].outbox.push(coagulate.packets.set_health(0.0, 20, 5.0))
+        if h.player_index(e).is_some() {
+            h.gameplay.kill_player(mut h.level, e)
+            h.sync_player_death(e)
+            h.gameplay_flush_to_outboxes()
             return
         }
         let .Some(id) = handle_id(e) else { return }
@@ -438,6 +563,8 @@ impl commands.Host for World {
         h.entities.put(target)
         true
     }
+    fn open_dialog(mut h: World, player: u64, dialog: commands.ResourceArg) { h.show_command_dialog(player, dialog) }
+    fn clear_dialog(mut h: World, player: u64) { h.clear_command_dialog(player) }
     fn set_gamemode(mut h: World, player: u64, mode: u8) -> bool {
         let .Some(i) = h.player_index(player) else { return false }
         if h.players[i].game_mode == mode { return false }
@@ -449,20 +576,42 @@ impl commands.Host for World {
     // ---- Profiles and operators ----
     /// Offline mode: an online player, then the name cache; an unknown name gets a profile with
     /// the name in lower case.
+    fn using_whitelist(h: World) -> bool { h.core.white_list }
+    fn set_using_whitelist(mut h: World, on: bool) { h.set_using_whitelist(on) }
+    fn is_whitelisted(h: World, u: commands.Uuid) -> bool { h.core.whitelist.find_index({ e => to_command_uuid(e.uuid) == u }) is .Some(_) }
+    fn whitelist_add(mut h: World, name: str, u: commands.Uuid) { h.whitelist_add(name, from_command_uuid(u)) }
+    fn disconnect(mut h: World, player: u64, reason: commands.Component) {
+        if h.player_index(player) is .Some(i) { h.disconnect_player(i, protocol.Text.from_tag(reason.to_tag()), reason.plain()) }
+    }
+    fn kick_unlisted(mut h: World) { h.kick_unlisted_players() }
+    fn send_title(mut h: World, player: u64, packet: commands.TitlePacket) {
+        if h.player_index(player) is .Some(i) { h.send_title_packet(i, packet) }
+    }
+    fn send_sound(mut h: World, player: u64, sound: str, category: str, pos: commands.Vec3, volume: f32, pitch: f32, seed: i64) {
+        if h.player_index(player) is .Some(i) { h.play_sound_to(i, sound, category, pos.x, pos.y, pos.z, volume, pitch, seed) }
+    }
+    fn stop_sound(mut h: World, player: u64, sound: Option<str>, category: Option<str>) {
+        if h.player_index(player) is .Some(i) { h.stop_sound_for(i, sound, category) }
+    }
+    fn fill_biomes(mut h: World, dimension: str, min: commands.BlockPos, max: commands.BlockPos, biome: str, filter: Option<(str, bool)>) -> Option<i32> {
+        let _ = dimension
+        h.fill_biomes_in((min.x, min.y, min.z), (max.x, max.y, max.z), biome, filter)
+    }
+    fn transfer(mut h: World, player: u64, hostname: str, port: i32) {
+        if h.player_index(player) is .Some(i) { h.transfer_player(i, hostname, port) }
+    }
+    fn level_random_long(mut h: World, dimension: str) -> i64 {
+        let r = h.level_random(dimension)
+        let value = r.next_long()
+        h.put_level_random(dimension, r)
+        value
+    }
+    fn whitelist_remove(mut h: World, u: commands.Uuid) { h.whitelist_remove(from_command_uuid(u)) }
+    fn whitelist_names(h: World) -> Vec<str> { h.whitelist_names() }
+    fn reload_whitelist(mut h: World) { h.core.whitelist_reload = true }
     fn profile_by_name(mut h: World, name: str) -> Option<(str, commands.Uuid)> {
-        let lower = name.lower()
-        for p in h.players {
-            if p.name.lower() == lower { return .Some((p.name.clone(), to_command_uuid(p.uuid))) }
-        }
-        for e in h.core.usercache {
-            if e.name.lower() == lower { return .Some((e.name.clone(), to_command_uuid(e.uuid))) }
-        }
-        // CachedUserNameToIdResolver.createUnknownProfile: NameAndId.createOffline of the lower-case
-        // name, the name-based UUID of "OfflinePlayer:<name>" (vanilla's profile repository lookup
-        // of real accounts comes first there; the server has no session service lookup yet).
-        let u = core.offline_uuid(lower)
-        h.cache_profile(u, lower)
-        .Some((lower, to_command_uuid(u)))
+        let (canonical, uuid) = h.resolve_profile(name)?
+        .Some((canonical, to_command_uuid(uuid)))
     }
     fn is_op_profile(h: World, u: commands.Uuid) -> bool { h.operator_level(to_core_uuid(u)).is_some() }
     fn op(mut h: World, name: str, u: commands.Uuid) {
@@ -689,6 +838,7 @@ impl commands.Host for World {
     fn set_rule(mut h: World, name: str, value: i64) {
         let .Some(k) = h.core.rules.find(name) else { return }
         h.core.rules.list[k].value = value
+        h.rule_changed(name, value)
     }
     fn difficulty(h: World) -> u8 { h.core.settings.difficulty }
     fn set_difficulty(mut h: World, d: u8) {

@@ -65,7 +65,9 @@ class Session:
         self.announced_threshold: int | None = None
         self.lock = threading.Lock()
         self.seq = 0
-        self.started = time.monotonic()
+        # One wall-clock stamp for the monotonic origin, so that frame times line up with the runner's
+        # step times (time.time()) to the microsecond.
+        started_wall, self.started = time.time(), time.monotonic()
         self.out = open(path, "w", buffering=1)
         self.path = path
         self.closed_by: str | None = None
@@ -74,7 +76,7 @@ class Session:
             "type": "header",
             "server": label,
             "peer": f"{peer[0]}:{peer[1]}",
-            "started": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "started": datetime.datetime.fromtimestamp(started_wall, datetime.timezone.utc).isoformat(),
             "protocol": 779,
             "version": "26.4.1",
             "format": 1,
@@ -89,7 +91,7 @@ class Session:
 
     def handle(self, direction: str, prefix: bytes, frame: bytes) -> None:
         state = self.state[direction]
-        record = {"type": "frame", "t": round(time.monotonic() - self.started, 4), "dir": direction, "state": state}
+        record = {"type": "frame", "t": round(time.monotonic() - self.started, 6), "dir": direction, "state": state}
         try:
             body = unpack_body(frame, self.threshold)
             packet_id, r = split_id(body)
@@ -238,7 +240,7 @@ class Session:
             thread.start()
         for thread in threads:
             thread.join()
-        self.write({"type": "end", "t": round(time.monotonic() - self.started, 4), "frames": self.seq,
+        self.write({"type": "end", "t": round(time.monotonic() - self.started, 6), "frames": self.seq,
                     "closed_by": self.closed_by, "errors": self.errors, "encryption": self.encryption})
         self.out.close()
         self.client.close()

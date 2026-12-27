@@ -1,0 +1,249 @@
+namespace core
+
+// Vanilla's two RandomSource algorithms: LegacyRandomSource (the java.util.Random LCG) and
+// XoroshiroRandomSource (Xoroshiro128++ with Stafford 13 seeding). Every call consumes the same
+// draws as vanilla. Gaussian draws need Java's Math.log, so they stay with the callers that have
+// it; the state that MarsagliaPolarGaussian keeps lives here, because setSeed resets it.
+
+pub const GOLDEN_RATIO_64: i64 = -7046029254386353131
+pub const SILVER_RATIO_64: i64 = 7640891576956012809
+priv const LCG_MULT_64: i64 = 25214903917
+priv const LCG_MASK_64: i64 = 281474976710655
+priv const FLOAT_UNIT: f32 = 5.9604645e-8
+/// Vanilla writes this constant as a float literal (`1.110223E-16F`) widened to double.
+priv const DOUBLE_UNIT_F32: f32 = 1.110223e-16
+
+@derive(Copy, Eq, Show)
+pub enum RandomAlgorithm {
+    Legacy
+    Xoroshiro
+}
+
+/// A 128-bit Xoroshiro seed.
+@derive(Copy, Eq, Show)
+pub struct Seed128 { pub lo: i64, pub hi: i64 }
+
+@derive(Copy, Eq, Show)
+pub struct RandomSource {
+    pub algorithm: RandomAlgorithm
+    /// The LCG state, or the low Xoroshiro half.
+    priv lo: i64
+    priv hi: i64
+    pub next_gaussian: f64 = 0.0
+    pub have_gaussian: bool = false
+}
+
+pub fn unsigned_shift_right(v: i64, n: u64) -> i64 { (v.to_u64() >> n).to_i64() }
+
+priv fn rotate_left(v: i64, n: u64) -> i64 {
+    let u = v.to_u64()
+    ((u << n) | (u >> (64 - n))).to_i64()
+}
+
+/// `RandomSupport.mixStafford13`.
+@overflow(wrap)
+pub fn mix_stafford13(z0: i64) -> i64 {
+    let z = (z0 ^ unsigned_shift_right(z0, 30)) * -4658895280553007687
+    let z2 = (z ^ unsigned_shift_right(z, 27)) * -7723592293110705685
+    z2 ^ unsigned_shift_right(z2, 31)
+}
+
+/// `RandomSupport.upgradeSeedTo128bitUnmixed`.
+@overflow(wrap)
+pub fn upgrade_seed_unmixed(seed: i64) -> Seed128 {
+    let lo = seed ^ SILVER_RATIO_64
+    Seed128 { lo, hi: lo + GOLDEN_RATIO_64 }
+}
+
+/// `RandomSupport.upgradeSeedTo128bit`.
+pub fn upgrade_seed(seed: i64) -> Seed128 {
+    let s = upgrade_seed_unmixed(seed)
+    Seed128 { lo: mix_stafford13(s.lo), hi: mix_stafford13(s.hi) }
+}
+
+/// `new LegacyRandomSource(seed)`.
+pub fn RandomSource.legacy(seed: i64) -> RandomSource {
+    RandomSource { algorithm: .Legacy, lo: (seed ^ LCG_MULT_64) & LCG_MASK_64, hi: 0 }
+}
+
+/// A legacy source that continues from a `LegacyRandom` (same LCG and Gaussian state).
+pub fn RandomSource.from_legacy(r: LegacyRandom) -> RandomSource {
+    RandomSource { algorithm: .Legacy, lo: r.seed, hi: 0, next_gaussian: r.next_gaussian, have_gaussian: r.have_gaussian }
+}
+
+/// The `LegacyRandom` that continues from a legacy source.
+pub fn RandomSource.to_legacy(r: RandomSource) -> Option<LegacyRandom> {
+    if r.algorithm != .Legacy { return .None }
+    .Some(LegacyRandom { seed: r.lo, next_gaussian: r.next_gaussian, have_gaussian: r.have_gaussian })
+}
+
+/// `new XoroshiroRandomSource(seed)`.
+pub fn RandomSource.xoroshiro(seed: i64) -> RandomSource { RandomSource.xoroshiro128(upgrade_seed(seed)) }
+
+/// `new XoroshiroRandomSource(seedLo, seedHi)`: an all-zero seed becomes the golden and silver ratios.
+pub fn RandomSource.xoroshiro128(seed: Seed128) -> RandomSource {
+    if (seed.lo | seed.hi) == 0 {
+        return RandomSource { algorithm: .Xoroshiro, lo: GOLDEN_RATIO_64, hi: SILVER_RATIO_64 }
+    }
+    RandomSource { algorithm: .Xoroshiro, lo: seed.lo, hi: seed.hi }
+}
+
+/// The raw state (LCG state and 0, or the two Xoroshiro halves).
+pub fn RandomSource.state(r: RandomSource) -> Seed128 { Seed128 { lo: r.lo, hi: r.hi } }
+
+pub fn RandomSource.set_seed(mut r: RandomSource, seed: i64) {
+    r.reseed_keeping_gaussian(seed)
+    r.have_gaussian = false
+}
+
+/// `setSeed` without the Gaussian reset, as `WorldgenRandom` does on its own Gaussian state.
+pub fn RandomSource.reseed_keeping_gaussian(mut r: RandomSource, seed: i64) {
+    match r.algorithm {
+        .Legacy => { r.lo = (seed ^ LCG_MULT_64) & LCG_MASK_64 }
+        .Xoroshiro => {
+            let s = upgrade_seed(seed)
+            let fresh = RandomSource.xoroshiro128(s)
+            r.lo = fresh.lo
+            r.hi = fresh.hi
+        }
+    }
+}
+
+/// One Xoroshiro128++ step (`Xoroshiro128PlusPlus.nextLong`).
+@overflow(wrap)
+pub fn RandomSource.xoroshiro_long(mut r: RandomSource) -> i64 {
+    let s0 = r.lo
+    let s1 = r.hi
+    let result = rotate_left(s0 + s1, 17) + s0
+    let t = s1 ^ s0
+    r.lo = rotate_left(s0, 49) ^ t ^ (t << 21)
+    r.hi = rotate_left(t, 28)
+    result
+}
+
+/// `BitRandomSource.next(bits)`: the LCG step, or the top bits of a Xoroshiro step (how
+/// `WorldgenRandom` draws bits from a Xoroshiro source).
+@overflow(wrap)
+pub fn RandomSource.next_bits(mut r: RandomSource, bits: u64) -> i32 {
+    match r.algorithm {
+        .Legacy => {
+            let n = (r.lo * LCG_MULT_64 + 11) & LCG_MASK_64
+            r.lo = n
+            (n >> (48 - bits).to_i64()).to_i32()
+        }
+        .Xoroshiro => unsigned_shift_right(r.xoroshiro_long(), 64 - bits).to_i32(),
+    }
+}
+
+pub fn RandomSource.next_int(mut r: RandomSource) -> i32 {
+    match r.algorithm {
+        .Legacy => r.next_bits(32),
+        .Xoroshiro => r.xoroshiro_long().to_i32(),
+    }
+}
+
+/// `nextInt(bound)`: 0 for a bound that is not positive (vanilla throws there; callers check).
+@overflow(wrap)
+pub fn RandomSource.next_int_bound(mut r: RandomSource, bound: i32) -> i32 {
+    if bound <= 0 { return 0 }
+    match r.algorithm {
+        .Legacy => legacy_bound(mut r, bound),
+        .Xoroshiro => {
+            let b: u64 = bound.to_u64()
+            let m0: u64 = r.next_int().to_u32().to_u64() * b
+            if (m0 & 0xFFFFFFFF) >= b { return (m0 >> 32).to_i32() }
+            let start: u64 = (0u32.wrapping_sub(bound.to_u32()) % bound.to_u32()).to_u64()
+            loop (m: u64 = m0) {
+                if (m & 0xFFFFFFFF) >= start { break (m >> 32).to_i32() }
+                continue(r.next_int().to_u32().to_u64() * b)
+            }
+        }
+    }
+}
+
+/// `BitRandomSource.nextInt(bound)` on any bit source (also a Xoroshiro source drawn as bits).
+@overflow(wrap)
+pub fn legacy_bound(mut r: RandomSource, bound: i32) -> i32 {
+    if (bound & (bound - 1)) == 0 {
+        return ((bound.to_i64() * r.next_bits(31).to_i64()) >> 31).to_i32()
+    }
+    loop {
+        let sample = r.next_bits(31)
+        let modulo = sample % bound
+        if sample - modulo + (bound - 1) >= 0 { break modulo }
+    }
+}
+
+/// `nextInt(origin, bound)`.
+@overflow(wrap)
+pub fn RandomSource.next_int_range(mut r: RandomSource, origin: i32, bound: i32) -> i32 { origin + r.next_int_bound(bound - origin) }
+
+/// `nextIntBetweenInclusive`.
+@overflow(wrap)
+pub fn RandomSource.between_inclusive(mut r: RandomSource, min: i32, max: i32) -> i32 { r.next_int_bound(max - min + 1) + min }
+
+@overflow(wrap)
+pub fn RandomSource.next_long(mut r: RandomSource) -> i64 {
+    match r.algorithm {
+        .Legacy => {
+            let upper = r.next_bits(32)
+            let lower = r.next_bits(32)
+            (upper.to_i64() << 32) + lower.to_i64()
+        }
+        .Xoroshiro => r.xoroshiro_long(),
+    }
+}
+
+pub fn RandomSource.next_bool(mut r: RandomSource) -> bool {
+    match r.algorithm {
+        .Legacy => r.next_bits(1) != 0,
+        .Xoroshiro => (r.xoroshiro_long() & 1) != 0,
+    }
+}
+
+pub fn RandomSource.next_float(mut r: RandomSource) -> f32 {
+    match r.algorithm {
+        .Legacy => r.next_bits(24).to_f32() * FLOAT_UNIT,
+        .Xoroshiro => unsigned_shift_right(r.xoroshiro_long(), 40).to_f32() * FLOAT_UNIT,
+    }
+}
+
+pub fn RandomSource.next_double(mut r: RandomSource) -> f64 {
+    match r.algorithm {
+        .Legacy => {
+            let upper = r.next_bits(26)
+            let lower = r.next_bits(27)
+            ((upper.to_i64() << 27) + lower.to_i64()).to_f64() * DOUBLE_UNIT_F32.to_f64()
+        }
+        .Xoroshiro => unsigned_shift_right(r.xoroshiro_long(), 11).to_f64() * DOUBLE_UNIT_F32.to_f64(),
+    }
+}
+
+/// `triangle(mean, spread)`.
+pub fn RandomSource.triangle(mut r: RandomSource, mean: f64, spread: f64) -> f64 {
+    let a = r.next_double()
+    let b = r.next_double()
+    mean + spread * (a - b)
+}
+
+/// `consumeCount`.
+pub fn RandomSource.consume_count(mut r: RandomSource, rounds: i32) {
+    for _ in 0..std.num.max(rounds, 0).to_u64() {
+        match r.algorithm {
+            .Legacy => { let _ = r.next_bits(32) }
+            .Xoroshiro => { let _ = r.xoroshiro_long() }
+        }
+    }
+}
+
+/// `fork()`.
+pub fn RandomSource.fork(mut r: RandomSource) -> RandomSource {
+    match r.algorithm {
+        .Legacy => RandomSource.legacy(r.next_long()),
+        .Xoroshiro => {
+            let lo = r.xoroshiro_long()
+            let hi = r.xoroshiro_long()
+            RandomSource.xoroshiro128(Seed128 { lo, hi })
+        }
+    }
+}

@@ -1,39 +1,109 @@
 # Commit review
 
-Baseline: `main` at `c4282a6`. **Hold release.** A failed save can lose chunk data. The harness fixes for missing results are on main. The new comparison rules still need proof from vanilla runs. `harness/known-differences.json` has no entries.
+Baseline: `main` at `a07568c`. Apply the integration policy in `eca1721` and board #98. Check the merged result for conflicts, Blood check, production build, architecture, Python tests and regressions. Keep existing failures and parity gaps visible. They do not block unrelated merges. Release still requires parity.
 
 ## License decision
 
 Coagulate uses GPL-2.0-only (`2172ebe`, `LICENSE` and `README.md`). The user approved the HotSpot translation. Keep the implementation and Git history. No independent rewrite is required. Missing or incorrect notices block the merge. Each derived file must retain the upstream copyright and GPL-2.0 notices and name the exact OpenJDK commit and source path. Verify generator pins, source checksums and both READMEs.
 
+## New risks compared with main
+
+- **Blocks `b49c71d` (#260, #261).** Replacing or removing a bad overlapping slot frees sectors still in use by another slot. The new test writes slot 10 to sector 2 while slot 0 still points there. Main `963cfd8` includes the change. Before `b49c71d`, only stored entries were released. Test with a readable slot 0 and check its contents after reopening.
+
+- **Server and online: squash only.** Both `ddcac2c` and `134ca76` contain ancestor `535eb02`. Its `world/` folder has 24 paths and 16 distinct blobs. None of those blobs occur in either tip tree or in the history of main at `a577002`. Do not merge either branch history into main. Check the squash for all 16 blobs under any path and retain the `/world/` ignore rule.
+
+- **Server `8329c5d` (#162).** The overworld save now replaces `world_border.dat`. A saved `size:128.0f` falls back to `59999968.0` because the reader accepts only Double. Preserve supported numeric values and protect the original file if decoding fails. Test restart and the upper limit of `lerp_time` with a timed border addition.
+
+- **Server `f5619d9` (#30).** Main skips unparseable terrain regions. The new failure path multiplies unchecked coordinates and can mark unrelated chunks unwritable. The new entity and POI loaders also slice malformed filenames. Reject invalid names before either operation. The terrain parser and bad-slot problems already exist on main.
+- **Entities `a866dfd` (#31).** Main has an empty `drop_item_stack` hook. The new implementation queues an unbounded number of requests from a saved count. Validate the count before splitting.
+
 ## Open findings
 
 | Area | Evidence and required change |
 |---|---|
-| Buffered RCON | Online `3023181` calls `process` at `reactor.blood:410` before it drains pending departures. Defer buffered commands under pressure and resume them without another socket write. Test both full channels, a pending leave and shutdown. Keep `online_reactor.blood` with the reactor, tick, tests and main thread handoff. Preserve startup checks. |
+| Held comparison rules | Three village cases support outer attribute order only. Keep the attribute and real-client cadence rules on hold until the complete proof passes. |
+| Protocol provenance (#194, #284) | The author reports that `e4f1aca` used remembered JDK structure. `514ec2d` describes observed Netty behavior. Decision #300 requires the README and decoder comment to describe both the original JDK knowledge and the Netty checks. Verify both after the move to `pkg/core`. |
+| Player statistics (#222) | Online `1d093f2` still writes only time and leave counters. Verify the gameplay statistics survive join, save, leave and restart. |
+| Command storage (#238, #239) | `5165f8d` tests empty namespaces at package level. Verify the production save and load hooks with two namespaces and deletion of the last entry in one. |
+| Join replay (#304) | `a89159a` checks only the first `recipe_book_add`. The first-join capture has a 3-byte packet at sequence 57 and a 171-byte packet at 72. Check both. Reject incomplete attributes and compare modifiers. |
 | Region names | `28f1c6d` slices `r.mca` with reversed bounds. Unchecked region coordinates can overflow or alias another chunk. Share a checked filename parser across terrain and extra stores. |
-| Bad region slots | `28f1c6d` only visits `Region.chunks()`. A bad compression ID leaves the slot out of that list and its sector free for reuse. A neighbor save can erase that sector. Test `Region.faults()` and protect the original bytes in terrain and extra stores. |
+| Bad region slots | `b49c71d` reserves bad compression records on open and checks the header, timestamp and sector after a neighbor write. Server `274d0ac` still visits only `Region.chunks()`. Protect bad slots before direct writes and verify all stores. |
 | Protected chunks | At `28f1c6d`, `save_if_needed` reports success when `write_chunk` refuses an unreadable chunk. Unloading discards edits. Verify feedback and recovery. Test a record with mismatched coordinates too. |
 | Save feedback | `535eb02` corrects the RCON text after the command has already returned success. Online `3f9e605` calls `finish_save_command` for both player and RCON requests. `7833e71` delays result callbacks until the save finishes. Source review confirmed tests for `execute store success` on failure and success, and for retry and reload of an unloaded chunk. Run both tests after merging the server layout. |
 | Server: generator settings | `23b9c1f` and `4b365d8` stop new and saved non-flat worlds before generation. Default properties cannot start until the generator is connected. Test restart, both structure flag values and changed properties. |
-| Block services | Online `eaa5db7` composes the three services. `GameplayHost.Quiet` is still active. Weather, sign and nearby-player checks in `WorldHooks` return false. |
+| Block services | Online `eaa5db7` composes the three services. `1d093f2` now uses `GameplayHooks`, including removed container loot. Weather, sign and nearby-player checks in `WorldHooks` return false. |
 | Player spawn | `23b9c1f` rejects saved X and Z coordinates at both integer extremes. Online `7200f81` includes this change. Verify vanilla border behavior and search order at radii 8 and 32. |
 | Entity and POI saves | `8bd3d6a` calls the unload hook after collecting records. The production hooks still do nothing. Test movement, save, unload, reload and restart. |
 | Structure restoration | `3e90ceb` restores saved references. Server `95cbb3e` now restores every raised chunk before processing generation. Test a saved structure across a chunk boundary in both ticket orders. Restore saved starts within eight chunks before the first generation step. |
-| RCON barrier | At `02d6433`, a simulated timeout during the join barrier left the step and run successful. A late reply can become the next command output because `Rcon.command` ignores the request ID. Fail the lane and reject stale replies. |
-| Off-plan traces | At `938c811`, both lanes recorded a different join from the plan in a synthetic test. Both failed, but `compare_traces` still ran once. Skip trace pairing after a plan failure. The revised `entities-mobs` scenario no longer exercises AI or mob drops. Track that coverage separately. |
-| Held rules | `d05d1fe` disables both held rules in normal comparisons. Its proof cannot pass while either stays held. A synthetic zero baseline with evidence for every active rule returned 1 for both held rules. Report held evidence separately. Require zero baseline and evidence for all active rules. Test both outcomes. |
+| Current replay | Use only `20261227T150453Z` at `637f4b0`. Three earlier runs shared the same lab and were discarded. Require exclusive access to the Compose project before any server reset. Check masked cells and active proof against the captured plans. `4e33d49` adds an animal scenario after this replay started. |
 | Harness evidence | `20261227T100846Z/report.json` has 17 failed entries out of 36 and 159 unknown differences. Two entries only capture data. The run predates fixes. Its completed `prove.json` has baseline 159. All 31 listed rules had positive counts. The run omits `unordered_game_rule_values` and `respawn_head_yaw`. The capture is archived. `8d1f5c4` removed the unproved ender pearl pitch exception. Require a new replay with zero baseline differences. The archived `20261227T024801Z/prove.json` has 302 baseline differences. Check the new self-run for `advancement_layout`, `latency_timing`, `tick_stats`, `unsigned_chat_time`, `unordered_gamerule_nodes` and both chat directions. |
 | Random source integration | Keep online `eaa5db7` when merging server changes. The test draws a block sound and a server sound from the same level source. |
 | Block ticks | `8721155` implements precipitation. Server `2632825` still discards the chosen position in `game_chunks.blood:554`. Verify climate, precipitation and shared random positions through the server tick. `5489bab` scans direct and stale sections for live ticking states. Source review confirmed tests for removal of the last wheat, an inactive direct section and three draws for live wheat. |
 | Server interactions | The clean `17a1d28` check failed the honey piston trace at ticks 2–6 and the upward piston trace at ticks 2–8. An isolated native run reproduced the failure. Both machines used trace `b6ad770f91a7`. `pkg/entity/mob_extensions.blood:414–416` uses a static shape for items on moving blocks. `03f6e1b` tests plate contact and piston requests with a helper that ticks entities before block entities. Server `89582c5` now calls `systems_level_tick` before `finish_level_tick`, which ticks block entities. Test the production `World.tick` sequence without extra stages. |
-| Give command | Before enabling `/give`, apply the fake and targeted drop flags from gameplay `0557bdf` in `take_gameplay_drops`. Entities `072e3b2` still ignores both flags. Test pickup with a second player. |
-| Online generated data | `7d67be4` has 125 suffocating states in its generated table. The local blocks table has 3,052. Regenerate and retest all 2,927 differences. The `9b39d59` check still failed on state 1 (flags 90161 and 254001). |
+| Container drops | **Blocker at `3c03707`.** `items_of` copies the saved count. `EntityHooks.drop_item_stack` splits it into queued requests before validation. A count of 2,147,483,647 requires at least 71,582,789 requests. Check the saved stack before splitting or narrowing its count. Test invalid counts and preserve the random draws for empty slots. |
+| Execute on | At `02c6662`, the server implements neither `Host.entity_relation` nor `Host.vehicle`. Even the vehicle fallback returns no entity. Connect the production adapter and test riding and passenger order with real entities. |
+| Give command | Before enabling `/give`, apply the fake and targeted drop flags from gameplay `0557bdf` in `take_gameplay_drops`. Entities `3c03707` still ignores both flags. Test pickup with a second player. |
 | Game mode attributes | Online `15b863e` requires `ranges_dirty` until the gameplay tracker is integrated. Then use `bc8179a` without that conditional or the `old` local. Run both the exact packet and decoded observer tests. The stable `0557bdf` run passed the decoded test with each range ID required exactly once. |
+| Book editing | At `ff2546a`, only package tests call `Game.edit_book`. Connect the inbound packet and test editing and signing through the server. |
 | Gameplay packets | `33f3cdb` still uses local failure text for the disconnect reason. Verify the vanilla message and complete inbound packet validation. |
 | World generation | Verify strict Blood tests from a clean export of `27eecad`. The split files and upstream notices passed review. |
 
 ## Verified changes
+
+- **Worldgen `a577002` (#315).** The lead reports a clean export. I checked all 15 batch logs and name lists against the 171 distinct test declarations. Fourteen batches passed 12 each and one passed 3. No tests were missing, duplicated, skipped or refused. The logs do not identify the source revision. The worldgen package and Python oracle trees match main `a07568c`. I reran all 26 oracle tests successfully. Saved structure restoration still needs the server integration tests.
+
+- **Main `a07568c` (#191, #268).** All 11 inventory and village checks passed. The real-client runner returns the game time after checking liveness. The village validator accepted 24 recorded attribute readings and rejected 168 amount substitutions.
+- **Signed captures (#39).** Both machines now have matching default files with 777 and 771 authenticated frames and matching service data. Independent checks verified the protocol, frame sequence, length, count and clean end records. The lead reports the default replay passed.
+
+- **Protocol `7212bf3`.** An independent Java 25.0.5.1 run on x570 with Netty 4.2.19 reproduced all 100 expected hashes for 200,000 UTF-8 inputs. This verifies the test data. Source review of `e0a037d` confirmed the first nonblank record determines the header and displaced headers fail. The lead reports 218 protocol tests passed.
+
+- **Saved files `6b3f353` (#252).** All 118 rule tests passed. Six independent controls detected dotted NBT and JSON keys, a changed duplicate JSON key, an unrelated region file and orphan external files in both terrain and entity folders.
+- **Codegen `7d1da02`.** The revision stayed clean throughout the check. Architecture, generated data, Blood check, production build and Python checks passed (324 tests, one skipped). The system killed Blood tests under the 5 GiB limit and lint failed. Independent edits to each capture script, the shared lab script and the extractor shell script changed the cache key. Restoring each source restored the key. Python bytecode had no effect.
+
+- **Shared seeds.** The seed implementation and tests match between server `274d0ac` and online `1d093f2`. Gameplay `5cb271f` contains the removed-container loot hook and includes main `161ca32`.
+
+- **Harness `2f787aa`.** All 109 rule tests passed. Invalid game-time replies stopped the lane after one step. In diagnostic mode all six village differences disappeared. Malformed attributes, a nested say command, signed zero changes and a nonempty tick-end packet stayed distinct.
+- **Online `a62f130` (#39).** The local worktree and x570 `scratch/online-build` had identical generated block data. All 37,840 suffocation flags matched the oracle, with 3,052 set and 2,927 additions. Regenerate per worktree. The six channel files cover only `5c2bd27..a62f130`. Keep the earlier authentication, reactor, tick and main thread changes. The reactor drains the channel before the remaining replies from `Completion`.
+- **Online `d95f433`.** Only four test files changed. The x570 signed replay files contain 777 and 771 authenticated frames and match all 12 selected frames per lane. Service files match. The login trace contains 8,782 frames. The unsigned traces contain 268 and 239. All five passed independent sequence, length and end checks.
+
+- **Online `5c2bd27`.** The `/world/` rule matches all 24 historical paths. Source review confirmed the pending save keeps the score unset on the first attempt and at zero during the retry. The tick loop test queues RCON requests directly and checks zero after failure and one after success. It uses an in-memory file system. The lead reports that the four-tick backlog and mock profile checks passed. The squash requirement still applies.
+
+- **Online `134ca76`.** Only the backlog test changed. Source review confirmed that both channels fill, the departure precedes one buffered command without a new socket event, reads resume after the reply, and shutdown blocks the next command. Keep `online_reactor` with the reactor, tick loop and main entry point. Retain the startup checks. The lead reports 257 grouped server tests passed.
+- **Testsuite `48d4ea2` (#161).** All 20 restart and saved-container tests passed in an export. Six independent checks rejected freeze and force-load errors in either lane or both lanes.
+
+- **Protocol `3b74ac8` (#127).** Source review confirmed that a duplicate end or appended frame fails. The scanner accepts trailing blank lines and headerless codegen data. The lead reports 56,768 matching packets.
+
+- **Protocol captures (#127).** Both explicit `diff` output folders match the scanner. Both plans passed. The three traces have 238, 1,270 and 1,821 frames, one header, one final end, matching counts and no proxy errors. The configuration trace contains `server_links`, `resource_pack_push` and `resource_pack`.
+
+- **Online `987d147`.** Keep this revision with `173318e` and `3023181`. The queue now holds the RCON continuation until a full read fits and earlier departures clear. Source review confirmed tests one slot below the threshold and at the threshold. The socket test checks unchanged input, delivery before shutdown and no further command after shutdown. The lead reports 257 server tests passed in groups and 79 network tests passed again after lint changes.
+
+- **Saved components `7376cf9` (#92).** Independent replay of `20261227T152230.039310Z` passed 2/2. Changing `flag: 1b` to `flag: 1` in both lanes failed at save and, in a separate check, at reload. The original evidence was unchanged.
+
+- **Harness `77d234a`.** All 11 lock and retention tests passed on main. A busy project exits with status 3 before proof. A reused run path exits with status 2.
+- **Testsuite `7376cf9`.** The export passed 112 suite tests and skipped the generated-data matrix. Four independent binary NBT checks accepted the matching stack data and rejected a changed array type, float width or list order.
+
+- **Main `d37d211`.** All 26 worldgen oracle tests now run and pass. The worldgen package and oracle files match `3dd65c3`. CI uses Bash with pipe failure detection at `a9099ff`.
+- **Harness `f781310`.** All 97 rule tests passed from an export. The Compose project lock precedes server resets. The self-check folder lock spans retention and proof. The busy exit path still needs a guard.
+
+- **Server `92df97f`.** Source review confirmed that the unreadable `level.dat` test checks failure without a backup, recovery with one and unchanged region bytes in both cases.
+
+- **Worldgen `30935bd`.** This revision adds only saved-locate oracle tests to `27eecad`. All 26 Python oracle tests passed in a clean export.
+- **Online `173318e` integration.** The five files in the handoff list match the full diff from `15b863e`. The online lead reports 256 server tests passed in four groups, plus check and build. Preserve the server startup checks.
+
+- **Online `173318e`.** Pending departures and buffered commands share a queue. `987d147` also delays decoding. The test drains the backlog, departure, command and shutdown in order without another write. Keep the reactor, `online_reactor`, tick and main thread handoff together with the startup checks.
+- **Server `7eb31ba`.** The generator restart test now compares the saved settings file byte for byte after the property change.
+
+- **Harness `f64b226`.** All 95 rule tests passed from an export. An independent send timeout test confirmed that the next command fails before it sends or receives data.
+
+- **Testsuite `f9d6628`.** The export passed 93 of 94 suite tests. The matrix test requires generated vanilla data and was skipped. `require_change` uses distinct parsed entity values on verified ticks in each lane.
+
+- **Harness `221ecf5`.** All 94 rule tests passed from an export. Three independent simulations of `prove_rules.main` passed: a clean baseline with full active evidence returned 0, a dirty baseline returned 1, and missing active evidence returned 1. Held rules now supply diagnostics only.
+
+- **Gameplay `ff2546a`.** Source review closed the encoding cleanup and duplicate range findings. `gameplay_end_failed` calls `kick`, which calls `leave`. The player and observer must each receive one update. Negative tests reject either duplicate range and a missing range. Keep main’s deferred save callbacks and permission tree update. The worktree had local changes, so the full check for this tip remains open.
+
+- **Harness `21f1201`.** All 150 harness tests passed from a clean export. A barrier failure now stops the lane and marks both step and run. Wrong reply IDs and receive timeouts prevent command reuse. Each live player must return the step Ping value after the RCON reply.
+
+- **Harness `8c864f1`.** All 86 rule tests passed from an export. Plan failures now prevent trace pairing. Mob AI and drops have separate capture-only scenarios. In a 23-cell test, the report kept all 21 matching evidence records and left both the third value and the cell without evidence visible.
 
 - **Harness `d05d1fe`.** All 85 rule tests passed from an export. Both held rules are off by default. The proof exit status remains open.
 
@@ -43,9 +113,9 @@ Coagulate uses GPL-2.0-only (`2172ebe`, `LICENSE` and `README.md`). The user app
 
 - **Harness `437f0c6`.** All 81 rule tests passed. A runner error or a step that differs from the plan prevents the affected pair from supplying random pitch evidence.
 
-- **Online `3023181`.** Source review confirmed that service updates now use the request backlog. The capacity-one test requires play packet 42, the service update and play packet 43 in that order. Buffered RCON remains open.
+- **Online `3023181`.** Source review confirmed that service updates now use the request backlog. The capacity-one test requires play packet 42, the service update and play packet 43 in that order.
 
-- **Harness retention `53b0873`.** All 77 rule tests and six independent simulations passed. Failed runs preserved prior captures. A missing report stopped proof. The script accepted 999 and rejected 1000 and 2⁶⁴ before orchestration.
+- **Harness retention: closed on main `b7ddee4`.** Both `8d1f5c4` and `53b0873` are merged. All seven `SelfCheckTest` cases passed from a clean export of main. At `53b0873`, all 77 rule tests and six independent simulations passed. Failed runs preserved prior captures. A missing report stopped proof. The script accepted 999 and rejected 1000 and 2⁶⁴ before orchestration.
 
 - **Harness `e71d267`.** All 73 rule tests passed. Five independent traces confirmed that an old removal no longer hides head yaw after tracking resumes. A subsequent removal still counts for a new entity ID. Approval requires the clean vanilla replay.
 
@@ -76,7 +146,7 @@ Coagulate uses GPL-2.0-only (`2172ebe`, `LICENSE` and `README.md`). The user app
 
 - **Locate captures, `5c18e46`.** Each x570 file matched all 20 planned queries exactly once. Source review confirmed seed, coordinate and field checks. Saved-start lookup errors now fail independently of the returned position.
 
-- **Locate oracle, `2c26f4b`.** All six mock tests passed. Independent simulation of reader startup failure confirmed that the process was killed and reaped before temporary directory cleanup. The oracle uses a unique temporary directory after input validation.
+- **Locate oracles: safety finding closed at `30935bd`.** All ten focused tests passed from an export. The saved-world oracle checks the seed and chunk coordinates before file operations. Both JVM runs stop and wait for exit before cleanup. Main `b7cecc9` contains neither locate script. At `2c26f4b`, all six original tests passed. Independent simulation of reader startup failure confirmed that the process was killed and reaped before temporary directory cleanup. The oracle uses a unique temporary directory after input validation.
 
 - **Shape captures, `f14ad31`.** Source review confirmed that the state test rejects missing, repeated and out-of-range IDs before lookup. The x570 fixture contains 5,441 distinct IDs.
 
@@ -202,7 +272,23 @@ Architecture passed on `d7fa565`. The nine clean branch checks passed architectu
 
 All nine checks timed out on overworld single chunks and terrain vectors. The entities and harness checks reused 897 and 782 cached test results respectively. The scenario suite and harness branches also timed out on UI and world packets. These results do not identify which branch introduced a failure.
 
+Blocks `c9abfa3` passed architecture, Blood check, build, 136 harness tests and six codegen tests. The system killed Blood tests. Lint failed and worldgen discovery found zero tests.
+
+Online `173318e` ended with local edits to `reactor_backlog_tests.blood`. The system killed the Blood test process. This check cannot verify the committed revision.
+
+Worldgen `27eecad` passed architecture, Blood check, build and both Python suites (101 harness and 6 codegen). Lint failed. The system killed the Blood test process under the 3,500 MB limit. A later server check crossed `92df97f` to `f5619d9` with local changes. The system killed the test process under the 5 GiB limit. Server `c006f50` also lost its Blood test process and ended with changes in `server/persist/game_save_tests.blood`. This check cannot verify the committed server revision.
+
 Worldgen `bd585e2` passed Blood check, the server build and both Python suites (101 harness and 2 codegen). Architecture, lint and Blood tests failed. Of 1,105 tests, 1,092 passed. All 13 failures were outside worldgen. UI and world packet tests timed out. The decorated chunk timeout from `5444252` did not recur.
+
+The testsuite check crossed `6b00261` to `0e4925c` and ended with an untracked scenario. The system killed Blood tests. An export of `0e4925c` passed 115 suite tests with one skip.
+
+The online check crossed `a62f130` to `d95f433`. Blood passed 1,183 of 1,194 tests. The run included an old block table, SNBT, component, physics and worldgen failures. Lint failed. The server check crossed `ddcac2c` to `87c607e` with stale generated data and local heightmap changes. The harness check crossed `2f787aa` to `d55bc9d`. Both lost the Blood test process under the 5 GiB limit and failed lint. None verifies a single revision.
+
+The online check at `134ca76` ended with edits to `.gitignore` and three test files. Architecture, Blood check, build and 107 Python tests passed. Blood lint failed and the system killed Blood tests under the 5 GiB limit. This run cannot verify the committed revision.
+
+The `3b74ac8` protocol check ended with local decoder changes. Architecture, generated data, Blood check, build and Python checks passed with one skip. Blood lint failed and the system killed Blood tests under the 5 GiB limit. The run cannot verify the committed revision.
+
+The protocol check crossed `fe68296` to `e84b031` and ended with edits to `golden_tests.blood`. The system killed Blood tests under the 5 GiB limit. This run cannot verify either revision.
 
 The protocol check crossed `0c01d28` to `7ac9aa5`. The system killed the Blood test process. The `15b863e` online check ended with three modified files, including `online_reactor.blood`. It cannot verify the committed revision. Online changed from `7200f81` to `6892344` and server from `367dbac` to `9889fc8` during checks. Both ended with local changes. Entities changed from `83bcb3c` to `1d5a767` during a check. Its result cannot verify either revision.
 

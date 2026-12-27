@@ -50,6 +50,7 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.flag.FeatureFlagSet;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.StructureManager;
 import net.minecraft.world.level.WorldDataConfiguration;
 import net.minecraft.world.level.WorldGenLevel;
 import net.minecraft.world.level.biome.Biome;
@@ -103,7 +104,7 @@ public final class FeatureOracle {
             return;
         }
         if (args.length < 5) {
-            System.err.println("usage: FeatureOracle full|single|counts|terrain|survey DIMENSION SEED CX CZ [CX CZ ...] [nostructures]");
+            System.err.println("usage: FeatureOracle full|single|counts|terrain|survey DIMENSION SEED CX CZ [CX CZ ...] [nostructures] [name=TAG]");
             System.exit(2);
         }
         String mode = args[0];
@@ -111,13 +112,16 @@ public final class FeatureOracle {
         long seed = Long.parseLong(args[2]);
         List<String> rest = new ArrayList<>(List.of(args).subList(3, args.length));
         boolean structures = !rest.remove("nostructures");
+        // "name=TAG" adds TAG to the output file name, so that target sets do not replace each other.
+        String tag = rest.stream().filter(a -> a.startsWith("name=")).map(a -> "-" + a.substring(5)).findFirst().orElse("");
+        rest.removeIf(a -> a.startsWith("name="));
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         ChunkOracle.World world = new ChunkOracle.World(dimension, seed);
         Decorator decorator = new Decorator(world, seed, structures);
         List<String> out = new ArrayList<>();
         out.add("meta " + mode + " " + dimension + " " + seed + " " + world.height.getMinY() + " " + world.height.getHeight() + " "
-            + (structures ? "structures" : "nostructures"));
+            + (structures ? "structures" : "nostructures") + " nbt");
         for (int i = 0; i + 1 < rest.size(); i += 2) {
             int cx = Integer.parseInt(rest.get(i)), cz = Integer.parseInt(rest.get(i + 1));
             world.chunks.clear();
@@ -156,7 +160,7 @@ public final class FeatureOracle {
             }
             System.err.println("done " + cx + " " + cz);
         }
-        Path file = Path.of("feature-" + mode + "-" + dimension + "-" + seed + (structures ? "" : "-nostructures") + ".txt");
+        Path file = Path.of("feature-" + mode + "-" + dimension + "-" + seed + (structures ? "" : "-nostructures") + tag + ".txt");
         try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(file))) {
             for (String line : out) w.println(line);
         }
@@ -164,22 +168,44 @@ public final class FeatureOracle {
         System.exit(0);
     }
 
-    /// Math.sin and Math.cos of the angles that features draw (nextFloat() * PI and others), as raw bits.
+    /// Math.sin, Math.cos and Math.pow (raw bits) for the arguments that generation uses and for the
+    /// special cases of the HotSpot stubs.
     static void writeTrig() throws Exception {
         java.util.Random random = new java.util.Random(42L);
         List<String> out = new ArrayList<>();
-        for (int i = 0; i < 20000; i++) {
-            double x = i < 10000 ? random.nextFloat() * (float)Math.PI : (random.nextDouble() - 0.5) * 20.0;
+        for (int i = 0; i < 24000; i++) {
+            double x;
+            if (i < 10000) x = random.nextFloat() * (float)Math.PI;
+            else if (i < 20000) x = (random.nextDouble() - 0.5) * 20.0;
+            else if (i < 22000) x = (random.nextDouble() - 0.5) * 2.0e6;
+            else if (i < 23000) x = (random.nextDouble() - 0.5) * Math.pow(10.0, random.nextInt(300));
+            else x = Double.longBitsToDouble(random.nextLong());
             out.add("trig " + Double.doubleToRawLongBits(x) + " " + Double.doubleToRawLongBits(Math.sin(x)) + " " + Double.doubleToRawLongBits(Math.cos(x)));
         }
-        for (int i = 0; i < 20000; i++) {
-            double r = random.nextDouble() * 0.384;
-            double e = i % 2 == 0 ? 1.3333333333333333 : 0.6666666666666666;
-            out.add("pow " + Double.doubleToRawLongBits(r) + " " + Double.doubleToRawLongBits(e) + " " + Double.doubleToRawLongBits(Math.pow(r, e)));
+        double[] special = {0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 2.0, -2.0, 3.0, -3.0, 2.5, -2.5, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY, Double.NaN,
+            1e308, -1e308, 1e-308, Double.MIN_VALUE, -Double.MIN_VALUE, 0.9999999999999999, 1.0000000000000002, 1023.0, 1075.0, -1075.0, 1e10, -1e10, Math.E, 4.0e15, 9.007199254740993e15};
+        for (double x : special) {
+            for (double y : special) pow(out, x, y);
+        }
+        for (int i = 0; i < 70000; i++) {
+            double x, y;
+            int kind = i / 10000;
+            if (kind == 0) { x = random.nextDouble() * 0.384; y = i % 2 == 0 ? 1.3333333333333333 : 0.6666666666666666; }
+            else if (kind == 1) { x = Math.E; y = -(random.nextDouble() * 400.0) / 16.0; }
+            else if (kind == 2) { x = Math.exp((random.nextDouble() - 0.5) * 100.0) * (random.nextBoolean() ? 1 : -1); y = (random.nextDouble() - 0.5) * 40.0; }
+            else if (kind == 3) { x = (random.nextDouble() - 0.5) * 20.0; y = random.nextInt(41) - 20; }
+            else if (kind == 4) { x = 1.0 + (random.nextDouble() - 0.5) * 0.2; y = (random.nextDouble() - 0.5) * 2000.0; }
+            else if (kind == 5) { x = Math.exp((random.nextDouble() - 0.5) * 60.0); y = (random.nextDouble() - 0.5) * 100.0; }
+            else { x = Double.longBitsToDouble(random.nextLong()); y = random.nextBoolean() ? Double.longBitsToDouble(random.nextLong()) : random.nextInt(9) - 4; }
+            pow(out, x, y);
         }
         try (PrintWriter w = new PrintWriter(Files.newBufferedWriter(Path.of("feature-trig.txt")))) {
             for (String line : out) w.println(line);
         }
+    }
+
+    private static void pow(List<String> out, double x, double y) {
+        out.add("pow " + Double.doubleToRawLongBits(x) + " " + Double.doubleToRawLongBits(y) + " " + Double.doubleToRawLongBits(Math.pow(x, y)));
     }
 
     static final class Decorator {
@@ -198,7 +224,7 @@ public final class FeatureOracle {
             this.seed = seed;
             this.structures = structures;
             this.structureManager = new ChunkOracle.OracleStructureManager(world, new WorldOptions(seed, structures, false));
-            this.serverLevel = FakeServerLevel.create(world);
+            this.serverLevel = FakeServerLevel.create(world, seed, structures, this.structureManager);
             this.uncachedBiomes = new net.minecraft.world.level.biome.BiomeManager(
                 world.generator.getBiomeSource().createUncachedResolver(world.randomState), net.minecraft.world.level.biome.BiomeManager.obfuscateSeed(seed));
             this.featuresPerStep = (Supplier<List<FeatureSorter.StepFeatureData>>)field(ChunkGenerator.class, "featuresPerStep").get(world.generator);
@@ -392,6 +418,14 @@ public final class FeatureOracle {
             List<String> be = new ArrayList<>();
             for (BlockPos b : entities) be.add(b.getX() + "," + b.getY() + "," + b.getZ());
             out.add(listRecord("blockentities " + head, be));
+            // The saved NBT of each block entity and each entity, one record each (SNBT ends the line).
+            for (BlockPos b : entities) {
+                CompoundTag tag = chunk.getBlockEntityNbtForSaving(b, this.world.access);
+                out.add("benbt " + head + " " + b.getX() + "," + b.getY() + "," + b.getZ() + " " + tag);
+            }
+            List<CompoundTag> saved = chunk.getEntities();
+            out.add("entities " + head + " " + saved.size());
+            for (int i = 0; i < saved.size(); i++) out.add("entity " + head + " " + i + " " + saved.get(i));
         }
     }
 
@@ -401,7 +435,7 @@ public final class FeatureOracle {
         return sb.toString();
     }
 
-    private static final class Rle {
+    static final class Rle {
         private final StringBuilder sb;
         private String last;
         private int count;
@@ -454,20 +488,27 @@ public final class FeatureOracle {
         RegistryAccess access;
         DimensionType type;
         int seaLevel;
+        long seed;
+        StructureManager structures;
 
         private FakeServerLevel() {
             super(null, null, null, null, null, null, null, false);
         }
 
-        static FakeServerLevel create(ChunkOracle.World world) throws Exception {
+        static FakeServerLevel create(ChunkOracle.World world, long seed, boolean structures, StructureManager structureManager) throws Exception {
             FakeServerLevel level = (FakeServerLevel)UNSAFE.allocateInstance(FakeServerLevel.class);
             level.access = world.access;
             level.type = world.access.lookupOrThrow(Registries.DIMENSION_TYPE).getValueOrThrow(
                 net.minecraft.resources.ResourceKey.create(Registries.DIMENSION_TYPE, world.levelKey.identifier().equals(Identifier.withDefaultNamespace("overworld"))
                     ? Identifier.withDefaultNamespace("overworld") : world.levelKey.identifier()));
             level.seaLevel = world.generator.getSeaLevel();
+            level.seed = seed;
+            level.structures = structureManager;
+            // Mobs that structures spawn get equipment, so item components must be bound as after a data load.
+            net.minecraft.core.registries.BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(world.access).forEach(c -> c.apply());
             MinecraftServer server = (MinecraftServer)UNSAFE.allocateInstance(DedicatedServer.class);
             put(server, MinecraftServer.class, "structureTemplateManager", world.templates);
+            put(server, MinecraftServer.class, "worldGenSettings", new net.minecraft.world.level.levelgen.WorldGenSettings(new WorldOptions(seed, structures, false), null));
             put(level, ServerLevel.class, "server", server);
             ChunkMap chunkMap = (ChunkMap)UNSAFE.allocateInstance(ChunkMap.class);
             put(chunkMap, ChunkMap.class, "worldGenContext", new WorldGenContext(level, world.generator, world.templates, null, null, null));
@@ -476,6 +517,21 @@ public final class FeatureOracle {
             put(cache, ServerChunkCache.class, "chunkMap", chunkMap);
             put(level, ServerLevel.class, "chunkSource", cache);
             return level;
+        }
+
+        @Override
+        public StructureManager structureManager() { return this.structures; }
+
+        @Override
+        public LevelData getLevelData() { return OracleRegion.NEW_WORLD; }
+
+        EnvironmentAttributeSystem attributes;
+
+        // Villager brains read the time of day while they are made.
+        @Override
+        public EnvironmentAttributeSystem environmentAttributes() {
+            if (this.attributes == null) this.attributes = EnvironmentAttributeSystem.builder().addStaticLayers(this).build();
+            return this.attributes;
         }
 
         @Override
@@ -492,13 +548,19 @@ public final class FeatureOracle {
 
         @Override
         public int getSeaLevel() { return this.seaLevel; }
+
+        @Override
+        public long getSeed() { return this.seed; }
+
+        @Override
+        public net.minecraft.world.level.gamerules.GameRules getGameRules() { return new net.minecraft.world.level.gamerules.GameRules(this.enabledFeatures()); }
     }
 
     /// A WorldGenLevel over the oracle chunks with the behaviour of WorldGenRegion during FEATURES: chunks
     /// at distance 1 are the TERRAIN chunks of the oracle world, chunks at distance 2 to 8 are empty chunks at
     /// STRUCTURE_STARTS (vanilla can see other states there, depending on timing), and writes are limited to
     /// distance 1. Light comes from a light engine with no lit chunk, as before INITIALIZE_LIGHT.
-    static final class OracleRegion implements WorldGenLevel {
+    static class OracleRegion implements WorldGenLevel {
         final Decorator decorator;
         final ProtoChunk center;
         final int centerX;
@@ -646,7 +708,8 @@ public final class FeatureOracle {
 
         @Override
         public boolean addFreshEntity(final Entity entity) {
-            // Entities are not part of the dump.
+            // As WorldGenRegion: the chunk keeps the saved entity (after finalizeSpawn).
+            this.getChunk(SectionPos.blockToSectionCoord(entity.getBlockX()), SectionPos.blockToSectionCoord(entity.getBlockZ())).addEntity(entity);
             return true;
         }
 
@@ -693,7 +756,9 @@ public final class FeatureOracle {
 
         @Override
         public DifficultyInstance getCurrentDifficultyAt(final BlockPos pos) {
-            throw new UnsupportedOperationException("difficulty");
+            // A new world: game time 0, no inhabited time, the default difficulty.
+            net.minecraft.world.level.MoonPhase phase = this.environmentAttributes.getValue(net.minecraft.world.attribute.EnvironmentAttributes.MOON_PHASE, pos);
+            return new DifficultyInstance(net.minecraft.world.Difficulty.EASY, 0L, 0L, DimensionType.MOON_BRIGHTNESS_PER_PHASE[phase.index()]);
         }
 
         @Nullable

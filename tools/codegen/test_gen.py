@@ -109,39 +109,15 @@ class ConcurrentCacheTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(out_dir, "stamp-fake.sha256")))
 
 
-class GeneratedFilesTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def script(self, body):
-        path = os.path.join(self.tmp.name, "extra.py")
-        with open(path, "w") as f:
-            f.write("import os, sys\nout = sys.argv[1]\n" + body)
-        return path
-
-    def test_files_are_added(self):
-        files = {"package.blood": "x"}
-        gen.add_generated_files(files, self.script("open(os.path.join(out, 'hotspot_math.blood'), 'w').write('m')\n"), self.tmp.name)
-        self.assertEqual(files, {"package.blood": "x", "hotspot_math.blood": "m"})
-
-    def test_missing_script_is_skipped(self):
-        files = {"package.blood": "x"}
-        gen.add_generated_files(files, os.path.join(self.tmp.name, "absent.py"), self.tmp.name)
-        self.assertEqual(files, {"package.blood": "x"})
-
-    def test_failures_fail(self):
-        from generator.common import GenError
-        with self.assertRaises(Exception):
-            gen.add_generated_files({}, self.script("sys.exit(3)\n"), self.tmp.name)
-        with self.assertRaises(GenError):
-            gen.add_generated_files({}, self.script(""), self.tmp.name)
-        with self.assertRaises(GenError):
-            gen.add_generated_files({"package.blood": "x"}, self.script("open(os.path.join(out, 'package.blood'), 'w').write('y')\n"), self.tmp.name)
-        with self.assertRaises(GenError):
-            gen.add_generated_files({}, self.script("open(os.path.join(out, 'notes.txt'), 'w').write('y')\n"), self.tmp.name)
+class CheckTreeTest(unittest.TestCase):
+    def test_stale_missing_and_extra_files(self):
+        with tempfile.TemporaryDirectory() as out:
+            files = {"a.blood": "1", "b.blood": "2"}
+            gen.write_tree(out, files)
+            self.assertEqual(gen.check_tree(out, files), 0)
+            self.assertEqual(gen.check_tree(out, {"a.blood": "1", "b.blood": "changed"}), 1)
+            self.assertEqual(gen.check_tree(out, {"a.blood": "1"}), 1)
+            self.assertEqual(gen.check_tree(out, dict(files, **{"c.blood": "3"})), 1)
 
 
 class CaptureCheckTest(unittest.TestCase):

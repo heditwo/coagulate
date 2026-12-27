@@ -1,0 +1,761 @@
+// Game state. Only the tick thread owns a World.
+namespace coagulate.game
+
+pub const KEEP_ALIVE_INTERVAL_MS: u64 = 15000
+pub const KEEP_ALIVE_TIMEOUT_MS: u64 = 30000
+pub const TIME_SYNC_TICKS: u64 = 20
+pub const FIRST_TELEPORT_ID: i32 = 1
+pub const MAX_UNACKED_BATCHES: u32 = 10
+/// Vanilla sends everyone's latency to everyone every 600 ticks.
+pub const LATENCY_SYNC_TICKS: u64 = 600
+
+pub struct Settings {
+    chat: chat.Policy = chat.Policy {}
+    seed: i64
+    max_players: u64
+    view_distance: u8 = 10
+    simulation_distance: u8 = 10
+    difficulty: u8 = 1
+    game_mode: u8 = 0
+    hardcore: bool = false
+    motd: str = ""
+    compression: protocol.Compression = protocol.Compression.disabled()
+    level_name: str = "world"
+    /// The world folder (the level name relative to the working directory); empty for a world
+    /// that is never saved, as in tests.
+    world_dir: str = ""
+    /// The flat layers (block id, height) and biome, as world_gen_settings.dat stores them.
+    flat_layers: Vec<(str, u32)> = []
+    flat_biome: str = "minecraft:plains"
+    /// The world preset (level-type): minecraft:normal, minecraft:flat, minecraft:amplified,
+    /// minecraft:large_biomes.
+    level_type: str = "minecraft:flat"
+    generate_structures: bool = false
+    bonus_chest: bool = false
+    /// The saved world_gen_settings of an existing world, written back unchanged.
+    generator: Option<nbt.Compound> = .None
+    op_level: i32 = 4
+    /// Where ops.json is; empty to keep operators in memory only.
+    ops_path: str = ""
+}
+
+/// Framed bytes for one connection. `close` ends the connection after the bytes.
+pub struct Outgoing {
+    conn: u64
+    bytes: Vec<u8>
+    close: bool
+    encode_error: Option<protocol.EncodeError> = .None
+}
+
+pub struct Player {
+    chat: chat.State = chat.State.new()
+    text_filtering: bool = false
+    properties: Vec<protocol.ProfileProperty> = []
+    conn: u64
+    entity_id: i32
+    name: str
+    uuid: core.Uuid
+    x: f64
+    y: f64
+    z: f64
+    yaw: f32 = 0.0
+    pitch: f32 = 0.0
+    on_ground: bool = false
+    requested_view: u8
+    skin_parts: u8 = 0x7F
+    center_x: i32
+    center_z: i32
+    pending_teleport: i32 = 0
+    tracking: Tracking = Tracking {}
+    game_mode: u8 = 0
+    /// A move packet came since the last client_tick_end.
+    moved_this_tick: bool = false
+    /// Ticks played (play_time and the other time statistics).
+    stats_ticks: u64 = 0
+    leave_game: u64 = 0
+    teleport_seq: i32 = 0
+    dead: bool = false
+    /// Packets that commands made for this player, sent on the next tick.
+    outbox: Vec<Vec<u8>> = []
+    encode_error: Option<protocol.EncodeError> = .None
+    loaded: bool = false
+    /// The packets vanilla sends on the tick after the join are still due.
+    fresh: bool = true
+    sent: Set<i64> = Set.new()
+    queue: Vec<(i32, i32)> = []
+    desired_per_tick: f32 = 9.0
+    batch_quota: f32 = 0.0
+    unacked: u32 = 0
+    max_unacked: u32 = 1
+    keep_alive_id: i64 = 0
+    keep_alive_pending: bool = false
+    keep_alive_sent_ms: u64 = 0
+    latency_ms: i32 = 0
+}
+
+/// Everything but the player list, so that code can read it while it changes a player.
+pub struct Core {
+    settings: Settings
+    /// The seeds of vanilla's random sources.
+    seeds: Seeds = Seeds {}
+    game_time: u64 = 0
+    /// Total ticks of the minecraft:overworld clock (time of day is this modulo 24000).
+    clock: i64 = 0
+    rules: coagulate.rules.Rules = coagulate.rules.Rules {}
+    /// Force-loaded chunks, in the order they were added.
+    forced: Vec<i64> = []
+    /// Vanilla's WeatherData: the flags and the three timers.
+    raining: bool = false
+    thundering: bool = false
+    rain_time: i64 = 0
+    thunder_time: i64 = 0
+    clear_time: i64 = 0
+    /// The rain and thunder levels (0 to 1) that move by 0.01 per tick.
+    rain_level: f32 = 0.0
+    thunder_level: f32 = 0.0
+    /// Game events (event, value) the weather sends to every player this tick.
+    weather_events: Vec<(u8, f32)> = []
+    frozen: bool = false
+    step_remaining: i64 = 0
+    sprint_remaining: i64 = 0
+    /// Players that a command disconnected: connection, reason, and the reason as plain text.
+    pending_disconnects: Vec<(u64, protocol.Text, str)> = []
+    /// enforce-whitelist: white list changes disconnect players who are not on it.
+    enforce_whitelist: bool = false
+    /// Ticks since the level last had players or forced chunks (ServerLevel.emptyTime).
+    empty_time: u64 = 0
+    /// Packets that chunk loads and unloads made inside the chunk map (entities that join or
+    /// leave); sent with the next flush of the same tick.
+    chunk_out: Vec<Outgoing> = []
+    tick_rate: f64 = 20.0
+    /// Recent tick durations in nanoseconds, newest last (at most 100).
+    tick_times: Vec<u64> = []
+    autosave: bool = true
+    /// A save the tick thread must do after the current command: 1 save, 2 save and flush.
+    save_request: u8 = 0
+    pending_ticking_state: bool = false
+    pending_ticking_step: bool = false
+    /// Ticks since the start, also while frozen (vanilla's server tick count).
+    server_ticks: u64 = 0
+    pending_clock: bool = false
+    pending_difficulty: bool = false
+    /// Success messages of the last command that vanilla broadcasts to operators and logs as
+    /// "System chat: [Rcon: ...]".
+    admin: Vec<str> = []
+    /// Lines for the server log (Server thread, INFO) that the tick thread writes.
+    logs: Vec<str> = []
+    /// Player files to write (path, bytes); the tick thread writes them.
+    files: Vec<(str, Vec<u8>)> = []
+    ops: Vec<Operator> = []
+    usercache: Vec<CachedProfile> = []
+    whitelist: Vec<WhitelistEntry> = []
+    /// The white-list property, and whether a command changed it since server.properties was
+    /// written.
+    white_list: bool = false
+    white_list_changed: bool = false
+    /// whitelist reload: read whitelist.json again in the tick loop.
+    whitelist_reload: bool = false
+    /// server.properties, which vanilla writes again when a command changes a property.
+    properties_path: str = ""
+    ops_changed: bool = false
+    /// Vanilla's ticksUntilAutosave: 6000 at start, then 300 seconds of ticks at the tick rate.
+    ticks_until_autosave: i64 = 6000
+    stopping: bool = false
+    spawn_x: i32 = 0
+    spawn_y: i32 = 0
+    spawn_z: i32 = 0
+    /// Unix time in milliseconds at the start of the current tick, for advancement times.
+    wall_ms: i64 = 0
+    /// The server zone's offset from UTC in seconds, for advancement times.
+    zone_offset: i64 = 0
+}
+
+pub struct World {
+    command_profiles: Vec<(str, core.Uuid)> = []
+    profile_services: Option<coagulate.online.Services> = .None
+    chat: ChatRoom = ChatRoom {}
+    core: Core
+    level: world.Level
+    bodies: coagulate.world.Bodies = coagulate.world.Bodies {}
+    /// The flat generator settings (biome and air of new chunks).
+    flat: coagulate.flat.World
+    players: Vec<Player> = []
+    /// Chunk levels, loading, unloading and saving of the overworld.
+    chunks: Chunks = Chunks {}
+    /// Block behaviour and the light engine of the overworld.
+    blocks: blocks.Context
+    /// Survival game logic (server/game/gameplay.blood).
+    gameplay: gameplay.Game
+    /// Connections whose gameplay packet failed to encode, ended at the next safe point.
+    gameplay_failed: Vec<(u64, str)> = []
+    /// The entities of the overworld (server/game/entity.blood).
+    entities: entity.EntityWorld
+    entity_tracking: entity.Tracking = entity.Tracking {}
+    /// The world generators by dimension id (server/game/worldgen.blood); empty for flat.
+    worldgen: Map<str, worldgen.ChunkPipeline> = Map.new()
+    /// The item component schemas, for item stacks on the wire.
+    item_schemas: component.Schemas = component.Schemas.vanilla()
+    commands: CommandSystem = CommandSystem.new()
+}
+
+pub fn World.new_seeded(move settings: Settings, move flat: coagulate.flat.World, seeds: Seeds) -> World {
+    let y = flat.surface_y()
+    let level = coagulate.world.new_level(flat)
+    let cx = blocks.Context.vanilla(level.dimension, settings.seed)
+    let gp = coagulate.game.new_gameplay(settings.seed)
+    let entities = entity.EntityWorld.new(level.dimension.min_y, level.dimension.height.to_i32(), settings.seed)
+    let chat = ChatRoom { settings: settings.chat.clone() }
+    let w = World { core: Core { settings, spawn_y: y }, level, flat, blocks: cx, gameplay: gp, entities, chat }
+    w.seed_randoms(seeds)
+    w
+}
+
+pub fn chunk_key(x: i32, z: i32) -> i64 {
+    (x.to_i64() << 32) | (z.to_i64() & 0xFFFFFFFF)
+}
+
+/// Block coordinate to chunk coordinate.
+pub fn chunk_of(v: f64) -> i32 {
+    let b = v.floor().to_i64()
+    (b >> 4).to_i32()
+}
+
+pub fn World.index_of(w: World, conn: u64) -> Option<u64> {
+    for i in 0..w.players.len() {
+        if w.players[i].conn == conn {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn frame_all(w: Core, payloads: Vec<Vec<u8>>) -> Vec<u8> fails { protocol.EncodeError } {
+    let out = std.bytes.Bytes.new()
+    for p in payloads {
+        if p.is_empty() { fail .ValueOutOfRange }
+        protocol.encode_frame(p, w.settings.compression, mut out)?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn failed_send(conn: u64, error: protocol.EncodeError) -> Outgoing {
+    Outgoing { conn, bytes: [], close: true, encode_error: .Some(error) }
+}
+
+priv fn framed(conn: u64, move result: Result<Vec<u8>, protocol.EncodeError>, close: bool) -> Outgoing {
+    match move result {
+        .Ok(bytes) => Outgoing { conn, bytes, close },
+        .Err(error) => failed_send(conn, error),
+    }
+}
+
+priv fn send(w: Core, mut out: Vec<Outgoing>, conn: u64, payloads: Vec<Vec<u8>>) {
+    out.push(framed(conn, try frame_all(w, payloads), false))
+}
+
+priv fn broadcast(w: World, mut out: Vec<Outgoing>, move payload: Vec<u8>) {
+    let result = try frame_all(w.core, [payload])
+    for p in w.players {
+        out.push(framed(p.conn, result.clone(), false))
+    }
+}
+
+priv fn disconnect_bytes(w: Core, reason: protocol.Text) -> Vec<u8> fails { protocol.EncodeError } {
+    frame_all(w, [coagulate.packets.disconnect(.Play, reason)?])?
+}
+
+fn Player.queue_payload(mut p: Player, move result: Result<Vec<u8>, protocol.EncodeError>) {
+    if p.encode_error.is_some() { return }
+    match move result {
+        .Ok(bytes) => p.outbox.push(bytes),
+        .Err(error) => p.encode_error = .Some(error),
+    }
+}
+
+/// A disconnect packet, then the connection closes.
+pub fn World.kick(mut w: World, conn: u64, reason: protocol.Text, mut out: Vec<Outgoing>) {
+    out.push(framed(conn, try disconnect_bytes(w.core, reason), true))
+    w.leave(conn, mut out)
+}
+
+pub fn World.kick_all(mut w: World, reason: protocol.Text, mut out: Vec<Outgoing>) {
+    let conns: Vec<u64> = []
+    for p in w.players {
+        conns.push(p.conn)
+    }
+    for c in conns {
+        w.kick(c, reason, mut out)
+    }
+}
+
+/// Java's Double.toString for the values the log shows.
+pub fn java_double(v: f64) -> str {
+    let t = std.text.show(v)
+    if t.contains(".") || t.contains("e") || t.contains("E") || t.contains("N") || t.contains("I") { t } else { "${t}.0" }
+}
+
+pub fn translated(key: str) -> protocol.Text {
+    let c = nbt.Compound.new()
+    c.put_string("translate", key)
+    protocol.Text.from_tag(nbt.Tag.compound(move c))
+}
+
+pub fn abilities_flags(game_mode: u8) -> u8 {
+    match game_mode {
+        1 => 0x0D,
+        3 => 0x07,
+        _ => 0x00,
+    }
+}
+
+priv fn effective_view(w: Core, p: Player) -> i32 {
+    std.num.clamp(p.requested_view.to_i32(), 2, w.settings.view_distance.to_i32())
+}
+
+/// Recomputes the chunks a player must see: queues new ones nearest first and forgets the
+/// ones out of view.
+priv fn update_view(w: Core, mut p: Player, mut payloads: Vec<Vec<u8>>) {
+    let vd = effective_view(w, p)
+    let wanted = coagulate.chunk.chunks_in_view(p.center_x, p.center_z, vd)
+    let keep: Set<i64> = Set.new()
+    let queue: Vec<(i32, i32)> = []
+    for c in wanted {
+        let key = chunk_key(c.0, c.1)
+        keep.insert(key)
+        if !p.sent.contains(key) {
+            queue.push(c)
+        }
+    }
+    let gone: Vec<i64> = []
+    for key in p.sent.items_view() {
+        if !keep.contains(key) {
+            gone.push(key)
+        }
+    }
+    for key in gone {
+        let _ = p.sent.remove(key)
+        payloads.push(coagulate.packets.forget_level_chunk((key >> 32).to_i32(), key.to_i32()))
+    }
+    p.queue = queue
+}
+
+/// Adds a player who finished configuration and sends the vanilla join sequence.
+pub fn World.join(mut w: World, conn: u64, joined: coagulate.session.Joined, now_ms: u64, mut out: Vec<Outgoing>) {
+    w.join_saved(conn, joined, .None, now_ms, mut out)
+}
+
+/// A join with the player's saved file, if there is one: the position, rotation, game mode and
+/// inventory come back.
+pub fn World.join_saved(mut w: World, conn: u64, joined: coagulate.session.Joined, saved: Option<SavedPlayer>, now_ms: u64, mut out: Vec<Outgoing>) {
+    // A state change from a command in this tick goes out before the join, as vanilla sends it
+    // when the command runs; the join then sends the new state once.
+    w.send_state_changes(mut out)
+    // Vanilla removes an earlier session of the same player.
+    let old: Vec<u64> = []
+    for p in w.players {
+        if p.uuid == joined.uuid {
+            old.push(p.conn)
+        }
+    }
+    for c in old {
+        w.kick(c, translated("multiplayer.disconnect.duplicate_login"), mut out)
+    }
+    // Players take ids from the level's entity counter, shared with all entities as in vanilla.
+    let entity_id = w.level.entities.allocate_id()
+    let (x, y, z) = match saved {
+        .Some(s) => (s.x, s.y, s.z),
+        .None => w.find_player_spawn(),
+    }
+    let p = Player {
+        conn, entity_id, name: joined.name.clone(), uuid: joined.uuid, x, y, z,
+        chat: chat.State.with_mode(coagulate.chat_wire.visibility(joined.chat_mode)),
+        properties: joined.properties.clone(), text_filtering: joined.text_filtering,
+        requested_view: joined.view_distance, skin_parts: joined.skin_parts, center_x: chunk_of(x), center_z: chunk_of(z),
+        pending_teleport: FIRST_TELEPORT_ID, teleport_seq: FIRST_TELEPORT_ID, game_mode: w.core.settings.game_mode, keep_alive_sent_ms: now_ms,
+        tracking: Tracking.start(x, y, z, 0.0, 0.0),
+    }
+    if saved is .Some(s) {
+        p.yaw = s.yaw
+        p.pitch = s.pitch
+        p.game_mode = s.game_mode
+        p.on_ground = s.on_ground
+        p.stats_ticks = s.stats_ticks
+        p.leave_game = s.leave_game
+        p.tracking = Tracking.start(x, y, z, s.yaw, s.pitch)
+    }
+    let mode = p.game_mode
+    let held = match saved {
+        .Some(s) => s.selected,
+        .None => 0,
+    }
+    let (yaw0, pitch0) = (p.yaw, p.pitch)
+    let s = w.core.settings
+    let payloads: Vec<Vec<u8>> = []
+    payloads.push(coagulate.packets.login_play(coagulate.packets.LoginPlay {
+        online_mode: w.chat.settings.online, enforces_secure_chat: w.chat.settings.secure(),
+        entity_id, hardcore: s.hardcore, max_players: s.max_players.to_i32(),
+        view_distance: s.view_distance.to_i32(), simulation_distance: s.simulation_distance.to_i32(),
+        dimension_type: vanilla.id.dimension_type.OVERWORLD.to_i32(), game_mode: mode, is_flat: true, sea_level: coagulate.flat.MIN_Y + 1,
+    }))
+    payloads.push(coagulate.packets.change_difficulty(s.difficulty, false))
+    payloads.push(coagulate.packets.player_abilities(abilities_flags(mode), 0.05, 0.1))
+    payloads.push(coagulate.packets.set_held_slot(held.to_i32()))
+    payloads.push(coagulate.packets.update_recipes())
+    // PlayerList.sendPlayerPermissionLevel: the op level of ops.json, then the commands it may use.
+    let op_index = w.core.ops.find_index({ o => o.uuid == joined.uuid })
+    let permission = match op_index {
+        .Some(k) => std.num.clamp(w.core.ops[k].level, 0, 4),
+        .None => 0,
+    }
+    payloads.push(coagulate.packets.entity_event(entity_id, (24 + permission).to_u8()))
+    payloads.push(coagulate.packets.commands(permission.to_u8()))
+    let saved_fields: Option<nbt.Compound> = match saved {
+        .Some(s) => .Some(s.data.clone()),
+        .None => .None,
+    }
+    let saved_advancements = match saved {
+        .Some(s) => s.advancements.clone(),
+        .None => "",
+    }
+    let random_seed = w.unique_seed()
+    w.gameplay_add(entity_id, random_seed, saved_fields, saved_advancements, mut payloads)
+    w.systems_join_scoreboard(mut payloads)
+    payloads.push(coagulate.packets.player_position(coagulate.packets.Teleport { id: FIRST_TELEPORT_ID, x, y, z, yaw: yaw0, pitch: pitch0 }))
+    payloads.push(coagulate.packets.server_data(s.motd))
+    let others: Vec<coagulate.packets.InfoEntry> = []
+    for o in w.players {
+        others.push(coagulate.packets.InfoEntry { properties: o.properties.clone(), chat: o.chat_session(w.core.wall_ms), uuid: o.uuid, name: o.name.clone(), game_mode: o.game_mode.to_i32() })
+    }
+    payloads.push(coagulate.packets.player_info_add(others))
+    w.cache_profile(joined.uuid, joined.name)
+    w.core.logs.push("${joined.name}[${joined.address}] logged in with entity id ${entity_id} at (${java_double(x)}, ${java_double(y)}, ${java_double(z)})")
+    w.core.logs.push("System chat: ${joined.name} joined the game")
+    // The others hear of the new player before it is in the player list, so it does not.
+    let joined_text = coagulate.packets.player_join_text("multiplayer.player.joined", joined.name, joined.uuid)
+    for o in w.players {
+        send(w.core, mut out, o.conn, [joined_text.clone()])
+    }
+    w.players.push(p)
+    let me: Vec<coagulate.packets.InfoEntry> = [coagulate.packets.InfoEntry { properties: joined.properties.clone(), uuid: joined.uuid, name: joined.name.clone(), game_mode: mode.to_i32() }]
+    let me_payload = coagulate.packets.player_info_add(me)
+    for o in w.players {
+        if o.conn != conn {
+            send(w.core, mut out, o.conn, [me_payload.clone()])
+        }
+    }
+    payloads.push(me_payload)
+    payloads.push(coagulate.packets.initialize_border())
+    payloads.push(coagulate.packets.set_time(w.core.game_time.to_i64(), w.clock_states()))
+    payloads.push(coagulate.packets.set_default_spawn_position(w.core.spawn_x, w.core.spawn_y, w.core.spawn_z))
+    if w.core.rain_level > 0.2 {
+        payloads.push(coagulate.packets.game_event(1, 0.0))
+        payloads.push(coagulate.packets.game_event(7, w.core.rain_level))
+        payloads.push(coagulate.packets.game_event(8, w.core.thunder_level))
+    }
+    payloads.push(coagulate.packets.game_event(coagulate.packets.GAME_EVENT_WAIT_FOR_CHUNKS, 0.0))
+    payloads.push(coagulate.packets.ticking_state(w.core.tick_rate.to_f32(), w.core.frozen))
+    payloads.push(coagulate.packets.ticking_step(w.core.step_remaining.to_i32()))
+    let last = w.players.len() - 1
+    payloads.push(coagulate.packets.set_chunk_cache_center(w.players[last].center_x, w.players[last].center_z))
+    for wp in w.waypoints_for(last) {
+        payloads.push(wp.clone())
+    }
+    w.systems_join_bossbars(last, mut payloads)
+    payloads.push(coagulate.packets.post_effects_none())
+    w.gameplay_join(last, mut payloads, mut out)
+    update_view(w.core, mut w.players[last], mut payloads)
+    send(w.core, mut out, conn, payloads)
+    // ChunkMap.addEntity: the others who have the new player's chunk see it at once.
+    for v in 0..w.players.len() {
+        w.update_pair(last, v, mut out)
+    }
+    w.systems_join(last, mut out)
+}
+
+/// Removes a player whose connection ended. Other players see them leave the tab list.
+pub fn World.leave(mut w: World, conn: u64, mut out: Vec<Outgoing>) {
+    w.leave_because(conn, "Disconnected", mut out)
+}
+
+/// World.leave with the reason vanilla logs ("<name> lost connection: <reason>").
+pub fn World.leave_because(mut w: World, conn: u64, reason: str, mut out: Vec<Outgoing>) {
+    let .Some(i) = w.index_of(conn) else { return }
+    // PlayerList.remove starts with the packages' clean-up (boss bars) while the player is in the list.
+    w.systems_leave(w.players[i].entity_id, mut out)
+    let uuid = w.players[i].uuid
+    let removed: Vec<Player> = []
+    let kept: Vec<Player> = []
+    for p in move std.mem.take(mut w.players) {
+        if p.conn == conn { removed.push(p) } else { kept.push(p) }
+    }
+    w.players = kept
+    // Vanilla: the leave message, Remove Entities to those who saw the player, the waypoint, then
+    // the tab list.
+    for g in removed {
+        let gone = g
+        gone.leave_game += 1
+        let fields = w.gameplay_fields(gone.entity_id)
+        let advancements = w.gameplay_advancements(gone.entity_id)
+        w.gameplay_leave(gone.entity_id)
+        for f in player_files_of(w.core.settings.world_dir, gone, fields, advancements) {
+            w.core.files.push(f.clone())
+        }
+        w.core.logs.push("${gone.name} lost connection: ${reason}")
+        w.core.logs.push("System chat: ${gone.name} left the game")
+        let left = coagulate.packets.player_join_text("multiplayer.player.left", gone.name, gone.uuid)
+        let remove = coagulate.packets.remove_entities([gone.entity_id])
+        let untrack = coagulate.packets.player_waypoint(gone.uuid, .None)
+        for k in 0..w.players.len() {
+            let c = w.players[k].conn
+            let packets: Vec<Vec<u8>> = [left.clone()]
+            if gone.tracking.seen_by.contains(c) {
+                packets.push(remove.clone())
+            }
+            if gone.tracking.waypoint.is_some() && w.core.rules.flag("locator_bar") {
+                packets.push(untrack.clone())
+            }
+            send(w.core, mut out, c, packets)
+            w.players[k].tracking.seen_by.retain { s => s != conn }
+        }
+    }
+    broadcast(w, mut out, coagulate.packets.player_info_remove([uuid]))
+}
+
+priv fn apply_move(w: Core, mut p: Player, m: coagulate.inbound.Move, mut payloads: Vec<Vec<u8>>) {
+    // Vanilla ignores movement until the client confirms the last teleport.
+    if p.pending_teleport != 0 {
+        return
+    }
+    if m.has_pos {
+        p.x = m.x
+        p.y = m.y
+        p.z = m.z
+    }
+    if m.has_rot {
+        p.yaw = m.yaw
+        p.pitch = m.pitch
+    }
+    p.on_ground = m.on_ground
+    let cx = chunk_of(p.x)
+    let cz = chunk_of(p.z)
+    if cx != p.center_x || cz != p.center_z {
+        p.center_x = cx
+        p.center_z = cz
+        payloads.push(coagulate.packets.set_chunk_cache_center(cx, cz))
+        update_view(w, mut p, mut payloads)
+    }
+}
+
+priv fn batch_received(mut p: Player, rate: f32) {
+    if p.unacked > 0 {
+        p.unacked -= 1
+    }
+    p.desired_per_tick = if rate == rate { std.num.clamp(rate, 0.01f32, 64.0f32) } else { 0.01 }
+    if p.unacked == 0 {
+        p.batch_quota = 1.0
+    }
+    p.max_unacked = MAX_UNACKED_BATCHES
+}
+
+/// Applies one serverbound Play packet.
+/// The weather and players that block code reads from the level.
+pub fn World.sync_level_view(mut w: World) {
+    w.level.weather = world.Weather { rain_level: w.core.rain_level, thunder_level: w.core.thunder_level }
+    let spots: Vec<world.PlayerSpot> = []
+    for p in w.players {
+        spots.push(world.PlayerSpot { entity_id: p.entity_id, x: p.x, y: p.y, z: p.z, spectator: p.game_mode == 3 })
+    }
+    w.level.players = spots
+}
+
+pub fn World.play(mut w: World, conn: u64, packet: coagulate.inbound.PlayIn, now_ms: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    w.sync_level_view()
+    let .Some(i) = w.index_of(conn) else { return }
+    let payloads: Vec<Vec<u8>> = []
+    let kick = false
+    let kick_reason: Option<str> = .None
+    match packet {
+        .AcceptTeleportation(id) => {
+            if id == w.players[i].pending_teleport {
+                w.players[i].pending_teleport = 0
+            }
+        },
+        .Move(m) => {
+            // Vanilla allows one position per client tick, and moves a player only after the
+            // client said it has loaded.
+            if m.has_pos && w.players[i].moved_this_tick {
+                kick_reason = .Some("multiplayer.disconnect.invalid_player_movement")
+            } else {
+                if m.has_pos {
+                    w.players[i].moved_this_tick = true
+                }
+                if w.players[i].loaded {
+                    apply_move(w.core, mut w.players[i], m, mut payloads)
+                }
+            }
+        },
+        .ClientTickEnd => w.players[i].moved_this_tick = false,
+        .InvalidMove => kick_reason = .Some("multiplayer.disconnect.invalid_player_movement"),
+        .KeepAlive(id) => {
+            if w.players[i].keep_alive_pending && id == w.players[i].keep_alive_id {
+                w.players[i].keep_alive_pending = false
+                let rtt = std.num.min(now_ms - std.num.min(now_ms, w.players[i].keep_alive_sent_ms), 100000u64).to_i32()
+                w.players[i].latency_ms = (w.players[i].latency_ms * 3 + rtt) / 4
+            } else {
+                // Vanilla: a wrong keep alive id ends the connection.
+                kick = true
+            }
+        },
+        .PlayerLoaded => w.players[i].loaded = true,
+        .ClientInfo { view, info } => {
+            let vd = view
+            if vd != w.players[i].requested_view {
+                w.players[i].requested_view = vd
+                update_view(w.core, mut w.players[i], mut payloads)
+            }
+            w.systems_client_info(i, info)
+        },
+        .ChunkBatchReceived(rate) => batch_received(mut w.players[i], rate),
+        .Punch => w.gameplay_punch(i, mut out),
+        .Gameplay { id, body } => w.gameplay_packet(i, id, body, mut out),
+        .Raw { id, body } => w.systems_packet(i, id, body, now_ms, mut out),
+        .Ignored => {},
+    }
+    if kick {
+        w.kick(conn, translated("disconnect.timeout"), mut out)
+        return
+    }
+    if kick_reason is .Some(key) {
+        w.kick(conn, translated(key), mut out)
+        return
+    }
+    if !payloads.is_empty() {
+        send(w.core, mut out, conn, payloads)
+    }
+}
+
+/// Vanilla's PlayerChunkSender: one batch per tick, sized by what the client reports.
+priv fn next_chunks(mut level: world.Level, mut bodies: coagulate.world.Bodies, lights: light.Engine, mut p: Player, mut payloads: Vec<Vec<u8>>) {
+    if p.queue.is_empty() || p.unacked >= p.max_unacked {
+        return
+    }
+    let cap = std.num.max(1.0f32, p.desired_per_tick)
+    p.batch_quota = std.num.min(p.batch_quota + p.desired_per_tick, cap)
+    if p.batch_quota < 1.0 {
+        return
+    }
+    let n = std.num.min(p.batch_quota.to_u64(), p.queue.len())
+    payloads.push(coagulate.packets.chunk_batch_start())
+    let rest: Vec<(i32, i32)> = []
+    for k in 0..p.queue.len() {
+        let c = p.queue[k]
+        if k < n {
+            let body = bodies.body(mut level, c.0, c.1)
+            coagulate.chunk.push_light(mut body, lights.packet_data(c.0, c.1, .None, .None))
+            payloads.push(coagulate.packets.level_chunk(c.0, c.1, body))
+            p.sent.insert(chunk_key(c.0, c.1))
+        } else {
+            rest.push(c)
+        }
+    }
+    p.queue = rest
+    payloads.push(coagulate.packets.chunk_batch_finished(n.to_i32()))
+    p.batch_quota -= n.to_f32()
+    p.unacked += 1
+}
+
+/// The packets vanilla sends on the tick after the join.
+priv fn after_join(w: Core, p: Player, mut payloads: Vec<Vec<u8>>) {
+    // The first tick completes the recipes/decorations/crafting_table advancement.
+    payloads.push(coagulate.packets.player_entity_data(p.entity_id, 20.0, p.skin_parts))
+    // The join tick's attribute update from gameplay (ServerEntity.sendDirtyEntityData).
+    if !p.tracking.first_attributes.is_empty() { payloads.push(p.tracking.first_attributes.clone()) }
+}
+
+/// One game tick: time, keep alives, and chunk batches.
+pub fn World.tick(mut w: World, now_ms: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    w.sync_level_view()
+    w.sync_player_tickets()
+    w.drain_entity_requests(mut out)
+    w.flush_changes(mut out)
+    // A frozen game still serves its connections; only game time stops.
+    let advanced = w.advance(mut out)
+    w.chunk_tick(now_ms.to_i64())
+    for o in move std.mem.take(mut w.core.chunk_out) {
+        out.push(o)
+    }
+    let timed_out: Vec<u64> = []
+    // Vanilla sends the time every second by the server tick count, also while frozen.
+    w.core.server_ticks += 1
+    let sync = w.core.server_ticks % TIME_SYNC_TICKS == 0
+    if sync {
+        let none: Vec<coagulate.packets.Clock> = []
+        broadcast(w, mut out, coagulate.packets.set_time(w.core.game_time.to_i64(), none))
+    }
+    w.systems_level_tick(advanced, mut out)
+    w.finish_level_tick(advanced, mut out)
+    w.systems_entity_management(advanced, mut out)
+    // The level tick sends entity changes before the players tick.
+    w.track(mut out)
+    for i in 0..w.players.len() {
+        w.player_tick_effects(i, mut out)
+    }
+    let connection_ticks: Vec<Vec<Vec<u8>>> = []
+    for i in 0..w.players.len() {
+        let own: Vec<Vec<u8>> = []
+        w.gameplay_connection_tick(i, mut own, mut out)
+        connection_ticks.push(own)
+    }
+    let k: u64 = 0
+    for p in mut w.players {
+        let payloads: Vec<Vec<u8>> = []
+        if p.fresh {
+            p.fresh = false
+            after_join(w.core, p, mut payloads)
+            p.tracking.first_attributes = []
+        }
+        for b in connection_ticks[k] {
+            payloads.push(b.clone())
+        }
+        k += 1
+        p.stats_ticks += 1
+        if now_ms >= p.keep_alive_sent_ms + KEEP_ALIVE_INTERVAL_MS {
+            if p.keep_alive_pending {
+                if now_ms >= p.keep_alive_sent_ms + KEEP_ALIVE_TIMEOUT_MS {
+                    timed_out.push(p.conn)
+                }
+            } else {
+                p.keep_alive_id = now_ms.to_i64()
+                p.keep_alive_pending = true
+                p.keep_alive_sent_ms = now_ms
+                payloads.push(coagulate.packets.keep_alive(.Play, p.keep_alive_id))
+            }
+        }
+        next_chunks(mut w.level, mut w.bodies, w.blocks.light, mut p, mut payloads)
+        if !payloads.is_empty() {
+            send(w.core, mut out, p.conn, payloads)
+        }
+    }
+    for i in 0..w.players.len() {
+        w.systems_player_tick(i, mut out)
+    }
+    w.gameplay_end_failed(mut out)
+    for conn in timed_out {
+        w.kick(conn, translated("disconnect.timeout"), mut out)
+    }
+    if advanced && w.core.game_time % LATENCY_SYNC_TICKS == 0 && !w.players.is_empty() {
+        let entries: Vec<coagulate.packets.Latency> = []
+        for p in w.players {
+            entries.push(coagulate.packets.Latency { uuid: p.uuid, latency_ms: p.latency_ms })
+        }
+        broadcast(w, mut out, coagulate.packets.player_info_latency(entries))
+    }
+}
+
+pub fn World.names(w: World) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in w.players {
+        out.push(p.name.clone())
+    }
+    out
+}

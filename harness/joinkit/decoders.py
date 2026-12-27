@@ -843,6 +843,7 @@ DECODERS = {
     ("play", "set_cursor_item"): set_cursor_item,
     ("play", "set_player_inventory"): set_player_inventory,
     ("play", "open_screen"): open_screen,
+    ("play", "pong_response"): lambda r, w: r.long(),
     ("play", "container_close"): container_close,
     ("play", "change_difficulty"): change_difficulty,
     ("play", "player_abilities"): player_abilities,

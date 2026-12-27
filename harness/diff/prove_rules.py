@@ -56,6 +56,14 @@ def _scenario_random_pitches(folder: str, missing: list | None) -> set:
             return set()
         with open(path) as handle:
             lanes.append((lane, json.load(handle)))
+    with open(os.path.join(folder, "scenario.json")) as handle:
+        definition = json.load(handle)
+    for lane, result in lanes:
+        if result.get("error") or plan.check(definition, result.get("steps", [])):
+            # A lane that is not exactly the plan pairs steps wrongly: no evidence from this scenario.
+            if missing is not None:
+                missing.append(os.path.join(folder, lane, "result.json (not the plan)"))
+            return set()
     players = sorted(set(lanes[0][1].get("bots", {})) | set(lanes[1][1].get("bots", {})))
     found = set()
     for player in players:
@@ -82,6 +90,23 @@ def _scenario_random_pitches(folder: str, missing: list | None) -> set:
             if len(a) == len(b) and sorted(a) != sorted(b):
                 found.add(json.loads(key[2])["sound"])
     return found
+
+
+def _identity(d: dict) -> tuple:
+    return (d.get("run"), d["scenario"], d["kind"], d["key"], d.get("field"), d.get("player"), d.get("step"))
+
+
+def held_evidence(baseline: list, with_rule: list) -> list:
+    """Baseline mismatches that are completely gone with the held rule on. A mismatch that is still there
+    in a changed form (same scenario, kind, key, field, player and step) is not gone."""
+    remaining = {_identity(d) for d in with_rule}
+    return [d for d in baseline if _identity(d) not in remaining]
+
+
+def verdict(baseline: list, unproven: list) -> bool:
+    """Approval needs no difference with all active rules on and evidence for every active rule and every
+    random-pitch sound. Held rules are not part of it."""
+    return not baseline and not unproven
 
 
 def diffs_for(folders: list) -> list:
@@ -129,13 +154,24 @@ def main() -> None:
         unproven.append(f"sound_pitch:{sound}")
     for sound in sorted(random_pitch - canon.RANDOM_PITCH_SOUNDS):
         print(f"{'sound_pitch':<28} {sound}: random in vanilla but not in RANDOM_PITCH_SOUNDS")
-    for rule in sorted(canon.RULES):
+    seen = {json.dumps(d, sort_keys=True, default=str) for d in baseline}
+    results["held"] = {}
+    for rule in sorted(canon.HELD & set(canon.RULES)):
+        # Diagnostics only: a held rule never decides the exit status. It is evidence for leaving hold
+        # only when the baseline (rule off) has differences that disappear completely with the rule on.
+        canon.PROOF_ENABLED.add(rule)
+        with_rule = diffs_for(runs)
+        canon.PROOF_ENABLED.discard(rule)
+        vanished = held_evidence(baseline, with_rule)
+        example = f"{vanished[0]['scenario']}: {vanished[0]['kind']} {vanished[0]['key']} [{vanished[0]['field']}]" if vanished else ""
+        results["held"][rule] = {"mismatches_gone_with_rule": len(vanished), "example": example}
+        print(f"{rule:<28} {len(vanished):>5} baseline mismatches gone with it (held, diagnostics only) {example[:80]}")
+    for rule in sorted(set(canon.RULES) - canon.HELD):
         canon.DISABLED.clear()
         canon.DISABLED.add(rule)
         found = diffs_for(runs)
         canon.DISABLED.clear()
         # Only differences that the baseline does not have count as proof.
-        seen = {json.dumps(d, sort_keys=True, default=str) for d in baseline}
         extra = [d for d in found if json.dumps(d, sort_keys=True, default=str) not in seen]
         example = f"{extra[0]['scenario']}: {extra[0]['kind']} {extra[0]['key']} [{extra[0]['field']}]" if extra else ""
         results["rules"][rule] = {"differences_without_rule": len(extra), "example": example}
@@ -147,7 +183,7 @@ def main() -> None:
     if args.json:
         with open(args.json, "w") as handle:
             json.dump(results, handle, indent=1)
-    ok = not baseline and not unproven
+    ok = verdict(baseline, unproven)
     print("RESULT:", "PASS" if ok else f"FAIL (not proven: {', '.join(unproven) or '-'})")
     sys.exit(0 if ok else 1)
 

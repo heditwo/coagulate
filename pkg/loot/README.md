@@ -16,13 +16,21 @@ Dependencies: `nbt`, `vanilla`, `component`, `item`. Caps: none. The engine read
 | `item_predicate(sch, pred, st) -> bool` | `ItemPredicate.test` |
 | `entity_matches(sch, pred, e, origin, ctx)` | `EntityPredicate.matches` |
 | `location_matches`, `damage_source_matches`, `block_predicate_state`, `state_properties_match` | the other predicates |
-| `int_value`, `float_value`, `int_unsafe`, `float_unsafe` | `ContextIntProvider` / `ContextFloatProvider` |
+| `int_value`, `float_value`, `int_unsafe`, `float_unsafe`, `float_or_throw` | `ContextIntProvider` / `ContextFloatProvider` (`getInt`, `getFloat`, `getIntUnsafe`, `getFloatUnsafe`, `getFloatOrThrow`) |
+| `int_checked`, `float_checked`, `float_or_throw_checked` | the same, with the message of the `ArithmeticException` in `.Err` (for `/compute`) |
 | `context_int(sch, provider, default, mut ctx)`, `context_float(...)` | `ResolvableInt.get` / `ResolvableFloat.get` (cooking fuel, compostable, brewing fuel) |
 | `level_value(v, level)` | `LevelBasedValue.calculate` |
 | `enchantment_value(sch, tool, component, value, mut ctx)`, `value_effect(...)` | enchantment value effects (`minecraft:block_experience` and others) |
 | `entity_enchantment_level`, `item_enchantment_level`, `select_enchantments`, `enchant_item` | `EnchantmentHelper` |
 | `block_loot_table(block)` | `BlockBehaviour.Properties.drops` (own table, `dropsLike` for wall blocks, `noLootTable`) |
 | `validate_table`, `validate_condition`, `validate_number` | codec checks |
+| `provide_slots(sch, source, ctx, host)` | `SlotSource.provide` and `SlotCollection.itemCopies`: the slots (`SlotRef`) and stack copies, in order (`execute if items`, `execute if slots`) |
+| `replace_slots(sch, source, mut items, ctx, mut host)`, `modify_slots(sch, source, modifier, ctx, mut modifier_ctx, mut host)` | `replaceSlotItems` and `modifySlots` with a `TrackingSlotSelector` (`item replace/fill/override`, `item modify`), for one target; `SlotChanges` has the selected and changed slot counts |
+| `check_slot_source(source)` | `SlotSourceArgument` decode and `ValidationWrapper.validateAndGet(COMMAND_SLOT_SOURCE)` (`SlotSourceError`: `Invalid` or `ValidationFailed`) |
+| `SlotHost` (trait), `SlotOwner`, `SlotProviders` (`Context.slot_providers`), `SlotTarget` | `SlotProvider.getSlot` and `SlotAccess` of the server's entities and block entities; the `LootContextArg` targets of `RangeSlotSource` |
+| `ItemProvider` (`replace`, `fill`, `override`) | `ItemProvider.of`, `cycle`, `orElseProvide(EMPTY)` |
+| `slot_ranges()`, `slot_range(name)`, `slot_range_names()`, `single_slot_names()` | `SlotRanges` (the one slot name table) |
+| `component_items(sch, stack, kind)`, `container_component(name)` | `ContainerComponent.itemCopies`, `ContainerComponentManipulators` |
 | `Random` | `LegacyRandomSource` and `XoroshiroRandomSource` (`RandomSequence.createSequence`) |
 | `RandomSequences` | `RandomSequences` (`random_sequences.dat`) |
 
@@ -42,4 +50,5 @@ Dependencies: `nbt`, `vanilla`, `component`, `item`. Caps: none. The engine read
 - Conditions and providers that need the world environment: `environment_attribute_check` is false, `environment_attribute` providers fail (0).
 - Predicates that answer false: base potion effects in `potion_contents` (custom effects only), `attribute_modifiers`, `firework_explosion`, `fireworks`, `writable_book_content`, `written_book_content`, fluid state properties, `type_specific/player` other than `gamemode`, `type_specific/lightning`.
 - The `slots` pool entry gives no items.
+- Slot sources: the `minecraft:slot_source` registry has no entries, so a reference (a string in `slot_source` or `terms`, or a `#tag`) is refused as unknown. Contents of an empty parent slot: vanilla changes its shared `ItemStack.EMPTY`, so later reads of any empty slot show those items; Coagulate counts the changes and keeps nothing.
 - The order of a `set_enchantments` map is the order in the file (vanilla's `Map.copyOf` order can differ when the providers are random).

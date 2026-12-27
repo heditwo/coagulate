@@ -10,6 +10,7 @@ The traces are synthetic, so the tests need no lab and no vanilla files.
 
 import gzip
 import io
+import datetime
 import json
 import os
 import struct
@@ -267,6 +268,16 @@ def step_diffs(outputs_a: list, outputs_b: list) -> list:
 class RuleTest(unittest.TestCase):
     """One test per rule: assertSame for the ignored-field pair, assertDiffer for the kept-field pair."""
 
+    def enable_held(self, rule: str) -> None:
+        """Self-tests of a held rule run with the rule on, as prove_rules does."""
+        self.assertIn(rule, canon.HELD)
+        canon.PROOF_ENABLED.add(rule)
+        self.addCleanup(canon.PROOF_ENABLED.discard, rule)
+
+    def test_held_rules_are_not_applied(self):
+        for rule in canon.HELD:
+            self.assertFalse(canon.on(rule), rule)
+
     def same(self, diffs):
         self.assertEqual(diffs, [], json.dumps(diffs, default=str)[:800])
 
@@ -481,11 +492,13 @@ class RuleTest(unittest.TestCase):
         def run(root: str, name: str, lanes: tuple, definition: dict | None = None, command=None) -> None:
             folder = os.path.join(root, name)
             os.makedirs(folder)
+            planned = {"rcon": command} if command else {"join": "Alice"}
             with open(os.path.join(folder, "scenario.json"), "w") as handle:
-                json.dump(definition or {}, handle)
+                json.dump(dict({"prelude": [], "steps": [planned]}, **(definition or {})), handle)
             for lane, pitches in zip(("java-ref", "coagulate"), lanes):
                 os.makedirs(os.path.join(folder, lane, "traces"))
-                step = {"kind": "rcon" if command else "join", "input": command or "Alice", "start": 0.0}
+                step = {"step": 0, "phase": "steps", "kind": "rcon" if command else "join",
+                        "input": command or "Alice", "start": 0.0}
                 with open(os.path.join(folder, lane, "result.json"), "w") as handle:
                     json.dump({"steps": [step], "bots": {"Alice": {}}}, handle)
                 records = number(session() + [sound(seed, pitch, name=sound_name) for seed, (sound_name, pitch)
@@ -506,6 +519,17 @@ class RuleTest(unittest.TestCase):
             missing = []
             prove_rules.random_pitch_sounds([root], missing)
             self.assertEqual([os.path.relpath(m, root) for m in missing], ["random/coagulate/result.json"])
+            # A lane that is not exactly the plan gives no evidence either.
+            run(root, "offplan", ([(pickup, 1.2)], [(pickup, 0.9)]))
+            path = os.path.join(root, "offplan", "coagulate", "result.json")
+            with open(path) as handle:
+                off = json.load(handle)
+            off["steps"][0]["input"] = "Bob"
+            with open(path, "w") as handle:
+                json.dump(off, handle)
+            missing = []
+            self.assertEqual(prove_rules.random_pitch_sounds([os.path.join(root)], missing) - {pickup}, set())
+            self.assertTrue(any("offplan" in m and "not the plan" in m for m in missing), missing)
 
     def test_login_key(self):
         def key(salt: bytes, public: bytes, server: str = "server", auth: bool = True) -> dict:
@@ -600,6 +624,7 @@ class RuleTest(unittest.TestCase):
     def test_respawn_head_yaw(self):
         if canon.player_entity_type() < 0:
             self.skipTest("needs the vanilla registries report in ~/.cache/coagulate")
+        self.enable_held("respawn_head_yaw")
         bob = offline_uuid("Bob")
         base = session()
         removed = frame("play", "s2c", "remove_entities", encode_varint(1) + encode_varint(2))
@@ -617,6 +642,7 @@ class RuleTest(unittest.TestCase):
         self.differ(trace_diffs(base + [add_player(2, bob, 5)], base + [add_player(2, bob, 6)]))
 
     def test_unordered_game_rule_values(self):
+        self.enable_held("unordered_game_rule_values")
         def values(pairs: list) -> dict:
             body = encode_varint(len(pairs)) + b"".join(encode_string(k) + encode_string(v) for k, v in pairs)
             return frame("play", "s2c", "game_rule_values", body)
@@ -626,6 +652,96 @@ class RuleTest(unittest.TestCase):
         self.differ(trace_diffs(base + [values(a)], base + [values([a[0], ("minecraft:tnt_explodes", "false")])]))
         twice = [("minecraft:mob_drops", "true"), ("minecraft:mob_drops", "false")]
         self.differ(trace_diffs(base + [values(twice)], base + [values(twice[::-1])]))
+
+    def test_unordered_rcon_attributes(self):
+        self.enable_held("unordered_rcon_attributes")
+        cat = "Cat has the following entity data: "
+        speed = '{id: "minecraft:movement_speed", base: 0.30000001192092896d}'
+        follow = ('{id: "minecraft:follow_range", modifiers: [{amount: -0.03d, id: "minecraft:random_spawn_bonus", '
+                  'operation: "add_multiplied_base"}, {amount: 1.0d, id: "minecraft:b", operation: "add_value"}], base: 16.0d}')
+        follow_swapped = ('{id: "minecraft:follow_range", modifiers: [{amount: 1.0d, id: "minecraft:b", operation: '
+                          '"add_value"}, {amount: -0.03d, id: "minecraft:random_spawn_bonus", operation: "add_multiplied_base"}], '
+                          'base: 16.0d}')
+        toughness = '{id: "minecraft:armor_toughness", base: 0.0d}'
+        command = "data get entity @e[type=minecraft:cat,limit=1] attributes"
+
+        def listed(*items):
+            return cat + "[" + ", ".join(items) + "]"
+        self.same(step_diffs([(command, listed(speed, follow, toughness))],
+                             [(command, listed(toughness, follow, speed))]))
+        for chain in ("execute as Alice run ", "execute as Alice run execute at @s run "):
+            self.same(step_diffs([(chain + command, listed(speed, toughness))], [(chain + command, listed(toughness, speed))]))
+        whole = "data get entity @e[type=minecraft:cat,limit=1]"
+        self.same(step_diffs([(whole, cat + "{Health: 10.0f, attributes: [" + speed + ", " + toughness + "]}")],
+                             [(whole, cat + "{Health: 10.0f, attributes: [" + toughness + ", " + speed + "]}")]))
+        # Modifier order has no vanilla evidence: it stays strict.
+        self.differ(step_diffs([(command, listed(follow))], [(command, listed(follow_swapped))]))
+        # Values, multiplicity, element text, the separator and other keys and paths are compared exactly.
+        self.differ(step_diffs([(command, listed(speed, toughness))], [(command, listed(toughness, speed.replace("0.3", "0.4")))]))
+        self.differ(step_diffs([(command, listed(speed, speed, toughness))], [(command, listed(toughness, speed, speed))]))
+        self.differ(step_diffs([(command, listed(speed, toughness))], [(command, cat + "[" + toughness + "," + speed + "]")]))
+        self.differ(step_diffs([(command, listed(speed, toughness))], [(command, listed(speed))]))
+        self.differ(step_diffs([(whole, cat + "{Health: 10.0f, attributes: []}")], [(whole, cat + "{attributes: [], Health: 10.0f}")]))
+        other = "data get entity @e[type=minecraft:cat,limit=1] Pos"
+        self.differ(step_diffs([(other, cat + "[1.0d, 2.0d]")], [(other, cat + "[2.0d, 1.0d]")]))
+        # Only real data commands, and only lists of valid attribute compounds (reviewer #192).
+        numbers = ("Alice has the following entity data: [2, 1]", "Alice has the following entity data: [1, 2]")
+        for text in ("data get entity @s attributes", "say run data get entity @s attributes",
+                     "tellraw @a run data get entity @s attributes", "execute as @s run say run data get entity @s attributes"):
+            self.differ(step_diffs([(text, numbers[0])], [(text, numbers[1])]))
+        for a, b in (('{id: "minecraft:a"}', '{id: "minecraft:b", extra: 1b}'), ('{base: 1.0d}', '{id: "minecraft:b"}'),
+                     ('{id: "minecraft:a", base: 1.0d}', '{id: "minecraft:a", base: 2.0d}'), ('{id: 3}', '{id: "minecraft:b"}'),
+                     ('{id: "minecraft:a", base: "oops"}', '{id: "minecraft:b"}'),
+                     ('{id: "minecraft:a", modifiers: [1, 2]}', '{id: "minecraft:b"}'),
+                     ('{id: "minecraft:a", modifiers: [{id: "minecraft:m", amount: 1.0d, operation: "x"}]}', '{id: "minecraft:b"}'),
+                     ('{id: "minecraft:a", base: 1.0f}', '{id: "minecraft:b"}')):
+            self.differ(step_diffs([(command, listed(a, b))], [(command, listed(b, a))]))
+        canon.PROOF_ENABLED.discard("unordered_rcon_attributes")
+        self.differ(step_diffs([(command, listed(speed, toughness))], [(command, listed(toughness, speed))]))
+
+    def test_unordered_rcon_attributes_survives_bad_text(self):
+        self.enable_held("unordered_rcon_attributes")
+        command = "data get entity Alice attributes"
+        for data in ('[{id: "a]", base: 1.0d}, {id: "b"}]', "[{]", "[", '["unterminated]', "[}]", "{attributes: [[}]"):
+            text = "Alice has the following entity data: " + data
+            self.assertIsInstance(canon.rcon_entity_data(command, text), str)
+            self.assertIsInstance(canon.rcon_entity_data("data get entity Alice", text), str)
+
+    def test_real_client_cadence(self):
+        self.enable_held("real_client_cadence")
+
+        def move(name, *values):
+            layout = {"move_player_pos": ">dddB", "move_player_pos_rot": ">dddffB", "move_player_rot": ">ffB",
+                      "move_player_status_only": ">B"}[name]
+            return frame("play", "c2s", name, struct.pack(layout, *values))
+        tick = frame("play", "c2s", "client_tick_end", b"")
+        base = session()
+
+        def diffs(a, b, real=True):
+            ca = canon.canonicalize(number(base + a), PLAYERS, real_client=real)
+            cb = canon.canonicalize(number(base + b), PLAYERS, real_client=real)
+            return compare_runs.compare_traces("selftest", "Alice", ca, cb, [])
+        here = move("move_player_pos_rot", 0.5, -60.0, 0.5, 0.0, 30.0, 1)
+        there = move("move_player_pos", 1.5, -60.0, 0.5, 1)
+        # Repeats of the same state and Client Tick End counts follow the client's frames.
+        self.same(diffs([here, tick, tick, here, tick, there], [tick, here, tick, there, there, move("move_player_status_only", 1)]))
+        # Every change is kept: position, rotation, flags, and the order of changes.
+        self.differ(diffs([here, there], [here, move("move_player_pos", 1.5, -60.0, 0.75, 1)]))
+        self.differ(diffs([here], [here, move("move_player_rot", 10.0, 30.0, 1)]))
+        self.differ(diffs([here], [here, move("move_player_status_only", 0)]))
+        self.differ(diffs([here, there], [there, here]))
+        self.differ(diffs([here, frame("play", "c2s", "swing", b"\x00")], [here]))
+        # Bot traces are unchanged.
+        self.differ(diffs([here, here], [here], real=False))
+        self.differ(diffs([tick, here], [here], real=False))
+        # A Client Tick End with a payload is kept; movement fields compare by exact bytes (+0.0 is not -0.0).
+        self.differ(diffs([frame("play", "c2s", "client_tick_end", b"X")], []))
+        zero = move("move_player_pos", 0.0, -60.0, 0.5, 1)
+        self.differ(diffs([zero, move("move_player_pos", -0.0, -60.0, 0.5, 1)], [zero]))
+        # A short packet is a trace problem, not a state.
+        self.differ(diffs([frame("play", "c2s", "move_player_pos", b"\x00" * 5)], []))
+        canon.PROOF_ENABLED.discard("real_client_cadence")
+        self.differ(diffs([here, here], [here]))
 
     def test_chat_session(self):
         def update(seed: int, key_length: int = 294) -> dict:
@@ -842,6 +958,206 @@ class WorldRuleTest(unittest.TestCase):
                                                      "coagulate": "minecraft:grass_block[snowy=false]",
                                                      "vanilla": ["minecraft:dirt", "minecraft:stone"]}])
 
+    def test_unordered_stat_types(self):
+        from harness.diff import worldfiles
+        def stats(*types):
+            return json.dumps({"stats": {name: values for name, values in types}, "DataVersion": 5141})
+        mined = ("minecraft:mined", {"minecraft:dirt": 1, "minecraft:stone": 2})
+        custom = ("minecraft:custom", {"minecraft:jump": 3})
+
+        def compare(a, b):
+            return self.files({"players/stats/u.json": a.encode()}, {"players/stats/u.json": b.encode()})
+        self.assertNotEqual(compare(stats(mined, custom), stats(custom, mined)), [])
+        canon.PROOF_ENABLED.add("unordered_stat_types")
+        self.addCleanup(canon.PROOF_ENABLED.discard, "unordered_stat_types")
+        self.assertEqual(compare(stats(mined, custom), stats(custom, mined)), [])
+        swapped = ("minecraft:mined", {"minecraft:stone": 2, "minecraft:dirt": 1})
+        self.assertNotEqual(compare(stats(mined, custom), stats(custom, swapped)), [])
+        self.assertNotEqual(compare(stats(mined, custom), stats(custom, ("minecraft:mined", {"minecraft:dirt": 1, "minecraft:stone": 3}))), [])
+        self.assertNotEqual(compare(stats(mined, custom), stats(mined)), [])
+        # Only stats files: the same order change in an advancements file stays a difference.
+        a = json.dumps({"x": {"done": True}, "y": {"done": False}}).encode()
+        b = json.dumps({"y": {"done": False}, "x": {"done": True}}).encode()
+        self.assertNotEqual(self.files({"players/advancements/u.json": a}, {"players/advancements/u.json": b}), [])
+
+    def held(self, rule: str) -> None:
+        self.assertIn(rule, canon.HELD)
+        canon.PROOF_ENABLED.add(rule)
+        self.addCleanup(canon.PROOF_ENABLED.discard, rule)
+
+    @staticmethod
+    def tag(kind: int, name: str, payload: bytes) -> bytes:
+        return bytes([kind]) + struct.pack(">H", len(name)) + name.encode() + payload
+
+    def data_file(self, entries: bytes) -> bytes:
+        return self.nbt_file(self.tag(10, "data", entries + b"\x00") + self.tag(3, "DataVersion", struct.pack(">i", 5141)))
+
+    def test_weather_timers(self):
+        name = "data/minecraft/weather.dat"
+        def weather(rain, thunder, raining=0, clear=0):
+            return {name: self.data_file(self.tag(3, "rain_time", struct.pack(">i", rain)) + self.tag(3, "thunder_time", struct.pack(">i", thunder))
+                                         + self.tag(1, "raining", bytes([raining])) + self.tag(3, "clear_weather_time", struct.pack(">i", clear)))}
+        self.assertNotEqual(self.files(weather(1, 2), weather(3, 4)), [])
+        self.held("weather_timers")
+        self.assertEqual(self.files(weather(1, 2), weather(3, 4)), [])
+        self.assertNotEqual(self.files(weather(1, 2), weather(1, 2, raining=1)), [])
+        self.assertNotEqual(self.files(weather(1, 2), weather(1, 2, clear=5)), [])
+
+    def test_world_clock_ticks(self):
+        name = "data/minecraft/world_clocks.dat"
+        def clocks(ticks, paused=0):
+            clock = self.tag(4, "total_ticks", struct.pack(">q", ticks)) + self.tag(1, "paused", bytes([paused])) + b"\x00"
+            return {name: self.data_file(self.tag(10, "minecraft:overworld", clock))}
+        self.assertNotEqual(self.files(clocks(128), clocks(69)), [])
+        self.held("world_clock_ticks")
+        self.assertEqual(self.files(clocks(128), clocks(69)), [])
+        self.assertNotEqual(self.files(clocks(128), clocks(128, paused=1)), [])
+
+    def test_level_dat_old(self):
+        old = lambda y: {"level.dat_old": self.nbt_file(self.tag(10, "Data", self.tag(3, "y", struct.pack(">i", y)) + b"\x00"))}
+        self.assertNotEqual(self.files(old(68), old(73)), [])
+        self.held("level_dat_old")
+        self.assertEqual(self.files(old(68), old(73)), [])
+        self.assertNotEqual(self.files(old(68), {}), [])
+
+    def test_unordered_chunk_tickets(self):
+        name = "dimensions/minecraft/overworld/data/minecraft/chunk_tickets.dat"
+        def ticket(x, z, level=31):
+            return (self.tag(11, "chunk_pos", struct.pack(">iii", 2, x, z)) + self.tag(3, "level", struct.pack(">i", level))
+                    + self.tag(8, "type", struct.pack(">H", 16) + b"minecraft:forced") + b"\x00")
+        def tickets(*items):
+            return {name: self.data_file(self.tag(9, "tickets", b"\x0a" + struct.pack(">i", len(items)) + b"".join(items)))}
+        a, b, c = ticket(0, 0), ticket(3, -3), ticket(3, -3, level=32)
+        self.assertNotEqual(self.files(tickets(a, b), tickets(b, a)), [])
+        self.held("unordered_chunk_tickets")
+        self.assertEqual(self.files(tickets(a, b), tickets(b, a)), [])
+        self.assertNotEqual(self.files(tickets(a, b), tickets(c, a)), [])
+        self.assertNotEqual(self.files(tickets(a, b, b), tickets(b, a, a)), [])
+        self.assertNotEqual(self.files(tickets(a, b), tickets(a)), [])
+        other = "data/minecraft/raids.dat"
+        self.assertNotEqual(self.files({other: tickets(a, b)[name]}, {other: tickets(b, a)[name]}), [])
+
+    @staticmethod
+    def nbt_file(entries: bytes) -> bytes:
+        import gzip
+        return gzip.compress(b"\x0a\x00\x00" + entries + b"\x00")
+
+    def files(self, files_a: dict, files_b: dict, folders_a=(), folders_b=()) -> list:
+        from harness.diff import worldfiles
+        with tempfile.TemporaryDirectory() as root:
+            worlds = []
+            for name, files, folders in (("a", files_a, folders_a), ("b", files_b, folders_b)):
+                world = os.path.join(root, name)
+                os.makedirs(world)
+                for relative, data in files.items():
+                    os.makedirs(os.path.dirname(os.path.join(world, relative)), exist_ok=True)
+                    with open(os.path.join(world, relative), "wb") as handle:
+                        handle.write(data)
+                for folder in folders:
+                    os.makedirs(os.path.join(world, folder), exist_ok=True)
+                worlds.append(world)
+            return worldfiles.compare_world_files("selftest", *worlds)
+
+    def test_world_files_are_compared(self):
+        """Every world file outside the overworld block regions and level.dat: data files by typed NBT,
+        JSON with key order, other files by bytes, and the sets of files and folders."""
+        def int_tag(name, value):
+            return b"\x03" + struct.pack(">H", len(name)) + name.encode() + struct.pack(">i", value)
+
+        def byte_tag(name, value):
+            return b"\x01" + struct.pack(">H", len(name)) + name.encode() + bytes([value])
+        board = {"data/minecraft/scoreboard.dat": self.nbt_file(int_tag("DataVersion", 5141) + int_tag("x", 2)),
+                 "players/advancements/u.json": b'{"a": {"done": true}, "DataVersion": 5141}',
+                 "icon.bin": b"\x01\x02"}
+        self.assertEqual(self.files(board, dict(board), ["datapacks"], ["datapacks"]), [])
+        # Compound order in NBT has no meaning.
+        swapped = dict(board, **{"data/minecraft/scoreboard.dat": self.nbt_file(int_tag("x", 2) + int_tag("DataVersion", 5141))})
+        self.assertEqual(self.files(board, swapped), [])
+        cases = [dict(board, **{"data/minecraft/scoreboard.dat": self.nbt_file(int_tag("DataVersion", 5141) + byte_tag("x", 2))}),
+                 dict(board, **{"players/advancements/u.json": b'{"DataVersion": 5141, "a": {"done": true}}'}),
+                 dict(board, **{"players/advancements/u.json": b'{"a": {"done": false}, "DataVersion": 5141}'}),
+                 dict(board, **{"icon.bin": b"\x01\x03"}),
+                 {k: v for k, v in board.items() if k != "icon.bin"},
+                 dict(board, **{"data/minecraft/raids.dat": self.nbt_file(b"")}),
+                 dict(board, **{"data/minecraft/scoreboard.dat": b"\x1f\x8bbroken"})]
+        for case in cases:
+            self.assertNotEqual(self.files(board, case), [])
+        self.assertNotEqual(self.files(board, dict(board), ["datapacks"], []), [])
+        diffs = self.files(board, cases[0])
+        self.assertEqual(diffs[0]["cells"][0][0], ["data/minecraft/scoreboard.dat", ["x"]])
+        # level.dat_old follows rule world_level; session.lock is not compared.
+        old = lambda played: self.nbt_file(b"\x0a\x00\x04Data" + b"\x04\x00\x0aLastPlayed" + struct.pack(">q", played) + b"\x00")
+        self.assertEqual(self.files({"level.dat_old": old(1), "session.lock": b"a"}, {"level.dat_old": old(2), "session.lock": b"b"}), [])
+
+    def test_world_files_entity_regions(self):
+        import zlib
+        def region(value: int) -> bytes:
+            body = b"\x0a\x00\x00" + b"\x03\x00\x01v" + struct.pack(">i", value) + b"\x00"
+            payload = zlib.compress(body)
+            chunk = struct.pack(">i", len(payload) + 1) + b"\x02" + payload
+            return struct.pack(">I", (2 << 8) | 1) + bytes(4092) + bytes(4096) + chunk + bytes(4096 - len(chunk))
+        name = "dimensions/minecraft/overworld/entities/r.0.0.mca"
+        self.assertEqual(self.files({name: region(1)}, {name: region(1)}), [])
+        diffs = self.files({name: region(1)}, {name: region(2)})
+        self.assertEqual(diffs[0]["cells"][0][0], [name, [["chunk", 0, 0], "v"]])
+        nether = "dimensions/minecraft/the_nether/region/r.0.0.mca"
+        self.assertNotEqual(self.files({nether: region(1)}, {nether: region(2)}), [])
+        # The overworld block regions belong to compare_worlds (chunk comparison), not to this module.
+        overworld = "dimensions/minecraft/overworld/region/r.0.0.mca"
+        self.assertEqual(self.files({overworld: region(1)}, {overworld: region(2)}), [])
+        # Any other file in that folder is compared (reviewer #252), also an .mcc that no region refers to.
+        for other in ("dimensions/minecraft/overworld/region/unrelated.bin", "dimensions/minecraft/overworld/region/c.0.0.mcc",
+                      "dimensions/minecraft/overworld/entities/c.0.0.mcc"):
+            self.assertNotEqual(self.files({overworld: region(1), other: b"A"}, {overworld: region(1), other: b"B"}), [], other)
+            self.assertNotEqual(self.files({overworld: region(1), other: b"A"}, {overworld: region(1)}), [], other)
+
+    def test_world_files_external_chunks(self):
+        import zlib
+        body = b"\x0a\x00\x00" + b"\x03\x00\x01v" + struct.pack(">i", 1) + b"\x00"
+        def region_with_external() -> bytes:
+            chunk = struct.pack(">i", 1) + b"\x82"
+            return struct.pack(">I", (2 << 8) | 1) + bytes(4092) + bytes(4096) + chunk + bytes(4096 - len(chunk))
+        external = lambda value: zlib.compress(body.replace(struct.pack(">i", 1), struct.pack(">i", value)))
+        for folder, compared in (("region", False), ("entities", True)):
+            region, mcc = f"dimensions/minecraft/overworld/{folder}/r.0.0.mca", f"dimensions/minecraft/overworld/{folder}/c.0.0.mcc"
+            diffs = self.files({region: region_with_external(), mcc: external(1)}, {region: region_with_external(), mcc: external(2)})
+            # The referenced .mcc is read through its region file: a difference shows as chunk content, not as bytes.
+            self.assertEqual(bool(diffs), compared, folder)
+            self.assertTrue(all(d["key"] != "file " + mcc for d in diffs), diffs)
+        # A broken external chunk is a read difference, not a crash.
+        region = "dimensions/minecraft/overworld/entities/r.0.0.mca"
+        broken = {region: region_with_external(), "dimensions/minecraft/overworld/entities/c.0.0.mcc": b"broken"}
+        self.assertEqual(self.files(broken, dict(broken))[0]["field"], "read java-ref")
+
+    def test_world_file_paths_are_unambiguous(self):
+        """Reviewer #252: a key with a dot is not a nested path, in NBT and in JSON."""
+        name = "data/example/command_storage.dat"
+        inner = self.tag(10, "b", self.tag(3, "v", struct.pack(">i", 1)) + b"\x00")
+        dotted = self.nbt_file(self.tag(10, "a.b", self.tag(3, "v", struct.pack(">i", 1)) + b"\x00"))
+        nested = self.nbt_file(self.tag(10, "a", inner + b"\x00"))
+        self.assertNotEqual(self.files({name: dotted}, {name: nested}), [])
+        json_name = "players/advancements/u.json"
+        self.assertNotEqual(self.files({json_name: b'{"a.b": 1, "a": {"b": 2}}'}, {json_name: b'{"a.b": 9, "a": {"b": 2}}'}), [])
+        self.assertNotEqual(self.files({json_name: b'{"a": [1]}'}, {json_name: b'{"a": {"0": 1}}'}), [])
+        self.assertNotEqual(self.files({json_name: b'{"a": 1, "a": 2}'}, {json_name: b'{"a": 2, "a": 1}'}), [])
+
+    def test_masked_evidence_is_complete(self):
+        """21 masked block cells: the report keeps all 21 evidence records, the last one included."""
+        reference = [0] * 4000 + [1] * 96
+        second = list(reference)
+        for index in range(21):
+            second[index * 7] = 2
+        vanilla, good = self.worlds(reference, second, list(second))
+        vanilla = [dict(d, lane="java-ref-3") for d in vanilla]
+        kept, masked = compare_runs.mask_vanilla_unstable(good, vanilla)
+        self.assertEqual(kept, [])
+        entry = compare_runs._masked_entry(masked[0])
+        self.assertEqual((entry["cells"], len(entry["evidence"])), (21, 21))
+        self.assertEqual(entry["evidence"][-1], {"place": [12, -64, 8], "values": ["minecraft:stone", "minecraft:dirt"],
+                                                 "vanilla_lane": "java-ref-3"})
+        many = dict(good[0], cells=[[i, "a", "b"] for i in range(25)])
+        self.assertEqual(len(compare_runs._brief(many)["cells"]), 25)
+
     def test_vanilla_unstable_three_runs(self):
         """With three vanilla runs, Coagulate may equal any of them where vanilla varies."""
         reference = [0] * 4000 + [1] * 96
@@ -1025,6 +1341,30 @@ class LaneFailureTest(unittest.TestCase):
         keys = {d["key"] for d in diffs if d["kind"] == "run"}
         self.assertTrue({"java-ref/plan", "coagulate/plan", "java-ref-2: java-ref-2/plan"} <= keys, keys)
 
+    def test_extra_trailing_step_in_each_lane_fails(self):
+        for lane in ("java-ref", "coagulate", "java-ref-2"):
+            results = {"java-ref": self.listed("A"), "coagulate": self.listed("A"), "java-ref-2": self.listed("A")}
+            results[lane]["steps"].append({"step": 1, "kind": "rcon", "input": "seed", "output": "x", "start": 0.0})
+            with self.subTest(lane=lane), tempfile.TemporaryDirectory() as root:
+                diffs = self.lanes(root, {"reference_runs": 2, "steps": [{"rcon": "list"}]}, results)
+                keys = {d["key"] for d in diffs if d["kind"] == "run"}
+                self.assertTrue(any(k.endswith(f"{lane}/plan") for k in keys), keys)
+
+    def test_missing_prelude_step_fails(self):
+        done = self.listed("A")
+        with tempfile.TemporaryDirectory() as root:
+            diffs = self.lanes(root, {"prelude": ["time query gametime"], "steps": [{"rcon": "list"}]},
+                               {"java-ref": done, "coagulate": done})
+        self.assertEqual(sorted({d["key"] for d in diffs}), ["coagulate/plan", "java-ref/plan"])
+
+    def test_changed_expectation_fails(self):
+        expected = self.listed("A")
+        expected["steps"][0]["expect"] = "B"
+        with tempfile.TemporaryDirectory() as root:
+            diffs = self.lanes(root, {"steps": [{"rcon": "list", "expect": "A"}]},
+                               {"java-ref": expected, "coagulate": expected})
+        self.assertEqual(sorted(d["key"] for d in diffs if d["kind"] == "run"), ["coagulate/plan", "java-ref/plan"])
+
     def test_expectation_is_part_of_the_plan(self):
         with tempfile.TemporaryDirectory() as root:
             diffs = self.lanes(root, {"steps": [{"rcon": "list", "expect": "A"}]},
@@ -1064,6 +1404,27 @@ class LaneFailureTest(unittest.TestCase):
                                {"java-ref": self.listed("A"), "coagulate": self.listed("B"), "java-ref-2": self.listed("B")})
         self.assertEqual(diffs, [])
 
+    def test_off_plan_traces_are_not_paired(self):
+        """Both lanes ran join Bob instead of the planned join Alice: plan failures, and no trace pairing."""
+        off = {"steps": [{"step": 0, "kind": "join", "input": "Bob", "output": {}, "start": 0.0}],
+               "bots": {"Alice": {"errors": [], "disconnect_reason": None}}}
+        definition, results = self.fixture({"steps": [{"join": "Alice"}]}, {"java-ref": off, "coagulate": off})
+        with tempfile.TemporaryDirectory() as root:
+            folder = os.path.join(root, "s")
+            os.makedirs(folder)
+            with open(os.path.join(folder, "scenario.json"), "w") as handle:
+                json.dump(definition, handle)
+            for lane, result in results.items():
+                os.makedirs(os.path.join(folder, lane, "traces"))
+                with open(os.path.join(folder, lane, "result.json"), "w") as handle:
+                    json.dump(result, handle)
+                with open(os.path.join(folder, lane, "traces", "Alice.jsonl"), "w") as handle:
+                    handle.writelines(json.dumps(r) + "\n" for r in number(session()))
+            with mock.patch.object(compare_runs, "compare_traces", wraps=compare_runs.compare_traces) as paired:
+                diffs = compare_runs.compare_scenario(folder)["diffs"]
+        self.assertEqual(paired.call_count, 0)
+        self.assertEqual(sorted({d["key"] for d in diffs if d["kind"] == "run"}), ["coagulate/plan", "java-ref/plan"])
+
     def test_lane_failures_are_never_masked(self):
         failure = {"scenario": "s", "kind": "run", "key": "coagulate/incomplete", "field": "", "cells": [["", "a", "b"]]}
         kept, masked = compare_runs.mask_vanilla_unstable([failure], [failure])
@@ -1088,6 +1449,223 @@ class EmptyDataTest(unittest.TestCase):
             self.assertNotEqual(self.run_module("harness.diff.prove_rules", run), 0)
 
 
+class BarrierStepTest(unittest.TestCase):
+    """Testsuite #258: barrier Ping/Pong markers in the trace decide the step of a frame near a boundary,
+    not the clocks."""
+
+    @staticmethod
+    def timed(record: dict, t: float) -> dict:
+        return dict(record, t=t)
+
+    def steps_of(self, records: list, step_count: int = 3) -> list:
+        epoch = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc).timestamp()
+        starts = [epoch + 10 * i for i in range(step_count)]
+        trace = canon.canonicalize(number(records), PLAYERS, starts)
+        return [(e.name, e.step) for e in trace.events if e.name in ("game_event", "pong_response", "ping_request")]
+
+    def test_markers_bound_the_step(self):
+        from harness.diff import plan
+        pong = lambda k: frame("play", "s2c", "pong_response", struct.pack(">q", plan.BARRIER_PING + k))
+        ping = lambda k: frame("play", "c2s", "ping_request", struct.pack(">q", plan.BARRIER_PING + k))
+        chat = lambda text: frame("play", "s2c", "game_event", bytes([ord(text) - 90]) + struct.pack(">f", 0.0))
+        base = session()
+        late = [self.timed(chat("a"), 10.000021), self.timed(ping(0), 9.5), self.timed(pong(0), 10.000030),
+                self.timed(chat("b"), 9.9), self.timed(pong(1), 19.0), self.timed(chat("c"), 19.5)]
+        got = self.steps_of(base + late)
+        self.assertEqual([s for n, s in got if n == "game_event"], [0, 1, 2])
+        # Without markers the clocks decide (the frame 21 microseconds into step 1 is in step 1).
+        got = self.steps_of(base + [self.timed(chat("a"), 10.000021)])
+        self.assertEqual([s for n, s in got if n == "game_event"], [1])
+        # A Pong with a value outside the barrier range is not a marker.
+        got = self.steps_of(base + [self.timed(chat("a"), 10.000021), self.timed(pong(7), 10.1)])
+        self.assertEqual([s for n, s in got if n == "game_event"], [1])
+        # c2s frames are bounded by the Ping Requests, not by the Pongs.
+        move = frame("play", "c2s", "swing", b"\x00")
+        records = [self.timed(move, 10.00001), self.timed(ping(0), 10.00002), self.timed(pong(0), 10.00003)]
+        trace = canon.canonicalize(number(base + records), PLAYERS,
+                                   [datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc).timestamp() + 10 * i for i in range(3)])
+        self.assertEqual([e.step for e in trace.events if e.name == "swing"], [0])
+
+
+class ProofVerdictTest(unittest.TestCase):
+    def test_clean_and_dirty_exits(self):
+        from harness.diff import prove_rules
+        self.assertTrue(prove_rules.verdict([], []))
+        self.assertFalse(prove_rules.verdict([{"scenario": "s"}], []))
+        self.assertFalse(prove_rules.verdict([], ["sound_pitch:minecraft:block.chest.open"]))
+
+    def test_held_rules_do_not_decide_the_exit(self):
+        """With a clean baseline every held rule removes nothing; that must not fail the proof."""
+        from harness.diff import prove_rules
+        self.assertEqual(prove_rules.held_evidence([], []), [])
+        self.assertTrue(prove_rules.verdict([], []))
+
+    def test_changed_mismatch_is_not_gone(self):
+        from harness.diff import prove_rules
+        before = {"run": "r", "scenario": "s", "kind": "packet", "key": "play/s2c/add_entity", "field": "rotation",
+                  "player": "Alice", "step": "step 3", "where": ["rotation[2]: 78 vs -11"]}
+        changed = dict(before, where=["rotation[2]: 80 vs -11"])
+        self.assertEqual(prove_rules.held_evidence([before], [changed]), [])
+        self.assertEqual(prove_rules.held_evidence([before], []), [before])
+
+
+class RunnerBarrierTest(unittest.TestCase):
+    class FakeBot:
+        def __init__(self, fail: bool = False):
+            self.synced, self.fail = [], fail
+            self.local_port, self.errors, self.disconnect_reason, self.undecoded = 1, [], None, set()
+
+        def alive(self):
+            return True
+
+        def sync(self, value, timeout):
+            if self.fail:
+                from harness.joinkit.bot import BotError
+                raise BotError("no Pong Response")
+            self.synced.append(value)
+
+        def close(self):
+            pass
+
+    def runner(self, command):
+        from harness.diff import runner
+        fake = runner.Runner.__new__(runner.Runner)
+        fake.args = types.SimpleNamespace(server="java-ref")
+        fake.rcon = types.SimpleNamespace(command=command)
+        fake.bots, fake.records = {}, []
+        return fake
+
+    def test_step_ends_after_rcon_and_pong(self):
+        from harness.diff import runner
+        sent = []
+        fake = self.runner(lambda text: sent.append(text) or "The game time is 120 tick(s)")
+        fake.bots = {"Alice": self.FakeBot()}
+        self.assertEqual(fake.barrier(3), "The game time is 120 tick(s)")
+        self.assertEqual((sent, fake.bots["Alice"].synced), (["time query gametime"], [runner.BARRIER_PING + 3]))
+
+    def run_scenario(self, fake, bot) -> dict:
+        from harness.diff import runner
+
+        def do(kind, value):
+            if kind == "join":
+                fake.bots["Alice"] = bot
+            return "done"
+        fake.do = do
+        with mock.patch.object(runner.time, "sleep", lambda seconds: None):
+            return fake.run({"name": "s", "prelude": [], "steps": [{"join": "Alice"}, {"rcon": "list"}]})
+
+    def test_barrier_timeout_fails_the_lane(self):
+        def timeout(text):
+            raise TimeoutError("timed out")
+        result = self.run_scenario(self.runner(timeout), self.FakeBot())
+        self.assertTrue(result["error"].startswith("barrier: TimeoutError"))
+        self.assertEqual(len(result["steps"]), 1)
+        self.assertIn("error", result["steps"][0])
+
+    def test_missing_pong_fails_the_lane(self):
+        result = self.run_scenario(self.runner(lambda text: "The game time is 7 tick(s)"), self.FakeBot(fail=True))
+        self.assertTrue(result["error"].startswith("barrier: BotError"))
+
+    def test_invalid_game_time_reply_fails_the_lane(self):
+        for reply in ("", "Unknown or incomplete command, see below for error", "The time is 120",
+                      "An unexpected error occurred trying to execute that command", "The game time is x tick(s)",
+                      "The game time is 120 tick(s) "):
+            result = self.run_scenario(self.runner(lambda text, reply=reply: reply), self.FakeBot())
+            self.assertTrue(result["error"].startswith("barrier: ConnectionError"), reply)
+            self.assertEqual(len(result["steps"]), 1, reply)
+
+    def test_valid_game_time_reply_is_recorded(self):
+        result = self.run_scenario(self.runner(lambda text: "The game time is 120 tick(s)"), self.FakeBot())
+        self.assertIsNone(result["error"])
+        self.assertEqual([s["end_game_time"] for s in result["steps"]], ["The game time is 120 tick(s)"] * 2)
+
+
+class RconTest(unittest.TestCase):
+    class Socket:
+        def __init__(self, replies):
+            self.replies, self.sent = list(replies), []
+
+        def sendall(self, data):
+            self.sent.append(data)
+
+        def recv(self, count):
+            if not self.replies:
+                raise TimeoutError("timed out")
+            chunk = self.replies[0][:count]
+            self.replies[0] = self.replies[0][count:]
+            if not self.replies[0]:
+                self.replies.pop(0)
+            return chunk
+
+    @staticmethod
+    def reply(request_id: int, text: str) -> bytes:
+        body = struct.pack("<ii", request_id, 0) + text.encode() + b"\x00\x00"
+        return struct.pack("<i", len(body)) + body
+
+    def rcon(self, replies):
+        from harness.diff import runner
+        rcon = runner.Rcon.__new__(runner.Rcon)
+        rcon.struct, rcon.next_id, rcon.broken = struct, 5, ""
+        rcon.sock = self.Socket(replies)
+        return rcon
+
+    def test_reply_to_another_request_breaks_the_connection(self):
+        rcon = self.rcon([self.reply(4, "late seed reply")])
+        with self.assertRaises(ConnectionError):
+            rcon.command("list")
+        sent = len(rcon.sock.sent)
+        with self.assertRaises(ConnectionError):
+            rcon.command("list")
+        self.assertEqual(len(rcon.sock.sent), sent)
+
+    def test_timeout_breaks_the_connection(self):
+        rcon = self.rcon([])
+        with self.assertRaises(TimeoutError):
+            rcon.command("seed")
+        rcon.sock.replies.append(self.reply(6, "late"))
+        with self.assertRaises(ConnectionError):
+            rcon.command("list")
+
+    def test_send_timeout_breaks_the_connection(self):
+        rcon = self.rcon([self.reply(5, "never read")])
+
+        def timeout(data):
+            rcon.sock.sent.append(data[:3])
+            raise TimeoutError("timed out")
+        rcon.sock.sendall = timeout
+        with self.assertRaises(TimeoutError):
+            rcon.command("seed")
+        self.assertTrue(rcon.broken)
+        sent = len(rcon.sock.sent)
+        with self.assertRaises(ConnectionError):
+            rcon.command("list")
+        self.assertEqual(len(rcon.sock.sent), sent)
+
+    def test_matching_reply(self):
+        self.assertEqual(self.rcon([self.reply(5, "There are 0 of a max of 20 players online")]).command("list"),
+                         "There are 0 of a max of 20 players online")
+
+
+class CollectTracesTest(unittest.TestCase):
+    def test_trace_that_vanishes_is_skipped(self):
+        """The proxy removes a frameless trace after the glob saw it: collect_traces goes on."""
+        from harness.diff import orchestrate
+        with tempfile.TemporaryDirectory() as out:
+            folder = os.path.join(out, "proxy-traces", "java-ref")
+            os.makedirs(folder)
+            good = os.path.join(folder, "20261227T000001.000000Z-2.jsonl")
+            with open(good, "w") as handle:
+                handle.write(json.dumps({"type": "header", "peer": "1.2.3.4:5000",
+                                         "started": "2026-12-27T00:00:01+00:00"}) + "\n" + '{"type":"end"}\n')
+            gone = os.path.join(folder, "20261227T000000.000000Z-1.jsonl")
+            real_glob = orchestrate.glob.glob
+            with mock.patch.object(orchestrate.glob, "glob", lambda pattern: [gone] + real_glob(pattern)), \
+                    mock.patch.object(orchestrate, "TRACE_WAIT", 1):
+                orchestrate.collect_traces(out, "java-ref", {"scenario": "s", "bots": {"Alice": {"local_port": 5000}}},
+                                           "java-ref", 0.0)
+            self.assertTrue(os.path.isfile(os.path.join(out, "s", "java-ref", "traces", "Alice.jsonl")))
+
+
 class OutputFolderTest(unittest.TestCase):
     def test_reused_output_folder_is_refused(self):
         from harness.diff import orchestrate
@@ -1110,6 +1688,32 @@ class OutputFolderTest(unittest.TestCase):
             with open(os.path.join(lane, "result.json")) as handle:
                 result = json.load(handle)
             self.assertEqual((result["error"], result["steps"]), ("runner failed (exit 1)", []))
+
+
+class ProjectLockTest(unittest.TestCase):
+    def test_second_caller_does_not_reset_the_lab(self):
+        """A second orchestrate on the same Compose project stops before any compose command and makes no
+        output folder; after the first releases the lock, a run can take it."""
+        from harness.diff import orchestrate
+        with tempfile.TemporaryDirectory() as root:
+            calls = []
+            args = types.SimpleNamespace(out=os.path.join(root, "second"), scenarios=[], servers="java-ref",
+                                         self=True, lab_profile=None, verbose=False)
+            with mock.patch.dict(os.environ, {"COAGULATE_LOCK_DIR": os.path.join(root, "locks")}), \
+                    mock.patch.object(orchestrate, "project_name", lambda env: "coagulate-lab"), \
+                    mock.patch.object(orchestrate, "compose", lambda *a, **k: calls.append(a)):
+                first = orchestrate.lock_project("coagulate-lab")
+                self.assertIsNotNone(first)
+                self.assertEqual(orchestrate.run(args), 3)
+                self.assertEqual(calls, [])
+                self.assertFalse(os.path.exists(args.out))
+                other = orchestrate.lock_project("other-project")
+                self.assertIsNotNone(other)
+                other.close()
+                first.close()
+                again = orchestrate.lock_project("coagulate-lab")
+                self.assertIsNotNone(again)
+                again.close()
 
 
 class SelfCheckTest(unittest.TestCase):
@@ -1145,7 +1749,81 @@ class SelfCheckTest(unittest.TestCase):
                 with open(os.path.join(root, "prove-args")) as handle:
                     args = handle.read().split()
             ran = os.path.isfile(os.path.join(root, "orchestrate-ran"))
-            return status, [os.path.basename(a) for a in args[2:]], sorted(os.listdir(self_dir)), ran
+            listed = sorted(name for name in os.listdir(self_dir) if not name.startswith("."))
+            return status, [os.path.basename(a) for a in args[2:]], listed, ran
+
+    def test_concurrent_self_check_does_nothing(self):
+        """While another self check holds the lock: exit 3, the orchestrator is not started and nothing is
+        pruned, also with SELF_KEEP=1."""
+        import fcntl
+        import subprocess
+        with tempfile.TemporaryDirectory() as root:
+            self_dir = os.path.join(root, "scratch", "harness", "runs", "self")
+            for old in self.OLD:
+                os.makedirs(os.path.join(self_dir, old))
+            orchestrate = os.path.join(root, "orchestrate.sh")
+            with open(orchestrate, "w") as handle:
+                handle.write(f"#!/bin/sh\ntouch {root}/orchestrate-ran\nexit 0\n")
+            os.chmod(orchestrate, 0o755)
+            with open(os.path.join(self_dir, ".self_check.lock"), "a") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                env = dict(os.environ, COAGULATE_CACHE=root, SELF_CHECK_ORCHESTRATE=orchestrate,
+                           SELF_CHECK_PROVE="true", SELF_KEEP="1")
+                env.pop("COAGULATE_RUNS", None)
+                status = subprocess.run(["bash", self.SCRIPT], env=env, capture_output=True).returncode
+            self.assertEqual(status, 3)
+            self.assertFalse(os.path.exists(os.path.join(root, "orchestrate-ran")))
+            self.assertEqual(sorted(n for n in os.listdir(self_dir) if not n.startswith(".")), list(self.OLD))
+
+    def stub_run(self, root: str, orchestrate_body: str, before=None) -> tuple:
+        """self_check.sh with a fixed date (so the run path is known before the run) and stub commands."""
+        import subprocess
+        self_dir = os.path.join(root, "scratch", "harness", "runs", "self")
+        for old in self.OLD:
+            os.makedirs(os.path.join(self_dir, old))
+        bin_dir = os.path.join(root, "bin")
+        os.makedirs(bin_dir)
+        stubs = {"date": "#!/bin/sh\necho 20261227T120000Z\n",
+                 "orchestrate.sh": f"#!/bin/sh\ntouch {root}/orchestrate-ran\n" + orchestrate_body,
+                 "prove.sh": f"#!/bin/sh\ntouch {root}/prove-ran\nexit 0\n"}
+        for name, body in stubs.items():
+            with open(os.path.join(bin_dir, name), "w") as handle:
+                handle.write(body)
+            os.chmod(os.path.join(bin_dir, name), 0o755)
+        if before:
+            before(os.path.join(self_dir, "20261227T120000Z"))
+        env = dict(os.environ, COAGULATE_CACHE=root, SELF_KEEP="1", PATH=bin_dir + os.pathsep + os.environ["PATH"],
+                   SELF_CHECK_ORCHESTRATE=os.path.join(bin_dir, "orchestrate.sh"),
+                   SELF_CHECK_PROVE=os.path.join(bin_dir, "prove.sh"))
+        env.pop("COAGULATE_RUNS", None)
+        status = subprocess.run(["bash", self.SCRIPT], env=env, capture_output=True).returncode
+        listed = sorted(n for n in os.listdir(self_dir) if not n.startswith("."))
+        return (status, os.path.exists(os.path.join(root, "orchestrate-ran")),
+                os.path.exists(os.path.join(root, "prove-ran")), listed)
+
+    def test_busy_compose_project_stops_before_the_report_check(self):
+        """orchestrate exits 3 (project busy) while a report.json for the same time exists: exit 3, no proof,
+        nothing pruned."""
+        def stale(path):
+            os.makedirs(path)
+            with open(os.path.join(path, "report.json"), "w") as handle:
+                handle.write("{}")
+        with tempfile.TemporaryDirectory() as root:
+            status, _, proved, listed = self.stub_run(root, "exit 3\n")
+            self.assertEqual((status, proved), (3, False))
+            self.assertEqual(listed, list(self.OLD))
+        with tempfile.TemporaryDirectory() as root:
+            status, ran, proved, listed = self.stub_run(root, "exit 3\n", before=stale)
+            self.assertEqual((status, ran, proved), (2, False, False))
+            self.assertEqual(listed, sorted(self.OLD + ("20261227T120000Z",)))
+
+    def test_existing_run_path_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            status, ran, proved, listed = self.stub_run(
+                root, "while [ \"$1\" != --out ]; do shift; done\nmkdir -p \"$2\"\necho '{}' > \"$2/report.json\"\n",
+                before=os.makedirs)
+            self.assertEqual((status, ran, proved), (2, False, False))
+            self.assertEqual(listed, sorted(self.OLD + ("20261227T120000Z",)))
 
     def test_failed_run_keeps_its_status(self):
         status, proved, kept, _ = self.check(7, True)
@@ -1205,6 +1883,89 @@ class AnvilReaderTest(unittest.TestCase):
         broken = block[:-1] + b"X" + end
         with self.assertRaises(anvil.AnvilError):
             anvil.decompress(4, broken)
+
+    @staticmethod
+    def named(name: str, kind: int, payload: bytes) -> bytes:
+        return bytes([kind]) + struct.pack(">H", len(name)) + name.encode() + payload
+
+    def item_nbt(self) -> bytes:
+        named = self.named
+        components = (named("minecraft:damage", 3, struct.pack(">i", 5))
+                      + named("minecraft:repair_cost", 1, b"\x02")
+                      + named("custom", 2, struct.pack(">h", 7))
+                      + named("ticks", 4, struct.pack(">q", 9))
+                      + named("ratio", 5, struct.pack(">f", 0.5))
+                      + named("bytes", 7, struct.pack(">i", 2) + b"\x01\xff")
+                      + named("ints", 11, struct.pack(">iii", 2, 1, 3))
+                      + named("longs", 12, struct.pack(">iq", 1, 4))
+                      + named("lore", 9, b"\x08" + struct.pack(">i", 2) + b"\x00\x01b\x00\x01a")
+                      + named("empty", 9, b"\x03" + struct.pack(">i", 0))
+                      + named("mixed", 9, b"\x0a" + struct.pack(">i", 1) + named("", 3, struct.pack(">i", 1)) + b"\x00")
+                      + b"\x00")
+        return named("", 10, named("components", 10, components) + b"\x00")
+
+    def test_typed_read_keeps_tag_types(self):
+        from harness.diff import anvil
+        from harness.joinkit.wire import Tag
+        root = anvil.read_named_nbt(self.item_nbt(), typed=True)
+        c = root.value["components"].value
+        self.assertEqual(root.type, "compound")
+        self.assertEqual(c["minecraft:damage"], Tag("int", 5))
+        self.assertEqual(c["minecraft:repair_cost"], Tag("byte", 2))
+        self.assertEqual((c["custom"], c["ticks"], c["ratio"]), (Tag("short", 7), Tag("long", 9), Tag("float", 0.5)))
+        self.assertEqual((c["bytes"], c["ints"], c["longs"]),
+                         (Tag("byte_array", [1, -1]), Tag("int_array", [1, 3]), Tag("long_array", [4])))
+        self.assertEqual(c["lore"], Tag("list", [Tag("string", "b"), Tag("string", "a")], "string"))
+        self.assertEqual(c["empty"], Tag("list", [], "int"))
+        self.assertEqual(c["mixed"], Tag("list", [Tag("compound", {"": Tag("int", 1)})], "compound"))
+        self.assertNotEqual(Tag("int", 2), Tag("byte", 2))
+        self.assertNotEqual(c["ints"], Tag("list", [Tag("int", 1), Tag("int", 3)], "int"))
+
+    def test_default_read_is_unchanged(self):
+        from harness.diff import anvil
+        c = anvil.read_named_nbt(self.item_nbt())["components"]
+        self.assertEqual((c["minecraft:repair_cost"], c["ints"], c["mixed"], c["lore"]), (2, [1, 3], [1], ["b", "a"]))
+
+    def test_typed_read_chunks(self):
+        from harness.diff import anvil
+        import zlib
+        with tempfile.TemporaryDirectory() as world:
+            folder = anvil.region_folder(world)
+            os.makedirs(folder)
+            payload = zlib.compress(self.item_nbt())
+            chunk = struct.pack(">i", len(payload) + 1) + b"\x02" + payload
+            header = struct.pack(">I", (2 << 8) | 1) + bytes(4092) + bytes(4096)
+            with open(os.path.join(folder, "r.0.0.mca"), "wb") as handle:
+                handle.write(header + chunk + bytes(4096 - len(chunk)))
+            typed = anvil.read_chunks(world, typed=True)
+            plain = anvil.read_chunks(world)
+        self.assertEqual(typed[(0, 0)].value["components"].value["minecraft:repair_cost"].type, "byte")
+        self.assertEqual(plain[(0, 0)]["components"]["minecraft:repair_cost"], 2)
+
+    def test_typed_read_rejects_bad_input(self):
+        from harness.diff import anvil
+        from harness.joinkit.wire import DecodeError
+        for data in (self.named("", 10, b"\x09\x00\x01l\x0d" + struct.pack(">i", 1)),
+                     self.named("", 10, b"\x09\x00\x01l\x00" + struct.pack(">i", 2)),
+                     self.named("", 10, b"\x0b\x00\x01a" + struct.pack(">i", 1 << 30)),
+                     self.named("", 10, b"\x03\x00\x01i\x00")):
+            with self.assertRaises((DecodeError, anvil.AnvilError)):
+                anvil.read_named_nbt(data, typed=True)
+
+    def test_typed_read_random_bytes_never_crash(self):
+        from harness.diff import anvil
+        from harness.joinkit.wire import DecodeError
+        import random
+        generator = random.Random(94)
+        base = self.item_nbt()
+        for _ in range(3000):
+            data = bytearray(base)
+            for _ in range(generator.randint(1, 6)):
+                data[generator.randrange(len(data))] = generator.randrange(256)
+            try:
+                anvil.read_named_nbt(bytes(data[:generator.randint(1, len(data))]), typed=True)
+            except (DecodeError, anvil.AnvilError):
+                pass
 
     def test_xxh32_vectors(self):
         from harness.diff import anvil

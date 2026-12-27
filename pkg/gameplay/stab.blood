@@ -1,0 +1,285 @@
+// Spear stabs: the STAB action of ServerGamePacketListenerImpl.handlePlayerAction,
+// PiercingWeapon.attack and Player.stabAttack. The entity code finds the entities along the
+// player's look (ProjectileUtil.getHitEntitiesAlong with the range in Stab and
+// PiercingWeapon.canHitEntity), then calls stab_target for each of them in order, and stab_end.
+// A target player of the game is hit here; the entity code hurts the other entities.
+namespace gameplay
+
+/// One stab, from stab_start to stab_end.
+@derive(Copy)
+pub struct Stab {
+    pub player: u64
+    /// Attributes.ATTACK_DAMAGE at the start of PiercingWeapon.attack.
+    pub damage: f32
+    pub deals_knockback: bool
+    pub dismounts: bool
+    /// The attack animation of the weapon at the start, for the swing at the end.
+    pub swing: SwingAnimation
+    /// PiercingWeapon.sound and hitSound (minecraft:sound_event ids).
+    pub sound: Option<u32>
+    pub hit_sound: Option<u32>
+    /// LivingEntity.getAttackRangeWith: AttackRange.effectiveMinRange and effectiveMaxRange for
+    /// the player, and hitboxMargin.
+    pub min_range: f32
+    pub max_range: f32
+    pub hitbox_margin: f32
+    /// Player.canHarmPlayer: when false, canHitEntity leaves out other players. Coagulate gap:
+    /// teams without friendly fire are not checked.
+    pub can_harm_players: bool
+    /// A stabAttack answered true (the hit sound plays at the end).
+    pub hit_something: bool = false
+}
+
+/// An entity that the stab hits, as the entity code sees it.
+pub struct StabTarget {
+    /// The entity, its health, height and Entity.isAttackable (cannotAttack).
+    pub target: AttackTarget
+    /// Player.deflectProjectile: when the stab deals knockback and the target is attackable,
+    /// the entity code tries Projectile.deflect(AIM_DEFLECT) on a #redirectable_projectile first
+    /// and sets this when it deflected it.
+    pub deflected: bool = false
+    /// Entity.isPassenger and not in #cannot_be_dismounted_by_item_usage.
+    pub dismountable: bool = false
+}
+
+/// The hit on an entity that is not a player of the game. The entity code calls
+/// hurtServer(hit.source, hit.damage), then for each power in `knockbacks` above 0
+/// knockback(power, hit.dir_x, hit.dir_z) for a living entity or push(-dir_x * power, 0.1,
+/// -dir_z * power) for another entity, then stopRiding when `dismount`, and stab_target_finish.
+pub struct StabPlan {
+    pub target: AttackTarget
+    pub hit: AttackHit
+    pub knockbacks: Vec<f32>
+    pub magic_boost: f32
+    pub dismount: bool
+}
+
+pub enum StabStep {
+    /// Nothing for the entity code to hurt: the target cannot be attacked, was deflected, or is a
+    /// player of the game that gameplay hit. The entity code calls stopRiding on the target when
+    /// `dismount` and applies `effects` (post-attack effects on other entities).
+    Done { dismount: bool, effects: Vec<TargetEffect> }
+    Hurt { plan: StabPlan }
+}
+
+priv fn f32_field(c: nbt.Compound, name: str, default: f32) -> f32 {
+    if c.get(name) is .Some(t) { (t.as_f64() ?? default.to_f64()).to_f32() } else { default }
+}
+
+priv fn bool_field(c: nbt.Compound, name: str, default: bool) -> bool {
+    if c.get_i64(name) is .Some(v) { v != 0 } else { default }
+}
+
+priv fn Game.component_compound(g: Game, st: component.Stack, name: str) -> Option<nbt.Compound> {
+    let d = g.items.component_by_name(name)?
+    let t = g.items.get(st, d.id)?
+    .Some(t.as_compound()?.to_owned())
+}
+
+/// handlePlayerAction STAB up to PiercingWeapon.attack: the spectator check,
+/// cannotAttackWithItem(item, 5) and the piercing_weapon component of the main hand item.
+pub fn Game.stab_start(mut g: Game, player: u64) -> Option<Stab> {
+    let .Some(found) = g.take_player(player) else { return .None }
+    let p = found
+    let stab = g.plan_stab(p)
+    g.put_player(p)
+    stab
+}
+
+priv fn Game.plan_stab(g: Game, p: PlayerState) -> Option<Stab> {
+    if p.is_spectator() { return .None }
+    let weapon = p.inventory.selected_stack()
+    if g.cannot_attack_with(p, weapon, 5) { return .None }
+    let pw = g.component_compound(weapon, "minecraft:piercing_weapon")?
+    let creative = p.is_creative()
+    let (min_range, max_range, hitbox_margin): (f32, f32, f32) = if g.component_compound(weapon, "minecraft:attack_range") is .Some(r) {
+        let min = if creative { f32_field(r, "min_creative_reach", 0.0) } else { f32_field(r, "min_reach", 0.0) }
+        let max = if creative { f32_field(r, "max_creative_reach", 5.0) } else { f32_field(r, "max_reach", 3.0) }
+        (min, max, f32_field(r, "hitbox_margin", 0.3))
+    } else {
+        let reach = p.attribute("minecraft:entity_interaction_range").to_f32()
+        (0.0, reach, 0.0)
+    }
+    .Some(Stab {
+        player: p.id,
+        damage: p.attribute("minecraft:attack_damage").to_f32(),
+        deals_knockback: bool_field(pw, "deals_knockback", true),
+        dismounts: bool_field(pw, "dismounts", false),
+        swing: g.attack_animation(weapon),
+        sound: if pw.get("sound") is .Some(s) { sound_holder_id(s.to_owned()) } else { .None },
+        hit_sound: if pw.get("hit_sound") is .Some(s) { sound_holder_id(s.to_owned()) } else { .None },
+        min_range, max_range, hitbox_margin,
+        can_harm_players: g.can_harm_player(),
+    })
+}
+
+/// Player.stabAttack on one target. `rng` is the target's own random (Entity.random in
+/// pkg/entity) when it is not a player.
+pub fn Game.stab_target(mut g: Game, mut level: world.Level, mut stab: Stab, target: StabTarget, mut rng: core.LegacyRandom) -> StabStep {
+    g.mob_random = .Some((target.target.entity.id, rng))
+    let step = g.stab_target_with(mut level, mut stab, target)
+    rng = g.take_mob_random(rng)
+    step
+}
+
+priv fn Game.stab_target_with(mut g: Game, mut level: world.Level, mut stab: Stab, target: StabTarget) -> StabStep {
+    let none = StabStep.Done { dismount: false, effects: [] }
+    if !target.target.attackable { return none }
+    let .Some(found) = g.take_player(stab.player) else { return none }
+    let p = found
+    let weapon = p.inventory.selected_stack()
+    let src = g.attack_source(p, weapon)
+    let base = stab.damage
+    let magic = g.enchanted_damage(p, target.target.entity, base, src) - base
+    if !(p.using_item && p.using_main_hand) {
+        magic *= p.attack_strength_scale(0.5)
+        let scale = p.attack_strength_scale(0.5)
+        base *= 0.2 + scale * scale * 0.8
+    }
+    if stab.deals_knockback && target.deflected {
+        g.server_side_sound(p, "minecraft:entity.player.attack.nodamage")
+        stab.hit_something = true
+        g.put_player(p)
+        return none
+    }
+    let total = base + magic
+    let rad = (p.yaw * (std.f32.PI / 180.0)).to_f64()
+    let dir_x = core.mth_sin(rad).to_f64()
+    let dir_z = -core.mth_cos(rad).to_f64()
+    let dismount = stab.dismounts && target.dismountable
+    let .Some(victim) = target.target.entity.player else {
+        let knockbacks: Vec<f32> = []
+        if stab.deals_knockback {
+            knockbacks.push(0.4)
+            knockbacks.push(g.attack_knockback(p, target.target.entity, src))
+        }
+        g.put_player(p)
+        let hit = AttackHit { target: target.target.entity.id, source: src, damage: total, knockback: 0.0, dir_x, dir_z }
+        return .Hurt { plan: StabPlan { target: target.target.clone(), hit, knockbacks, magic_boost: magic, dismount } }
+    }
+    let .Some(vfound) = g.take_player(victim) else {
+        g.put_player(p)
+        return none
+    }
+    let v = vfound
+    let old = (v.combat.motion_x, v.combat.motion_y, v.combat.motion_z)
+    let hurt = g.hurt_player(mut level, mut v, src, total)
+    if stab.deals_knockback { g.stab_knockback_player(mut p, mut v, 0.4, dir_x, dir_z, old) }
+    let after = v.health
+    g.flush_living(mut v)
+    g.put_player(v)
+    if stab.deals_knockback {
+        // getKnockback reads the victim's own random, so the victim is back in the map for it.
+        let power = g.attack_knockback(p, target.target.entity, src)
+        if g.take_player(victim) is .Some(again) {
+            let v2 = again
+            g.stab_knockback_player(mut p, mut v2, power, dir_x, dir_z, old)
+            g.flush_living(mut v2)
+            g.put_player(v2)
+        }
+    }
+    let effects: Vec<TargetEffect> = []
+    let affected = hurt || stab.deals_knockback || dismount
+    if affected {
+        let hit = AttackHit { target: target.target.entity.id, source: src, damage: total, knockback: 0.0, dir_x, dir_z }
+        let plan = StabPlan { target: target.target.clone(), hit, knockbacks: [], magic_boost: magic, dismount }
+        g.stab_after_hurt(mut level, mut p, plan, hurt, after, mut effects)
+        stab.hit_something = true
+    }
+    g.put_player(p)
+    .Done { dismount, effects }
+}
+
+/// Player.causeExtraKnockback on a player of the game: the victim's client gets the motion
+/// now, and the server keeps the old motion.
+priv fn Game.stab_knockback_player(mut g: Game, mut p: PlayerState, mut v: PlayerState, power: f32, dir_x: f64, dir_z: f64, old: (f64, f64, f64)) {
+    if power > 0.0 {
+        g.knockback(mut v, power.to_f64(), dir_x, dir_z)
+        p.combat.motion_x *= 0.6
+        p.combat.motion_z *= 0.6
+        p.combat.sprinting = false
+    }
+    if v.combat.sync_velocity {
+        v.combat.sync_velocity = false
+        g.emit(.PlayerMotion { player: v.id, x: v.combat.motion_x, y: v.combat.motion_y, z: v.combat.motion_z })
+        v.combat.motion_x = old.0
+        v.combat.motion_y = old.1
+        v.combat.motion_z = old.2
+    }
+}
+
+/// What the entity code did to a target that is not a player.
+@derive(Copy)
+pub struct StabResult {
+    /// The result of hurtServer.
+    pub was_hurt: bool
+    /// LivingEntity.getHealth after the hurt (0 for other entities).
+    pub health_after: f32
+    /// stopRiding ran.
+    pub dismounted: bool
+}
+
+/// The rest of Player.stabAttack after the entity code applied a plan.
+pub fn Game.stab_target_finish(mut g: Game, mut level: world.Level, mut stab: Stab, plan: StabPlan, result: StabResult, mut rng: core.LegacyRandom) -> AttackOutcome {
+    let out = AttackOutcome { sweep_hits: [], effects: [] }
+    if !result.was_hurt && !stab.deals_knockback && !result.dismounted { return out }
+    let .Some(found) = g.take_player(stab.player) else { return out }
+    let p = found
+    for power in plan.knockbacks {
+        if power > 0.0 {
+            p.combat.motion_x *= 0.6
+            p.combat.motion_z *= 0.6
+            p.combat.sprinting = false
+        }
+    }
+    g.mob_random = .Some((plan.target.entity.id, rng))
+    g.stab_after_hurt(mut level, mut p, plan, result.was_hurt, result.health_after, mut out.effects)
+    rng = g.take_mob_random(rng)
+    stab.hit_something = true
+    g.put_player(p)
+    out
+}
+
+/// attackVisualEffects (stab), setLastHurtMob, itemAttackInteraction, damageStatsAndHearts and
+/// the food exhaustion of an affected target.
+priv fn Game.stab_after_hurt(mut g: Game, mut level: world.Level, mut p: PlayerState, plan: StabPlan, was_hurt: bool, health_after: f32, mut effects: Vec<TargetEffect>) {
+    let t = plan.target.entity
+    if plan.magic_boost > 0.0 { g.emit(.Animate { player: p.id, entity: t.id, action: 2 }) }
+    if t.living {
+        p.combat.last_hurt_mob = .Some(t.clone())
+        p.combat.last_hurt_mob_timestamp = p.combat.tick_count
+    }
+    let weapon = p.inventory.selected_stack()
+    let item_hurt_enemy = t.living && component.weapon_of(g.items, weapon).is_some()
+    if was_hurt {
+        g.post_attack_effects(mut level, mut p, t, t.player.is_some(), plan.hit.source, .Some(weapon.clone()), mut effects)
+    }
+    if !weapon.is_empty() && t.living && item_hurt_enemy {
+        if component.weapon_of(g.items, weapon) is .Some(w) { g.hurt_and_break_slot(mut p, .MainHand, w.item_damage_per_attack) }
+    }
+    if t.living {
+        let actual = plan.target.health - health_after
+        if actual > 2.0 {
+            g.emit(.Particles { particle: "minecraft:damage_indicator", x: t.x, y: t.y + plan.target.height * 0.5, z: t.z, count: (actual.to_f64() * 0.5).to_i32(), dx: 0.1, dy: 0.0, dz: 0.1, speed: 0.2 })
+        }
+    }
+    p.cause_food_exhaustion(0.1)
+}
+
+/// The end of PiercingWeapon.attack: onAttack, postPiercingAttack, the hit sound when a target
+/// was affected, the stab sound for the other players, and the swing. Effects of the
+/// post_piercing_attack enchantments for the server come back (lunge's apply_impulse).
+pub fn Game.stab_end(mut g: Game, mut level: world.Level, stab: Stab) -> Vec<TargetEffect> {
+    let .Some(found) = g.take_player(stab.player) else { return [] }
+    let p = found
+    p.combat.attack_strength_ticker = 0
+    let effects = g.post_piercing_attack_effects(mut level, mut p)
+    if stab.hit_something {
+        if stab.hit_sound is .Some(sid) { g.sound_at_player(p, sid, 1.0, 1.0, 0) }
+    }
+    if stab.sound is .Some(sid) { g.sound_at_player(p, sid, 1.0, 1.0, p.id) }
+    g.swing_and_reset(mut p, true, stab.swing, false)
+    g.flush_living(mut p)
+    g.put_player(p)
+    effects
+}

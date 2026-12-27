@@ -1,0 +1,236 @@
+namespace coagulate.tick
+
+test "the next tick is 50 ms later" {
+    assert next_deadline(1000, 1000, TICK_NS) == Schedule { deadline: 1000 + TICK_NS, skipped: 0 }
+    assert next_deadline(1000, 1000 + TICK_NS * 3, TICK_NS) == Schedule { deadline: 1000 + TICK_NS, skipped: 0 }
+}
+
+test "a loop more than 2 s late drops ticks" {
+    let late = TICK_NS + MAX_LAG_NS + TICK_NS * 2
+    let s = next_deadline(0, late, TICK_NS)
+    assert s.deadline == late
+    assert s.skipped == (MAX_LAG_NS + TICK_NS * 2) / TICK_NS
+}
+
+test "run answers queued commands in order and stops on stop" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+            let poll = std.sys.Poll.open()?
+            let waker = poll.waker(std.sys.Token { raw: 1 })?
+            let requests: std.sync.Channel<Request> = std.sync.Channel.new(8)
+            let replies: std.sync.Channel<Reply> = std.sync.Channel.new(8)
+            assert requests.try_send(.Command { conn: 4, request_id: 1, line: "seed" }).is_ok()
+            assert requests.try_send(.Command { conn: 4, request_id: 2, line: "stop" }).is_ok()
+            assert requests.try_send(.Command { conn: 4, request_id: 3, line: "list" }).is_ok()
+            let link = Link {
+                requests: requests.with_receiver { rx => rx.share() },
+                replies: replies.sink(),
+                waker: waker,
+                world: coagulate.game.World.new(coagulate.game.Settings { seed: 42, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings())),
+            }
+            let ticks = run(move link).ticks
+            assert ticks == 0
+            let got = replies.into_vec()
+            assert got.len() == 4
+            assert got[0] is .Players { online: 0, max: 20 }
+            assert got[1] is .CommandOutput { conn: 4, request_id: 1, text: "Seed: [42]" }
+            assert got[2] is .CommandOutput { conn: 4, request_id: 2, text: "Stopping the server" }
+            assert got[3] is .Stopped { ticks: 0 }
+            assert requests.len() == 1
+            requests.release()
+            std.sys.Poll.close(mut poll)?
+        }
+    }
+}
+
+priv fn next_reply(ch: std.sync.Channel<Reply>) -> Option<Reply> {
+    let got = ch.recv_timeout(5000000000)
+    match move got {
+        .Ok(reply) => .Some(reply.clone()),
+        .Err(_) => .None,
+    }
+}
+
+test "run ticks at about 20 per second" {
+    provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Threads.Live, std.sys.SystemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(std.sys.Token { raw: 1 })?
+        let requests: std.sync.Channel<Request> = std.sync.Channel.new(8)
+        let replies: std.sync.Channel<Reply> = std.sync.Channel.new(8)
+        let link = Link {
+            requests: requests.with_receiver { rx => rx.share() },
+            replies: replies.sink(),
+            waker: waker,
+            world: coagulate.game.World.new(coagulate.game.Settings { seed: 1, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings())),
+        }
+        let started = std.sys.Clock.now()
+        let spawned = std.sys.Thread.spawn(move link, std.sys.Thread.Options {}, { move l => provide { blocks.Host.Quiet } { run(move l) } })
+        let thread = match move spawned {
+            .Ok(t) => t,
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = e
+                Link.release(move arg)
+                requests.release()
+                replies.release()
+                assert false
+                return
+            },
+        }
+        assert next_reply(replies) is .Some(.Players { online: 0, max: 20 })
+        // Ask for the game time until it reaches 10 ticks; each answer is an event, not a sleep.
+        let asked = loop (n: u64 = 0) {
+            assert requests.try_send(.Command { conn: 1, request_id: 1, line: "time query gametime" }).is_ok()
+            let .Some(reply) = next_reply(replies) else { break 0 }
+            if reply is .CommandOutput { conn: _, request_id: _, text } && text == "The game time is 10 tick(s)" {
+                break n + 1
+            }
+            continue(n + 1)
+        }
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1000000
+        assert requests.try_send(.Shutdown).is_ok()
+        let ticks = std.sys.Thread.join(move thread).ticks
+        assert asked >= 2
+        assert elapsed_ms >= 450 && elapsed_ms < 1500
+        assert ticks >= 10 && ticks <= 11
+        let rest = replies.into_vec()
+        assert rest.len() == 1
+        requests.release()
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
+test "replies that do not fit wait in order and never block the game thread" {
+    provide { std.sys.Poll.Live } {
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(std.sys.Token { raw: 1 })?
+        let requests: std.sync.Channel<Request> = std.sync.Channel.new(1)
+        let replies: std.sync.Channel<Reply> = std.sync.Channel.new(1)
+        let link = Link {
+            requests: requests.with_receiver { rx => rx.share() },
+            replies: replies.sink(),
+            waker: waker,
+            world: coagulate.game.World.new(coagulate.game.Settings { seed: 42, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings())),
+        }
+        send_reply(mut link, .Players { online: 1, max: 20 })
+        send_reply(mut link, .Players { online: 2, max: 20 })
+        flush(mut link, [coagulate.game.Outgoing { conn: 3, bytes: [1u8], close: false }])
+        assert link.unsent.len() == 2
+        let order: Vec<u64> = []
+        for _ in 0..10 {
+            match replies.try_recv() {
+                .Ok(.Players { online, max: _ }) => order.push(online),
+                .Ok(.Send { conn, bytes: _, close: _ }) => order.push(conn * 100),
+                _ => {},
+            }
+            assert link.send_unsent()
+        }
+        assert order == [1u64, 2u64, 300u64]
+        assert link.unsent.is_empty()
+        Link.release(move link)
+        requests.release()
+        replies.release()
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
+test "closing a full reply channel preserves the unsent suffix in completion order" {
+    provide { blocks.Host.Quiet, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        let requests: std.sync.Channel<Request> = std.sync.Channel.new(1)
+        let replies: std.sync.Channel<Reply> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        defer std.sync.Channel.release(move replies)
+        let link = Link {
+            requests: requests.with_receiver { rx => rx.share() },
+            replies: replies.sink(),
+            waker: poll.waker(std.sys.Token { raw: 1 })?,
+            world: rcon_world(""),
+        }
+        assert requests.try_send(.Shutdown).is_ok()
+        send_reply(mut link, .Players { online: 1, max: 20 })
+        send_reply(mut link, .CommandOutput { conn: 4, request_id: 1, text: "first" })
+        send_reply(mut link, .Send { conn: 7, bytes: [42u8], close: true })
+        replies.close()
+        assert !link.send_unsent()
+        assert link.unsent.len() == 2 && link.unsent_bytes == 6
+        let completion = run(move link)
+        assert completion.ticks == 0 && requests.len() == 1
+        assert replies.try_recv() is .Ok(.Players { online: 1, max: 20 })
+        assert completion.remaining.pop_front() is .Some(.CommandOutput { conn: 4, request_id: 1, text: "first" })
+        let .Some(.Send { conn: 7, bytes, close: true }) = completion.remaining.pop_front() else { assert false; return }
+        assert bytes == [42u8]
+        assert completion.remaining.pop_front() is .Some(.Players { online: 0, max: 20 })
+        assert completion.remaining.pop_front() is .Some(.Stopped { ticks: 0 })
+        assert completion.remaining.is_empty()
+    }
+}
+
+test "late ticks and sprint ticks serve bounded requests before RCON stop" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+            let poll = std.sys.Poll.open()?
+            let waker = poll.waker(std.sys.Token { raw: 1 })?
+            let ticks: u64 = 4
+            let queued = (ticks + 1) * DUE_REQUEST_BATCH
+            let requests: std.sync.Channel<Request> = std.sync.Channel.new(queued + 2)
+            let replies: std.sync.Channel<Reply> = std.sync.Channel.new(8)
+            let link = Link {
+                requests: requests.with_receiver { rx => rx.share() },
+                replies: replies.sink(),
+                waker,
+                world: coagulate.game.World.new(coagulate.game.Settings { seed: 42, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings())),
+            }
+            assert requests.try_send(.Command { conn: 4, request_id: 1, line: "seed" }).is_ok()
+            for i in 1..queued {
+                assert requests.try_send(.Leave { conn: i }).is_ok()
+            }
+            assert requests.try_send(.Command { conn: 4, request_id: 2, line: "stop" }).is_ok()
+            assert requests.try_send(.Command { conn: 4, request_id: 3, line: "list" }).is_ok()
+            assert !run_requests(mut link, 0)
+            assert requests.len() == ticks * DUE_REQUEST_BATCH + 2
+            assert replies.try_recv() is .Ok(.CommandOutput { conn: 4, request_id: 1, text: "Seed: [42]" })
+            link.world.core.sprint_remaining = 10
+            assert run(move link).ticks == ticks
+            assert requests.len() == 1
+            let got = replies.into_vec()
+            assert got.len() == 3
+            assert got[1] is .CommandOutput { conn: 4, request_id: 2, text: "Stopping the server" }
+            assert got[2] is .Stopped { ticks: count } && count == ticks
+            requests.release()
+            std.sys.Poll.close(mut poll)?
+        }
+    }
+}
+
+test "unsent payload bytes pause new batches until the reactor catches up" {
+    provide { std.sys.Poll.Live } {
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(std.sys.Token { raw: 1 })?
+        let requests: std.sync.Channel<Request> = std.sync.Channel.new(1)
+        let replies: std.sync.Channel<Reply> = std.sync.Channel.new(1)
+        let link = Link {
+            requests: requests.with_receiver { rx => rx.share() },
+            replies: replies.sink(),
+            waker,
+            world: coagulate.game.World.new(coagulate.game.Settings { seed: 42, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings())),
+        }
+        send_reply(mut link, .Players { online: 1, max: 20 })
+        send_reply(mut link, .CommandOutput { conn: 4, request_id: 1, text: "abc" })
+        assert link.unsent_bytes == 3 && !link.backpressured()
+        send_reply(mut link, .Send { conn: 7, bytes: Vec.filled(UNSENT_BYTE_LIMIT - 3, 0u8), close: false })
+        assert link.send_unsent()
+        assert link.unsent_bytes == UNSENT_BYTE_LIMIT && link.backpressured()
+        assert replies.try_recv() is .Ok(.Players { .. })
+        assert link.send_unsent()
+        assert link.unsent_bytes == UNSENT_BYTE_LIMIT - 3 && !link.backpressured()
+        assert replies.try_recv() is .Ok(.CommandOutput { .. })
+        assert link.send_unsent()
+        assert link.unsent_bytes == 0 && link.unsent.is_empty()
+        assert replies.try_recv() is .Ok(.Send { conn: 7, .. })
+        Link.release(move link)
+        requests.release()
+        replies.release()
+        std.sys.Poll.close(mut poll)?
+    }
+}

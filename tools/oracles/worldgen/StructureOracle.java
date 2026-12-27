@@ -15,7 +15,10 @@ import net.minecraft.core.HolderLookup;
 import net.minecraft.core.LayeredRegistryAccess;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.level.levelgen.structure.pieces.StructurePieceType;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.RegistryDataLoader;
 import net.minecraft.resources.ResourceKey;
@@ -265,6 +268,22 @@ public final class StructureOracle {
                         }
                     }
                     out.add(b.toString());
+                    // The References compound of the chunk: LongOpenHashSet per structure, filled in createReferences order.
+                    Map<String, it.unimi.dsi.fastutil.longs.LongOpenHashSet> sets = new java.util.TreeMap<>();
+                    for (int sx = x - 8; sx <= x + 8; sx++) {
+                        for (int sz = z - 8; sz <= z + 8; sz++) {
+                            for (StructureStart s : starts.get(ChunkPos.pack(sx, sz))) {
+                                if (s.getBoundingBox().intersects(x * 16, z * 16, x * 16 + 15, z * 16 + 15)) {
+                                    sets.computeIfAbsent(this.structureId(s), k -> new it.unimi.dsi.fastutil.longs.LongOpenHashSet()).add(ChunkPos.pack(sx, sz));
+                                }
+                            }
+                        }
+                    }
+                    for (Map.Entry<String, it.unimi.dsi.fastutil.longs.LongOpenHashSet> e : sets.entrySet()) {
+                        StringBuilder r = new StringBuilder("refset " + x + " " + z + " " + e.getKey());
+                        for (long v : e.getValue().toLongArray()) r.append(' ').append(v);
+                        out.add(r.toString());
+                    }
                 }
             }
         }
@@ -283,6 +302,12 @@ public final class StructureOracle {
             for (StructurePiece piece : start.getPieces()) {
                 CompoundTag tag = piece.createTag(this.context);
                 out.add("piece " + tag);
+            }
+            // The same pieces after a save and a load, as a chunk read from disk has them.
+            for (StructurePiece piece : start.getPieces()) {
+                CompoundTag tag = piece.createTag(this.context);
+                StructurePieceType type = BuiltInRegistries.STRUCTURE_PIECE.getValue(Identifier.parse(tag.getStringOr("id", "")));
+                out.add("reload " + type.load(this.context, tag).createTag(this.context));
             }
         }
     }

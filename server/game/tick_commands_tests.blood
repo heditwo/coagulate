@@ -1,0 +1,228 @@
+namespace coagulate.tick
+
+// Operator commands over the RCON request path (Request.Command through the tick loop), with
+// ops.json in a memory file system, across a restart.
+
+priv fn rcon_world(ops_path: str) -> coagulate.game.World {
+    let settings = coagulate.game.Settings { seed: 42, max_players: 20, ops_path: ops_path.clone() }
+    coagulate.game.World.new(settings, coagulate.flat.World.new(coagulate.flat.default_settings()))
+}
+
+/// Runs the lines as RCON commands, then stop, and gives the command replies.
+priv fn run_rcon(move world: coagulate.game.World, lines: Vec<str>) -> Vec<str> needs { blocks.Host, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let poll = std.sys.Poll.open() ?? return []
+    let waker = poll.waker(std.sys.Token { raw: 1 }) ?? return []
+    let requests: std.sync.Channel<Request> = std.sync.Channel.new(16)
+    let replies: std.sync.Channel<Reply> = std.sync.Channel.new(16)
+    let id: i32 = 0
+    for line in lines {
+        id += 1
+        assert requests.try_send(.Command { conn: 4, request_id: id, line: line.clone() }).is_ok()
+    }
+    assert requests.try_send(.Command { conn: 4, request_id: id + 1, line: "stop" }).is_ok()
+    let link = Link { requests: requests.with_receiver { rx => rx.share() }, replies: replies.sink(), waker, world: world }
+    let _ = run(move link)
+    let out: Vec<str> = []
+    for r in replies.into_vec() {
+        if r is .CommandOutput { text, .. } { out.push(text.clone()) }
+    }
+    requests.release()
+    let _ = try std.sys.Poll.close(mut poll)
+    out
+}
+
+test "op over RCON writes vanilla's offline UUID and keeps both names after a restart" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+            let first = run_rcon(rcon_world("/ops.json"), ["op Nobody_Here_x"])
+            assert first[0] == "Made nobody_here_x a server operator"
+            let saved = std.bytes.to_str(std.sys.Fs.read("/ops.json") ?? []) ?? ""
+            // The vanilla 26.4.1 lab server gave this UUID to the same name.
+            assert saved.contains("d5d44aa0-dc27-3ba6-b0e3-b2d9ccedc088")
+            let restarted = rcon_world("/ops.json")
+            restarted.core.ops = coagulate.game.parse_ops(saved)
+            let second = run_rcon(move restarted, ["op Unknown_Two", "op Nobody_Here_x"])
+            assert second[0] == "Made unknown_two a server operator"
+            assert second[1] == "Nothing changed. The player is already an operator"
+            let ops = coagulate.game.parse_ops(std.bytes.to_str(std.sys.Fs.read("/ops.json") ?? []) ?? "")
+            assert ops.len() == 2
+            assert ops[0].uuid != ops[1].uuid
+        }
+    }
+}
+
+test "save-all over RCON reports a failed write and keeps the world to save again" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+            // A file where the world folder must go makes every world write fail.
+            std.sys.Fs.write("/blocked", std.bytes.of_str("x")) ?? ()
+            let settings = coagulate.game.Settings { seed: 42, max_players: 20, world_dir: "/blocked/world" }
+            let world = coagulate.game.World.new(settings, coagulate.flat.World.new(coagulate.flat.default_settings()))
+            let replies = run_rcon(move world, ["save-all"])
+            assert replies[0] == "Saving the game (this may take a moment!)Unable to save the game (is there enough disk space?)"
+            // The server log goes to stdout (logs/latest.log cannot be written here either).
+            let log = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert log.contains("[Server thread/ERROR]: Cannot save the world")
+            assert !log.contains("[Rcon: Saved the game]")
+        }
+    }
+}
+
+test "the next RCON command sees the stored success of the completed world write" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+            std.sys.Fs.write("/blocked", std.bytes.of_str("x"))?
+            for attempt in 0..2 {
+                let world = rcon_world("")
+                world.core.settings.world_dir = "/blocked/world"
+                let replies = run_rcon(move world, [
+                    "scoreboard objectives add s dummy",
+                    "scoreboard players set saved s 9",
+                    "execute store success score saved s run save-all",
+                    "scoreboard players get saved s",
+                ])
+                if attempt == 0 {
+                    assert replies[3] == "saved has 0 [s]"
+                    std.sys.Fs.remove("/blocked")?
+                } else {
+                    assert replies[3] == "saved has 1 [s]"
+                    assert std.sys.Fs.exists("/blocked/world/level.dat")?
+                }
+            }
+        }
+    }
+}
+
+test "a world save that failed works on the next try" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Stdio.Null } {
+            std.sys.Fs.write("/blocked", std.bytes.of_str("x")) ?? ()
+            let settings = coagulate.game.Settings { seed: 42, max_players: 20, world_dir: "/blocked/world" }
+            let world = coagulate.game.World.new(settings, coagulate.flat.World.new(coagulate.flat.default_settings()))
+            assert world.perform_command("save-all") == "Saving the game (this may take a moment!)"
+            let first: Option<u64> = try world.save(0)
+            assert first.is_none()
+            assert world.finish_save_command(false) == "Unable to save the game (is there enough disk space?)"
+            std.sys.Fs.remove("/blocked") ?? ()
+            assert world.perform_command("save-all") == "Saving the game (this may take a moment!)"
+            let second: Option<u64> = try world.save(0)
+            assert second.is_some()
+            assert world.finish_save_command(true) == "Saved the game"
+            assert std.sys.Fs.exists("/blocked/world/level.dat") ?? false
+        }
+    }
+}
+
+test "execute store success of save-all gets the real save result" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Stdio.Null } {
+            std.sys.Fs.write("/blocked", std.bytes.of_str("x")) ?? ()
+            let settings = coagulate.game.Settings { seed: 42, max_players: 20, world_dir: "/blocked/world" }
+            let world = coagulate.game.World.new(settings, coagulate.flat.World.new(coagulate.flat.default_settings()))
+            let _ = world.perform_command("scoreboard objectives add s dummy")
+            let _ = world.perform_command("execute store success score saved s run save-all")
+            assert world.commands.state.score("saved", "s").is_none()
+            let first: Option<u64> = try world.save(0)
+            assert first.is_none()
+            let _ = world.finish_save_command(false)
+            assert world.perform_command("scoreboard players get saved s") == "saved has 0 [s]"
+            std.sys.Fs.remove("/blocked") ?? ()
+            let _ = world.perform_command("execute store success score saved s run save-all")
+            assert world.commands.state.score("saved", "s") == .Some(0)
+            let second: Option<u64> = try world.save(0)
+            assert second.is_some()
+            let _ = world.finish_save_command(true)
+            assert world.perform_command("scoreboard players get saved s") == "saved has 1 [s]"
+        }
+    }
+}
+
+test "an unloaded changed chunk whose region write failed is written by the next save and loads again" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Stdio.Null } {
+            let settings = coagulate.game.Settings { seed: 42, max_players: 20, world_dir: "/blocked/world" }
+            let world = coagulate.game.World.new(settings.clone(), coagulate.flat.World.new(coagulate.flat.default_settings()))
+            let _ = world.perform_command("forceload add 0 0")
+            assert world.perform_command("setblock 3 -55 4 gold_block") == "Changed the block at 3, -55, 4"
+            let _ = world.perform_command("forceload remove 0 0")
+            world.chunk_tick(0)
+            assert !world.chunk_loaded(0, 0)
+            assert !world.chunks.writes.is_empty()
+            std.sys.Fs.write("/blocked", std.bytes.of_str("x")) ?? ()
+            assert (try world.write_pending_chunks(0)) is .Err(_)
+            assert !world.chunks.writes.is_empty()
+            std.sys.Fs.remove("/blocked") ?? ()
+            assert world.perform_command("save-all") == "Saving the game (this may take a moment!)"
+            let count: Option<u64> = try world.save(0)
+            assert (count ?? 0) > 0
+            assert world.finish_save_command(true) == "Saved the game"
+            assert world.chunks.writes.is_empty()
+
+            let fresh = coagulate.game.World.new(settings, coagulate.flat.World.new(coagulate.flat.default_settings()))
+            assert fresh.load_chunks()? > 0
+            let _ = fresh.perform_command("forceload add 0 0")
+            assert fresh.perform_command("execute if block 3 -55 4 gold_block") == "Test passed"
+        }
+    }
+}
+
+test "a player gets the actual save-all result after a failed write and a retry" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+            let poll = std.sys.Poll.open()?
+            let waker = poll.waker(std.sys.Token { raw: 1 })?
+            let requests: std.sync.Channel<Request> = std.sync.Channel.new(8)
+            let replies: std.sync.Channel<Reply> = std.sync.Channel.new(8)
+            defer std.sync.Channel.release(move requests)
+            defer std.sync.Channel.release(move replies)
+            let world = rcon_world("")
+            world.core.settings.world_dir = "/blocked/world"
+            let uuid = core.offline_uuid("Alex")
+            world.core.ops.push(coagulate.game.Operator { name: "Alex", uuid, level: 4 })
+            let out: Vec<coagulate.game.Outgoing> = []
+            world.join(7, coagulate.session.Joined { name: "Alex", uuid, view_distance: 2 }, 0, mut out)
+            let link = Link { requests: requests.with_receiver { rx => rx.share() }, replies: replies.sink(), waker, world }
+            defer Link.release(move link)
+            std.sys.Fs.write("/blocked", std.bytes.of_str("x"))?
+            for attempt in 0..2 {
+                link.world.players[0].outbox.clear()
+                let id = vanilla.packet.play.serverbound.CHAT_COMMAND.to_i32()
+                let body: Vec<u8> = [8]
+                body.push_bytes(std.bytes.of_str("save-all"))
+                assert !handle(mut link, .Play { conn: 7, packet: .Raw { id, body } })
+                let messages = link.world.players[0].outbox
+                assert messages.len() == 2
+                let .SystemChat(start) = protocol.decode_play_clientbound(messages[0])? else { assert false; return }
+                assert start.content.tag == commands.tr("commands.save.saving").to_tag()
+                let .SystemChat(result) = protocol.decode_play_clientbound(messages[1])? else { assert false; return }
+                if attempt == 0 {
+                    let failed = commands.empty()
+                    failed.append(commands.tr("commands.save.failed"))
+                    failed.style.color = .Some("red")
+                    assert result.content.tag == failed.to_tag()
+                    std.sys.Fs.remove("/blocked")?
+                } else {
+                    assert result.content.tag == commands.tr("commands.save.success").to_tag()
+                    assert std.sys.Fs.exists("/blocked/world/level.dat") ?? false
+                }
+            }
+            let _ = try std.sys.Poll.close(mut poll)
+        }
+    }
+}
+
+test "save-all over RCON reports a failed write and keeps the chunks for the next try" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+            let settings = coagulate.game.Settings { seed: 42, max_players: 20, world_dir: "w", level_name: "w" }
+            let world = coagulate.game.World.new(settings, coagulate.flat.World.new(coagulate.flat.default_settings()))
+            // A region file that does not parse makes the chunk write fail.
+            let _ = try std.sys.Fs.make_dir_all(coagulate.persist.region_dir("w"))
+            let bad = std.path.join(coagulate.persist.region_dir("w"), "r.0.0.mca")
+            let _ = try std.sys.Fs.write_atomic(bad, [1u8, 2u8, 3u8])
+            let replies = run_rcon(move world, ["forceload add 0 0", "setblock 1 -60 1 minecraft:stone", "save-all"])
+            assert replies[2] == "Saving the game (this may take a moment!)Unable to save the game (is there enough disk space?)"
+            assert (std.sys.Fs.read(bad) ?? []) == [1u8, 2u8, 3u8]
+        }
+    }
+}

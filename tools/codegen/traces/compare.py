@@ -12,7 +12,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from generator import commands, model, recipes, wire  # noqa: E402
+from generator import commands, config, model, recipes, wire  # noqa: E402
 from generator.trace import parse_commands, parse_registry_body  # noqa: E402
 
 
@@ -33,14 +33,6 @@ def load(path):
             out.append({"state": rec["state"], "id": pid, "name": name, "body": data[pos:].hex(),
                         "direction": "clientbound" if rec["dir"] == "s2c" else "serverbound"})
     return out
-
-
-def registry_body(reg, with_nbt):
-    out = bytearray(wire.wire_string(reg["name"]) + wire.varint(len(reg["entries"])))
-    for entry, nbt in zip(reg["entries"], reg["nbt"]):
-        out += wire.wire_string(entry)
-        out += (b"\x01" + nbt) if with_nbt else b"\x00"
-    return bytes(out)
 
 
 def tags_body(m):
@@ -177,7 +169,7 @@ def compare_registries(m, packets, with_nbt, verbose):
             print("  %s: not generated" % name)
             bad += 1
             continue
-        ours = registry_body(reg, with_nbt)
+        ours = config.registry_data_body(reg, with_nbt)
         if ours == body:
             continue
         bad += 1
@@ -354,9 +346,10 @@ def main():
         print("no traces; run tools/codegen/traces/capture.py first")
         return 0
     version = model.load_version(os.path.join(cache, "jars", args.version, "server.jar"))
+    extract_dir = os.path.join(cache, "extract", args.version)
     m = model.build_model(os.path.join(cache, "datagen", args.version, "generated"), version,
-                        model.default_commands_trace(cache), model.default_registry_trace(cache))
-    model.load_extract(m, os.path.join(cache, "extract", args.version))
+                          model.load_registry_nbt(extract_dir), model.default_registry_trace(cache))
+    model.load_extract(m, extract_dir)
     bad = 0
     for i, path in enumerate(traces):
         packets = load(path)

@@ -1,0 +1,360 @@
+namespace coagulate.reactor
+
+priv fn behind_reactor() -> Reactor {
+    Reactor {
+        settings: Settings { rcon_password: "", max_connections: 4, idle_timeout_ns: 30000000000, rcon_idle_timeout_ns: 30000000000 },
+        status: coagulate.session.StatusInfo { motd: "x", max_players: 20, online_players: 1 },
+    }
+}
+
+priv fn keep_alive(id: i64) -> Vec<u8> {
+    let w = protocol.Writer.new()
+    w.var_int(vanilla.packet.play.serverbound.KEEP_ALIVE.to_i32())
+    w.i64(id)
+    w.view_of().to_vec()
+}
+
+test "requests that do not fit wait in order and never block the reactor" {
+    let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+    let b = RequestBacklog {}
+    assert b.send(requests, 1, coagulate.tick.Request.Leave { conn: 1 })
+    assert b.send(requests, 2, coagulate.tick.Request.Leave { conn: 2 })
+    assert b.send(requests, 3, coagulate.tick.Request.Leave { conn: 3 })
+    assert b.waiting() == 2 && !b.holds(1) && b.holds(2) && b.holds(3)
+    // The game thread reads; each reactor turn moves what fits, oldest first.
+    let order: Vec<u64> = []
+    for _ in 0..10 {
+        let got = requests.try_recv()
+        if got is .Ok(.Leave { conn }) {
+            order.push(conn)
+        }
+        assert b.flush(requests)
+    }
+    assert order == [1u64, 2u64, 3u64]
+    assert b.waiting() == 0
+    requests.release()
+}
+
+test "a full queue pauses a TCP reader and rearms it for bytes already in the socket" {
+    provide { std.sys.MemFs, std.sys.Poll.Live, std.sys.Net.Live } {
+        let ip = std.sys.Ipv4Addr.from_bits(2130706433)
+        let listener = std.sys.Net.listen(.V4 { ip, port: 0 }, std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(.V4 { ip, port }, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move client)
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        let r = behind_reactor()
+        defer close_all(mut r, mut poll)
+        let peer = std.sys.Net.accept_nonblocking(listener)?
+        let fd = std.os.into_raw(move peer)
+        let c = Conn { fd, kind: .Game, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), last_active: 0, joined: true }
+        c.game.state = .Play
+        r.conns.insert(7, move c)
+        let token = std.sys.Token { raw: 7 }
+        std.sys.Poll.register(mut poll, fd, token, std.sys.Interest.of(.Readable))?
+        let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        assert requests.try_send(.Leave { conn: 9 }).is_ok()
+        for i in 0..MAX_BACKLOG {
+            assert r.backlog.send(requests, 8, .Play { conn: 8, packet: .KeepAlive(i.to_i64()) })
+        }
+        let events = Vec.with_capacity(4)
+        let compression = protocol.Compression.disabled()
+        std.sys.Net.send(client, protocol.frame(keep_alive(5), compression)?)?
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(2000000000))? == 1
+        assert events[0].token.raw == 7 && events[0].readable
+        on_conn(mut r, mut poll, events[0], 1, requests)
+        assert r.backlog.waiting() == MAX_BACKLOG && !r.backlog.holds(7)
+        assert r.conns.contains(7) && r.deferred.is_empty()
+        assert requests.try_recv() is .Ok(.Leave { conn: 9 })
+        for i in 0..MAX_BACKLOG {
+            flush_requests(mut r, requests)
+            if i + 1 < MAX_BACKLOG {
+                let .Ok(.Play { conn: 8, packet: .KeepAlive(id) }) = requests.try_recv() else { assert false; return }
+                assert id == i.to_i64()
+            }
+        }
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(2000000000))? == 1
+        assert events[0].token.raw == 7 && events[0].readable
+        on_conn(mut r, mut poll, events[0], 1, requests)
+        assert r.backlog.holds(7) && r.paused == [7u64]
+        assert r.conns.contains(7) && r.deferred.is_empty()
+
+        // A second poller proves the packet has arrived before we check the disabled interest.
+        let witness = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut witness) ?? () }
+        std.sys.Poll.register(mut witness, fd, token, std.sys.Interest.of(.Readable))?
+        std.sys.Net.send(client, protocol.frame(keep_alive(6), compression)?)?
+        assert std.sys.Poll.wait(mut witness, mut events, .Some(2000000000))? == 1
+        assert events[0].token.raw == 7 && events[0].readable
+        resume_reads(mut r, mut poll)
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(0))? == 0
+
+        let .Ok(.Play { conn: 8, packet: .KeepAlive(last) }) = requests.try_recv() else { assert false; return }
+        assert last == MAX_BACKLOG.to_i64() - 1
+        flush_requests(mut r, requests)
+        resume_reads(mut r, mut poll)
+        assert !r.backlog.holds(7) && r.paused.is_empty()
+        assert requests.try_recv() is .Ok(.Play { conn: 7, packet: .KeepAlive(5) })
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(2000000000))? == 1
+        assert events[0].token.raw == 7 && events[0].readable
+        on_conn(mut r, mut poll, events[0], 2, requests)
+        assert requests.try_recv() is .Ok(.Play { conn: 7, packet: .KeepAlive(6) })
+        assert requests.len() == 0 && r.backlog.waiting() == 0
+        assert std.sys.Poll.wait(mut poll, mut events, .Some(0))? == 0
+    }
+}
+
+test "a full backlog and both full channels keep every departure ahead of shutdown" {
+    provide { std.sys.MemFs, std.sys.Poll.Live, std.sys.Net.Live } {
+        let poll = std.sys.Poll.open()?
+        let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+        let replies: std.sync.Channel<coagulate.tick.Reply> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        defer std.sync.Channel.release(move replies)
+        let r = behind_reactor()
+        assert requests.try_send(.Leave { conn: 1 }).is_ok()
+        assert replies.try_send(.Players { online: 3, max: 20 }).is_ok()
+        for i in 0..MAX_BACKLOG {
+            assert r.backlog.send(requests, 7, .Play { conn: 7, packet: .KeepAlive(i.to_i64()) })
+        }
+        assert !r.backlog.send(requests, 8, .Play { conn: 8, packet: .KeepAlive(-1) })
+        r.deferred.push_back(.Leave { conn: 7 })
+        r.deferred.push_back(.Leave { conn: 8 })
+        begin_shutdown(mut r, requests)
+        relieve_pressure(mut r, mut poll, replies, requests)
+        assert r.status.online_players == 3 && replies.len() == 0
+        assert r.backlog.waiting() == MAX_BACKLOG && r.deferred.len() == 2 && r.shutdown_pending
+        assert requests.try_recv() is .Ok(.Leave { conn: 1 })
+        for i in 0..MAX_BACKLOG {
+            flush_requests(mut r, requests)
+            let .Ok(.Play { conn: 7, packet: .KeepAlive(id) }) = requests.try_recv() else { assert false; return }
+            assert id == i.to_i64()
+        }
+        assert !r.backlog.holds(7) && r.deferred.len() == 2 && r.shutdown_pending
+        for token in 7..9 {
+            flush_requests(mut r, requests)
+            flush_requests(mut r, requests)
+            let .Ok(.Leave { conn }) = requests.try_recv() else { assert false; return }
+            assert conn == token && r.shutdown_pending
+        }
+        flush_requests(mut r, requests)
+        assert requests.try_recv() is .Ok(.Shutdown)
+        flush_requests(mut r, requests)
+        assert requests.len() == 0 && !r.shutdown_pending && r.deferred.is_empty()
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
+test "a full request queue keeps an authenticated RCON command ahead of shutdown" {
+    provide { std.sys.MemFs } {
+        let r = behind_reactor()
+        r.settings.rcon_password = "x"
+        let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        assert requests.try_send(.Leave { conn: 1 }).is_ok()
+        assert r.backlog.send(requests, 2, .Leave { conn: 2 })
+        let c = Conn { fd: -1, kind: .Rcon, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), last_active: 0 }
+        coagulate.rcon.push_packet(mut c.inbox, 10, coagulate.rcon.TYPE_LOGIN, b"x")
+        coagulate.rcon.push_packet(mut c.inbox, 11, coagulate.rcon.TYPE_COMMAND, b"seed")
+        process(mut r, 7, mut c, requests)
+        assert c.rcon.authed && c.waiting && !c.closed && r.backlog.holds(7)
+        begin_shutdown(mut r, requests)
+        assert requests.try_recv() is .Ok(.Leave { conn: 1 })
+        flush_requests(mut r, requests)
+        assert requests.try_recv() is .Ok(.Leave { conn: 2 })
+        flush_requests(mut r, requests)
+        assert requests.try_recv() is .Ok(.Command { conn: 7, request_id: 11, line: "seed" })
+        assert !r.backlog.holds(7) && r.shutdown_pending
+        flush_requests(mut r, requests)
+        assert requests.try_recv() is .Ok(.Shutdown)
+        assert !r.shutdown_pending
+    }
+}
+
+test "a shutdown signal after RCON stop leaves both full channels drainable" {
+    provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Threads.Live, std.sys.SystemFs, std.sys.Net.Live, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(std.sys.Token { raw: WAKE })?
+        let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+        let replies: std.sync.Channel<coagulate.tick.Reply> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        defer std.sync.Channel.release(move replies)
+        // Keep the request channel open across thread exit so the signal must handle Full,
+        // even when the scheduler lets the tick thread release its receiver first.
+        let receiver = requests.with_receiver { rx => rx.share() }
+        defer std.sync.Receiver.release(move receiver)
+        let link = coagulate.tick.Link {
+            requests: requests.with_receiver { rx => rx.share() },
+            replies: replies.sink(),
+            waker,
+            world: coagulate.game.World.new(coagulate.game.Settings { seed: 42, max_players: 12 }, coagulate.flat.World.new(coagulate.flat.default_settings())),
+        }
+        assert requests.try_send(.Command { conn: 4, request_id: 1, line: "stop" }).is_ok()
+        let spawned = std.sys.Thread.spawn(move link, std.sys.Thread.Options {}, { move l =>
+            provide { blocks.Host.Quiet } { coagulate.tick.run(move l) }
+        })
+        let thread = match move spawned {
+            .Ok(t) => t,
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = e
+                coagulate.tick.Link.release(move arg)
+                std.sys.Poll.close(mut poll)?
+                assert false
+                return
+            },
+        }
+        let events = Vec.with_capacity(std.sys.POLL_BATCH)
+        let deadline = std.sys.Clock.now() + 5000000000
+        while (requests.len() != 0 || replies.len() == 0) && std.sys.Clock.now() < deadline {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(100000000)) ?? 0
+        }
+        let r = behind_reactor()
+        assert requests.try_send(.Leave { conn: 9 }).is_ok()
+        assert requests.len() == 1 && replies.len() == 1
+        begin_shutdown(mut r, requests)
+        assert r.shutdown_pending
+        while !replies.is_closed() && std.sys.Clock.now() < deadline {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(100000000)) ?? 0
+        }
+        let finished = replies.is_closed()
+        if !finished { replies.close() }
+        let completion = std.sys.Thread.join(move thread)
+        assert finished && completion.ticks == 0
+        let remaining = completion.remaining.clone()
+        assert remaining.pop_front() is .Some(.CommandOutput { conn: 4, request_id: 1, text: "Stopping the server" })
+        assert remaining.pop_front() is .Some(.Stopped { ticks: 0 })
+        assert remaining.is_empty()
+        finish_tick(mut r, mut poll, replies, requests, move completion)
+        assert r.status.max_players == 12 && r.stopped
+        assert requests.try_recv() is .Ok(.Leave { conn: 9 })
+        assert requests.len() == 0 && replies.len() == 0
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
+test "a deferred RCON command needs a whole read of reserve even without earlier departures" {
+    let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move requests)
+    let r = behind_reactor()
+    assert requests.try_send(.Leave { conn: 1 }).is_ok()
+    let count = MAX_BACKLOG - READ_CHUNK + 1
+    for i in 0..count {
+        assert r.backlog.send(requests, 2, .Play { conn: 2, packet: .KeepAlive(i.to_i64()) })
+    }
+    let c = Conn { fd: -1, kind: .Rcon, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), last_active: 0, waiting: true, watching_reads: false }
+    c.rcon.authed = true
+    coagulate.rcon.push_packet(mut c.inbox, 11, coagulate.rcon.TYPE_COMMAND, b"seed")
+    let buffered = c.inbox.len()
+    r.conns.insert(7, move c)
+    r.deferred.push_back(.ResumeRcon { conn: 7 })
+    flush_requests(mut r, requests)
+    assert r.conns.get(7)?.inbox.len() == buffered && r.backlog.waiting() == count
+    assert requests.try_recv() is .Ok(.Leave { conn: 1 })
+    flush_requests(mut r, requests)
+    assert r.conns.get(7)?.inbox.len() == 0 && r.backlog.waiting() == count
+    assert r.deferred.is_empty() && r.backlog.holds(7)
+    for i in 0..count {
+        let .Ok(.Play { conn: 2, packet: .KeepAlive(id) }) = requests.try_recv() else { assert false; return }
+        assert id == i.to_i64()
+        flush_requests(mut r, requests)
+    }
+    assert requests.try_recv() is .Ok(.Command { conn: 7, request_id: 11, line: "seed" })
+    assert requests.len() == 0 && r.backlog.waiting() == 0
+}
+
+test "a buffered RCON command waits behind a full backlog and earlier departures before shutdown" {
+    provide { std.sys.MemFs, std.sys.Poll.Live, std.sys.Net.Live } {
+        let ip = std.sys.Ipv4Addr.from_bits(2130706433)
+        let listener = std.sys.Net.listen(.V4 { ip, port: 0 }, std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(.V4 { ip, port }, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move client)
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        let r = behind_reactor()
+        defer close_all(mut r, mut poll)
+        let peer = std.sys.Net.accept_nonblocking(listener)?
+        let fd = std.os.into_raw(move peer)
+        let c = Conn { fd, kind: .Rcon, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), last_active: 0 }
+        c.rcon.authed = true
+        coagulate.rcon.push_packet(mut c.inbox, 8, coagulate.rcon.TYPE_COMMAND, b"list")
+        coagulate.rcon.push_packet(mut c.inbox, 9, coagulate.rcon.TYPE_COMMAND, b"time query day")
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: 7 }, std.sys.Interest.of(.Readable))?
+        let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        let replies: std.sync.Channel<coagulate.tick.Reply> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move replies)
+        process(mut r, 7, mut c, requests)
+        settle(mut r, mut poll, 7, move c)
+        assert requests.try_recv() is .Ok(.Command { conn: 7, request_id: 8, line: "list" })
+        assert requests.try_send(.Play { conn: 5, packet: .KeepAlive(42) }).is_ok()
+        assert replies.try_send(.CommandOutput { conn: 7, request_id: 8, text: "online" }).is_ok()
+        r.deferred.push_back(.Leave { conn: 5 })
+        assert requests.len() == 1 && replies.len() == 1 && r.backlog.waiting() == 0
+        let pending = r.conns.get(7)?.inbox.view_of().to_vec()
+        assert !pending.is_empty()
+        relieve_pressure(mut r, mut poll, replies, requests)
+        assert replies.len() == 0 && r.conns.get(7)?.inbox.view_of().to_vec() == pending
+        assert !r.conns.get(7)?.watching_reads
+        assert requests.try_recv() is .Ok(.Play { conn: 5, packet: .KeepAlive(42) })
+        // The complete command is already in the inbox. No socket event will release it.
+        flush_requests(mut r, requests)
+        resume_reads(mut r, mut poll)
+        assert requests.try_recv() is .Ok(.Leave { conn: 5 })
+        flush_requests(mut r, requests)
+        resume_reads(mut r, mut poll)
+        assert requests.try_recv() is .Ok(.Command { conn: 7, request_id: 9, line: "time query day" })
+        flush_requests(mut r, requests)
+        assert requests.len() == 0 && r.deferred.is_empty() && r.backlog.waiting() == 0
+        assert !r.conns.get(7)?.closed && !r.conns.get(7)?.watching_reads
+        assert r.conns.get(7)?.inbox.len() == 0
+        on_reply(mut r, mut poll, .CommandOutput { conn: 7, request_id: 9, text: "0" }, requests)
+        assert r.conns.get(7)?.watching_reads
+        let .Some(c) = r.conns.remove(7) else { assert false; return }
+        coagulate.rcon.push_packet(mut c.inbox, 10, coagulate.rcon.TYPE_COMMAND, b"list")
+        coagulate.rcon.push_packet(mut c.inbox, 11, coagulate.rcon.TYPE_COMMAND, b"seed")
+        coagulate.rcon.push_packet(mut c.inbox, 12, coagulate.rcon.TYPE_COMMAND, b"stop")
+        process(mut r, 7, mut c, requests)
+        let buffered = c.inbox.view_of().to_vec()
+        assert !buffered.is_empty()
+        settle(mut r, mut poll, 7, move c)
+        assert requests.try_recv() is .Ok(.Command { conn: 7, request_id: 10, line: "list" })
+        assert requests.try_send(.Leave { conn: 1 }).is_ok()
+        for i in 0..MAX_BACKLOG {
+            assert r.backlog.send(requests, 2, .Play { conn: 2, packet: .KeepAlive(i.to_i64()) })
+        }
+        r.deferred.push_back(.Leave { conn: 2 })
+        assert replies.try_send(.CommandOutput { conn: 7, request_id: 10, text: "online" }).is_ok()
+        relieve_pressure(mut r, mut poll, replies, requests)
+        assert r.conns.contains(7)
+        assert !r.conns.get(7)?.watching_reads
+        assert r.conns.get(7)?.inbox.view_of().to_vec() == buffered
+        begin_shutdown(mut r, requests)
+        assert requests.try_recv() is .Ok(.Leave { conn: 1 })
+        for i in 0..MAX_BACKLOG {
+            flush_requests(mut r, requests)
+            let .Ok(.Play { conn: 2, packet: .KeepAlive(id) }) = requests.try_recv() else { assert false; return }
+            assert id == i.to_i64()
+        }
+        assert r.conns.get(7)?.inbox.view_of().to_vec() == buffered
+        flush_requests(mut r, requests)
+        assert requests.try_recv() is .Ok(.Leave { conn: 2 })
+        flush_requests(mut r, requests)
+        assert requests.try_recv() is .Ok(.Command { conn: 7, request_id: 11, line: "seed" })
+        let remaining = r.conns.get(7)?.inbox.view_of().to_vec()
+        assert !remaining.is_empty() && remaining.len() < buffered.len()
+        assert replies.try_send(.CommandOutput { conn: 7, request_id: 11, text: "42" }).is_ok()
+        relieve_pressure(mut r, mut poll, replies, requests)
+        assert r.conns.get(7)?.inbox.view_of().to_vec() == remaining
+        assert !r.conns.get(7)?.watching_reads
+        flush_requests(mut r, requests)
+        assert requests.try_recv() is .Ok(.Shutdown)
+        flush_requests(mut r, requests)
+        assert requests.len() == 0 && !r.shutdown_pending && replies.len() == 0
+        assert r.deferred.is_empty() && r.backlog.waiting() == 0 && !r.conns.get(7)?.closed
+    }
+}

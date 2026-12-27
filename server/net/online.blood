@@ -1,0 +1,163 @@
+namespace coagulate.online
+
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Hello
+    Preparing
+    Key
+    Checking
+    Options
+    Active
+}
+
+pub struct Login {
+    stage: Stage = .Hello
+    salt: i64 = 0
+    keys: Vec<crypto.X25519KeyPair> = []
+    streams: Vec<crypto.SessionCiphers> = []
+    properties: Vec<protocol.ProfileProperty> = []
+    session_id: core.Uuid = core.Uuid.nil()
+    started: u64 = 0
+}
+
+pub struct Auth {
+    pending_services: Option<Services> = .None
+    discovery: Discovery = Discovery {}
+    logins: Map<u64, Login> = Map.new()
+    session_id: Option<core.Uuid> = .None
+    rotation_seconds: u64 = 60
+    prevent_proxy: bool = false
+    keys: Vec<crypto.X25519KeyPair> = []
+    rotated: u64 = 0
+    preparing: Vec<u64> = []
+    pending: Vec<Request> = []
+}
+
+pub struct Request {
+    token: u64
+    name: str
+    digest: str
+    ip: str
+}
+
+pub fn Login.encrypt(mut l: Login, mut data: std.bytes.Bytes, start: u64) {
+    if l.stage == .Active && start < data.len() {
+        let end = data.len()
+        let part = data.slice_mut(start, end)
+        l.streams[0].outbound.encrypt_in_place(mut part)
+    }
+}
+
+pub fn Login.decrypt(mut l: Login, mut data: std.bytes.Bytes, start: u64) {
+    if l.stage == .Active && start < data.len() {
+        let end = data.len()
+        let part = data.slice_mut(start, end)
+        l.streams[0].inbound.decrypt_in_place(mut part)
+    }
+}
+
+pub fn Login.wipe(mut l: Login) {
+    for k in mut l.keys { k.wipe() }
+    for s in mut l.streams {
+        s.inbound.wipe()
+        s.outbound.wipe()
+    }
+}
+
+pub fn send(mut out: std.bytes.Bytes, packet: protocol.LoginClientbound) -> bool {
+    let .Ok(body) = try packet.payload() else { return false }
+    coagulate.session.push_payload(mut out, body, protocol.Compression.disabled())
+}
+
+pub fn refuse(mut out: std.bytes.Bytes, key: str) -> coagulate.session.Outcome {
+    let json = coagulate.session.json_translate(key, [])
+    if send(mut out, .Disconnect(protocol.LoginDisconnect { reason_json: json })) { .Finish } else { .Drop }
+}
+
+pub fn Auth.challenge(mut a: Auth, mut l: Login, now: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Random } {
+    let seed = std.sys.Random.bytes(24) ?? []
+    if seed.len() != 24 { return false }
+    let r = protocol.Reader.new(seed)
+    l.salt = r.i64() ?? 0
+    if a.session_id.is_none() {
+        let id = r.uuid() ?? core.Uuid.nil()
+        id.hi = (id.hi & 0xffffffffffff0fff) | 0x4000
+        id.lo = (id.lo & 0x3fffffffffffffff) | 0x8000000000000000
+        a.session_id = .Some(id)
+    }
+    l.session_id = a.session_id ?? core.Uuid.nil()
+    if a.keys.is_empty() || a.rotation_seconds == 0 || now < a.rotated || (now - a.rotated) / 1000000 > std.num.min(a.rotation_seconds, 2147483647) * 1000 {
+        let raw = std.sys.Random.bytes(32) ?? []
+        defer std.mem.volatile_zero(mut raw)
+        let .Ok(pair) = try crypto.X25519KeyPair.from_random(raw) else { return false }
+        for old in mut a.keys { old.wipe() }
+        a.keys.clear()
+        a.keys.push(move pair)
+        a.rotated = now
+    }
+    l.keys.push(a.keys[0].clone())
+    l.started = now
+    l.stage = .Key
+    let der = crypto.encode_x25519_spki(a.keys[0].public)
+    send(mut out, .Key(protocol.KeyRequest { salt: l.salt, server_id: crypto.LOGIN_SERVER_NAME, server_key: der[0..44].to_vec(), should_authenticate: true }))
+}
+
+pub fn Login.exchange(mut l: Login, name: str, response: protocol.KeyResponse) -> Option<str> {
+    if l.stage != .Key || l.keys.is_empty() { return .None }
+    let .Ok(pair) = try l.keys.pop() else { return .None }
+    defer pair.wipe()
+    let .Ok(peer) = try crypto.decode_x25519_spki(response.client_key) else { return .None }
+    let .Ok(shared) = try pair.shared_secret(peer) else { return .None }
+    defer std.mem.volatile_zero(mut shared)
+    let .Ok(keys) = try crypto.LoginKeys.derive(shared, l.salt, name, protocol.PROTOCOL_VERSION) else { return .None }
+    defer std.mem.volatile_zero(mut keys.verify)
+    defer std.mem.volatile_zero(mut keys.authenticate)
+    defer std.mem.volatile_zero(mut keys.server_to_client)
+    defer std.mem.volatile_zero(mut keys.client_to_server)
+    let der = crypto.encode_x25519_spki(pair.public)
+    if !keys.check_signature(response.signature, protocol.PROTOCOL_VERSION, l.salt, true, der, name, response.client_key) { return .None }
+    l.streams.push(keys.server_ciphers(response.signature))
+    l.stage = .Checking
+    .Some(keys.server_hash(der, response.client_key))
+}
+
+pub fn Login.finish(l: Login, mut s: coagulate.session.Session, info: coagulate.session.StatusInfo, policy: coagulate.session.JoinPolicy, mut out: std.bytes.Bytes) -> coagulate.session.Outcome {
+    if policy.white_list && !policy.allowed.contains(s.uuid) { return refuse(mut out, "multiplayer.disconnect.not_whitelisted") }
+    if info.online_players >= info.max_players { return refuse(mut out, "multiplayer.disconnect.server_full") }
+    let options: u8 = 0
+    if policy.compression_threshold >= 0 {
+        if !send(mut out, .SetCompression(protocol.SetCompression { threshold: policy.compression_threshold })) { return .Drop }
+        options = protocol.OPTION_COMPRESSION
+    }
+    let success = protocol.LoginSuccess { name: s.name.clone(), uuid: s.uuid, properties: l.properties.clone(), session_id: l.session_id, options }
+    if !send(mut out, .Success(success)) { return .Drop }
+    s.state = .LoginAck
+    .Open
+}
+
+pub fn Auth.wipe(mut a: Auth) {
+    for key in mut a.keys { key.wipe() }
+    a.keys.clear()
+    let tokens: Vec<u64> = []
+    a.logins.for_each { token, _ => tokens.push(token) }
+    for token in tokens { a.remove(token) }
+}
+
+pub fn Auth.remove(mut a: Auth, token: u64) {
+    if a.logins.remove(token) is .Some(login) { login.wipe() }
+    if a.logins.is_empty() { a.session_id = .None }
+}
+
+pub fn Auth.decrypt(mut a: Auth, token: u64, mut data: std.bytes.Bytes, start: u64) {
+    let .Some(login) = a.logins.remove(token) else { return }
+    login.decrypt(mut data, start)
+    a.logins.insert(token, move login)
+}
+
+pub fn Auth.push_game(mut a: Auth, token: u64, mut data: std.bytes.Bytes, bytes: [u8]) {
+    let start = data.len()
+    data.push_bytes(bytes)
+    let .Some(login) = a.logins.remove(token) else { return }
+    login.encrypt(mut data, start)
+    a.logins.insert(token, move login)
+}

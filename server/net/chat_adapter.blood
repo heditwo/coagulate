@@ -1,0 +1,159 @@
+namespace coagulate.chat_wire
+
+pub fn handles(name: str) -> bool {
+    match name {
+        "minecraft:chat" | "minecraft:chat_ack" | "minecraft:chat_command" | "minecraft:chat_command_signed"
+        | "minecraft:chat_session_update" => true,
+        _ => false,
+    }
+}
+
+pub fn decode(id: i32, body: [u8]) -> Option<chat.Input> {
+    if !handles(coagulate.packets.in_name(.Play, id)?) { return .None }
+    let payload = protocol.Writer.new()
+    payload.var_int(id)
+    payload.bytes(body)
+    from_packet((try protocol.decode_play_serverbound(payload.view_of())).ok()?)
+}
+
+pub fn command_line(id: i32, body: [u8]) -> Option<str> {
+    if id != vanilla.packet.play.serverbound.CHAT_COMMAND.to_i32() && id != vanilla.packet.play.serverbound.CHAT_COMMAND_SIGNED.to_i32() { return .None }
+    match decode(id, body)? {
+        .Command(line) => .Some(line.clone()),
+        .Signed(command) => .Some(command.command.clone()),
+        _ => .None,
+    }
+}
+
+pub fn visibility(mode: protocol.ChatMode) -> chat.Visibility {
+    match mode { .Enabled => .Enabled, .CommandsOnly => .CommandsOnly, .Hidden => .Hidden }
+}
+
+priv fn acknowledgement(u: protocol.LastSeenUpdate) -> chat.Acknowledgement {
+    chat.Acknowledgement { offset: u.offset, acknowledged: u.acknowledged.clone(), checksum: u.checksum }
+}
+
+pub fn from_packet(packet: protocol.PlayServerbound) -> Option<chat.Input> {
+    match packet {
+        .Chat(m) => .Some(.Message(chat.Message {
+            message: m.message.clone(), timestamp: m.timestamp, salt: m.salt,
+            signature: m.signature.clone(), last_seen: acknowledgement(m.last_seen),
+        })),
+        .ChatSessionUpdate(s) => .Some(.Session(chat.SessionUpdate {
+            session_id: s.session_id, expires_at: s.expires_at,
+            public_key: s.public_key.clone(), key_signature: s.key_signature.clone(),
+        })),
+        .ChatAck(n) => .Some(.Ack(n)),
+        .ChatCommand(line) => .Some(.Command(line.clone())),
+        .ChatCommandSigned(c) => {
+            let arguments: Vec<chat.ArgumentSignature> = []
+            for a in c.arguments { arguments.push(chat.ArgumentSignature { name: a.name.clone(), signature: a.signature.clone() }) }
+            .Some(.Signed(chat.SignedCommand {
+                command: c.command.clone(), timestamp: c.timestamp, salt: c.salt, arguments,
+                last_seen: acknowledgement(c.last_seen),
+            }))
+        },
+        _ => .None,
+    }
+}
+
+namespace coagulate.game
+
+pub fn Player.chat_session(p: Player, now: i64) -> Option<protocol.ChatSession> {
+    if p.chat.session() is .Some(s) && s.expires_at >= now { return .Some(profile_session(s)) }
+    .None
+}
+
+pub fn ChatRoom.chat_error(room: ChatRoom, w: World, i: u64, key: str, mut out: Vec<Outgoing>) {
+    if i >= w.players.len() { return }
+    if w.players[i].chat.mode == .Hidden && key != "chat.disabled.options" { return }
+    let tag = nbt.Compound.new()
+    tag.put_string("color", "red")
+    tag.put_string("translate", key)
+    let packet = coagulate.packets.system_chat_text(protocol.Text.from_tag(nbt.Tag.compound(move tag)))
+    send(w.core, mut out, w.players[i].conn, [packet])
+}
+
+pub fn chat_name(p: Player) -> protocol.Text {
+    protocol.Text.from_tag(nbt.Tag.compound(coagulate.packets.player_name_text(p.name, p.uuid)))
+}
+
+priv fn profile_session(update: chat.SessionUpdate) -> protocol.ChatSession {
+    protocol.ChatSession { session_id: update.session_id, expires_at: update.expires_at, public_key: update.public_key.clone(), key_signature: update.key_signature.clone() }
+}
+
+fn initialize_chat(w: World, i: u64, update: chat.SessionUpdate, mut out: Vec<Outgoing>) {
+    let entry = protocol.PlayerInfoEntry { uuid: w.players[i].uuid, chat: .Some(profile_session(update)) }
+    broadcast(w, mut out, coagulate.packets.play_out(.PlayerInfoUpdate(protocol.PlayerInfoUpdate { actions: protocol.INFO_INITIALIZE_CHAT, entries: [entry] })))
+}
+
+fn ChatRoom.broadcast_chat(mut room: ChatRoom, mut w: World, i: u64, message: chat.SignedMessage, mut out: Vec<Outgoing>) {
+    let bound = protocol.ChatTypeBound { chat_type: .Registry(vanilla.id.chat_type.CHAT.to_i32()), name: chat_name(w.players[i]), target: .None }
+    let recipients: Vec<u64> = []
+    for p in w.players { recipients.push(p.conn) }
+    for recipient in recipients { room.player_chat(mut w, recipient, message, bound, .None, mut out) }
+}
+
+pub fn ChatRoom.player_chat(mut room: ChatRoom, mut w: World, conn: u64, msg: chat.SignedMessage, bound: protocol.ChatTypeBound, decorated: Option<protocol.Text>, mut out: Vec<Outgoing>) {
+    let .Some(i) = w.index_of(conn) else { return }
+    if w.players[i].chat.mode != .Enabled { return }
+    let delivery = w.players[i].chat.prepare(msg)
+    let previous: Vec<protocol.PackedSignature> = []
+    for entry in delivery.previous {
+        previous.push(protocol.PackedSignature { id: entry.id, signature: entry.signature.clone() })
+    }
+    let packet = protocol.PlayerChat {
+        global_index: delivery.global_index, sender: msg.sender, index: msg.index,
+        signature: msg.signature.clone(), content: msg.content.clone(),
+        timestamp: msg.timestamp_ms, salt: msg.salt, previous,
+        unsigned_content: decorated.clone(), filter: protocol.FilterMask.pass_through(),
+        chat_type: bound.clone(),
+    }
+    send(w.core, mut out, conn, [coagulate.packets.play_out(.PlayerChat(packet))])
+    if (try w.players[i].chat.track(msg)) is .Err(e) {
+        w.kick(conn, translated(e.reason()), mut out)
+    }
+}
+
+pub fn ChatRoom.disguised_chat(room: ChatRoom, w: World, conn: u64, content: protocol.Text, bound: protocol.ChatTypeBound, mut out: Vec<Outgoing>) {
+    let .Some(i) = w.index_of(conn) else { return }
+    if w.players[i].chat.mode != .Enabled { return }
+    let packet = protocol.DisguisedChat { message: content.clone(), chat_type: bound.clone() }
+    send(w.core, mut out, conn, [coagulate.packets.play_out(.DisguisedChat(packet))])
+}
+
+priv fn bound_name(w: World, component: commands.Component) -> protocol.Text {
+    if component.content is .Literal(text) && component.style.insertion.is_some() {
+        for p in w.players {
+            if text == p.name && component == player_display(p.name, p.uuid) { return chat_name(p) }
+        }
+    }
+    protocol.Text.from_tag(commands.Component.to_tag(component))
+}
+
+priv fn command_type(name: str) -> u32 {
+    match chat.Decoration.for_type(name) {
+        .Announcement => vanilla.id.chat_type.SAY_COMMAND,
+        .Emote => vanilla.id.chat_type.EMOTE_COMMAND,
+        .Incoming => vanilla.id.chat_type.MSG_COMMAND_INCOMING,
+        .Outgoing => vanilla.id.chat_type.MSG_COMMAND_OUTGOING,
+        .TeamIncoming => vanilla.id.chat_type.TEAM_MSG_COMMAND_INCOMING,
+        .TeamOutgoing => vanilla.id.chat_type.TEAM_MSG_COMMAND_OUTGOING,
+        .Chat => vanilla.id.chat_type.CHAT,
+    }
+}
+
+pub fn ChatRoom.command_chat(mut room: ChatRoom, mut w: World, conn: u64, msg: commands.ChatMessage, signed: [(str, chat.SignedMessage)], mut out: Vec<Outgoing>) {
+    let target: Option<protocol.Text> = match msg.target_name {
+        .Some(t) => .Some(bound_name(w, t)),
+        .None => .None,
+    }
+    let bound = protocol.ChatTypeBound { chat_type: .Registry(command_type(msg.chat_type).to_i32()), name: bound_name(w, msg.sender_name), target }
+    let text = protocol.Text.from_tag(commands.Component.to_tag(msg.content))
+    if signed_argument(w, msg, signed) is .Some(message) {
+        let decoration: Option<protocol.Text> = if text == protocol.Text.plain(msg.text) { .None } else { .Some(text.clone()) }
+        room.player_chat(mut w, conn, message, bound, decoration, mut out)
+    } else {
+        room.disguised_chat(w, conn, text, bound, mut out)
+    }
+}

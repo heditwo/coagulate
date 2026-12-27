@@ -155,6 +155,8 @@ def compare_worlds(scenario: str, reference: str, candidate: str, dimension: str
                           examples=[e for _, e, _ in items[:3]], chunks=[list(c) for c in chunks],
                           cells=[c for _, _, cells in items for c in cells]))
     diffs += compare_level(scenario, reference, candidate)
+    from harness.diff import worldfiles
+    diffs += worldfiles.compare_world_files(scenario, reference, candidate)
     return diffs
 
 

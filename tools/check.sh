@@ -8,12 +8,14 @@ failed=0
 step() { echo "== $1"; shift; "$@" || { echo "FAILED: $*"; failed=1; }; }
 
 step "architecture" python3 tools/check_architecture.py
+step "pkg/vanilla up to date" python3 tools/codegen/gen.py --no-datagen --check
 step "blood check" blood check
 step "blood test" blood test
 step "blood lint" blood lint
 step "blood build" blood build coagulate.main -o build/coagulate
 step "python tests (harness)" python3 -m unittest discover -s harness -t . -p 'test_*.py' -q
 step "python tests (codegen)" python3 -m unittest discover -s tools/codegen -p 'test_*.py' -q
+step "python tests (board)" python3 -m unittest discover -s tools/board -p 'test_*.py' -q
 step "python tests (worldgen oracles)" python3 -m unittest discover -s tools/oracles/worldgen -p 'test_*.py' -q
 
 exit "$failed"

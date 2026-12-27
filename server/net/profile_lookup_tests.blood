@@ -1,0 +1,96 @@
+namespace coagulate.online
+
+test "profile discovery and canonical account lookup" {
+    let mock = r#"{"discovery":{"session":{"endpoints":{"verify":{"uri":"http://mock/verify"}}},"authentication":{"endpoints":{"getPublicKeys":{"uri":"http://mock/publickeys"}}},"profiles":{"endpoints":{"getByName":{"uri":"http://mock/users/profiles/minecraft/{name}"}}}}}"#
+    let .Some(services) = parse_services(mock, true) else { assert false; return }
+    let .Some(base) = services.profile_url else { assert false; return }
+    assert base == "http://mock/users/profiles/minecraft/"
+    let .Some(cmd) = profile_request(base, "a/b") else { assert false; return }
+    assert cmd.args.contains("http://mock/users/profiles/minecraft/a%2Fb")
+    assert profile_request(base, "too long").is_none()
+    assert profile_request(base, "12345678901234567").is_none()
+    let result = r#"{"id":"069a79f444e94726a5befca90e38aaf5","name":"Notch"}"#
+    let .Some(profile) = profile_result(result, "notch") else { assert false; return }
+    assert profile.0 == "Notch" && profile.1.text() == "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+    assert profile_result(result, "unrelated").is_none()
+    assert profile_result("{}", "notch").is_none()
+}
+
+test "profile responses and cache dates tolerate arbitrary input" (seed: u64, mut t: std.Tape) {
+    let text = std.text.from_utf8_lossy(t.bytes(512))
+    let result = profile_result(text, "notch")
+    if result is .Some(profile) { assert profile.0.lower() == "notch" }
+    let request = profile_request("https://example.com/", text)
+    assert request.is_none() || (!text.is_empty() && text.len() <= 16 && text.is_ascii())
+    assert coagulate.game.expiry_ms(text).is_none() || text.len() == 25
+}
+
+namespace coagulate.game
+
+test "repository profiles win before offline fallback and survive a cache restart" {
+    let w = World.new(Settings { seed: 1, max_players: 4 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+    w.core.wall_ms = 1798328417000
+    w.core.zone_offset = -18000
+    let uuid = core.Uuid { hi: 0x069a79f444e94726, lo: 0xa5befca90e38aaf5 }
+    w.command_profiles.push(("Notch", uuid))
+    assert w.resolve_profile("nOtCh") == .Some(("Notch", uuid))
+    w.command_profiles.clear()
+    let expires = w.core.usercache[0].expires_ms
+    assert w.core.usercache[0].expires == "2027-01-26 18:40:17 -0500"
+    w.cache_profile(core.offline_uuid("other"), "other")
+    w.core.usercache = parse_usercache(usercache_json(w.core.usercache))
+    assert w.core.usercache.len() == 2
+    w.core.wall_ms = expires - 1
+    assert w.resolve_profile("NOTCH") == .Some(("Notch", uuid))
+    assert w.core.usercache[0].expires_ms == expires && w.core.usercache[0].name == "Notch"
+    w.core.wall_ms = expires
+    w.chat.settings.online = true
+    assert w.resolve_profile("Notch").is_none()
+    assert w.core.usercache.len() == 1
+    w.chat.settings.online = false
+    assert w.resolve_profile("Notch") == .Some(("notch", core.offline_uuid("notch")))
+}
+
+test "command lookup uses the discovered profile endpoint on a cache miss" {
+    provide { std.sys.Host, blocks.Host.Quiet } {
+        let w = World.new(Settings { seed: 1, max_players: 4 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        w.chat.settings.online = true
+        w.prepare_profiles("op aLeX", .None)
+        assert w.perform_command("op aLeX") == "That player does not exist"
+        assert w.core.usercache.is_empty() && w.core.ops.is_empty()
+        let .Some(url) = std.sys.Env.var("COAGULATE_TEST_PROFILE_DISCOVERY") else { return }
+        assert coagulate.online.discovery_override() == .Some(url)
+        let discovery = coagulate.online.Discovery.start()
+        let .Some(services) = discovery.services else { assert false; return }
+        assert discovery.keys().len() == 1 && services.keys.profile_properties.len() == 1
+        let .Some(profile) = services.verify("Alex", "online-discovery-test", "")? else { assert false; return }
+        assert profile.name == "Alex" && profile.uuid == core.offline_uuid("Alex")
+        assert profile.properties.len() == 1 && profile.properties[0].name == "textures"
+        let .Some(signature) = profile.properties[0].signature else { assert false; return }
+        let proof = std.enc.base64_decode_vec(std.bytes.of_str(signature), .Standard)?
+        assert services.keys.profile_properties[0].verify(.Sha1, std.bytes.of_str(profile.properties[0].value), proof)
+        w.profile_services = .Some(services.clone())
+        w.prepare_profiles("op aLeX", .None)
+        assert w.perform_command("op aLeX") == "Made Alex a server operator"
+        assert w.core.ops.len() == 1 && w.core.ops[0].name == "Alex" && w.core.ops[0].uuid == core.offline_uuid("Alex")
+        w.prepare_profiles("op Alex", .None)
+        assert w.command_profiles.is_empty()
+        w.prepare_profiles("op @a", .None)
+        assert w.command_profiles.is_empty()
+        w.prepare_profiles("whitelist add StEvE", .None)
+        assert w.perform_command("whitelist add StEvE") == "Added Steve to the whitelist"
+        assert w.core.whitelist.len() == 1 && w.core.whitelist[0].name == "Steve" && w.core.whitelist[0].uuid == core.offline_uuid("Steve")
+        w.prepare_profiles("ban PROBE reason", .None)
+        assert w.resolve_profile("Probe") == .Some(("Probe", core.offline_uuid("Probe")))
+    }
+}
+
+test "usercache saves the thousand most recently used entries" {
+    let entries: Vec<CachedProfile> = []
+    for i in 0..1001 {
+        entries.push(CachedProfile { name: "p${i}", uuid: core.Uuid { hi: 1, lo: i }, expires: "2027-01-26 18:40:17 -0500", expires_ms: 0 })
+    }
+    let restored = parse_usercache(usercache_json(entries))
+    assert restored.len() == 1000
+    assert restored[0].name == "p0" && restored[999].name == "p999"
+}

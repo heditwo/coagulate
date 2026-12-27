@@ -37,6 +37,8 @@ class Bot(Client):
         self.stopping = threading.Event()
         self.thread: threading.Thread | None = None
         self.local_port: int | None = None
+        self.pongs: set = set()
+        self.pong_arrived = threading.Condition()
 
     def send(self, name: str, payload: bytes = b"") -> None:
         with self.send_lock:
@@ -179,6 +181,23 @@ class Bot(Client):
 
     def ping_request(self, value: int) -> None:
         self.send("ping_request", struct.pack(">q", value))
+
+    def on_play_pong_response(self, value: int) -> None:
+        with self.pong_arrived:
+            self.pongs.add(value)
+            self.pong_arrived.notify_all()
+
+    def sync(self, value: int, timeout: float) -> None:
+        """Ping Request, then waits for its Pong Response. The server answers on the same connection after
+        the packets that it sent before, so everything sent to this player before the answer has arrived."""
+        self.ping_request(value)
+        deadline = time.monotonic() + timeout
+        with self.pong_arrived:
+            while value not in self.pongs:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not self.alive():
+                    raise BotError(f"no Pong Response {value} within {timeout} s")
+                self.pong_arrived.wait(min(remaining, 0.2))
 
     def click(self, window: int, slot: int, button: int, mode: int) -> None:
         """Container Click with the state ID the server sent last. The client sends no predicted slots and no

@@ -1,0 +1,322 @@
+namespace coagulate.game
+
+priv fn chat_world() -> World {
+    let w = World.new(Settings { seed: 1, max_players: 4 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+    let out: Vec<Outgoing> = []
+    for id in 1..3 {
+        let name = if id == 1 { "Alex" } else { "Steve" }
+        w.join(id, coagulate.session.Joined { name: name.clone(), uuid: core.offline_uuid(name), view_distance: 2 }, 0, mut out)
+    }
+    w
+}
+
+priv fn incoming(text: str) -> chat.Message {
+    chat.Message { message: text.clone(), salt: 12, timestamp: 567, signature: .None, last_seen: chat.Acknowledgement { offset: 0, acknowledged: [0, 0, 0], checksum: 1 } }
+}
+
+priv fn first_packet(o: Outgoing) -> Option<protocol.PlayClientbound> {
+    let .Ok(.Frame { start, end }) = try protocol.split_frame(o.bytes) else { return .None }
+    (try protocol.decode_play_clientbound(o.bytes[start..end])).ok()
+}
+
+test "player chat respects visibility, server time and per-recipient indexes" {
+    let w = chat_world()
+    let room = ChatRoom {}
+    let out: Vec<Outgoing> = []
+    w.core.wall_ms = 998
+    w.players[1].chat.mode = .CommandsOnly
+    room.handle_chat(mut w, 0, .Message(incoming("Hello")), mut out)
+    assert out.len() == 1
+    let .Some(.PlayerChat(p)) = first_packet(out[0]) else { assert false; return }
+    assert p.global_index == 0 && p.timestamp == 998 && p.salt == 0
+    assert p.sender == w.players[0].uuid && p.content == "Hello"
+    w.players[1].chat.mode = .Enabled
+    out.clear()
+    room.handle_chat(mut w, 0, .Message(incoming("Again")), mut out)
+    assert out.len() == 2
+    let .Some(.PlayerChat(a)) = first_packet(out[0]) else { assert false; return }
+    let .Some(.PlayerChat(b)) = first_packet(out[1]) else { assert false; return }
+    assert a.global_index == 1 && b.global_index == 0
+    out.clear()
+    w.players[0].chat.mode = .Hidden
+    room.handle_chat(mut w, 0, .Message(incoming("hidden")), mut out)
+    assert out.len() == 1 && first_packet(out[0]) is .Some(.SystemChat(_))
+}
+
+test "spam disconnect follows delivery and the remaining player keeps the recipient index" {
+    let w = chat_world()
+    let room = ChatRoom {}
+    room.settings.chat_seconds = 1
+    let out: Vec<Outgoing> = []
+    room.handle_chat(mut w, 0, .Message(incoming("last")), mut out)
+    assert out.len() >= 3 && w.players.len() == 1
+    assert out[0].conn == 1 && first_packet(out[0]) is .Some(.PlayerChat(_))
+    assert out[1].conn == 2 && first_packet(out[1]) is .Some(.PlayerChat(_))
+    assert out[2].conn == 1 && out[2].close
+    out.clear()
+    room.settings.chat_seconds = 2
+    room.handle_chat(mut w, 0, .Message(incoming("next")), mut out)
+    assert out.len() == 1 && out[0].conn == 2
+    let .Some(.PlayerChat(p)) = first_packet(out[0]) else { assert false; return }
+    assert p.global_index == 1 && w.players.len() == 1
+}
+
+test "bad acknowledgements and illegal chat characters disconnect the sender" {
+    for input in [chat.Input.Ack(1), chat.Input.Message(incoming("§a"))] {
+        let w = chat_world()
+        let room = ChatRoom {}
+        let out: Vec<Outgoing> = []
+        room.handle_chat(mut w, 0, input, mut out)
+        assert w.players.len() == 1 && out.len() > 0
+        assert out[0].conn == 1 && out[0].close
+    }
+}
+
+test "unsigned command is disguised while signed packet without a key uses unsigned player chat" {
+    let w = chat_world()
+    let room = ChatRoom {}
+    let out: Vec<Outgoing> = []
+    room.handle_chat(mut w, 0, .Command("me waves"), mut out)
+    assert out.len() == 2
+    let .Some(.DisguisedChat(m)) = first_packet(out[0]) else { assert false; return }
+    let expected = m.clone()
+    expected.chat_type.name = chat_name(w.players[0])
+    assert out[0].bytes == (protocol.frame(coagulate.packets.play_out(.DisguisedChat(expected)), w.core.settings.compression) ?? [])
+    assert m.chat_type.chat_type == .Registry(vanilla.id.chat_type.EMOTE_COMMAND.to_i32())
+    out.clear()
+    let msg = incoming("hello")
+    let cmd = chat.SignedCommand { command: "msg Steve hello", timestamp: 1, salt: 2, last_seen: msg.last_seen.clone(), arguments: [] }
+    room.handle_chat(mut w, 0, .Signed(cmd), mut out)
+    assert out.len() == 2
+    let .Some(.PlayerChat(sent)) = first_packet(out[0]) else { assert false; return }
+    let .Some(.PlayerChat(received)) = first_packet(out[1]) else { assert false; return }
+    assert sent.chat_type.chat_type == .Registry(vanilla.id.chat_type.MSG_COMMAND_OUTGOING.to_i32())
+    assert received.chat_type.chat_type == .Registry(vanilla.id.chat_type.MSG_COMMAND_INCOMING.to_i32())
+    assert received.content == "hello" && received.signature.is_none()
+}
+
+test "RCON chat uses a disguised sender and system delivery respects hidden chat" {
+    let w = chat_world()
+    w.players[1].chat.mode = .Hidden
+    let out: Vec<Outgoing> = []
+    assert w.perform_command("/say Hello") == ""
+    w.chat.drain_commands(mut out)
+    assert out.len() == 1 && out[0].conn == 1
+    let .Some(.DisguisedChat(b)) = first_packet(out[0]) else { assert false; return }
+    assert b.chat_type.name == protocol.Text.plain("Rcon")
+    assert b.message == protocol.Text.plain("Hello")
+    assert w.perform_command("tellraw @a \"hello\"") == ""
+    assert w.players[0].outbox.len() == 1 && w.players[1].outbox.is_empty()
+    assert protocol.decode_play_clientbound(w.players[0].outbox[0])? is .SystemChat(_)
+}
+
+test "raw player commands use the world dispatcher and the sender's permission level" {
+    provide { blocks.Host.Quiet } {
+        let w = chat_world()
+        let out: Vec<Outgoing> = []
+        let payload = protocol.PlayServerbound.ChatCommand("difficulty hard").payload()?
+        let .Some(packet) = coagulate.inbound.decode_play(payload) else { assert false; return }
+        w.play(1, packet, 0, mut out)
+        assert w.core.settings.difficulty != 3 && !w.players[0].outbox.is_empty()
+        w.core.ops.push(Operator { name: "Alex", uuid: w.players[0].uuid, level: 4 })
+        w.play(1, packet, 0, mut out)
+        assert w.perform_command("difficulty") == "The difficulty is Hard"
+    }
+}
+
+test "command logs use the signature of the matching argument only" {
+    let w = chat_world()
+    let room = ChatRoom {}
+    let message = chat.SignedMessage.unsigned(w.players[0].uuid, "waves", 10)
+    message.signature = .Some([1])
+    let out: Vec<Outgoing> = []
+    w.core.logs.clear()
+    room.chat_command(mut w, 0, "me waves", [("action", message.clone())], mut out)
+    room.chat_command(mut w, 0, "me waves", [("message", message.clone())], mut out)
+    w.core.wall_ms = 11 + chat.MESSAGE_EXPIRES_AFTER_SERVER_MS
+    room.chat_command(mut w, 0, "me waves", [("action", message)], mut out)
+    assert w.core.logs == ["* Alex waves", "[Not Secure] * Alex waves", "[Not Secure] * Alex waves"]
+}
+
+priv fn chat_frames(trace: str) -> Option<Vec<Vec<u8>>> {
+    let frames: Vec<Vec<u8>> = []
+    for frame in coagulate.online.capture(trace, false)? {
+        if frame.name == "player_chat" || frame.name == "disguised_chat" { frames.push(frame.body.clone()) }
+    }
+    .Some(frames)
+}
+
+test "both recipients get the vanilla online suite chat frames with the captured server clock" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let custom = std.sys.Env.var("COAGULATE_CHAT_TRACE_DIR")
+        let dir = custom ?? std.path.join(home, ".cache/coagulate/online-suite/golden")
+        let alice_path = std.path.join(dir, "Alice.jsonl")
+        let bob_path = std.path.join(dir, "Bob.jsonl")
+        if custom.is_none() && !(std.sys.Fs.exists(alice_path)?) && !(std.sys.Fs.exists(bob_path)?) { return }
+        let .Some(alice) = chat_frames(std.sys.Fs.read_text(alice_path)?) else { assert false; return }
+        let .Some(bob) = chat_frames(std.sys.Fs.read_text(bob_path)?) else { assert false; return }
+        assert alice.len() == 5 && bob.len() == 5
+        let w = chat_world()
+        let room = ChatRoom {}
+        for i in 0..2 {
+            let name = if i == 0 { "Alice" } else { "Bob" }
+            w.players[i].name = name.clone()
+            w.players[i].uuid = core.offline_uuid(name)
+        }
+        for i in 0..5 {
+            let out: Vec<Outgoing> = []
+            if i == 0 || i == 4 {
+                let .PlayerChat(p) = protocol.decode_play_clientbound(alice[i])? else { assert false; return }
+                w.core.wall_ms = p.timestamp
+            }
+            match i {
+                0 => room.handle_chat(mut w, 0, .Message(incoming("Hello Bob")), mut out),
+                1 => room.handle_chat(mut w, 1, .Command("me waves"), mut out),
+                2 => room.handle_chat(mut w, 0, .Command("msg Bob private message"), mut out),
+                3 => { assert w.perform_command("say Hello everyone") == ""; w.chat.drain_commands(mut out) },
+                _ => room.handle_chat(mut w, 1, .Message(incoming("After commands")), mut out),
+            }
+            assert out.len() == 2 && out[0].conn != out[1].conn
+            for packet in out {
+                let expected = if packet.conn == 1 { alice[i].view_of() } else { bob[i].view_of() }
+                assert packet.bytes == (protocol.frame(expected, w.core.settings.compression) ?? [])
+            }
+        }
+    }
+}
+
+test "invalid last seen disconnects even when the sender hides chat" {
+    let w = chat_world()
+    let room = ChatRoom {}
+    w.players[0].chat.mode = .Hidden
+    let out: Vec<Outgoing> = []
+    let message = incoming("hidden")
+    message.last_seen.offset = 1
+    room.handle_chat(mut w, 0, .Message(message), mut out)
+    assert w.index_of(1).is_none()
+    assert out.len() > 0 && out[0].conn == 1 && out[0].close
+}
+
+test "secure chat refuses unsigned commands with a signable argument" {
+    let w = chat_world()
+    let room = ChatRoom {}
+    room.settings.online = true
+    room.settings.keys = [coagulate.online.test_service_key()?]
+    let out: Vec<Outgoing> = []
+    room.handle_chat(mut w, 0, .Command("me waves"), mut out)
+    assert out.len() == 1 && out[0].conn == 1
+    let .Some(.SystemChat(error)) = first_packet(out[0]) else { assert false; return }
+    assert error.content == translated_error("chat.disabled.invalid_command_signature")
+}
+
+priv fn translated_error(key: str) -> protocol.Text {
+    let tag = nbt.Compound.new()
+    tag.put_string("color", "red")
+    tag.put_string("translate", key)
+    protocol.Text.from_tag(nbt.Tag.compound(move tag))
+}
+
+test "chat host maps entity ids to connections and clears command signatures" {
+    let w = chat_world()
+    w.players[0].entity_id = 81
+    w.players[1].entity_id = 92
+    let room = ChatRoom {}
+    let out: Vec<Outgoing> = []
+    w.players[1].text_filtering = true
+    assert w.chat_filtering(92) && !w.chat_filtering(2)
+    out.clear()
+    let signed = chat.SignedCommand { command: "msg Steve hello", timestamp: 1, salt: 2, last_seen: incoming("hello").last_seen, arguments: [] }
+    room.handle_chat(mut w, 0, .Signed(signed), mut out)
+    assert out.len() == 2 && out[0].conn == 1 && out[1].conn == 2
+    assert first_packet(out[1]) is .Some(.PlayerChat(_))
+    assert room.signed.is_empty()
+    out.clear()
+    room.handle_chat(mut w, 0, .Command("msg Steve hello"), mut out)
+    assert out.len() == 2 && first_packet(out[1]) is .Some(.DisguisedChat(_))
+}
+
+test "secure commands require signatures through execute redirects" {
+    let w = chat_world()
+    w.core.ops.push(Operator { name: "Alex", uuid: w.players[0].uuid, level: 4 })
+    let room = ChatRoom {}
+    room.settings.online = true
+    room.settings.keys = [coagulate.online.test_service_key()?]
+    let out: Vec<Outgoing> = []
+    room.handle_chat(mut w, 0, .Command("execute run say hello"), mut out)
+    assert out.len() == 1 && out[0].conn == 1
+    let .Some(.SystemChat(error)) = first_packet(out[0]) else { assert false; return }
+    assert error.content == translated_error("chat.disabled.invalid_command_signature")
+}
+
+test "player info keeps signed textures for the joining player and existing players" {
+    let w = World.new(Settings { seed: 1, max_players: 4 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+    let out: Vec<Outgoing> = []
+    for conn in 1..3 {
+        let name = if conn == 1 { "Alex" } else { "Steve" }
+        let properties: Vec<protocol.ProfileProperty> = [protocol.ProfileProperty { name: "textures", value: "skin-${name}", signature: .Some("proof-${name}") }]
+        out.clear()
+        w.join(conn, coagulate.session.Joined { name, uuid: core.offline_uuid(name), view_distance: 2, properties }, 0, mut out)
+    }
+    let seen: Vec<(u64, str)> = []
+    for o in out {
+        let at: u64 = 0
+        while at < o.bytes.len() {
+            let .Frame { start, end } = protocol.split_frame(o.bytes[at..])? else { assert false; return }
+            let payload = o.bytes[at + start..at + end]
+            at += end
+            let reader = protocol.Reader.new(payload)
+            if reader.packet_id()? != vanilla.packet.play.clientbound.PLAYER_INFO_UPDATE.to_i32() { continue }
+            let .PlayerInfoUpdate(update) = protocol.decode_play_clientbound(payload)? else { assert false; return }
+            if update.actions & protocol.INFO_ADD_PLAYER == 0 { continue }
+            for entry in update.entries {
+                assert entry.uuid == core.offline_uuid(entry.name)
+                assert entry.properties == [protocol.ProfileProperty { name: "textures", value: "skin-${entry.name}", signature: .Some("proof-${entry.name}") }]
+                seen.push((o.conn, entry.name.clone()))
+            }
+        }
+    }
+    assert seen.len() == 3
+    assert seen.contains((1, "Steve")) && seen.contains((2, "Alex")) && seen.contains((2, "Steve"))
+}
+
+test "client information carries chat settings through configuration and later changes in play" {
+    provide { blocks.Host.Quiet } {
+        let info = protocol.ClientInformation {
+            locale: "en_us", view_distance: 6, chat_mode: .Hidden, chat_colors: true,
+            skin_parts: 0x7F, main_hand: .Right, text_filtering: true, allow_server_listings: true, particle_status: .All,
+        }
+        let session = coagulate.session.Session { state: .FinishAck, name: "Alex", uuid: core.offline_uuid("Alex") }
+        let inbox = std.bytes.Bytes.new()
+        let reply = std.bytes.Bytes.new()
+        let events: Vec<coagulate.session.Event> = []
+        for packet in [protocol.ConfigurationServerbound.ClientInformation(info.clone()), protocol.ConfigurationServerbound.AcknowledgeFinish] {
+            assert coagulate.session.push_payload(mut inbox, packet.payload()?, session.compression)
+        }
+        let status = coagulate.session.StatusInfo { online_players: 0, max_players: 4, motd: "" }
+        assert coagulate.session.feed(mut session, mut inbox, status, coagulate.session.JoinPolicy {}, coagulate.session.Assets.empty(), mut reply, mut events) == .Open
+        assert events.len() == 1
+        let .Join(joined) = events[0] else { assert false; return }
+        assert joined.chat_mode == .Hidden && joined.text_filtering
+        let w = World.new(Settings { seed: 1, max_players: 4 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        let out: Vec<Outgoing> = []
+        w.join(7, joined, 0, mut out)
+        assert w.players[0].chat.mode == .Hidden && w.players[0].text_filtering
+        assert !coagulate.inbound.routed("minecraft:client_information")
+        info.chat_mode = .CommandsOnly
+        info.text_filtering = false
+        out.clear()
+        let payload = protocol.PlayServerbound.ClientInformation(info.clone()).payload()?
+        let .Some(packet) = coagulate.inbound.decode_play(payload) else { assert false; return }
+        assert packet is .ClientInfo { view: 6, .. }
+        w.play(7, packet, 0, mut out)
+        assert w.players[0].chat.mode == .CommandsOnly && !w.players[0].text_filtering
+        assert out.is_empty()
+        info.chat_mode = .Enabled
+        info.view_distance = 1
+        let changed = protocol.PlayServerbound.ClientInformation(info).payload()?
+        let .Some(next) = coagulate.inbound.decode_play(changed) else { assert false; return }
+        w.play(7, next, 0, mut out)
+        assert w.players[0].chat.mode == .Enabled && w.players[0].requested_view == 2
+    }
+}

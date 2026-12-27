@@ -33,7 +33,7 @@ TICK_QUERY_TIMES = re.compile(r"\d+(?:\.\d+)?ms")
 # Observations ----------------------------------------------------------------------------------
 
 def normalize_output(step: dict, state: dict):
-    """Applies the RCON rules (rcon_timing, game_time_base) to a step output."""
+    """Applies the RCON rules (rcon_timing, game_time_base, unordered_rcon_attributes) to a step output."""
     output = step.get("output")
     if step.get("kind") != "rcon" or not isinstance(output, str):
         return output
@@ -48,7 +48,7 @@ def normalize_output(step: dict, state: dict):
         return f"The game time is base+{value - state['game_time_base']} tick(s)"
     if step["input"].strip().startswith("tick query") and canon.on("rcon_timing"):
         return TICK_QUERY_TIMES.sub("<time>", output).split("Percentiles")[0]
-    return output
+    return canon.rcon_entity_data(step["input"], output)
 
 
 def lane_failures(scenario: str, definition: dict, results: dict, dirs: dict) -> list:
@@ -345,6 +345,9 @@ def _compare_scenario(folder: str, candidate_dir: str) -> dict:
     with open(os.path.join(folder, "scenario.json")) as handle:
         definition = json.load(handle)
     diffs = lane_failures(scenario, definition, results, dirs)
+    # Traces are paired by step: with a lane that is not the plan (or has a runner error) the pairing
+    # means nothing, so the traces are not compared; the lane failure already fails the scenario.
+    pair_traces = not diffs
     diffs += compare_steps(scenario, results)
     players = sorted(set(results[REFERENCE].get("bots", {})) | set(results[CANDIDATE].get("bots", {})))
     for server in (REFERENCE, CANDIDATE):
@@ -358,7 +361,7 @@ def _compare_scenario(folder: str, candidate_dir: str) -> dict:
         lane = {p: c for (s, p), c in canonicals.items() if s == server}
         for problem in canon.chat_time_problems(lane) + canon.chat_session_problems(lane):
             diffs.append(diff(scenario, "trace-check", f"{dirs[server]}/chat", server=dirs[server], detail=problem))
-    for player in players:
+    for player in players if pair_traces else []:
         if (REFERENCE, player) in canonicals and (CANDIDATE, player) in canonicals:
             diffs += compare_traces(scenario, player, canonicals[(REFERENCE, player)], canonicals[(CANDIDATE, player)],
                                     results[REFERENCE]["steps"], dirs)
@@ -485,16 +488,14 @@ def _masked_entry(d: dict) -> dict:
     """A masked difference for the report: where it is and which vanilla run shows the same value there."""
     evidence = d.get("evidence", [])
     out = {k: d.get(k) for k in ("kind", "key", "field", "player", "step")}
-    out.update(cells=len(evidence), evidence=evidence[:20])
+    out.update(cells=len(evidence), evidence=evidence)
     return out
 
 
 def _brief(d: dict) -> dict:
-    """A difference for the report: the first cells only (a world difference can have thousands)."""
-    cells = d.get("cells")
-    if not cells or len(cells) <= 20:
-        return d
-    return dict(d, cells=cells[:20], cell_count=len(cells))
+    """A difference for report.json: complete, with the number of cells. Only the terminal summary is
+    short."""
+    return dict(d, cell_count=len(d["cells"])) if d.get("cells") else d
 
 
 def _cell_key(item: list) -> str:

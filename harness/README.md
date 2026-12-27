@@ -16,6 +16,7 @@ Isolated Docker lab that compares Coagulate with the vanilla Java server 26.4.1 
 | `diff/` | `harness.diff`: differential harness. `snbt` (SNBT reader for RCON output, also used by the test suite), `orchestrate` (runs scenarios), `runner` (scenario steps, in the lab), `canon` (decoding and normalisation rules), `compare_runs`, `worlddiff` and `anvil` (saved worlds), `prove_rules` and `self_check.sh` (vanilla against vanilla), `gen_survival` (seeded survival scenarios), `test_rules` (rule self-tests) |
 | `joinkit/` | `harness.joinkit`: test client (`client`, `bot`), packet decoders (`wire`, `decoders`, `extra`, `recipes`), recording proxy (`proxy`), online login with 26.4 encryption (`logincrypto`, `online`), trace comparison (`compare`), tests |
 | `mocksession/` | `harness.mocksession`: mock of the Mojang discovery, session, player and profile services for online mode (see its README) |
+| `load/` | `harness.load`: load test. `swarm` (seeded test clients join in stages and walk; RCON `tick query` samples), `run.sh` (java-ref, then coagulate, one at a time, with `docker stats`) |
 | `probe/` | `harness.probe`: status ping and RCON probes |
 | `vanilla_client/` | `harness.vanilla_client`: the real, unmodified vanilla 26.4.1 client, headless in the lab (see its README). `compare` needs Pillow and runs in the client image only. |
 | `coagulate/` | Runtime image for the Coagulate binary (built on the host) |
@@ -32,6 +33,7 @@ Lab jobs are heavy (vanilla JVMs, Docker, the real client). Run them on the x570
 ```sh
 # Light (any machine, from the repository root)
 python3 -m unittest discover -s harness -p 'test_*.py'            # all harness tests (tools/check.sh runs this)
+COAGULATE_ALLOW_JVM=1 python3 -m unittest harness.mocksession.test_mocksession   # with the authlib JVM test (x570 and CI only)
 python3 -m harness.diff.test_rules                                # rule self-tests and negative controls, with a summary
 python3 -m harness.joinkit.client --check-trace FILE              # decode every clientbound frame of a trace
 python3 -m harness.joinkit.compare REF.jsonl CANDIDATE.jsonl      # compare two join traces
@@ -44,6 +46,7 @@ x570-run harness/run.sh                                           # everything; 
 x570-run python3 -m harness.diff.orchestrate harness/scenarios/blocks.json   # one or more scenarios
 x570-run harness/diff/self_check.sh                               # vanilla against vanilla, then the rule proof (run it regularly)
 x570-run harness/join.sh                                          # join test only; JOIN_SERVERS=java-ref for one server
+x570-run harness/load/run.sh                                      # load test: same swarm on both servers; LOAD_STAGES, LOAD_HOLD
 x570-run harness/vanilla_client/run.sh                            # real client: session on both servers, fixed-view screenshots compared
 CLIENT_SELF=1 x570-run harness/vanilla_client/run.sh              # real client vanilla against vanilla (proof for the screenshot check)
 harness/azalea/build.sh                                           # build the Azalea client (needs network the first time)
@@ -59,6 +62,7 @@ Both servers get the same `server.properties`. `config/vanilla-defaults.sh` star
 |---|---|
 | `default` | The baseline: `level-seed`, `enable-rcon`, `rcon.password`. Online mode: both servers use the mock Mojang services (`mocksession` service; vanilla reads `-Dminecraft.api.discovery.host`). |
 | `default-offline` | As `default`, plus `online-mode=false` and `enforce-secure-profile=false`. For offline-only tools. |
+| `village` | As `default` with `level-seed=12345`: the worldgen oracle seed, with a village and a cat at chunk 10,55 (structure entity evidence for the test suite). |
 | `flat` | A small superflat world for fast, focused scenarios. |
 
 `run.sh` and `join.sh` use `LAB_PROFILE` (default `default`: online mode with the mock session service, harness/mocksession). The Azalea client has offline accounts only, so `join.sh` skips it in online profiles. Each differential scenario names its profile (`"profile"`). Vanilla's defaults have `white-list=true`, so the harness runs `whitelist add <name>` before each join.
@@ -71,6 +75,8 @@ The differential harness runs the same closed-loop scenario on java-ref and on c
 python3 -m harness.diff.orchestrate                   # all scenarios; the lab must have the images (run.sh builds them)
 python3 -m harness.diff.orchestrate --self --out NEW_FOLDER   # vanilla in both lanes: must give no difference (self_check.sh does this)
 ```
+
+One run at a time uses a Compose project: `orchestrate` takes a lock for the project (in `~/.local/state/coagulate/locks/`, or `COAGULATE_LOCK_DIR`) before it resets any server and keeps it until the comparison ends. A second run on the same project stops with exit status 3 and changes nothing. `self_check.sh` also locks its runs folder, so that its retention and proof never run at the same time as another self check.
 
 `--self` runs vanilla as both java-ref and coagulate, without known differences. It shows that the harness does not report vanilla's own run-to-run changes. Each rule that exists because vanilla is not repeatable (chunk order, attribute order, advancement order, item drop jitter) was found this way.
 
@@ -114,13 +120,22 @@ flowchart LR
 3. Trace checks in each trace: Keep Alive, Pong and Accept Teleportation must answer IDs that the server sent; no decode errors.
 4. Saved worlds, if the scenario saves (`diff/worlddiff.py`, `diff/anvil.py`): chunks with status `minecraft:full`, per field (block states after the palette is resolved, biomes, block entities, heightmaps, ticks, light and the rest), and `level.dat`. Region bytes are never compared.
 
-**Rules.** Only normalisations for things that vanilla itself does not repeat between two runs are allowed (parity rule in `AGENTS.md`). `canon.RULES` lists them with their reasons. `python3 -m harness.diff.prove_rules` proves them: on the vanilla-vs-vanilla runs in `~/.cache/coagulate/scratch/harness/runs/self/`, all rules on must give no difference, and each rule switched off must give differences; a rule that is not proven must be removed. Every rule has two self-test pairs in `diff/test_rules.py`: one that differs only in the ignored field (must pass) and one that differs in a kept field (must fail). A test fails if a rule in `canon.RULES` has no self-test.
+**Rules.** Only normalisations for things that vanilla itself does not repeat between two runs are allowed (parity rule in `AGENTS.md`). `canon.RULES` lists them with their reasons. `python3 -m harness.diff.prove_rules` proves them: on the vanilla-vs-vanilla runs in `~/.cache/coagulate/scratch/harness/runs/self/`, all rules on must give no difference, and each rule switched off must give differences; a rule that is not proven must be removed. A new rule starts on hold (`canon.HELD`): it is self-tested but not applied, and `prove_rules.py` turns it on and lists, as diagnostics in `prove.json` (`held`), the baseline mismatches that are completely gone with it (a mismatch that only changes is not gone). Held rules never decide the exit status; approval needs an empty baseline and evidence for every active rule. A held rule leaves hold only by a reviewed change after a run shows such evidence. Every rule has two self-test pairs in `diff/test_rules.py`: one that differs only in the ignored field (must pass) and one that differs in a kept field (must fail). A test fails if a rule in `canon.RULES` has no self-test.
 
 **Vanilla that does not repeat itself.** Some behaviour changes between two vanilla runs with the same input. A scenario handles it in one of three ways:
 - A rule in `canon.RULES` when the random field is known (the sound seed, item drop offsets, and others). Each random field has its own rule, so that `prove_rules.py` proves each one separately: `sound_seed` and `sound_pitch`; `login_key` (server Key packet), `client_key`, `chat_session` and `unsigned_chat_time` (the server's wall-clock timestamp in unsigned Player Chat; signed timestamps and every other byte are compared, and all recipients of one message must get the same timestamp). A sound pitch is left out only for the sound events in `canon.RANDOM_PITCH_SOUNDS`; `prove_rules.py` proves each entry and lists random pitches that are not in the set. A pitch that a `playsound` command sets is always compared, also for a sound in that set. The proof counts only matched occurrences: the same scenario, player and step, the same non-random fields and the same number of occurrences in both vanilla runs; negative controls and capture-only scenarios do not count.
 - `"reference_runs": N` runs vanilla N times (`java-ref`, `java-ref-2`, ...). A difference is reported as "unstable in vanilla" and does not fail (rule `vanilla_unstable`) only at the exact places (block position, chunk packet, or whole value) where vanilla runs also differ, and only if Coagulate's value there is one of the vanilla values. A remaining cell where vanilla varies is listed under `third_values` with the vanilla values (and the chunk for a block), for a check with the per-chunk oracle. The report lists every masked cell under `masked_in_vanilla` with its vanilla evidence (place, the two values, and the vanilla run that shows them). Nothing is report-only: every other difference fails. The worldgen scenarios use 3 runs. A changed stable block next to a varying block still fails. Trace checks and decode errors are never masked. The default-profile scenarios use this, because vanilla's normal world generation does not repeat near chunk borders (trees, falling blocks, fluid ticks, light), even with `-Dmax.bg.threads=1`.
 - `"strict_rules": ["entity_spawn_jitter", "item_entity_motion"]` switches these rules off for one scenario, so that its fields are compared exactly. Use it only when the scenario removes the random part (for example summoned items with a fixed `Motion` and `Rotation`). The self-check proves it: if vanilla does not repeat the scenario, the baseline is not empty.
 - `"capture_only": true`: the scenario only makes vanilla traces for codec golden tests and is not compared (for example explosions).
+
+**Tracked gaps.** Scenarios with `"capture_only": true` cover behaviour that vanilla itself does not repeat; they make vanilla traces (codec golden tests) and are not compared. Each one is a gap until a seeded test mode or an oracle can check it:
+
+| Scenario | Why vanilla does not repeat |
+|---|---|
+| `coverage-explosion` | Explosion rays, block drops and knockback use random numbers |
+| `entities-mob-ai` | Mob AI: random wandering targets, look directions, idle sounds |
+| `entities-mob-drops` | Loot counts, experience orb sizes and drop motion are random |
+| `default-locate` | Not a comparison: finds biomes near spawn for the default seed |
 
 **Known differences.** `known-differences.json` must stay empty (parity rule): every difference between java-ref and coagulate fails the run until it is fixed. The file format (`id`, `scenario`, `kind`, `key`, `field`, `first`, `cause`, `owner`) and the stale-entry check stay in `compare_runs.py` for its self-tests.
 

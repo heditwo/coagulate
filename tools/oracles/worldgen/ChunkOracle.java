@@ -482,6 +482,14 @@ public final class ChunkOracle {
         }
 
         @Override
+        public net.minecraft.core.RegistryAccess registryAccess() { return this.world.access; }
+
+        @Override
+        public Map<Structure, LongSet> getAllStructuresAt(final int x, final int y, final int z) {
+            return this.world.chunk(x >> 4, z >> 4).getAllReferences();
+        }
+
+        @Override
         public List<StructureStart> startsForStructure(final int sectionX, final int sectionZ, final Predicate<Structure> matcher) {
             Map<Structure, LongSet> allReferences = this.world.chunk(sectionX, sectionZ).getAllReferences();
             ImmutableList.Builder<StructureStart> result = ImmutableList.builder();

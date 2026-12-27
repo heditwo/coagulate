@@ -70,6 +70,9 @@ public final class Extract {
         componentsAndParticles(out.resolve("components_particles.json"));
         recipes(out.resolve("recipes.json"), data);
         soundSets(out.resolve("sound_sets.json"));
+        commandOrder(out.resolve("commands_order.json"));
+        registryNbt(out.resolve("registry_nbt.json"));
+        enums(out.resolve("enums.json"));
     }
 
     private void componentsAndParticles(Path path) throws Exception {
@@ -124,6 +127,28 @@ public final class Extract {
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})
+    /** The MinMaxBounds of an integer rule (IntegerArgument.bounds): only the limits that are set. */
+    private static void writeIntegerBounds(JsonWriter w, net.minecraft.world.level.gamerules.GameRule<?> rule) throws IOException {
+        try {
+            Field argument = net.minecraft.world.level.gamerules.GameRule.class.getDeclaredField("argument");
+            argument.setAccessible(true);
+            if (!(argument.get(rule) instanceof net.minecraft.commands.arguments.IntegerArgument integer)) {
+                return;
+            }
+            Field boundsField = net.minecraft.commands.arguments.IntegerArgument.class.getDeclaredField("bounds");
+            boundsField.setAccessible(true);
+            net.minecraft.advancements.predicates.MinMaxBounds.Bounds<?> bounds = (net.minecraft.advancements.predicates.MinMaxBounds.Bounds<?>) boundsField.get(integer);
+            if (bounds.min().isPresent()) {
+                w.name("min").value((Integer) bounds.min().get());
+            }
+            if (bounds.max().isPresent()) {
+                w.name("max").value((Integer) bounds.max().get());
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     private void gameRules(Path path) throws IOException {
         try (JsonWriter w = new JsonWriter(new FileWriter(path.toFile()))) {
             w.beginArray();
@@ -137,6 +162,7 @@ public final class Extract {
                 w.name("default").value(rule.serialize(rule.defaultValue()));
                 w.name("default_command_result").value(rule.getCommandResult(rule.defaultValue()));
                 w.name("vanilla_enabled").value(rule.requiredFeatures().isSubsetOf(net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS));
+                writeIntegerBounds(w, rule);
                 w.endObject();
             }
             w.endArray();
@@ -281,6 +307,16 @@ public final class Extract {
                 w.beginObject();
                 w.name("collision").value(shape(s.getCollisionShape(LEVEL, ORIGIN)));
                 w.name("path_type_raw").value(rawPathType(s));
+                w.name("pathfindable").beginArray();
+                for (net.minecraft.world.level.pathfinder.PathComputationType t : net.minecraft.world.level.pathfinder.PathComputationType.values()) {
+                    w.value(s.isPathfindable(t));
+                }
+                w.endArray();
+                w.name("heightmap_opaque").beginArray();
+                for (net.minecraft.world.level.levelgen.Heightmap.Types t : net.minecraft.world.level.levelgen.Heightmap.Types.values()) {
+                    w.value(t.isOpaque().test(s));
+                }
+                w.endArray();
                 w.name("outline").value(shape(s.getShape(LEVEL, ORIGIN)));
                 w.name("interaction").value(shape(s.getInteractionShape(LEVEL, ORIGIN)));
                 w.name("occlusion").value(shape(s.getOcclusionShape()));
@@ -674,6 +710,133 @@ public final class Extract {
             }
         }
         return out;
+    }
+
+    /** Vanilla enums that the reports do not list, in ordinal order. */
+    private void enums(Path path) throws Exception {
+        try (JsonWriter w = new JsonWriter(new FileWriter(path.toFile()))) {
+            w.beginObject();
+            w.name("path_computation_types").beginArray();
+            for (net.minecraft.world.level.pathfinder.PathComputationType t : net.minecraft.world.level.pathfinder.PathComputationType.values()) {
+                w.value(t.name());
+            }
+            w.endArray();
+            w.name("mob_categories").beginArray();
+            for (net.minecraft.world.entity.MobCategory c : net.minecraft.world.entity.MobCategory.values()) {
+                w.beginObject();
+                w.name("name").value(c.getName());
+                w.name("max_per_chunk").value(c.getMaxInstancesPerChunk());
+                w.name("friendly").value(c.isFriendly());
+                w.name("persistent").value(c.isPersistent());
+                w.name("despawn_distance").value(c.getDespawnDistance());
+                w.name("no_despawn_distance").value(c.getNoDespawnDistance());
+                w.endObject();
+            }
+            w.endArray();
+            w.name("heightmap_types").beginArray();
+            Field heightmapId = net.minecraft.world.level.levelgen.Heightmap.Types.class.getDeclaredField("id");
+            heightmapId.setAccessible(true);
+            for (net.minecraft.world.level.levelgen.Heightmap.Types t : net.minecraft.world.level.levelgen.Heightmap.Types.values()) {
+                w.beginObject();
+                w.name("name").value(t.getSerializationKey());
+                w.name("id").value((Integer) heightmapId.get(t));
+                w.name("send_to_client").value(t.sendToClient());
+                w.name("keep_after_worldgen").value(t.keepAfterWorldgen());
+                w.endObject();
+            }
+            w.endArray();
+            w.name("sound_sources").beginArray();
+            for (net.minecraft.sounds.SoundSource t : net.minecraft.sounds.SoundSource.values()) {
+                w.value(t.getName());
+            }
+            w.endArray();
+            w.name("path_types").beginArray();
+            Field pathTypeId = net.minecraft.world.level.pathfinder.PathType.class.getDeclaredField("id");
+            pathTypeId.setAccessible(true);
+            for (net.minecraft.world.level.pathfinder.PathType t : net.minecraft.world.level.pathfinder.PathType.values()) {
+                w.beginObject();
+                w.name("name").value(t.name());
+                w.name("id").value((Integer) pathTypeId.get(t));
+                w.name("malus").value(t.getMalus());
+                w.endObject();
+            }
+            w.endArray();
+            w.endObject();
+        }
+    }
+
+    /** The Registry Data contents as vanilla sends them to a client without known packs:
+     *  RegistrySynchronization.packRegistries with the registry ops of the server, each entry as
+     *  network NBT (tag type and payload) in hex. */
+    private void registryNbt(Path path) throws Exception {
+        prepareWorldLookup();
+        // The values hold holders of worldLookup, so the ops must come from it; dynamicAccess gives
+        // the entries in network (sorted) order.
+        net.minecraft.resources.RegistryOps<net.minecraft.nbt.Tag> ops = worldLookup.createSerializationContext(net.minecraft.nbt.NbtOps.INSTANCE);
+        Map<String, List<String[]>> out = new java.util.TreeMap<>();
+        net.minecraft.core.RegistrySynchronization.packRegistries(ops, dynamicAccess, java.util.Set.of(), (key, entries) -> {
+            List<String[]> list = new ArrayList<>();
+            for (net.minecraft.core.RegistrySynchronization.PackedRegistryEntry e : entries) {
+                io.netty.buffer.ByteBuf buf = io.netty.buffer.Unpooled.buffer();
+                net.minecraft.network.codec.ByteBufCodecs.TAG.encode(buf, e.data().orElseThrow());
+                byte[] bytes = new byte[buf.readableBytes()];
+                buf.readBytes(bytes);
+                list.add(new String[] {e.id().toString(), java.util.HexFormat.of().formatHex(bytes)});
+            }
+            out.put(key.identifier().toString(), list);
+        });
+        try (JsonWriter w = new JsonWriter(new FileWriter(path.toFile()))) {
+            w.beginObject();
+            for (Map.Entry<String, List<String[]>> e : out.entrySet()) {
+                w.name(e.getKey()).beginArray();
+                for (String[] entry : e.getValue()) {
+                    w.beginArray().value(entry[0]).value(entry[1]).endArray();
+                }
+                w.endArray();
+            }
+            w.endObject();
+        }
+    }
+
+    /** The child order of every node of the dedicated server's command suggestion tree, from which
+     *  vanilla builds the Commands packet (SuggestionBox.toPacket walks getChildren in this order). */
+    private void commandOrder(Path path) throws Exception {
+        net.minecraft.commands.Commands commands = net.minecraft.commands.Commands.createVanilla(
+            net.minecraft.commands.Commands.CommandSelection.DEDICATED,
+            net.minecraft.commands.CommandBuildContext.simple(net.minecraft.world.flag.FeatureFlags.DEFAULT_FLAGS));
+        Field f = net.minecraft.commands.CommandBox.class.getDeclaredField("dispatcher");
+        f.setAccessible(true);
+        com.mojang.brigadier.CommandDispatcher<?> dispatcher = (com.mojang.brigadier.CommandDispatcher<?>) f.get(commands.suggestionBox());
+        try (JsonWriter w = new JsonWriter(new FileWriter(path.toFile()))) {
+            w.beginArray();
+            java.util.ArrayDeque<Object[]> queue = new java.util.ArrayDeque<>();
+            java.util.Set<com.mojang.brigadier.tree.CommandNode<?>> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            queue.add(new Object[] {dispatcher.getRoot(), List.<String>of()});
+            while (!queue.isEmpty()) {
+                Object[] item = queue.poll();
+                com.mojang.brigadier.tree.CommandNode<?> node = (com.mojang.brigadier.tree.CommandNode<?>) item[0];
+                @SuppressWarnings("unchecked") List<String> nodePath = (List<String>) item[1];
+                if (!seen.add(node)) {
+                    continue;
+                }
+                w.beginObject();
+                w.name("path").beginArray();
+                for (String part : nodePath) {
+                    w.value(part);
+                }
+                w.endArray();
+                w.name("children").beginArray();
+                for (com.mojang.brigadier.tree.CommandNode<?> child : node.getChildren()) {
+                    w.value(child.getName());
+                    List<String> childPath = new ArrayList<>(nodePath);
+                    childPath.add(child.getName());
+                    queue.add(new Object[] {child, childPath});
+                }
+                w.endArray();
+                w.endObject();
+            }
+            w.endArray();
+        }
     }
 
     private static java.lang.reflect.Method pathTypeFromState;

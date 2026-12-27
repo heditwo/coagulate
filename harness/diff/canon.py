@@ -9,17 +9,21 @@ trace pairs for each rule: one that differs only in the ignored field (must comp
 one that differs in a kept field (must compare different).
 """
 
+import bisect
 import datetime
 import hashlib
 import json
 import os
 import re
+import struct
 import sys
 import uuid as uuidlib
 from dataclasses import dataclass, field
 
 
 from harness.joinkit import commands
+from harness.diff import plan
+from harness.diff import snbt
 from harness.joinkit import decoders
 from harness.joinkit.wire import DecodeError, Reader, Unsupported, offline_uuid
 
@@ -101,6 +105,34 @@ RULES = {
                         "run errors and expectations are never masked. Normal world generation needs this: features "
                         "across chunk borders, fluid ticks and light depend on vanilla's chunk task order.",
     "rcon_timing": "RCON 'tick query': the measured times are left out.",
+    "weather_timers": "Saved data/minecraft/weather.dat: rain_time and thunder_time are drawn at random when the "
+                      "weather changes (vanilla-vs-vanilla run: different in every scenario) and are left out. raining, "
+                      "thundering and clear_weather_time are kept.",
+    "world_clock_ticks": "Saved data/minecraft/world_clocks.dat: total_ticks of each clock counts the ticks since "
+                         "the start of the world, so it depends on how long the run took, like level.dat Time; it is "
+                         "left out. The other clock fields are kept.",
+    "level_dat_old": "Saved level.dat_old is the level.dat of the save before the last one, so its content depends on "
+                     "when the earlier saves happened (vanilla-vs-vanilla run: a different spawn height). Only its "
+                     "presence is compared; level.dat itself is compared.",
+    "unordered_chunk_tickets": "Saved chunk_tickets.dat of each dimension: vanilla writes the tickets in hash order "
+                               "(vanilla-vs-vanilla run: same 64 tickets, different order); the list is compared as a "
+                               "multiset. Every ticket and its fields are kept.",
+    "unordered_stat_types": "Saved players/stats/<uuid>.json: vanilla groups the statistics by type in a map keyed by "
+                            "objects with identity hash codes, so the order of the type keys inside 'stats' changes "
+                            "between runs; those keys are compared as a sorted list. The order and the values inside "
+                            "each type are kept.",
+    "real_client_cadence": "Traces of the unmodified vanilla client only (canonicalize real_client=True): the client "
+                           "sends Client Tick End every client frame tick and repeats its position on its own "
+                           "20-tick cadence, so their counts per step follow the client's frame timing. Client "
+                           "Tick End is left out; the four Move Player packets are compared as the sequence of "
+                           "player states (position, rotation, flags) that they change, each change once. Every "
+                           "change and all server-bound packets of other types are kept. Bot traces are unchanged.",
+    "unordered_rcon_attributes": "RCON 'data get entity <target> attributes' (and the attributes list of a whole "
+                                 "'data get entity <target>'), also after 'execute ... run': the attributes are a map "
+                                 "whose print order changes between vanilla runs; the attribute compounds are sorted by "
+                                 "their exact text. Only a list in vanilla's exact form (', ' between elements) of valid "
+                                 "attribute compounds (id, optional base and modifiers) with distinct ids is sorted. "
+                                 "Values are kept, and the modifiers of one attribute keep their order.",
     "game_time_base": "RCON 'The game time is N tick(s)': N is made relative to the first game time query of "
                       "the scenario.",
 }
@@ -113,9 +145,131 @@ DISABLED: set = set()
 SCENARIO_DISABLED: set = set()
 
 
+# Rules on hold: written and self-tested, but not applied until a vanilla-vs-vanilla run proves them.
+# prove_rules.py turns each one on (PROOF_ENABLED) and counts the baseline differences that it removes.
+HELD = {"unordered_game_rule_values", "respawn_head_yaw", "unordered_rcon_attributes", "real_client_cadence",
+        "unordered_stat_types", "weather_timers", "world_clock_ticks", "level_dat_old", "unordered_chunk_tickets"}
+PROOF_ENABLED: set = set()
+
+
 def on(rule: str) -> bool:
     # A rule that is not in RULES was removed (not proven by vanilla-vs-vanilla runs): the field is compared.
+    if rule in HELD and rule not in PROOF_ENABLED:
+        return False
     return rule in RULES and rule not in DISABLED and rule not in SCENARIO_DISABLED
+
+
+ENTITY_DATA = " has the following entity data: "
+_ATTRIBUTES_PATH = re.compile(r"^data get entity \S+ attributes$")
+_WHOLE_ENTITY = re.compile(r"^data get entity \S+$")
+_ATTRIBUTE_KEYS = {"id", "base", "modifiers"}
+_MODIFIER_KEYS = {"id", "amount", "operation"}
+_DOUBLE = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?d")
+_OPERATIONS = {'"add_value"', '"add_multiplied_base"', '"add_multiplied_total"'}
+
+
+def _data_command(command: str) -> str:
+    """The data command that an RCON command runs: the command itself, or the part after the last 'run'
+    of an execute chain in which every part before it is an execute part. Otherwise ''."""
+    parts = command.strip().split(" run ")
+    if len(parts) > 1 and not all(part.startswith("execute ") for part in parts[:-1]):
+        return ""
+    return parts[-1].strip()
+
+
+def _quoted(value) -> bool:
+    return isinstance(value, str) and len(value) >= 2 and value.startswith('"') and value.endswith('"')
+
+
+def _valid_modifier(value) -> bool:
+    return isinstance(value, dict) and set(value) == _MODIFIER_KEYS and _quoted(value["id"]) \
+        and isinstance(value["amount"], str) and bool(_DOUBLE.fullmatch(value["amount"])) \
+        and value["operation"] in _OPERATIONS
+
+
+def _split_top(body: str) -> list | None:
+    """The elements of a list or compound body at depth 0, with their exact text; None if the brackets or
+    quotes do not balance."""
+    items, depth, quote, start, index = [], 0, "", 0, 0
+    while index < len(body):
+        char = body[index]
+        if quote:
+            if char == "\\":
+                index += 1
+            elif char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char in "[{":
+            depth += 1
+        elif char in "]}":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif char == "," and depth == 0:
+            items.append(body[start:index].strip())
+            start = index + 1
+        index += 1
+    if quote or depth:
+        return None
+    if body.strip():
+        items.append(body[start:].strip())
+    return items
+
+
+def _attribute_id(text: str) -> str | None:
+    """The id of one printed attribute compound, or None when it is not exactly one: an id string, an
+    optional base and an optional modifiers list, nothing else."""
+    try:
+        value = snbt.parse(text)
+    except snbt.SnbtError:
+        return None
+    if not isinstance(value, dict) or not set(value) <= _ATTRIBUTE_KEYS or not _quoted(value.get("id")):
+        return None
+    if "base" in value and not (isinstance(value["base"], str) and _DOUBLE.fullmatch(value["base"])):
+        return None
+    modifiers = value.get("modifiers", [])
+    if not isinstance(modifiers, list) or not all(_valid_modifier(m) for m in modifiers):
+        return None
+    return value["id"]
+
+
+def _sorted_attributes(text: str) -> str:
+    """Sorts the attribute compounds of a printed attribute list. The modifiers inside one attribute keep
+    their order: no vanilla run has shown that it changes."""
+    if not (text.startswith("[") and text.endswith("]")):
+        return text
+    items = _split_top(text[1:-1])
+    if items is None or "[" + ", ".join(items) + "]" != text:
+        return text
+    ids = [_attribute_id(item) for item in items]
+    if None in ids or len(set(ids)) != len(ids):
+        return text
+    return "[" + ", ".join(sorted(items)) + "]"
+
+
+def _with_attributes(compound: str) -> str:
+    if not (compound.startswith("{") and compound.endswith("}")):
+        return compound
+    entries = _split_top(compound[1:-1])
+    if entries is None or "{" + ", ".join(entries) + "}" != compound:
+        return compound
+    prefix = "attributes: "
+    return "{" + ", ".join(prefix + _sorted_attributes(e[len(prefix):]) if e.startswith(prefix) else e
+                           for e in entries) + "}"
+
+
+def rcon_entity_data(command: str, output: str) -> str:
+    """Applies unordered_rcon_attributes to the reply of one RCON data get entity command."""
+    if not on("unordered_rcon_attributes") or ENTITY_DATA not in output:
+        return output
+    head, _, data = output.partition(ENTITY_DATA)
+    command = _data_command(command)
+    if _ATTRIBUTES_PATH.match(command):
+        return head + ENTITY_DATA + _sorted_attributes(data)
+    if _WHOLE_ENTITY.match(command):
+        return head + ENTITY_DATA + _with_attributes(data)
+    return output
 
 
 PERIODIC = {"set_time"}
@@ -406,6 +560,8 @@ class Context:
         self.center = (0, 0)
         self.items: set = set()
         self.step = 0
+        self.real_client = False
+        self.player_state: tuple = (None, None, None)
         self.chat_times: list = []
         self.chat_tokens: dict = {}
         self.problems: list = []        # trace checks found while a packet is canonicalised
@@ -648,7 +804,40 @@ def chunk_parts(body: bytes, world) -> dict:
             "light": digest(light)}
 
 
+_MOVE_PLAYER = {"move_player_pos": ">dddB", "move_player_pos_rot": ">dddffB", "move_player_rot": ">ffB",
+                "move_player_status_only": ">B"}
+
+
+def _player_state(ctx: Context, name: str, body: bytes, problems: list, seq: int):
+    """real_client_cadence: the new player state after one Move Player packet, or None when it repeats the
+    state that the client already sent."""
+    layout = _MOVE_PLAYER[name]
+    payload = body[1:]
+    if len(payload) != struct.calcsize(layout):
+        problems.append(f"seq {seq}: {name} has {len(payload)} bytes, need {struct.calcsize(layout)}")
+        return {"hex": payload.hex()}
+    # Exact bytes, so that for example +0.0 and -0.0 are different states.
+    position, rotation, flags = ctx.player_state
+    if name in ("move_player_pos", "move_player_pos_rot"):
+        position = payload[:24].hex()
+    if name == "move_player_pos_rot":
+        rotation = payload[24:32].hex()
+    if name == "move_player_rot":
+        rotation = payload[:8].hex()
+    flags = payload[-1:].hex()
+    state = (position, rotation, flags)
+    if state == ctx.player_state:
+        return None
+    ctx.player_state = state
+    return {"position": position, "rotation": rotation, "flags": flags}
+
+
 def canonical_c2s(ctx: Context, state: str, name: str, body: bytes, problems: list, seq: int):
+    if ctx.real_client and state == "play" and on("real_client_cadence"):
+        if name == "client_tick_end" and len(body) == 1:
+            return None
+        if name in _MOVE_PLAYER:
+            return _player_state(ctx, name, body, problems, seq)
     r = Reader(body)
     r.varint()
     if name == "keep_alive":
@@ -706,9 +895,49 @@ def step_of(time_value: float, starts: list) -> int:
     return index
 
 
-def canonicalize(path_or_records, players, starts: list | None = None, commands: list | None = None) -> Canonical:
+_BARRIER_MARKERS = {"s2c": "pong_response", "c2s": "ping_request"}
+
+
+def barrier_markers(records: list, step_count: int) -> dict:
+    """For each direction, the (record index, step) of the step barrier's Ping Request (c2s) and Pong
+    Response (s2c) in this trace. Everything that one side sent before its marker of step k was sent in step
+    k or earlier, and everything after it in step k + 1 or later, whatever the clocks say."""
+    out = {"s2c": [], "c2s": []}
+    for index, record in enumerate(records):
+        if record.get("type") != "frame" or record.get("state") != "play" or "hex" not in record:
+            continue
+        if _BARRIER_MARKERS.get(record["dir"]) != record["name"]:
+            continue
+        body = bytes.fromhex(record["hex"])
+        r = Reader(body)
+        try:
+            r.varint()
+            value = r.long()
+        except DecodeError:
+            continue
+        step = value - plan.BARRIER_PING
+        if 0 <= step < step_count:
+            out[record["dir"]].append((index, step))
+    return out
+
+
+def bounded_step(step: int, index: int, markers: list) -> int:
+    """The time-based step of a frame, kept between the barrier markers around it."""
+    positions = [position for position, _ in markers]
+    at = bisect.bisect_left(positions, index)
+    if at > 0 and positions[at - 1] < index:
+        step = max(step, markers[at - 1][1] + 1)
+    if at < len(markers):
+        step = min(step, markers[at][1])
+    return step
+
+
+def canonicalize(path_or_records, players, starts: list | None = None, commands: list | None = None,
+                 real_client: bool = False) -> Canonical:
     """Canonical events of one trace. starts: step start times; events are tagged with the step.
-    commands: the RCON command of each step (None for other steps), for the playsound pitch."""
+    commands: the RCON command of each step (None for other steps), for the playsound pitch.
+    real_client: the trace comes from the unmodified vanilla client (for real_client_cadence); the caller
+    must know this from the run (scenario and driver records), not guess it from the trace."""
     records = path_or_records
     if isinstance(path_or_records, str):
         with open(path_or_records) as handle:
@@ -716,11 +945,15 @@ def canonicalize(path_or_records, players, starts: list | None = None, commands:
     header = next((r for r in records if r.get("type") == "header"), {"started": "1970-01-01T00:00:00+00:00"})
     ctx = Context(players)
     ctx.command_sounds = command_sounds(commands)
+    ctx.real_client = real_client
     out = Canonical()
-    for record in records:
+    markers = barrier_markers(records, len(starts)) if starts else {"s2c": [], "c2s": []}
+    for position, record in enumerate(records):
         if record.get("type") != "frame":
             continue
         step = step_of(frame_time(header, record), starts) if starts else 0
+        if starts and record.get("dir") in markers:
+            step = bounded_step(step, position, markers[record["dir"]])
         if "hex" not in record:
             out.problems.append(f"seq {record['seq']}: proxy could not decode the frame: {record.get('error')}")
             continue

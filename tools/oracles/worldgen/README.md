@@ -87,6 +87,126 @@ The exit code is 0 when all compared chunks are equal.
 - The carving step gives `null` as `carverBiomeRegion`. Vanilla gives the `WorldGenRegion` and keeps the carver biome of each source chunk in that chunk. The value comes from the same position and the same biome source, so the result is the same.
 - Blending with old chunks is not used (`Blender.empty()`), because a new world has no old chunks.
 
+## Feature oracle
+
+`FeatureOracle.java` runs the vanilla `FEATURES` step on the chunks of `ChunkOracle.World` and writes the chunks after decoration.
+
+```sh
+x570-run bash -c 'export PATH=$(dirname $(mise which java)):$PATH; ORACLE_MAIN=FeatureOracle tools/oracles/worldgen/run.sh MODE DIMENSION SEED CX CZ [CX CZ ...] [nostructures]'
+```
+
+The output file is `~/.cache/coagulate/worldgen-vectors/feature-MODE-DIMENSION-SEED[-nostructures].txt`. Another agent can start `x570-run` at the same time and copy its older cache back over your new file. Copy the file to a private name on the x570 in the same command, and get it with `rsync`.
+
+### How the oracle decorates a chunk
+
+1. It makes the 3 × 3 chunks around the chunk to `TERRAIN` (as in `ChunkOracle`, with carvers), and primes the heightmaps as `ChunkStatusTasks.buildTerrain` does.
+2. It decorates the chunk on `OracleRegion`, a `WorldGenLevel` that does the same as `WorldGenRegion` for the `FEATURES` step: chunks at distance 1 are the terrain chunks, writes are limited to distance 1, the region random is `worldgen_region_random` at the chunk origin.
+3. Chunks at distance 2 to 8 are empty chunks at `STRUCTURE_STARTS`. Vanilla can see other states at that distance, because it depends on the timing of the chunk system.
+4. The light engine has no lit chunk, as before `INITIALIZE_LIGHT`: block light is 0, sky light is 15 where the dimension has sky light.
+5. Without `nostructures`, `ChunkGenerator.applyBiomeDecoration` runs as in vanilla, with structure pieces. With `nostructures`, no chunk has structure starts, as in a world with `generate-structures=false`.
+6. Entities that features add (end crystals) are not written.
+
+### Modes
+
+- `single`: decorates only the target chunk and writes the 3 × 3 chunks around it (features write into the neighbours).
+- `full`: decorates the 3 × 3 chunks around the target, x outer, z inner (from `-1,-1` to `1,1`), each on its own region, and writes the target chunk.
+- `counts`: as `single`, and before the chunks it writes one line for each placed feature: `feature STEP INDEX ID POSITIONS SETS PLACED`, and `structure STEP INDEX ID STARTS SETS` for each structure with pieces. `POSITIONS` is the number of positions that reach the feature after the placement modifiers. `SETS` is the number of `setBlock` calls in the write area.
+- `survey`: only the `feature` and `structure` lines with at least one position. Use it to find chunks that have a feature.
+- `terrain`: no decoration; writes the 3 × 3 terrain chunks.
+- `trig`: no world; writes `Math.sin`, `Math.cos` and `Math.pow` values (raw bits) to `feature-trig.txt`.
+
+### Output format
+
+After the `meta MODE DIMENSION SEED MIN_Y HEIGHT structures|nostructures` line, each target starts with `target CX CZ`. Each chunk has these records:
+
+- `blocks CX CZ TOKENS...`: as in `ChunkOracle`.
+- `heightmap CX CZ TYPE TOKENS...`: the first available y of each column (z outer, x inner), for each primed heightmap.
+- `post CX CZ N X,Y,Z ...`: the post-processing positions, section by section, in list order (with the duplicates that vanilla keeps).
+- `ticks CX CZ N X,Y,Z,BLOCK,PRIORITY ...` and `fluidticks CX CZ N X,Y,Z,FLUID,PRIORITY ...`: the scheduled ticks in schedule order.
+- `blockentities CX CZ N X,Y,Z ...`: the block entity positions, sorted by y, z, x.
+## Spawn chunk oracle
+
+`SpawnChunkOracle.java` gives the ground truth for the `SPAWN` chunk status (`NoiseBasedChunkGenerator.spawnOriginalMobs`, `NaturalSpawner.spawnMobsForChunkGeneration`). It uses the feature oracle to make the 3 × 3 chunks around each target to `FEATURES` (without structures: some structure blocks need registries that the oracle does not bind). Then it lights them as the chunk map does before `SPAWN`: `initializeLight` for the 3 × 3 chunks in one batch, then `lightChunk` for the target. Then it runs the vanilla spawn step on the target.
+
+### Use
+
+```sh
+ORACLE_MAIN=SpawnChunkOracle tools/oracles/worldgen/run.sh chunks DIMENSION SEED CX CZ [CX CZ ...] [sparse]
+ORACLE_MAIN=SpawnChunkOracle tools/oracles/worldgen/run.sh blocks
+ORACLE_MAIN=SpawnChunkOracle tools/oracles/worldgen/run.sh find DIMENSION SEED RADIUS STEP PER_BIOME
+```
+
+- `chunks` writes `spawn-chunks-DIMENSION-SEED.txt`. With `sparse`, a target where the step tried no place is written only for one target in ten.
+- `blocks` writes `spawn-blocks.txt`: the block predicates of the step for every block state.
+- `find` writes `spawn-find-DIMENSION-SEED.txt`: for each biome, chunks whose top corner block is in the biome. Use it to choose targets for `chunks`.
+
+### Output format
+
+Mode `chunks`: the first line is `meta spawn DIMENSION SEED MIN_Y HEIGHT`. Then for each target:
+
+- `target CX CZ`
+- `area X0 Z0 TOKENS...`: the blocks of the 18 × 18 columns from `X0, Z0` (the target and the ring of blocks around it), after `FEATURES`. The order is Y (from `MIN_Y`, outermost), then Z, then X. Run-length tokens as in the chunk oracle.
+- `heightmap CX CZ TYPE TOKENS...`: the heightmaps of the target, first free y of each column (Z outer, X inner).
+- `light X Y Z VALUE`: each raw brightness (no sky darkening) that the step read, once, in the order of the first read.
+- `spawn TYPE X Y Z YAW`: each mob that the step added, in order. X, Y and Z are the raw bits of the doubles, YAW the raw bits of the float.
+- `passenger TYPE X Y Z YAW`: a passenger that `finalizeSpawn` added (for example the strider on a strider).
+
+Mode `blocks`: one line `state ID BITS BLOCK` per block state. Bit 0 is `isPathfindable(LAND)`. Then, for each probe type (pig, ocelot, polar bear, strider, fox), one bit for `isValidSpawn` and one bit for `NaturalSpawner.isValidEmptySpawnBlock`.
+
+## Biome weather oracle
+
+`BiomeWeatherOracle.java` writes `biome-weather.txt`: `Biome.coldEnoughToSnow` and `Biome.getPrecipitationAt` for every biome of the vanilla data pack at fixed positions (low and high y, the sea level + 17 boundary, negative and far coordinates, many columns for the frozen temperature modifier) and the sea levels 63 and 32. One line per value: `weather BIOME X Y Z SEA_LEVEL COLD PRECIPITATION` (COLD 0 or 1; PRECIPITATION 0 none, 1 rain, 2 snow). `Biome.getTemperature` caches by position only, one cache per thread, so each sea level runs on its own thread.
+
+```sh
+ORACLE_MAIN=BiomeWeatherOracle tools/oracles/worldgen/run.sh
+```
+
+## Locate oracle
+
+`locate_oracle.py SEED OUTPUT QUERY...` starts a private vanilla server (the official jar from `~/.cache/coagulate/jars/26.4.1/server.jar`, `-Xmx1G`, default `server.properties` with the seed and `online-mode=false`) in a new temporary folder under `~/.cache/coagulate/scratch/worldgen-locate/` (unique per run), runs `execute in minecraft:overworld positioned X Y Z run locate KIND TARGET` for each query (`"biome|structure X Y Z TARGET"`, TARGET an id or `#tag`), stops and reaps the server (it kills it when it does not stop), then deletes the temporary folder. SEED must be a signed 64-bit integer and queries are validated before any file or process work. Run it on the x570 only. Tests: `python3 -m unittest discover -s tools/oracles/worldgen` from the repository root (mocked process and folder; no server runs). Output (`locate-SEED.txt`): `meta locate SEED`, then one line per query: `KIND X Y Z TARGET found FOUND_ID FX FY FZ` or `KIND X Y Z TARGET none` (FY is `~` for structures, as the command prints it).
+
+
+The tests (`pkg/worldgen/locate_tests.blood`) expect `locate-12345.txt` and `locate-42.txt` with exactly the 20 queries of `LOCATE_QUERIES` in that file, each answered once; pass that list as the QUERY arguments.
+
+## Saved-chunk locate oracle
+
+`locate_saved_oracle.py SEED CX CZ OUTPUT EVIDENCE QUERY...` gives vanilla's `/locate structure` answer when a saved chunk has no structure starts. It starts a private server as `locate_oracle.py` does, loads chunk CX CZ to FULL (`forceload add`, then `forceload remove`, `save-all flush`, stop), empties `structures.starts` of that chunk in its region file with `region_nbt.py` (`References` and `status` stay), starts the server again and runs the queries. Run it on the x570 only. Outputs, kept in `~/.cache/coagulate/worldgen-vectors/`:
+
+- `locate-saved-SEED.txt`: `meta locate-saved SEED CX CZ STATUS`, then the answers in the locate capture form.
+- `locate-saved-SEED-evidence.txt`: the chunk status and `structures` compound read back from the region file after the edit, the removed start ids, and the raw `/locate` reply lines of the server log.
+
+```sh
+python3 tools/oracles/worldgen/locate_saved_oracle.py 12345 10 55 locate-saved-12345.txt locate-saved-12345-evidence.txt 'structure 0 64 0 #minecraft:village' 'structure 0 64 0 minecraft:village_plains'
+```
+
+`region_nbt.py` reads and writes NBT (all tag types, Java modified UTF-8) and region file chunks; `test_region_nbt.py` has its unit tests (`python3 -m unittest test_region_nbt` in this folder).
+
+## HotSpot libm stubs (stub_gen.py)
+
+`stub_gen.py` translates the HotSpot x86-64 `dsin`, `dcos` and `dpow` stubs (Intel LIBM, GPL-2.0-only, as Coagulate) into Blood, block by block, on the machine model of `pkg/worldgen/mth_stub.blood`. Its inputs are pinned to OpenJDK commit 6c48f4ed707bf0b15f9b6098de30db8aae6fa40f (tag jdk-25+36). It downloads each source from `https://raw.githubusercontent.com/openjdk/jdk/6c48f4ed707bf0b15f9b6098de30db8aae6fa40f/src/hotspot/cpu/x86/<file>` into `~/.cache/coagulate/openjdk/6c48f4ed707bf0b15f9b6098de30db8aae6fa40f/` and checks its SHA-256 before it keeps or uses it; any other content stops the generator:
+
+| File (src/hotspot/cpu/x86/) | SHA-256 |
+|---|---|
+| `stubGenerator_x86_64_sin.cpp` | 4bae3349eb354d8b3c756cd49b241e6a27c6e314ccea1df2f9252c5f5c06c5bf |
+| `stubGenerator_x86_64_cos.cpp` | 2fc27bea204d43110f4287272a3b119a5350ad8c714a6e33711991f1626aa12e |
+| `stubGenerator_x86_64_pow.cpp` | 500a674f0ddc1e51230e206ac39a7872977b662c4a920edef1bdc07e31ae2388 |
+| `stubGenerator_x86_64_constants.cpp` | df72447825c1764105bca086cf941d222d6aca1526b788ef70b1b168665c7ce8 |
+
+The server's JVM (Temurin 25.0.5.1) has the same sin, cos and constants files; its pow file differs only in one copyright line ("Tencent" instead of "THL A29 Limited, a Tencent company").
+
+Output (`pkg/worldgen/`): `mth_stub_sin_N.blood`, `mth_stub_cos_N.blood`, `mth_stub_pow_N.blood` (each stub split into files under 800 lines) and `mth_stub_data.blood` (the constant tables). Each file starts with a `//` comment that names the commit, the source paths and their SHA-256, and then the exact upstream header (copyright and GPL-2.0 notice) of each source it comes from. Regenerate:
+
+```sh
+python3 tools/oracles/worldgen/stub_gen.py pkg/worldgen                      # downloads and verifies
+python3 tools/oracles/worldgen/stub_gen.py pkg/worldgen --source DIR         # sources already in DIR (still verified)
+```
+
+`test_stub_gen.py` has the unit tests (checksums refused, sources verified before they are kept, provenance header).
+
+`pkg/worldgen/mth_log.blood` is a hand port of `dlog` from OpenJDK commit 2a8e3b8e66651cc6ba2f9c53aae32dde41e72a21 (no release tag recorded; the latest change of the file on master when it was fetched on 2026-12-26), `src/hotspot/cpu/x86/stubGenerator_x86_64_log.cpp`, SHA-256 5df7b1b37127fa5ddd4bd01c7da843106e4997fdbd987c84db95cf43d9b6cec7. Its header keeps the upstream notice.
+
+The `rcpps` tables (`mth_stub_rcp_amd.blood`, `mth_stub_rcp_intel.blood`, `RCP_STEPS` in `mth_log.blood`) are Coagulate measurements from `rcpps_table.c` and `rcpps_steps.c`, not OpenJDK code.
+
 ## Machine
 
 Run the oracles on the x570, not on the main machine: `x570-run tools/oracles/worldgen/run.sh ...`. In a `bash -c` command, put Java on the `PATH` first: `export PATH=$(dirname $(mise which java)):$PATH`.

@@ -1,0 +1,349 @@
+// Vanilla's slot sources (net.minecraft.world.item.slot): the slots that `execute if items`,
+// `execute if slots`, `item replace` and `item modify` read and write.
+namespace loot
+
+/// A SlotProvider: an entity, or the block entity at a position.
+@derive(Copy, Eq, Show)
+pub enum SlotOwner {
+    Entity(u64)
+    Block { x: i32, y: i32, z: i32 }
+}
+
+/// One slot that a slot source found. `Contents` is an item inside the container component
+/// (`minecraft:container`, `minecraft:bundle_contents` or `minecraft:charged_projectiles`) of the
+/// stack in its parent slot; `index` is the position in the component's item list.
+@derive(Eq, Show)
+pub enum SlotRef {
+    Entity { id: u64, slot: i32 }
+    Block { x: i32, y: i32, z: i32, slot: i32 }
+    Contents { parent: SlotRef, component: str, index: i32 }
+}
+
+/// A slot and a copy of its stack (SlotCollection.itemCopies with the slots).
+pub struct SlotItem {
+    pub at: SlotRef
+    pub stack: component.Stack
+}
+
+/// The LootContextArg names that RangeSlotSource accepts in `source`.
+@derive(Copy, Eq, Show)
+pub enum SlotTarget {
+    /// LootContextParams.CONTAINER.
+    Container
+    This
+    Attacker
+    DirectAttacker
+    AttackingPlayer
+    TargetEntity
+    InteractingEntity
+    BlockEntity
+}
+
+pub fn SlotTarget.from_name(name: str) -> Option<SlotTarget> {
+    match name {
+        "container" => .Some(.Container),
+        "this" => .Some(.This),
+        "attacker" => .Some(.Attacker),
+        "direct_attacker" => .Some(.DirectAttacker),
+        "attacking_player" => .Some(.AttackingPlayer),
+        "target_entity" => .Some(.TargetEntity),
+        "interacting_entity" => .Some(.InteractingEntity),
+        "block_entity" => .Some(.BlockEntity),
+        _ => .None,
+    }
+}
+
+/// The slot providers of a loot context, by context parameter. Absent parameters are `.None`.
+/// Item commands set `container` (the block entity of `block <pos>`, or one entity of
+/// `entity <targets>`) and `this_entity` (the command source's entity).
+pub struct SlotProviders {
+    pub container: Option<SlotOwner> = .None
+    pub this_entity: Option<SlotOwner> = .None
+    pub attacker: Option<SlotOwner> = .None
+    pub direct_attacker: Option<SlotOwner> = .None
+    pub attacking_player: Option<SlotOwner> = .None
+    pub target_entity: Option<SlotOwner> = .None
+    pub interacting_entity: Option<SlotOwner> = .None
+    pub block_entity: Option<SlotOwner> = .None
+}
+
+pub fn SlotProviders.get(p: SlotProviders, t: SlotTarget) -> Option<SlotOwner> {
+    match t {
+        .Container => p.container,
+        .This => p.this_entity,
+        .Attacker => p.attacker,
+        .DirectAttacker => p.direct_attacker,
+        .AttackingPlayer => p.attacking_player,
+        .TargetEntity => p.target_entity,
+        .InteractingEntity => p.interacting_entity,
+        .BlockEntity => p.block_entity,
+    }
+}
+
+/// The slots of entities and block entities, which the server owns.
+pub trait SlotHost {
+    /// SlotProvider.getSlot(slot).get(): the stack in the slot, or None when the owner has no
+    /// such slot (getSlot returns null), or when the owner is gone.
+    fn slot_get(h: Self, owner: SlotOwner, slot: i32) -> Option<component.Stack>;
+    /// SlotAccess.set: false when the slot refuses the stack (for example an armor slot and an
+    /// item that is not for it).
+    fn slot_set(mut h: Self, owner: SlotOwner, slot: i32, move stack: component.Stack) -> bool;
+    /// Vanilla changes the ItemStack in the slot in place (the container component of the
+    /// stack): store the stack with no checks, no equip sound and no Container.setItem.
+    fn slot_put(mut h: Self, owner: SlotOwner, slot: i32, move stack: component.Stack);
+}
+
+/// Why vanilla refuses a slot source.
+@derive(Eq, Show)
+pub enum SlotSourceError {
+    /// The codec refuses the value (a DataResult error), with the reason.
+    Invalid { message: str }
+    /// ValidationWrapper.validateAndGet with LootContextParamSets.COMMAND_SLOT_SOURCE:
+    /// argument.resource.validation_failed. The message says which part failed.
+    ValidationFailed { message: str }
+}
+
+/// What a write did: SlotSelector.trySelectSlot calls that selected a slot (TrackingSlotSelector),
+/// and the slots that changed (the replace count or CountingModifier.updatedCount).
+@derive(Copy, Eq, Show)
+pub struct SlotChanges {
+    pub selected: i32 = 0
+    pub changed: i32 = 0
+}
+
+/// The container components that slot sources can open (ContainerComponentManipulators).
+pub fn container_component(name: str) -> Option<u32> {
+    let full = with_ns(name)
+    if full == "minecraft:container" { return .Some(vanilla.id.data_component_type.CONTAINER) }
+    if full == "minecraft:bundle_contents" { return .Some(vanilla.id.data_component_type.BUNDLE_CONTENTS) }
+    if full == "minecraft:charged_projectiles" { return .Some(vanilla.id.data_component_type.CHARGED_PROJECTILES) }
+    .None
+}
+
+// ---- Codec and validation ----
+
+/// Decodes a slot source as SlotSourceArgument does: a slot range name, else
+/// SlotSources.DIRECT_CODEC. Then validates it for COMMAND_SLOT_SOURCE, which provides origin,
+/// container and this_entity: a `slot_range` with another `source` fails.
+pub fn check_slot_source(source: nbt.Tag) -> () fails { SlotSourceError } {
+    if source.as_str() is .Some(name) {
+        if slot_range(name.to_owned()).is_some() { return }
+        fail .Invalid { message: "Unknown slot source: $name" }
+    }
+    check_direct(source)?
+    validate_source(source)?
+}
+
+priv fn invalid(message: str) -> SlotSourceError { .Invalid { message: message.clone() } }
+
+/// SlotSources.CODEC: a registry reference or a direct slot source. The slot_source registry
+/// has no entries, so a reference fails.
+priv fn check_holder(t: nbt.Tag) -> () fails { SlotSourceError } {
+    if t.as_str() is .Some(id) { fail invalid("Unknown registry element in minecraft:slot_source: $id") }
+    check_direct(t)?
+}
+
+/// SlotSources.DIRECT_CODEC: a typed slot source, else a list of them (an inline group).
+priv fn check_direct(t: nbt.Tag) -> () fails { SlotSourceError } {
+    if t.as_compound().is_some() { return check_typed(t)? }
+    check_terms(t)?
+}
+
+/// SlotSources.LIST_CODEC: a tag, one element or a list of elements; each element is a
+/// reference or a typed slot source.
+priv fn check_terms(t: nbt.Tag) -> () fails { SlotSourceError } {
+    if t.as_str() is .Some(s) {
+        if s.starts_with("#") { fail invalid("Unknown tag in minecraft:slot_source: $s") }
+        fail invalid("Unknown registry element in minecraft:slot_source: $s")
+    }
+    if t.as_compound().is_some() { return check_typed(t)? }
+    let .Some(list) = t.as_list() else { fail invalid("Not a list: $t") }
+    for x in list {
+        if x.as_str() is .Some(s) { fail invalid("Unknown registry element in minecraft:slot_source: $s") }
+        check_typed(x)?
+    }
+}
+
+priv fn check_typed(t: nbt.Tag) -> () fails { SlotSourceError } {
+    let .Some(c) = t.as_compound() else { fail invalid("Not a map: $t") }
+    let .Some(kind) = c.get_str("type") else { fail invalid("No key type in MapLike") }
+    let full = with_ns(kind.to_owned())
+    if full == "minecraft:empty" { return }
+    if full == "minecraft:group" {
+        let .Some(terms) = c.get("terms") else { fail invalid("No key terms in MapLike") }
+        return check_terms(terms)?
+    }
+    if full == "minecraft:slot_range" {
+        if c.get("source") is .Some(s) {
+            let .Some(name) = s.as_str() else { fail invalid("Not a string: $s") }
+            if SlotTarget.from_name(name.to_owned()).is_none() { fail invalid("Unknown element name: $name") }
+        }
+        let .Some(slots) = c.get("slots") else { fail invalid("No key slots in MapLike") }
+        let .Some(name) = slots.as_str() else { fail invalid("Not a string: $slots") }
+        if slot_range(name.to_owned()).is_none() { fail invalid("Unknown element name: $name") }
+        return
+    }
+    if full != "minecraft:filtered" && full != "minecraft:limit_slots" && full != "minecraft:contents" {
+        fail invalid("Unknown registry key in minecraft:slot_source_type: $full")
+    }
+    let .Some(inner) = c.get("slot_source") else { fail invalid("No key slot_source in MapLike") }
+    check_holder(inner)?
+    if full == "minecraft:filtered" {
+        let .Some(filter) = c.get("item_filter") else { fail invalid("No key item_filter in MapLike") }
+        if filter.as_compound().is_none() { fail invalid("Not a map: $filter") }
+        return
+    }
+    if full == "minecraft:limit_slots" {
+        let .Some(limit) = c.get("limit") else { fail invalid("No key limit in MapLike") }
+        let .Some(n) = limit.as_i64() else { fail invalid("Not a number: $limit") }
+        let value = n.to_i32()
+        if value <= 0 { fail invalid("Value must be positive: $value") }
+        return
+    }
+    let .Some(component) = c.get("component") else { fail invalid("No key component in MapLike") }
+    let .Some(name) = component.as_str() else { fail invalid("Not a string: $component") }
+    let id = with_ns(name.to_owned())
+    if vanilla.Registry.DATA_COMPONENT_TYPE.entry_id(id).is_none() {
+        fail invalid("Unknown registry key in minecraft:data_component_type: $id")
+    }
+    if container_component(id).is_none() { fail invalid("No items in component") }
+}
+
+/// The validation of a decoded slot source: each RangeSlotSource needs its source parameter in
+/// COMMAND_SLOT_SOURCE (LootContextUser.validate).
+priv fn validate_source(t: nbt.Tag) -> () fails { SlotSourceError } {
+    if t.as_list() is .Some(list) {
+        for x in list { validate_source(x)? }
+        return
+    }
+    let .Some(c) = t.as_compound() else { return }
+    let full = with_ns((c.get_str("type") ?? "").to_owned())
+    if full == "minecraft:group" {
+        if c.get("terms") is .Some(terms) { validate_source(terms)? }
+        return
+    }
+    if full == "minecraft:slot_range" {
+        let source = (c.get_str("source") ?? "container").to_owned()
+        if source != "container" && source != "this" {
+            fail .ValidationFailed { message: "Parameter not provided: $source" }
+        }
+        return
+    }
+    if c.get("slot_source") is .Some(inner) { validate_source(inner)? }
+}
+
+// ---- Provide ----
+
+/// The slots of a slot source in vanilla's order (SlotSource.provide, then itemCopies), with a
+/// copy of each stack. The count of the list is SlotCollection.size.
+pub fn provide_slots<H: SlotHost>(sch: component.Schemas, source: nbt.Tag, ctx: Context, host: H) -> Vec<SlotItem> fails { SlotSourceError } {
+    check_slot_source(source)?
+    let c = collect(source, ctx, host)
+    slot_items(sch, c, host)
+}
+
+/// The slot collection of a checked slot source (SlotSource.provide): the slots of each range
+/// are resolved now, as SlotProvider.getSlotsFromRange does.
+priv enum Collected {
+    Empty
+    Slots(Vec<(SlotOwner, i32)>)
+    Concat(Vec<Collected>)
+    Filtered { inner: Collected, filter: nbt.Tag }
+    Limited { inner: Collected, limit: i32 }
+    Contents { inner: Collected, kind: u32, name: str }
+}
+
+priv fn collect<H: SlotHost>(source: nbt.Tag, ctx: Context, host: H) -> Collected {
+    if source.as_str() is .Some(name) {
+        let .Some(range) = slot_range(name.to_owned()) else { return .Empty }
+        return range_slots(ctx.slot_providers.container, range.slots, host)
+    }
+    if source.as_list() is .Some(list) {
+        let terms: Vec<Collected> = []
+        for x in list { terms.push(collect(x, ctx, host)) }
+        return .Concat(terms)
+    }
+    let .Some(c) = source.as_compound() else { return .Empty }
+    let full = with_ns((c.get_str("type") ?? "").to_owned())
+    if full == "minecraft:group" {
+        let .Some(terms) = c.get("terms") else { return .Empty }
+        if terms.as_compound().is_some() { return .Concat([collect(terms, ctx, host)]) }
+        return collect(terms, ctx, host)
+    }
+    if full == "minecraft:slot_range" {
+        let target = SlotTarget.from_name((c.get_str("source") ?? "container").to_owned()) ?? .Container
+        let slots = if slot_range((c.get_str("slots") ?? "").to_owned()) is .Some(r) { r.slots.clone() } else { [] }
+        return range_slots(ctx.slot_providers.get(target), slots, host)
+    }
+    let .Some(inner_tag) = c.get("slot_source") else { return .Empty }
+    let inner = collect(inner_tag, ctx, host)
+    if full == "minecraft:filtered" {
+        let filter = if c.get("item_filter") is .Some(f) { f.to_owned() } else { nbt.Tag.compound(nbt.Compound.new()) }
+        return .Filtered { inner, filter }
+    }
+    if full == "minecraft:limit_slots" {
+        let limit = if c.get("limit") is .Some(l) { (l.as_i64() ?? 0).to_i32() } else { 0 }
+        return .Limited { inner, limit }
+    }
+    if full == "minecraft:contents" {
+        let name = with_ns((c.get_str("component") ?? "").to_owned())
+        let .Some(kind) = container_component(name) else { return .Empty }
+        return .Contents { inner, kind, name }
+    }
+    .Empty
+}
+
+/// SlotProvider.getSlotsFromRange: the slots that the owner has.
+priv fn range_slots<H: SlotHost>(owner: Option<SlotOwner>, slots: [i32], host: H) -> Collected {
+    let .Some(o) = owner else { return .Empty }
+    let found: Vec<(SlotOwner, i32)> = []
+    for s in slots {
+        if host.slot_get(o, s).is_some() { found.push((o, s)) }
+    }
+    .Slots(found)
+}
+
+priv fn owner_ref(owner: SlotOwner, slot: i32) -> SlotRef {
+    match owner {
+        .Entity(id) => .Entity { id, slot },
+        .Block { x, y, z } => .Block { x, y, z, slot },
+    }
+}
+
+/// SlotCollection.itemCopies, with the slot of each copy.
+priv fn slot_items<H: SlotHost>(sch: component.Schemas, c: Collected, host: H) -> Vec<SlotItem> {
+    let out: Vec<SlotItem> = []
+    match c {
+        .Empty => {},
+        .Slots(list) => {
+            for (o, s) in list {
+                out.push(SlotItem { at: owner_ref(o, s), stack: host.slot_get(o, s) ?? component.Stack.empty() })
+            }
+        },
+        .Concat(terms) => {
+            for t in terms {
+                for x in move slot_items(sch, t, host) { out.push(x) }
+            }
+        },
+        .Filtered { inner, filter } => {
+            for x in move slot_items(sch, inner, host) {
+                if item_predicate(sch, filter, x.stack) { out.push(x) }
+            }
+        },
+        .Limited { inner, limit } => {
+            for x in move slot_items(sch, inner, host) {
+                if out.len().to_i64() >= limit.to_i64() { break }
+                out.push(x)
+            }
+        },
+        .Contents { inner, kind, name } => {
+            for parent in move slot_items(sch, inner, host) {
+                let items = component_items(sch, parent.stack, kind)
+                for i in 0..items.len() {
+                    out.push(SlotItem { at: .Contents { parent: parent.at.clone(), component: name.clone(), index: i.to_i32() }, stack: items[i].clone() })
+                }
+            }
+        },
+    }
+    out
+}
