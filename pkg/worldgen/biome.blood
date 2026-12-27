@@ -1,0 +1,475 @@
+/// Biome sources, the climate sampler, the noise biomes of a chunk, and the per-block biomes of 26.4
+/// (`CachedChunkBiomeResolver`, `BiomeManager`).
+namespace worldgen
+
+/// The climate settings of a biome (`Biome.ClimateSettings`).
+pub struct BiomeInfo {
+    pub name: str
+    pub temperature: f32
+    pub frozen: bool
+    pub downfall: f32
+    pub has_precipitation: bool
+}
+
+/// The biomes of a data pack. A biome id is its index in `pack.ids("worldgen/biome")`.
+pub struct BiomeRegistry {
+    pub names: Vec<str>
+    pub info: Vec<BiomeInfo>
+    priv index: Map<str, u32>
+}
+
+pub fn BiomeRegistry.from_pack(pack: DataPack) -> BiomeRegistry fails { DataError } {
+    let names = pack.ids("worldgen/biome")
+    let index: Map<str, u32> = Map.new()
+    let info: Vec<BiomeInfo> = []
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let v = pack.parse("worldgen/biome", name)?
+        let modifier = match json_opt(v, "temperature_modifier") {
+            .Some(m) => json_str(m)?,
+            .None => "none",
+        }
+        info.push(BiomeInfo {
+            name: name.clone(),
+            temperature: json_f32(json_field(v, "temperature")?)?,
+            frozen: modifier == "frozen",
+            downfall: json_f32(json_field(v, "downfall")?)?,
+            has_precipitation: json_field(v, "has_precipitation")?.as_bool() ?? false,
+        })
+        index.insert(name, i.to_u32())
+    }
+    BiomeRegistry { names, info, index }
+}
+
+pub fn BiomeRegistry.id(r: BiomeRegistry, name: str) -> u32 fails { DataError } {
+    let .Some(i) = r.index.lookup(full_id(name)) else { fail DataError { fault: .BadField, detail: "unknown biome $name" } }
+    i
+}
+
+pub fn BiomeRegistry.name(r: BiomeRegistry, id: u32) -> str { r.names.get_cloned(id.to_u64()) ?? "" }
+
+/// `Climate.Sampler` from `NoiseRouter.createClimateSampler`: the six router samplers.
+@derive(Copy, Eq, Show)
+pub struct ClimateSampler {
+    pub temperature: u32
+    pub humidity: u32
+    pub continentalness: u32
+    pub erosion: u32
+    pub depth: u32
+    pub weirdness: u32
+}
+
+/// Compiles the six climate functions of the noise router of `settings`, in the vanilla order.
+pub fn ClimateSampler.from_settings(mut rs: RandomState, pack: DataPack, settings: str) -> ClimateSampler fails { DataError } {
+    let s = pack.parse("worldgen/noise_settings", settings)?
+    let router = json_field(s, "noise_router")?
+    let ids: Vec<u32> = []
+    for field in ["temperature", "vegetation", "continents", "erosion", "depth", "ridges"] {
+        let node = rs.graph.parse(pack, json_field(router, field)?)?
+        ids.push(rs.sampler(node))
+    }
+    ClimateSampler { temperature: ids[0], humidity: ids[1], continentalness: ids[2], erosion: ids[3], depth: ids[4], weirdness: ids[5] }
+}
+
+/// `Climate.Sampler.sample`: point samples at the block corner of the quart.
+@overflow(wrap)
+pub fn ClimateSampler.sample(cs: ClimateSampler, s: Samplers, mut ctx: Ctx, qx: i32, qy: i32, qz: i32) -> TargetPoint {
+    let x = qx << 2
+    let y = qy << 2
+    let z = qz << 2
+    let t = s.value(mut ctx, cs.temperature, x, y, z)
+    let h = s.value(mut ctx, cs.humidity, x, y, z)
+    let c = s.value(mut ctx, cs.continentalness, x, y, z)
+    let e = s.value(mut ctx, cs.erosion, x, y, z)
+    let d = s.value(mut ctx, cs.depth, x, y, z)
+    let w = s.value(mut ctx, cs.weirdness, x, y, z)
+    TargetPoint.of(t, h, c, e, d, w)
+}
+
+@derive(Copy, Eq, Show)
+pub enum BiomeSourceKind {
+    MultiNoise
+    TheEnd
+    Fixed
+    Checkerboard
+}
+
+/// `BiomeSource`. For `TheEnd`, `biomes` is the end, highlands, midlands, small islands and barrens.
+pub struct BiomeSource {
+    pub kind: BiomeSourceKind
+    pub list: ClimateList
+    pub biomes: Vec<u32>
+    pub shift: i32
+}
+
+pub fn BiomeSource.fixed(biome: u32) -> BiomeSource { BiomeSource { kind: .Fixed, list: ClimateList.empty(), biomes: [biome], shift: 0 } }
+
+pub fn BiomeSource.the_end(r: BiomeRegistry) -> BiomeSource fails { DataError } {
+    let biomes: Vec<u32> = [r.id("the_end")?, r.id("end_highlands")?, r.id("end_midlands")?, r.id("small_end_islands")?, r.id("end_barrens")?]
+    BiomeSource { kind: .TheEnd, list: ClimateList.empty(), biomes, shift: 0 }
+}
+
+pub fn BiomeSource.multi_noise(r: BiomeRegistry, entries: Vec<PresetEntry>) -> BiomeSource fails { DataError } {
+    let points: Vec<ParamPoint> = []
+    let values: Vec<u32> = []
+    for e in entries {
+        points.push(ParamPoint { space: e.point.space.clone() })
+        values.push(r.id(e.biome)?)
+    }
+    BiomeSource { kind: .MultiNoise, list: ClimateList.new(move points, move values), biomes: [], shift: 0 }
+}
+
+pub fn BiomeSource.checkerboard(move biomes: Vec<u32>, scale: i32) -> BiomeSource {
+    BiomeSource { kind: .Checkerboard, list: ClimateList.empty(), biomes, shift: scale + 2 }
+}
+
+/// The biome source of a dimension of a world preset, for example `("normal", "minecraft:the_nether")`.
+pub fn BiomeSource.from_world_preset(pack: DataPack, r: BiomeRegistry, preset: str, dimension: str) -> BiomeSource fails { DataError } {
+    let v = pack.parse("worldgen/world_preset", preset)?
+    let generator = json_field(json_field(json_field(v, "dimensions")?, full_id(dimension))?, "generator")?
+    BiomeSource.parse(pack, r, json_field(generator, "biome_source")?)?
+}
+
+/// Reads a `biome_source` object.
+pub fn BiomeSource.parse(pack: DataPack, r: BiomeRegistry, v: std.json.Value) -> BiomeSource fails { DataError } {
+    let kind = full_id(json_str(json_field(v, "type")?)?)
+    if kind == "minecraft:fixed" { return BiomeSource.fixed(r.id(json_str(json_field(v, "biome")?)?)?) }
+    if kind == "minecraft:the_end" { return BiomeSource.the_end(r)? }
+    if kind == "minecraft:checkerboard" {
+        let scale = match json_opt(v, "scale") { .Some(s) => json_i32(s)?, .None => 2 }
+        if scale < 0 || scale > 62 { fail DataError { fault: .BadField, detail: "checkerboard scale $scale" } }
+        let biomes = biome_list(r, json_field(v, "biomes")?)?
+        if biomes.is_empty() { fail DataError { fault: .BadField, detail: "checkerboard without biomes" } }
+        return BiomeSource.checkerboard(move biomes, scale)
+    }
+    if kind == "minecraft:multi_noise" {
+        if json_opt(v, "preset") is .Some(p) {
+            let preset_value = if p.as_str() is .Some(id) { json_field(pack.parse("worldgen/multi_noise_biome_source_parameter_list", id)?, "preset")? } else { json_field(p, "preset")? }
+            let name = full_id(json_str(preset_value)?)
+            if name == "minecraft:overworld" { return BiomeSource.multi_noise(r, overworld_preset())? }
+            if name == "minecraft:nether" { return BiomeSource.multi_noise(r, nether_preset())? }
+            fail DataError { fault: .UnknownType, detail: "unknown preset $name" }
+        }
+        let entries = parse_entries(json_field(v, "biomes")?)?
+        if entries.is_empty() { fail DataError { fault: .BadField, detail: "multi_noise without biomes" } }
+        return BiomeSource.multi_noise(r, entries)?
+    }
+    fail DataError { fault: .UnknownType, detail: "biome source $kind" }
+}
+
+priv fn biome_list(r: BiomeRegistry, v: std.json.Value) -> Vec<u32> fails { DataError } {
+    if v.as_str() is .Some(id) {
+        if id.starts_with("#") { fail DataError { fault: .UnknownType, detail: "biome tags are not supported: $id" } }
+        return [r.id(id)?]
+    }
+    let out: Vec<u32> = []
+    for item in json_items(v)? { out.push(r.id(json_str(item)?)?) }
+    out
+}
+
+priv fn json_items(v: std.json.Value) -> Vec<std.json.Value> fails { DataError } {
+    if !v.is_array() { fail DataError { fault: .BadField, detail: "expected a list" } }
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() {
+        let .Some(e) = v.at_view(i) else { continue }
+        out.push(e.to_owned())
+    }
+    out
+}
+
+priv fn ranged_f32(v: std.json.Value, lo: f32, hi: f32) -> f32 fails { DataError } {
+    let x = json_f32(v)?
+    if !(x >= lo && x <= hi) { fail DataError { fault: .BadField, detail: "climate value out of range" } }
+    x
+}
+
+/// `Climate.Parameter.CODEC`: one value or `[min, max]`, each in [-2, 2], with min <= max.
+priv fn parse_param(v: std.json.Value) -> Param fails { DataError } {
+    if v.is_array() {
+        let items = json_items(v)?
+        if items.len() != 2 { fail DataError { fault: .BadField, detail: "expected [min, max]" } }
+        let min = ranged_f32(items[0], -2.0f32, 2.0f32)?
+        let max = ranged_f32(items[1], -2.0f32, 2.0f32)?
+        if min > max { fail DataError { fault: .BadField, detail: "climate parameter min > max" } }
+        return Param.span(min, max)
+    }
+    Param.point(ranged_f32(v, -2.0f32, 2.0f32)?)
+}
+
+priv fn parse_entries(v: std.json.Value) -> Vec<PresetEntry> fails { DataError } {
+    let out: Vec<PresetEntry> = []
+    for item in json_items(v)? {
+        let p = json_field(item, "parameters")?
+        let point = ParamPoint.of(
+            parse_param(json_field(p, "temperature")?)?, parse_param(json_field(p, "humidity")?)?, parse_param(json_field(p, "continentalness")?)?,
+            parse_param(json_field(p, "erosion")?)?, parse_param(json_field(p, "depth")?)?, parse_param(json_field(p, "weirdness")?)?,
+            ranged_f32(json_field(p, "offset")?, 0.0f32, 1.0f32)?,
+        )
+        out.push(PresetEntry { point, biome: full_id(json_str(json_field(item, "biome")?)?) })
+    }
+    out
+}
+
+/// `BiomeSource.createResolver(sampler).getNoiseBiome`: the point path.
+@overflow(wrap)
+pub fn BiomeSource.noise_biome(mut src: BiomeSource, s: Samplers, mut ctx: Ctx, cs: ClimateSampler, qx: i32, qy: i32, qz: i32) -> u32 {
+    match src.kind {
+        .MultiNoise => src.list.find(cs.sample(s, mut ctx, qx, qy, qz)),
+        .Fixed => src.biomes[0],
+        .Checkerboard => {
+            let shift = src.shift & 31
+            src.biomes[floor_mod((qx >> shift) + (qz >> shift), src.biomes.len().to_i32()).to_u64()]
+        },
+        .TheEnd => {
+            let x = qx << 2
+            let y = qy << 2
+            let z = qz << 2
+            let chunk_x = x >> 4
+            let chunk_z = z >> 4
+            if chunk_x.to_i64() * chunk_x.to_i64() + chunk_z.to_i64() * chunk_z.to_i64() <= 4096 { return src.biomes[0] }
+            let height = s.value(mut ctx, cs.erosion, (chunk_x * 2 + 1) * 8, y, (chunk_z * 2 + 1) * 8)
+            if height > 0.25f32 {
+                src.biomes[1]
+            } else if height >= -0.0625f32 {
+                src.biomes[2]
+            } else if height < -0.21875f32 {
+                src.biomes[3]
+            } else {
+                src.biomes[4]
+            }
+        },
+    }
+}
+
+/// Index of a noise biome in a `noise_chunk` result, in the order `NoiseBiomeChunk.fillSections` fills it.
+pub fn noise_chunk_index(x: i32, quart_y: i32, z: i32) -> u64 {
+    ((quart_y >> 2) * 64 + (x * 4 + (quart_y & 3)) * 4 + z).to_u64()
+}
+
+/// The noise biomes of a chunk (`ChunkGenerator.doCreateNoiseBiomes`): 4 x height/4 x 4 quarts, with
+/// `createResolverForChunk` and a new caching context. `min_y` and `height` are those of the level.
+@overflow(wrap)
+pub fn BiomeSource.noise_chunk(mut src: BiomeSource, s: Samplers, cs: ClimateSampler, chunk_x: i32, chunk_z: i32, min_y: i32, height: i32) -> Vec<u32> {
+    let min_qx = chunk_x << 2
+    let min_qy = min_y >> 2
+    let min_qz = chunk_z << 2
+    let size_y = height >> 2
+    let out: Vec<u32> = Vec.filled((size_y * 16).to_u64(), 0u32)
+    let ctx = Ctx.cached()
+    if src.kind == .MultiNoise {
+        let vol = Volume.of(4, size_y, 4, min_qx << 2, min_qy << 2, min_qz << 2, 4, 4, 4)
+        let t = buffer(vol.size())
+        let h = buffer(vol.size())
+        let c = buffer(vol.size())
+        let e = buffer(vol.size())
+        let d = buffer(vol.size())
+        let w = buffer(vol.size())
+        s.volume(mut ctx, cs.temperature, mut t, vol)
+        s.volume(mut ctx, cs.humidity, mut h, vol)
+        s.volume(mut ctx, cs.continentalness, mut c, vol)
+        s.volume(mut ctx, cs.erosion, mut e, vol)
+        s.volume(mut ctx, cs.depth, mut d, vol)
+        s.volume(mut ctx, cs.weirdness, mut w, vol)
+        for section in 0i32..(size_y >> 2) {
+            for x in 0i32..4 {
+                for y in 0i32..4 {
+                    for z in 0i32..4 {
+                        let qy = section * 4 + y
+                        let i = vol.index(x, qy, z)
+                        out[noise_chunk_index(x, qy, z)] = src.list.find(TargetPoint.of(t[i], h[i], c[i], e[i], d[i], w[i]))
+                    }
+                }
+            }
+        }
+    } else {
+        for section in 0i32..(size_y >> 2) {
+            for x in 0i32..4 {
+                for y in 0i32..4 {
+                    for z in 0i32..4 {
+                        let qy = section * 4 + y
+                        out[noise_chunk_index(x, qy, z)] = src.noise_biome(s, mut ctx, cs, min_qx + x, min_qy + qy, min_qz + z)
+                    }
+                }
+            }
+        }
+    }
+    ctx.clear_caches()
+    out
+}
+
+/// `BiomeManager.obfuscateSeed`: SHA-256 of the seed as 8 little-endian bytes, read back as a little-endian long.
+pub fn obfuscate_seed(seed: i64) -> i64 {
+    let bytes: Vec<u8> = []
+    let u = seed.to_u64()
+    for i in 0u64..8 { bytes.push(((u >> (i * 8)) & 0xFF).to_u8()) }
+    let digest = std.crypto.sha256(bytes)
+    let out: u64 = 0
+    for i in 0u64..8 { out = out | (digest[i].to_u64() << (i * 8)) }
+    out.to_i64()
+}
+
+/// `LinearCongruentialGenerator.next`.
+@overflow(wrap)
+pub fn lcg_next(rval: i64, c: i64) -> i64 {
+    let r = rval * (rval * 6364136223846793005 + 1442695040888963407)
+    r + c
+}
+
+/// `BiomeManager.getFiddle` for the three axes at a quart.
+priv fn fiddles(seed: i64, x: i32, y: i32, z: i32) -> (f64, f64, f64) {
+    let r = lcg_next(seed, x.to_i64())
+    r = lcg_next(r, y.to_i64())
+    r = lcg_next(r, z.to_i64())
+    r = lcg_next(r, x.to_i64())
+    r = lcg_next(r, y.to_i64())
+    r = lcg_next(r, z.to_i64())
+    let fx = fiddle(r)
+    r = lcg_next(r, seed)
+    let fy = fiddle(r)
+    r = lcg_next(r, seed)
+    (fx, fy, fiddle(r))
+}
+
+priv fn fiddle(r: i64) -> f64 {
+    let uniform = ((r >> 24) & 1023).to_f64() / 1024.0
+    (uniform - 0.5) * 0.9
+}
+
+/// `BiomeManager.getBiome`: the quart whose biome the block takes. The sum adds z, y, x in this order, as vanilla does.
+@overflow(wrap)
+pub fn zoom_quart(seed: i64, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+    let ax = x - 2
+    let ay = y - 2
+    let az = z - 2
+    let px = ax >> 2
+    let py = ay >> 2
+    let pz = az >> 2
+    let fx = (ax & 3).to_f64() / 4.0
+    let fy = (ay & 3).to_f64() / 4.0
+    let fz = (az & 3).to_f64() / 4.0
+    let min_i: i32 = 0
+    let min_distance = std.f64.INFINITY
+    for i in 0i32..8 {
+        let x_even = (i & 4) == 0
+        let y_even = (i & 2) == 0
+        let z_even = (i & 1) == 0
+        let (ox, oy, oz) = fiddles(seed, if x_even { px } else { px + 1 }, if y_even { py } else { py + 1 }, if z_even { pz } else { pz + 1 })
+        let dx = (if x_even { fx } else { fx - 1.0 }) + ox
+        let dy = (if y_even { fy } else { fy - 1.0 }) + oy
+        let dz = (if z_even { fz } else { fz - 1.0 }) + oz
+        let next = dz * dz + dy * dy + dx * dx
+        if min_distance > next {
+            min_i = i
+            min_distance = next
+        }
+    }
+    (if (min_i & 4) == 0 { px } else { px + 1 }, if (min_i & 2) == 0 { py } else { py + 1 }, if (min_i & 1) == 0 { pz } else { pz + 1 })
+}
+
+/// The per-block biomes of a chunk, as `LevelChunkSection` keeps them in 26.4.
+pub struct ChunkBiomes {
+    pub min_x: i32
+    pub min_y: i32
+    pub min_z: i32
+    pub height: i32
+    pub ids: Vec<u32>
+}
+
+/// `ChunkAccess.getBiome`: y is clamped to the chunk, x and z are taken modulo 16.
+pub fn ChunkBiomes.get(b: ChunkBiomes, x: i32, y: i32, z: i32) -> u32 {
+    let cy = clamp_i32(y, b.min_y, b.min_y + b.height - 1) - b.min_y
+    b.ids[((cy * 16 + (z & 15)) * 16 + (x & 15)).to_u64()]
+}
+
+/// The `BIOMES` step: `CachedChunkBiomeResolver` over the noise biomes of the chunk and its 8 neighbours.
+/// `neighbours` holds 9 `noise_chunk` results, for dx = -1..1 (outer) and dz = -1..1 (inner).
+/// Vanilla fills uniform cells directly; that gives the same biome as the query, so every block is queried here.
+@overflow(wrap)
+pub fn ChunkBiomes.upscale(neighbours: Vec<Vec<u32>>, chunk_x: i32, chunk_z: i32, min_y: i32, height: i32, zoom_seed: i64) -> ChunkBiomes {
+    let min_qx = (chunk_x << 2) - 1
+    let chunk_min_qy = min_y >> 2
+    let min_qy = chunk_min_qy - 1
+    let min_qz = (chunk_z << 2) - 1
+    let quart_height = height >> 2
+    let size_y = quart_height + 2
+    let count = (36 * size_y).to_u64()
+    let noise: Vec<u32> = Vec.filled(count, 0u32)
+    let fid: Vec<f64> = Vec.filled(count * 3, 0.0)
+    for x in 0i32..6 {
+        for z in 0i32..6 {
+            for y in 0i32..size_y {
+                let index = ((x * 6 + z) * size_y + y).to_u64()
+                let qx = min_qx + x
+                let qy = min_qy + y
+                let qz = min_qz + z
+                let chunk = (((qx >> 2) - chunk_x + 1) * 3 + ((qz >> 2) - chunk_z + 1)).to_u64()
+                let cy = clamp_i32(qy - chunk_min_qy, 0, quart_height - 1)
+                noise[index] = neighbours[chunk][noise_chunk_index(qx & 3, cy, qz & 3)]
+                let (fx, fy, fz) = fiddles(zoom_seed, qx, qy, qz)
+                fid[index * 3] = fx
+                fid[index * 3 + 1] = fy
+                fid[index * 3 + 2] = fz
+            }
+        }
+    }
+    let ids: Vec<u32> = Vec.filled((height * 256).to_u64(), 0u32)
+    let min_x = chunk_x << 4
+    let min_z = chunk_z << 4
+    for by in 0i32..height {
+        for bz in 0i32..16 {
+            for bx in 0i32..16 {
+                let ax = min_x + bx - 2
+                let ay = min_y + by - 2
+                let az = min_z + bz - 2
+                let px = (ax >> 2) - min_qx
+                let py = (ay >> 2) - min_qy
+                let pz = (az >> 2) - min_qz
+                let fx = (ax & 3).to_f64() / 4.0
+                let fy = (ay & 3).to_f64() / 4.0
+                let fz = (az & 3).to_f64() / 4.0
+                let min_i: i32 = 0
+                let min_distance = std.f64.INFINITY
+                for i in 0i32..8 {
+                    let x_even = (i & 4) == 0
+                    let y_even = (i & 2) == 0
+                    let z_even = (i & 1) == 0
+                    let cx = if x_even { px } else { px + 1 }
+                    let cy = if y_even { py } else { py + 1 }
+                    let cz = if z_even { pz } else { pz + 1 }
+                    let fi = ((cx * 6 + cz) * size_y + cy).to_u64() * 3
+                    let dx = (if x_even { fx } else { fx - 1.0 }) + fid[fi]
+                    let dy = (if y_even { fy } else { fy - 1.0 }) + fid[fi + 1]
+                    let dz = (if z_even { fz } else { fz - 1.0 }) + fid[fi + 2]
+                    let next = dx * dx + dy * dy + dz * dz
+                    if min_distance > next {
+                        min_i = i
+                        min_distance = next
+                    }
+                }
+                let cx = if (min_i & 4) == 0 { px } else { px + 1 }
+                let cy = if (min_i & 2) == 0 { py } else { py + 1 }
+                let cz = if (min_i & 1) == 0 { pz } else { pz + 1 }
+                ids[((by * 16 + bz) * 16 + bx).to_u64()] = noise[((cx * 6 + cz) * size_y + cy).to_u64()]
+            }
+        }
+    }
+    ChunkBiomes { min_x, min_y, min_z, height, ids }
+}
+
+/// The noise biomes of the 9 chunks around a chunk, in the order `ChunkBiomes.upscale` takes them.
+pub fn BiomeSource.neighbour_noise(mut src: BiomeSource, s: Samplers, cs: ClimateSampler, chunk_x: i32, chunk_z: i32, min_y: i32, height: i32) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for dx in -1i32..2 {
+        for dz in -1i32..2 {
+            out.push(src.noise_chunk(s, cs, chunk_x + dx, chunk_z + dz, min_y, height))
+        }
+    }
+    out
+}
+
+/// The `NOISE_BIOMES` and `BIOMES` steps for one chunk. A generator that keeps the noise biomes of
+/// neighbour chunks should call `noise_chunk` once per chunk and `ChunkBiomes.upscale` instead.
+pub fn ChunkBiomes.generate(mut src: BiomeSource, s: Samplers, cs: ClimateSampler, zoom_seed: i64, chunk_x: i32, chunk_z: i32, min_y: i32, height: i32) -> ChunkBiomes {
+    let n = src.neighbour_noise(s, cs, chunk_x, chunk_z, min_y, height)
+    ChunkBiomes.upscale(n, chunk_x, chunk_z, min_y, height, zoom_seed)
+}

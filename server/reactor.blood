@@ -1,0 +1,485 @@
+// One-thread network reactor on std.sys.Poll: the game listener, the RCON listener, every
+// client socket, the wake channel from the tick thread, and the signal descriptor.
+namespace coagulate.reactor
+
+pub const GAME_LISTENER: u64 = 9223372036854775808
+pub const RCON_LISTENER: u64 = 9223372036854775809
+pub const WAKE: u64 = 9223372036854775810
+pub const SIGNALS: u64 = 9223372036854775811
+pub const READ_CHUNK: u64 = 16384
+pub const MAX_GAME_INBOX: u64 = 65536
+/// After login a client may send frames up to the protocol maximum.
+pub const MAX_PLAY_INBOX: u64 = 2200000
+/// Join and Leave must reach the game thread; they wait at most this long for queue room.
+pub const REQUEST_RETRY: u64 = 1000
+pub const MAX_RCON_INBOX: u64 = 8192
+pub const SWEEP_NS: u64 = 250000000
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Game
+    Rcon
+}
+
+pub struct Conn {
+    fd: i32
+    kind: Kind
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    last_active: u64
+    game: coagulate.session.Session = coagulate.session.Session {}
+    rcon: coagulate.rcon.Session = coagulate.rcon.Session {}
+    /// Close once the outbox is empty.
+    finishing: bool = false
+    /// An RCON command is on the tick thread; later packets wait, so replies keep their order.
+    waiting: bool = false
+    watching_writes: bool = false
+    /// The connection must close now, without sending what is queued.
+    closed: bool = false
+    /// The game thread knows this connection as a player.
+    joined: bool = false
+    /// The other end ("127.0.0.1", port), for vanilla's log lines.
+    peer_ip: str = ""
+    peer_port: u16 = 0
+    /// Vanilla's thread number of an RCON client ("RCON Client /ip #n").
+    thread_no: u64 = 0
+}
+
+pub struct Settings {
+    rcon_password: str
+    max_connections: u64
+    idle_timeout_ns: u64
+    rcon_idle_timeout_ns: u64
+}
+
+pub struct Reactor {
+    settings: Settings
+    status: coagulate.session.StatusInfo
+    conns: Map<u64, Conn> = Map.new()
+    next_token: u64 = 1
+    shutting_down: bool = false
+    stopped: bool = false
+    accepted: u64 = 0
+    refused: u64 = 0
+    policy: coagulate.session.JoinPolicy = coagulate.session.JoinPolicy {}
+    assets: coagulate.session.Assets = coagulate.session.Assets.empty()
+    /// Joined connections that ended; the game thread hears of them in the next loop turn.
+    departed: Vec<u64> = []
+    /// Movement and similar packets dropped because the request queue was full.
+    dropped_events: u64 = 0
+    /// Log lines (thread, message) for the main loop to write.
+    logs: Vec<(str, str)> = []
+    /// Vanilla numbers its threads; the RCON listener is #1.
+    next_thread: u64 = 2
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Moved(u64)
+    Blocked
+    Ended
+    Failed
+}
+
+priv fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, READ_CHUNK)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+/// Writes what the socket takes now. Answers `false` when the socket failed for good.
+priv fn flush(mut c: Conn) -> bool needs { std.sys.Net } {
+    let result: Option<u64> = loop (at: u64 = 0) {
+        if at == c.outbox.len() {
+            break .Some(at)
+        }
+        match write_some(c.fd, c.outbox, at) {
+            .Moved(n) => if n == 0 { break .Some(at) } else { continue(at + n) },
+            .Blocked => break .Some(at),
+            _ => break .None,
+        }
+    }
+    match result {
+        .Some(n) => {
+            c.outbox.consume(n)
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn interest_of(c: Conn) -> std.sys.Interest {
+    if c.finishing {
+        std.sys.Interest.of(.Writable)
+    } else if c.outbox.len() > 0 {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+}
+
+/// Closes the socket. The caller has removed `c` from the table, so this runs once per socket.
+priv fn hang_up(mut poll: std.sys.Poller, mut logs: Vec<(str, str)>, c: Conn) needs { std.sys.Poll, std.sys.Net } {
+    if c.kind == .Rcon {
+        logs.push(("RCON Client /${c.peer_ip} #${c.thread_no}", "Thread RCON Client /${c.peer_ip} shutting down"))
+    }
+    std.sys.Poll.deregister(mut poll, c.fd) ?? ()
+    close_fd(c.fd)
+}
+
+/// Sends a request that must not be lost, waiting briefly when the queue is full.
+pub fn send_request(requests: std.sync.Channel<coagulate.tick.Request>, move request: coagulate.tick.Request) -> bool {
+    match requests.try_send(request) {
+        .Ok(()) => true,
+        .Err(.Full { item }) => requests.send(item).is_ok(),
+        .Err(.Closed { item: _ }) => false,
+    }
+}
+
+/// Handles the bytes in the inbox: game packets, or RCON packets until one goes to the game.
+priv fn process(mut r: Reactor, token: u64, mut c: Conn, requests: std.sync.Channel<coagulate.tick.Request>) {
+    if c.finishing {
+        c.inbox.clear()
+        return
+    }
+    match c.kind {
+        .Game => {
+            let events: Vec<coagulate.session.Event> = []
+            let outcome = coagulate.session.feed(mut c.game, mut c.inbox, r.status, r.policy, r.assets, mut c.outbox, mut events)
+            for e in move events {
+                match e {
+                    .Join(found) => {
+                        let joined = found
+                        joined.address = "/${c.peer_ip}:${c.peer_port}"
+                        if send_request(requests, coagulate.tick.Request.Join { conn: token, joined }) {
+                            c.joined = true
+                        } else {
+                            c.closed = true
+                        }
+                    },
+                    .Play(packet) => {
+                        // Movement is lossy under overload; the next packet carries the newer position.
+                        match requests.try_send(coagulate.tick.Request.Play { conn: token, packet }) {
+                            .Ok(()) => {},
+                            .Err(_) => r.dropped_events += 1,
+                        }
+                    },
+                }
+            }
+            let limit = if c.game.state == .Handshaking || c.game.state == .Status || c.game.state == .Login { MAX_GAME_INBOX } else { MAX_PLAY_INBOX }
+            match outcome {
+                .Open => {
+                    if c.inbox.len() > limit {
+                        c.closed = true
+                    }
+                },
+                .Finish => {
+                    c.finishing = true
+                    c.inbox.clear()
+                },
+                .Drop => c.closed = true,
+            }
+        },
+        .Rcon => {
+            while !c.waiting && !c.closed {
+                match coagulate.rcon.decode(c.inbox) {
+                    .Incomplete => break,
+                    .Bad => c.closed = true,
+                    .Packet { packet, used } => {
+                        c.inbox.consume(used)
+                        let action = coagulate.rcon.handle(mut c.rcon, packet, r.settings.rcon_password, mut c.outbox)
+                        if action is .Run { id, command } {
+                            let request = coagulate.tick.Request.Command { conn: token, request_id: id, line: command }
+                            match requests.try_send(request) {
+                                .Ok(()) => c.waiting = true,
+                                // A full queue means the game thread is far behind; this client goes.
+                                .Err(_) => c.closed = true,
+                            }
+                        }
+                    },
+                }
+            }
+            if c.inbox.len() > MAX_RCON_INBOX {
+                c.closed = true
+            }
+        },
+    }
+}
+
+/// Sends what it can, then closes the connection or updates what the queue watches.
+priv fn settle(mut r: Reactor, mut poll: std.sys.Poller, token: u64, move c: Conn) needs { std.sys.Poll, std.sys.Net } {
+    let conn = c
+    if !conn.closed && conn.outbox.len() > 0 {
+        if !flush(mut conn) {
+            conn.closed = true
+        }
+    }
+    if !conn.closed && conn.finishing && conn.outbox.len() == 0 {
+        conn.closed = true
+    }
+    if conn.closed {
+        if conn.joined {
+            r.departed.push(token)
+        }
+        hang_up(mut poll, mut r.logs, conn)
+        return
+    }
+    let wants_writes = conn.finishing || conn.outbox.len() > 0
+    if wants_writes != conn.watching_writes {
+        let ok = try {
+            std.sys.Poll.modify(mut poll, conn.fd, std.sys.Token { raw: token }, interest_of(conn))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            if conn.joined {
+                r.departed.push(token)
+            }
+            hang_up(mut poll, mut r.logs, conn)
+            return
+        }
+        conn.watching_writes = wants_writes
+    }
+    r.conns.insert(token, move conn)
+}
+
+priv fn on_conn(mut r: Reactor, mut poll: std.sys.Poller, ev: std.sys.PollEvent, now: u64, requests: std.sync.Channel<coagulate.tick.Request>) needs { std.sys.Poll, std.sys.Net } {
+    let token = ev.token.raw
+    let .Some(c) = r.conns.remove(token) else { return }
+    let conn = c
+    if (ev.readable || ev.hangup || ev.error) && !conn.finishing {
+        match read_some(conn.fd, mut conn.inbox) {
+            .Moved(_) => {
+                conn.last_active = now
+                process(mut r, token, mut conn, requests)
+            },
+            .Blocked => {},
+            _ => conn.closed = true,
+        }
+    } else if ev.hangup || ev.error {
+        conn.closed = true
+    }
+    settle(mut r, mut poll, token, move conn)
+}
+
+priv fn accept_all(mut r: Reactor, mut poll: std.sys.Poller, listener: i32, kind: Kind, now: u64) needs { std.sys.Poll, std.sys.Net, coagulate.peer.PeerSys } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if r.conns.len() >= r.settings.max_connections || r.shutting_down {
+                    r.refused += 1
+                    close_fd(fd)
+                    continue
+                }
+                let token = r.next_token
+                r.next_token += 1
+                let ok = try {
+                    std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !ok {
+                    close_fd(fd)
+                    continue
+                }
+                r.accepted += 1
+                let (peer_ip, peer_port) = coagulate.peer.of(fd) ?? ("0.0.0.0", 0u16)
+                let thread_no = if kind == .Rcon {
+                    r.next_thread += 1
+                    r.logs.push(("RCON Listener #1", "Thread RCON Client /${peer_ip} started"))
+                    r.next_thread - 1
+                } else {
+                    0
+                }
+                r.conns.insert(token, Conn { fd, kind, inbox: std.bytes.Bytes.with_capacity(512), outbox: std.bytes.Bytes.new(), last_active: now, peer_ip, peer_port, thread_no })
+                continue
+            },
+        }
+    }
+}
+
+priv fn on_reply(mut r: Reactor, mut poll: std.sys.Poller, move reply: coagulate.tick.Reply, requests: std.sync.Channel<coagulate.tick.Request>) needs { std.sys.Poll, std.sys.Net } {
+    match reply {
+        .CommandOutput { conn, request_id, text } => {
+            let .Some(c) = r.conns.remove(conn) else { return }
+            let held = c
+            coagulate.rcon.push_response(mut held.outbox, request_id, text)
+            held.waiting = false
+            process(mut r, conn, mut held, requests)
+            settle(mut r, mut poll, conn, move held)
+        },
+        .Players { online, max } => {
+            r.status.online_players = online
+            r.status.max_players = max
+        },
+        .Send { conn, bytes, close } => {
+            let .Some(c) = r.conns.remove(conn) else { return }
+            let held = c
+            held.outbox.push_bytes(bytes)
+            if close {
+                // The game thread has already removed the player.
+                held.joined = false
+                held.finishing = true
+            }
+            settle(mut r, mut poll, conn, move held)
+        },
+        .Stopped { ticks: _ } => r.stopped = true,
+    }
+}
+
+priv fn drain_replies(mut r: Reactor, mut poll: std.sys.Poller, replies: std.sync.Channel<coagulate.tick.Reply>, requests: std.sync.Channel<coagulate.tick.Request>) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let got = replies.try_recv()
+        match move got {
+            .Ok(reply) => {
+                on_reply(mut r, mut poll, reply.clone(), requests)
+                continue
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn sweep(mut r: Reactor, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    let expired: Vec<u64> = []
+    let idle = r.settings.idle_timeout_ns
+    let rcon_idle = r.settings.rcon_idle_timeout_ns
+    r.conns.for_each { token, c =>
+        let limit = if c.kind == .Rcon { rcon_idle } else { idle }
+        if !c.waiting && now > c.last_active && now - c.last_active > limit {
+            expired.push(token)
+        }
+    }
+    for token in expired {
+        if r.conns.remove(token) is .Some(c) {
+            let conn = c
+            if conn.joined {
+                r.departed.push(token)
+            }
+            hang_up(mut poll, mut r.logs, conn)
+        }
+    }
+}
+
+priv fn report_departures(mut r: Reactor, requests: std.sync.Channel<coagulate.tick.Request>) {
+    for token in move std.mem.take(mut r.departed) {
+        let _ = send_request(requests, coagulate.tick.Request.Leave { conn: token })
+    }
+}
+
+/// Asks the game thread to stop. The reactor runs on until the game thread answers `Stopped`.
+pub fn begin_shutdown(mut r: Reactor, requests: std.sync.Channel<coagulate.tick.Request>) {
+    if r.shutting_down {
+        return
+    }
+    r.shutting_down = true
+    let _ = requests.send(coagulate.tick.Request.Shutdown)
+}
+
+/// Sends what is queued for each client once, then closes them all.
+pub fn close_all(mut r: Reactor, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let tokens: Vec<u64> = r.conns.keys()
+    for token in tokens {
+        if r.conns.remove(token) is .Some(c) {
+            let conn = c
+            if conn.outbox.len() > 0 {
+                let _ = flush(mut conn)
+            }
+            hang_up(mut poll, mut r.logs, conn)
+        }
+    }
+}
+
+/// Serves until the game thread has stopped.
+pub fn run(
+    mut r: Reactor,
+    mut poll: std.sys.Poller,
+    game_listener: i32,
+    rcon_listener: i32,
+    requests: std.sync.Channel<coagulate.tick.Request>,
+    replies: std.sync.Channel<coagulate.tick.Reply>,
+    signals: std.sys.SignalWatcher,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs, coagulate.peer.PeerSys } {
+    let events = Vec.with_capacity(std.sys.POLL_BATCH)
+    let last_sweep = std.sys.Clock.now()
+    while !r.stopped {
+        let waited = try {
+            let _ = std.sys.Poll.wait(mut poll, mut events, .Some(SWEEP_NS))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !waited {
+            begin_shutdown(mut r, requests)
+        }
+        let now = std.sys.Clock.now()
+        for i in 0..events.len() {
+            let ev = events[i]
+            let raw = ev.token.raw
+            if raw == GAME_LISTENER {
+                accept_all(mut r, mut poll, game_listener, .Game, now)
+            } else if raw == RCON_LISTENER {
+                accept_all(mut r, mut poll, rcon_listener, .Rcon, now)
+            } else if raw == WAKE {
+                drain_replies(mut r, mut poll, replies, requests)
+            } else if raw == SIGNALS {
+                let got = std.sys.Signals.try_recv(signals) ?? .None
+                if got is .Some(_) {
+                    begin_shutdown(mut r, requests)
+                }
+            } else {
+                on_conn(mut r, mut poll, ev, now, requests)
+            }
+        }
+        drain_replies(mut r, mut poll, replies, requests)
+        if now - last_sweep >= SWEEP_NS {
+            sweep(mut r, mut poll, now)
+            last_sweep = now
+        }
+        report_departures(mut r, requests)
+        for (thread, message) in move std.mem.take(mut r.logs) {
+            coagulate.log.info(thread, message)
+        }
+    }
+    close_all(mut r, mut poll)
+    for (thread, message) in move std.mem.take(mut r.logs) {
+        coagulate.log.info(thread, message)
+    }
+}

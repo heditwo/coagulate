@@ -1,0 +1,269 @@
+// A level: the chunks of one dimension in memory, block and biome access, block entities,
+// scheduled ticks, entities and the events for players. It never does file or network work;
+// the server loads, generates, saves and sends.
+namespace world
+
+// Block update flags, as vanilla's Block.UPDATE_* constants. The level records them with each
+// change; block behaviour (neighbor and shape updates) is done by the code that sets blocks.
+pub const UPDATE_NEIGHBORS: u32 = 1
+pub const UPDATE_CLIENTS: u32 = 2
+pub const UPDATE_INVISIBLE: u32 = 4
+pub const UPDATE_IMMEDIATE: u32 = 8
+pub const UPDATE_KNOWN_SHAPE: u32 = 16
+pub const UPDATE_SUPPRESS_DROPS: u32 = 32
+pub const UPDATE_MOVE_BY_PISTON: u32 = 64
+pub const UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE: u32 = 128
+pub const UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS: u32 = 256
+pub const UPDATE_SKIP_ON_PLACE: u32 = 512
+pub const UPDATE_ALL: u32 = 3
+
+/// One block change since the server last took the changes.
+@derive(Copy, Eq, Show)
+pub struct Change {
+    x: i32
+    y: i32
+    z: i32
+    state: u32
+    old: u32
+    flags: u32
+}
+
+pub struct Level {
+    dimension: Dimension
+    chunks: Map<i64, Chunk> = Map.new()
+    /// Sections that a missing chunk gets (a flat world); empty when the server supplies chunks.
+    template: Vec<Section> = []
+    air: u32 = default_of("minecraft:air")
+    /// What vanilla reads above and below the build height.
+    void_air: u32 = default_of("minecraft:void_air")
+    blocks_format: Format = Format.blocks()
+    biomes_format: Format = Format.biomes()
+    changes: Vec<Change> = []
+    events: Vec<Event> = []
+    block_ticks: TickQueue = TickQueue {}
+    fluid_ticks: TickQueue = TickQueue {}
+    entities: EntityStore = EntityStore {}
+    game_time: i64 = 0
+    random: RandomTicker = RandomTicker { value: 0 }
+    /// Vanilla's level.random (a LegacyRandomSource): drops, explosions, spawning. Vanilla seeds
+    /// it from the clock; the server sets the seed.
+    rng: core.LegacyRandom = core.LegacyRandom.new(0)
+    entity_requests: Vec<EntityRequest> = []
+}
+
+priv fn default_of(name: str) -> u32 {
+    vanilla.block.default_state(vanilla.block.by_name(name) ?? 0) ?? 0
+}
+
+pub fn Level.new(move dimension: Dimension) -> Level {
+    Level { dimension }
+}
+
+pub fn Level.in_height(l: Level, y: i32) -> bool {
+    l.dimension.contains_y(y)
+}
+
+pub fn Level.has_chunk(l: Level, cx: i32, cz: i32) -> bool {
+    l.chunks.contains(chunk_key(cx, cz))
+}
+
+/// A new chunk from the template, or `.None` when the level has no template.
+pub fn Level.from_template(l: Level, cx: i32, cz: i32) -> Option<Chunk> {
+    if l.template.is_empty() {
+        return .None
+    }
+    .Some(Chunk { x: cx, z: cz, sections: l.template.clone(), dirty: true })
+}
+
+/// Makes sure the chunk is in memory when the template can make it. Answers whether it is.
+pub fn Level.ensure(mut l: Level, cx: i32, cz: i32) -> bool {
+    let key = chunk_key(cx, cz)
+    if l.chunks.contains(key) {
+        return true
+    }
+    let .Some(c) = l.from_template(cx, cz) else { return false }
+    l.chunks.insert(key, c)
+    true
+}
+
+/// Puts a chunk into memory (generated, or loaded from disk).
+pub fn Level.put(mut l: Level, move chunk: Chunk) {
+    l.chunks.insert(chunk_key(chunk.x, chunk.z), chunk)
+}
+
+pub fn Level.remove(mut l: Level, cx: i32, cz: i32) -> Option<Chunk> {
+    l.chunks.remove(chunk_key(cx, cz))
+}
+
+/// Chunk keys in memory.
+pub fn Level.keys(l: Level) -> Vec<i64> {
+    l.chunks.keys()
+}
+
+pub fn Level.block_at(mut l: Level, x: i32, y: i32, z: i32) -> u32 {
+    if !l.in_height(y) {
+        return l.void_air
+    }
+    let cx = chunk_coord(x)
+    let cz = chunk_coord(z)
+    if !l.ensure(cx, cz) {
+        return l.void_air
+    }
+    let .Some(chunk) = l.chunks.get_view(chunk_key(cx, cz)) else { return l.void_air }
+    chunk.sections[l.dimension.section_index(y)].blocks.get(index_of(x.to_u32(), y.to_u32(), z.to_u32()))
+}
+
+pub fn Level.biome_at(mut l: Level, x: i32, y: i32, z: i32) -> u32 {
+    let cy = std.num.clamp(y, l.dimension.min_y, l.dimension.min_y + l.dimension.height.to_i32() - 1)
+    let cx = chunk_coord(x)
+    let cz = chunk_coord(z)
+    if !l.ensure(cx, cz) {
+        return 0
+    }
+    let .Some(chunk) = l.chunks.get_view(chunk_key(cx, cz)) else { return 0 }
+    chunk.sections[l.dimension.section_index(cy)].biomes.get(index_of(x.to_u32(), cy.to_u32(), z.to_u32()))
+}
+
+/// Sets one block state. Answers whether it changed. A change is recorded with its flags, the
+/// chunk is marked for saving, and the block entity follows the block: it goes when the block
+/// changes, and a block that has one gets a new one with vanilla's default data.
+pub fn Level.set_block(mut l: Level, x: i32, y: i32, z: i32, state: u32, flags: u32) -> bool {
+    if !l.in_height(y) {
+        return false
+    }
+    let cx = chunk_coord(x)
+    let cz = chunk_coord(z)
+    if !l.ensure(cx, cz) {
+        return false
+    }
+    let key = chunk_key(cx, cz)
+    let .Some(chunk) = l.chunks.remove(key) else { return false }
+    let c = chunk
+    let s = l.dimension.section_index(y)
+    let i = index_of(x.to_u32(), y.to_u32(), z.to_u32())
+    let old = c.sections[s].blocks.get(i)
+    let changed = old != state
+    if changed {
+        let be_key = block_entity_key(x, y, z)
+        let old_block = vanilla.block.block_of(old) ?? 0
+        let new_block = vanilla.block.block_of(state) ?? 0
+        if old_block != new_block {
+            let _ = c.block_entities.remove(be_key)
+        }
+        if !c.block_entities.contains(be_key) {
+            if kind_of(vanilla.block.name(new_block) ?? "") is .Some(kind) {
+                c.block_entities.insert(be_key, BlockEntity { kind: kind.clone(), data: default_data(kind, l.game_time) })
+            }
+        }
+        c.sections[s].blocks.set(i, state, l.blocks_format)
+        if old == l.air {
+            c.sections[s].non_air += 1
+        } else if state == l.air {
+            c.sections[s].non_air -= 1
+        }
+        c.dirty = true
+        c.changed = true
+        c.version += 1
+        l.changes.push(Change { x, y, z, state, old, flags })
+    }
+    l.chunks.insert(key, c)
+    changed
+}
+
+pub fn Level.set_biome(mut l: Level, x: i32, y: i32, z: i32, biome: u32) {
+    if !l.in_height(y) {
+        return
+    }
+    let key = chunk_key(chunk_coord(x), chunk_coord(z))
+    let .Some(chunk) = l.chunks.remove(key) else { return }
+    let c = chunk
+    let s = l.dimension.section_index(y)
+    c.sections[s].biomes.set(index_of(x.to_u32(), y.to_u32(), z.to_u32()), biome, l.biomes_format)
+    c.dirty = true
+    c.changed = true
+    c.version += 1
+    l.chunks.insert(key, c)
+}
+
+/// The block entity at a position, if there is one.
+pub fn Level.block_entity(mut l: Level, x: i32, y: i32, z: i32) -> Option<BlockEntity> {
+    if !l.in_height(y) || !l.ensure(chunk_coord(x), chunk_coord(z)) {
+        return .None
+    }
+    let .Some(chunk) = l.chunks.get_view(chunk_key(chunk_coord(x), chunk_coord(z))) else { return .None }
+    match chunk.block_entities.get_view(block_entity_key(x, y, z)) {
+        .Some(be) => .Some(be.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Stores (or replaces) the block entity at a position.
+pub fn Level.put_block_entity(mut l: Level, x: i32, y: i32, z: i32, move be: BlockEntity) {
+    let key = chunk_key(chunk_coord(x), chunk_coord(z))
+    let .Some(chunk) = l.chunks.remove(key) else { return }
+    let c = chunk
+    c.block_entities.insert(block_entity_key(x, y, z), be)
+    c.dirty = true
+    c.changed = true
+    c.version += 1
+    l.chunks.insert(key, c)
+}
+
+pub fn Level.remove_block_entity(mut l: Level, x: i32, y: i32, z: i32) -> Option<BlockEntity> {
+    let key = chunk_key(chunk_coord(x), chunk_coord(z))
+    let .Some(chunk) = l.chunks.remove(key) else { return .None }
+    let c = chunk
+    let gone = c.block_entities.remove(block_entity_key(x, y, z))
+    if gone.is_some() {
+        c.dirty = true
+        c.version += 1
+    }
+    l.chunks.insert(key, c)
+    gone
+}
+
+/// Merges command NBT into the block entity at a position (only fields the type has).
+pub fn Level.merge_block_entity(mut l: Level, x: i32, y: i32, z: i32, extra: nbt.Compound) {
+    let .Some(found) = l.block_entity(x, y, z) else { return }
+    let be = found
+    merge_known(mut be.data, extra)
+    l.put_block_entity(x, y, z, be)
+}
+
+pub fn Level.take_changes(mut l: Level) -> Vec<Change> {
+    std.mem.take(mut l.changes)
+}
+
+pub fn Level.emit(mut l: Level, e: Event) {
+    l.events.push(e)
+}
+
+pub fn Level.take_events(mut l: Level) -> Vec<Event> {
+    std.mem.take(mut l.events)
+}
+
+pub fn Level.schedule_block_tick(mut l: Level, x: i32, y: i32, z: i32, block: u32, delay: i64, priority: i32) {
+    let now = l.game_time
+    l.block_ticks.schedule(block, x, y, z, now, delay, priority)
+}
+
+pub fn Level.schedule_fluid_tick(mut l: Level, x: i32, y: i32, z: i32, fluid: u32, delay: i64) {
+    let now = l.game_time
+    l.fluid_ticks.schedule(fluid, x, y, z, now, delay, PRIORITY_NORMAL)
+}
+
+/// Drops chunks that `keep` does not name and answers them (save them first if dirty).
+pub fn Level.unload_except(mut l: Level, keep: Set<i64>) -> Vec<Chunk> {
+    let gone: Vec<Chunk> = []
+    let keys: Vec<i64> = l.chunks.keys()
+    for k in keys {
+        if !keep.contains(k) {
+            if l.chunks.remove(k) is .Some(c) {
+                l.block_ticks.remove_chunk(c.x, c.z)
+                l.fluid_ticks.remove_chunk(c.x, c.z)
+                gone.push(c)
+            }
+        }
+    }
+    gone
+}

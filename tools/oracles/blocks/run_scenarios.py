@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Runs block behaviour scenarios on a private vanilla 26.4.1 server and saves what it saw.
+
+Standard library only. The server runs in its own compose project (default coagulate-blocks), from
+harness/compose.yaml (service java-ref, the lab flat world). The game is frozen with /tick freeze;
+each scenario runs its commands and steps the game tick by tick. An observation saves the world
+(save-all flush) and copies the region files of the scenario's chunks to
+~/.cache/coagulate/blocks-traces/<scenario>/<index>/ (Mojang-derived output: never in Git).
+
+Scenario file format (tools/oracles/blocks/scenarios/*.txt), one item per line:
+  # comment
+  /command            an RCON command (positions relative to nothing: write absolute coordinates)
+  tick N              run N game ticks with /tick step
+  observe             save and copy the region files
+The pkg/blocks golden tests replay the same file and compare every observation.
+"""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+HARNESS = os.path.join(REPO, "harness")
+CACHE = os.environ.get("COAGULATE_CACHE", os.path.expanduser("~/.cache/coagulate"))
+
+
+def sh(args, check=True, env=None):
+    return subprocess.run(args, check=check, capture_output=True, text=True, env=env)
+
+
+class Lab:
+    def __init__(self, project):
+        self.project = project
+        self.container = f"{project}-java-ref-1"
+        # The default lab config, except that the server never pauses: the scenarios run with no
+        # player for longer than pause-when-empty-seconds, and a paused server ignores /tick step.
+        config = os.path.join(CACHE, "lab", "blocks")
+        os.makedirs(config, exist_ok=True)
+        with open(os.path.join(CACHE, "lab", "default", "server.properties")) as f:
+            props = [l for l in f.read().splitlines() if not l.startswith("pause-when-empty-seconds=")]
+        with open(os.path.join(config, "server.properties"), "w") as f:
+            f.write("\n".join(props + ["pause-when-empty-seconds=0"]) + "\n")
+        self.env = dict(os.environ, COAGULATE_JAR_DIR=os.path.join(CACHE, "jars", "26.4.1"), COAGULATE_LAB_CONFIG=config)
+
+    def compose(self, *args):
+        return sh(["docker", "compose", "-p", self.project, *args], env=self.env)
+
+    def up(self):
+        os.chdir(HARNESS)
+        self.compose("up", "-d", "--wait", "java-ref")
+
+    def down(self):
+        os.chdir(HARNESS)
+        self.compose("down", "-v")
+
+    def rcon(self, command):
+        # The server's RCON password is the lab secret; pass it to rcon-cli explicitly.
+        script = 'rcon-cli --password "$(cat /run/secrets/rcon_password)" "$0"'
+        out = sh(["docker", "exec", self.container, "sh", "-c", script, command]).stdout.strip()
+        return out
+
+    def game_time(self):
+        out = self.rcon("time query gametime")
+        return int("".join(c for c in out if c.isdigit()) or "0")
+
+    def copy_region(self, dest, folder="region"):
+        os.makedirs(dest, exist_ok=True)
+        src = f"{self.container}:/data/world/dimensions/minecraft/overworld/{folder}/."
+        tmp = dest + ".tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        sh(["docker", "cp", src, tmp])
+        for name in os.listdir(tmp):
+            shutil.move(os.path.join(tmp, name), os.path.join(dest, name))
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_scenario(lab, path, out_root):
+    name = os.path.splitext(os.path.basename(path))[0]
+    out = os.path.join(out_root, name)
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    log = []
+    index = 0
+    with open(path) as f:
+        lines = [line.strip() for line in f]
+    for line in lines:
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("/"):
+            log.append(f"{line} => {lab.rcon(line[1:])}")
+        elif line.startswith("tick "):
+            for _ in range(int(line.split()[1])):
+                before = lab.game_time()
+                answer = lab.rcon("tick step 1")
+                # /tick step only asks for a tick; wait until the server has run it. A request
+                # can get lost under load, so ask again after a pause.
+                deadline = time.time() + 60
+                retry = time.time() + 5
+                while lab.game_time() <= before:
+                    if time.time() > deadline:
+                        logs = sh(["docker", "logs", "--tail", "30", lab.container], check=False)
+                        raise SystemExit(f"tick step did not run (game time {lab.game_time()}, before {before}, answer {answer!r}): {logs.stdout}{logs.stderr}")
+                    if time.time() > retry:
+                        answer = lab.rcon("tick step 1")
+                        retry = time.time() + 5
+                    time.sleep(0.02)
+                if lab.game_time() != before + 1:
+                    raise SystemExit(f"tick step ran more than one tick (from {before} to {lab.game_time()})")
+            log.append(line)
+        elif line == "observe":
+            log.append(f"save => {lab.rcon('save-all flush')}")
+            lab.copy_region(os.path.join(out, str(index)))
+            index += 1
+        else:
+            raise SystemExit(f"{path}: bad line: {line}")
+    with open(os.path.join(out, "log.txt"), "w") as f:
+        f.write("\n".join(log) + "\n")
+    print(f"{name}: {index} observations")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("scenarios", nargs="*", help="scenario files (default: all)")
+    p.add_argument("--project", default="coagulate-blocks")
+    p.add_argument("--out", default=os.path.join(CACHE, "blocks-traces"))
+    p.add_argument("--keep", action="store_true", help="leave the server running")
+    args = p.parse_args()
+    files = args.scenarios or sorted(
+        os.path.join(os.path.dirname(__file__), "scenarios", n)
+        for n in os.listdir(os.path.join(os.path.dirname(__file__), "scenarios"))
+        if n.endswith(".txt")
+    )
+    files = [os.path.abspath(f) for f in files]
+    if not args.scenarios:
+        shutil.rmtree(args.out, ignore_errors=True)
+    lab = Lab(args.project)
+    lab.up()
+    try:
+        # Keep the scenario area loaded, and wait until it is, before freezing the game.
+        lab.rcon("forceload add -16 -16 47 47")
+        deadline = time.time() + 120
+        while not all("passed" in lab.rcon(f"execute if loaded {x} 200 {z}") for x in (-16, 0, 16, 32, 47) for z in (-16, 0, 16, 32, 47)):
+            if time.time() > deadline:
+                raise SystemExit("scenario area did not load")
+            time.sleep(0.5)
+        lab.rcon("tick freeze")
+        # Random ticks use the level random, which no replay can follow.
+        lab.rcon("gamerule random_tick_speed 0")
+        for f in files:
+            run_scenario(lab, os.path.abspath(f), args.out)
+    finally:
+        if not args.keep:
+            lab.down()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

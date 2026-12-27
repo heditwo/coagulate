@@ -1,0 +1,372 @@
+// Players seeing each other: vanilla's ChunkMap.TrackedEntity and ServerEntity for players
+// (add and remove pairing, stepped movement deltas every 2 ticks, position syncs, head
+// rotation, entity data and attributes), the locator bar waypoints, join and leave messages,
+// and step sounds.
+namespace coagulate.game
+
+/// Players: clientTrackingRange 32 chunks, updateInterval 2.
+pub const PLAYER_TRACKING_RANGE: f64 = 512.0
+pub const PLAYER_UPDATE_INTERVAL: i32 = 2
+
+/// The tracking state of one player as an entity that others see.
+pub struct Tracking {
+    tick: i32 = 0
+    steps_since: i32 = -1
+    steps: Vec<coagulate.packets.PathStep> = []
+    base_x: f64 = 0.0
+    base_y: f64 = 0.0
+    base_z: f64 = 0.0
+    yaw: u8 = 0
+    pitch: u8 = 0
+    head: u8 = 0
+    was_on_ground: bool = false
+    teleport_delay: i32 = 0
+    /// Connections of the players who see this player.
+    seen_by: Vec<u64> = []
+    data_dirty: bool = true
+    ranges_dirty: bool = true
+    speed_dirty: bool = false
+    /// Attributes the client knows: 0 none, 1 interaction ranges, 2 also movement speed.
+    syncable: u8 = 0
+    /// Ticks since the join.
+    age: u64 = 0
+    /// The block position others last got as this player's waypoint.
+    waypoint: Option<(i32, i32, i32)> = .None
+    last_x: f64 = 0.0
+    last_y: f64 = 0.0
+    last_z: f64 = 0.0
+    move_dist: f32 = 0.0
+    next_step: f32 = 1.0
+    /// The equipment others last got: main hand, off hand, feet, legs, chest, head.
+    equipment: Vec<protocol.Slot> = []
+}
+
+priv fn equipment_slots() -> Vec<protocol.EquipmentSlot> {
+    [.MainHand, .OffHand, .Feet, .Legs, .Chest, .Head]
+}
+
+/// Mth.packDegrees: degrees to a protocol angle byte.
+pub fn pack_degrees(d: f32) -> u8 {
+    ((d.to_f64() * 256.0 / 360.0).floor().to_i64() & 0xFF).to_u8()
+}
+
+priv fn empty_equipment() -> Vec<protocol.Slot> {
+    let out: Vec<protocol.Slot> = []
+    for _ in 0..6 {
+        out.push(protocol.Slot.empty())
+    }
+    out
+}
+
+priv fn signed(b: u8) -> i32 {
+    if b >= 128 { b.to_i32() - 256 } else { b.to_i32() }
+}
+
+priv fn encode_pos(v: f64) -> i64 {
+    (v * 4096.0).round().to_i64()
+}
+
+pub fn Tracking.start(x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> Tracking {
+    Tracking {
+        base_x: x, base_y: y, base_z: z, yaw: pack_degrees(yaw), pitch: pack_degrees(pitch), head: pack_degrees(yaw),
+        last_x: x, last_y: y, last_z: z,
+    }
+}
+
+priv fn World.sees(w: World, viewer: u64, target: u64) -> bool {
+    let v = w.players[viewer]
+    let t = w.players[target]
+    let dx = v.x - t.x
+    let dz = v.z - t.z
+    let range = std.num.min(PLAYER_TRACKING_RANGE, (effective_view(w.core, v) * 16).to_f64())
+    dx * dx + dz * dz <= range * range && v.sent.contains(chunk_key(chunk_of(t.x), chunk_of(t.z)))
+}
+
+/// Add Entity, its data and its known attributes, in one bundle.
+priv fn World.pairing(w: World, target: u64) -> Vec<Vec<u8>> {
+    let t = w.players[target]
+    let out: Vec<Vec<u8>> = [coagulate.packets.bundle_delimiter()]
+    out.push(coagulate.packets.add_player_entity(t.entity_id, t.uuid, t.x, t.y, t.z, t.tracking.yaw, t.tracking.pitch, t.tracking.head))
+    out.push(coagulate.packets.player_entity_data(t.entity_id, 20.0, t.skin_parts))
+    if t.tracking.syncable == 1 {
+        out.push(coagulate.packets.interaction_ranges(t.entity_id, t.game_mode == 1))
+    } else if t.tracking.syncable == 2 {
+        let all: Vec<coagulate.packets.Attribute> = [
+            coagulate.packets.Attribute { name: "minecraft:entity_interaction_range", value: 3.0 },
+            coagulate.packets.Attribute { name: "minecraft:block_interaction_range", value: 4.5 },
+            coagulate.packets.Attribute { name: "minecraft:movement_speed", value: 0.10000000149011612 },
+        ]
+        out.push(coagulate.packets.update_attributes(t.entity_id, all))
+    }
+    let shown: Vec<(protocol.EquipmentSlot, protocol.Slot)> = []
+    let now = w.worn(target)
+    let kinds = equipment_slots()
+    for k in 0..now.len() {
+        if !now[k].is_empty() {
+            shown.push((kinds[k], now[k].clone()))
+        }
+    }
+    if !shown.is_empty() {
+        out.push(coagulate.packets.set_equipment(t.entity_id, shown))
+    }
+    out.push(coagulate.packets.bundle_delimiter())
+    out
+}
+
+/// Vanilla's TrackedEntity.updatePlayer for one target and one viewer.
+pub fn World.update_pair(mut w: World, target: u64, viewer: u64, mut out: Vec<Outgoing>) {
+    if target == viewer {
+        return
+    }
+    let conn = w.players[viewer].conn
+    let tracked = w.players[target].tracking.seen_by.contains(conn)
+    if w.sees(viewer, target) {
+        if !tracked {
+            w.players[target].tracking.seen_by.push(conn)
+            let packets = w.pairing(target)
+            send(w.core, mut out, conn, packets)
+        }
+    } else if tracked {
+        w.players[target].tracking.seen_by.retain { c => c != conn }
+        send(w.core, mut out, conn, [coagulate.packets.remove_entities([w.players[target].entity_id])])
+    }
+}
+
+priv fn World.to_viewers(w: World, target: u64, mut out: Vec<Outgoing>, payload: Vec<u8>) {
+    for c in w.players[target].tracking.seen_by {
+        send(w.core, mut out, c, [payload.clone()])
+    }
+}
+
+/// The tracker part of a tick: visibility, then ServerEntity.sendChanges for each player.
+pub fn World.track(mut w: World, mut out: Vec<Outgoing>) {
+    for t in 0..w.players.len() {
+        for v in 0..w.players.len() {
+            w.update_pair(t, v, mut out)
+        }
+    }
+    for t in 0..w.players.len() {
+        w.send_changes(t, mut out)
+    }
+}
+
+/// The player's own tick: on the second tick vanilla's physics put the player on the ground
+/// and the movement speed attribute becomes known.
+priv fn World.player_ages(mut w: World, t: u64) {
+    if w.players[t].tracking.age == 2 {
+        let p = w.players[t]
+        let below = w.level.block_at(p.x.floor().to_i32(), (p.y - 0.5).floor().to_i32(), p.z.floor().to_i32())
+        if below != w.level.air {
+            w.players[t].on_ground = true
+        }
+        w.players[t].tracking.speed_dirty = true
+    }
+}
+
+priv fn World.send_changes(mut w: World, t: u64, mut out: Vec<Outgoing>) {
+    w.player_ages(t)
+    let id = w.players[t].entity_id
+    let (x, y, z) = (w.players[t].x, w.players[t].y, w.players[t].z)
+    // SteppedInterpolationTracker.updateTracking
+    w.players[t].tracking.steps_since += 1
+    let tr = w.players[t].tracking.clone()
+    if tr.tick % PLAYER_UPDATE_INTERVAL == 0 || tr.data_dirty {
+        let yaw = pack_degrees(w.players[t].yaw)
+        let pitch = pack_degrees(w.players[t].pitch)
+        let rot_changed = (signed(yaw) - signed(tr.yaw)).abs() >= 1 || (signed(pitch) - signed(tr.pitch)).abs() >= 1
+        w.players[t].tracking.teleport_delay += 1
+        // getPositionPath: a step when ticks passed since the last one.
+        if w.players[t].tracking.steps_since > 0 {
+            w.players[t].tracking.steps.push(coagulate.packets.PathStep { x, y, z, ticks: w.players[t].tracking.steps_since })
+            w.players[t].tracking.steps_since = 0
+        }
+        let steps = w.players[t].tracking.steps.clone()
+        w.players[t].tracking.steps.clear()
+        w.players[t].tracking.steps_since = 0
+        let dx = x - tr.base_x
+        let dy = y - tr.base_y
+        let dz = z - tr.base_z
+        let moved = dx * dx + dy * dy + dz * dz >= 7.6293945e-6
+        let send_pos = moved || tr.tick % 60 == 0
+        let on_ground = w.players[t].on_ground
+        let head = yaw
+        let packet: Option<(Vec<u8>, bool, bool)> = if w.players[t].tracking.teleport_delay > 400 || tr.was_on_ground != on_ground {
+            w.players[t].tracking.was_on_ground = on_ground
+            w.players[t].tracking.teleport_delay = 0
+            .Some((coagulate.packets.entity_position_sync(id, steps, (x, y, z), w.players[t].yaw, w.players[t].pitch, w.players[t].yaw, on_ground), true, true))
+        } else if send_pos {
+            // VecDelta.Stepped.tryEncode: each step relative to the one before.
+            let deltas: Vec<coagulate.packets.Step> = []
+            let bx = tr.base_x
+            let by = tr.base_y
+            let bz = tr.base_z
+            let too_big = false
+            for s in steps {
+                let ex = encode_pos(s.x) - encode_pos(bx)
+                let ey = encode_pos(s.y) - encode_pos(by)
+                let ez = encode_pos(s.z) - encode_pos(bz)
+                if ex < -32768 || ex > 32767 || ey < -32768 || ey > 32767 || ez < -32768 || ez > 32767 {
+                    too_big = true
+                }
+                deltas.push(coagulate.packets.Step { dx: ex.to_i16(), dy: ey.to_i16(), dz: ez.to_i16(), ticks: s.ticks })
+                bx = s.x
+                by = s.y
+                bz = s.z
+            }
+            if too_big {
+                .Some((coagulate.packets.entity_position_sync(id, steps, (x, y, z), w.players[t].yaw, w.players[t].pitch, w.players[t].yaw, on_ground), true, true))
+            } else if rot_changed {
+                .Some((coagulate.packets.move_entity_pos_rot(id, deltas, yaw, pitch, on_ground), true, true))
+            } else {
+                .Some((coagulate.packets.move_entity_pos(id, deltas, on_ground), true, false))
+            }
+        } else if rot_changed {
+            .Some((coagulate.packets.move_entity_rot(id, yaw, pitch, on_ground), false, true))
+        } else {
+            .None
+        }
+        if packet is .Some((payload, has_pos, has_rot)) {
+            w.to_viewers(t, mut out, payload)
+            w.send_dirty_data(t, mut out)
+            if has_pos {
+                w.players[t].tracking.base_x = x
+                w.players[t].tracking.base_y = y
+                w.players[t].tracking.base_z = z
+            }
+            if has_rot {
+                w.players[t].tracking.yaw = yaw
+                w.players[t].tracking.pitch = pitch
+            }
+            if tr.was_on_ground != on_ground || w.players[t].tracking.teleport_delay == 0 {
+                w.players[t].tracking.head = head
+            }
+        } else {
+            w.send_dirty_data(t, mut out)
+        }
+        if (signed(head) - signed(w.players[t].tracking.head)).abs() >= 1 {
+            w.to_viewers(t, mut out, coagulate.packets.rotate_head(id, head))
+            w.players[t].tracking.head = head
+        }
+    }
+    w.players[t].tracking.tick += 1
+    w.players[t].tracking.age += 1
+}
+
+/// sendDirtyEntityData: to the viewers and the player. On the join tick the player already got
+/// its data with the first-tick packets.
+priv fn World.send_dirty_data(mut w: World, t: u64, mut out: Vec<Outgoing>) {
+    let id = w.players[t].entity_id
+    let own = w.players[t].conn
+    let first = w.players[t].tracking.age == 0
+    let packets: Vec<Vec<u8>> = []
+    if w.players[t].tracking.data_dirty {
+        w.players[t].tracking.data_dirty = false
+        packets.push(coagulate.packets.player_entity_data(id, 20.0, w.players[t].skin_parts))
+    }
+    if w.players[t].tracking.ranges_dirty {
+        w.players[t].tracking.ranges_dirty = false
+        w.players[t].tracking.syncable = std.num.max(w.players[t].tracking.syncable, 1u8)
+        packets.push(coagulate.packets.interaction_ranges(id, w.players[t].game_mode == 1))
+    }
+    if w.players[t].tracking.speed_dirty {
+        w.players[t].tracking.speed_dirty = false
+        w.players[t].tracking.syncable = 2
+        let speed: Vec<coagulate.packets.Attribute> = [coagulate.packets.Attribute { name: "minecraft:movement_speed", value: 0.10000000149011612 }]
+        packets.push(coagulate.packets.update_attributes(id, speed))
+    }
+    for payload in packets {
+        w.to_viewers(t, mut out, payload)
+        if !first {
+            send(w.core, mut out, own, [payload.clone()])
+        }
+    }
+}
+
+/// The player part of a tick: equipment changes, the waypoint others see, and step sounds.
+pub fn World.player_tick_effects(mut w: World, t: u64, mut out: Vec<Outgoing>) {
+    // LivingEntity.detectEquipmentUpdates: the changed slots go to the trackers.
+    let now = w.worn(t)
+    let before = if w.players[t].tracking.equipment.is_empty() { empty_equipment() } else { w.players[t].tracking.equipment.clone() }
+    let kinds = equipment_slots()
+    let changed: Vec<(protocol.EquipmentSlot, protocol.Slot)> = []
+    for k in 0..now.len() {
+        if now[k] != before[k] {
+            changed.push((kinds[k], now[k].clone()))
+        }
+    }
+    w.players[t].tracking.equipment = now
+    if !changed.is_empty() {
+        let payload = coagulate.packets.set_equipment(w.players[t].entity_id, changed)
+        w.to_viewers(t, mut out, payload)
+    }
+    let (px, py, pz, uuid, on_ground) = (w.players[t].x, w.players[t].y, w.players[t].z, w.players[t].uuid, w.players[t].on_ground)
+    let (last_x, last_z, waypoint) = (w.players[t].tracking.last_x, w.players[t].tracking.last_z, w.players[t].tracking.waypoint)
+    let block = (px.floor().to_i32(), py.floor().to_i32(), pz.floor().to_i32())
+    if waypoint != .Some(block) && w.core.rules.flag("locator_bar") {
+        w.players[t].tracking.waypoint = .Some(block)
+        let payload = coagulate.packets.player_waypoint(uuid, .Some(block))
+        for o in 0..w.players.len() {
+            if o != t {
+                send(w.core, mut out, w.players[o].conn, [payload.clone()])
+            }
+        }
+    }
+    // Entity.move: walking on the ground plays the block's step sound each block or so.
+    let hx = px - last_x
+    let hz = pz - last_z
+    let dist = (hx * hx + hz * hz).sqrt()
+    w.players[t].tracking.last_x = px
+    w.players[t].tracking.last_y = py
+    w.players[t].tracking.last_z = pz
+    if dist > 0.0 && on_ground {
+        w.players[t].tracking.move_dist += (dist * 0.6).to_f32()
+        if w.players[t].tracking.move_dist > w.players[t].tracking.next_step {
+            w.players[t].tracking.next_step = w.players[t].tracking.move_dist.floor() + 1.0
+            let below = w.level.block_at(px.floor().to_i32(), (py - 0.2).floor().to_i32(), pz.floor().to_i32())
+            if step_sound(below) is .Some((sound_id, volume, pitch)) {
+                let seed = w.next_random().to_i64()
+                let payload = coagulate.packets.sound(sound_id, .Players, px, py, pz, volume * 0.15, pitch, seed)
+                for o in 0..w.players.len() {
+                    let ex = w.players[o].x - px
+                    let ey = w.players[o].y - py
+                    let ez = w.players[o].z - pz
+                    if o != t && ex * ex + ey * ey + ez * ez < 256.0 {
+                        send(w.core, mut out, w.players[o].conn, [payload.clone()])
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The step sound of a block: sound_event id, volume and pitch of its sound type.
+// TODO(codegen data): vanilla's block sound types; until pkg/vanilla has them, the blocks of
+// flat worlds.
+priv fn step_sound(state: u32) -> Option<(u32, f32, f32)> {
+    let block = vanilla.block.name(vanilla.block.block_of(state) ?? 0) ?? ""
+    let sound = match block {
+        "minecraft:grass_block" => "minecraft:block.grass.step",
+        "minecraft:dirt" => "minecraft:block.gravel.step",
+        "minecraft:stone" => "minecraft:block.stone.step",
+        "minecraft:bedrock" => "minecraft:block.stone.step",
+        _ => return .None,
+    }
+    let r = vanilla.Registry.by_name("minecraft:sound_event")?
+    .Some((r.entry_id(sound)?, 1.0, 1.0))
+}
+
+/// What a new player sees and makes others see when it joins: the waypoints of the others.
+pub fn World.waypoints_for(w: World, newcomer: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if !w.core.rules.flag("locator_bar") {
+        return out
+    }
+    for o in 0..w.players.len() {
+        if o != newcomer {
+            if w.players[o].tracking.waypoint is .Some(pos) {
+                out.push(coagulate.packets.player_waypoint(w.players[o].uuid, .Some(pos)))
+            }
+        }
+    }
+    out
+}

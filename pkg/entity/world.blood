@@ -1,0 +1,291 @@
+// The entities of one level: storage, the tick list, the entity sections that vanilla queries
+// walk, block and shape access, and the output for the server.
+namespace entity
+
+/// Something for the server to do or send after entity code ran.
+pub enum Out {
+    /// An event for every player that tracks the entity (and the entity itself when it is a player
+    /// and `and_self` is set).
+    ToTrackers { entity: i32, and_self: bool, event: Event }
+    /// An event for one player (by entity id).
+    ToPlayer { player: i32, event: Event }
+    /// An event for players near a position (vanilla `broadcast` with a range).
+    Near { x: f64, y: f64, z: f64, range: f64, except: i32, event: Event }
+    /// A mob attacked a player: the server applies the damage (`Player.hurtServer`) and, when it
+    /// hurt, the extra knockback `(knockback, kx, kz)` as `LivingEntity.knockback`.
+    PlayerAttacked { player: i32, attacker: i32, kind: DamageKind, amount: f32, knockback: f32, kx: f64, kz: f64 }
+    /// An effect for a player (`addEffect` from a mob hit).
+    PlayerEffect { player: i32, source: i32, effect: u32, amplifier: i32, duration: i32 }
+    /// Sets a player's fire time (`igniteForSeconds`).
+    PlayerIgnite { player: i32, seconds: f32 }
+}
+
+pub struct EntityWorld {
+    pub entities: Vec<Option<Entity>> = []
+    pub slots: Map<i32, u64> = Map.new()
+    pub free: Vec<u64> = []
+    /// Ids in the order they joined the tick list.
+    pub tick_order: Vec<i32> = []
+    pub sections: Map<i64, Vec<i32>> = Map.new()
+    /// Section keys per section x, sorted as vanilla's LongAVLTreeSet (signed order).
+    pub section_columns: Map<i32, Vec<i64>> = Map.new()
+    pub shapes: ShapeTable = ShapeTable.new()
+    pub state_shapes: Map<u32, Shape> = Map.new()
+    /// Vanilla's entity id counter (shared with players).
+    pub last_id: i32 = 0
+    pub out: Vec<Out> = []
+    /// Ids of entities that left the world since the server last took them (for untracking).
+    pub removed_log: Vec<i32> = []
+    pub game_time: i64 = 0
+    pub min_y: i32 = -64
+    pub height: i32 = 384
+    /// Seed source for per-entity randoms (vanilla seeds them from System.nanoTime).
+    pub seed_source: core.LegacyRandom = core.LegacyRandom.new(0)
+    pub frozen: bool = false
+    pub tags: Tags = Tags {}
+    /// Outline and interaction shapes by (kind << 32 | state), for ray clips.
+    pub clip_shapes: Map<u64, Shape> = Map.new()
+    /// The players of the level, set by the server before the entity tick.
+    pub players: Vec<PlayerInfo> = []
+    pub player_randoms: Map<i32, core.LegacyRandom> = Map.new()
+    /// The level random (vanilla seeds it at random): explosions and experience merges use it.
+    pub random: core.LegacyRandom = core.LegacyRandom.new(0)
+    pub env: LevelEnv = LevelEnv {}
+    /// Explosions that damage code started (an end crystal hit); they run after the entity.
+    pub pending_explosions: Vec<Explosion> = []
+    /// The points of interest of the level.
+    pub poi: PoiStorage = PoiStorage {}
+}
+
+pub fn EntityWorld.new(min_y: i32, height: i32, seed: i64) -> EntityWorld {
+    EntityWorld { min_y, height, seed_source: core.LegacyRandom.new(seed) }
+}
+
+/// Takes the shared entity id counter and the level random from the level (vanilla has one
+/// counter for all entities, players included, and one level random). Call before entity code that can create entities, and `give_ids` after.
+pub fn EntityWorld.take_ids(mut w: EntityWorld, lvl: world.Level) {
+    w.last_id = lvl.entities.last_id
+    w.random = lvl.rng
+}
+
+pub fn EntityWorld.give_ids(w: EntityWorld, mut lvl: world.Level) {
+    lvl.entities.last_id = w.last_id
+    lvl.rng = w.random
+}
+
+pub fn EntityWorld.next_id(mut w: EntityWorld) -> i32 {
+    w.last_id += 1
+    w.last_id
+}
+
+/// `SectionPos.asLong`.
+pub fn section_key(x: i32, y: i32, z: i32) -> i64 {
+    ((x.to_i64() & 4194303) << 42) | (y.to_i64() & 1048575) | ((z.to_i64() & 4194303) << 20)
+}
+
+pub fn section_key_x(k: i64) -> i32 { (k >> 42).to_i32() }
+pub fn section_key_y(k: i64) -> i32 { ((k << 44) >> 44).to_i32() }
+pub fn section_key_z(k: i64) -> i32 { ((k << 22) >> 42).to_i32() }
+
+pub fn section_of(p: core.Vec3) -> i64 { section_key(floor(p.x) >> 4, floor(p.y) >> 4, floor(p.z) >> 4) }
+
+priv fn EntityWorld.section_add(mut w: EntityWorld, key: i64, id: i32) {
+    if !w.sections.contains(key) {
+        w.sections.insert(key, [])
+        let x = section_key_x(key)
+        if !w.section_columns.contains(x) { w.section_columns.insert(x, []) }
+        if w.section_columns.get_view(x) is .Some(col) {
+            let keys = col.to_owned()
+            let at: u64 = 0
+            while at < keys.len() && keys[at] < key { at += 1 }
+            let _ = try keys.insert(at, key)
+            w.section_columns.insert(x, keys)
+        }
+    }
+    if w.sections.get_view(key) is .Some(list) {
+        let l = list.to_owned()
+        l.push(id)
+        w.sections.insert(key, l)
+    }
+}
+
+priv fn EntityWorld.section_remove(mut w: EntityWorld, key: i64, id: i32) {
+    let .Some(list) = w.sections.get_view(key) else { return }
+    let l = list.to_owned()
+    let at = l.find_index { v => v == id }
+    if at is .Some(i) { let _ = try l.remove(i) }
+    if l.is_empty() {
+        let _ = w.sections.remove(key)
+        let x = section_key_x(key)
+        if w.section_columns.get_view(x) is .Some(col) {
+            let keys = col.to_owned()
+            keys.retain { k => k != key }
+            if keys.is_empty() {
+                let _ = w.section_columns.remove(x)
+            } else {
+                w.section_columns.insert(x, keys)
+            }
+        }
+    } else {
+        w.sections.insert(key, l)
+    }
+}
+
+/// Adds an entity (vanilla `addFreshEntity` storage part): it joins its section and the end of
+/// the tick list.
+pub fn EntityWorld.add(mut w: EntityWorld, move e: Entity) {
+    let id = e.id
+    let key = section_of(e.pos)
+    e.section_key = key
+    let slot = if w.free.is_empty() {
+        w.entities.push(.None)
+        w.entities.len() - 1
+    } else {
+        w.free.pop() ?? 0
+    }
+    w.entities[slot] = .Some(e)
+    w.slots.insert(id, slot)
+    w.tick_order.push(id)
+    w.section_add(key, id)
+}
+
+pub fn EntityWorld.contains(w: EntityWorld, id: i32) -> bool { w.slots.contains(id) }
+
+/// Takes an entity out of its slot to run its code; `put` returns it.
+pub fn EntityWorld.take(mut w: EntityWorld, id: i32) -> Option<Entity> {
+    let .Some(slot) = w.slots.get_view(id) else { return .None }
+    let s = slot.to_owned()
+    std.mem.replace(mut w.entities[s], .None)
+}
+
+/// Returns a taken entity, moves it between sections when it changed section, and drops it when
+/// it was removed.
+pub fn EntityWorld.put(mut w: EntityWorld, move e: Entity) {
+    let id = e.id
+    let .Some(slot) = w.slots.get_view(id) else { return }
+    let s = slot.to_owned()
+    if e.removed.is_some() {
+        w.removed_log.push(id)
+        w.section_remove(e.section_key, id)
+        let _ = w.slots.remove(id)
+        w.free.push(s)
+        w.tick_order.retain { v => v != id }
+        return
+    }
+    let key = section_of(e.pos)
+    if key != e.section_key {
+        w.section_remove(e.section_key, id)
+        w.section_add(key, id)
+        e.section_key = key
+    }
+    w.entities[s] = .Some(e)
+}
+
+pub fn EntityWorld.get(w: EntityWorld, id: i32) -> Option<view Entity> {
+    let .Some(slot) = w.slots.get_view(id) else { return .None }
+    let s = slot.to_owned()
+    if w.entities[s] is .Some(e) { return .Some(e) }
+    .None
+}
+
+/// Ids of entities whose bounding box intersects `bb`, in vanilla's section walk order
+/// (`EntitySectionStorage.getEntities`), without `except`.
+pub fn EntityWorld.entities_in(w: EntityWorld, bb: core.Aabb, except: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let x_min = floor(bb.min_x - 2.0) >> 4
+    let y_min = floor(bb.min_y - 4.0) >> 4
+    let z_min = floor(bb.min_z - 2.0) >> 4
+    let x_max = floor(bb.max_x + 2.0) >> 4
+    let y_max = floor(bb.max_y + 0.0) >> 4
+    let z_max = floor(bb.max_z + 2.0) >> 4
+    for x in x_min..x_max + 1 {
+        let .Some(col) = w.section_columns.get_view(x) else { continue }
+        for key in col {
+            let y = section_key_y(key)
+            let z = section_key_z(key)
+            if y < y_min || y > y_max || z < z_min || z > z_max { continue }
+            let .Some(list) = w.sections.get_view(key) else { continue }
+            for id in list {
+                if id == except { continue }
+                let .Some(slot) = w.slots.get_view(id) else { continue }
+                if w.entities[slot.to_owned()] is .Some(e) {
+                    if e.bb.intersects(bb) { out.push(id) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Block state at a position; air outside loaded chunks and the build height.
+pub fn block(mut lvl: world.Level, x: i32, y: i32, z: i32) -> u32 { lvl.block_at(x, y, z) }
+
+pub fn is_air(state: u32) -> bool { vanilla.block.flag(state, .Air) }
+
+/// The collision shape of a state at the origin (no entity context), from vanilla's exact
+/// VoxelShape data.
+pub fn EntityWorld.collision_shape(mut w: EntityWorld, state: u32) -> Shape {
+    if w.state_shapes.get_view(state) is .Some(s) { return s.to_owned() }
+    let id = vanilla.block.collision_shape(state) ?? 0
+    let s = w.vanilla_shape(id)
+    w.state_shapes.insert(state, s)
+    s
+}
+
+/// A vanilla shape id as a `Shape` in this world's table.
+pub fn EntityWorld.vanilla_shape(mut w: EntityWorld, id: u32) -> Shape {
+    if vanilla.shape.is_empty(id) { return EMPTY }
+    if vanilla.shape.is_block(id) { return BLOCK }
+    let sx = vanilla.shape.size(id, 0)
+    let sy = vanilla.shape.size(id, 1)
+    let sz = vanilla.shape.size(id, 2)
+    let n = (sx * sy * sz).to_u64()
+    let words: Vec<u64> = Vec.filled((n + 63) / 64, 0u64)
+    let mn: [u32; 3] = [sx, sy, sz]
+    let mx: [u32; 3] = [0, 0, 0]
+    for x in 0..sx {
+        for y in 0..sy {
+            for z in 0..sz {
+                if vanilla.shape.is_full(id, x, y, z) {
+                    let i = ((x * sy + y) * sz + z).to_u64()
+                    words[i >> 6] = words[i >> 6] | (1u64 << (i & 63))
+                    mn = [std.num.min(mn[0], x), std.num.min(mn[1], y), std.num.min(mn[2], z)]
+                    mx = [std.num.max(mx[0], x + 1), std.num.max(mx[1], y + 1), std.num.max(mx[2], z + 1)]
+                }
+            }
+        }
+    }
+    let ff: [u32; 3] = [0, 0, 0]
+    let lf: [u32; 3] = [0, 0, 0]
+    for a in 0..3 {
+        ff[a] = (vanilla.shape.first_full(id, a.to_u8()) ?? mn[a].to_i32()).to_u32()
+        lf[a] = (vanilla.shape.last_full(id, a.to_u8()) ?? mx[a].to_i32()).to_u32()
+    }
+    let disc = Disc.Table(w.shapes.add_grid(Grid { sx, sy, sz, bits: words, min: ff, max: lf }))
+    let cube = (vanilla.shape.kind(id) ?? "") == "CubeVoxelShape"
+    let cs: Vec<Coords> = []
+    for axis in 0..3 {
+        if cube || vanilla.shape.coords_is_cube_range(id, axis.to_u8()) {
+            cs.push(Coords { base: Base.Cube(vanilla.shape.size(id, axis.to_u8())) })
+        } else {
+            let values = vanilla.shape.coords(id, axis.to_u8())
+            if values.len() == 2 {
+                cs.push(Coords { base: Base.Pair(values[0], values[1]) })
+            } else {
+                cs.push(Coords { base: Base.Table(w.shapes.add_list(values)) })
+            }
+        }
+    }
+    Shape { disc, xs: cs[0], ys: cs[1], zs: cs[2], cube }
+}
+
+/// The id of the entity with this UUID (vanilla `ServerLevel.getEntity(UUID)`).
+pub fn EntityWorld.find_uuid(w: EntityWorld, u: core.Uuid) -> Option<i32> {
+    for id in w.tick_order {
+        let .Some(slot) = w.slots.get_view(id) else { continue }
+        if w.entities[slot.to_owned()] is .Some(e) {
+            if e.uuid == u { return .Some(id) }
+        }
+    }
+    .None
+}

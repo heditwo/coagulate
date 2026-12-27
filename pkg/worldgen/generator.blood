@@ -1,0 +1,315 @@
+/// `NoiseBasedChunkGenerator`: settings loading and the terrain step of one chunk.
+namespace worldgen
+
+pub struct NoiseGenerator {
+    pub settings_id: str
+    pub rs: RandomState
+    pub palette: Palette
+    pub material: MaterialData
+    pub system: MaterialSystem
+    pub root_rule: u32
+    pub final_density: u32
+    pub aquifer: Option<Vec<u32>>
+    pub picker: FluidPicker
+    pub min_y: i32
+    pub height: i32
+    /// The level (dimension type) bounds; chunks have this height.
+    pub level_min_y: i32
+    pub level_height: i32
+    pub sea_level: i32
+    pub eroded_badlands: Option<u32>
+    pub frozen_ocean: Option<u32>
+    pub deep_frozen_ocean: Option<u32>
+    pub carvers: Vec<Carver>
+    /// For each biome index, the indices into `carvers` in biome order.
+    pub biome_carvers: Vec<Vec<u32>>
+    pub uncarvable: Vec<str>
+}
+
+priv fn biome_opt(m: MaterialData, id: str) -> Option<u32> { m.biome_index(id) }
+
+pub fn NoiseGenerator.new(pack: DataPack, settings_id: str, seed: i64) -> NoiseGenerator fails { DataError } {
+    let s = pack.parse("worldgen/noise_settings", settings_id)?
+    let noise = json_field(s, "noise")?
+    let min_y = json_i32(json_field(noise, "min_y")?)?
+    let height = json_i32(json_field(noise, "height")?)?
+    let sea_level = json_i32(json_field(s, "sea_level")?)?
+    let legacy = json_field(s, "legacy_random_source")?.as_bool() ?? false
+    let rs = RandomState.new(DfGraph.new(), seed, legacy, Anchors { min_y, height, sea_level })
+    let palette = Palette.new()
+    let default_fluid = palette.parse_state(json_field(s, "default_fluid")?)?
+    let router = json_field(s, "noise_router")?
+    let final_node = rs.graph.parse(pack, json_field(router, "final_density")?)?
+    let surface_node = rs.graph.parse(pack, json_field(router, "chunk_surface_level")?)?
+    let material = MaterialData.new(pack)?
+    let root_rule = material.parse_rule(pack, mut rs.graph, mut palette, json_field(s, "material_rule")?)?
+    let system = MaterialSystem.new(mut rs, pack, mut palette, sea_level, surface_node)?
+    let aquifer: Option<Vec<u32>> = .None
+    if json_opt(s, "aquifers") is .Some(a) {
+        let nodes: Vec<u32> = []
+        for key in ["barrier", "fluid_level_floodedness", "fluid_level_spread", "lava", "exclusion", "surface_level"] {
+            nodes.push(rs.graph.parse(pack, json_field(a, key)?)?)
+        }
+        let samplers: Vec<u32> = []
+        for n in nodes { samplers.push(rs.sampler(n)) }
+        aquifer = .Some(samplers)
+    }
+    let final_density = rs.sampler(final_node)
+    let carver_ids: Vec<str> = []
+    let carvers: Vec<Carver> = []
+    let biome_carvers: Vec<Vec<u32>> = []
+    for id in material.biome_ids {
+        let b = pack.parse("worldgen/biome", id)?
+        let list: Vec<u32> = []
+        let cv = json_field(b, "carvers")?
+        let names: Vec<str> = []
+        if cv.is_array() {
+            for i in 0..cv.len() {
+                let .Some(e) = cv.at_view(i) else { continue }
+                names.push(full_id(json_str(e.to_owned())?))
+            }
+        } else if cv.is_str() {
+            let s = json_str(cv)?
+            if s.starts_with("#") { for n in pack.tag("worldgen/carver", s[1..s.len()].clone())? { names.push(n.clone()) } } else { names.push(full_id(s)) }
+        }
+        for n in names {
+            let found: Option<u64> = .None
+            for k in 0..carver_ids.len() { if carver_ids[k] == n { found = .Some(k) } }
+            let k = if found is .Some(f) { f } else {
+                carvers.push(Carver.parse(pack.parse("worldgen/carver", n)?)?)
+                carver_ids.push(n.clone())
+                carver_ids.len() - 1
+            }
+            list.push(k.to_u32())
+        }
+        biome_carvers.push(list)
+    }
+    let uncarvable = pack.tag("block", "minecraft:uncarvable")?
+    let water = palette.id("minecraft:water")
+    let lava = palette.id("minecraft:lava")
+    NoiseGenerator {
+        settings_id: full_id(settings_id), rs, palette, material: material.clone(), system, root_rule, final_density, aquifer,
+        picker: FluidPicker { sea_level, default_fluid, water, lava }, min_y, height, level_min_y: min_y, level_height: height, sea_level,
+        eroded_badlands: biome_opt(material, "minecraft:eroded_badlands"),
+        frozen_ocean: biome_opt(material, "minecraft:frozen_ocean"),
+        deep_frozen_ocean: biome_opt(material, "minecraft:deep_frozen_ocean"),
+        carvers, biome_carvers, uncarvable,
+    }
+}
+
+/// `generateCarvingMask`. `carver_biomes` holds the carver biome of the 17 x 17 source chunks
+/// around the chunk, indexed `(dx + 8) * 17 + (dz + 8)`.
+pub fn NoiseGenerator.carving_mask(g: NoiseGenerator, chunk_x: i32, chunk_z: i32, carver_biomes: Vec<u32>) -> Option<CarvingMask> {
+    let a = g.rs.anchors
+    let mask = CarvingMask.new(std.num.max(a.min_y, g.level_min_y) + 1, std.num.min(a.min_y + a.height - 1, g.level_min_y + g.level_height - 1) - 7)
+    let random = Random.worldgen(Random.legacy(0))
+    for dx in -8i32..=8 {
+        for dz in -8i32..=8 {
+            let sx = chunk_x + dx
+            let sz = chunk_z + dz
+            let biome = carver_biomes[((dx + 8) * 17 + (dz + 8)).to_u64()]
+            let index: i64 = 0
+            for k in g.biome_carvers[biome.to_u64()] {
+                let carver = g.carvers[k.to_u64()]
+                random.set_large_feature_seed(g.rs.seed.wrapping_add(index), sx, sz)
+                if carver.is_start_chunk(mut random) { carver.carve(a, mut random, chunk_x, chunk_z, sx, sz, mut mask) }
+                index += 1
+            }
+        }
+    }
+    if mask.any { .Some(mask) } else { .None }
+}
+
+/// `fillFromNoise`, `buildSurface` and, when `carvers` is true, `applyCarvers` (without blending).
+/// `src` and `cs` pick the carver biome of each source chunk; `beard` holds the structure beards.
+pub fn NoiseGenerator.fill_terrain(mut g: NoiseGenerator, pack: DataPack, chunk_x: i32, chunk_z: i32, biomes: ChunkBiomes, carvers: bool, mut src: BiomeSource, cs: ClimateSampler, move beard: Beardifier) -> TerrainChunk fails { DataError } {
+    let min_x = chunk_x * 16
+    let min_z = chunk_z * 16
+    let v = Volume.blocks(16, g.height, 16, min_x, g.min_y, min_z)
+    let ctx = Ctx.cached()
+    ctx.beard = .Some(beard)
+    let nc = NoiseChunk.new(g.rs, mut ctx, v, g.final_density, g.aquifer.clone(), g.picker)
+    let mask: Option<CarvingMask> = .None
+    if carvers {
+        let cb: Vec<u32> = []
+        for dx in -8i32..=8 {
+            for dz in -8i32..=8 {
+                cb.push(src.noise_biome(g.rs.samplers, mut ctx, cs, (chunk_x + dx) << 2, 0, (chunk_z + dz) << 2))
+            }
+        }
+        mask = g.carving_mask(chunk_x, chunk_z, cb)
+    }
+    let mctx = MatCtx.new(mut g.rs, mut ctx, pack, g.material, g.system, g.root_rule, nc.volume_with_blocks())?
+    let chunk = TerrainChunk.new(min_x, min_z, g.level_min_y, g.level_height)
+    for x in 0..16i32 {
+        let bx = v.block_x(x)
+        for z in 0..16i32 {
+            let bz = v.block_z(z)
+            let col = nc.prepare_column(g.rs, mut ctx, x, z)
+            let initial_height = col.min_y + col.top_index + 1
+            let surface_biome = biomes.get(bx, initial_height, bz)
+            if g.eroded_badlands is .Some(b) {
+                if surface_biome == b { g.extend_eroded_badlands(mut col, bx, bz) }
+            }
+            g.fill_column(mut chunk, mut nc, mut mctx, mut ctx, biomes, col, bx, bz, mask)
+            let frozen = (g.frozen_ocean is .Some(f) && f == surface_biome) || (g.deep_frozen_ocean is .Some(d) && d == surface_biome)
+            if frozen {
+                let min_surface = mctx.min_surface_level(g.rs, mut ctx)
+                g.extend_frozen_ocean(mut chunk, min_surface, g.material.climates[surface_biome.to_u64()], bx, bz, initial_height, mask)
+            }
+        }
+    }
+    chunk
+}
+
+priv fn carved(mask: Option<CarvingMask>, x: i32, y: i32, z: i32) -> bool {
+    if mask is .Some(m) { return m.is_carved(x & 15, y, z & 15) }
+    false
+}
+
+priv fn NoiseGenerator.fill_column(g: NoiseGenerator, mut chunk: TerrainChunk, mut nc: NoiseChunk, mut mctx: MatCtx, mut ctx: Ctx, biomes: ChunkBiomes, col: NoiseColumn, bx: i32, bz: i32, mask: Option<CarvingMask>) {
+    let min_gen = g.level_min_y
+    let max_gen = g.level_min_y + g.level_height - 1
+    mctx.update_xz(g.system, g.rs, bx, bz, col.gradient_x, col.gradient_z)
+    let solid_above: i32 = 0
+    let fluid_height: i32 = std.i32.MIN
+    let next_ceiling: i32 = std.i32.MAX
+    let carved_top = false
+    loop (y: i32 = col.top_index) {
+        if y < 0 { break }
+        let by = col.block_y(y)
+        let in_range = by >= min_gen && by <= max_gen
+        let is_carved = carved(mask, bx, by, bz)
+        let block = col.blocks[y.to_u64()]
+        if block == AIR {
+            solid_above = 0
+            fluid_height = std.i32.MIN
+            carved_top = carved_top && is_carved
+        } else if block != SOLID {
+            if fluid_height == std.i32.MIN { fluid_height = by + 1 }
+            if in_range {
+                chunk.set(bx, by, bz, block)
+                if col.fluid_updates[y.to_u64()] { chunk.mark(bx, by, bz) }
+            }
+            carved_top = carved_top && is_carved
+        } else {
+            if y <= next_ceiling { next_ceiling = col.ceiling_below(y) }
+            solid_above += 1
+            if in_range {
+                let solid_below = y - next_ceiling + 1
+                mctx.update_y(solid_above, solid_below, fluid_height, by)
+                let state = mctx.apply(g.material, g.system, g.rs, mut ctx, biomes, mctx.root, bx, by, bz)
+                if is_carved && (state == SOLID || !g.uncarvable.contains(g.palette.block(state))) {
+                    let aq = nc.aquifer.compute_substance(g.rs, mut ctx, bx, by, bz, 0.0)
+                    if aq == AIR {
+                        carved_top = carved_top || solid_above == 1
+                        continue(y - 1)
+                    }
+                    if aq != SOLID {
+                        carved_top = carved_top || solid_above == 1
+                        chunk.set(bx, by, bz, aq)
+                        if nc.aquifer.enabled && nc.aquifer.schedule_update { chunk.mark(bx, by, bz) }
+                        continue(y - 1)
+                    }
+                }
+                if carved_top {
+                    if state != SOLID && g.palette.is_block(state, "minecraft:dirt") {
+                        mctx.update_y(1, solid_below, fluid_height, by)
+                        state = mctx.apply(g.material, g.system, g.rs, mut ctx, biomes, mctx.root, bx, by, bz)
+                    }
+                    carved_top = false
+                }
+                if state != SOLID {
+                    chunk.set(bx, by, bz, state)
+                    if g.palette.has_fluid(state) { chunk.mark(bx, by, bz) }
+                }
+            }
+        }
+        continue(y - 1)
+    }
+}
+
+priv fn NoiseGenerator.extend_eroded_badlands(g: NoiseGenerator, mut col: NoiseColumn, x: i32, z: i32) {
+    let n = g.rs.samplers.noises
+    let s = g.system
+    let a = std.f64.abs(n[s.badlands_surface.to_u64()].get3(x.to_f64(), 0.0, z.to_f64()).to_f64() * 8.25)
+    let b = (n[s.badlands_pillar.to_u64()].get3(x.to_f64() * 0.2, 0.0, z.to_f64() * 0.2) * 15.0f32).to_f64()
+    let pillar = java_min_f64(a, b)
+    if pillar <= 0.0 { return }
+    let floor = std.f64.abs(n[s.badlands_pillar_roof.to_u64()].get3(x.to_f64() * 0.75, 0.0, z.to_f64() * 0.75).to_f64() * 1.5)
+    let top = 64.0 + java_min_f64(pillar * pillar * 2.5, std.f64.ceil(floor * 50.0) + 24.0)
+    let max_block_y = col.min_y + col.blocks.len().to_i32() - 1
+    let start = std.num.min(floor_i32(top), max_block_y)
+    if col.min_y + col.top_index + 1 > start { return }
+    loop (y: i32 = start) {
+        if y < col.min_y { break }
+        let block = col.get(y)
+        if block == SOLID { break }
+        if g.palette.is_block(block, "minecraft:water") { return }
+        continue(y - 1)
+    }
+    loop (y: i32 = start) {
+        if y < col.min_y || col.get(y) != AIR { break }
+        col.set_solid(y)
+        continue(y - 1)
+    }
+}
+
+priv fn NoiseGenerator.extend_frozen_ocean(mut g: NoiseGenerator, mut chunk: TerrainChunk, min_surface: i32, climate: BiomeClimate, x: i32, z: i32, height: i32, mask: Option<CarvingMask>) {
+    let n = g.rs.samplers.noises
+    let s = g.system
+    let a = std.f64.abs(n[s.iceberg_surface.to_u64()].get3(x.to_f64(), 0.0, z.to_f64()).to_f64() * 8.25)
+    let b = (n[s.iceberg_pillar.to_u64()].get3(x.to_f64() * 1.28, 0.0, z.to_f64() * 1.28) * 15.0f32).to_f64()
+    let iceberg = java_min_f64(a, b)
+    if iceberg <= 1.8 { return }
+    let roof = std.f64.abs(n[s.iceberg_pillar_roof.to_u64()].get3(x.to_f64() * 1.17, 0.0, z.to_f64() * 1.17).to_f64() * 1.5)
+    let top = java_min_f64(iceberg * iceberg * 1.2, std.f64.ceil(roof * 40.0) + 14.0)
+    if biome_temperature(climate, x, g.sea_level, z, g.sea_level) > 0.1f32 { top = top - 2.0 }
+    if top <= 2.0 { return }
+    let extension_bottom = g.sea_level.to_f64() - top - 7.0
+    top = top + g.sea_level.to_f64()
+    let extension_top = top
+    let random = s.noise_random.at(x, 0, z)
+    let max_snow_depth = 2 + random.next_int_bound(4)
+    let min_snow_height = g.sea_level + 18 + random.next_int_bound(10)
+    let snow_depth: i32 = 0
+    let snow = g.palette.id("minecraft:snow_block")
+    let packed = g.palette.id("minecraft:packed_ice")
+    let max_gen = g.level_min_y + g.level_height - 1
+    loop (y: i32 = std.num.max(height, top.to_i32() + 1)) {
+        if y < min_surface { break }
+        let block = chunk.get(x, y, z)
+        let place = (block == AIR && y < extension_top.to_i32() && random.next_double() > 0.01)
+            || (g.palette.is_block(block, "minecraft:water") && y > extension_bottom.to_i32() && y < g.sea_level && random.next_double() > 0.15)
+        if place {
+            let state = if snow_depth <= max_snow_depth && y > min_snow_height { snow } else { packed }
+            if state == snow { snow_depth += 1 }
+            if y >= g.level_min_y && y <= max_gen && !carved(mask, x, y, z) {
+                chunk.set(x, y, z, state)
+                if g.palette.has_fluid(state) { chunk.mark(x, y, z) }
+            }
+        }
+        continue(y - 1)
+    }
+}
+/// `getBaseColumn`: the noise column (`SOLID`, fluids and air) of one block column.
+pub fn NoiseGenerator.base_column(g: NoiseGenerator, x: i32, z: i32) -> NoiseColumn {
+    let v = Volume.blocks(1, g.height, 1, x, g.min_y, z)
+    let ctx = Ctx.cached()
+    let nc = NoiseChunk.new(g.rs, mut ctx, v, g.final_density, g.aquifer.clone(), g.picker)
+    nc.prepare_column(g.rs, mut ctx, 0, 0)
+}
+
+/// `getFirstFreeHeight` for a heightmap type (`HM_*`).
+pub fn NoiseGenerator.first_free_height(g: NoiseGenerator, x: i32, z: i32, kind: u64) -> i32 {
+    let col = g.base_column(x, z)
+    if kind == HM_WORLD_SURFACE || kind == HM_WORLD_SURFACE_WG { return col.min_y + col.top_index + 1 }
+    loop (i: i32 = col.top_index) {
+        if i < 0 { break col.min_y }
+        if col.blocks[i.to_u64()] == SOLID { break col.min_y + i + 1 }
+        continue(i - 1)
+    }
+}
+
+/// `getFirstOccupiedHeight`.
+pub fn NoiseGenerator.first_occupied_height(g: NoiseGenerator, x: i32, z: i32, kind: u64) -> i32 { g.first_free_height(x, z, kind) - 1 }

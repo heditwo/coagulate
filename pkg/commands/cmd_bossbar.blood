@@ -1,0 +1,485 @@
+// /bossbar and the custom boss bars (CustomBossEvents, CustomBossEvent, ServerBossEvent). The bars
+// live in State; the packets that players must get are queued in State.boss_events.
+namespace commands
+
+pub const BOSSBAR_COLORS: [str; 7] = ["pink", "blue", "red", "green", "yellow", "purple", "white"]
+pub const BOSSBAR_OVERLAYS: [str; 5] = ["progress", "notched_6", "notched_10", "notched_12", "notched_20"]
+
+/// BossBarColor.getFormatting.
+priv const BOSSBAR_FORMATTING: [str; 7] = ["red", "blue", "dark_red", "green", "yellow", "dark_blue", "white"]
+
+pub const BOSSBAR_DARKEN_SCREEN: u8 = 1
+pub const BOSSBAR_PLAY_MUSIC: u8 = 2
+pub const BOSSBAR_CREATE_FOG: u8 = 4
+
+pub struct BossBar {
+    /// The custom id, such as minecraft:foo.
+    pub id: str
+    /// The packet id (BossEvent.getId); a new random one at each server start.
+    pub uuid: Uuid
+    pub name: Component
+    /// Indexes into BOSSBAR_COLORS and BOSSBAR_OVERLAYS (the packet ordinals).
+    pub color: u8 = 6
+    pub overlay: u8 = 0
+    /// BOSSBAR_* bits.
+    pub flags: u8 = 0
+    pub visible: bool = true
+    pub value: i32 = 0
+    pub max: i32 = 100
+    pub progress: f32 = 0.0
+    /// The saved players (CustomBossEvent.players), online or not.
+    pub players: Vec<Uuid> = []
+    /// The online players that see the bar (ServerBossEvent.players).
+    pub online: Vec<u64> = []
+}
+
+/// The bars in insertion order and the table size of vanilla's HashMap, which sets the order in
+/// which vanilla lists them.
+pub struct BossBars {
+    pub bars: Vec<BossBar> = []
+    pub capacity: u64 = 16
+}
+
+/// A ClientboundBossEventPacket for one player.
+pub enum BossBarEvent {
+    Add { player: u64, uuid: Uuid, name: Component, progress: f32, color: u8, overlay: u8, flags: u8 }
+    Remove { player: u64, uuid: Uuid }
+    Progress { player: u64, uuid: Uuid, progress: f32 }
+    Name { player: u64, uuid: Uuid, name: Component }
+    Style { player: u64, uuid: Uuid, color: u8, overlay: u8 }
+    Properties { player: u64, uuid: Uuid, flags: u8 }
+}
+
+@overflow(wrap)
+priv fn identifier_hash(id: str) -> i32 {
+    let colon = id.find(":") ?? 0
+    let ns: str = id[0..colon].clone()
+    let path: str = id[colon + 1..].clone()
+    31 * java_string_hash(ns) + java_string_hash(path)
+}
+
+priv fn hash_bucket(id: str, capacity: u64) -> u64 {
+    let h = bits(identifier_hash(id).to_i64()) & 0xFFFFFFFF
+    (h ^ (h >> 16)) & (capacity - 1)
+}
+
+/// The bar indexes in vanilla's HashMap iteration order: by bucket, then by insertion.
+pub fn BossBars.order(b: BossBars) -> Vec<u64> {
+    let keyed: Vec<(u64, u64)> = []
+    for i in 0..b.bars.len() {
+        keyed.push((hash_bucket(b.bars[i].id, b.capacity), i))
+    }
+    keyed.sort_by { x, y => if x.0 != y.0 { cmp_u64(x.0, y.0) } else { cmp_u64(x.1, y.1) } }
+    let out: Vec<u64> = []
+    for k in keyed { out.push(k.1) }
+    out
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+pub fn BossBars.index(b: BossBars, id: str) -> Option<u64> {
+    b.bars.find_index { x => x.id == id }
+}
+
+pub fn BossBars.add(mut b: BossBars, move bar: BossBar) {
+    b.bars.push(bar)
+    if b.bars.len().to_f64() > b.capacity.to_f64() * 0.75 {
+        b.capacity *= 2
+    }
+}
+
+/// CustomBossEvent.getDisplayName: [name] in the color, with the id as hover and insertion.
+pub fn BossBar.display(b: BossBar) -> Component {
+    let out = square_brackets(b.name.clone())
+    out.style.color = .Some(BOSSBAR_FORMATTING[b.color.to_u64()])
+    let hover = nbt.Compound.new()
+    hover.put_string("action", "show_text")
+    hover.put("value", literal(b.id).to_tag())
+    out.style.hover_event = .Some(nbt.Tag.compound(move hover))
+    out.style.insertion = .Some(b.id.clone())
+    out
+}
+
+priv fn BossBar.add_event(b: BossBar, player: u64) -> BossBarEvent {
+    .Add { player, uuid: b.uuid, name: b.name.clone(), progress: b.progress, color: b.color, overlay: b.overlay, flags: b.flags }
+}
+
+/// ServerBossEvent.addPlayer; the saved set is CustomBossEvent's.
+priv fn bar_add_player(mut st: State, i: u64, player: u64, uuid: Uuid) {
+    let b = st.bossbars.bars[i].clone()
+    if !b.online.contains(player) {
+        st.bossbars.bars[i].online.push(player)
+        if b.visible { st.boss_events.push(b.add_event(player)) }
+    }
+    if !b.players.contains(uuid) { st.bossbars.bars[i].players.push(uuid) }
+}
+
+/// ServerBossEvent.removePlayer.
+priv fn bar_remove_online(mut st: State, i: u64, player: u64) {
+    let b = st.bossbars.bars[i].clone()
+    if b.online.contains(player) {
+        st.bossbars.bars[i].online.retain { p => p != player }
+        if b.visible { st.boss_events.push(.Remove { player, uuid: b.uuid }) }
+    }
+}
+
+priv fn bar_broadcast(mut st: State, i: u64, kind: u8) {
+    let b = st.bossbars.bars[i].clone()
+    if !b.visible { return }
+    for p in b.online {
+        let e: BossBarEvent = match kind {
+            0 => .Progress { player: p, uuid: b.uuid, progress: b.progress },
+            1 => .Name { player: p, uuid: b.uuid, name: b.name.clone() },
+            2 => .Style { player: p, uuid: b.uuid, color: b.color, overlay: b.overlay },
+            _ => .Properties { player: p, uuid: b.uuid, flags: b.flags },
+        }
+        st.boss_events.push(e)
+    }
+}
+
+/// Math.clamp(float, 0, 1): NaN (0 / 0 after execute store max 0) stays NaN.
+priv fn java_clamp01(v: f32) -> f32 {
+    if v != v { return v }
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn bar_set_progress(mut st: State, i: u64) {
+    let b = st.bossbars.bars[i].clone()
+    let p = java_clamp01(b.value.to_f32() / b.max.to_f32())
+    if p != b.progress || p != p {
+        st.bossbars.bars[i].progress = p
+        bar_broadcast(mut st, i, 0)
+    }
+}
+
+/// CustomBossEvent.setValue or setMax for execute store: no feedback, and packets only when the
+/// progress changes. A bar that no longer exists is skipped.
+pub fn bossbar_store<H: Host>(mut h: H, mut st: State, id: str, into_value: bool, value: i32) {
+    let .Some(i) = st.bossbars.index(id) else { return }
+    if into_value { st.bossbars.bars[i].value = value } else { st.bossbars.bars[i].max = value }
+    bar_set_progress(mut st, i)
+}
+
+/// CustomBossEvents.onPlayerConnect: the bars that saved this player show to it again.
+pub fn State.bossbar_player_joined(mut st: State, player: u64, uuid: Uuid) {
+    for i in st.bossbars.order() {
+        if st.bossbars.bars[i].players.contains(uuid) {
+            bar_add_player(mut st, i, player, uuid)
+        }
+    }
+}
+
+/// CustomBossEvents.onPlayerDisconnect.
+pub fn State.bossbar_player_left(mut st: State, player: u64) {
+    for i in 0..st.bossbars.bars.len() {
+        st.bossbars.bars[i].online.retain { p => p != player }
+    }
+}
+
+/// Mth.createInsecureUUID from the command random.
+@overflow(wrap)
+priv fn insecure_uuid(mut st: State) -> Uuid {
+    st.rng = st.rng * 6364136223846793005 + 1442695040888963407
+    let hi = st.rng
+    st.rng = st.rng * 6364136223846793005 + 1442695040888963407
+    let lo = st.rng
+    Uuid { hi: (hi & 0xFFFFFFFFFFFF0FFF) | 0x4000, lo: (lo & 0x3FFFFFFFFFFFFFFF) | 0x8000000000000000 }
+}
+
+// ---- Saved form (data/custom_boss_events.dat) ----
+
+/// The saved form of the bars: a compound of custom id to CustomBossEvent.Packed. Fields with
+/// the default value are left out, as vanilla's optional fields do.
+pub fn State.bossbars_to_nbt(st: State) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    for i in st.bossbars.order() {
+        let b = st.bossbars.bars[i].clone()
+        let c = nbt.Compound.new()
+        c.put("Name", b.name.to_tag())
+        if b.visible { c.put_bool("Visible", true) }
+        if b.value != 0 { c.put_int("Value", b.value) }
+        if b.max != 100 { c.put_int("Max", b.max) }
+        if b.color != 6 { c.put_string("Color", BOSSBAR_COLORS[b.color.to_u64()]) }
+        if b.overlay != 0 { c.put_string("Overlay", BOSSBAR_OVERLAYS[b.overlay.to_u64()]) }
+        if b.flags & BOSSBAR_DARKEN_SCREEN != 0 { c.put_bool("DarkenScreen", true) }
+        if b.flags & BOSSBAR_PLAY_MUSIC != 0 { c.put_bool("PlayBossMusic", true) }
+        if b.flags & BOSSBAR_CREATE_FOG != 0 { c.put_bool("CreateWorldFog", true) }
+        if !b.players.is_empty() {
+            let items: Vec<nbt.Tag> = []
+            for u in b.players {
+                items.push(.IntArray { value: u.to_ints() })
+            }
+            c.put("Players", nbt.Tag.list(items))
+        }
+        out.put(b.id, nbt.Tag.compound(move c))
+    }
+    out
+}
+
+priv fn name_index(names: [str], v: str) -> Option<u8> {
+    for i in 0..names.len() {
+        if names[i] == v { return .Some(i.to_u8()) }
+    }
+    .None
+}
+
+priv fn flag_of(c: nbt.Compound, key: str, bit: u8) -> u8 {
+    if (c.get_i64(key) ?? 0) != 0 { bit } else { 0 }
+}
+
+/// Loads the saved bars (CustomBossEvent.load). Entries that do not decode are skipped.
+pub fn State.load_bossbars(mut st: State, data: nbt.Compound) {
+    st.bossbars = BossBars {}
+    for e in data.entries() {
+        let .Some(c) = e.value.as_compound() else { continue }
+        let .Some(id) = parse_identifier(e.key) else { continue }
+        let .Some(name_tag) = c.get("Name") else { continue }
+        let .Ok(name) = component_from_tag(name_tag.to_owned()) else { continue }
+        let color = match c.get_str("Color") {
+            .Some(v) => name_index(BOSSBAR_COLORS, v) ?? 6,
+            .None => 6,
+        }
+        let overlay = match c.get_str("Overlay") {
+            .Some(v) => name_index(BOSSBAR_OVERLAYS, v) ?? 0,
+            .None => 0,
+        }
+        let players: Vec<Uuid> = []
+        if c.get_list("Players") is .Some(list) {
+            for t in list {
+                if t is .IntArray { value } {
+                    if value.len() == 4 {
+                        let hi = (bits(value[0].to_i64()) & 0xFFFFFFFF) << 32 | (bits(value[1].to_i64()) & 0xFFFFFFFF)
+                        let lo = (bits(value[2].to_i64()) & 0xFFFFFFFF) << 32 | (bits(value[3].to_i64()) & 0xFFFFFFFF)
+                        let u = Uuid { hi, lo }
+                        if !players.contains(u) { players.push(u) }
+                    }
+                }
+            }
+        }
+        let value = (c.get_i64("Value") ?? 0).to_i32()
+        let max = (c.get_i64("Max") ?? 100).to_i32()
+        let uuid = insecure_uuid(mut st)
+        let progress = java_clamp01(value.to_f32() / max.to_f32())
+        let flags = flag_of(c, "DarkenScreen", BOSSBAR_DARKEN_SCREEN) | flag_of(c, "PlayBossMusic", BOSSBAR_PLAY_MUSIC) | flag_of(c, "CreateWorldFog", BOSSBAR_CREATE_FOG)
+        st.bossbars.add(BossBar {
+            id, uuid, name, color, overlay, flags, players, value, max, progress,
+            visible: (c.get_i64("Visible") ?? 0) != 0,
+        })
+    }
+}
+
+// ---- The command ----
+
+priv fn bossbar_arg(st: State, ctx: Context) -> Result<u64, Fail> {
+    let id = arg_str(ctx, "id")
+    match st.bossbars.index(id) {
+        .Some(i) => .Ok(i),
+        .None => .Err(fail_tr("commands.bossbar.unknown", [.Str(id)])),
+    }
+}
+
+priv fn component_arg(ctx: Context, name: str) -> Component {
+    if ctx.arg(name) is .Some(v) {
+        if v is .Text(c) { return c.clone() }
+    }
+    empty()
+}
+
+/// EntityArgument.getOptionalPlayers.
+priv fn optional_players<H: Host>(h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<Vec<u64>, Fail> {
+    let sel: Selector = if ctx.arg(name) is .Some(v) { if v is .Entity(s) { s.clone() } else { Selector {} } } else { Selector {} }
+    find_players(h, mut st, sel, src)
+}
+
+priv fn player_names<H: Host>(h: H, st: State, players: Vec<u64>) -> Component {
+    let items: Vec<Component> = []
+    for p in players {
+        items.push(display_of(h, st, p))
+    }
+    format_list(items)
+}
+
+pub fn cmd_bossbar<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> Result<i32, Fail> {
+    match ctx.word(1) {
+        "add" => {
+            let id = arg_str(ctx, "id")
+            if st.bossbars.index(id).is_some() {
+                return .Err(fail_tr("commands.bossbar.create.failed", [.Str(id)]))
+            }
+            let name = resolve_component(h, mut st, src, .None, component_arg(ctx, "name"))?
+            let uuid = insecure_uuid(mut st)
+            st.bossbars.add(BossBar { id: id.clone(), uuid, name })
+            let shown = st.bossbars.bars[st.bossbars.bars.len() - 1].display()
+            src.success(mut h, translatable("commands.bossbar.create.success", [.Text(shown)]), true)
+            .Ok(st.bossbars.bars.len().to_i32())
+        },
+        "remove" => {
+            let i = bossbar_arg(st, ctx)?
+            for p in st.bossbars.bars[i].online.clone() {
+                bar_remove_online(mut st, i, p)
+            }
+            let shown = st.bossbars.bars[i].display()
+            let shown_id = st.bossbars.bars[i].id.clone()
+            st.bossbars.bars.retain { b => b.id != shown_id }
+            src.success(mut h, translatable("commands.bossbar.remove.success", [.Text(shown)]), true)
+            .Ok(st.bossbars.bars.len().to_i32())
+        },
+        "list" => {
+            let n = st.bossbars.bars.len()
+            if n == 0 {
+                src.success(mut h, tr("commands.bossbar.list.bars.none"), false)
+            } else {
+                let items: Vec<Component> = []
+                for i in st.bossbars.order() {
+                    items.push(st.bossbars.bars[i].display())
+                }
+                src.success(mut h, translatable("commands.bossbar.list.bars.some", [.Int(n.to_i64()), .Text(format_list(items))]), false)
+            }
+            .Ok(n.to_i32())
+        },
+        "get" => {
+            let i = bossbar_arg(st, ctx)?
+            let b = st.bossbars.bars[i].clone()
+            match ctx.word(3) {
+                "value" => {
+                    src.success(mut h, translatable("commands.bossbar.get.value", [.Text(b.display()), .Int(b.value.to_i64())]), true)
+                    .Ok(b.value)
+                },
+                "max" => {
+                    src.success(mut h, translatable("commands.bossbar.get.max", [.Text(b.display()), .Int(b.max.to_i64())]), true)
+                    .Ok(b.max)
+                },
+                "visible" => {
+                    let key = if b.visible { "commands.bossbar.get.visible.visible" } else { "commands.bossbar.get.visible.hidden" }
+                    src.success(mut h, translatable(key, [.Text(b.display())]), true)
+                    .Ok(if b.visible { 1 } else { 0 })
+                },
+                _ => {
+                    if b.online.is_empty() {
+                        src.success(mut h, translatable("commands.bossbar.get.players.none", [.Text(b.display())]), true)
+                    } else {
+                        let shown = online_in_list_order(h, b.online)
+                        src.success(mut h, translatable("commands.bossbar.get.players.some", [.Text(b.display()), .Int(b.online.len().to_i64()), .Text(player_names(h, st, shown))]), true)
+                    }
+                    .Ok(b.online.len().to_i32())
+                },
+            }
+        },
+        _ => set(mut h, mut st, ctx, src),
+    }
+}
+
+/// Vanilla keeps the online players in a HashSet of player objects, whose order changes between
+/// runs; Coagulate lists them in player list order.
+priv fn online_in_list_order<H: Host>(h: H, online: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in h.players() {
+        if online.contains(p) { out.push(p) }
+    }
+    for p in online {
+        if !out.contains(p) { out.push(p) }
+    }
+    out
+}
+
+priv fn set<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> Result<i32, Fail> {
+    let i = bossbar_arg(st, ctx)?
+    match ctx.word(3) {
+        "name" => {
+            let name = resolve_component(h, mut st, src, .None, component_arg(ctx, "name"))?
+            if st.bossbars.bars[i].name == name { return .Err(fail_tr("commands.bossbar.set.name.unchanged", [])) }
+            st.bossbars.bars[i].name = name
+            bar_broadcast(mut st, i, 1)
+            src.success(mut h, translatable("commands.bossbar.set.name.success", [.Text(st.bossbars.bars[i].display())]), true)
+            .Ok(0)
+        },
+        "color" => {
+            let c = name_index(BOSSBAR_COLORS, ctx.word(4)) ?? 6
+            if st.bossbars.bars[i].color == c { return .Err(fail_tr("commands.bossbar.set.color.unchanged", [])) }
+            st.bossbars.bars[i].color = c
+            bar_broadcast(mut st, i, 2)
+            src.success(mut h, translatable("commands.bossbar.set.color.success", [.Text(st.bossbars.bars[i].display())]), true)
+            .Ok(0)
+        },
+        "style" => {
+            let o = name_index(BOSSBAR_OVERLAYS, ctx.word(4)) ?? 0
+            if st.bossbars.bars[i].overlay == o { return .Err(fail_tr("commands.bossbar.set.style.unchanged", [])) }
+            st.bossbars.bars[i].overlay = o
+            bar_broadcast(mut st, i, 2)
+            src.success(mut h, translatable("commands.bossbar.set.style.success", [.Text(st.bossbars.bars[i].display())]), true)
+            .Ok(0)
+        },
+        "value" => {
+            let v = arg_int(ctx, "value")
+            if st.bossbars.bars[i].value == v { return .Err(fail_tr("commands.bossbar.set.value.unchanged", [])) }
+            st.bossbars.bars[i].value = v
+            bar_set_progress(mut st, i)
+            src.success(mut h, translatable("commands.bossbar.set.value.success", [.Text(st.bossbars.bars[i].display()), .Int(v.to_i64())]), true)
+            .Ok(v)
+        },
+        "max" => {
+            let v = arg_int(ctx, "max")
+            if st.bossbars.bars[i].max == v { return .Err(fail_tr("commands.bossbar.set.max.unchanged", [])) }
+            st.bossbars.bars[i].max = v
+            bar_set_progress(mut st, i)
+            src.success(mut h, translatable("commands.bossbar.set.max.success", [.Text(st.bossbars.bars[i].display()), .Int(v.to_i64())]), true)
+            .Ok(v)
+        },
+        "visible" => {
+            let v = arg_bool(ctx, "visible")
+            let b = st.bossbars.bars[i].clone()
+            if b.visible == v {
+                return .Err(fail_tr(if v { "commands.bossbar.set.visibility.unchanged.visible" } else { "commands.bossbar.set.visibility.unchanged.hidden" }, []))
+            }
+            st.bossbars.bars[i].visible = v
+            for p in b.online {
+                if v { st.boss_events.push(st.bossbars.bars[i].add_event(p)) } else { st.boss_events.push(.Remove { player: p, uuid: b.uuid }) }
+            }
+            let key = if v { "commands.bossbar.set.visible.success.visible" } else { "commands.bossbar.set.visible.success.hidden" }
+            src.success(mut h, translatable(key, [.Text(st.bossbars.bars[i].display())]), true)
+            .Ok(0)
+        },
+        _ => {
+            let targets: Vec<u64> = if ctx.arg("targets").is_some() { optional_players(h, mut st, ctx, src, "targets")? } else { [] }
+            let wanted: Vec<(u64, Uuid)> = []
+            for p in targets {
+                if h.entity(p) is .Some(info) { wanted.push((p, info.uuid)) }
+            }
+            let b = st.bossbars.bars[i].clone()
+            let to_remove: Vec<Uuid> = []
+            for u in b.players {
+                if (wanted.find_index { w => w.1 == u }).is_none() { to_remove.push(u) }
+            }
+            let to_add: Vec<(u64, Uuid)> = []
+            for w in wanted {
+                if !b.players.contains(w.1) { to_add.push(w) }
+            }
+            for u in to_remove {
+                for p in st.bossbars.bars[i].online.clone() {
+                    if h.entity(p) is .Some(info) {
+                        if info.uuid == u {
+                            bar_remove_online(mut st, i, p)
+                            break
+                        }
+                    }
+                }
+                st.bossbars.bars[i].players.retain { x => x != u }
+            }
+            for w in to_add {
+                bar_add_player(mut st, i, w.0, w.1)
+            }
+            if to_remove.is_empty() && to_add.is_empty() {
+                return .Err(fail_tr("commands.bossbar.set.players.unchanged", []))
+            }
+            let now = st.bossbars.bars[i].clone()
+            if now.online.is_empty() {
+                src.success(mut h, translatable("commands.bossbar.set.players.success.none", [.Text(now.display())]), true)
+            } else {
+                src.success(mut h, translatable("commands.bossbar.set.players.success.some", [.Text(now.display()), .Int(targets.len().to_i64()), .Text(player_names(h, st, targets))]), true)
+            }
+            .Ok(now.online.len().to_i32())
+        },
+    }
+}

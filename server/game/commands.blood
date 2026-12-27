@@ -1,0 +1,695 @@
+// Wiring of pkg/commands into the game: the World is the commands.Host, and console and RCON
+// lines run through the pkg/commands dispatcher. Entity handles are entity ids; players and the
+// entities of w.entities share one id counter, as in vanilla.
+namespace coagulate.game
+
+/// The command tree, the state that commands keep (scores, teams, storage, functions) and the
+/// RCON reply of the command that runs now.
+pub struct CommandSystem {
+    tree: commands.Tree
+    state: commands.State = commands.State {}
+    reply: str = ""
+    /// A forceload changed the forced chunks; their tickets update after the command.
+    forced_dirty: bool = false
+}
+
+pub fn CommandSystem.new() -> CommandSystem {
+    CommandSystem { tree: commands.Tree.vanilla() }
+}
+
+priv fn placeholder_tree() -> commands.Tree {
+    commands.Tree { arg: [], count: 0, parent: [], fork: [] }
+}
+
+/// Runs one console or RCON line through pkg/commands and returns the RCON reply: the plain text
+/// of each message, with no separator, as vanilla joins them.
+pub fn World.perform_command(mut w: World, line: str) -> str {
+    w.commands.reply = ""
+    w.core.admin.clear()
+    w.level.game_time = w.core.game_time.to_i64()
+    // perform needs the world and the command state at the same time.
+    let tree = std.mem.replace(mut w.commands.tree, placeholder_tree())
+    let state = std.mem.replace(mut w.commands.state, commands.State {})
+    let src = commands.server_source(w, .Rcon)
+    commands.perform(mut w, mut state, tree, src, line)
+    w.commands.tree = tree
+    w.commands.state = state
+    if w.commands.forced_dirty {
+        w.commands.forced_dirty = false
+        provide { coagulate.game.EntityHost } {
+            w.sync_forced_tickets()
+        }
+    }
+    w.commands.reply.clone()
+}
+
+// ---- Conversions ----
+
+priv fn to_command_uuid(u: core.Uuid) -> commands.Uuid {
+    commands.Uuid { hi: u.hi, lo: u.lo }
+}
+
+priv fn to_core_uuid(u: commands.Uuid) -> core.Uuid {
+    core.Uuid { hi: u.hi, lo: u.lo }
+}
+
+priv fn uuid_int_array(u: core.Uuid) -> nbt.Tag {
+    .IntArray { value: [(u.hi >> 32).to_u32().to_i32(), u.hi.to_u32().to_i32(), (u.lo >> 32).to_u32().to_i32(), u.lo.to_u32().to_i32()] }
+}
+
+/// The entity id of a handle; handles above the i32 range name nothing.
+priv fn handle_id(e: u64) -> Option<i32> {
+    if e > 0x7FFFFFFF { return .None }
+    .Some(e.to_i32())
+}
+
+priv fn is_overworld(dimension: str) -> bool {
+    dimension == OVERWORLD_NAME
+}
+
+/// Player.getDisplayName: the name with a click that suggests "/tell <name> ", a hover that
+/// shows the player, and the name as insertion.
+priv fn player_display(name: str, uuid: core.Uuid) -> commands.Component {
+    let click = nbt.Compound.new()
+    click.put_string("action", "suggest_command")
+    click.put_string("command", "/tell ${name} ")
+    let hover = nbt.Compound.new()
+    hover.put_string("action", "show_entity")
+    hover.put_string("id", "minecraft:player")
+    hover.put("uuid", uuid_int_array(uuid))
+    hover.put_string("name", name)
+    let c = commands.literal(name)
+    c.style.click_event = .Some(nbt.Tag.compound(move click))
+    c.style.hover_event = .Some(nbt.Tag.compound(move hover))
+    c.style.insertion = .Some(name.clone())
+    c
+}
+
+/// Entity.getDisplayName for an entity without a custom name: the type description, a hover that
+/// shows the entity, and the UUID as insertion.
+priv fn entity_display(kind: str, uuid: core.Uuid) -> commands.Component {
+    let key = "entity.${kind.replace(":", ".")}"
+    let name_tag = nbt.Compound.new()
+    name_tag.put_string("translate", key)
+    let hover = nbt.Compound.new()
+    hover.put_string("action", "show_entity")
+    hover.put_string("id", kind)
+    hover.put("uuid", uuid_int_array(uuid))
+    hover.put("name", nbt.Tag.compound(move name_tag))
+    let c = commands.tr(key)
+    c.style.hover_event = .Some(nbt.Tag.compound(move hover))
+    c.style.insertion = .Some(uuid.text())
+    c
+}
+
+priv fn player_info(p: Player) -> commands.EntityInfo {
+    commands.EntityInfo {
+        kind: "minecraft:player", uuid: to_command_uuid(p.uuid), dimension: OVERWORLD_NAME,
+        pos: commands.Vec3 { x: p.x, y: p.y, z: p.z }, x_rot: p.pitch, y_rot: p.yaw, eye_height: 1.62,
+        bbox: commands.Aabb { min_x: p.x - 0.3, min_y: p.y, min_z: p.z - 0.3, max_x: p.x + 0.3, max_y: p.y + 1.8, max_z: p.z + 0.3 },
+        alive: !p.dead, player: true, name: p.name.clone(), display: player_display(p.name, p.uuid), gamemode: p.game_mode,
+    }
+}
+
+priv fn entity_info(e: entity.Entity) -> commands.EntityInfo {
+    let kind = entity.type_name(e.type_id)
+    let display = entity_display(kind, e.uuid)
+    commands.EntityInfo {
+        kind: kind.clone(), uuid: to_command_uuid(e.uuid), dimension: OVERWORLD_NAME,
+        pos: commands.Vec3 { x: e.pos.x, y: e.pos.y, z: e.pos.z }, x_rot: e.x_rot, y_rot: e.y_rot, eye_height: e.eye_height.to_f64(),
+        bbox: commands.Aabb { min_x: e.bb.min_x, min_y: e.bb.min_y, min_z: e.bb.min_z, max_x: e.bb.max_x, max_y: e.bb.max_y, max_z: e.bb.max_z },
+        alive: e.is_alive(), player: false, name: display.plain(), display, tags: e.tags.clone(),
+    }
+}
+
+priv fn degrees_wrapped(v: f64) -> f64 {
+    let r = v % 360.0
+    if r >= 180.0 { r - 360.0 } else if r < -180.0 { r + 360.0 } else { r }
+}
+
+// ---- Reads that do not load chunks ----
+
+/// The block state at a position, without making a missing chunk (Host methods only read).
+priv fn peek_block(l: world.Level, x: i32, y: i32, z: i32) -> u32 {
+    if !l.in_height(y) { return l.void_air }
+    let s = l.dimension.section_index(y)
+    let i = world.index_of(x.to_u32(), y.to_u32(), z.to_u32())
+    match l.chunks.get_view(world.chunk_key(world.chunk_coord(x), world.chunk_coord(z))) {
+        .Some(c) => c.sections[s].blocks.get(i),
+        .None => if s < l.template.len() { l.template[s].blocks.get(i) } else { l.void_air },
+    }
+}
+
+priv fn peek_biome(l: world.Level, x: i32, y: i32, z: i32) -> u32 {
+    let cy = std.num.clamp(y, l.dimension.min_y, l.dimension.min_y + l.dimension.height.to_i32() - 1)
+    let s = l.dimension.section_index(cy)
+    let i = world.index_of(x.to_u32(), cy.to_u32(), z.to_u32())
+    match l.chunks.get_view(world.chunk_key(world.chunk_coord(x), world.chunk_coord(z))) {
+        .Some(c) => c.sections[s].biomes.get(i),
+        .None => if s < l.template.len() { l.template[s].biomes.get(i) } else { 0 },
+    }
+}
+
+priv fn peek_block_entity(l: world.Level, x: i32, y: i32, z: i32) -> Option<nbt.Compound> {
+    if !l.in_height(y) { return .None }
+    let .Some(c) = l.chunks.get_view(world.chunk_key(world.chunk_coord(x), world.chunk_coord(z))) else { return .None }
+    let .Some(be) = c.block_entities.get_view(world.block_entity_key(x, y, z)) else { return .None }
+    .Some(world.full_tag(be.to_owned(), x, y, z))
+}
+
+priv fn time_marker_names() -> Vec<str> {
+    ["minecraft:day", "minecraft:midnight", "minecraft:night", "minecraft:noon"]
+}
+
+// ---- Helpers on the world ----
+
+priv fn World.player_index(w: World, e: u64) -> Option<u64> {
+    let .Some(id) = handle_id(e) else { return .None }
+    w.players.find_index({ p => p.entity_id == id })
+}
+
+priv fn World.player_index_by_uuid(w: World, u: core.Uuid) -> Option<u64> {
+    w.players.find_index({ p => p.uuid == u })
+}
+
+priv fn World.operator_level(w: World, u: core.Uuid) -> Option<i32> {
+    for o in w.core.ops {
+        if o.uuid == u { return .Some(o.level) }
+    }
+    .None
+}
+
+/// A system message in a player's chat, sent on the next tick.
+priv fn World.send_system_chat(mut w: World, i: u64, msg: commands.Component) {
+    w.players[i].outbox.push(coagulate.packets.system_chat_text(protocol.Text.from_tag(msg.to_tag())))
+}
+
+/// A message to the server: an admin broadcast of the RCON source goes to the admin lines that
+/// the tick logs as "System chat: [Rcon: ...]"; other messages go to the log.
+priv fn World.log_system(mut w: World, msg: commands.Component) {
+    if msg.content is .Translatable { key, args, .. } {
+        if key == "chat.type.admin" && args.len() == 2 && args[0].plain() == "Rcon" {
+            w.core.admin.push(args[1].plain())
+            return
+        }
+    }
+    w.core.logs.push("System chat: ${msg.plain()}")
+}
+
+/// ServerPlayer.teleportTo for a player: the position packet carries the offsets for relative
+/// axes, and the chunk view follows the new position.
+priv fn World.teleport_player_to(mut w: World, i: u64, pos: commands.Vec3, y_rot: f32, x_rot: f32, relative: i32) {
+    let (ox, oy, oz, oyaw, opitch) = (w.players[i].x, w.players[i].y, w.players[i].z, w.players[i].yaw, w.players[i].pitch)
+    let x = if (relative & commands.REL_X) != 0 { ox + pos.x } else { pos.x }
+    let y = if (relative & commands.REL_Y) != 0 { oy + pos.y } else { pos.y }
+    let z = if (relative & commands.REL_Z) != 0 { oz + pos.z } else { pos.z }
+    let yaw = if (relative & commands.REL_Y_ROT) != 0 { oyaw + y_rot } else { y_rot }
+    let pitch = if (relative & commands.REL_X_ROT) != 0 { opitch + x_rot } else { x_rot }
+    let id = w.players[i].teleport_seq + 1
+    w.players[i].teleport_seq = id
+    w.players[i].pending_teleport = id
+    w.players[i].x = x
+    w.players[i].y = y
+    w.players[i].z = z
+    w.players[i].yaw = degrees_wrapped(yaw.to_f64()).to_f32()
+    w.players[i].pitch = std.num.clamp(degrees_wrapped(pitch.to_f64()), -90.0, 90.0).to_f32()
+    let payloads: Vec<Vec<u8>> = []
+    payloads.push(coagulate.packets.player_position(coagulate.packets.Teleport { id, x: pos.x, y: pos.y, z: pos.z, yaw: y_rot, pitch: x_rot, relative }))
+    let cx = chunk_of(x)
+    let cz = chunk_of(z)
+    if cx != w.players[i].center_x || cz != w.players[i].center_z {
+        w.players[i].center_x = cx
+        w.players[i].center_z = cz
+        payloads.push(coagulate.packets.set_chunk_cache_center(cx, cz))
+        update_view(w.core, mut w.players[i], mut payloads)
+    }
+    for pl in move payloads {
+        w.players[i].outbox.push(pl)
+    }
+}
+
+/// ServerPlayer.setGameMode without the chat message (the gamemode command sends it).
+priv fn World.change_game_mode(mut w: World, i: u64, mode: u8) {
+    let old = w.players[i].game_mode
+    let id = w.players[i].entity_id
+    let uuid = w.players[i].uuid
+    w.players[i].game_mode = mode
+    let flags = abilities_flags(mode)
+    w.players[i].outbox.push(coagulate.packets.player_abilities(flags, 0.05, 0.1))
+    let info = coagulate.packets.player_info_game_mode(uuid, mode.to_i32())
+    for k in 0..w.players.len() {
+        w.players[k].outbox.push(info.clone())
+    }
+    w.players[i].outbox.push(coagulate.packets.game_event(3, mode.to_f32()))
+    w.players[i].outbox.push(coagulate.packets.player_abilities(flags, 0.05, 0.1))
+    if (mode == 1) != (old == 1) {
+        w.players[i].outbox.push(coagulate.packets.interaction_ranges(id, mode == 1))
+    }
+}
+
+/// The permission level a player gets in the entity event 24 + level.
+priv fn World.send_op_level(mut w: World, u: core.Uuid, level: i32) {
+    let .Some(i) = w.player_index_by_uuid(u) else { return }
+    let id = w.players[i].entity_id
+    w.players[i].outbox.push(coagulate.packets.entity_event(id, (24 + std.num.clamp(level, 0, 4)).to_u8()))
+}
+
+impl commands.Host for World {
+    // ---- Messages ----
+    fn deliver(mut h: World, to: commands.Origin, msg: commands.Component) {
+        match to {
+            .Rcon => h.commands.reply.push(msg.plain()),
+            .Console => h.log_system(msg),
+            .Player(p) => {
+                if h.player_index(p) is .Some(i) { h.send_system_chat(i, msg) }
+            },
+            .Silent => {},
+        }
+    }
+    fn informs_admins(h: World, o: commands.Origin) -> bool { o != .Silent }
+    fn is_op(h: World, player: u64) -> bool {
+        let .Some(i) = h.player_index(player) else { return false }
+        h.operator_level(h.players[i].uuid).is_some()
+    }
+    fn permission_level(h: World, player: u64) -> u8 {
+        let .Some(i) = h.player_index(player) else { return 0 }
+        std.num.clamp(h.operator_level(h.players[i].uuid) ?? 0, 0, 4).to_u8()
+    }
+    fn log_chat(mut h: World, msg: commands.ChatMessage) {
+        h.core.logs.push("[Not Secure] ${msg.decorated().plain()}")
+    }
+    fn broadcast_system(mut h: World, msg: commands.Component) {
+        h.core.logs.push("System chat: ${msg.plain()}")
+        for i in 0..h.players.len() {
+            h.send_system_chat(i, msg)
+        }
+    }
+
+    // ---- Entities and players ----
+    fn players(h: World) -> Vec<u64> {
+        let out: Vec<u64> = []
+        for p in h.players { out.push(p.entity_id.to_u64()) }
+        out
+    }
+    fn player_by_name(h: World, name: str) -> Option<u64> {
+        let lower = name.lower()
+        for p in h.players {
+            if p.name.lower() == lower { return .Some(p.entity_id.to_u64()) }
+        }
+        .None
+    }
+    fn player_by_uuid(h: World, u: commands.Uuid) -> Option<u64> {
+        let i = h.player_index_by_uuid(to_core_uuid(u))?
+        .Some(h.players[i].entity_id.to_u64())
+    }
+    fn entity_by_uuid(h: World, u: commands.Uuid) -> Option<u64> {
+        let wanted = to_core_uuid(u)
+        if h.player_index_by_uuid(wanted) is .Some(i) { return .Some(h.players[i].entity_id.to_u64()) }
+        for id in h.entities.tick_order {
+            if h.entities.get(id) is .Some(e) {
+                if e.uuid == wanted { return .Some(id.to_u64()) }
+            }
+        }
+        .None
+    }
+    /// Players and entities in the order they joined the level: by entity id, as ids only grow.
+    fn entities_in(h: World, dimension: str) -> Vec<u64> {
+        if !is_overworld(dimension) { return [] }
+        let ids: Vec<i32> = []
+        for p in h.players { ids.push(p.entity_id) }
+        for id in h.entities.tick_order { ids.push(id) }
+        ids.sort()
+        let out: Vec<u64> = []
+        for id in ids { out.push(id.to_u64()) }
+        out
+    }
+    fn entity(h: World, e: u64) -> Option<commands.EntityInfo> {
+        if h.player_index(e) is .Some(i) { return .Some(player_info(h.players[i])) }
+        let id = handle_id(e)?
+        let found = h.entities.get(id)?
+        .Some(entity_info(found))
+    }
+    fn entity_nbt(h: World, e: u64) -> nbt.Compound {
+        if h.player_index(e) is .Some(i) { return player_nbt(h.players[i], h.gameplay_fields(h.players[i].entity_id)) }
+        let .Some(id) = handle_id(e) else { return nbt.Compound.new() }
+        match h.entities.get(id) {
+            .Some(found) => entity.save_without_id(found),
+            .None => nbt.Compound.new(),
+        }
+    }
+    fn is_living(h: World, e: u64) -> bool {
+        if h.player_index(e).is_some() { return true }
+        let .Some(id) = handle_id(e) else { return false }
+        match h.entities.get(id) {
+            .Some(found) => found.is_living(),
+            .None => false,
+        }
+    }
+    fn kill(mut h: World, e: u64) {
+        if h.player_index(e) is .Some(i) {
+            h.players[i].dead = true
+            h.players[i].outbox.push(coagulate.packets.set_health(0.0, 20, 5.0))
+            return
+        }
+        let .Some(id) = handle_id(e) else { return }
+        h.entities.take_ids(h.level)
+        if h.entities.take(id) is .Some(taken) {
+            let victim = taken
+            if victim.is_living() {
+                h.entities.kill_living(mut victim)
+            } else {
+                victim.set_removed(.Killed)
+            }
+            h.entities.put(victim)
+        }
+        h.entities.give_ids(mut h.level)
+    }
+    fn summon(mut h: World, dimension: str, data: nbt.Compound, pos: commands.Vec3, finalize: bool) -> Result<u64, u8> {
+        if !is_overworld(dimension) { return .Err(0) }
+        h.entities.take_ids(h.level)
+        let .Some(made) = h.entities.load_from_nbt(data) else {
+            h.entities.give_ids(mut h.level)
+            return .Err(0)
+        }
+        let e = made
+        if h.entity_by_uuid(to_command_uuid(e.uuid)).is_some() {
+            h.entities.give_ids(mut h.level)
+            return .Err(1)
+        }
+        e.set_pos(pos.x, pos.y, pos.z)
+        e.set_old_pos_and_rot()
+        let id = e.id
+        h.entities.add(e)
+        h.entities.give_ids(mut h.level)
+        .Ok(id.to_u64())
+    }
+    fn add_tag(mut h: World, e: u64, tag: str) -> bool {
+        let .Some(id) = handle_id(e) else { return false }
+        let .Some(taken) = h.entities.take(id) else { return false }
+        let target = taken
+        let added = !target.tags.contains(tag) && target.tags.len() < 1024
+        if added { target.tags.push(tag.clone()) }
+        h.entities.put(target)
+        added
+    }
+    fn remove_tag(mut h: World, e: u64, tag: str) -> bool {
+        let .Some(id) = handle_id(e) else { return false }
+        let .Some(taken) = h.entities.take(id) else { return false }
+        let target = taken
+        let had = target.tags.contains(tag)
+        target.tags.retain { t => t != tag }
+        h.entities.put(target)
+        had
+    }
+    fn teleport(mut h: World, e: u64, dimension: str, pos: commands.Vec3, y_rot: f32, x_rot: f32, relative: i32) -> bool {
+        if !is_overworld(dimension) { return false }
+        if h.player_index(e) is .Some(i) {
+            h.teleport_player_to(i, pos, y_rot, x_rot, relative)
+            return true
+        }
+        let .Some(id) = handle_id(e) else { return false }
+        let .Some(taken) = h.entities.take(id) else { return false }
+        let target = taken
+        let x = if (relative & commands.REL_X) != 0 { target.pos.x + pos.x } else { pos.x }
+        let y = if (relative & commands.REL_Y) != 0 { target.pos.y + pos.y } else { pos.y }
+        let z = if (relative & commands.REL_Z) != 0 { target.pos.z + pos.z } else { pos.z }
+        let yaw = if (relative & commands.REL_Y_ROT) != 0 { target.y_rot + y_rot } else { y_rot }
+        let pitch = if (relative & commands.REL_X_ROT) != 0 { target.x_rot + x_rot } else { x_rot }
+        target.set_pos(x, y, z)
+        target.y_rot = degrees_wrapped(yaw.to_f64()).to_f32()
+        target.x_rot = std.num.clamp(degrees_wrapped(pitch.to_f64()), -90.0, 90.0).to_f32()
+        target.y_head_rot = target.y_rot
+        target.delta = core.Vec3 { x: target.delta.x, y: 0.0, z: target.delta.z }
+        target.on_ground = true
+        h.entities.put(target)
+        true
+    }
+    fn set_gamemode(mut h: World, player: u64, mode: u8) -> bool {
+        let .Some(i) = h.player_index(player) else { return false }
+        if h.players[i].game_mode == mode { return false }
+        h.change_game_mode(i, mode)
+        true
+    }
+    fn millis(h: World) -> i64 { h.core.wall_ms }
+
+    // ---- Profiles and operators ----
+    /// Offline mode: an online player, then the name cache; an unknown name gets a profile with
+    /// the name in lower case.
+    fn profile_by_name(h: World, name: str) -> Option<(str, commands.Uuid)> {
+        let lower = name.lower()
+        for p in h.players {
+            if p.name.lower() == lower { return .Some((p.name.clone(), to_command_uuid(p.uuid))) }
+        }
+        for e in h.core.usercache {
+            if e.name.lower() == lower { return .Some((e.name.clone(), to_command_uuid(e.uuid))) }
+        }
+        // Vanilla gives an unknown name a random version 4 UUID; this one is derived from the name.
+        let u = core.offline_uuid(lower)
+        .Some((lower, commands.Uuid { hi: (u.hi & 0xFFFFFFFFFFFF0FFF) | 0x4000, lo: u.lo }))
+    }
+    fn is_op_profile(h: World, u: commands.Uuid) -> bool { h.operator_level(to_core_uuid(u)).is_some() }
+    fn op(mut h: World, name: str, u: commands.Uuid) {
+        let uuid = to_core_uuid(u)
+        let level = h.core.settings.op_level
+        h.core.ops.push(Operator { uuid, name: name.clone(), level })
+        h.core.ops_changed = true
+        if h.player_index_by_uuid(uuid).is_none() && h.core.usercache.find_index({ e => e.uuid == uuid }).is_none() {
+            h.cache_profile(uuid, name)
+        }
+        h.send_op_level(uuid, level)
+    }
+    fn deop(mut h: World, u: commands.Uuid) {
+        let uuid = to_core_uuid(u)
+        h.core.ops.retain { o => o.uuid != uuid }
+        h.core.ops_changed = true
+        h.send_op_level(uuid, 0)
+    }
+    fn op_names(h: World) -> Vec<str> {
+        let out: Vec<str> = []
+        for o in h.core.ops { out.push(o.name.clone()) }
+        out
+    }
+
+    // ---- Blocks ----
+    fn is_loaded(h: World, dimension: str, x: i32, z: i32) -> bool {
+        is_overworld(dimension) && h.chunk_loaded(x >> 4, z >> 4)
+    }
+    fn build_limits(h: World, dimension: str) -> (i32, i32) {
+        (h.level.dimension.min_y, h.level.dimension.height.to_i32())
+    }
+    fn block(h: World, dimension: str, x: i32, y: i32, z: i32) -> u32 {
+        if !is_overworld(dimension) { return h.level.void_air }
+        peek_block(h.level, x, y, z)
+    }
+    fn set_block(mut h: World, dimension: str, x: i32, y: i32, z: i32, state: u32, flags: i32) -> bool {
+        if !is_overworld(dimension) { return false }
+        provide { coagulate.game.EntityHost } {
+            h.blocks.set_block(mut h.level, x, y, z, state, flags.to_u32(), blocks.UPDATE_LIMIT)
+        }
+    }
+    fn destroy_block(mut h: World, dimension: str, x: i32, y: i32, z: i32, drop: bool) -> bool {
+        if !is_overworld(dimension) { return false }
+        provide { coagulate.game.EntityHost } {
+            h.blocks.destroy_block(mut h.level, x, y, z, drop, blocks.UPDATE_LIMIT)
+        }
+    }
+    fn block_entity(h: World, dimension: str, x: i32, y: i32, z: i32) -> Option<nbt.Compound> {
+        if !is_overworld(dimension) { return .None }
+        peek_block_entity(h.level, x, y, z)
+    }
+    fn load_block_entity(mut h: World, dimension: str, x: i32, y: i32, z: i32, data: nbt.Compound) -> bool {
+        if !is_overworld(dimension) { return false }
+        if peek_block_entity(h.level, x, y, z).is_none() { return false }
+        h.level.merge_block_entity(x, y, z, data)
+        true
+    }
+    /// BlockInput.place: the shape update, the state, then the block entity data, which counts
+    /// as a change even when the state stays the same.
+    fn place_block(mut h: World, dimension: str, x: i32, y: i32, z: i32, state: u32, named: Vec<str>, data: Option<nbt.Compound>, flags: i32) -> bool {
+        if !is_overworld(dimension) { return false }
+        let changed = provide { coagulate.game.EntityHost } {
+            h.blocks.place_block_input(mut h.level, x, y, z, state, named, flags.to_u32())
+        }
+        if data is .Some(extra) {
+            if peek_block_entity(h.level, x, y, z).is_some() {
+                h.level.merge_block_entity(x, y, z, extra)
+                return true
+            }
+        }
+        changed
+    }
+    fn update_neighbours_on_block_set(mut h: World, dimension: str, x: i32, y: i32, z: i32, old: u32) {
+        if !is_overworld(dimension) { return }
+        provide { coagulate.game.EntityHost } {
+            h.blocks.update_neighbours_on_block_set(mut h.level, x, y, z, old)
+        }
+    }
+    fn biome(h: World, dimension: str, x: i32, y: i32, z: i32) -> str {
+        coagulate.persist.biome_name(peek_biome(h.level, x, y, z))
+    }
+
+    // ---- Chunks ----
+    fn forced_chunks(h: World, dimension: str) -> Vec<(i32, i32)> {
+        if !is_overworld(dimension) { return [] }
+        let out: Vec<(i32, i32)> = []
+        for key in h.core.forced { out.push((world.key_x(key), world.key_z(key))) }
+        out
+    }
+    fn set_chunk_forced(mut h: World, dimension: str, x: i32, z: i32, forced: bool) -> bool {
+        if !is_overworld(dimension) { return false }
+        let key = world.chunk_key(x, z)
+        if h.core.forced.contains(key) == forced { return false }
+        if forced { h.core.forced.push(key) } else { h.core.forced.retain { k => k != key } }
+        h.commands.forced_dirty = true
+        true
+    }
+    fn is_entity_ticking(h: World, dimension: str, cx: i32, cz: i32) -> bool {
+        is_overworld(dimension) && h.chunks.map.is_entity_ticking(cx, cz)
+    }
+
+    // ---- Clocks and weather ----
+    fn default_clock(h: World, dimension: str) -> Option<str> {
+        if is_overworld(dimension) { .Some(OVERWORLD_NAME) } else { .None }
+    }
+    fn clock_ticks(h: World, clock: str) -> i64 {
+        if clock == OVERWORLD_NAME { h.core.clock } else { 0 }
+    }
+    fn set_clock_ticks(mut h: World, clock: str, ticks: i64) {
+        if clock != OVERWORLD_NAME { return }
+        h.core.clock = ticks
+        h.core.pending_clock = true
+    }
+    fn add_clock_ticks(mut h: World, clock: str, ticks: i64) {
+        if clock != OVERWORLD_NAME { return }
+        h.core.clock += ticks
+        h.core.pending_clock = true
+    }
+    /// ServerClockManager.moveToTimeMarker: forward to the next tick of the day with the marker.
+    fn move_to_time_marker(mut h: World, clock: str, marker: str) -> u8 {
+        if clock != OVERWORLD_NAME { return 0 }
+        let .Some(mark) = marker_ticks(marker) else { return 0 }
+        let now = h.core.clock
+        let into = ((now % DAY_TICKS) + DAY_TICKS) % DAY_TICKS
+        if into == mark { return 1 }
+        h.core.clock = now - into + mark + (if mark < into { DAY_TICKS } else { 0 })
+        h.core.pending_clock = true
+        2
+    }
+    fn timeline(h: World, id: str) -> Option<(str, i64, i64)> {
+        if id != "minecraft:day" { return .None }
+        let into = ((h.core.clock % DAY_TICKS) + DAY_TICKS) % DAY_TICKS
+        .Some((OVERWORLD_NAME, into, (h.core.clock - into) / DAY_TICKS))
+    }
+    fn time_markers(h: World, clock: str) -> Vec<str> {
+        if clock == OVERWORLD_NAME { time_marker_names() } else { [] }
+    }
+    fn set_weather(mut h: World, clear_time: i32, rain_time: i32, raining: bool, thundering: bool) {
+        h.core.clear_time = clear_time.to_i64()
+        h.core.rain_time = rain_time.to_i64()
+        h.core.thunder_time = rain_time.to_i64()
+        h.core.raining = raining
+        h.core.thundering = thundering
+    }
+    /// RAIN_DELAY, RAIN_DURATION and THUNDER_DURATION.
+    fn sample_weather(mut h: World, kind: u8) -> i32 {
+        let ticks = match kind {
+            0 => h.uniform(12000, 180000),
+            1 => h.uniform(12000, 24000),
+            _ => h.uniform(3600, 15600),
+        }
+        ticks.to_i32()
+    }
+
+    // ---- Tick rate ----
+    fn tick_rate(h: World) -> f32 { h.core.tick_rate.to_f32() }
+    fn set_tick_rate(mut h: World, rate: f32) {
+        h.core.tick_rate = rate.to_f64()
+        h.core.pending_ticking_state = true
+    }
+    fn is_frozen(h: World) -> bool { h.core.frozen }
+    fn set_frozen(mut h: World, frozen: bool) {
+        h.core.frozen = frozen
+        if !frozen { h.core.step_remaining = 0 }
+        h.core.pending_ticking_state = true
+    }
+    fn is_sprinting(h: World) -> bool { h.core.sprint_remaining > 0 }
+    fn stop_sprinting(mut h: World) -> bool {
+        if h.core.sprint_remaining <= 0 { return false }
+        h.core.sprint_remaining = 0
+        true
+    }
+    fn is_stepping(h: World) -> bool { h.core.step_remaining > 0 }
+    fn stop_stepping(mut h: World) -> bool {
+        if h.core.step_remaining <= 0 { return false }
+        h.core.step_remaining = 0
+        h.core.pending_ticking_step = true
+        true
+    }
+    fn step(mut h: World, ticks: i32) -> bool {
+        if !h.core.frozen { return false }
+        h.core.step_remaining = ticks.to_i64()
+        h.core.pending_ticking_step = true
+        true
+    }
+    fn request_sprint(mut h: World, ticks: i32) -> bool {
+        let interrupted = h.core.sprint_remaining > 0
+        h.core.sprint_remaining = ticks.to_i64()
+        interrupted
+    }
+    fn average_tick_nanos(h: World) -> i64 {
+        if h.core.tick_times.is_empty() { return 0 }
+        let total: u64 = 0
+        for t in h.core.tick_times { total += t }
+        (total / h.core.tick_times.len()).to_i64()
+    }
+    fn tick_times(h: World) -> Vec<i64> {
+        let out: Vec<i64> = []
+        for t in h.core.tick_times { out.push(t.to_i64()) }
+        out
+    }
+
+    // ---- Saving ----
+    /// The tick thread saves after the command (core.save_request).
+    fn save_all(mut h: World, flush: bool) -> bool {
+        h.core.save_request = if flush { 2 } else { std.num.max(h.core.save_request, 1u8) }
+        true
+    }
+    fn set_autosave(mut h: World, on: bool) -> bool {
+        if h.core.autosave == on { return false }
+        h.core.autosave = on
+        true
+    }
+
+    // ---- Server ----
+    fn seed(h: World) -> i64 { h.core.settings.seed }
+    fn max_players(h: World) -> i32 { std.num.min(h.core.settings.max_players, 2147483647u64).to_i32() }
+    fn stop(mut h: World) { h.core.stopping = true }
+    fn rule(h: World, name: str) -> Option<i64> {
+        let k = h.core.rules.find(name)?
+        .Some(h.core.rules.list[k].value)
+    }
+    fn set_rule(mut h: World, name: str, value: i64) {
+        let .Some(k) = h.core.rules.find(name) else { return }
+        h.core.rules.list[k].value = value
+    }
+    fn difficulty(h: World) -> u8 { h.core.settings.difficulty }
+    fn set_difficulty(mut h: World, d: u8) {
+        h.core.settings.difficulty = d
+        h.core.pending_difficulty = true
+    }
+    fn default_gamemode(h: World) -> u8 { h.core.settings.game_mode }
+    fn set_default_gamemode(mut h: World, mode: u8) { h.core.settings.game_mode = mode }
+    fn game_time(h: World) -> i64 { h.core.game_time.to_i64() }
+    fn spawn(h: World) -> commands.Vec3 {
+        commands.Vec3 { x: h.core.spawn_x.to_f64(), y: h.core.spawn_y.to_f64(), z: h.core.spawn_z.to_f64() }
+    }
+    fn set_world_spawn(mut h: World, dimension: str, pos: commands.BlockPos, yaw: f32, pitch: f32) {
+        h.core.spawn_x = pos.x
+        h.core.spawn_y = pos.y
+        h.core.spawn_z = pos.z
+        let packet = coagulate.packets.set_default_spawn_position(pos.x, pos.y, pos.z)
+        for i in 0..h.players.len() {
+            h.players[i].outbox.push(packet.clone())
+        }
+    }
+}

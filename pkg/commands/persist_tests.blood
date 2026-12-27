@@ -1,0 +1,268 @@
+namespace commands
+
+// Saved data parity: ~/.cache/coagulate/scratch/commands-persist/fixtures/*.nbt are uncompressed
+// saved data files that the vanilla lab server wrote (Mojang-derived, never in the repository).
+// The tests load each file, save it again and want the bytes that vanilla writes after the
+// same load. Without the folder they return early.
+
+priv fn fixture(name: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    let path = "$home/.cache/coagulate/scratch/commands-persist/fixtures/$name"
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(std.sys.Fs.read(path)?)
+}
+
+priv fn file_data(bytes: [u8]) -> nbt.Compound fails { nbt.Error } {
+    let d = nbt.decode_named(bytes, nbt.Options.file())?
+    let .Some(root) = d.tag.as_compound() else { return nbt.Compound.new() }
+    root.get_compound("data").map { move c => c.to_owned() } ?? nbt.Compound.new()
+}
+
+/// The bytes of a saved data file without the gzip layer, as SavedDataStorage.encodeUnchecked
+/// builds the root.
+priv fn file_bytes(move data: nbt.Compound) -> Vec<u8> fails { nbt.EncodeError } {
+    let root = nbt.Compound.new()
+    root.put("data", nbt.Tag.compound(move data))
+    root.put_int("DataVersion", 5141)
+    nbt.encode_named("", nbt.Tag.compound(move root))?
+}
+
+/// The scoreboard content with the scores of each holder sorted by objective. Vanilla keeps the
+/// scores of a holder in a Reference2ObjectOpenHashMap keyed by the Objective instance, so their
+/// order comes from System.identityHashCode and changes from run to run.
+priv fn scores_by_objective(data: nbt.Compound) -> nbt.Compound {
+    let .Some(list) = data.get_list("PlayerScores") else { return data.clone() }
+    let items: Vec<nbt.Tag> = list.to_owned()
+    let start: u64 = 0
+    while start < items.len() {
+        let holder: str = items[start].as_compound().map { move c => c.get_str("Name").map { move s => s.to_owned() } ?? "" } ?? ""
+        let end = start
+        while end < items.len() && (items[end].as_compound().map { move c => c.get_str("Name").map { move s => s.to_owned() } ?? "" } ?? "") == holder { end += 1 }
+        let run: Vec<nbt.Tag> = items.slice(start, end)
+        run.sort_by { a, b => objective_cmp(a, b) }
+        for i in 0..run.len() { items[start + i] = run[i].clone() }
+        start = end
+    }
+    let out = data.clone()
+    out.put("PlayerScores", nbt.Tag.list(move items))
+    out
+}
+
+priv fn objective_cmp(a: nbt.Tag, b: nbt.Tag) -> Ordering {
+    let x: str = a.as_compound().map { move c => c.get_str("Objective").map { move s => s.to_owned() } ?? "" } ?? ""
+    let y: str = b.as_compound().map { move c => c.get_str("Objective").map { move s => s.to_owned() } ?? "" } ?? ""
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+test "persist: vanilla scoreboard files load and save to the same bytes" {
+    provide { std.sys.Host } {
+        // scoreboard_full.nbt is the file of a live server; scoreboard_reloaded.nbt is what vanilla
+        // saved after it loaded scoreboard_full.nbt. The holders differ in order because the
+        // load inserts them in file order, which changes the probe chains of the hash map.
+        for (name, want) in [("scoreboard_full.nbt", "scoreboard_reloaded.nbt"), ("scoreboard_empty.nbt", "scoreboard_empty.nbt")] {
+            let .Some(bytes) = fixture(name)? else { return }
+            let .Some(expected) = fixture(want)? else { return }
+            let st = State {}
+            st.load_scoreboard(file_data(bytes)?)
+            assert file_bytes(scores_by_objective(st.scoreboard_to_nbt()))? == file_bytes(scores_by_objective(file_data(expected)?))?
+        }
+        let .Some(bytes) = fixture("scoreboard_full.nbt")? else { return }
+        let st = State {}
+        st.load_scoreboard(file_data(bytes)?)
+        assert st.objectives.len() == 5
+        assert st.holders.len() == 34
+        assert st.score("alice", "pt_a") == .Some(5)
+        let list = st.scores.get_cloned("carol") ?? []
+        assert list.len() == 1 && !list[0].locked && list[0].value == 1
+        assert st.display.get_cloned("sidebar.team.red") == .Some("pt_t")
+        assert st.objective("pt_k").map { move o => o.render.clone() } == .Some("hearts")
+        assert st.objective("pt_t").map { move o => o.number_format.clone() } == .Some(.Some(nbt.parse_snbt("{type:\"blank\"}")?))
+        assert st.teams.len() == 3
+        assert st.team_order.keys() == ["pt_blue", "pt_c", "pt_red"]
+        let red = st.team("pt_red").map { move t => t.to_owned() } ?? Team { name: "", display: empty() }
+        assert red.color == .Some("red") && !red.friendly_fire && red.collision_rule == "pushOwnTeam"
+        assert red.prefix == literal("[R]")
+    }
+}
+
+test "persist: vanilla command storage files load and save to the same bytes" {
+    provide { std.sys.Host } {
+        for (name, ns) in [("storage_persisttest.nbt", "persisttest"), ("storage_persisttest_reloaded.nbt", "persisttest"), ("storage_cm.nbt", "cm")] {
+            let .Some(bytes) = fixture(name)? else { return }
+            let st = State {}
+            st.load_storage(ns, file_data(bytes)?)
+            let files = st.storage_files()
+            assert files.len() == 1
+            assert files[0].0 == ns
+            assert file_bytes(files[0].1.clone())? == bytes
+        }
+    }
+}
+
+test "persist: vanilla scheduled events files load and save to the same bytes" {
+    provide { std.sys.Host } {
+        for name in ["scheduled_full.nbt", "scheduled_empty.nbt"] {
+            let .Some(bytes) = fixture(name)? else { return }
+            let st = State {}
+            st.load_timers(file_data(bytes)?)
+            assert file_bytes(st.timers_to_nbt())? == bytes
+        }
+        let .Some(bytes) = fixture("scheduled_full.nbt")? else { return }
+        let st = State {}
+        st.load_timers(file_data(bytes)?)
+        assert st.timers.events.len() == 5
+        assert st.timers.next_seq == 5
+        assert st.timers.events[1].tag && st.timers.events[1].id == "#ct:group" && st.timers.events[1].name == "ct:group"
+        assert st.timers.events[1].trigger == 1595580
+    }
+}
+
+test "persist: empty state gives the vanilla empty files" {
+    let st = State {}
+    assert nbt.compound_to_snbt(st.scoreboard_to_nbt()) == "{}"
+    assert st.storage_files().is_empty()
+    let timers = st.timers_to_nbt()
+    assert timers.get_list("events").map { move l => l.len() } == .Some(0)
+    assert file_bytes(timers)? == [10u8, 0, 0, 10, 0, 4, 100, 97, 116, 97, 9, 0, 6, 101, 118, 101, 110, 116, 115, 0, 0, 0, 0, 0, 0, 3, 0, 11, 68, 97, 116, 97, 86, 101, 114, 115, 105, 111, 110, 0, 0, 20, 21, 0]
+}
+
+test "persist: team members are written in HashSet order" {
+    let st = State {}
+    let members: Vec<str> = ["carol"]
+    for i in 0..20 { members.push("m$i") }
+    members.retain { m => m != "m3" }
+    members.push("m3")
+    st.teams.push(Team { name: "pt_blue", display: literal("Blue"), members })
+    st.team_order.insert("pt_blue")
+    let data = st.scoreboard_to_nbt()
+    let .Some(teams) = data.get_list("Teams") else { assert false; return }
+    let .Some(team) = teams[0].as_compound() else { assert false; return }
+    let names: Vec<str> = []
+    let players: Vec<nbt.Tag> = team.get_list("Players").map { move l => l.to_owned() } ?? []
+    for p in players { names.push(p.as_str().map { move s => s.clone() } ?? "") }
+    assert names == ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8", "m9", "m11", "m10", "m13", "m12", "m15", "carol", "m14", "m17", "m16", "m19", "m18"]
+    assert nbt.to_snbt(nbt.Tag.compound(team.to_owned())).starts_with("{DisplayName:\"Blue\",Name:\"pt_blue\",Players:[")
+}
+
+test "persist: fields with default values are left out" {
+    let st = State {}
+    st.objectives.push(Objective { name: "a", criteria: "dummy", display: literal("a") })
+    st.objective_order.insert("a")
+    st.set_score("p", "a", 0)
+    let unlocked = Score { objective: "a", value: 3, locked: false }
+    st.holders.insert("q")
+    st.scores.insert("q", [unlocked])
+    st.display.insert("sidebar", "a")
+    st.display.insert("list", "a")
+    let text = nbt.compound_to_snbt(st.scoreboard_to_nbt())
+    assert text == "{PlayerScores:[{Objective:\"a\",Locked:1b,Name:\"p\"},{Objective:\"a\",Score:3,Name:\"q\"}],DisplaySlots:{sidebar:\"a\",list:\"a\"},Objectives:[{DisplayName:\"a\",Name:\"a\"}]}"
+}
+
+test "persist: number formats get their namespace in the file" {
+    let st = State {}
+    let fixed = nbt.parse_snbt("{type:\"fixed\",value:\"X\"}")?
+    st.objectives.push(Objective { name: "a", criteria: "trigger", display: literal("a"), number_format: .Some(fixed.clone()) })
+    st.objective_order.insert("a")
+    let data = st.scoreboard_to_nbt()
+    let .Some(list) = data.get_list("Objectives") else { assert false; return }
+    let .Some(o) = list[0].as_compound() else { assert false; return }
+    assert o.get_compound("format").map { move f => nbt.compound_to_snbt(f) } == .Some("{type:\"minecraft:fixed\",value:\"X\"}")
+    let back = State {}
+    back.load_scoreboard(data)
+    assert back.objectives[0].number_format == .Some(fixed)
+    assert back.objectives[0].criteria == "trigger"
+}
+
+test "persist: storage namespaces split into files and empty storages stay out" {
+    let st = State {}
+    st.storage.insert("a:x", nbt.parse_snbt_compound("{v:1}")?)
+    st.storage.insert("b:y/z", nbt.parse_snbt_compound("{w:2b}")?)
+    st.storage.insert("a:gone", nbt.Compound.new())
+    st.storage.insert("c:gone", nbt.Compound.new())
+    let files = st.storage_files()
+    assert files.len() == 3
+    assert files[0].0 == "a" && nbt.compound_to_snbt(files[0].1) == "{contents:{x:{v:1}}}"
+    assert files[1].0 == "b" && nbt.compound_to_snbt(files[1].1) == "{contents:{\"y/z\":{w:2b}}}"
+    assert files[2].0 == "c" && nbt.compound_to_snbt(files[2].1) == "{contents:{}}"
+    let back = State {}
+    back.load_storage("b", files[1].1)
+    assert back.storage.get_cloned("b:y/z") == .Some(nbt.parse_snbt_compound("{w:2b}")?)
+    let bad = nbt.parse_snbt_compound("{contents:{\"Bad Path\":{v:1},ok:{v:2},nc:3}}")?
+    back.load_storage("b", bad)
+    assert back.storage.len() == 2
+    assert back.storage.contains("b:ok")
+}
+
+test "persist: timers keep trigger then schedule order" {
+    let st = State {}
+    st.timers.schedule("ns:late", 50, false, "ns:late")
+    st.timers.schedule("#ns:t", 10, true, "ns:t")
+    st.timers.schedule("ns:early", 10, false, "ns:early")
+    let data = st.timers_to_nbt()
+    assert nbt.compound_to_snbt(data) == "{events:[{trigger_time:10L,callback:{id:\"ns:t\",type:\"minecraft:function_tag\"},id:\"#ns:t\"},{trigger_time:10L,callback:{id:\"ns:early\",type:\"minecraft:function\"},id:\"ns:early\"},{trigger_time:50L,callback:{id:\"ns:late\",type:\"minecraft:function\"},id:\"ns:late\"}]}"
+    let back = State {}
+    back.load_timers(data)
+    assert back.timers.events.len() == 3
+    assert back.timers.events[0].id == "#ns:t" && back.timers.events[0].seq == 1
+    assert back.timers_to_nbt() == st.timers_to_nbt()
+}
+
+test "persist: scoreboard load follows vanilla's rules for bad and repeated entries" {
+    let data = nbt.parse_snbt_compound("{Objectives:[{Name:\"a\",DisplayName:\"A\"},{Name:\"a\",DisplayName:\"dup\"},{Name:\"b\",CriteriaName:\"nope\",DisplayName:\"B\"},{Name:\"c\",DisplayName:\"C\",RenderType:\"bad\"},{Name:\"h\",CriteriaName:\"health\",DisplayName:\"H\",RenderType:\"hearts\"}],PlayerScores:[{Name:\"p\",Objective:\"a\",Score:4L,Locked:256},{Name:\"p\",Objective:\"zz\",Score:1},{Name:\"p\",Objective:\"a\",Score:2.7d}],DisplaySlots:{sidebar:\"zz\",list:\"a\",nope:\"a\"},Teams:[{Name:\"t\",Players:[\"p\",\"q\"]},{Name:\"u\",Players:[\"p\"]},{Name:\"v\",TeamColor:\"pink\"}]}")?
+    let st = State {}
+    st.load_scoreboard(data)
+    assert st.objective_order.keys().len() == 2
+    assert st.objective("a").map { move o => o.display.clone() } == .Some(literal("A"))
+    let list = st.scores.get_cloned("p") ?? []
+    assert list.len() == 1 && list[0].value == 2 && !list[0].locked
+    assert st.display.len() == 1 && st.display.get_cloned("list") == .Some("a")
+    assert st.teams.len() == 2
+    assert st.teams[0].members == ["q"] && st.teams[1].members == ["p"]
+}
+
+priv fn gen_value(mut t: std.Tape) -> nbt.Tag {
+    match t.uint_span(0, 7) {
+        0 => .Byte { value: t.draw<u8>().to_i8() },
+        1 => .Int { value: t.draw<u32>().to_i32() },
+        2 => .Long { value: t.draw<u64>().to_i64() },
+        3 => .Double { value: std.f64.from_bits(t.draw<u64>()) },
+        4 => nbt.Tag.string(t.utf8(6)),
+        5 => nbt.Tag.list([nbt.Tag.string(t.utf8(4)), nbt.Tag.string(t.utf8(4))]),
+        6 => nbt.Tag.list([.Int { value: 1 }]),
+        _ => nbt.Tag.compound(gen_record(mut t)),
+    }
+}
+
+priv fn gen_record(mut t: std.Tape) -> nbt.Compound {
+    let keys = ["Name", "Objective", "Score", "Locked", "DisplayName", "CriteriaName", "RenderType", "format", "display", "TeamColor", "Players", "type", "value", "id", "trigger_time", "callback", "contents"]
+    let c = nbt.Compound.new()
+    for _ in 0..t.uint_span(0, 5) {
+        c.put(keys[t.uint_span(0, keys.len() - 1)], gen_value(mut t))
+    }
+    c
+}
+
+test "persist: random saved data never traps the loaders" (seed: u64, mut t: std.Tape) {
+    let data = nbt.Compound.new()
+    for key in ["Objectives", "PlayerScores", "Teams", "events"] {
+        let items: Vec<nbt.Tag> = []
+        for _ in 0..t.uint_span(0, 3) { items.push(nbt.Tag.compound(gen_record(mut t))) }
+        data.put(key, nbt.Tag.list(move items))
+    }
+    data.put("DisplaySlots", nbt.Tag.compound(gen_record(mut t)))
+    data.put("contents", nbt.Tag.compound(gen_record(mut t)))
+    let st = State {}
+    st.load_scoreboard(data)
+    st.load_timers(data)
+    st.load_storage("ns", data)
+    let saved = st.scoreboard_to_nbt()
+    let again = State {}
+    again.load_scoreboard(saved)
+    assert nbt.compound_to_snbt(again.scoreboard_to_nbt()) == nbt.compound_to_snbt(saved)
+    let _ = st.timers_to_nbt()
+    let _ = st.storage_files()
+}
+
+
+
+

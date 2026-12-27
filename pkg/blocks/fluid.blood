@@ -1,0 +1,486 @@
+/// Water and lava (vanilla FlowingFluid, WaterFluid, LavaFluid, LiquidBlock and the
+/// LiquidBlockContainer blocks).
+namespace blocks
+
+/// The fluid registry id of a fluid kind (scheduled fluid ticks use it).
+pub fn Context.fluid_id(cx: Context, kind: Fluid) -> u32 {
+    match kind {
+        .Water => cx.ids.water_fluid,
+        .Lava => cx.ids.lava_fluid,
+        .Empty => 0,
+    }
+}
+
+pub fn is_falling(f: FluidState) -> bool { !f.source && f.amount == 8 && f.kind != .Empty }
+
+/// FlowingFluid.getOwnHeight.
+pub fn own_height(f: FluidState) -> f32 { f.amount.to_f32() / 9.0 }
+
+pub fn Context.fluid_at(cx: Context, level: world.Level, x: i32, y: i32, z: i32) -> FluidState {
+    cx.data.fluid(get(level, x, y, z))
+}
+
+/// FlowingFluid.getHeight: 1 when the same fluid is above.
+pub fn Context.fluid_height(cx: Context, level: world.Level, f: FluidState, x: i32, y: i32, z: i32) -> f32 {
+    if f.kind != .Empty && cx.fluid_at(level, x, y + 1, z).kind == f.kind { 1.0 } else { own_height(f) }
+}
+
+pub fn Context.tick_delay(cx: Context, kind: Fluid) -> i64 {
+    match kind {
+        .Water => 5,
+        .Lava => if cx.fast_lava { 10 } else { 30 },
+        .Empty => 0,
+    }
+}
+
+priv fn Context.drop_off(cx: Context, kind: Fluid) -> i32 {
+    if kind is .Lava && !cx.fast_lava { 2 } else { 1 }
+}
+
+priv fn Context.slope_find_distance(cx: Context, kind: Fluid) -> i32 {
+    if kind is .Lava && !cx.fast_lava { 2 } else { 4 }
+}
+
+priv fn Context.can_convert_to_source(cx: Context, kind: Fluid) -> bool {
+    if kind is .Lava { cx.lava_source_conversion } else { cx.water_source_conversion }
+}
+
+priv fn source_of(kind: Fluid) -> FluidState { FluidState { kind, amount: 8, source: true } }
+priv fn flowing(kind: Fluid, amount: i32) -> FluidState { FluidState { kind, amount: amount.to_u8(), source: false } }
+priv fn empty_fluid() -> FluidState { FluidState { kind: .Empty, amount: 0, source: false } }
+
+/// FluidState.createLegacyBlock: the liquid block of a fluid state (air for none).
+pub fn Context.legacy_block(cx: Context, f: FluidState) -> u32 {
+    if f.kind is .Empty { return cx.ids.air }
+    let level: i32 = if f.source { 0 } else { 8 - std.num.min(f.amount.to_i32(), 8) + (if is_falling(f) { 8 } else { 0 }) }
+    let block: u32 = if f.kind is .Water { cx.ids.water } else { cx.ids.lava }
+    with_prop(block, "level", "$level")
+}
+
+/// Whether the block of a state implements LiquidBlockContainer.
+pub fn Context.is_liquid_container(cx: Context, state: u32) -> bool {
+    let b: u64 = block_of(state).to_u64()
+    b < cx.liquid_containers.len() && cx.liquid_containers[b]
+}
+
+/// LiquidBlockContainer.canPlaceLiquid with no user: waterloggable blocks take water sources
+/// only; kelp, seagrass, barriers (creative players only) and double slabs take nothing.
+priv fn Context.can_place_liquid(cx: Context, state: u32, f: FluidState) -> bool {
+    if cx.kind(state) is .Kelp | .KelpPlant | .Seagrass | .TallSeagrass | .Barrier { return false }
+    if prop(state, "type") == "double" && prop(state, "waterlogged") != "" { return false }
+    f.kind is .Water && f.source
+}
+
+/// FlowingFluid.canHoldAnyFluid.
+priv fn Context.can_hold_any_fluid(cx: Context, state: u32) -> bool {
+    cx.is_liquid_container(state) || cx.tag_has(cx.tags.washed_away_by_fluids, state)
+}
+
+/// FlowingFluid.canHoldSpecificFluid.
+priv fn Context.can_hold_specific_fluid(cx: Context, state: u32, f: FluidState) -> bool {
+    if cx.is_liquid_container(state) { cx.can_place_liquid(state, f) } else { true }
+}
+
+/// Whether a collision shape is the full block (vanilla Shapes.block()).
+priv fn Context.collision_full(cx: Context, state: u32) -> bool {
+    let boxes = cx.data.shape(state, .Collision)
+    boxes.len() == 1 && boxes[0].min_x == 0.0 && boxes[0].min_y == 0.0 && boxes[0].min_z == 0.0 && boxes[0].max_x == 1.0 && boxes[0].max_y == 1.0 && boxes[0].max_z == 1.0
+}
+
+/// Shapes.mergedFaceOccludes(source, target, dir) for collision shapes: the boxes of the source
+/// that touch its `dir` face and the boxes of the target that touch the opposite face together
+/// cover the whole face.
+priv fn Context.merged_face_occludes(cx: Context, source: u32, target: u32, dir: u64) -> bool {
+    let a: Vec<light.Box> = face_boxes(cx.data.shape(source, .Collision).view_of(), dir)
+    let b: Vec<light.Box> = face_boxes(cx.data.shape(target, .Collision).view_of(), opposite(dir))
+    let t = light.Table.new(0, 0)
+    let all: Vec<light.Box> = a
+    for x in b {
+        all.push(x)
+    }
+    if all.is_empty() { return false }
+    let id: u16 = t.add_shape(all, dir)
+    t.faces_occlude(id, 0)
+}
+
+/// FlowingFluid.canPassThroughWall.
+priv fn Context.can_pass_through_wall(cx: Context, dir: u64, source: u32, target: u32) -> bool {
+    if cx.collision_full(target) || cx.collision_full(source) { return false }
+    let empty_source: bool = cx.data.shape_id(source, .Collision) == 0
+    let empty_target: bool = cx.data.shape_id(target, .Collision) == 0
+    if empty_source && empty_target { return true }
+    !cx.merged_face_occludes(source, target, dir)
+}
+
+/// FluidState.canBeReplacedWith.
+priv fn Context.can_be_replaced_with(cx: Context, level: world.Level, here: FluidState, x: i32, y: i32, z: i32, other: FluidState, dir: u64) -> bool {
+    match here.kind {
+        .Empty => true,
+        .Water => dir == DOWN && !(other.kind is .Water),
+        .Lava => cx.fluid_height(level, here, x, y, z) >= 0.44444445 && other.kind is .Water,
+    }
+}
+
+/// FlowingFluid.getNewLiquid.
+priv fn Context.new_liquid(cx: Context, level: world.Level, kind: Fluid, x: i32, y: i32, z: i32, state: u32) -> FluidState {
+    let highest: i32 = 0
+    let sources: i32 = 0
+    for d in HORIZONTAL {
+        let rs: u32 = get(level, x + dx(d), y, z + dz(d))
+        let f: FluidState = cx.data.fluid(rs)
+        if f.kind == kind && cx.can_pass_through_wall(d, state, rs) {
+            if f.source { sources += 1 }
+            highest = std.num.max(highest, f.amount.to_i32())
+        }
+    }
+    if sources >= 2 && cx.can_convert_to_source(kind) {
+        let below: u32 = get(level, x, y - 1, z)
+        let bf: FluidState = cx.data.fluid(below)
+        if cx.data.has(below, F_SOLID) || (bf.kind == kind && bf.source) { return source_of(kind) }
+    }
+    let above: u32 = get(level, x, y + 1, z)
+    let af: FluidState = cx.data.fluid(above)
+    if af.kind == kind && cx.can_pass_through_wall(UP, state, above) { return flowing(kind, 8) }
+    let amount: i32 = highest - cx.drop_off(kind)
+    if amount <= 0 { empty_fluid() } else { flowing(kind, amount) }
+}
+
+priv fn Context.can_maybe_pass_through(cx: Context, kind: Fluid, source: u32, dir: u64, probe: u32) -> bool {
+    let tf: FluidState = cx.data.fluid(probe)
+    !(tf.kind == kind && tf.source) && cx.can_hold_any_fluid(probe) && cx.can_pass_through_wall(dir, source, probe)
+}
+
+priv fn Context.can_pass_through(cx: Context, kind: Fluid, source: u32, dir: u64, probe: u32) -> bool {
+    cx.can_maybe_pass_through(kind, source, dir, probe) && cx.can_hold_specific_fluid(probe, flowing(kind, 8))
+}
+
+/// FlowingFluid.isWaterHole.
+priv fn Context.is_water_hole(cx: Context, kind: Fluid, top: u32, bottom: u32) -> bool {
+    if !cx.can_pass_through_wall(DOWN, top, bottom) { return false }
+    if cx.data.fluid(bottom).kind == kind { return true }
+    cx.can_hold_any_fluid(bottom) && cx.can_hold_specific_fluid(bottom, flowing(kind, 8))
+}
+
+priv fn Context.is_hole_at(cx: Context, level: world.Level, kind: Fluid, x: i32, y: i32, z: i32) -> bool {
+    cx.is_water_hole(kind, get(level, x, y, z), get(level, x, y - 1, z))
+}
+
+/// FlowingFluid.getSlopeDistance.
+priv fn Context.slope_distance(cx: Context, level: world.Level, kind: Fluid, x: i32, y: i32, z: i32, pass: i32, from: u64, state: u32) -> i32 {
+    let lowest: i32 = 1000
+    for d in HORIZONTAL {
+        if d == from { continue }
+        let tx: i32 = x + dx(d)
+        let tz: i32 = z + dz(d)
+        let ts: u32 = get(level, tx, y, tz)
+        if cx.can_pass_through(kind, state, d, ts) {
+            if cx.is_hole_at(level, kind, tx, y, tz) { return pass }
+            if pass < cx.slope_find_distance(kind) {
+                let v: i32 = cx.slope_distance(level, kind, tx, y, tz, pass + 1, opposite(d), ts)
+                if v < lowest { lowest = v }
+            }
+        }
+    }
+    lowest
+}
+
+/// FlowingFluid.getSpread: the directions (in north, east, south, west order, the EnumMap
+/// order is down, up, north, south, west, east) and their new fluid states.
+priv fn Context.spread_targets(cx: Context, level: world.Level, kind: Fluid, x: i32, y: i32, z: i32, state: u32) -> Vec<(u64, FluidState)> {
+    let lowest: i32 = 1000
+    let result: Vec<(u64, FluidState)> = []
+    for d in HORIZONTAL {
+        let tx: i32 = x + dx(d)
+        let tz: i32 = z + dz(d)
+        let ts: u32 = get(level, tx, y, tz)
+        let tf: FluidState = cx.data.fluid(ts)
+        if !cx.can_maybe_pass_through(kind, state, d, ts) { continue }
+        let nf: FluidState = cx.new_liquid(level, kind, tx, y, tz, ts)
+        if !cx.can_hold_specific_fluid(ts, nf) { continue }
+        let distance: i32 = if cx.is_hole_at(level, kind, tx, y, tz) { 0 } else { cx.slope_distance(level, kind, tx, y, tz, 1, opposite(d), ts) }
+        if distance < lowest { result.clear() }
+        if distance <= lowest {
+            if cx.can_be_replaced_with(level, tf, tx, y, tz, nf, d) { result.push((d, nf)) }
+            lowest = distance
+        }
+    }
+    // EnumMap iterates in Direction ordinal order.
+    let ordered: Vec<(u64, FluidState)> = []
+    for o in 0u64..6 {
+        for r in result {
+            if r.0 == o { ordered.push(r) }
+        }
+    }
+    ordered
+}
+
+/// FlowingFluid.spreadTo (with LavaFluid.spreadTo and beforeDestroyingBlock).
+priv fn Context.spread_to(mut cx: Context, mut level: world.Level, kind: Fluid, x: i32, y: i32, z: i32, state: u32, dir: u64, target: FluidState) needs { Host } {
+    if kind is .Lava && dir == DOWN {
+        if cx.data.fluid(state).kind is .Water {
+            if cx.kind(state) is .Liquid { let _ = cx.set(mut level, x, y, z, cx.ids.stone, UPDATE_ALL) }
+            level.emit(.Level { event: 1501, x, y, z, data: 0, global: false, except: 0 })
+            return
+        }
+    }
+    if cx.is_liquid_container(state) {
+        let _ = cx.place_liquid(mut level, x, y, z, state, target)
+        return
+    }
+    if !cx.data.is_air(state) {
+        if kind is .Lava { level.emit(.Level { event: 1501, x, y, z, data: 0, global: false, except: 0 }) }
+        let _ = cx.destroy_block(mut level, x, y, z, true, UPDATE_LIMIT)
+    }
+    let _ = cx.set(mut level, x, y, z, cx.legacy_block(target), UPDATE_ALL)
+}
+
+/// LiquidBlockContainer.placeLiquid (SimpleWaterloggedBlock, with the campfire, candle,
+/// dried ghast and slab overrides).
+pub fn Context.place_liquid(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, state: u32, f: FluidState) -> bool needs { Host } {
+    let k = cx.kind(state)
+    if k is .Kelp | .KelpPlant | .Seagrass | .TallSeagrass { return false }
+    if k is .Slab | .WeatheringCopperSlab && prop(state, "type") == "double" { return false }
+    if prop(state, "waterlogged") != "false" || !(f.kind is .Water && f.source) { return false }
+    let wet: u32 = with_prop(state, "waterlogged", "true")
+    if k is .Campfire {
+        if prop(state, "lit") == "true" {
+            cx.play_block_sound(mut level, x, y, z, "minecraft:block.generic.extinguish_fire", 1.0, 1.0, -1)
+            Host.game_event(mut level, "minecraft:block_change", x, y, z, -1)
+        }
+        let _ = cx.set(mut level, x, y, z, with_prop(wet, "lit", "false"), UPDATE_ALL)
+    } else if k is .Candle && prop(state, "lit") == "true" {
+        let _ = cx.set(mut level, x, y, z, with_prop(wet, "lit", "false"), UPDATE_ALL | UPDATE_IMMEDIATE)
+        cx.play_block_sound(mut level, x, y, z, "minecraft:block.candle.extinguish", 1.0, 1.0, -1)
+        Host.game_event(mut level, "minecraft:block_change", x, y, z, -1)
+    } else {
+        let _ = cx.set(mut level, x, y, z, wet, UPDATE_ALL)
+        if k is .DriedGhast { cx.play_block_sound(mut level, x, y, z, "minecraft:block.dried_ghast.place_in_water", 1.0, 1.0, -1) }
+    }
+    level.schedule_fluid_tick(x, y, z, cx.ids.water_fluid, cx.tick_delay(.Water))
+    true
+}
+
+priv fn Context.source_neighbor_count(cx: Context, level: world.Level, kind: Fluid, x: i32, y: i32, z: i32) -> i32 {
+    let count: i32 = 0
+    for d in HORIZONTAL {
+        let f: FluidState = cx.fluid_at(level, x + dx(d), y, z + dz(d))
+        if f.kind == kind && f.source { count += 1 }
+    }
+    count
+}
+
+priv fn Context.spread_to_sides(mut cx: Context, mut level: world.Level, f: FluidState, x: i32, y: i32, z: i32, state: u32) needs { Host } {
+    let neighbor: i32 = if is_falling(f) { 7 } else { f.amount.to_i32() - cx.drop_off(f.kind) }
+    if neighbor <= 0 { return }
+    for t in cx.spread_targets(level, f.kind, x, y, z, state) {
+        let nx: i32 = x + dx(t.0)
+        let nz: i32 = z + dz(t.0)
+        cx.spread_to(mut level, f.kind, nx, y, nz, get(level, nx, y, nz), t.0, t.1)
+    }
+}
+
+/// FlowingFluid.spread.
+priv fn Context.spread(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, state: u32, f: FluidState) needs { Host } {
+    if f.kind is .Empty { return }
+    let below: u32 = get(level, x, y - 1, z)
+    let bf: FluidState = cx.data.fluid(below)
+    if cx.can_maybe_pass_through(f.kind, state, DOWN, below) {
+        let nb: FluidState = cx.new_liquid(level, f.kind, x, y - 1, z, below)
+        if cx.can_be_replaced_with(level, bf, x, y - 1, z, nb, DOWN) && cx.can_hold_specific_fluid(below, nb) {
+            cx.spread_to(mut level, f.kind, x, y - 1, z, below, DOWN, nb)
+            if cx.source_neighbor_count(level, f.kind, x, y, z) >= 3 { cx.spread_to_sides(mut level, f, x, y, z, state) }
+            return
+        }
+    }
+    if f.source || !cx.is_water_hole(f.kind, state, below) { cx.spread_to_sides(mut level, f, x, y, z, state) }
+}
+
+/// FlowingFluid.tick.
+pub fn Context.fluid_tick(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, state: u32, f: FluidState) needs { Host } {
+    let block: u32 = state
+    let fluid: FluidState = f
+    if !f.source {
+        let nf: FluidState = cx.new_liquid(level, f.kind, x, y, z, get(level, x, y, z))
+        let delay: i64 = cx.spread_delay(level, f, nf, x, y, z)
+        if nf.kind is .Empty {
+            fluid = nf
+            block = cx.ids.air
+            let _ = cx.set(mut level, x, y, z, block, UPDATE_ALL)
+        } else if nf != f {
+            fluid = nf
+            block = cx.legacy_block(nf)
+            let _ = cx.set(mut level, x, y, z, block, UPDATE_ALL)
+            level.schedule_fluid_tick(x, y, z, cx.fluid_id(nf.kind), delay)
+        }
+    }
+    cx.spread(mut level, x, y, z, block, fluid)
+}
+
+/// LavaFluid.getSpreadDelay (water: the tick delay).
+priv fn Context.spread_delay(mut cx: Context, level: world.Level, old: FluidState, new: FluidState, x: i32, y: i32, z: i32) -> i64 {
+    let delay: i64 = cx.tick_delay(old.kind)
+    if !(old.kind is .Lava) { return delay }
+    if !(old.kind is .Empty) && !(new.kind is .Empty) && !is_falling(old) && !is_falling(new)
+        && cx.fluid_height(level, new, x, y, z) > cx.fluid_height(level, old, x, y, z) && cx.random.next_int(4) != 0 {
+        return delay * 4
+    }
+    delay
+}
+
+/// LiquidBlock.shouldSpreadLiquid: lava next to water becomes obsidian or cobblestone, lava over
+/// soul soil next to blue ice becomes basalt, water next to blue ice becomes brittle ice.
+priv fn Context.should_spread_liquid(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, state: u32) -> bool needs { Host } {
+    let f: FluidState = cx.data.fluid(state)
+    if f.kind is .Lava {
+        let soul_soil: bool = block_of(get(level, x, y - 1, z)) == cx.ids.soul_soil
+        for d in [DOWN, SOUTH, NORTH, EAST, WEST] {
+            let o: u64 = opposite(d)
+            let nx: i32 = x + dx(o)
+            let ny: i32 = y + dy(o)
+            let nz: i32 = z + dz(o)
+            if cx.fluid_at(level, nx, ny, nz).kind is .Water {
+                let to: u32 = if cx.fluid_at(level, x, y, z).source { cx.ids.obsidian } else { cx.ids.cobblestone }
+                let _ = cx.set(mut level, x, y, z, to, UPDATE_ALL)
+                level.emit(.Level { event: 1501, x, y, z, data: 0, global: false, except: 0 })
+                return false
+            }
+            if soul_soil && block_of(get(level, nx, ny, nz)) == cx.ids.blue_ice {
+                let _ = cx.set(mut level, x, y, z, cx.ids.basalt, UPDATE_ALL)
+                level.emit(.Level { event: 1501, x, y, z, data: 0, global: false, except: 0 })
+                return false
+            }
+        }
+    }
+    if f.kind is .Water {
+        for d in HORIZONTAL {
+            let o: u64 = opposite(d)
+            if block_of(get(level, x + dx(o), y, z + dz(o))) == cx.ids.blue_ice {
+                let _ = cx.set(mut level, x, y, z, cx.ids.brittle_ice, UPDATE_ALL)
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// LiquidBlock.onPlace and neighborChanged.
+pub fn Context.liquid_check(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, state: u32) needs { Host } {
+    if cx.should_spread_liquid(mut level, x, y, z, state) {
+        let f: FluidState = cx.data.fluid(state)
+        level.schedule_fluid_tick(x, y, z, cx.fluid_id(f.kind), cx.tick_delay(f.kind))
+    }
+}
+
+/// LiquidBlock.updateShape and the waterlogged part of the waterloggable blocks' updateShape:
+/// both schedule a fluid tick.
+pub fn Context.liquid_update_shape(cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, neighbor: u32) {
+    let f: FluidState = cx.data.fluid(state)
+    if cx.kind(state) is .Liquid {
+        if f.source || cx.data.fluid(neighbor).source {
+            level.schedule_fluid_tick(x, y, z, cx.fluid_id(f.kind), cx.tick_delay(f.kind))
+        }
+    } else if prop(state, "waterlogged") == "true" {
+        level.schedule_fluid_tick(x, y, z, cx.ids.water_fluid, cx.tick_delay(.Water))
+    }
+}
+
+/// Runs the fluid ticks due at the level's game time (ServerLevel.tickFluid).
+pub fn Context.run_fluid_ticks(mut cx: Context, mut level: world.Level) needs { Host } {
+    let due: Vec<world.ScheduledTick> = level.fluid_ticks.take_due(level.game_time, MAX_TICKS_PER_TICK)
+    for t in due {
+        let state: u32 = get(level, t.x, t.y, t.z)
+        let f: FluidState = cx.data.fluid(state)
+        if !(f.kind is .Empty) && cx.fluid_id(f.kind) == t.kind { cx.fluid_tick(mut level, t.x, t.y, t.z, state, f) }
+    }
+}
+
+/// Whether a vanilla block class implements LiquidBlockContainer (directly or through a parent).
+pub fn is_liquid_container_class(name: str) -> bool {
+    match name {
+        "AbstractCrystalClusterBlock" |
+        "AmethystClusterBlock" |
+        "BarrierBlock" |
+        "BaseCoralFanBlock" |
+        "BaseCoralPlantBlock" |
+        "BaseCoralPlantTypeBlock" |
+        "BaseCoralWallFanBlock" |
+        "BaseRailBlock" |
+        "BigDripleafBlock" |
+        "BigDripleafStemBlock" |
+        "CalibratedSculkSensorBlock" |
+        "CampfireBlock" |
+        "CandleBlock" |
+        "CeilingHangingSignBlock" |
+        "ChainBlock" |
+        "ChestBlock" |
+        "ConduitBlock" |
+        "CopperChestBlock" |
+        "CopperGolemStatueBlock" |
+        "CoralFanBlock" |
+        "CoralPlantBlock" |
+        "CoralWallFanBlock" |
+        "CrossCollisionBlock" |
+        "DecoratedPotBlock" |
+        "DetectorRailBlock" |
+        "DriedGhastBlock" |
+        "EnderChestBlock" |
+        "FallingParticlesLeavesBlock" |
+        "FenceBlock" |
+        "GlowLichenBlock" |
+        "HangingRootsBlock" |
+        "HeavyCoreBlock" |
+        "IceCrystalBlock" |
+        "IcicleBlock" |
+        "IronBarsBlock" |
+        "KelpBlock" |
+        "KelpPlantBlock" |
+        "LadderBlock" |
+        "LanternBlock" |
+        "LeavesBlock" |
+        "LightBlock" |
+        "LightningRodBlock" |
+        "MangroveLeavesBlock" |
+        "MangrovePropaguleBlock" |
+        "MangroveRootsBlock" |
+        "MultifaceBlock" |
+        "MultifaceSpreadeableBlock" |
+        "PointedDripstoneBlock" |
+        "PoweredRailBlock" |
+        "RailBlock" |
+        "ScaffoldingBlock" |
+        "SculkSensorBlock" |
+        "SculkShriekerBlock" |
+        "SculkVeinBlock" |
+        "SeaPickleBlock" |
+        "SeagrassBlock" |
+        "ShelfBlock" |
+        "SignBlock" |
+        "SlabBlock" |
+        "SmallDripleafBlock" |
+        "SpeleothemBlock" |
+        "StainedGlassPaneBlock" |
+        "StairBlock" |
+        "StandingSignBlock" |
+        "SulfurSpikeBlock" |
+        "TallSeagrassBlock" |
+        "TintedParticleLeavesBlock" |
+        "TrapDoorBlock" |
+        "TrappedChestBlock" |
+        "UntintedParticleLeavesBlock" |
+        "WallBlock" |
+        "WallHangingSignBlock" |
+        "WallSignBlock" |
+        "WaterloggedTransparentBlock" |
+        "WeatheringCopperBarsBlock" |
+        "WeatheringCopperChainBlock" |
+        "WeatheringCopperChestBlock" |
+        "WeatheringCopperGolemStatueBlock" |
+        "WeatheringCopperGrateBlock" |
+        "WeatheringCopperSlabBlock" |
+        "WeatheringCopperStairBlock" |
+        "WeatheringCopperTrapDoorBlock" |
+        "WeatheringLanternBlock" |
+        "WeatheringLightningRodBlock" => true,
+        _ => false,
+    }
+}

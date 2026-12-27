@@ -1,0 +1,261 @@
+// Brigadier's parse over the vanilla command tree: relevant nodes, separators, redirects and the
+// choice between potential parses, as CommandDispatcher.parseNodes does it.
+namespace commands
+
+@derive(Copy, Eq, Show)
+pub struct ParsedNode {
+    pub node: u32
+    pub start: u64
+    pub end: u64
+}
+
+pub struct ParsedArg {
+    pub name: str
+    pub start: u64
+    pub end: u64
+    pub value: Value
+}
+
+/// CommandContextBuilder.
+pub struct Context {
+    pub root: u32
+    pub nodes: Vec<ParsedNode> = []
+    pub args: Vec<ParsedArg> = []
+    /// The node whose command runs, if the last parsed node is executable.
+    pub command: Option<u32> = .None
+    pub range_start: u64
+    pub range_end: u64
+    /// The context after a redirect: zero or one.
+    pub child: Vec<Context> = []
+}
+
+pub struct ParseResult {
+    pub context: Context
+    pub reader: Reader
+    pub errors: Vec<Fail>
+}
+
+pub fn Context.last_node(c: Context) -> Option<u32> {
+    let n = c.nodes.len()
+    if n == 0 { return .None }
+    .Some(c.nodes[n - 1].node)
+}
+
+/// The argument with this name, if parsed.
+pub fn Context.arg(c: Context, name: str) -> Option<view Value> {
+    for a in c.args {
+        if a.name == name { return .Some(a.value) }
+    }
+    .None
+}
+
+/// Whether a literal with this text is among the parsed nodes.
+pub fn Context.has_literal(c: Context, text: str) -> bool {
+    for n in c.nodes {
+        if is_literal(n.node) && node_name(n.node) == text { return true }
+    }
+    false
+}
+
+/// The literal text of the parsed node at an index (counting from the start), or "".
+pub fn Context.word(c: Context, index: u64) -> str {
+    if c.nodes.get_view(index) is .Some(n) { node_name(n.node) } else { "" }
+}
+
+/// The context with the node it was redirected to as its first node, so that the command's
+/// literals keep their positions (tp is teleport, a chained execute starts with execute).
+pub fn Context.normalized(c: Context) -> Context {
+    let out = c.clone()
+    if c.root != 0 {
+        let at = if c.nodes.is_empty() { c.range_start } else { c.nodes[0].start }
+        let nodes: Vec<ParsedNode> = [ParsedNode { node: c.root, start: at, end: at }]
+        for n in c.nodes { nodes.push(n) }
+        out.nodes = nodes
+    }
+    out
+}
+
+priv fn Context.with_node(mut c: Context, node: u32, start: u64, end: u64) {
+    c.nodes.push(ParsedNode { node, start, end })
+    if start < c.range_start { c.range_start = start }
+    if end > c.range_end { c.range_end = end }
+}
+
+priv fn Context.with_arg(mut c: Context, name: str, start: u64, end: u64, move value: Value) {
+    let at = c.args.find_index { a => a.name == name }
+    match at {
+        .Some(i) => {
+            c.args[i].start = start
+            c.args[i].end = end
+            c.args[i].value = value
+        },
+        .None => c.args.push(ParsedArg { name: name.clone(), start, end, value }),
+    }
+}
+
+pub fn parse(tree: Tree, input: str, env: Env) -> ParseResult {
+    let r = reader(input)
+    let ctx = Context { root: 0, range_start: 0, range_end: 0 }
+    parse_nodes(tree, 0, mut r, ctx, env)
+}
+
+/// The children of `node` that Brigadier tries at the reader: the literal that matches the next
+/// word, else every argument child.
+priv fn relevant_nodes(node: u32, r: Reader) -> Vec<u32> {
+    let children = vanilla.command.children(node)
+    let end = loop (i: u64 = r.cursor) {
+        if i >= r.s.len() || r.s.byte(i) == ' ' { break i }
+        continue(i + 1)
+    }
+    let word: str = r.s[r.cursor..end].clone()
+    let has_literals = false
+    for c in children {
+        if is_literal(c) && vanilla.command.is_sent(c) {
+            has_literals = true
+            if node_name(c) == word { return [c] }
+        }
+    }
+    let out: Vec<u32> = []
+    for c in children {
+        if !is_literal(c) { out.push(c) }
+    }
+    if !has_literals { return out }
+    out
+}
+
+priv fn parse_literal(mut r: Reader, text: str) -> bool {
+    let start = r.cursor
+    if r.can_read_n(text.len()) {
+        let end = start + text.len()
+        if r.s[start..end] == text {
+            r.cursor = end
+            if !r.can_read() || r.peek() == ' ' {
+                return true
+            }
+            r.cursor = start
+        }
+    }
+    false
+}
+
+priv fn parse_nodes(tree: Tree, node: u32, mut original: Reader, so_far: Context, env: Env) -> ParseResult {
+    let errors: Vec<Fail> = []
+    let potentials: Vec<ParseResult> = []
+    let cursor = original.cursor
+    for child in relevant_nodes(node, original) {
+        if !can_use(child, env.level) {
+            continue
+        }
+        let context = so_far.clone()
+        let rd = Reader { s: original.s.clone(), cursor: original.cursor }
+        let start = rd.cursor
+        let attempt: Result<(), Fail> = if is_literal(child) {
+            if parse_literal(mut rd, node_name(child)) {
+                context.with_node(child, start, rd.cursor)
+                .Ok(())
+            } else {
+                .Err(rd.fail("argument.literal.incorrect", [.Str(node_name(child))]))
+            }
+        } else {
+            match parse_value(mut rd, tree.arg[child.to_u64()], env) {
+                .Ok(v) => {
+                    context.with_arg(node_name(child), start, rd.cursor, v)
+                    context.with_node(child, start, rd.cursor)
+                    .Ok(())
+                },
+                .Err(f) => .Err(f),
+            }
+        }
+        let checked: Result<(), Fail> = match attempt {
+            .Ok(()) => {
+                if rd.can_read() && rd.peek() != ' ' {
+                    .Err(rd.fail("command.expected.separator", []))
+                } else {
+                    .Ok(())
+                }
+            },
+            .Err(f) => .Err(f),
+        }
+        if checked is .Err(f) {
+            errors.push(f)
+            continue
+        }
+        context.command = if vanilla.command.is_executable(child) { .Some(child) } else { .None }
+        let redirect = vanilla.command.redirect(child)
+        let need: u64 = if redirect.is_none() { 2 } else { 1 }
+        if rd.can_read_n(need) {
+            rd.skip()
+            if redirect is .Some(target) {
+                let child_ctx = Context { root: target, range_start: rd.cursor, range_end: rd.cursor }
+                let sub = parse_nodes(tree, target, mut rd, child_ctx, env)
+                context.child = [sub.context]
+                return ParseResult { context, reader: sub.reader, errors: sub.errors }
+            }
+            let sub = parse_nodes(tree, child, mut rd, context, env)
+            potentials.push(sub)
+        } else {
+            potentials.push(ParseResult { context, reader: rd, errors: [] })
+        }
+    }
+    if !potentials.is_empty() {
+        // Stable sort: fully read first, then those without errors.
+        let best: u64 = 0
+        for i in 1..potentials.len() {
+            if better(potentials[i], potentials[best]) { best = i }
+        }
+        return std.mem.replace(mut potentials[best], ParseResult { context: so_far.clone(), reader: original.clone(), errors: [] })
+    }
+    let _ = cursor
+    ParseResult { context: so_far.clone(), reader: original.clone(), errors }
+}
+
+/// Whether `a` sorts strictly before `b` in Brigadier's comparator.
+priv fn better(a: ParseResult, b: ParseResult) -> bool {
+    let a_done = !a.reader.can_read()
+    let b_done = !b.reader.can_read()
+    if a_done != b_done { return a_done }
+    let a_ok = a.errors.is_empty()
+    let b_ok = b.errors.is_empty()
+    if a_ok != b_ok { return a_ok }
+    false
+}
+
+/// Commands.getParseException.
+pub fn ParseResult.exception(p: ParseResult) -> Option<Fail> {
+    if !p.reader.can_read() { return .None }
+    if p.errors.len() == 1 { return .Some(p.errors[0].clone()) }
+    if p.context.range_start == p.context.range_end {
+        return .Some(p.reader.fail("command.unknown.command", []))
+    }
+    .Some(p.reader.fail("command.unknown.argument", []))
+}
+
+/// ContextChain.tryFlatten: the contexts before each redirect and the last one, which must
+/// have a command. None means an unknown or incomplete command.
+pub fn flatten(c: Context) -> Option<Vec<Context>> {
+    let out: Vec<Context> = []
+    let cur = c.clone()
+    loop {
+        let next: Option<Context> = cur.child.get_cloned(0)
+        match next {
+            .Some(child) => {
+                out.push(cur)
+                cur = child
+            },
+            .None => break,
+        }
+    }
+    if cur.command.is_none() { return .None }
+    out.push(cur)
+    .Some(out)
+}
+
+/// Parses and checks a command line as ParseBox.Result.unpack does.
+pub fn unpack(tree: Tree, input: str, env: Env) -> Result<Vec<Context>, Fail> {
+    let p = parse(tree, input, env)
+    if p.exception() is .Some(f) { return .Err(f) }
+    match flatten(p.context) {
+        .Some(chain) => .Ok(chain),
+        .None => .Err(p.reader.fail("command.unknown.command", [])),
+    }
+}

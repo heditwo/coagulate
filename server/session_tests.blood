@@ -1,0 +1,411 @@
+namespace coagulate.session
+
+priv fn info() -> StatusInfo {
+    StatusInfo { motd: "coagulate", max_players: 20, online_players: 0 }
+}
+
+priv fn run(mut s: Session, mut inbox: std.bytes.Bytes, i: StatusInfo, mut out: std.bytes.Bytes) -> Outcome {
+    let events: Vec<Event> = []
+    let outcome = feed(mut s, mut inbox, i, JoinPolicy {}, Assets.empty(), mut out, mut events)
+    assert events.is_empty()
+    outcome
+}
+
+priv fn bytes_of(v: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(v)
+    out
+}
+
+// research/15: handshake for status, protocol -1, "localhost", port 25565, then Status Request.
+const STATUS_HANDSHAKE: [u8; 22] = b"\x13\x00\xff\xff\xff\xff\x0f\x09localhost\x63\xdd\x01\x01\x00"
+// research/15: Ping Request with payload 0x0123456789abcdef. The pong has the same bytes.
+const PING: [u8; 10] = b"\x09\x01\x01\x23\x45\x67\x89\xab\xcd\xef"
+
+priv fn expected_status() -> std.bytes.Bytes {
+    let json = "{\"description\":\"coagulate\",\"players\":{\"max\":20,\"online\":0},\"version\":{\"name\":\"26.4.1\",\"protocol\":779}}"
+    let body = std.bytes.Bytes.new()
+    body.push_byte(0x00)
+    body.push_byte(json.len().to_u8())
+    body.push_str(json)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(body.len().to_u8())
+    out.push_bytes(body)
+    out
+}
+
+test "status JSON has the vanilla 26.4.1 fields" {
+    assert status_json(info()) == "{\"description\":\"coagulate\",\"players\":{\"max\":20,\"online\":0},\"version\":{\"name\":\"26.4.1\",\"protocol\":779}}"
+}
+
+test "JSON strings are escaped" {
+    let out = ""
+    let raw = "a\"b\\c\nd"
+    raw.push(std.text.from_scalar(1))
+    raw.push("é")
+    json_string(mut out, raw)
+    assert out == "\"a\\\"b\\\\c\\nd\\u0001é\""
+}
+
+test "answers status and ping like vanilla" {
+    let s = Session {}
+    let inbox = bytes_of(STATUS_HANDSHAKE)
+    let out = std.bytes.Bytes.new()
+    assert run(mut s, mut inbox, info(), mut out) == .Open
+    assert s.state == .Status
+    assert s.protocol == -1
+    assert inbox.is_empty()
+    assert out.view_of().eq(expected_status().view_of())
+    out.clear()
+    let ping = bytes_of(PING)
+    assert run(mut s, mut ping, info(), mut out) == .Finish
+    assert out.view_of().eq(PING)
+}
+
+test "a second status request closes the connection" {
+    let s = Session {}
+    let inbox = bytes_of(STATUS_HANDSHAKE)
+    inbox.push_bytes(b"\x01\x00")
+    let out = std.bytes.Bytes.new()
+    assert run(mut s, mut inbox, info(), mut out) == .Drop
+}
+
+test "a ping without a status request is answered" {
+    let s = Session {}
+    let inbox = bytes_of(STATUS_HANDSHAKE[0..20])
+    inbox.push_bytes(PING)
+    let out = std.bytes.Bytes.new()
+    assert run(mut s, mut inbox, info(), mut out) == .Finish
+    assert out.view_of().eq(PING)
+}
+
+test "status off closes without an answer" {
+    let s = Session {}
+    let inbox = bytes_of(STATUS_HANDSHAKE)
+    let out = std.bytes.Bytes.new()
+    let off = StatusInfo { motd: "x", max_players: 1, online_players: 0, enable_status: false }
+    assert run(mut s, mut inbox, off, mut out) == .Drop
+    assert out.is_empty()
+}
+
+priv fn assert_drops(data: [u8]) -> bool {
+    let s = Session {}
+    let inbox = bytes_of(data)
+    let out = std.bytes.Bytes.new()
+    run(mut s, mut inbox, info(), mut out) == .Drop && out.is_empty()
+}
+
+test "bad input drops the connection" {
+    assert assert_drops(b"\xff\xff\xff\xff")
+    assert assert_drops(b"\x00")
+    assert assert_drops(b"\x02\x05\x00")
+    assert assert_drops(b"\x06\x00\x8b\x06\x00\x00\x00")
+    assert assert_drops(b"\x07\x00\x8b\x06\x00\x00\x00\x09")
+    assert assert_drops(b"\x08\x00\x8b\x06\x00\x00\x00\x01\x00")
+    assert assert_drops(b"\xff\xff\x7f")
+}
+
+test "a partial frame waits for more bytes" {
+    let s = Session {}
+    let inbox = bytes_of(STATUS_HANDSHAKE[0..7])
+    let out = std.bytes.Bytes.new()
+    assert run(mut s, mut inbox, info(), mut out) == .Open
+    assert inbox.len() == 7
+    assert s.state == .Handshaking
+}
+
+test "legacy pings get both legacy forms" {
+    let out = std.bytes.Bytes.new()
+    let s = Session {}
+    let modern = bytes_of(b"\xfe\x01\xfa")
+    assert run(mut s, mut modern, info(), mut out) == .Finish
+    assert out.view_of()[0] == 0xFF
+    assert out.len() == 3 + 2 * 26
+    out.clear()
+    let s2 = Session {}
+    let old = bytes_of(b"\xfe")
+    assert run(mut s2, mut old, info(), mut out) == .Finish
+    let want: Vec<u8> = b"\xff\x00\x0c\x00c\x00o\x00a\x00g\x00u\x00l\x00a\x00\xa7\x000\x00\xa7\x002\x000"
+    assert out.view_of().eq(want)
+}
+
+test "split delivery gives the same answer" (seed: u64, mut t: std.Tape) {
+    let whole = std.bytes.Bytes.new()
+    whole.push_bytes(STATUS_HANDSHAKE)
+    whole.push_bytes(PING)
+    let s = Session {}
+    let inbox = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let last = Outcome.Open
+    while at < whole.len() && last == .Open {
+        let step = 1 + t.pick(whole.len() - at)
+        inbox.push_bytes(whole.view_of()[at..at + step])
+        at += step
+        last = run(mut s, mut inbox, info(), mut out)
+    }
+    assert last == .Finish
+    let want = expected_status()
+    want.push_bytes(PING)
+    assert out.view_of().eq(want.view_of())
+}
+
+test "feed never traps on any bytes" (seed: u64, mut t: std.Tape) {
+    let s = Session {}
+    let inbox = bytes_of(t.bytes(96))
+    let out = std.bytes.Bytes.new()
+    let outcome = run(mut s, mut inbox, info(), mut out)
+    assert outcome == .Open || outcome == .Finish || outcome == .Drop
+}
+
+test "feed never traps after a valid handshake" (seed: u64, mut t: std.Tape) {
+    let s = Session {}
+    let inbox = bytes_of(STATUS_HANDSHAKE[0..20])
+    inbox.push_bytes(t.bytes(64))
+    let out = std.bytes.Bytes.new()
+    let outcome = run(mut s, mut inbox, info(), mut out)
+    assert outcome == .Open || outcome == .Finish || outcome == .Drop
+}
+// ---- Login and configuration ----
+
+priv fn c2s(mut out: std.bytes.Bytes, state: vanilla.packet.State, name: str, body: [u8], compression: protocol.Compression) {
+    let w = protocol.Writer.new()
+    w.var_int((vanilla.packet.id(state, .Serverbound, name) ?? 999).to_i32())
+    w.bytes(body)
+    assert push_payload(mut out, w.view_of(), compression)
+}
+
+priv fn login_handshake(protocol_version: i32) -> std.bytes.Bytes {
+    let h = protocol.Handshake { protocol_version, server_address: "localhost", server_port: 25565, intent: .Login }
+    let out = std.bytes.Bytes.new()
+    let payload = h.payload() ?? []
+    assert push_payload(mut out, payload, protocol.Compression.disabled())
+    out
+}
+
+priv fn hello_body(name: str) -> Vec<u8> {
+    let w = protocol.Writer.new()
+    w.string(name, 16) ?? ()
+    w.uuid(core.Uuid.nil())
+    w.into_vec()
+}
+
+priv fn test_assets() -> Assets {
+    let a = Assets.empty()
+    a.known.push_bytes(b"KNOWN")
+    a.full.push_bytes(b"FULL")
+    a
+}
+
+priv fn step(mut s: Session, mut inbox: std.bytes.Bytes, policy: JoinPolicy, mut out: std.bytes.Bytes, mut events: Vec<Event>) -> Outcome {
+    feed(mut s, mut inbox, info(), policy, test_assets(), mut out, mut events)
+}
+
+priv fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() > hay.len() {
+        return false
+    }
+    for i in 0..hay.len() - needle.len() + 1 {
+        if hay[i..i + needle.len()].eq(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn known_packs_body(version: str) -> Vec<u8> {
+    let w = protocol.Writer.new()
+    w.var_int(1)
+    w.string("minecraft", 64) ?? ()
+    w.string("core", 64) ?? ()
+    w.string(version, 64) ?? ()
+    w.into_vec()
+}
+
+priv fn client_info_body(view: i8) -> Vec<u8> {
+    let w = protocol.Writer.new()
+    w.string("en_us", 16) ?? ()
+    w.i8(view)
+    w.var_int(0)
+    w.bool(true)
+    w.u8(0x7F)
+    w.var_int(1)
+    w.bool(false)
+    w.bool(true)
+    w.var_int(0)
+    w.into_vec()
+}
+
+test "an offline login reaches play" {
+    let s = Session {}
+    let policy = JoinPolicy { session_salt: 7 }
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    let inbox = login_handshake(PROTOCOL_VERSION)
+    c2s(mut inbox, .Login, "hello", hello_body("Steve"), protocol.Compression.disabled())
+    assert step(mut s, mut inbox, policy, mut out, mut events) == .Open
+    assert s.state == .LoginAck
+    assert s.name == "Steve"
+    assert s.uuid == core.offline_uuid("Steve")
+    let want = std.bytes.Bytes.new()
+    assert push_payload(mut want, coagulate.packets.setup_compression(256), protocol.Compression.disabled())
+    assert out.view_of()[0..want.len()].eq(want)
+    // Compression starts only after Login Acknowledged.
+    assert s.compression.threshold == -1
+    out.clear()
+    let ack = std.bytes.Bytes.new()
+    c2s(mut ack, .Login, "login_acknowledged", [], protocol.Compression.disabled())
+    assert step(mut s, mut ack, policy, mut out, mut events) == .Open
+    assert s.state == .KnownPacks
+    assert s.compression.threshold == 256
+    let start = std.bytes.Bytes.new()
+    assert push_configuration_start(s, policy, mut start)
+    assert out.view_of().eq(start)
+    out.clear()
+    let config = std.bytes.Bytes.new()
+    let z = protocol.Compression.with_threshold(256)
+    c2s(mut config, .Configuration, "custom_payload", b"\x0fminecraft:brand\x07vanilla", z)
+    c2s(mut config, .Configuration, "client_information", client_info_body(6), z)
+    c2s(mut config, .Configuration, "select_known_packs", known_packs_body("26.4.1"), z)
+    assert step(mut s, mut config, policy, mut out, mut events) == .Open
+    assert s.state == .FinishAck
+    assert s.known_core
+    assert s.view_distance == 6
+    assert out.view_of().eq(b"KNOWN")
+    out.clear()
+    let finish = std.bytes.Bytes.new()
+    c2s(mut finish, .Configuration, "finish_configuration", [], z)
+    assert events.is_empty()
+    assert step(mut s, mut finish, policy, mut out, mut events) == .Open
+    assert s.state == .Play
+    assert events.len() == 1
+    match events[0] {
+        .Join(j) => {
+            assert j.name == "Steve"
+            assert j.view_distance == 6
+            assert j.uuid == s.uuid
+        },
+        _ => assert false,
+    }
+    events.clear()
+    let play = std.bytes.Bytes.new()
+    let mv = protocol.Writer.new()
+    mv.f64(1.5)
+    mv.f64(-59.0)
+    mv.f64(2.5)
+    mv.u8(1)
+    c2s(mut play, .Play, "move_player_pos", mv.view_of(), z)
+    c2s(mut play, .Play, "client_tick_end", [], z)
+    let confirm = protocol.Writer.new()
+    confirm.var_int(1)
+    confirm.f64(1.5)
+    confirm.f64(-59.0)
+    confirm.f64(2.5)
+    confirm.f32(0.0)
+    confirm.f32(0.0)
+    c2s(mut play, .Play, "accept_teleportation", confirm.view_of(), z)
+    assert step(mut s, mut play, policy, mut out, mut events) == .Open
+    assert events.len() == 3
+    assert events[0] is .Play(.Move(m)) && m.x == 1.5 && m.on_ground
+    assert events[1] is .Play(.ClientTickEnd)
+    assert events[2] is .Play(.AcceptTeleportation(1))
+}
+
+test "a client without the core pack gets full registry data" {
+    let s = Session { state: .KnownPacks, compression: protocol.Compression.with_threshold(256) }
+    let inbox = std.bytes.Bytes.new()
+    c2s(mut inbox, .Configuration, "select_known_packs", known_packs_body("26.4"), s.compression)
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    assert step(mut s, mut inbox, JoinPolicy {}, mut out, mut events) == .Open
+    assert !s.known_core
+    assert out.view_of().eq(b"FULL")
+}
+
+test "configuration packets out of order drop the client" {
+    let z = protocol.Compression.with_threshold(256)
+    let s = Session { state: .KnownPacks, compression: z }
+    let inbox = std.bytes.Bytes.new()
+    c2s(mut inbox, .Configuration, "finish_configuration", [], z)
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    assert step(mut s, mut inbox, JoinPolicy {}, mut out, mut events) == .Drop
+    assert events.is_empty()
+    let s2 = Session { state: .FinishAck, compression: z }
+    let again = std.bytes.Bytes.new()
+    c2s(mut again, .Configuration, "select_known_packs", known_packs_body("26.4.1"), z)
+    assert step(mut s2, mut again, JoinPolicy {}, mut out, mut events) == .Drop
+}
+
+priv fn refused(protocol_version: i32, name: str, policy: JoinPolicy, i: StatusInfo, expected: str) -> bool {
+    let s = Session {}
+    let inbox = login_handshake(protocol_version)
+    c2s(mut inbox, .Login, "hello", hello_body(name), protocol.Compression.disabled())
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    let outcome = feed(mut s, mut inbox, i, policy, test_assets(), mut out, mut events)
+    let want = std.bytes.Bytes.new()
+    let _ = push_payload(mut want, coagulate.packets.login_disconnect(expected), protocol.Compression.disabled())
+    outcome == .Finish && out.view_of().eq(want) && events.is_empty()
+}
+
+test "logins that vanilla refuses are refused" {
+    let none: Vec<str> = []
+    let version: Vec<str> = [MINECRAFT_VERSION]
+    assert refused(PROTOCOL_VERSION, "Steve", JoinPolicy { online_mode: true }, info(), json_text(ONLINE_MODE_TEXT))
+    assert refused(778, "Steve", JoinPolicy {}, info(), json_translate("multiplayer.disconnect.incompatible", version))
+    assert refused(PROTOCOL_VERSION, "bad name", JoinPolicy {}, info(), json_translate("multiplayer.disconnect.invalid_player_data", none))
+    let full = StatusInfo { motd: "x", max_players: 1, online_players: 1 }
+    assert refused(PROTOCOL_VERSION, "Steve", JoinPolicy {}, full, json_translate("multiplayer.disconnect.server_full", none))
+}
+
+test "compression off sends no Setup Compression" {
+    let s = Session {}
+    let inbox = login_handshake(PROTOCOL_VERSION)
+    c2s(mut inbox, .Login, "hello", hello_body("Alex"), protocol.Compression.disabled())
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    let policy = JoinPolicy { compression_threshold: -1 }
+    assert step(mut s, mut inbox, policy, mut out, mut events) == .Open
+    assert !contains_bytes(out, coagulate.packets.setup_compression(-1))
+    let ack = std.bytes.Bytes.new()
+    c2s(mut ack, .Login, "login_acknowledged", [], protocol.Compression.disabled())
+    assert step(mut s, mut ack, policy, mut out, mut events) == .Open
+    assert s.compression.threshold == -1
+}
+
+test "split delivery of a whole join gives the same result" (seed: u64, mut t: std.Tape) {
+    let z = protocol.Compression.with_threshold(256)
+    let first_part = login_handshake(PROTOCOL_VERSION)
+    c2s(mut first_part, .Login, "hello", hello_body("Steve"), protocol.Compression.disabled())
+    c2s(mut first_part, .Login, "login_acknowledged", [], protocol.Compression.disabled())
+    c2s(mut first_part, .Configuration, "select_known_packs", known_packs_body("26.4.1"), z)
+    c2s(mut first_part, .Configuration, "finish_configuration", [], z)
+    let s = Session {}
+    let inbox = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    let at: u64 = 0
+    let last = Outcome.Open
+    while at < first_part.len() && last == .Open {
+        let n = 1 + t.pick(first_part.len() - at)
+        inbox.push_bytes(first_part.view_of()[at..at + n])
+        at += n
+        last = step(mut s, mut inbox, JoinPolicy {}, mut out, mut events)
+    }
+    assert last == .Open
+    assert s.state == .Play
+    assert events.len() == 1
+}
+
+test "feed never traps after login" (seed: u64, mut t: std.Tape) {
+    let z = protocol.Compression.with_threshold(256)
+    let states: Vec<State> = [.LoginAck, .KnownPacks, .FinishAck, .Play]
+    let s = Session { state: states[t.pick(4)], compression: if t.bool() { z } else { protocol.Compression.disabled() } }
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_bytes(t.bytes(80))
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    let outcome = step(mut s, mut inbox, JoinPolicy {}, mut out, mut events)
+    assert outcome == .Open || outcome == .Finish || outcome == .Drop
+}

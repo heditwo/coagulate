@@ -1,0 +1,425 @@
+namespace protocol
+
+pub const SECTION_BLOCK_ENTRIES: u64 = 4096
+/// Since 26.4 biomes are sent per block, like block states.
+pub const SECTION_BIOME_ENTRIES: u64 = 4096
+pub const LIGHT_ARRAY_BYTES: u64 = 2048
+pub const CHUNK_COLUMNS: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum ContainerKind { BlockStates, Biomes }
+
+/// What a paletted container holds, how many entries it has, and how many bits a global
+/// (direct) id takes: `ceil(log2(registry size))`.
+@derive(Copy, Eq, Show)
+pub struct ContainerFormat {
+    pub kind: ContainerKind,
+    pub entries: u64,
+    pub global_bits: u8,
+}
+
+/// How the data array is read for one bits-per-entry byte.
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    Single,
+    Indirect(u8),
+    Direct(u8),
+}
+
+pub fn ContainerFormat.block_states() -> ContainerFormat {
+    ContainerFormat.block_states_for(vanilla.block.STATE_COUNT.to_u64())
+}
+
+pub fn ContainerFormat.block_states_for(state_count: u64) -> ContainerFormat {
+    ContainerFormat { kind: .BlockStates, entries: SECTION_BLOCK_ENTRIES, global_bits: ceil_log2(state_count) }
+}
+
+pub fn ContainerFormat.biomes_for(biome_count: u64) -> ContainerFormat {
+    ContainerFormat { kind: .Biomes, entries: SECTION_BIOME_ENTRIES, global_bits: ceil_log2(biome_count) }
+}
+
+/// Block states read 1 to 4 bits as a 4-bit linear palette; biomes use the sent width. Both
+/// use a palette up to 8 bits and global ids above.
+pub fn ContainerFormat.layout(f: ContainerFormat, bits: u8) -> Layout {
+    if bits == 0 { return .Single }
+    match f.kind {
+        .BlockStates => if bits <= 4 { .Indirect(4) } else if bits <= 8 { .Indirect(bits) } else { .Direct(f.global_bits) },
+        .Biomes => if bits <= 8 { .Indirect(bits) } else { .Direct(f.global_bits) },
+    }
+}
+
+/// The smallest `b` with `2^b >= n` (0 for n <= 1).
+pub fn ceil_log2(n: u64) -> u8 {
+    loop (b: u8 = 0) {
+        if b >= 64 || (1u64 << b.to_u64()) >= n { break b }
+        continue(b + 1)
+    }
+}
+
+/// Longs needed for `entries` values of `bits` each, with no value split across longs.
+pub fn packed_longs(entries: u64, bits: u8) -> u64 {
+    if bits == 0 { return 0 }
+    let per = 64 / bits.to_u64()
+    (entries + per - 1) / per
+}
+
+/// Reads value `i` from a packed long array; 0 when `i` is out of range.
+pub fn packed_get(data: [u64], bits: u8, i: u64) -> u64 {
+    if bits == 0 || bits > 64 { return 0 }
+    let b = bits.to_u64()
+    let per = 64 / b
+    let wi = i / per
+    let word = if wi < data.len() { data[wi] } else { 0 }
+    let mask = if b == 64 { std.u64.MAX } else { (1u64 << b) - 1 }
+    (word >> ((i % per) * b)) & mask
+}
+
+/// Packs values LSB-first into longs; values must fit in `bits`.
+pub fn pack_values(values: [u64], bits: u8) -> Vec<u64> {
+    let n = packed_longs(values.len(), bits)
+    let out: Vec<u64> = Vec.filled(n, 0)
+    if bits == 0 { return out }
+    let b = bits.to_u64()
+    let per = 64 / b
+    let mask = if b == 64 { std.u64.MAX } else { (1u64 << b) - 1 }
+    for i in 0..values.len() {
+        let w = i / per
+        let old = out[w]
+        out.items.set(w, old | ((values[i] & mask) << ((i % per) * b)))
+    }
+    out
+}
+
+/// A paletted container as it is on the wire. `bits` is the bits-per-entry byte. A single
+/// value has `bits == 0` and one palette entry; a direct container has an empty palette.
+@derive(Eq, Show)
+pub struct PalettedContainer {
+    pub bits: u8,
+    pub palette: Vec<u32>,
+    pub data: Vec<u64>,
+}
+
+pub fn PalettedContainer.single(value: u32) -> PalettedContainer {
+    PalettedContainer { bits: 0, palette: [value], data: [] }
+}
+
+/// Builds a container from `format.entries` values with the vanilla bit rules. The palette is
+/// in first-seen order.
+pub fn PalettedContainer.from_values(values: [u32], format: ContainerFormat) -> PalettedContainer fails { EncodeError } {
+    if values.len() != format.entries { fail .ValueOutOfRange }
+    let limit: u64 = 256
+    let palette: Vec<u32> = []
+    let indices: Vec<u64> = Vec.with_capacity(values.len())
+    let overflow = false
+    for v in values {
+        if !overflow {
+            let idx = loop (k: u64 = 0) {
+                if k >= palette.len() { break k }
+                if palette[k] == v { break k }
+                continue(k + 1)
+            }
+            if idx == palette.len() {
+                if palette.len() == limit {
+                    overflow = true
+                } else {
+                    palette.push(v)
+                }
+            }
+            indices.push(idx)
+        }
+    }
+    if palette.len() == 1 && !overflow { return PalettedContainer.single(palette[0]) }
+    let needed = ceil_log2(palette.len())
+    let direct = overflow || needed > 8
+    if direct {
+        let raw: Vec<u64> = Vec.with_capacity(values.len())
+        for v in values {
+            if format.global_bits < 32 && v.to_u64() >= (1u64 << format.global_bits.to_u64()) { fail .ValueOutOfRange }
+            raw.push(v.to_u64())
+        }
+        return PalettedContainer { bits: format.global_bits, palette: [], data: pack_values(raw, format.global_bits) }
+    }
+    let bits = match format.kind { .BlockStates => std.num.max(needed, 4u8), .Biomes => std.num.max(needed, 1u8) }
+    PalettedContainer { bits, palette, data: pack_values(indices, bits) }
+}
+
+/// Entry `i` as a global id; 0 when the data is out of range.
+pub fn PalettedContainer.get(c: PalettedContainer, format: ContainerFormat, i: u64) -> u32 {
+    match format.layout(c.bits) {
+        .Single => c.palette.get_cloned(0) ?? 0,
+        .Indirect(b) => c.palette.get_cloned(packed_get(c.data, b, i)) ?? 0,
+        .Direct(b) => packed_get(c.data, b, i).to_u32(),
+    }
+}
+
+pub fn PalettedContainer.decode(mut r: Reader, format: ContainerFormat) -> PalettedContainer fails { DecodeError } {
+    let bits = r.u8()?
+    match format.layout(bits) {
+        .Single => PalettedContainer { bits, palette: [r.var_u32()?], data: [] },
+        .Indirect(b) => {
+            let n = r.length(1u64 << b.to_u64())?
+            if n == 0 || n > r.remaining() { fail .InvalidValue }
+            let palette: Vec<u32> = Vec.with_capacity(n)
+            for _ in 0..n { palette.push(r.var_u32()?) }
+            let data = r.longs(packed_longs(format.entries, b))?
+            for i in 0..format.entries {
+                if packed_get(data, b, i) >= n { fail .InvalidValue }
+            }
+            PalettedContainer { bits, palette, data }
+        },
+        .Direct(b) => {
+            if b == 0 || b > 32 { fail .InvalidValue }
+            PalettedContainer { bits, palette: [], data: r.longs(packed_longs(format.entries, b))? }
+        },
+    }
+}
+
+pub fn PalettedContainer.encode(c: PalettedContainer, mut w: Writer) fails { EncodeError } {
+    w.u8(c.bits)
+    if c.bits == 0 {
+        w.var_int((c.palette.get_cloned(0) ?? 0).to_i32())
+        return
+    }
+    if !c.palette.is_empty() {
+        w.length(c.palette.len())?
+        for v in c.palette { w.var_int(v.to_i32()) }
+    }
+    for x in c.data { w.u64(x) }
+}
+
+/// One 16x16x16 section in a chunk packet.
+@derive(Eq, Show)
+pub struct ChunkSection {
+    pub block_count: i16,
+    pub fluid_count: i16,
+    pub blocks: PalettedContainer,
+    pub biomes: PalettedContainer,
+}
+
+pub fn ChunkSection.uniform(state: u32, biome: u32, block_count: i16) -> ChunkSection {
+    ChunkSection {
+        block_count,
+        fluid_count: 0,
+        blocks: PalettedContainer.single(state),
+        biomes: PalettedContainer.single(biome),
+    }
+}
+
+pub fn ChunkSection.decode(mut r: Reader, blocks: ContainerFormat, biomes: ContainerFormat) -> ChunkSection fails { DecodeError } {
+    let block_count = r.i16()?
+    let fluid_count = r.i16()?
+    let b = PalettedContainer.decode(mut r, blocks)?
+    let m = PalettedContainer.decode(mut r, biomes)?
+    ChunkSection { block_count, fluid_count, blocks: b, biomes: m }
+}
+
+pub fn ChunkSection.encode(s: ChunkSection, mut w: Writer) fails { EncodeError } {
+    w.i16(s.block_count)
+    w.i16(s.fluid_count)
+    s.blocks.encode(mut w)?
+    s.biomes.encode(mut w)?
+}
+
+/// The section bytes of a chunk packet.
+pub fn encode_sections(sections: [ChunkSection]) -> Vec<u8> fails { EncodeError } {
+    let w = Writer.new()
+    for s in sections { s.encode(mut w)? }
+    w.into_vec()
+}
+
+/// Reads exactly `count` sections and requires that no bytes remain.
+pub fn decode_sections(data: [u8], count: u64, blocks: ContainerFormat, biomes: ContainerFormat) -> Vec<ChunkSection> fails { DecodeError } {
+    let r = Reader.new(data)
+    if count > data.len() / 6 + 1 { fail .LengthOutOfRange }
+    let out: Vec<ChunkSection> = []
+    for _ in 0..count { out.push(ChunkSection.decode(mut r, blocks, biomes)?) }
+    r.finish()?
+    out
+}
+
+pub const HEIGHTMAP_WORLD_SURFACE_WG: i32 = 0
+pub const HEIGHTMAP_WORLD_SURFACE: i32 = 1
+pub const HEIGHTMAP_OCEAN_FLOOR_WG: i32 = 2
+pub const HEIGHTMAP_OCEAN_FLOOR: i32 = 3
+pub const HEIGHTMAP_MOTION_BLOCKING: i32 = 4
+pub const HEIGHTMAP_MOTION_BLOCKING_NO_LEAVES: i32 = 5
+
+/// One heightmap: a type id and 256 packed heights, measured from the bottom of the world.
+@derive(Eq, Show)
+pub struct Heightmap {
+    pub kind: i32,
+    pub data: Vec<u64>,
+}
+
+/// Packs 256 column heights (index `z * 16 + x`) with `ceil(log2(world_height + 1))` bits.
+pub fn Heightmap.pack(kind: i32, heights: [u32], world_height: u32) -> Heightmap fails { EncodeError } {
+    if heights.len() != CHUNK_COLUMNS { fail .ValueOutOfRange }
+    let bits = ceil_log2(world_height.to_u64() + 1)
+    let raw: Vec<u64> = Vec.with_capacity(CHUNK_COLUMNS)
+    for h in heights {
+        if h > world_height { fail .ValueOutOfRange }
+        raw.push(h.to_u64())
+    }
+    Heightmap { kind, data: pack_values(raw, bits) }
+}
+
+pub fn Heightmap.height(m: Heightmap, world_height: u32, column: u64) -> u32 {
+    packed_get(m.data, ceil_log2(world_height.to_u64() + 1), column).to_u32()
+}
+
+pub fn Heightmap.decode(mut r: Reader) -> Heightmap fails { DecodeError } {
+    let kind = r.var_int_in(255)?
+    let n = r.length(CHUNK_COLUMNS)?
+    Heightmap { kind, data: r.longs(n)? }
+}
+
+pub fn Heightmap.encode(m: Heightmap, mut w: Writer) fails { EncodeError } {
+    w.var_int(m.kind)
+    w.length(m.data.len())?
+    for x in m.data { w.u64(x) }
+}
+
+/// Sky and block light for the sections of a chunk plus one section below and one above.
+/// Bit `i` of a mask is section `i - 1` counted from the bottom of the world.
+@derive(Eq, Show)
+pub struct LightData {
+    pub sky_mask: BitSet,
+    pub block_mask: BitSet,
+    pub empty_sky_mask: BitSet,
+    pub empty_block_mask: BitSet,
+    pub sky: Vec<Vec<u8>>,
+    pub block: Vec<Vec<u8>>,
+}
+
+pub fn LightData.empty() -> LightData {
+    LightData {
+        sky_mask: BitSet.new(),
+        block_mask: BitSet.new(),
+        empty_sky_mask: BitSet.new(),
+        empty_block_mask: BitSet.new(),
+        sky: [],
+        block: [],
+    }
+}
+
+priv const MAX_LIGHT_MASK_WORDS: u64 = 64
+
+pub fn LightData.decode(mut r: Reader) -> LightData fails { DecodeError } {
+    let sky_mask = r.bitset(MAX_LIGHT_MASK_WORDS)?
+    let block_mask = r.bitset(MAX_LIGHT_MASK_WORDS)?
+    let empty_sky_mask = r.bitset(MAX_LIGHT_MASK_WORDS)?
+    let empty_block_mask = r.bitset(MAX_LIGHT_MASK_WORDS)?
+    let sky = read_light_arrays(mut r)?
+    let block = read_light_arrays(mut r)?
+    LightData { sky_mask, block_mask, empty_sky_mask, empty_block_mask, sky, block }
+}
+
+priv fn read_light_arrays(mut r: Reader) -> Vec<Vec<u8>> fails { DecodeError } {
+    let n = r.length(MAX_LIGHT_MASK_WORDS * 64)?
+    if n > r.remaining() / LIGHT_ARRAY_BYTES { fail .Truncated }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let a = r.byte_array(LIGHT_ARRAY_BYTES)?
+        if a.len() != LIGHT_ARRAY_BYTES { fail .InvalidValue }
+        out.push(a)
+    }
+    out
+}
+
+pub fn LightData.encode(l: LightData, mut w: Writer) fails { EncodeError } {
+    w.bitset(l.sky_mask)?
+    w.bitset(l.block_mask)?
+    w.bitset(l.empty_sky_mask)?
+    w.bitset(l.empty_block_mask)?
+    write_light_arrays(l.sky, mut w)?
+    write_light_arrays(l.block, mut w)?
+}
+
+priv fn write_light_arrays(arrays: [Vec<u8>], mut w: Writer) fails { EncodeError } {
+    w.length(arrays.len())?
+    for a in arrays {
+        if a.len() != LIGHT_ARRAY_BYTES { fail .ValueOutOfRange }
+        w.byte_array(a)?
+    }
+}
+
+/// A block entity inside a chunk packet. `packed_xz` is `(x << 4) | z` within the chunk.
+@derive(Eq, Show)
+pub struct ChunkBlockEntity {
+    pub packed_xz: u8,
+    pub y: i16,
+    pub kind: i32,
+    pub data: nbt.Tag,
+}
+
+pub fn ChunkBlockEntity.decode(mut r: Reader) -> ChunkBlockEntity fails { DecodeError } {
+    let packed_xz = r.u8()?
+    let y = r.i16()?
+    let kind = r.var_int()?
+    let data = r.nbt(nbt.Options.network())?
+    ChunkBlockEntity { packed_xz, y, kind, data }
+}
+
+pub fn ChunkBlockEntity.encode(b: ChunkBlockEntity, mut w: Writer) fails { EncodeError } {
+    w.u8(b.packed_xz)
+    w.i16(b.y)
+    w.var_int(b.kind)
+    w.nbt(b.data)?
+}
+
+/// Light for one direction (sky or block) of a chunk, as masks and arrays. `layers` has one
+/// entry for each section plus one below and one above the world. `.None` means "not sent";
+/// an all-zero array is sent as an empty-mask bit, as vanilla does.
+pub fn LightData.from_layers(sky: [Option<Vec<u8>>], block: [Option<Vec<u8>>]) -> LightData fails { EncodeError } {
+    let l = LightData.empty()
+    for i in 0..sky.len() {
+        if sky[i] is .Some(a) {
+            if a.len() != LIGHT_ARRAY_BYTES { fail .ValueOutOfRange }
+            if all_zero(a) { l.empty_sky_mask.set(i) } else {
+                l.sky_mask.set(i)
+                l.sky.push(a.clone())
+            }
+        }
+    }
+    for i in 0..block.len() {
+        if block[i] is .Some(a) {
+            if a.len() != LIGHT_ARRAY_BYTES { fail .ValueOutOfRange }
+            if all_zero(a) { l.empty_block_mask.set(i) } else {
+                l.block_mask.set(i)
+                l.block.push(a.clone())
+            }
+        }
+    }
+    l
+}
+
+priv fn all_zero(a: [u8]) -> bool {
+    for b in a {
+        if b != 0 { return false }
+    }
+    true
+}
+
+/// One section before encoding: 4096 block states and 4096 biomes, index `y << 8 | z << 4 | x`.
+/// `block_count` counts non-air states (fluids included); `fluid_count` counts fluid states.
+pub struct SectionInput {
+    pub blocks: Vec<u32>,
+    pub biomes: Vec<u32>,
+    pub block_count: i16,
+    pub fluid_count: i16,
+}
+
+/// Picks the palettes the way vanilla does and encodes the sections bottom to top.
+pub fn encode_section_inputs(sections: [SectionInput], blocks: ContainerFormat, biomes: ContainerFormat) -> Vec<u8> fails { EncodeError } {
+    let w = Writer.new()
+    for s in sections {
+        let section = ChunkSection {
+            block_count: s.block_count,
+            fluid_count: s.fluid_count,
+            blocks: PalettedContainer.from_values(s.blocks, blocks)?,
+            biomes: PalettedContainer.from_values(s.biomes, biomes)?,
+        }
+        section.encode(mut w)?
+    }
+    w.into_vec()
+}

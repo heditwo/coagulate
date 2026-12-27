@@ -1,0 +1,389 @@
+/// Compiled density samplers and their evaluation, as `DensitySampler` in 26.4: every sampler has
+/// a point path (`sampleValue`) and a volume path (`sampleVolume`), and both are kept exact.
+namespace worldgen
+
+@derive(Copy, Eq, Show)
+pub enum SK {
+    Const, DistanceToPoint, EndIsland, GradClamp, GradRepeat, GradMirror, Noise, NoiseXz, NoiseXyz, ShiftB,
+    ConstAdd, ConstSub, ConstMul, ConstDiv, ConstMin, ConstMax, Add, Sub, Mul, Div, Min, Max,
+    Unary, RoundInt, Round, PowConstBase, PowConstExp, Pow, Spline, LerpConstFirst, LerpConstSecond, Lerp,
+    Clamp, RangeChoiceConst, RangeChoice, IntervalSingle, IntervalSelect, Caching, BlendDensity, ContextBound,
+    UpscaleNearest, Upscale, SliceX, SliceY, SliceZ, SliceXz, FindTopSurface, WarpConst, WarpFlatXz, Warp
+}
+
+/// Context keys of `ContextBoundSampler`.
+pub const KEY_BLEND_ALPHA: i32 = 0
+pub const KEY_BLEND_OFFSET: i32 = 1
+pub const KEY_BEARDIFIER: i32 = 2
+
+pub struct Sampler {
+    pub kind: SK
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub d: u32
+    pub f0: f32
+    pub f1: f32
+    pub d0: f64
+    pub d1: f64
+    pub op: i32
+    pub ints: Vec<i32>
+    pub fs: Vec<f32>
+    pub list: Vec<u32>
+}
+
+pub struct CSpline {
+    pub constant: bool
+    pub value: f32
+    pub coordinate: u32
+    pub locations: Vec<f32>
+    pub values: Vec<u32>
+    pub derivatives: Vec<f32>
+}
+
+pub struct Samplers {
+    pub list: Vec<Sampler>
+    pub noises: Vec<NoiseStack>
+    pub simplexes: Vec<Simplex>
+    pub csplines: Vec<CSpline>
+}
+
+pub struct CacheCell {
+    pub has_volume: bool
+    pub volume: Volume
+    pub buffer: Vec<f32>
+    pub value_key: i64
+    pub value: f32
+}
+
+/// `SamplerContext`: per-generation caches and context fields.
+pub struct Ctx {
+    pub caches: bool
+    pub cells: Vec<CacheCell>
+    /// The structure beards of the chunk that `NoiseChunk` binds to the beardifier marker.
+    pub beard: Option<Beardifier>
+}
+
+pub fn Ctx.uncached() -> Ctx { Ctx { caches: false, cells: [], beard: .None } }
+
+pub fn Ctx.cached() -> Ctx { Ctx { caches: true, cells: [], beard: .None } }
+
+pub fn Ctx.clear_caches(mut ctx: Ctx) {
+    for c in mut ctx.cells {
+        c.has_volume = false
+        c.buffer = []
+        c.value = std.f32.NAN
+    }
+}
+
+priv fn ensure_cell(mut ctx: Ctx, id: u32) {
+    let ix = id.to_u64()
+    if ix < ctx.cells.len() { return }
+    let new_size = round_toward((id + 1).to_i32(), 16).to_u64()
+    while ctx.cells.len() < new_size {
+        ctx.cells.push(CacheCell { has_volume: false, volume: Volume.blocks(1, 1, 1, 0, 0, 0), buffer: [], value_key: 0, value: std.f32.NAN })
+    }
+}
+
+pub fn Sampler.of(kind: SK) -> Sampler {
+    Sampler { kind, a: NO_NODE, b: NO_NODE, c: NO_NODE, d: NO_NODE, f0: 0.0, f1: 0.0, d0: 0.0, d1: 0.0, op: 0, ints: [], fs: [], list: [] }
+}
+
+pub fn Samplers.new() -> Samplers { Samplers { list: [], noises: [], simplexes: [], csplines: [] } }
+
+pub fn Samplers.add(mut s: Samplers, move x: Sampler) -> u32 {
+    let id = s.list.len().to_u32()
+    s.list.push(x)
+    id
+}
+
+pub fn buffer(size: u64) -> Vec<f32> { Vec.filled(size, 0.0f32) }
+
+priv fn fill(mut out: Vec<f32>, from: u64, count: u64, v: f32) {
+    for i in from..from + count { out[i] = v }
+}
+
+priv fn copy_within(mut out: Vec<f32>, from: u64, to: u64, count: u64) {
+    for i in 0..count { out[to + i] = out[from + i] }
+}
+
+priv fn axis_choose(axis: i32, x: i32, y: i32, z: i32) -> i32 { if axis == AXIS_X { x } else if axis == AXIS_Y { y } else { z } }
+
+@overflow(wrap)
+priv fn gradient_compute(sm: Sampler, coordinate: i32) -> f32 {
+    let from = sm.ints[1]
+    if sm.kind == .GradClamp {
+        let rel = clamp_i64(coordinate.to_i64(), sm.ints[2].to_i64(), sm.ints[3].to_i64()).to_i32() - from
+        return sm.f0 + rel.to_f32() * sm.f1
+    }
+    let range = sm.ints[2]
+    let rel = coordinate - from
+    if sm.kind == .GradRepeat { return sm.f0 + floor_mod(rel, range).to_f32() * sm.f1 }
+    let tile = floor_div(rel, range)
+    let local = rel - tile * range
+    if (tile & 1) == 0 { sm.f0 + local.to_f32() * sm.f1 } else { sm.f0 + (range - local).to_f32() * sm.f1 }
+}
+
+priv fn distance(metric: i32, dx: f32, dy: f32, dz: f32) -> f32 {
+    if metric == 0 { return sqrt_f32(dx * dx + dy * dy + dz * dz) }
+    if metric == 1 { return dx * dx + dy * dy + dz * dz }
+    if metric == 2 { return std.f32.abs(dx) + std.f32.abs(dy) + std.f32.abs(dz) }
+    java_max_f32(java_max_f32(std.f32.abs(dx), std.f32.abs(dy)), std.f32.abs(dz))
+}
+
+/// Java float `%` for the positive operands used here.
+priv fn frem_f32(a: f32, b: f32) -> f32 { (a.to_f64() % b.to_f64()).to_f32() }
+
+priv fn end_island_height(n: Simplex, section_x: i32, section_z: i32) -> f32 {
+    let chunk_x = section_x / 2
+    let chunk_z = section_z / 2
+    let sub_x = section_x % 2
+    let sub_z = section_z % 2
+    let doffs: f32 = -100.0
+    for xo in -12i32..=12 {
+        for zo in -12i32..=12 {
+            let tx: i64 = (chunk_x + xo).to_i64()
+            let tz: i64 = (chunk_z + zo).to_i64()
+            if tx * tx + tz * tz > 4096 && n.get2(tx.to_f64(), tz.to_f64()) < -0.9f32 {
+                let size = frem_f32(std.f32.abs(tx.to_f32()) * 3439.0f32 + std.f32.abs(tz.to_f32()) * 147.0f32, 13.0f32) + 9.0f32
+                let xd = (sub_x - xo * 2).to_f32()
+                let zd = (sub_z - zo * 2).to_f32()
+                let nd = clamp_f32(100.0f32 - sqrt_f32(xd * xd + zd * zd) * size, -100.0f32, 80.0f32)
+                doffs = java_max_f32(doffs, nd)
+            }
+        }
+    }
+    doffs
+}
+
+priv fn round_apply(op: i32, input: f32, multiple: f32) -> f32 {
+    if multiple == 0.0f32 { input } else { round_to_integer(input / multiple, op) * multiple }
+}
+
+priv fn interval_index(sm: Sampler, v: f32) -> u64 {
+    for i in 0..sm.fs.len() { if v < sm.fs[i] { return i } }
+    sm.list.len() - 1
+}
+
+// ---- Point path ----
+
+pub fn Samplers.value(s: Samplers, mut ctx: Ctx, id: u32, x: i32, y: i32, z: i32) -> f32 {
+    let sm = s.list[id.to_u64()]
+    match sm.kind {
+        .Const => sm.f0,
+        .DistanceToPoint => distance(sm.ints[3], (sm.ints[0] - x).to_f32(), (sm.ints[1] - y).to_f32(), (sm.ints[2] - z).to_f32()),
+        .EndIsland => (end_island_height(s.simplexes[sm.a.to_u64()], x / 8, z / 8) - 8.0f32) / 128.0f32,
+        .GradClamp | .GradRepeat | .GradMirror => gradient_compute(sm, axis_choose(sm.op, x, y, z)),
+        .Noise => s.noises[sm.a.to_u64()].get3(x.to_f64() * sm.d0, y.to_f64() * sm.d1, z.to_f64() * sm.d0),
+        .NoiseXz => {
+            let nx = x.to_f64() * sm.d0 + s.value(mut ctx, sm.b, x, y, z).to_f64()
+            let ny = y.to_f64() * sm.d1
+            let nz = z.to_f64() * sm.d0 + s.value(mut ctx, sm.c, x, y, z).to_f64()
+            s.noises[sm.a.to_u64()].get3(nx, ny, nz)
+        }
+        .NoiseXyz => {
+            let nx = x.to_f64() * sm.d0 + s.value(mut ctx, sm.b, x, y, z).to_f64()
+            let ny = y.to_f64() * sm.d1 + s.value(mut ctx, sm.d, x, y, z).to_f64()
+            let nz = z.to_f64() * sm.d0 + s.value(mut ctx, sm.c, x, y, z).to_f64()
+            s.noises[sm.a.to_u64()].get3(nx, ny, nz)
+        }
+        .ShiftB => s.noises[sm.a.to_u64()].get3(z.to_f64() * 0.25, x.to_f64() * 0.25, 0.0) * 4.0f32,
+        .ConstAdd => s.value(mut ctx, sm.a, x, y, z) + sm.f0,
+        .ConstSub => sm.f0 - s.value(mut ctx, sm.a, x, y, z),
+        .ConstMul => s.value(mut ctx, sm.a, x, y, z) * sm.f0,
+        .ConstDiv => sm.f0 / s.value(mut ctx, sm.a, x, y, z),
+        .ConstMin => java_min_f32(s.value(mut ctx, sm.a, x, y, z), sm.f0),
+        .ConstMax => java_max_f32(s.value(mut ctx, sm.a, x, y, z), sm.f0),
+        .Add => {
+            let l = s.value(mut ctx, sm.a, x, y, z)
+            l + s.value(mut ctx, sm.b, x, y, z)
+        }
+        .Sub => {
+            let l = s.value(mut ctx, sm.a, x, y, z)
+            l - s.value(mut ctx, sm.b, x, y, z)
+        }
+        .Mul => {
+            let l = s.value(mut ctx, sm.a, x, y, z)
+            if l == 0.0f32 { 0.0f32 } else { l * s.value(mut ctx, sm.b, x, y, z) }
+        }
+        .Div => {
+            let l = s.value(mut ctx, sm.a, x, y, z)
+            if l == 0.0f32 { 0.0f32 } else { l / s.value(mut ctx, sm.b, x, y, z) }
+        }
+        .Min => {
+            let l = s.value(mut ctx, sm.a, x, y, z)
+            if l <= sm.f0 { l } else { java_min_f32(l, s.value(mut ctx, sm.b, x, y, z)) }
+        }
+        .Max => {
+            let l = s.value(mut ctx, sm.a, x, y, z)
+            if l >= sm.f0 { l } else { java_max_f32(l, s.value(mut ctx, sm.b, x, y, z)) }
+        }
+        .Unary => apply_unary(sm.op, s.value(mut ctx, sm.a, x, y, z)),
+        .RoundInt => round_to_integer(s.value(mut ctx, sm.a, x, y, z), sm.op),
+        .Round => {
+            let input = s.value(mut ctx, sm.a, x, y, z)
+            let multiple = s.value(mut ctx, sm.b, x, y, z)
+            round_apply(sm.op, input, multiple)
+        }
+        .PowConstBase => java_pow(sm.d0, s.value(mut ctx, sm.a, x, y, z).to_f64()).to_f32(),
+        .PowConstExp => java_pow(s.value(mut ctx, sm.a, x, y, z).to_f64(), sm.d0).to_f32(),
+        .Pow => {
+            let b = s.value(mut ctx, sm.a, x, y, z)
+            java_pow(b.to_f64(), s.value(mut ctx, sm.b, x, y, z).to_f64()).to_f32()
+        }
+        .Spline => {
+            let cache: Vec<f32> = Vec.filled(sm.list.len(), std.f32.NAN)
+            spline_point(s, mut ctx, sm, sm.a, mut cache, x, y, z)
+        }
+        .LerpConstFirst => {
+            let alpha = s.value(mut ctx, sm.a, x, y, z)
+            if alpha == 0.0f32 { return sm.f0 }
+            if alpha == 1.0f32 { return s.value(mut ctx, sm.c, x, y, z) }
+            lerp_f32(alpha, sm.f0, s.value(mut ctx, sm.c, x, y, z))
+        }
+        .LerpConstSecond => {
+            let alpha = s.value(mut ctx, sm.a, x, y, z)
+            if alpha == 0.0f32 { return s.value(mut ctx, sm.b, x, y, z) }
+            if alpha == 1.0f32 { return sm.f1 }
+            lerp_f32(alpha, s.value(mut ctx, sm.b, x, y, z), sm.f1)
+        }
+        .Lerp => {
+            let alpha = s.value(mut ctx, sm.a, x, y, z)
+            if alpha == 0.0f32 { return s.value(mut ctx, sm.b, x, y, z) }
+            if alpha == 1.0f32 { return s.value(mut ctx, sm.c, x, y, z) }
+            let first = s.value(mut ctx, sm.b, x, y, z)
+            lerp_f32(alpha, first, s.value(mut ctx, sm.c, x, y, z))
+        }
+        .Clamp => clamp_f32(s.value(mut ctx, sm.a, x, y, z), sm.f0, sm.f1),
+        .RangeChoiceConst => {
+            let v = s.value(mut ctx, sm.a, x, y, z)
+            if v >= sm.f0 && v < sm.f1 { sm.fs[0] } else { sm.fs[1] }
+        }
+        .RangeChoice => {
+            let v = s.value(mut ctx, sm.a, x, y, z)
+            if v >= sm.f0 && v < sm.f1 { s.value(mut ctx, sm.b, x, y, z) } else { s.value(mut ctx, sm.c, x, y, z) }
+        }
+        .IntervalSingle => {
+            let v = s.value(mut ctx, sm.a, x, y, z)
+            if v < sm.f0 { s.value(mut ctx, sm.b, x, y, z) } else { s.value(mut ctx, sm.c, x, y, z) }
+        }
+        .IntervalSelect => {
+            let v = s.value(mut ctx, sm.a, x, y, z)
+            s.value(mut ctx, sm.list[interval_index(sm, v)], x, y, z)
+        }
+        .Caching => cached_value(s, mut ctx, sm.op, sm.a, x, y, z),
+        .BlendDensity => s.value(mut ctx, sm.a, x, y, z),
+        .ContextBound => {
+            if sm.op == KEY_BEARDIFIER {
+                if ctx.beard is .Some(b) { return b.value(x, y, z) }
+            }
+            sm.f0
+        }
+        .UpscaleNearest => {
+            let cx = floor_div(x, sm.ints[0]) * sm.ints[0]
+            let cy = floor_div(y, sm.ints[1]) * sm.ints[1]
+            let cz = floor_div(z, sm.ints[2]) * sm.ints[2]
+            s.value(mut ctx, sm.a, cx, cy, cz)
+        }
+        .Upscale => upscale_value(s, mut ctx, sm, x, y, z),
+        .SliceX => s.value(mut ctx, sm.a, sm.ints[0], y, z),
+        .SliceY => s.value(mut ctx, sm.a, x, sm.ints[0], z),
+        .SliceZ => s.value(mut ctx, sm.a, x, y, sm.ints[0]),
+        .SliceXz => s.value(mut ctx, sm.a, sm.ints[0], y, sm.ints[1]),
+        .FindTopSurface => {
+            let upper = s.value(mut ctx, sm.b, x, y, z)
+            find_surface(s, mut ctx, sm, x, z, upper).to_f32()
+        }
+        .WarpConst => s.value(mut ctx, sm.a, x.wrapping_add(sm.ints[0]), y.wrapping_add(sm.ints[1]), z.wrapping_add(sm.ints[2])),
+        .WarpFlatXz => {
+            let ox = s.value(mut ctx, sm.b, x, y, z).to_i32()
+            let oz = s.value(mut ctx, sm.d, x, y, z).to_i32()
+            s.value(mut ctx, sm.a, x.wrapping_add(ox), 0, z.wrapping_add(oz))
+        }
+        .Warp => {
+            let ox = s.value(mut ctx, sm.b, x, y, z).to_i32()
+            let oy = s.value(mut ctx, sm.c, x, y, z).to_i32()
+            let oz = s.value(mut ctx, sm.d, x, y, z).to_i32()
+            s.value(mut ctx, sm.a, x.wrapping_add(ox), y.wrapping_add(oy), z.wrapping_add(oz))
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn find_surface(s: Samplers, mut ctx: Ctx, sm: Sampler, x: i32, z: i32, upper: f32) -> i32 {
+    let lower = sm.ints[0]
+    let cell = sm.ints[1]
+    let top = floor_f32_i32(upper / cell.to_f32()) * cell
+    if top <= lower { return lower }
+    loop (probe: i32 = top) {
+        if probe < lower { break lower }
+        if s.value(mut ctx, sm.a, x, probe, z) > 0.0f32 { break probe }
+        continue(probe - cell)
+    }
+}
+
+priv fn cached_value(s: Samplers, mut ctx: Ctx, cache_id: i32, input: u32, x: i32, y: i32, z: i32) -> f32 {
+    if !ctx.caches { return s.value(mut ctx, input, x, y, z) }
+    let id = cache_id.to_u32()
+    ensure_cell(mut ctx, id)
+    let key = pack_block_pos(x, y, z)
+    let ix = id.to_u64()
+    if ctx.cells[ix].value_key == key && !is_nan_f32(ctx.cells[ix].value) { return ctx.cells[ix].value }
+    if ctx.cells[ix].has_volume {
+        let bi = ctx.cells[ix].volume.index_of_block(x, y, z)
+        if bi != -1 { return ctx.cells[ix].buffer[bi.to_u64()] }
+    }
+    let v = s.value(mut ctx, input, x, y, z)
+    ctx.cells[ix].value_key = key
+    ctx.cells[ix].value = v
+    v
+}
+
+priv fn spline_point(s: Samplers, mut ctx: Ctx, sm: Sampler, spline: u32, mut cache: Vec<f32>, x: i32, y: i32, z: i32) -> f32 {
+    let sp = s.csplines[spline.to_u64()]
+    if sp.constant { return sp.value }
+    let ci = sp.coordinate.to_u64()
+    let input = cache[ci]
+    if is_nan_f32(input) {
+        input = s.value(mut ctx, sm.list[ci], x, y, z)
+        cache[ci] = input
+    }
+    if is_nan_f32(input) { return std.f32.NAN }
+    let last = sp.locations.len() - 1
+    if input <= sp.locations[0] {
+        let v = spline_point(s, mut ctx, sm, sp.values[0], mut cache, x, y, z)
+        return spline_extend(input, sp, v, 0)
+    }
+    if input >= sp.locations[last] {
+        let v = spline_point(s, mut ctx, sm, sp.values[last], mut cache, x, y, z)
+        return spline_extend(input, sp, v, last)
+    }
+    let i2 = spline_segment(sp, input)
+    let y1 = spline_point(s, mut ctx, sm, sp.values[i2 - 1], mut cache, x, y, z)
+    let y2 = spline_point(s, mut ctx, sm, sp.values[i2], mut cache, x, y, z)
+    spline_interpolate(sp, i2, input, y1, y2)
+}
+
+priv fn spline_extend(input: f32, sp: CSpline, value: f32, index: u64) -> f32 {
+    let d = sp.derivatives[index]
+    if d == 0.0f32 { value } else { value + d * (input - sp.locations[index]) }
+}
+
+priv fn spline_segment(sp: CSpline, input: f32) -> u64 {
+    loop (i2: u64 = 1) {
+        if i2 < sp.locations.len() - 1 && !(input < sp.locations[i2]) { continue(i2 + 1) }
+        break i2
+    }
+}
+
+priv fn spline_interpolate(sp: CSpline, i2: u64, input: f32, y1: f32, y2: f32) -> f32 {
+    let i1 = i2 - 1
+    let x1 = sp.locations[i1]
+    let x2 = sp.locations[i2]
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let t = (input - x1) / dx
+    let a = sp.derivatives[i1] * dx - dy
+    let b = -sp.derivatives[i2] * dx + dy
+    lerp_f32(t, y1, y2) + t * (1.0f32 - t) * lerp_f32(t, a, b)
+}

@@ -1,0 +1,189 @@
+// Wiring of pkg/entity into the game: the entity part of the level tick (tracked sections, the
+// entity loop, ServerEntity changes), the players as entity tracking viewers, and the packets
+// that entity code produces.
+namespace coagulate.game
+
+/// The players as pkg/entity sees them for tracking.
+priv fn World.entity_player_views(w: World) -> Vec<entity.PlayerView> {
+    let views: Vec<entity.PlayerView> = []
+    for p in w.players {
+        views.push(entity.PlayerView { id: p.entity_id, pos: entity.v3(p.x, p.y, p.z), view_distance: effective_view(w.core, p), chunks: p.sent.clone() })
+    }
+    views
+}
+
+/// What entity code knows about the players (targets, orbs, item pickup).
+pub fn World.entity_player_info(w: World, i: u64) -> entity.PlayerInfo {
+    let p = w.players[i]
+    entity.PlayerInfo {
+        id: p.entity_id, uuid: p.uuid, pos: entity.v3(p.x, p.y, p.z),
+        bb: core.Aabb { min_x: p.x - 0.3, min_y: p.y, min_z: p.z - 0.3, max_x: p.x + 0.3, max_y: p.y + 1.8, max_z: p.z + 0.3 },
+        creative: p.game_mode == 1, spectator: p.game_mode == 3, dead: p.dead, x_rot: p.pitch, y_rot: p.yaw,
+    }
+}
+
+priv fn World.sync_entity_players(mut w: World) {
+    let infos: Vec<entity.PlayerInfo> = []
+    for i in 0..w.players.len() {
+        infos.push(w.entity_player_info(i))
+    }
+    w.entities.players = infos
+}
+
+priv fn World.conn_of_entity(w: World, id: i32) -> Option<u64> {
+    for p in w.players {
+        if p.entity_id == id { return .Some(p.conn) }
+    }
+    .None
+}
+
+/// Starts tracking entities that joined the entity world and stops tracking the ones that left
+/// (vanilla ChunkMap.addEntity and removeEntity run when an entity is added or removed).
+priv fn World.sync_entity_tracking(mut w: World, views: Vec<entity.PlayerView>) {
+    for id in std.mem.take(mut w.entities.removed_log) {
+        w.entities.untrack(mut w.entity_tracking, id)
+    }
+    for id in w.entities.tick_order.clone() {
+        if w.entity_tracking.trackers.contains(id) { continue }
+        let .Some(e) = w.entities.take(id) else { continue }
+        w.entities.track(mut w.entity_tracking, e, views)
+        w.entities.put(e)
+    }
+}
+
+/// The packet of an entity event, or `None` with a log line when a value does not encode.
+priv fn World.entity_payload(mut w: World, move ev: entity.Event) -> Option<Vec<u8>> {
+    let p = wire_event(w.item_schemas, ev) catch { e => {
+        w.core.logs.push("Cannot encode an entity packet: ${e.message}")
+        return .None
+    } }
+    .Some(coagulate.packets.play_out(p))
+}
+
+/// Sends what entity code produced (entity.Out) to the players.
+priv fn World.flush_entity_out(mut w: World, mut out: Vec<Outgoing>) {
+    for o in std.mem.take(mut w.entities.out) {
+        match o {
+            .ToTrackers { entity, and_self, event } => {
+                let .Some(payload) = w.entity_payload(event.clone()) else { continue }
+                if w.entity_tracking.trackers.get_view(entity) is .Some(tr) {
+                    for pid in tr.seen_by {
+                        if w.conn_of_entity(pid) is .Some(c) { send(w.core, mut out, c, [payload.clone()]) }
+                    }
+                }
+                if and_self {
+                    if w.conn_of_entity(entity) is .Some(c) { send(w.core, mut out, c, [payload.clone()]) }
+                }
+            },
+            .ToPlayer { player, event } => {
+                let .Some(payload) = w.entity_payload(event.clone()) else { continue }
+                if w.conn_of_entity(player) is .Some(c) { send(w.core, mut out, c, [payload]) }
+            },
+            .Near { x, y, z, range, except, event } => {
+                let .Some(payload) = w.entity_payload(event.clone()) else { continue }
+                for p in w.players {
+                    if p.entity_id == except { continue }
+                    let dx = x - p.x
+                    let dy = y - p.y
+                    let dz = z - p.z
+                    if dx * dx + dy * dy + dz * dz < range * range { send(w.core, mut out, p.conn, [payload.clone()]) }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// The entity part of the level tick: tracked sections (chunk source tick), the entity loop when
+/// the game is not frozen, then ServerEntity.sendChanges for every tracked entity.
+pub fn World.tick_entities_phase(mut w: World, advanced: bool, mut out: Vec<Outgoing>) {
+    // Entities that block ticks spawned this tick join before the entity loop, as with vanilla's
+    // addFreshEntity during the block tick.
+    w.drain_entity_requests(mut out)
+    w.entities.take_ids(w.level)
+    w.sync_entity_players()
+    let views = w.entity_player_views()
+    w.sync_entity_tracking(views)
+    w.entities.update_tracked_sections(mut w.entity_tracking, views)
+    w.entities.game_time = w.level.game_time
+    if advanced { w.entities.tick_entities(mut w.level) }
+    w.sync_entity_tracking(views)
+    w.entities.send_changes(mut w.entity_tracking)
+    w.entities.give_ids(mut w.level)
+    w.flush_entity_out(mut out)
+}
+
+/// Adds an entity made outside the tick (commands, block drops) and starts tracking it.
+pub fn World.add_entity(mut w: World, move e: entity.Entity, mut out: Vec<Outgoing>) {
+    let views = w.entity_player_views()
+    let id = e.id
+    w.entities.add(e)
+    if w.entities.take(id) is .Some(added) {
+        w.entities.track(mut w.entity_tracking, added, views)
+        w.entities.put(added)
+    }
+    w.flush_entity_out(mut out)
+}
+/// The blocks host for a level with entities: entity side effects of block code go into the
+/// level's request queue.
+pub layer EntityHost: blocks.Host {
+    fn drop_resources(mut level: world.Level, x: i32, y: i32, z: i32, state: u32) { level.request_entity(.DropBlock { x, y, z, state }) }
+    fn block_destroyed(mut level: world.Level, x: i32, y: i32, z: i32, state: u32) {}
+    fn entities_in(level: world.Level, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64, filter: blocks.EntityFilter) -> u64 { 0 }
+    fn analog_output(level: world.Level, state: u32, x: i32, y: i32, z: i32, dir: u64) -> i32 { 0 }
+    fn minecart_signal(level: world.Level, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> i32 { 0 }
+    fn item_frame_signal(level: world.Level, x: i32, y: i32, z: i32, dir: u64) -> i32 { -2147483648 }
+    fn game_event(mut level: world.Level, event: str, x: i32, y: i32, z: i32, source: i32) {}
+    fn arrow_in(level: world.Level, state: u32, x: i32, y: i32, z: i32) -> bool { false }
+    fn block_event(mut level: world.Level, x: i32, y: i32, z: i32, block: u32, a: i32, b: i32) {}
+    fn piston_entities(mut level: world.Level, x: i32, y: i32, z: i32, m: blocks.Moving, next: f32) {}
+    fn grow_tree(mut level: world.Level, x: i32, y: i32, z: i32, state: u32) {}
+    fn spawn_falling_block(mut level: world.Level, x: i32, y: i32, z: i32, state: u32, drops: bool, hurts: bool) { level.request_entity(.FallingBlock { x, y, z, state, drops, hurts }) }
+    fn is_raining(level: world.Level) -> bool { false }
+    fn raining_at(level: world.Level, x: i32, y: i32, z: i32) -> bool { false }
+    fn player_near(level: world.Level, x: i32, y: i32, z: i32, distance: i32) -> bool { false }
+    fn environment_flag(level: world.Level, attribute: str, x: i32, y: i32, z: i32) -> bool { false }
+    fn prime_tnt(mut level: world.Level, x: i32, y: i32, z: i32) { level.request_entity(.PrimeTnt { x, y, z }) }
+    fn push_entities_up(mut level: world.Level, x: i32, y: i32, z: i32, old: u32, new: u32) {}
+}
+
+/// Runs the entity requests that block code queued: block drops (one block item per block until
+/// loot tables are wired) and primed TNT.
+pub fn World.drain_entity_requests(mut w: World, mut out: Vec<Outgoing>) {
+    let requests = w.level.take_entity_requests()
+    if requests.is_empty() { return }
+    w.entities.take_ids(w.level)
+    for r in requests {
+        match r {
+            .DropBlock { x, y, z, state } => {
+                if w.core.rules.flag("block_drops") {
+                    let block = vanilla.block.block_of(state) ?? 0
+                    let item = vanilla.block.item(block) ?? 0
+                    if item != 0 {
+                        let r = w.entities.random
+                        let e = w.entities.pop_resource(mut r, x, y, z, component.Stack.of(item, 1))
+                        w.entities.random = r
+                        w.add_entity(e, mut out)
+                    }
+                }
+            },
+            .FallingBlock { x, y, z, state, drops, hurts } => {
+                let e = w.entities.new_falling_block(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5, state)
+                let s = entity.falling_block_state(e)
+                s.drop_item = drops
+                if hurts {
+                    s.hurt_entities = true
+                    s.fall_damage_per_distance = 2.0
+                    s.fall_damage_max = 40
+                }
+                e.kind = .FallingBlock(s)
+                w.add_entity(e, mut out)
+            },
+            .PrimeTnt { x, y, z } => {
+                let e = w.entities.new_tnt(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5, .None)
+                w.add_entity(e, mut out)
+            },
+        }
+    }
+    w.entities.give_ids(mut w.level)
+}

@@ -1,0 +1,235 @@
+namespace commands
+
+/// The Commands packet body that the server builds with vanilla.command.push_commands.
+priv fn commands_packet(level: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    vanilla.command.push_commands(mut out, level)
+    out
+}
+
+// The Commands packet against vanilla captures in ~/.cache/coagulate/traces (Mojang-derived, never
+// in the repository). The tests return early when a capture is absent.
+
+priv fn trace_file(rel: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    let path = "$home/.cache/coagulate/traces/$rel"
+    if std.sys.Fs.exists(path)? { .Some(path) } else { .None }
+}
+
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { c - 'A' + 10 }
+}
+
+priv fn hex_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 {
+        out.push(hex_nibble(text.byte(2 * i)) * 16 + hex_nibble(text.byte(2 * i + 1)))
+    }
+    out
+}
+
+/// The hex text of a JSON field such as `"hex":"..."` or `"body": "..."` in a trace line.
+priv fn json_hex(line: str, key: str) -> Option<str> {
+    let at = line.find("\"$key\":") ?? return .None
+    let open = line.find_from("\"", at + key.len() + 3) ?? return .None
+    let close = line.find_from("\"", open + 1) ?? return .None
+    .Some(line[open + 1..close].clone())
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// ---- A small decoder of the packet body, to compare trees whose node order differs ----
+
+priv struct WireNode {
+    flags: u8
+    children: Vec<u64>
+    redirect: u64
+    name: str
+    rest: Vec<u8>
+}
+
+priv fn wire_var_int(b: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while at < b.len() && shift < 35 {
+        let x = b[at]
+        at += 1
+        v = v | ((x & 0x7F).to_u64() << shift)
+        shift += 7
+        if x & 0x80 == 0 { break }
+    }
+    v
+}
+
+priv fn wire_string(b: [u8], mut at: u64) -> str {
+    let n = wire_var_int(b, mut at)
+    let end = std.num.min(at + n, b.len())
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b[at..end])
+    at = end
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn skip_properties(b: [u8], mut at: u64, parser: str) {
+    let range_size: u64 = match parser {
+        "minecraft:float" | "minecraft:integer" | "minecraft:time" => 4,
+        "minecraft:double" | "minecraft:long" => 8,
+        _ => 0,
+    }
+    if range_size > 0 {
+        let flags = b[at]
+        at += 1
+        if flags & 1 != 0 { at += range_size }
+        if flags & 2 != 0 { at += range_size }
+        return
+    }
+    match parser {
+        "minecraft:entity" | "minecraft:score_holder" | "minecraft:vec2" | "minecraft:vec3" => {
+            at += 1
+        },
+        "minecraft:context_float_provider" | "minecraft:context_int_provider" | "minecraft:loot_modifier" | "minecraft:loot_predicate" | "minecraft:loot_table" | "minecraft:slot_source" => {
+            let _ = wire_var_int(b, mut at)
+        },
+        "minecraft:resource" | "minecraft:resource_or_tag" | "minecraft:resource_selector" => {
+            let _ = wire_string(b, mut at)
+        },
+        _ => {},
+    }
+}
+
+priv fn decode_tree(b: [u8]) -> (Vec<WireNode>, u64) {
+    let at: u64 = 0
+    let count = wire_var_int(b, mut at)
+    let nodes: Vec<WireNode> = []
+    for _ in 0..count {
+        let flags = b[at]
+        at += 1
+        let children: Vec<u64> = []
+        let n = wire_var_int(b, mut at)
+        for _ in 0..n { children.push(wire_var_int(b, mut at)) }
+        let redirect: u64 = if flags & 8 != 0 { wire_var_int(b, mut at) } else { std.u64.MAX }
+        let name: str = if flags & 3 != 0 { wire_string(b, mut at) } else { "" }
+        let from = at
+        if flags & 3 == 2 {
+            let parser_id = wire_var_int(b, mut at).to_u32()
+            let parser = vanilla.Registry.COMMAND_ARGUMENT_TYPE.entry_name(parser_id) ?? ""
+            skip_properties(b, mut at, parser)
+            if flags & 0x10 != 0 {
+                let kind = vanilla.Registry.COMMAND_SUGGESTION_TYPE.entry_name(wire_var_int(b, mut at).to_u32()) ?? ""
+                if kind == "minecraft:literal" {
+                    let values = wire_var_int(b, mut at)
+                    for _ in 0..values {
+                        let _ = wire_string(b, mut at)
+                    }
+                }
+            }
+        }
+        let rest: Vec<u8> = []
+        for i in from..at { rest.push(b[i]) }
+        nodes.push(WireNode { flags, children, redirect, name, rest })
+    }
+    let root = wire_var_int(b, mut at)
+    (nodes, root)
+}
+
+/// One line per node, by path from the root: flags, properties, redirect and child names. The
+/// children of `gamerule` are sorted, because vanilla adds them in the iteration order of a hash
+/// map of game rule objects, which changes from one run to the next.
+priv fn canonical_tree(b: [u8]) -> Vec<str> {
+    let (nodes, root) = decode_tree(b)
+    let path: Vec<str> = Vec.filled(nodes.len(), "")
+    let seen: Vec<bool> = Vec.filled(nodes.len(), false)
+    let queue: Vec<u64> = [root]
+    seen[root] = true
+    loop (head: u64 = 0) {
+        if head >= queue.len() { break }
+        let i = queue[head]
+        for c in nodes[i].children {
+            if !seen[c] {
+                seen[c] = true
+                path[c] = "${path[i]}/${nodes[c].name}"
+                queue.push(c)
+            }
+        }
+        continue(head + 1)
+    }
+    let lines: Vec<str> = []
+    for i in 0..nodes.len() {
+        let names: Vec<str> = []
+        for c in nodes[i].children { names.push(nodes[c].name.clone()) }
+        if nodes[i].name == "gamerule" { names.sort() }
+        let redirect = nodes[i].redirect
+        let target: str = if redirect == std.u64.MAX { "-" } else { path[redirect].clone() }
+        let props: str = ""
+        for x in nodes[i].rest {
+            std.text.push_u64(mut props, x.to_u64())
+            props.push(",")
+        }
+        let flags = nodes[i].flags
+        lines.push("${path[i]}|$flags|$props|$target|${std.text.join(names, " ")}")
+    }
+    lines.sort()
+    lines
+}
+
+test "commands packet for level 0 is the vanilla capture" {
+    provide { std.sys.Host } {
+        let .Some(path) = trace_file("java-ref/bin/commands-op0.bin")? else { return }
+        let captured = std.sys.Fs.read(path)?
+        let body = commands_packet(0)
+        // The capture starts with the packet id.
+        assert same_bytes(body.view_of(), captured.view_of()[1..])
+        assert same_bytes(commands_packet(1).view_of(), captured.view_of()[1..])
+    }
+}
+
+test "commands packet for level 4 is the vanilla capture" {
+    provide { std.sys.Host } {
+        let .Some(path) = trace_file("codegen/join-core-level4.jsonl")? else { return }
+        let text = std.sys.Fs.read_text(path)?
+        let found = false
+        for line in text.lines() {
+            if !line.contains("\"minecraft:commands\"") { continue }
+            let .Some(hex) = json_hex(line, "body") else { continue }
+            assert same_bytes(commands_packet(4).view_of(), hex_bytes(hex).view_of())
+            found = true
+        }
+        assert found
+    }
+}
+
+test "commands packet for level 4 has the tree of a second vanilla run" {
+    provide { std.sys.Host } {
+        let .Some(path) = trace_file("java-ref/bin/commands-op4.bin")? else { return }
+        let captured = std.sys.Fs.read(path)?
+        let theirs = canonical_tree(captured.view_of()[1..])
+        let ours = canonical_tree(commands_packet(4).view_of())
+        assert ours.len() == theirs.len()
+        let bad: u64 = 0
+        for i in 0..ours.len() {
+            if ours[i] != theirs[i] {
+                bad += 1
+                if bad <= 5 { dbg("coagulate: ${ours[i]}\nvanilla: ${theirs[i]}") }
+            }
+        }
+        assert bad == 0
+    }
+}
+
+test "commands packet levels add commands" {
+    let l0 = canonical_tree(commands_packet(0).view_of())
+    let l2 = canonical_tree(commands_packet(2).view_of())
+    let l4 = canonical_tree(commands_packet(4).view_of())
+    assert l0.len() < l2.len()
+    assert l2.len() < l4.len()
+    assert l0.find_index { x => x.starts_with("/msg|") }.is_some()
+    assert l0.find_index { x => x.starts_with("/stop|") }.is_none()
+    assert l4.find_index { x => x.starts_with("/stop|") }.is_some()
+    assert l4.find_index { x => x.starts_with("/publish|") }.is_none()
+}

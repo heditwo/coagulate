@@ -1,0 +1,345 @@
+// Explosions (vanilla ServerExplosion): the exploded blocks, the damage and knockback for
+// entities, the block changes and the explode packet.
+namespace entity
+
+/// `Explosion.BlockInteraction`.
+@derive(Copy, Eq, Show)
+pub enum BlockInteraction { Keep, Destroy, DestroyWithDecay, TriggerBlock }
+
+@derive(Copy, Eq, Show)
+pub struct Explosion {
+    /// The entity that explodes (0 when there is none); it is not in the world any more.
+    pub source: i32 = 0
+    pub source_is_silent: bool = false
+    pub center: core.Vec3
+    pub radius: f32
+    pub fire: bool = false
+    pub interaction: BlockInteraction
+    /// `PrimedTnt.USED_PORTAL_DAMAGE_CALCULATOR`: nether portals stay.
+    pub used_portal_rules: bool = false
+    /// A primed TNT minecart: rails and the blocks under rails stay.
+    pub keep_rails: bool = false
+    /// A dangerous wither skull: blocks that the wither can break have at most 0.8 resistance.
+    pub wither_dangerous: bool = false
+    /// The entity type of the source (0 for none), for `ignoreExplosion` of block-attached entities.
+    pub source_type: u32 = 0
+    pub source_in_water: bool = false
+    /// `SimpleExplosionDamageCalculator` fields (wind charges).
+    pub damages_entities: bool = true
+    pub knockback_multiplier: f32 = 1.0
+    /// Blocks in `blocks_wind_charge_explosions` have a resistance of 3600000.
+    pub wind_immunity: bool = false
+    pub small_particle: u32 = vanilla.id.particle_type.EXPLOSION
+    pub large_particle: u32 = vanilla.id.particle_type.EXPLOSION_EMITTER
+    pub sound: u32 = vanilla.id.sound_event.ENTITY_GENERIC_EXPLODE
+    pub block_particles: bool = true
+}
+
+/// `SimpleExplosionDamageCalculator` immunity and the wither skull rule.
+priv fn EntityWorld.explosion_resistance_of(mut w: EntityWorld, x: Explosion, state: u32, rail_rule: bool) -> Option<f32> {
+    let base = explosion_resistance(x, state, rail_rule)
+    let .Some(r) = base else { return .None }
+    if x.wind_immunity && w.tags.has(vanilla.Registry.BLOCK, "blocks_wind_charge_explosions", block_of(state)) { return .Some(3600000.0) }
+    if x.wither_dangerous && !is_air(state) && !w.tags.has(vanilla.Registry.BLOCK, "wither_immune", block_of(state)) {
+        return .Some(if r < 0.8f32 { r } else { 0.8f32 })
+    }
+    .Some(r)
+}
+
+/// `ExplosionDamageCalculator.getBlockExplosionResistance`; `None` for air without fluid.
+priv fn explosion_resistance(x: Explosion, state: u32, rail_rule: bool) -> Option<f32> {
+    if x.used_portal_rules && block_is(state, vanilla.id.block.NETHER_PORTAL) { return .None }
+    let f = fluid_of(state)
+    if is_air(state) && f == 0 { return .None }
+    if rail_rule { return .Some(0.0) }
+    let b = vanilla.block.explosion_resistance(block_of(state)) ?? 0.0f32
+    let fr: f32 = if f == 0 { 0.0 } else { 100.0 }
+    .Some(if b >= fr { b } else { fr })
+}
+
+priv fn should_block_explode(x: Explosion, state: u32, rail_rule: bool) -> bool {
+    !rail_rule && !(x.used_portal_rules && block_is(state, vanilla.id.block.NETHER_PORTAL))
+}
+
+/// The `MinecartTNT` rule: a primed TNT minecart keeps rails and the blocks under them.
+priv fn EntityWorld.rail_rule(mut w: EntityWorld, mut lvl: world.Level, x: Explosion, state: u32, bx: i32, by: i32, bz: i32) -> bool {
+    if !x.keep_rails { return false }
+    let rails = w.tags.has(vanilla.Registry.BLOCK, "rails", block_of(state))
+    rails || w.tags.has(vanilla.Registry.BLOCK, "rails", block_of(block(mut lvl, bx, by + 1, bz)))
+}
+
+/// `Vec3i.hashCode`.
+@overflow(wrap)
+priv fn block_pos_hash(p: (i32, i32, i32)) -> i32 { (p.1 + p.2 * 31) * 31 + p.0 }
+
+/// The iteration order of a Java `HashSet<BlockPos>` that got the positions in this order.
+/// Bins with eight or more equal hashes (tree bins) are not modelled; positions of one explosion
+/// do not make them.
+priv fn java_hash_set_order(positions: Vec<(i32, i32, i32)>) -> Vec<(i32, i32, i32)> {
+    let n = positions.len()
+    let cap: u64 = 16
+    while n > cap / 4 * 3 { cap *= 2 }
+    let keyed: Vec<(u64, u64)> = []
+    for i in 0..n {
+        let h = block_pos_hash(positions[i]).to_u32()
+        let spread = h ^ (h >> 16)
+        keyed.push((spread.to_u64() & (cap - 1), i))
+    }
+    keyed.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal } }
+    let out: Vec<(i32, i32, i32)> = []
+    for k in keyed {
+        out.push(positions[k.1])
+    }
+    out
+}
+
+priv fn explosion_pos_key(x: i32, y: i32, z: i32) -> i64 {
+    ((x.to_i64() & 67108863) << 38) | (y.to_i64() & 4095) | ((z.to_i64() & 67108863) << 12)
+}
+
+priv fn in_world_bounds(w: EntityWorld, x: i32, y: i32, z: i32) -> bool {
+    y >= w.min_y && y < w.min_y + w.height && x >= -30000000 && z >= -30000000 && x < 30000000 && z < 30000000
+}
+
+/// `ServerExplosion.calculateExplodedPositions`: one ray per surface cell of a 16³ cube, each
+/// with a random power from the level random.
+priv fn EntityWorld.exploded_positions(mut w: EntityWorld, mut lvl: world.Level, x: Explosion) -> Vec<(i32, i32, i32)> {
+    let found: Vec<(i32, i32, i32)> = []
+    let seen: Set<i64> = Set.new()
+    for xx in 0..16 {
+        for yy in 0..16 {
+            for zz in 0..16 {
+                if !(xx == 0 || xx == 15 || yy == 0 || yy == 15 || zz == 0 || zz == 15) { continue }
+                let xd = (xx.to_f32() / 15.0f32 * 2.0f32 - 1.0f32).to_f64()
+                let yd = (yy.to_f32() / 15.0f32 * 2.0f32 - 1.0f32).to_f64()
+                let zd = (zz.to_f32() / 15.0f32 * 2.0f32 - 1.0f32).to_f64()
+                let d = std.f64.sqrt(xd * xd + yd * yd + zd * zd)
+                xd = xd / d
+                yd = yd / d
+                zd = zd / d
+                let remaining = x.radius * (0.7f32 + w.random.next_float() * 0.6f32)
+                let xp = x.center.x
+                let yp = x.center.y
+                let zp = x.center.z
+                let step = 0.3f32.to_f64()
+                while remaining > 0.0f32 {
+                    let bx = floor(xp)
+                    let by = floor(yp)
+                    let bz = floor(zp)
+                    let state = block(mut lvl, bx, by, bz)
+                    if !in_world_bounds(w, bx, by, bz) { break }
+                    let rr = w.rail_rule(mut lvl, x, state, bx, by, bz)
+                    if w.explosion_resistance_of(x, state, rr) is .Some(r) { remaining -= (r + 0.3f32) * 0.3f32 }
+                    if remaining > 0.0f32 && should_block_explode(x, state, rr) {
+                        if seen.insert(explosion_pos_key(bx, by, bz)) { found.push((bx, by, bz)) }
+                    }
+                    xp += xd * step
+                    yp += yd * step
+                    zp += zd * step
+                    remaining -= 0.22500001f32
+                }
+            }
+        }
+    }
+    java_hash_set_order(found)
+}
+
+/// `ServerExplosion.getSeenPercent`: the part of the box corners that see the center.
+pub fn EntityWorld.seen_percent(mut w: EntityWorld, mut lvl: world.Level, center: core.Vec3, bb: core.Aabb) -> f32 {
+    let xs = 1.0 / ((bb.max_x - bb.min_x) * 2.0 + 1.0)
+    let ys = 1.0 / ((bb.max_y - bb.min_y) * 2.0 + 1.0)
+    let zs = 1.0 / ((bb.max_z - bb.min_z) * 2.0 + 1.0)
+    let x_off = (1.0 - lfloor(1.0 / xs).to_f64() * xs) / 2.0
+    let z_off = (1.0 - lfloor(1.0 / zs).to_f64() * zs) / 2.0
+    if xs < 0.0 || ys < 0.0 || zs < 0.0 { return 0.0 }
+    let hits: i32 = 0
+    let count: i32 = 0
+    let xx: f64 = 0.0
+    while xx <= 1.0 {
+        let yy: f64 = 0.0
+        while yy <= 1.0 {
+            let zz: f64 = 0.0
+            while zz <= 1.0 {
+                let px = lerp(xx, bb.min_x, bb.max_x)
+                let py = lerp(yy, bb.min_y, bb.max_y)
+                let pz = lerp(zz, bb.min_z, bb.max_z)
+                let from = v3(px + x_off, py, pz + z_off)
+                if w.clip(mut lvl, from, center, .Collider, .None).miss { hits += 1 }
+                count += 1
+                zz += zs
+            }
+            yy += ys
+        }
+        xx += xs
+    }
+    hits.to_f32() / count.to_f32()
+}
+
+/// `Entity.isPushedByExplosions`.
+priv fn pushed_by_explosions(e: Entity) -> bool { e.vehicle.is_none() }
+
+/// The `EXPLOSION_KNOCKBACK_RESISTANCE` attribute of living entities.
+priv fn explosion_knockback_resistance(e: Entity) -> f64 { 0.0 }
+
+/// `Entity.ignoreExplosion`: block-attached entities ignore wind bursts and explosions whose
+/// source is in water.
+priv fn ignores_explosion(e: Entity, x: Explosion) -> bool {
+    if !is_block_attached(e) { return false }
+    if x.source_in_water { return true }
+    x.source_type == vanilla.id.entity_type.WIND_CHARGE || x.source_type == vanilla.id.entity_type.BREEZE_WIND_CHARGE
+}
+
+/// `ServerExplosion.hurtEntities`.
+priv fn EntityWorld.explosion_hurt_entities(mut w: EntityWorld, mut lvl: world.Level, x: Explosion) {
+    if x.radius < 0.00001f32 { return }
+    let dr = x.radius * 2.0f32
+    let drd = dr.to_f64()
+    let c = x.center
+    let x0 = floor(c.x - drd - 1.0)
+    let x1 = floor(c.x + drd + 1.0)
+    let y0 = floor(c.y - drd - 1.0)
+    let y1 = floor(c.y + drd + 1.0)
+    let z0 = floor(c.z - drd - 1.0)
+    let z1 = floor(c.z + drd + 1.0)
+    let area = aabb(x0.to_f64(), y0.to_f64(), z0.to_f64(), x1.to_f64(), y1.to_f64(), z1.to_f64())
+    for id in w.entities_in(area, x.source) {
+        let .Some(taken) = w.take(id) else { continue }
+        let e = taken
+        let dist = std.f64.sqrt(e.pos.distance_to_sqr(c)) / drd
+        if !(dist > 1.0) && !ignores_explosion(e, x) {
+            let origin = if e.kind is .Tnt(_) { e.pos } else { v3(e.pos.x, e.eye_y(), e.pos.z) }
+            let direction = origin.subtract(c).normalize()
+            let exposure: f32 = if !x.damages_entities && x.knockback_multiplier == 0.0f32 { 0.0 } else { w.seen_percent(mut lvl, c, e.bb) }
+            if x.damages_entities {
+                let pow = (1.0 - dist) * exposure.to_f64()
+                let damage = ((pow * pow + pow) / 2.0 * 7.0 * drd + 1.0).to_f32()
+                let _ = w.hurt(mut e, .Explosion, damage)
+            }
+            if pushed_by_explosions(e) {
+                let power = (1.0 - dist) * exposure.to_f64() * x.knockback_multiplier.to_f64() * (1.0 - explosion_knockback_resistance(e))
+                let k = direction.scale(power)
+                if is_finite(k.x) && is_finite(k.y) && is_finite(k.z) {
+                    e.delta = e.delta.add(k)
+                    e.needs_sync = true
+                }
+            }
+        }
+        w.put(e)
+    }
+    // TODO: players are not in the entity world: their damage and the add_entity_motion
+    // knockback packet are for the player code.
+}
+
+/// `TntBlock.wasExploded`: a new primed TNT with a short random fuse.
+priv fn EntityWorld.prime_exploded_tnt(mut w: EntityWorld, x: i32, y: i32, z: i32) {
+    let t = w.new_tnt(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5, .None)
+    let fuse = random_short_fuse(tnt_fuse(t), mut w.random)
+    set_tnt_fuse(mut t, fuse)
+    w.add(t)
+}
+
+/// `ServerExplosion.interactWithBlocks`: the positions in level-random order, each block broken.
+priv fn EntityWorld.explosion_blocks(mut w: EntityWorld, mut lvl: world.Level, x: Explosion, positions: Vec<(i32, i32, i32)>) {
+    let list = positions.clone()
+    let i = list.len()
+    while i > 1 {
+        let to = w.random.next_int_bound(i.to_i32()).to_u64()
+        let a = list[i - 1]
+        list[i - 1] = list[to]
+        list[to] = a
+        i -= 1
+    }
+    let air = vanilla.block.default_state(vanilla.id.block.AIR) ?? 0
+    let stacks: Vec<DropCollector> = []
+    for p in list {
+        let state = block(mut lvl, p.0, p.1, p.2)
+        if is_air(state) || x.interaction == .TriggerBlock { continue }
+        let blk = block_of(state)
+        if !block_is(state, vanilla.id.block.TNT) {
+            // TODO: the block loot table from pkg/gameplay (with the explosion radius for
+            // DESTROY_WITH_DECAY, block entity contents and `spawnAfterBreak` experience); for
+            // now a block drops one of its own item.
+            let item = vanilla.block.item(blk) ?? 0
+            if item != 0 { add_or_append_stack(mut stacks, component.Stack.of(item, 1), p) }
+        }
+        // TODO: the neighbor and shape updates of `setBlockAndUpdate`.
+        let _ = lvl.set_block(p.0, p.1, p.2, air, world.UPDATE_ALL)
+        if block_is(state, vanilla.id.block.TNT) { w.prime_exploded_tnt(p.0, p.1, p.2) }
+    }
+    for c in stacks {
+        let r = w.random
+        let e = w.pop_resource(mut r, c.pos.0, c.pos.1, c.pos.2, c.stack.clone())
+        w.random = r
+        w.add(e)
+    }
+}
+
+/// `ServerExplosion.StackCollector`.
+priv struct DropCollector {
+    pos: (i32, i32, i32)
+    stack: component.Stack
+}
+
+priv fn stack_max(s: component.Stack) -> i32 { (vanilla.item.max_stack_size(s.item) ?? 64).to_i32() }
+
+priv fn same_item_components(a: component.Stack, b: component.Stack) -> bool { component.same_item_same_components(a, b) }
+
+/// `ServerExplosion.addOrAppendStack` with `ItemEntity.areMergable` and `ItemEntity.merge(to, from, 16)`.
+priv fn add_or_append_stack(mut stacks: Vec<DropCollector>, move stack0: component.Stack, pos: (i32, i32, i32)) {
+    let stack = stack0
+    for i in 0..stacks.len() {
+        let to = stacks[i].stack.clone()
+        if !(stack.count + to.count > stack_max(stack)) && same_item_components(to, stack) {
+            let d = std.num.min(std.num.min(stack_max(to), 16i32) - to.count, stack.count)
+            let nt = to.clone()
+            nt.count = to.count + d
+            stacks[i].stack = nt
+            stack.count -= d
+        }
+        if stack.count <= 0 { return }
+    }
+    stacks.push(DropCollector { pos, stack })
+}
+
+/// `ServerExplosion.createFire`.
+priv fn EntityWorld.explosion_fire(mut w: EntityWorld, mut lvl: world.Level, positions: Vec<(i32, i32, i32)>) {
+    for p in positions {
+        if w.random.next_int_bound(3) == 0 && is_air(block(mut lvl, p.0, p.1, p.2)) {
+            let below = block(mut lvl, p.0, p.1 - 1, p.2)
+            if vanilla.block.flag(below, .SolidRender) {
+                let fire = w.base_fire_state(mut lvl, p.0, p.1, p.2)
+                let _ = lvl.set_block(p.0, p.1, p.2, fire, world.UPDATE_ALL)
+            }
+        }
+    }
+}
+
+/// `ServerLevel.explode` with the default particles and sound: runs the explosion and sends
+/// the explode packet to players within 64 blocks. Answers the exploded block count.
+pub fn EntityWorld.explode(mut w: EntityWorld, mut lvl: world.Level, x: Explosion) -> i32 {
+    let to_blow = w.exploded_positions(mut lvl, x)
+    w.explosion_hurt_entities(mut lvl, x)
+    if x.interaction != .Keep { w.explosion_blocks(mut lvl, x, to_blow) }
+    if x.fire { w.explosion_fire(mut lvl, to_blow) }
+    let count = to_blow.len().to_i32()
+    let small = x.radius < 2.0f32 || x.interaction == .Keep
+    let particle = if small { x.small_particle } else { x.large_particle }
+    let sound: Option<u32> = if x.source_is_silent { .None } else { .Some(x.sound) }
+    let block_particles: Vec<ExplosionBlockParticle> = []
+    if x.block_particles {
+        block_particles.push(ExplosionBlockParticle { particle: vanilla.id.particle_type.POOF, scaling: 0.5, speed: 1.0, weight: 1 })
+        block_particles.push(ExplosionBlockParticle { particle: vanilla.id.particle_type.SMOKE, scaling: 1.0, speed: 1.0, weight: 1 })
+    }
+    let event = Event.Explosion { center: x.center, radius: x.radius, block_count: count, particle, sound, block_particles }
+    w.out.push(.Near { x: x.center.x, y: x.center.y, z: x.center.z, range: 64.0, except: 0, event })
+    count
+}
+
+/// `BaseFireBlock.getState`: soul fire on soul fire base blocks, else fire.
+pub fn EntityWorld.base_fire_state(mut w: EntityWorld, mut lvl: world.Level, x: i32, y: i32, z: i32) -> u32 {
+    let below = block(mut lvl, x, y - 1, z)
+    let soul = w.tags.has(vanilla.Registry.BLOCK, "soul_fire_base_blocks", block_of(below))
+    // TODO: `FireBlock.getStateForPlacement` sets the faces that touch burnable blocks.
+    vanilla.block.default_state(if soul { vanilla.id.block.SOUL_FIRE } else { vanilla.id.block.FIRE }) ?? 0
+}
+

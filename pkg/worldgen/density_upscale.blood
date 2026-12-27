@@ -1,0 +1,297 @@
+/// `upscale` density functions: axis plans and `PolymorphicUpscaler` for both sampler paths.
+namespace worldgen
+
+priv fn mode_samples_before(mode: i32) -> i32 { if mode == MODE_CUBIC || mode == MODE_BSPLINE { 1 } else { 0 } }
+
+priv fn mode_samples_after(mode: i32) -> i32 { if mode == MODE_NEAREST { 0 } else if mode == MODE_CUBIC || mode == MODE_BSPLINE { 2 } else { 1 } }
+
+priv fn mode_exact_on_vertex(mode: i32) -> bool { mode != MODE_BSPLINE }
+
+pub fn mode_sample_count(mode: i32) -> i32 { mode_samples_before(mode) + 1 + mode_samples_after(mode) }
+
+/// `Upscaler.AxisPlan`.
+@derive(Copy, Eq, Show)
+pub struct AxisPlan {
+    pub mode: i32
+    pub exact: bool
+    pub cell_sample_count: i32
+    pub cell_sample_min: i32
+    pub cell_sample_step: i32
+    pub cell_output_count: i32
+    pub min_cell_output: i32
+    pub cell_size: i32
+}
+
+priv fn plan_upsample(mode: i32, cell: i32, output_min: i32, output_size: i32, step0: i32) -> Option<AxisPlan> {
+    let step = if output_size == 1 { cell } else { step0 }
+    let output_max = output_min + (output_size - 1) * step
+    let min_aligned = is_multiple_of(output_min, cell)
+    let max_aligned = is_multiple_of(output_max, cell)
+    let cell_divides_output = is_multiple_of(step, cell)
+    if cell_divides_output && min_aligned && mode_exact_on_vertex(mode) {
+        return .Some(AxisPlan { mode: MODE_NEAREST, exact: true, cell_sample_count: output_size, cell_sample_min: output_min, cell_sample_step: step, cell_output_count: output_size, min_cell_output: 0, cell_size: 1 })
+    }
+    if !is_multiple_of(cell, step) { return .None }
+    let min_cell = floor_div(output_min, cell)
+    let max_cell = floor_div(output_max, cell)
+    let min_sample_cell = min_cell - mode_samples_before(mode)
+    let after = mode_samples_after(mode) - (if mode_exact_on_vertex(mode) && max_aligned { 1 } else { 0 })
+    let max_sample_cell = max_cell + std.num.max(after, 0)
+    let rel = min_cell * cell - output_min
+    let min_cell_output: i32 = rel
+    let cell_size_output: i32 = cell
+    if step != 1 && output_size != 1 {
+        if !is_multiple_of(rel, step) { return .None }
+        min_cell_output = rel / step
+        cell_size_output = cell / step
+    }
+    .Some(AxisPlan { mode, exact: false, cell_sample_count: max_sample_cell - min_sample_cell + 1, cell_sample_min: min_sample_cell * cell, cell_sample_step: cell, cell_output_count: max_cell - min_cell + 1, min_cell_output, cell_size: cell_size_output })
+}
+
+priv fn coeff_multiply(c: Vec<f32>, samples: Vec<f32>, start: u64, stride: u64) -> f32 {
+    if c.len() == 1 { return samples[start] }
+    if c.len() == 2 { return c[0] * samples[start] + c[1] * samples[start + stride] }
+    c[0] * samples[start] + c[1] * samples[start + stride] + c[2] * samples[start + 2 * stride] + c[3] * samples[start + 3 * stride]
+}
+
+/// `PolymorphicUpscaler.upscaleValue` for the function's own modes.
+priv fn upscale_one(sm: Sampler, xi: i32, yi: i32, zi: i32, cells: Vec<f32>) -> f32 {
+    let mx = sm.ints[0]
+    let my = sm.ints[2]
+    let mz = sm.ints[4]
+    let cy = mode_sample_count(my).to_u64()
+    let cz = mode_sample_count(mz).to_u64()
+    let stride_x = cz * cy
+    let stride_z = cy
+    let tx = upscale_coefficients(mx, xi.to_f32() / sm.ints[1].to_f32())
+    let ty = upscale_coefficients(my, yi.to_f32() / sm.ints[3].to_f32())
+    let tz = upscale_coefficients(mz, zi.to_f32() / sm.ints[5].to_f32())
+    let sx: Vec<f32> = []
+    for i in 0..stride_x { sx.push(coeff_multiply(tx, cells, i, stride_x)) }
+    let sz: Vec<f32> = []
+    for i in 0..stride_z { sz.push(coeff_multiply(tz, sx, i, stride_z)) }
+    coeff_multiply(ty, sz, 0, 1)
+}
+
+priv fn upscale_value(s: Samplers, mut ctx: Ctx, sm: Sampler, x: i32, y: i32, z: i32) -> f32 {
+    let mx = sm.ints[0]
+    let cx = sm.ints[1]
+    let my = sm.ints[2]
+    let cy = sm.ints[3]
+    let mz = sm.ints[4]
+    let cz = sm.ints[5]
+    let xi = floor_mod(x, cx)
+    let yi = floor_mod(y, cy)
+    let zi = floor_mod(z, cz)
+    if xi == 0 && mode_exact_on_vertex(mx) && yi == 0 && mode_exact_on_vertex(my) && zi == 0 && mode_exact_on_vertex(mz) {
+        return s.value(mut ctx, sm.a, x, y, z)
+    }
+    let v = Volume.of(mode_sample_count(mx), mode_sample_count(my), mode_sample_count(mz),
+        x - xi - mode_samples_before(mx) * cx, y - yi - mode_samples_before(my) * cy, z - zi - mode_samples_before(mz) * cz, cx, cy, cz)
+    let b = buffer(v.size())
+    s.volume(mut ctx, sm.a, mut b, v)
+    upscale_one(sm, xi, yi, zi, b)
+}
+
+priv fn upscale_volume(s: Samplers, mut ctx: Ctx, sm: Sampler, mut out: Vec<f32>, v: Volume) {
+    let px = plan_upsample(sm.ints[0], sm.ints[1], v.min_x, v.size_x, v.step_x)
+    let py = plan_upsample(sm.ints[2], sm.ints[3], v.min_y, v.size_y, v.step_y)
+    let pz = plan_upsample(sm.ints[4], sm.ints[5], v.min_z, v.size_z, v.step_z)
+    if px is .Some(x) {
+        if py is .Some(y) {
+            if pz is .Some(z) { return sample_and_upscale(s, mut ctx, sm, mut out, v, x, y, z) }
+        }
+    }
+    let bv = Volume.blocks((v.size_x - 1) * v.step_x + 1, (v.size_y - 1) * v.step_y + 1, (v.size_z - 1) * v.step_z + 1, v.min_x, v.min_y, v.min_z)
+    let bb = buffer(bv.size())
+    let .Some(bx) = plan_upsample(sm.ints[0], sm.ints[1], bv.min_x, bv.size_x, 1) else { return }
+    let .Some(by) = plan_upsample(sm.ints[2], sm.ints[3], bv.min_y, bv.size_y, 1) else { return }
+    let .Some(bz) = plan_upsample(sm.ints[4], sm.ints[5], bv.min_z, bv.size_z, 1) else { return }
+    sample_and_upscale(s, mut ctx, sm, mut bb, bv, bx, by, bz)
+    for ix in 0..v.size_x {
+        for iz in 0..v.size_z {
+            for iy in 0..v.size_y {
+                out[v.index(ix, iy, iz)] = bb[bv.index(ix * v.step_x, iy * v.step_y, iz * v.step_z)]
+            }
+        }
+    }
+}
+
+priv fn sample_and_upscale(s: Samplers, mut ctx: Ctx, sm: Sampler, mut out: Vec<f32>, v: Volume, x: AxisPlan, y: AxisPlan, z: AxisPlan) {
+    if x.exact && y.exact && z.exact { return s.volume(mut ctx, sm.a, mut out, v) }
+    let cv = Volume.of(x.cell_sample_count, y.cell_sample_count, z.cell_sample_count, x.cell_sample_min, y.cell_sample_min, z.cell_sample_min, x.cell_sample_step, y.cell_sample_step, z.cell_sample_step)
+    let cb = buffer(cv.size())
+    s.volume(mut ctx, sm.a, mut cb, cv)
+    do_upscale(x, y, z, mut out, v, cb, cv)
+}
+
+/// `PolymorphicUpscaler.doUpscale` for the plan's modes and output cell sizes.
+priv fn do_upscale(x: AxisPlan, y: AxisPlan, z: AxisPlan, mut out: Vec<f32>, ov: Volume, cb: Vec<f32>, cv: Volume) {
+    let count_x = mode_sample_count(x.mode)
+    let count_y = mode_sample_count(y.mode)
+    let count_z = mode_sample_count(z.mode)
+    let stride_y: i32 = 1
+    let stride_z = count_y
+    let stride_x = count_z * count_y
+    let tx = upscale_table(x.cell_size, x.mode)
+    let ty = upscale_table(y.cell_size, y.mode)
+    let tz = upscale_table(z.cell_size, z.mode)
+    let samples: Vec<f32> = buffer((count_x * count_y * count_z).to_u64())
+    for cell_z in 0..z.cell_output_count {
+        let cell_out_z = z.min_cell_output + cell_z * z.cell_size
+        for cell_x in 0..x.cell_output_count {
+            let cell_out_x = x.min_cell_output + cell_x * x.cell_size
+            for ox in 0..count_x {
+                let sx = std.num.min(cell_x + ox, cv.size_x - 1)
+                for oz in 0..count_z {
+                    let sz = std.num.min(cell_z + oz, cv.size_z - 1)
+                    for oy in 0..count_y {
+                        let sy = std.num.min(oy, cv.size_y - 1)
+                        samples[(ox * stride_x + oy * stride_y + oz * stride_z).to_u64()] = cb[cv.index(sx, sy, sz)]
+                    }
+                }
+            }
+            fill_cell(x, y, z, tx, ty, tz, mut out, ov, cell_out_x, y.min_cell_output, cell_out_z, samples, stride_x, stride_z)
+            for cell_y in 1..y.cell_output_count {
+                let cell_out_y = y.min_cell_output + cell_y * y.cell_size
+                let new_oy = count_y - 1
+                let new_sy = std.num.min(cell_y + new_oy, cv.size_y - 1)
+                for ox in 0..count_x {
+                    let sx = std.num.min(cell_x + ox, cv.size_x - 1)
+                    for oz in 0..count_z {
+                        let sz = std.num.min(cell_z + oz, cv.size_z - 1)
+                        let column = ox * stride_x + oz * stride_z
+                        for oy in 1..count_y {
+                            let si = column + oy * stride_y
+                            samples[(si - stride_y).to_u64()] = samples[si.to_u64()]
+                        }
+                        samples[(column + new_oy * stride_y).to_u64()] = cb[cv.index(sx, new_sy, sz)]
+                    }
+                }
+                fill_cell(x, y, z, tx, ty, tz, mut out, ov, cell_out_x, cell_out_y, cell_out_z, samples, stride_x, stride_z)
+            }
+        }
+    }
+}
+
+priv fn fill_cell(x: AxisPlan, y: AxisPlan, z: AxisPlan, tx: Vec<Vec<f32>>, ty: Vec<Vec<f32>>, tz: Vec<Vec<f32>>, mut out: Vec<f32>, ov: Volume, cox: i32, coy: i32, coz: i32, samples: Vec<f32>, stride_x: i32, stride_z: i32) {
+    let x0 = if x.cell_size == 1 { 0 } else { std.num.max(0, -cox) }
+    let y0 = if y.cell_size == 1 { 0 } else { std.num.max(0, -coy) }
+    let z0 = if z.cell_size == 1 { 0 } else { std.num.max(0, -coz) }
+    let x1 = if x.cell_size == 1 { 0 } else { std.num.min(x.cell_size, ov.size_x - cox) - 1 }
+    let y1 = if y.cell_size == 1 { 0 } else { std.num.min(y.cell_size, ov.size_y - coy) - 1 }
+    let z1 = if z.cell_size == 1 { 0 } else { std.num.min(z.cell_size, ov.size_z - coz) - 1 }
+    let oi = ov.index(cox + x0, coy + y0, coz + z0)
+    let sxs: Vec<f32> = buffer(stride_x.to_u64())
+    let szs: Vec<f32> = buffer(stride_z.to_u64())
+    let xx = x0
+    while xx <= x1 {
+        let cxv = tx[xx.to_u64()]
+        for i in 0..stride_x.to_u64() { sxs[i] = coeff_multiply(cxv, samples, i, stride_x.to_u64()) }
+        let zoi = oi
+        if z.mode == MODE_LINEAR && y.mode == MODE_NEAREST {
+            let v0 = sxs[0]
+            let v1 = sxs[1]
+            let step = (v1 - v0) * (1.0f32 / z.cell_size.to_f32())
+            let zz = z0
+            while zz <= z1 {
+                szs[0] = v0 + step * zz.to_f32()
+                fill_cell_y(y, ty, mut out, szs, y0, y1, zoi)
+                zoi += ov.stride_z()
+                zz += 1
+            }
+        } else {
+            let zz = z0
+            while zz <= z1 {
+                let czv = tz[zz.to_u64()]
+                for i in 0..stride_z.to_u64() { szs[i] = coeff_multiply(czv, sxs, i, stride_z.to_u64()) }
+                fill_cell_y(y, ty, mut out, szs, y0, y1, zoi)
+                zoi += ov.stride_z()
+                zz += 1
+            }
+        }
+        oi += ov.stride_x()
+        xx += 1
+    }
+}
+
+priv fn fill_cell_y(y: AxisPlan, ty: Vec<Vec<f32>>, mut out: Vec<f32>, samples: Vec<f32>, y0: i32, y1: i32, start: u64) {
+    let o = start
+    let yy = y0
+    if y.mode == MODE_NEAREST {
+        while yy <= y1 {
+            out[o] = samples[0]
+            o += 1
+            yy += 1
+        }
+        return
+    }
+    if y.mode == MODE_LINEAR {
+        let v0 = samples[0]
+        let v1 = samples[1]
+        let step = (v1 - v0) * (1.0f32 / y.cell_size.to_f32())
+        while yy <= y1 {
+            out[o] = v0 + step * yy.to_f32()
+            o += 1
+            yy += 1
+        }
+        return
+    }
+    while yy <= y1 {
+        out[o] = coeff_multiply(ty[yy.to_u64()], samples, 0, 1)
+        o += 1
+        yy += 1
+    }
+}
+
+priv fn upscale_nearest_volume(s: Samplers, mut ctx: Ctx, sm: Sampler, mut out: Vec<f32>, v: Volume) {
+    let csx = sm.ints[0]
+    let csy = sm.ints[1]
+    let csz = sm.ints[2]
+    if v.fits_on_grid(csx, csy, csz) { return s.volume(mut ctx, sm.a, mut out, v) }
+    let mincx = floor_div(v.min_x, csx)
+    let mincy = floor_div(v.min_y, csy)
+    let mincz = floor_div(v.min_z, csz)
+    let cv = Volume.of(floor_div(v.max_x(), csx) - mincx + 1, floor_div(v.max_y(), csy) - mincy + 1, floor_div(v.max_z(), csz) - mincz + 1,
+        mincx * csx, mincy * csy, mincz * csz, csx, csy, csz)
+    let cb = buffer(cv.size())
+    s.volume(mut ctx, sm.a, mut cb, cv)
+    let first_x = floor_mod(v.min_x, csx)
+    let first_y = floor_mod(v.min_y, csy)
+    let first_z = floor_mod(v.min_z, csz)
+    let index: u64 = 0
+    let cell_x: i32 = 0
+    let x_in = first_x
+    for _ in 0..v.size_x {
+        let cell_z: i32 = 0
+        let z_in = first_z
+        for _ in 0..v.size_z {
+            let y_in = first_y
+            let ci = cv.index(cell_x, 0, cell_z)
+            let cvalue = cb[ci]
+            for _ in 0..v.size_y {
+                if y_in >= csy {
+                    let step = y_in / csy
+                    ci += step.to_u64()
+                    y_in -= step * csy
+                    cvalue = cb[ci]
+                }
+                out[index] = cvalue
+                index += 1
+                y_in += v.step_y
+            }
+            z_in += v.step_z
+            if z_in >= csz {
+                let step = z_in / csz
+                cell_z += step
+                z_in -= step * csz
+            }
+        }
+        x_in += v.step_x
+        if x_in >= csx {
+            let step = x_in / csx
+            cell_x += step
+            x_in -= step * csx
+        }
+    }
+}

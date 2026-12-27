@@ -1,0 +1,312 @@
+/// World carvers (`cave`, `canyon`) and `CarvingMask`. In 26.4 carvers only mark blocks; the
+/// terrain builder decides what a carved block becomes.
+namespace worldgen
+
+pub struct CarvingMask {
+    pub min_y: i32
+    pub max_y: i32
+    pub height: i32
+    pub bits: Vec<bool>
+    pub any: bool
+}
+
+pub fn CarvingMask.new(min_y: i32, max_y: i32) -> CarvingMask {
+    let height = max_y - min_y + 1
+    CarvingMask { min_y, max_y, height, bits: Vec.filled((256 * std.num.max(height, 0)).to_u64(), false), any: false }
+}
+
+pub fn CarvingMask.carve(mut m: CarvingMask, x: i32, y: i32, z: i32) {
+    let i = (y - m.min_y + (z + (x << 4)) * m.height).to_u64()
+    m.bits[i] = true
+    m.any = true
+}
+
+pub fn CarvingMask.is_carved(m: CarvingMask, x: i32, y: i32, z: i32) -> bool {
+    let iy = y - m.min_y
+    if iy < 0 || iy >= m.height { return false }
+    m.bits[((z + (x << 4)) * m.height + iy).to_u64()]
+}
+
+pub struct CanyonShape {
+    pub distance_factor: FloatProvider
+    pub thickness: FloatProvider
+    pub width_smoothness: i32
+    pub horizontal_radius_factor: FloatProvider
+    pub vertical_radius_default_factor: f32
+    pub vertical_radius_center_factor: f32
+    pub y_scale: FloatProvider
+}
+
+pub struct Carver {
+    pub canyon: bool
+    pub probability: f32
+    pub y: HeightProvider
+    pub count: IntProvider
+    pub thickness: FloatProvider
+    pub weird_thickness_bias: bool
+    pub room_vertical_radius_multiplier: FloatProvider
+    pub horizontal_radius_multiplier: FloatProvider
+    pub vertical_radius_multiplier: FloatProvider
+    pub start_vertical_radius_multiplier: FloatProvider
+    pub floor_level: FloatProvider
+    pub vertical_rotation: FloatProvider
+    pub shape: CanyonShape
+}
+
+pub fn Carver.parse(v: std.json.Value) -> Carver fails { DataError } {
+    let (_, t) = split_id(json_str(json_field(v, "type")?)?)
+    let zero = FloatProvider.constant(0.0f32)
+    let c = Carver {
+        canyon: t == "canyon", probability: json_f32(json_field(v, "probability")?)?, y: HeightProvider.parse(json_field(v, "y")?)?,
+        count: IntProvider.constant(0), thickness: zero, weird_thickness_bias: false, room_vertical_radius_multiplier: zero,
+        horizontal_radius_multiplier: zero, vertical_radius_multiplier: zero, start_vertical_radius_multiplier: FloatProvider.constant(1.0f32),
+        floor_level: zero, vertical_rotation: zero,
+        shape: CanyonShape { distance_factor: zero, thickness: zero, width_smoothness: 1, horizontal_radius_factor: zero, vertical_radius_default_factor: 0.0f32, vertical_radius_center_factor: 0.0f32, y_scale: zero },
+    }
+    if c.canyon {
+        c.vertical_rotation = FloatProvider.parse(json_field(v, "vertical_rotation")?)?
+        let s = json_field(v, "shape")?
+        c.shape = CanyonShape {
+            distance_factor: FloatProvider.parse(json_field(s, "distance_factor")?)?,
+            thickness: FloatProvider.parse(json_field(s, "thickness")?)?,
+            width_smoothness: json_i32(json_field(s, "width_smoothness")?)?,
+            horizontal_radius_factor: FloatProvider.parse(json_field(s, "horizontal_radius_factor")?)?,
+            vertical_radius_default_factor: json_f32(json_field(s, "vertical_radius_default_factor")?)?,
+            vertical_radius_center_factor: json_f32(json_field(s, "vertical_radius_center_factor")?)?,
+            y_scale: FloatProvider.parse(json_field(s, "y_scale")?)?,
+        }
+        return c
+    }
+    if t != "cave" { fail DataError { fault: .UnknownType, detail: "carver $t" } }
+    c.count = IntProvider.parse(json_field(v, "count")?)?
+    c.thickness = FloatProvider.parse(json_field(v, "thickness")?)?
+    c.weird_thickness_bias = if json_opt(v, "weird_thickness_bias") is .Some(b) { b.as_bool() ?? false } else { false }
+    c.room_vertical_radius_multiplier = FloatProvider.parse(json_field(v, "room_vertical_radius_multiplier")?)?
+    c.horizontal_radius_multiplier = FloatProvider.parse(json_field(v, "horizontal_radius_multiplier")?)?
+    c.vertical_radius_multiplier = FloatProvider.parse(json_field(v, "vertical_radius_multiplier")?)?
+    if json_opt(v, "start_vertical_radius_multiplier") is .Some(s) { c.start_vertical_radius_multiplier = FloatProvider.parse(s)? }
+    c.floor_level = FloatProvider.parse(json_field(v, "floor_level")?)?
+    c
+}
+
+pub fn Carver.is_start_chunk(c: Carver, mut r: Random) -> bool { r.next_float() <= c.probability }
+
+/// The skip rule of one carve: a cave floor level, or a canyon width table.
+priv struct Skip {
+    pub canyon: bool
+    pub floor_level: f64
+    pub widths: Vec<f32>
+    pub min_y: i32
+}
+
+priv fn Skip.should_skip(s: Skip, xd: f64, yd: f64, zd: f64, y: i32) -> bool {
+    if !s.canyon {
+        if yd <= s.floor_level { return true }
+        return xd * xd + yd * yd + zd * zd >= 1.0
+    }
+    let iy = y - s.min_y
+    (xd * xd + zd * zd) * s.widths[(iy - 1).to_u64()].to_f64() + yd * yd / 6.0 >= 1.0
+}
+
+priv fn carve_ellipsoid(cx: i32, cz: i32, x: f64, y: f64, z: f64, hr: f64, vr: f64, mut out: CarvingMask, skip: Skip) {
+    let center_x = (cx * 16 + 8).to_f64()
+    let center_z = (cz * 16 + 8).to_f64()
+    let max_delta = 16.0 + hr * 2.0
+    if std.f64.abs(x - center_x) > max_delta || std.f64.abs(z - center_z) > max_delta { return }
+    let chunk_min_x = cx * 16
+    let chunk_min_z = cz * 16
+    let min_xi = std.num.max(floor_i32(x - hr) - chunk_min_x - 1, 0)
+    let max_xi = std.num.min(floor_i32(x + hr) - chunk_min_x, 15)
+    let min_y = std.num.max(floor_i32(y - vr) - 1, out.min_y)
+    let max_y = std.num.min(floor_i32(y + vr) + 1, out.max_y)
+    let min_zi = std.num.max(floor_i32(z - hr) - chunk_min_z - 1, 0)
+    let max_zi = std.num.min(floor_i32(z + hr) - chunk_min_z, 15)
+    let xi = min_xi
+    while xi <= max_xi {
+        let wx = chunk_min_x + xi
+        let xd = (wx.to_f64() + 0.5 - x) / hr
+        let zi = min_zi
+        while zi <= max_zi {
+            let wz = chunk_min_z + zi
+            let zd = (wz.to_f64() + 0.5 - z) / hr
+            if !(xd * xd + zd * zd >= 1.0) {
+                let wy = max_y
+                while wy > min_y {
+                    let yd = (wy.to_f64() - 0.5 - y) / vr
+                    if !skip.should_skip(xd, yd, zd, wy) { out.carve(xi, wy, zi) }
+                    wy -= 1
+                }
+            }
+            zi += 1
+        }
+        xi += 1
+    }
+}
+
+priv fn can_reach(cx: i32, cz: i32, x: f64, z: f64, step: i32, total: i32, thickness: f32) -> bool {
+    let xd = x - (cx * 16 + 8).to_f64()
+    let zd = z - (cz * 16 + 8).to_f64()
+    let remaining = (total - step).to_f64()
+    let rr = (thickness + 2.0f32 + 16.0f32).to_f64()
+    xd * xd + zd * zd - remaining * remaining <= rr * rr
+}
+
+pub fn Carver.carve(c: Carver, a: Anchors, mut r: Random, cx: i32, cz: i32, sx: i32, sz: i32, mut out: CarvingMask) {
+    if c.canyon { return c.carve_canyon(a, mut r, cx, cz, sx, sz, mut out) }
+    let max_distance: i32 = (4 * 2 - 1) << 4
+    let count = c.count.sample(mut r)
+    for _ in 0..std.num.max(count, 0) {
+        let x = (sx * 16 + r.next_int_bound(16)).to_f64()
+        let y = c.y.sample(mut r, a).to_f64()
+        let z = (sz * 16 + r.next_int_bound(16)).to_f64()
+        let hm = c.horizontal_radius_multiplier.sample(mut r).to_f64()
+        let vm = c.vertical_radius_multiplier.sample(mut r).to_f64()
+        let sm = c.start_vertical_radius_multiplier.sample(mut r).to_f64()
+        let floor = c.floor_level.sample(mut r).to_f64()
+        let skip = Skip { canyon: false, floor_level: floor, widths: [], min_y: a.min_y }
+        let tunnels: i32 = 1
+        if r.next_int_bound(4) == 0 {
+            let y_scale = c.room_vertical_radius_multiplier.sample(mut r).to_f64()
+            let thickness = 1.0f32 + r.next_float() * 6.0f32
+            let hr = 1.5 + (mth_sin(std.f32.HALF_PI.to_f64()) * thickness).to_f64()
+            carve_ellipsoid(cx, cz, x + 1.0, y, z, hr, hr * y_scale, mut out, skip)
+            tunnels += r.next_int_bound(4)
+        }
+        for _ in 0..tunnels {
+            let hrot = r.next_float() * std.f32.TAU
+            let vrot = (r.next_float() - 0.5f32) / 4.0f32
+            let thickness = c.cave_thickness(mut r)
+            let distance = max_distance - r.next_int_bound(max_distance / 4)
+            let seed = r.next_long()
+            create_tunnel(cx, cz, seed, x, y, z, hm, vm, thickness, hrot, vrot, 0, distance, sm, mut out, skip)
+        }
+    }
+}
+
+priv fn Carver.cave_thickness(c: Carver, mut r: Random) -> f32 {
+    let t = c.thickness.sample(mut r)
+    if c.weird_thickness_bias && r.next_int_bound(10) == 0 {
+        let a = r.next_float()
+        let b = r.next_float()
+        t = t * (a * b * 3.0f32 + 1.0f32)
+    }
+    t
+}
+
+priv fn create_tunnel(cx: i32, cz: i32, seed: i64, x0: f64, y0: f64, z0: f64, hm: f64, vm: f64, thickness: f32, hrot0: f32, vrot0: f32, step: i32, dist: i32, y_scale: f64, mut out: CarvingMask, skip: Skip) {
+    let r = Random.legacy(seed)
+    let split = r.next_int_bound(dist / 2) + dist / 4
+    let steep = r.next_int_bound(6) == 0
+    let y_rota: f32 = 0.0
+    let x_rota: f32 = 0.0
+    let x = x0
+    let y = y0
+    let z = z0
+    let hrot = hrot0
+    let vrot = vrot0
+    loop (current: i32 = step) {
+        if current >= dist { break }
+        let hr = 1.5 + (mth_sin((std.f32.PI * current.to_f32() / dist.to_f32()).to_f64()) * thickness).to_f64()
+        let vr = hr * y_scale
+        let cos_x = mth_cos(vrot.to_f64())
+        x = x + (mth_cos(hrot.to_f64()) * cos_x).to_f64()
+        y = y + mth_sin(vrot.to_f64()).to_f64()
+        z = z + (mth_sin(hrot.to_f64()) * cos_x).to_f64()
+        vrot = vrot * (if steep { 0.92f32 } else { 0.7f32 })
+        vrot = vrot + x_rota * 0.1f32
+        hrot = hrot + y_rota * 0.1f32
+        x_rota = x_rota * 0.9f32
+        y_rota = y_rota * 0.75f32
+        let a1 = r.next_float()
+        let b1 = r.next_float()
+        let c1 = r.next_float()
+        x_rota = x_rota + (a1 - b1) * c1 * 2.0f32
+        let a2 = r.next_float()
+        let b2 = r.next_float()
+        let c2 = r.next_float()
+        y_rota = y_rota + (a2 - b2) * c2 * 4.0f32
+        if current == split && thickness > 1.0f32 {
+            let s1 = r.next_long()
+            let t1 = r.next_float() * 0.5f32 + 0.5f32
+            create_tunnel(cx, cz, s1, x, y, z, hm, vm, t1, hrot - std.f32.HALF_PI, vrot / 3.0f32, current, dist, 1.0, mut out, skip)
+            let s2 = r.next_long()
+            let t2 = r.next_float() * 0.5f32 + 0.5f32
+            create_tunnel(cx, cz, s2, x, y, z, hm, vm, t2, hrot + std.f32.HALF_PI, vrot / 3.0f32, current, dist, 1.0, mut out, skip)
+            return
+        }
+        if r.next_int_bound(4) != 0 {
+            if !can_reach(cx, cz, x, z, current, dist, thickness) { return }
+            carve_ellipsoid(cx, cz, x, y, z, hr * hm, vr * vm, mut out, skip)
+        }
+        continue(current + 1)
+    }
+}
+
+priv fn Carver.carve_canyon(c: Carver, a: Anchors, mut r: Random, cx: i32, cz: i32, sx: i32, sz: i32, mut out: CarvingMask) {
+    let max_distance: i32 = (4 * 2 - 1) * 16
+    let x = (sx * 16 + r.next_int_bound(16)).to_f64()
+    let y = c.y.sample(mut r, a)
+    let z = (sz * 16 + r.next_int_bound(16)).to_f64()
+    let hrot = r.next_float() * std.f32.TAU
+    let vrot = c.vertical_rotation.sample(mut r)
+    let y_scale = c.shape.y_scale.sample(mut r).to_f64()
+    let thickness = c.shape.thickness.sample(mut r)
+    let distance = (max_distance.to_f32() * c.shape.distance_factor.sample(mut r)).to_i32()
+    let seed = r.next_long()
+    c.canyon_tunnel(a, cx, cz, seed, x, y.to_f64(), z, thickness, hrot, vrot, 0, distance, y_scale, mut out)
+}
+
+priv fn Carver.canyon_tunnel(c: Carver, a: Anchors, cx: i32, cz: i32, seed: i64, x0: f64, y0: f64, z0: f64, thickness: f32, hrot0: f32, vrot0: f32, step: i32, distance: i32, y_scale: f64, mut out: CarvingMask) {
+    let r = Random.legacy(seed)
+    let widths: Vec<f32> = []
+    let width: f32 = 1.0
+    for iy in 0..a.height {
+        if iy == 0 || r.next_int_bound(c.shape.width_smoothness) == 0 {
+            let p = r.next_float()
+            let q = r.next_float()
+            width = 1.0f32 + p * q
+        }
+        widths.push(width * width)
+    }
+    let skip = Skip { canyon: true, floor_level: 0.0, widths, min_y: a.min_y }
+    let y_rota: f32 = 0.0
+    let x_rota: f32 = 0.0
+    let x = x0
+    let y = y0
+    let z = z0
+    let hrot = hrot0
+    let vrot = vrot0
+    loop (current: i32 = step) {
+        if current >= distance { break }
+        let hr = 1.5 + (mth_sin((current.to_f32() * std.f32.PI / distance.to_f32()).to_f64()) * thickness).to_f64()
+        let vr = hr * y_scale
+        hr = hr * c.shape.horizontal_radius_factor.sample(mut r).to_f64()
+        let multiplier = 1.0f32 - std.f32.abs(0.5f32 - current.to_f32() / distance.to_f32()) * 2.0f32
+        let factor = c.shape.vertical_radius_default_factor + c.shape.vertical_radius_center_factor * multiplier
+        let between = r.next_float() * (1.0f32 - 0.75f32) + 0.75f32
+        vr = factor.to_f64() * vr * between.to_f64()
+        let xc = mth_cos(vrot.to_f64())
+        let xs = mth_sin(vrot.to_f64())
+        x = x + (mth_cos(hrot.to_f64()) * xc).to_f64()
+        y = y + xs.to_f64()
+        z = z + (mth_sin(hrot.to_f64()) * xc).to_f64()
+        vrot = vrot * 0.7f32
+        vrot = vrot + x_rota * 0.05f32
+        hrot = hrot + y_rota * 0.05f32
+        x_rota = x_rota * 0.8f32
+        y_rota = y_rota * 0.5f32
+        let a1 = r.next_float()
+        let b1 = r.next_float()
+        let c1 = r.next_float()
+        x_rota = x_rota + (a1 - b1) * c1 * 2.0f32
+        let a2 = r.next_float()
+        let b2 = r.next_float()
+        let c2 = r.next_float()
+        y_rota = y_rota + (a2 - b2) * c2 * 4.0f32
+        if r.next_int_bound(4) != 0 {
+            if !can_reach(cx, cz, x, z, current, distance, thickness) { return }
+            carve_ellipsoid(cx, cz, x, y, z, hr, vr, mut out, skip)
+        }
+        continue(current + 1)
+    }
+}

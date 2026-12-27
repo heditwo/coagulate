@@ -1,0 +1,170 @@
+// /clone.
+namespace commands
+
+priv struct CloneInfo {
+    pos: BlockPos
+    state: u32
+    entity: Option<nbt.Compound>
+    previous: u32
+}
+
+priv fn dimension_arg<H: Host>(h: H, ctx: Context, name: str, fallback: str) -> Result<str, Fail> {
+    if ctx.arg(name).is_none() { return .Ok(fallback.clone()) }
+    let dim = arg_str(ctx, name)
+    if !h.dimensions().contains(dim) { return .Err(fail_tr("argument.dimension.invalid", [.Str(dim)])) }
+    .Ok(dim)
+}
+
+priv fn loaded_pos_in<H: Host>(h: H, ctx: Context, src: Source, dimension: str, name: str) -> Result<BlockPos, Fail> {
+    let p = arg_block_pos(h, ctx, src, name)
+    check_loaded(h, dimension, p)?
+    .Ok(p)
+}
+
+/// LevelReader.hasChunksAt with the corners as given: x and z ranges run from the first corner
+/// to the second, so a reversed range checks no chunk.
+priv fn has_chunks_at<H: Host>(h: H, dimension: str, a: BlockPos, b: BlockPos) -> bool {
+    let (min_y, height) = h.build_limits(dimension)
+    if !(b.y >= min_y && a.y <= min_y + height - 1) { return false }
+    let cx0 = a.x >> 4
+    let cx1 = b.x >> 4
+    let cz0 = a.z >> 4
+    let cz1 = b.z >> 4
+    let cx = cx0
+    while cx <= cx1 {
+        let cz = cz0
+        while cz <= cz1 {
+            if !h.is_loaded(dimension, cx * 16, cz * 16) { return false }
+            cz += 1
+        }
+        cx += 1
+    }
+    true
+}
+
+pub fn cmd_clone<H: Host>(mut h: H, ctx: Context, src: Source) -> Result<i32, Fail> {
+    let from_dim = dimension_arg(h, ctx, "sourceDimension", src.dimension)?
+    let start = loaded_pos_in(h, ctx, src, from_dim, "begin")?
+    let end = loaded_pos_in(h, ctx, src, from_dim, "end")?
+    let to_dim = dimension_arg(h, ctx, "targetDimension", src.dimension)?
+    let dest = loaded_pos_in(h, ctx, src, to_dim, "destination")?
+    let filter: Option<BlockArg> = if ctx.arg("filter").is_some() { .Some(block_arg(ctx, "filter")) } else { .None }
+    let masked = ctx.has_literal("masked")
+    let strict = ctx.has_literal("strict")
+    let mode = if ctx.has_literal("force") { "force" } else if ctx.has_literal("move") { "move" } else { "normal" }
+    let x0 = std.num.min(start.x, end.x)
+    let y0 = std.num.min(start.y, end.y)
+    let z0 = std.num.min(start.z, end.z)
+    let x1 = std.num.max(start.x, end.x)
+    let y1 = std.num.max(start.y, end.y)
+    let z1 = std.num.max(start.z, end.z)
+    let dest_end = BlockPos { x: dest.x + (x1 - x0), y: dest.y + (y1 - y0), z: dest.z + (z1 - z0) }
+    let overlap = dest.x <= x1 && dest_end.x >= x0 && dest.y <= y1 && dest_end.y >= y0 && dest.z <= z1 && dest_end.z >= z0
+    if mode == "normal" && from_dim == to_dim && overlap { return .Err(fail_tr("commands.clone.overlap", [])) }
+    let area = (x1 - x0 + 1).to_i64() * (y1 - y0 + 1).to_i64() * (z1 - z0 + 1).to_i64()
+    let limit = h.rule("max_block_modifications") ?? 32768
+    if area > limit { return .Err(fail_tr("commands.clone.toobig", [.Int(limit), .Int(area)])) }
+    if !has_chunks_at(h, from_dim, start, end) || !has_chunks_at(h, to_dim, dest, dest_end) {
+        return .Err(fail_tr("argument.pos.unloaded", []))
+    }
+    let dx = dest.x - x0
+    let dy = dest.y - y0
+    let dz = dest.z - z0
+    let solid: Vec<CloneInfo> = []
+    let entities: Vec<CloneInfo> = []
+    let others: Vec<CloneInfo> = []
+    let clear_front: Vec<BlockPos> = []
+    let clear_back: Vec<BlockPos> = []
+    for z in z0..=z1 {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let state = h.block(from_dim, x, y, z)
+                let keep = if masked {
+                    !is_air_state(state)
+                } else {
+                    match filter {
+                        .Some(f) => f.matches_state(state) && (match f.nbt {
+                            .Some(want) => match h.block_entity(from_dim, x, y, z) {
+                                .Some(be) => nbt_matches(nbt.Tag.compound(want.clone()), nbt.Tag.compound(be), true),
+                                .None => false,
+                            },
+                            .None => true,
+                        }),
+                        .None => true,
+                    }
+                }
+                if !keep { continue }
+                let to = BlockPos { x: x + dx, y: y + dy, z: z + dz }
+                let previous = h.block(to_dim, to.x, to.y, to.z)
+                let here = BlockPos { x, y, z }
+                match h.block_entity(from_dim, x, y, z) {
+                    .Some(be) => {
+                        entities.push(CloneInfo { pos: to, state, entity: .Some(be), previous })
+                        clear_back.push(here)
+                    },
+                    .None => {
+                        if !vanilla.block.flag(state, .SolidRender) && !vanilla.block.flag(state, .CollisionFullBlock) {
+                            others.push(CloneInfo { pos: to, state, entity: .None, previous })
+                            clear_front.push(here)
+                        } else {
+                            solid.push(CloneInfo { pos: to, state, entity: .None, previous })
+                            clear_back.push(here)
+                        }
+                    },
+                }
+            }
+        }
+    }
+    let barrier = vanilla.block.default_state(vanilla.block.by_name("minecraft:barrier") ?? 0) ?? 0
+    let air = vanilla.block.default_state(vanilla.block.by_name("minecraft:air") ?? 0) ?? 0
+    let flags: i32 = 2 | (if strict { 816 } else { 0 })
+    if mode == "move" {
+        // ArrayListDeque: addFirst entries come out in reverse order, before the addLast ones.
+        let clear: Vec<BlockPos> = []
+        let i = clear_front.len()
+        while i > 0 {
+            i -= 1
+            clear.push(clear_front[i])
+        }
+        for p in clear_back { clear.push(p) }
+        for p in clear { let _ = h.set_block(from_dim, p.x, p.y, p.z, barrier, flags | 816) }
+        let standard = if strict { flags } else { 3 }
+        for p in clear { let _ = h.set_block(from_dim, p.x, p.y, p.z, air, standard) }
+    }
+    let all: Vec<CloneInfo> = []
+    for c in solid { all.push(c.clone()) }
+    for c in entities { all.push(c.clone()) }
+    for c in others { all.push(c.clone()) }
+    let k = all.len()
+    while k > 0 {
+        k -= 1
+        let _ = h.set_block(to_dim, all[k].pos.x, all[k].pos.y, all[k].pos.z, barrier, flags | 816)
+    }
+    let count: i32 = 0
+    for c in all {
+        if h.set_block(to_dim, c.pos.x, c.pos.y, c.pos.z, c.state, flags) { count += 1 }
+    }
+    for c in entities {
+        if c.entity is .Some(be) {
+            if h.block_entity(to_dim, c.pos.x, c.pos.y, c.pos.z).is_some() {
+                let data = be.clone()
+                data.put_int("x", c.pos.x)
+                data.put_int("y", c.pos.y)
+                data.put_int("z", c.pos.z)
+                let _ = h.load_block_entity(to_dim, c.pos.x, c.pos.y, c.pos.z, data)
+            }
+        }
+        let _ = h.set_block(to_dim, c.pos.x, c.pos.y, c.pos.z, c.state, flags)
+    }
+    if !strict {
+        let j = all.len()
+        while j > 0 {
+            j -= 1
+            h.update_neighbours_on_block_set(to_dim, all[j].pos.x, all[j].pos.y, all[j].pos.z, all[j].previous)
+        }
+    }
+    h.copy_block_ticks(from_dim, BlockPos { x: x0, y: y0, z: z0 }, BlockPos { x: x1, y: y1, z: z1 }, to_dim, BlockPos { x: dx, y: dy, z: dz })
+    if count == 0 { return .Err(fail_tr("commands.clone.failed", [])) }
+    src.success(mut h, translatable("commands.clone.success", [.Int(count.to_i64())]), true)
+    .Ok(count)
+}

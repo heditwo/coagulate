@@ -1,0 +1,165 @@
+namespace crypto
+
+// The 26.4 login key schedule: X25519, then HKDF-SHA256 for the session keys, HMAC-SHA256 for
+// the client signature and the session server id, and java.util.Random for the two IVs.
+// The derivation follows research/14; the tests use known answers from vanilla.
+
+priv const FIXED_SALT_A: i64 = 3195254534265565831
+priv const FIXED_SALT_B: i64 = 8302438179253405948
+priv const FIXED_SALT_C: i64 = 6794457759077931664
+pub const LOGIN_SERVER_NAME: str = "server"
+pub const SERVER_HASH_BYTES: u64 = 25
+
+/// Keys and IVs for one connection. The server writes with `server_to_client` and reads with
+/// `client_to_server`; the client does the opposite.
+pub struct LoginKeys {
+    pub server_to_client: [u8; 16],
+    pub client_to_server: [u8; 16],
+    pub authenticate: [u8; 32],
+    pub verify: [u8; 32],
+}
+
+priv fn push_be64(mut out: std.bytes.Bytes, v: i64) { out.push_u64_be(v.to_u64()) }
+
+/// The HKDF salt: the 8-byte connection salt, then three fixed longs.
+pub fn login_hkdf_salt(salt: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    push_be64(mut out, salt)
+    push_be64(mut out, FIXED_SALT_A)
+    push_be64(mut out, FIXED_SALT_B)
+    push_be64(mut out, FIXED_SALT_C)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn copy16(d: [u8]) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    for i in 0..16 { out[i] = d[i] }
+    out
+}
+
+priv fn copy32(d: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = d[i] }
+    out
+}
+
+/// Derives the keys from the X25519 shared secret, the connection salt, the name from Login
+/// Start and the protocol number.
+pub fn LoginKeys.derive(shared: [u8], salt: i64, client_name: str, protocol: i32) -> LoginKeys fails { Error } {
+    let prk = hkdf_sha256_extract(login_hkdf_salt(salt), shared)
+    let tail = ";a=${LOGIN_SERVER_NAME};b=${client_name}"
+    let a_to_b = hkdf_sha256_expand(prk, std.bytes.of_str("a_to_b${tail};protocol=${protocol}"), 16)?
+    let b_to_a = hkdf_sha256_expand(prk, std.bytes.of_str("b_to_a${tail};protocol=${protocol}"), 16)?
+    let auth = hkdf_sha256_expand(prk, std.bytes.of_str("authenticate${tail}"), 32)?
+    let verify = hkdf_sha256_expand(prk, std.bytes.of_str("verify${tail}"), 32)?
+    LoginKeys { server_to_client: copy16(a_to_b), client_to_server: copy16(b_to_a), authenticate: copy32(auth), verify: copy32(verify) }
+}
+
+/// The bytes the client signs with the `verify` key.
+pub fn login_signature_input(protocol: i32, salt: i64, should_authenticate: bool, server_spki: [u8], client_name: str, client_spki: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(protocol.to_u32())
+    out.push_byte('+')
+    push_be64(mut out, salt)
+    out.push_byte('+')
+    out.push_byte(if should_authenticate { 1 } else { 2 })
+    out.push_byte('+')
+    out.push_str(LOGIN_SERVER_NAME)
+    out.push_byte('+')
+    out.push_bytes(server_spki)
+    out.push_byte('+')
+    out.push_str(client_name)
+    out.push_byte('+')
+    out.push_bytes(client_spki)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The signature that a correct client sends in its Key packet.
+pub fn LoginKeys.expected_signature(k: LoginKeys, protocol: i32, salt: i64, should_authenticate: bool, server_spki: [u8], client_name: str, client_spki: [u8]) -> [u8; 32] {
+    hmac_sha256(k.verify, login_signature_input(protocol, salt, should_authenticate, server_spki, client_name, client_spki))
+}
+
+/// Checks the client's signature in constant time.
+pub fn LoginKeys.check_signature(k: LoginKeys, signature: [u8], protocol: i32, salt: i64, should_authenticate: bool, server_spki: [u8], client_name: str, client_spki: [u8]) -> bool {
+    hmac_sha256_verify(k.verify, login_signature_input(protocol, salt, should_authenticate, server_spki, client_name, client_spki), signature)
+}
+
+/// The `serverId` for the session server: base32hex (no padding) of the first 25 bytes of
+/// HMAC-SHA256(authenticate, server key + "+" + client key).
+pub fn LoginKeys.server_hash(k: LoginKeys, server_spki: [u8], client_spki: [u8]) -> str {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(server_spki)
+    input.push_byte('+')
+    input.push_bytes(client_spki)
+    let mac = hmac_sha256(k.authenticate, input.view_of())
+    std.enc.base32_str(mac[0..SERVER_HASH_BYTES], .HexNoPad)
+}
+
+/// Vanilla seeds `java.util.Random` with `Arrays.hashCode(signature)` and draws the
+/// server-to-client IV first, then the client-to-server IV.
+pub fn login_ivs(signature: [u8]) -> ([u8; 16], [u8; 16]) {
+    let rng = JavaRandom.new(java_hash_code(signature).to_i64())
+    let s2c: [u8; 16] = [0; 16]
+    let c2s: [u8; 16] = [0; 16]
+    rng.next_bytes(mut s2c)
+    rng.next_bytes(mut c2s)
+    (s2c, c2s)
+}
+
+/// `java.util.Arrays.hashCode(byte[])`.
+@overflow(wrap)
+pub fn java_hash_code(d: [u8]) -> i32 {
+    let h: i32 = 1
+    for b in d { h = h * 31 + b.to_i8().to_i32() }
+    h
+}
+
+/// `java.util.Random`: a 48-bit linear congruential generator.
+@derive(Copy)
+pub struct JavaRandom {
+    priv seed: u64,
+}
+
+priv const JR_MULT: u64 = 0x5DEECE66D
+priv const JR_MASK: u64 = 0xFFFFFFFFFFFF
+
+pub fn JavaRandom.new(seed: i64) -> JavaRandom {
+    JavaRandom { seed: (seed.to_u64() ^ JR_MULT) & JR_MASK }
+}
+
+@overflow(wrap)
+pub fn JavaRandom.next_int(mut r: JavaRandom) -> i32 {
+    r.seed = (r.seed * JR_MULT + 0xB) & JR_MASK
+    (r.seed >> 16).to_u32().to_i32()
+}
+
+/// `Random.nextBytes`: each int fills up to 4 bytes, low byte first.
+pub fn JavaRandom.next_bytes(mut r: JavaRandom, mut out: [u8]) {
+    let i: u64 = 0
+    while i < out.len() {
+        let v = r.next_int().to_u32()
+        let n = std.num.min(out.len() - i, 4u64)
+        for k in 0..n {
+            out[i + k] = ((v >> (8 * k.to_u32())) & 0xFF).to_u8()
+        }
+        i += n
+    }
+}
+
+/// Both stream ciphers of one side of a connection.
+pub struct SessionCiphers {
+    pub outbound: Cfb8,
+    pub inbound: Cfb8,
+}
+
+/// The server's ciphers: write with server-to-client key and IV, read with client-to-server.
+pub fn LoginKeys.server_ciphers(k: LoginKeys, signature: [u8]) -> SessionCiphers {
+    let (s2c, c2s) = login_ivs(signature)
+    SessionCiphers { outbound: Cfb8.from_key_iv(k.server_to_client, s2c), inbound: Cfb8.from_key_iv(k.client_to_server, c2s) }
+}
+
+/// The client's ciphers, for test clients.
+pub fn LoginKeys.client_ciphers(k: LoginKeys, signature: [u8]) -> SessionCiphers {
+    let (s2c, c2s) = login_ivs(signature)
+    SessionCiphers { outbound: Cfb8.from_key_iv(k.client_to_server, c2s), inbound: Cfb8.from_key_iv(k.server_to_client, s2c) }
+}

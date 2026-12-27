@@ -1,0 +1,166 @@
+namespace protocol
+
+/// Result of looking for one frame at the start of a buffer. `start..end` is the frame body
+/// (packet ID and data, or the compressed form); `end` is the number of bytes to consume.
+@derive(Copy, Eq, Show)
+pub enum Split {
+    NeedMore,
+    Frame { start: u64, end: u64 },
+}
+
+/// Finds the first frame in `buf` with the protocol cap of 2^21 - 1 body bytes.
+pub fn split_frame(buf: [u8]) -> Split fails { DecodeError } {
+    split_frame_bounded(buf, MAX_FRAME_LENGTH)?
+}
+
+/// Finds the first frame in `buf`, refusing bodies longer than `max_len`. Use a small
+/// `max_len` before login so a peer cannot make the server buffer 2 MiB per connection.
+/// The length prefix may not use more than 3 bytes, even for a small value.
+pub fn split_frame_bounded(buf: [u8], max_len: u64) -> Split fails { DecodeError } {
+    let n = buf.len()
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i == MAX_FRAME_PREFIX_BYTES { fail .FrameLengthTooLong }
+        if i >= n { break .NeedMore }
+        let b = buf[i]
+        let len = acc | ((b & 0x7F).to_u64() << (7 * i))
+        if b & 0x80 == 0 {
+            if len == 0 { fail .EmptyFrame }
+            if len > max_len || len > MAX_FRAME_LENGTH { fail .FrameTooLarge }
+            let start = i + 1
+            if len > n - start { break .NeedMore }
+            break .Frame { start, end: start + len }
+        }
+        continue(i + 1, len)
+    }
+}
+
+/// Collects bytes as they arrive and gives back whole frame bodies in order.
+pub struct FrameBuffer {
+    priv buf: std.bytes.Bytes,
+    priv head: u64,
+    priv max_len: u64,
+}
+
+pub fn FrameBuffer.new() -> FrameBuffer {
+    FrameBuffer { buf: std.bytes.Bytes.new(), head: 0, max_len: MAX_FRAME_LENGTH }
+}
+
+pub fn FrameBuffer.with_max_len(max_len: u64) -> FrameBuffer {
+    FrameBuffer { buf: std.bytes.Bytes.new(), head: 0, max_len: std.num.min(max_len, MAX_FRAME_LENGTH) }
+}
+
+pub fn FrameBuffer.set_max_len(mut fb: FrameBuffer, max_len: u64) {
+    fb.max_len = std.num.min(max_len, MAX_FRAME_LENGTH)
+}
+
+/// Bytes received but not yet returned as frames.
+pub fn FrameBuffer.buffered(fb: FrameBuffer) -> u64 { fb.buf.len() - fb.head }
+
+pub fn FrameBuffer.push(mut fb: FrameBuffer, data: [u8]) { fb.buf.push_bytes(data) }
+
+/// The next complete frame body, or `.None` until more bytes arrive. After a failure the
+/// stream is out of sync: close the connection.
+pub fn FrameBuffer.next_frame(mut fb: FrameBuffer) -> Option<Vec<u8>> fails { DecodeError } {
+    let total = fb.buf.len()
+    let split = split_frame_bounded(fb.buf.view_range(fb.head, total), fb.max_len)?
+    let .Frame { start, end } = split else { return .None }
+    let body = fb.buf.view_range(fb.head + start, fb.head + end).to_vec()
+    fb.head += end
+    if fb.head == total {
+        fb.buf.clear()
+        fb.head = 0
+    } else if fb.head >= COMPACT_AFTER && fb.head * 2 >= total {
+        fb.buf.consume(fb.head)
+        fb.head = 0
+    }
+    .Some(body)
+}
+
+priv const COMPACT_AFTER: u64 = 65536
+
+/// Compression state of one direction. A negative threshold means compression is off; once it
+/// is on, every frame carries a Data Length field and bodies of at least `threshold` bytes
+/// are zlib-compressed.
+@derive(Copy, Eq, Show)
+pub struct Compression {
+    pub threshold: i32 = -1,
+    pub level: u8 = 6,
+}
+
+pub fn Compression.disabled() -> Compression { Compression { threshold: -1 } }
+
+pub fn Compression.with_threshold(threshold: i32) -> Compression { Compression { threshold } }
+
+pub fn Compression.enabled(c: Compression) -> bool { c.threshold >= 0 }
+
+/// Limits for frames from the peer. The defaults are the vanilla server rules for
+/// serverbound traffic.
+@derive(Copy, Eq, Show)
+pub struct InboundLimits {
+    pub max_uncompressed: u64 = MAX_UNCOMPRESSED_LENGTH,
+    pub reject_below_threshold: bool = true,
+}
+
+/// Appends one frame holding `payload` (packet ID and data) to `out`.
+pub fn encode_frame(payload: [u8], compression: Compression, mut out: std.bytes.Bytes) fails { EncodeError } {
+    let n = payload.len()
+    if !compression.enabled() {
+        if n > MAX_FRAME_LENGTH { fail .FrameTooLarge }
+        push_var_u64(mut out, n)
+        out.push_bytes(payload)
+        return
+    }
+    if n < compression.threshold.to_u64() {
+        if n + 1 > MAX_FRAME_LENGTH { fail .FrameTooLarge }
+        push_var_u64(mut out, n + 1)
+        out.push_byte(0)
+        out.push_bytes(payload)
+        return
+    }
+    if n > MAX_I32_U64 { fail .PayloadTooLarge }
+    let z: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_zlib_level_into(payload, compression.level, mut z)
+    let body_len = var_u64_len(n) + z.len()
+    if body_len > MAX_FRAME_LENGTH { fail .FrameTooLarge }
+    push_var_u64(mut out, body_len)
+    push_var_u64(mut out, n)
+    out.push_bytes(z)
+}
+
+pub fn frame(payload: [u8], compression: Compression) -> Vec<u8> fails { EncodeError } {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 8)
+    encode_frame(payload, compression, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Turns a frame body into the packet ID and data, with the vanilla serverbound limits.
+pub fn decode_frame_body(body: [u8], compression: Compression) -> Vec<u8> fails { DecodeError } {
+    decode_frame_body_with(body, compression, InboundLimits {})?
+}
+
+/// Turns a frame body into the packet ID and data. With compression on, the Data Length
+/// is checked against the threshold, `limits.max_uncompressed` and the DEFLATE ratio before
+/// one buffer of exactly that size is inflated; any other output size is refused.
+pub fn decode_frame_body_with(body: [u8], compression: Compression, limits: InboundLimits) -> Vec<u8> fails { DecodeError } {
+    if !compression.enabled() { return body.to_vec() }
+    let r = Reader.new(body)
+    let declared = r.var_int()?
+    if declared < 0 { fail .NegativeLength }
+    let rest = r.rest()
+    if declared == 0 {
+        if rest.len() > limits.max_uncompressed { fail .UncompressedTooLarge }
+        return rest.to_vec()
+    }
+    let size = declared.to_u64()
+    if limits.reject_below_threshold && size < compression.threshold.to_u64() { fail .BelowThreshold }
+    if size > limits.max_uncompressed { fail .UncompressedTooLarge }
+    if rest.len() <= MAX_UNCOMPRESSED_LENGTH && size > rest.len() * MAX_DEFLATE_RATIO + DEFLATE_RATIO_SLACK {
+        fail .CompressionRatioTooHigh
+    }
+    try {
+        std.compress.deflate.inflate_into_exact(rest, size, std.compress.deflate.DEFAULT_MAX_BLOCKS)?
+    } catch {
+        std.compress.deflate.Error.OutputTooLarge => fail .DecompressedSizeMismatch,
+        _ => fail .BadCompressedData,
+    }
+}

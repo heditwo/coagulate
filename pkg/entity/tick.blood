@@ -1,0 +1,609 @@
+// The entity tick: base tick, fluids, the blocks an entity passes through, item entities, and
+// the level's entity loop.
+namespace entity
+
+/// `InsideBlockEffectType`, in its apply order.
+@derive(Copy, Eq, Show)
+pub enum InsideType { Freeze, ClearFreeze, FireIgnite, LavaIgnite, Extinguish }
+
+pub fn InsideType.index(t: InsideType) -> u64 {
+    match t {
+        .Freeze => 0,
+        .ClearFreeze => 1,
+        .FireIgnite => 2,
+        .LavaIgnite => 3,
+        .Extinguish => 4,
+    }
+}
+
+priv const INSIDE_ORDER: [InsideType; 5] = [InsideType.Freeze, InsideType.ClearFreeze, InsideType.FireIgnite, InsideType.LavaIgnite, InsideType.Extinguish]
+
+/// A queued inside-block effect: a type effect or a block callback.
+@derive(Copy, Eq, Show)
+pub enum InsideAction {
+    Type(InsideType)
+    LavaHurt
+}
+
+/// `InsideBlockEffectApplier.StepBasedCollector`.
+pub struct InsideCollector {
+    pub in_step: [bool; 5] = [false, false, false, false, false]
+    pub before: Vec<Vec<InsideAction>> = [[], [], [], [], []]
+    pub after: Vec<Vec<InsideAction>> = [[], [], [], [], []]
+    pub final_effects: Vec<InsideAction> = []
+    pub last_step: i32 = -1
+}
+
+pub fn InsideCollector.advance_step(mut c: InsideCollector, step: i32) {
+    if c.last_step != step {
+        c.last_step = step
+        c.flush_step()
+    }
+}
+
+pub fn InsideCollector.flush_step(mut c: InsideCollector) {
+    for t in INSIDE_ORDER {
+        let i = t.index()
+        c.final_effects.append_move(std.mem.take(mut c.before[i]))
+        if c.in_step[i] {
+            c.in_step[i] = false
+            c.final_effects.push(.Type(t))
+        }
+        c.final_effects.append_move(std.mem.take(mut c.after[i]))
+    }
+}
+
+pub fn InsideCollector.apply(mut c: InsideCollector, t: InsideType) { c.in_step[t.index()] = true }
+
+pub fn InsideCollector.run_after(mut c: InsideCollector, t: InsideType, a: InsideAction) { c.after[t.index()].push(a) }
+
+pub fn InsideCollector.run_before(mut c: InsideCollector, t: InsideType, a: InsideAction) { c.before[t.index()].push(a) }
+
+/// `Entity.isPushedByFluid`.
+pub fn pushed_by_fluid(e: Entity) -> bool { !(is_arrow(e) && arrow_in_ground(e)) && (!e.mob.active || family_pushed_by_fluid(e)) }
+
+/// `Entity.fireImmune`.
+pub fn fire_immune(e: Entity) -> bool { vanilla.entity.flag(e.type_id, .FireImmune) }
+
+/// `EntityFluidInteraction.update`.
+pub fn EntityWorld.update_fluid_trackers(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, ignore_current: bool) -> bool {
+    let kept: Vec<FluidTracker> = []
+    for t in e.fluids {
+        if t.height == 0.0 && !t.eyes_inside { continue }
+        kept.push(FluidTracker { fluid: t.fluid, was_in_fluid: true, has_current: t.has_current })
+    }
+    e.fluids = kept
+    let b = e.bb.deflate_all(0.001)
+    let x0 = floor(b.min_x)
+    let y0 = floor(b.min_y)
+    let z0 = floor(b.min_z)
+    let x1 = ceil(b.max_x) - 1
+    let y1 = ceil(b.max_y) - 1
+    let z1 = ceil(b.max_z) - 1
+    if !has_fluid_and_loaded(mut lvl, x0 - 1, y0, z0 - 1, x1 + 1, y1, z1 + 1) { return false }
+    let entity_y = e.bb.min_y
+    let eye_x = e.block_x()
+    let eye_y = e.eye_y()
+    let eye_z = e.block_z()
+    let last: u32 = 0
+    let ti: u64 = 0
+    for x in x0..x1 + 1 {
+        for y in y0..y1 + 1 {
+            for z in z0..z1 + 1 {
+                let state = block(mut lvl, x, y, z)
+                let f = fluid_of(state)
+                if f == 0 { continue }
+                let bottom = y.to_f64()
+                let top = bottom + fluid_height(mut lvl, state, x, y, z).to_f64()
+                if top < b.min_y { continue }
+                if f != last {
+                    last = f
+                    ti = tracker_for(mut e, f)
+                    if !ignore_current { e.fluids[ti].has_current = true }
+                }
+                e.fluids[ti].pos = .Some((x, y, z))
+                if x == eye_x && z == eye_z && eye_y >= bottom {
+                    let cam = bottom + fluid_height_for_camera(mut lvl, state, x, y, z).to_f64()
+                    if eye_y <= cam { e.fluids[ti].eyes_inside = true }
+                }
+                e.fluids[ti].height = jmax(top - entity_y, e.fluids[ti].height)
+                if !ignore_current {
+                    let flow = fluid_flow(mut lvl, mut w.tags, state, x, y, z)
+                    e.fluids[ti].current_height = jmax(e.fluids[ti].height, e.fluids[ti].current_height)
+                    if e.fluids[ti].current_height < 0.4 { flow = flow.scale(e.fluids[ti].current_height) }
+                    e.fluids[ti].current = e.fluids[ti].current.add(flow)
+                    e.fluids[ti].current_count += 1
+                }
+            }
+        }
+    }
+    last != 0
+}
+
+priv fn tracker_for(mut e: Entity, f: u32) -> u64 {
+    for i in 0..e.fluids.len() {
+        if e.fluids[i].fluid == f { return i }
+    }
+    e.fluids.push(FluidTracker { fluid: f })
+    e.fluids.len() - 1
+}
+
+/// `EntityFluidInteraction.hasFluidAndLoaded`: every chunk loaded and some section with fluid.
+priv fn has_fluid_and_loaded(mut lvl: world.Level, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> bool {
+    for cz in (z0 >> 4)..(z1 >> 4) + 1 {
+        for cx in (x0 >> 4)..(x1 >> 4) + 1 {
+            if !lvl.has_chunk(cx, cz) { return false }
+        }
+    }
+    // Section fluid flags only skip work; the scan below finds the same fluids.
+    true
+}
+
+pub fn fluid_height_of(e: Entity, f: u32) -> f64 {
+    let h: f64 = 0.0
+    for t in e.fluids {
+        if t.height > h && t.fluid == f { h = t.height }
+    }
+    h
+}
+
+pub fn in_fluid(e: Entity, f: u32) -> bool {
+    for t in e.fluids {
+        if t.fluid == f && t.height > 0.0 { return true }
+    }
+    false
+}
+
+pub fn Entity.is_in_water(e: Entity) -> bool { in_fluid(e, vanilla.id.fluid.WATER) }
+pub fn Entity.is_in_lava(e: Entity) -> bool { in_fluid(e, vanilla.id.fluid.LAVA) }
+
+/// `EntityFluidInteraction.applyCurrentsTo`.
+priv fn apply_currents(mut e: Entity) {
+    if e.fluids.is_empty() { return }
+    let impulse = ZERO
+    for t in e.fluids {
+        if !t.has_current { continue }
+        let scale = if t.fluid == vanilla.id.fluid.WATER { 0.014 } else { 0.0023333333333333335 }
+        if t.current_count != 0 && !(t.current.length_sqr() < 0.00001f32.to_f64()) {
+            let i = if is_player(e) { t.current.scale(1.0 / t.current_count.to_f64()) } else { t.current.normalize() }
+            impulse = impulse.add(i.scale(scale))
+        }
+    }
+    let old = e.delta
+    let lx = old.x + impulse.x
+    let lz = old.z + impulse.z
+    if lx * lx + lz * lz < 0.000009 && impulse.length() > 0.00001f32.to_f64() && impulse.length() < 0.0045000000000000005 {
+        impulse = impulse.normalize().scale(0.0045000000000000005)
+    }
+    add_delta(mut e, impulse)
+}
+
+pub fn is_player(e: Entity) -> bool { false }
+
+pub fn add_delta(mut e: Entity, v: core.Vec3) {
+    if is_finite(v.x) && is_finite(v.y) && is_finite(v.z) { e.delta = e.delta.add(v) }
+}
+
+pub fn is_finite(v: f64) -> bool { v == v && v != std.f64.INFINITY && v != std.f64.NEG_INFINITY }
+
+/// `Entity.updateFluidInteraction`.
+pub fn EntityWorld.update_fluid_interaction(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) -> bool {
+    let pushed = pushed_by_fluid(e)
+    let any = w.update_fluid_trackers(mut lvl, mut e, !pushed)
+    if !e.first_tick {
+        for t in e.fluids {
+            if !t.was_in_fluid && t.height > 0.0 && t.fluid == vanilla.id.fluid.WATER {
+                w.water_splash(mut e)
+            }
+        }
+    }
+    if pushed { apply_currents(mut e) }
+    any
+}
+
+/// `Entity.doWaterSplashEffect` (sounds and particles are client effects; the random draws stay).
+/// Experience orbs override `onEnterFluid` and have no splash.
+priv fn EntityWorld.water_splash(mut w: EntityWorld, mut e: Entity) {
+    if e.kind is .XpOrb(_) { return }
+    let _ = e.random.next_float()
+    let _ = e.random.next_float()
+    let limit = 1.0f32 + e.width * 20.0f32
+    let i: i32 = 0
+    while i.to_f32() < limit {
+        let _ = e.random.next_double()
+        let _ = e.random.next_double()
+        let _ = e.random.next_double()
+        i += 1
+    }
+    i = 0
+    while i.to_f32() < limit {
+        let _ = e.random.next_double()
+        let _ = e.random.next_double()
+        i += 1
+    }
+}
+
+/// `Entity.baseTick`.
+pub fn EntityWorld.base_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if e.last_known_position.is_none() { e.last_known_position = .Some(e.pos) }
+    let lk = e.last_known_position ?? e.pos
+    e.last_known_speed = e.pos.subtract(lk)
+    e.last_known_position = .Some(e.pos)
+    if e.boarding_cooldown > 0 { e.boarding_cooldown -= 1 }
+    if e.portal_cooldown > 0 { e.portal_cooldown -= 1 }
+    e.extinguish_sound_cooldown -= 1
+    e.was_in_powder_snow = e.is_in_powder_snow
+    e.is_in_powder_snow = false
+    let _ = w.update_fluid_interaction(mut lvl, mut e)
+    if e.remaining_fire_ticks > 0 {
+        if fire_immune(e) {
+            e.remaining_fire_ticks = std.num.min(0i32, e.remaining_fire_ticks)
+        } else {
+            if e.remaining_fire_ticks % 20 == 0 && !e.is_in_lava() {
+                let _ = w.hurt(mut e, .OnFire, 1.0)
+            }
+            e.remaining_fire_ticks -= 1
+        }
+    }
+    if e.pos.y < (w.min_y - 64).to_f64() { w.on_below_world(mut e) }
+    let on_fire = e.remaining_fire_ticks > 0
+    e.set_shared_flag(FLAG_ONFIRE, on_fire || e.has_visual_fire)
+    e.first_tick = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum DamageKind { OnFire, InFire, Lava, Generic, Explosion, Cactus, FallingBlock, Magic, Fall, Arrow, Thrown, Trident, IndirectMagic, InWall, Drown, Freeze, Cramming, FlyIntoWall, GenericKill, OutOfWorld, MobAttack, PlayerAttack, Wither, Starve, HotFloor, Lightning, Fireball, WindCharge, MobProjectile, Fireworks, Spit }
+
+/// `Entity.hurtServer`, dispatched by kind.
+pub fn EntityWorld.hurt(mut w: EntityWorld, mut e: Entity, kind: DamageKind, amount: f32) -> bool {
+    if e.is_removed() { return false }
+    if e.is_living() { return w.hurt_living(mut e, DamageSource { kind }, amount) }
+    if w.hurt_projectile_like(mut e, kind, amount) is .Some(r) { return r }
+    if e.kind is .Item(_) {
+        if e.permanently_invulnerable { return false }
+        if (kind == .OnFire || kind == .InFire || kind == .Lava) && fire_immune(e) { return false }
+        let s = item_state(e)
+        s.health = (s.health.to_f32() - amount).to_i32()
+        let dead = s.health <= 0
+        e.kind = .Item(s)
+        e.needs_sync = true
+        if dead { e.discard() }
+        return true
+    }
+    false
+}
+
+/// `Entity.lavaHurt`.
+priv fn EntityWorld.lava_hurt(mut w: EntityWorld, mut e: Entity) {
+    if fire_immune(e) { return }
+    if w.hurt(mut e, .Lava, 4.0) && !e.is_silent() {
+        let _ = e.random.next_float()
+    }
+}
+
+priv fn EntityWorld.run_inside_action(mut w: EntityWorld, mut e: Entity, a: InsideAction) {
+    match a {
+        .Type(t) => match t {
+            .Freeze => {
+                e.is_in_powder_snow = true
+            },
+            .ClearFreeze => e.data.set(DATA_TICKS_FROZEN, DataValue.Int(0)),
+            .FireIgnite => {},
+            .LavaIgnite => {
+                if !fire_immune(e) {
+                    if e.remaining_fire_ticks < 300 { e.remaining_fire_ticks = 300 }
+                    e.data.set(DATA_TICKS_FROZEN, DataValue.Int(0))
+                }
+            },
+            .Extinguish => e.remaining_fire_ticks = std.num.min(0i32, e.remaining_fire_ticks),
+        },
+        .LavaHurt => w.lava_hurt(mut e),
+    }
+}
+
+/// `Entity.applyEffectsFromBlocks(List, accumulateFallDistance)`.
+pub fn EntityWorld.apply_effects_from_blocks_list(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, movements: Vec<Movement>, accumulate: bool) {
+    if e.is_removed() || e.no_physics { return }
+    let effect_pos = w.on_pos(mut lvl, e, 0.2f32)
+    let effect_state = block(mut lvl, effect_pos.0, effect_pos.1, effect_pos.2)
+    let was_on_fire = e.is_on_fire()
+    let prev_fire = e.remaining_fire_ticks
+    let c = InsideCollector {}
+    w.check_inside_blocks(mut lvl, mut e, movements, mut c)
+    c.flush_step()
+    for a in c.final_effects {
+        if !e.is_alive() { break }
+        w.run_inside_action(mut e, a)
+    }
+    if !is_client_authoritative(e) && accumulate {
+        let dy: f64 = 0.0
+        for m in movements {
+            dy += m.to.y - m.from.y
+        }
+        if dy < 0.0 { e.fall_distance -= dy }
+        e.fall_distance = e.fall_distance * fall_distance_multiplier(e).to_f64()
+        if e.is_living() {
+            w.living_fall_check(mut lvl, mut e, effect_state)
+        } else {
+            w.falling_block_fall_on(mut lvl, mut e, effect_state)
+            check_fall_damage(mut e)
+        }
+    }
+    let ignited = e.remaining_fire_ticks > prev_fire
+    if !e.is_on_fire() && !ignited { e.remaining_fire_ticks = 0 }
+    if was_on_fire && !e.is_on_fire() { w.extinguish_sound(mut e) }
+}
+
+priv fn EntityWorld.extinguish_sound(mut w: EntityWorld, mut e: Entity) {
+    if e.extinguish_sound_cooldown <= 0 {
+        e.extinguish_sound_cooldown = 20
+        if !e.is_silent() {
+            let _ = e.random.next_float()
+            let _ = e.random.next_float()
+        }
+    }
+}
+
+priv fn fall_distance_multiplier(e: Entity) -> f32 {
+    let m: f32 = 1.0
+    for t in e.fluids {
+        let fm: f32 = if t.fluid == vanilla.id.fluid.LAVA { 0.5 } else { 0.0 }
+        if t.touched_while_moving && fm == 0.0f32 { return 0.0 }
+        if t.height > 0.0 && fm < m { m = fm }
+    }
+    m
+}
+
+/// `Entity.applyEffectsFromBlocks()`.
+pub fn EntityWorld.apply_effects_from_blocks(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let fin: Vec<Movement> = std.mem.take(mut e.movement_this_tick)
+    if fin.is_empty() {
+        fin.push(Movement { from: e.old_position(), to: e.pos })
+    } else {
+        let last = fin[fin.len() - 1].to
+        if last.distance_to_sqr(e.pos) > 0.000000000099999994f32.to_f64() {
+            fin.push(Movement { from: last, to: e.pos })
+        }
+    }
+    e.final_movements = fin.clone()
+    w.apply_effects_from_blocks_list(mut lvl, mut e, fin, true)
+}
+
+pub fn EntityWorld.apply_effects_from_last_movements(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let fin = e.final_movements.clone()
+    w.apply_effects_from_blocks_list(mut lvl, mut e, fin, true)
+}
+
+/// `Entity.checkInsideBlocks`.
+priv fn EntityWorld.check_inside_blocks(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, movements: Vec<Movement>, mut c: InsideCollector) {
+    let visited: Set<i64> = Set.new()
+    for m in movements {
+        let pos = m.from
+        let d = m.to.subtract(m.from)
+        let budget: i32 = 16
+        if m.original is .Some(orig) && d.length_sqr() > 0.0 {
+            for axis in axis_step_order(orig) {
+                let a = d.get(axis)
+                if a != 0.0 {
+                    let to = pos.with(axis, pos.get(axis) + a)
+                    budget -= w.check_inside_between(mut lvl, mut e, pos, to, mut c, mut visited, budget)
+                    pos = to
+                }
+            }
+        } else {
+            budget -= w.check_inside_between(mut lvl, mut e, m.from, m.to, mut c, mut visited, 16)
+        }
+        if budget <= 0 {
+            let _ = w.check_inside_between(mut lvl, mut e, m.to, m.to, mut c, mut visited, 1)
+        }
+    }
+}
+
+priv fn pos_long(x: i32, y: i32, z: i32) -> i64 {
+    ((x.to_i64() & 67108863) << 38) | (y.to_i64() & 4095) | ((z.to_i64() & 67108863) << 12)
+}
+
+priv fn EntityWorld.check_inside_between(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, from: core.Vec3, to: core.Vec3, mut c: InsideCollector, mut visited: Set<i64>, max_iter: i32) -> i32 {
+    let target = e.make_bounding_box_at(to).deflate_all(0.00001f32.to_f64())
+    let iterations: i32 = 0
+    for v in blocks_between(from, to, target) {
+        if !e.is_alive() { break }
+        if v.3 >= max_iter { break }
+        iterations = v.3
+        let state = block(mut lvl, v.0, v.1, v.2)
+        if is_air(state) { continue }
+        let inside_shape = w.collision_shape(state)
+        let inside_block = inside_shape.block || collided_moving(e, from, to, w.shapes.boxes(w.shapes.moved(inside_shape, v.0.to_f64(), v.1.to_f64(), v.2.to_f64())))
+        let f = fluid_of(state)
+        let inside_fluid = f != 0 && collided_moving(e, from, to, [aabb(v.0.to_f64(), v.1.to_f64(), v.2.to_f64(), v.0.to_f64() + 1.0, v.1.to_f64() + fluid_height(mut lvl, state, v.0, v.1, v.2).to_f64(), v.2.to_f64() + 1.0)])
+        if (inside_block || inside_fluid) && visited.insert(pos_long(v.0, v.1, v.2)) {
+            if inside_block {
+                c.advance_step(v.3)
+                w.block_entity_inside(mut lvl, mut e, state, v.0, v.1, v.2, mut c)
+            }
+            if inside_fluid {
+                c.advance_step(v.3)
+                let ti = tracker_for(mut e, f)
+                e.fluids[ti].touched_while_moving = true
+                if f == vanilla.id.fluid.WATER {
+                    c.apply(.Extinguish)
+                } else {
+                    c.apply(.ClearFreeze)
+                    c.apply(.LavaIgnite)
+                    c.run_after(.LavaIgnite, .LavaHurt)
+                }
+            }
+        }
+    }
+    iterations + 1
+}
+
+/// `BlockBehaviour.entityInside` for the blocks with an effect.
+priv fn EntityWorld.block_entity_inside(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, state: u32, x: i32, y: i32, z: i32, mut c: InsideCollector) {}
+
+/// `Entity.collidedWithShapeMovingFrom`.
+priv fn collided_moving(e: Entity, from: core.Vec3, to: core.Vec3, boxes: Vec<core.Aabb>) -> bool {
+    let at_from = e.make_bounding_box_at(from)
+    let travel = to.subtract(from)
+    let c0 = at_from.center()
+    let c1 = c0.add(travel)
+    for part in boxes {
+        let inflated = part.inflate(at_from.xsize() * 0.5 - EPSILON, at_from.ysize() * 0.5 - EPSILON, at_from.zsize() * 0.5 - EPSILON)
+        if inflated.contains(c1.x, c1.y, c1.z) || inflated.contains(c0.x, c0.y, c0.z) { return true }
+        if inflated.clip(c0, c1).is_some() { return true }
+    }
+    false
+}
+
+/// `BlockPos.betweenCornersInDirection`.
+priv fn corners_in_direction(mut out: Vec<(i32, i32, i32)>, ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32, dir: core.Vec3) {
+    let min = [std.num.min(ax, bx), std.num.min(ay, by), std.num.min(az, bz)]
+    let max = [std.num.max(ax, bx), std.num.max(ay, by), std.num.max(az, bz)]
+    let start = [if dir.x >= 0.0 { min[0] } else { max[0] }, if dir.y >= 0.0 { min[1] } else { max[1] }, if dir.z >= 0.0 { min[2] } else { max[2] }]
+    let order = axis_step_order(dir)
+    let idx: [u64; 3] = [axis_index(order[0]), axis_index(order[1]), axis_index(order[2])]
+    let sign: [i32; 3] = [if dir.get(order[0]) >= 0.0 { 1 } else { -1 }, if dir.get(order[1]) >= 0.0 { 1 } else { -1 }, if dir.get(order[2]) >= 0.0 { 1 } else { -1 }]
+    let lim: [i32; 3] = [max[idx[0]] - min[idx[0]], max[idx[1]] - min[idx[1]], max[idx[2]] - min[idx[2]]]
+    for i in 0..lim[0] + 1 {
+        for j in 0..lim[1] + 1 {
+            for k in 0..lim[2] + 1 {
+                let p = start
+                p[idx[0]] = p[idx[0]] + sign[0] * i
+                p[idx[1]] = p[idx[1]] + sign[1] * j
+                p[idx[2]] = p[idx[2]] + sign[2] * k
+                out.push((p[0], p[1], p[2]))
+            }
+        }
+    }
+}
+
+priv fn axis_index(a: core.Axis) -> u64 {
+    match a {
+        .X => 0,
+        .Y => 1,
+        .Z => 2,
+    }
+}
+
+priv fn frac(v: f64) -> f64 { v - lfloor(v).to_f64() }
+
+priv fn sign_of(v: f64) -> i32 { if v == 0.0 { 0 } else if v > 0.0 { 1 } else { -1 } }
+
+/// `BlockGetter.forEachBlockIntersectedBetween` as a visit list of (x, y, z, iteration).
+pub fn blocks_between(from: core.Vec3, to: core.Vec3, at_target: core.Aabb) -> Vec<(i32, i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32, i32)> = []
+    let travel = to.subtract(from)
+    let tiny = 0.00001f32.to_f64()
+    if travel.length_sqr() < tiny * tiny {
+        let x0 = floor(at_target.min_x)
+        let y0 = floor(at_target.min_y)
+        let z0 = floor(at_target.min_z)
+        let x1 = floor(at_target.max_x)
+        let y1 = floor(at_target.max_y)
+        let z1 = floor(at_target.max_z)
+        for z in z0..z1 + 1 {
+            for y in y0..y1 + 1 {
+                for x in x0..x1 + 1 {
+                    out.push((x, y, z, 0))
+                }
+            }
+        }
+        return out
+    }
+    let visited: Set<i64> = Set.new()
+    let start = at_target.offset_v(travel.scale(-1.0))
+    let first: Vec<(i32, i32, i32)> = []
+    corners_in_direction(mut first, floor(start.min_x), floor(start.min_y), floor(start.min_z), floor(start.max_x), floor(start.max_y), floor(start.max_z), travel)
+    for p in first {
+        out.push((p.0, p.1, p.2, 0))
+        let _ = visited.insert(pos_long(p.0, p.1, p.2))
+    }
+    let sx = at_target.xsize()
+    let sy = at_target.ysize()
+    let sz = at_target.zsize()
+    let corner = furthest_corner(travel)
+    let tc = at_target.center()
+    let to_corner = v3(tc.x + sx * 0.5 * corner.0.to_f64(), tc.y + sy * 0.5 * corner.1.to_f64(), tc.z + sz * 0.5 * corner.2.to_f64())
+    let from_corner = to_corner.subtract(travel)
+    let cx = floor(from_corner.x)
+    let cy = floor(from_corner.y)
+    let cz = floor(from_corner.z)
+    let gx = sign_of(travel.x)
+    let gy = sign_of(travel.y)
+    let gz = sign_of(travel.z)
+    let tdx = if gx == 0 { std.f64.MAX } else { gx.to_f64() / travel.x }
+    let tdy = if gy == 0 { std.f64.MAX } else { gy.to_f64() / travel.y }
+    let tdz = if gz == 0 { std.f64.MAX } else { gz.to_f64() / travel.z }
+    let tx = tdx * (if gx > 0 { 1.0 - frac(from_corner.x) } else { frac(from_corner.x) })
+    let ty = tdy * (if gy > 0 { 1.0 - frac(from_corner.y) } else { frac(from_corner.y) })
+    let tz = tdz * (if gz > 0 { 1.0 - frac(from_corner.z) } else { frac(from_corner.z) })
+    let iterations: i32 = 0
+    while tx <= 1.0 || ty <= 1.0 || tz <= 1.0 {
+        if tx < ty {
+            if tx < tz {
+                cx += gx
+                tx += tdx
+            } else {
+                cz += gz
+                tz += tdz
+            }
+        } else if ty < tz {
+            cy += gy
+            ty += tdy
+        } else {
+            cz += gz
+            tz += tdz
+        }
+        let hit = aabb(cx.to_f64(), cy.to_f64(), cz.to_f64(), (cx + 1).to_f64(), (cy + 1).to_f64(), (cz + 1).to_f64()).clip(from_corner, to_corner)
+        if hit is .Some(h) {
+            iterations += 1
+            let e5 = 0.00001f32.to_f64()
+            let hx = jclamp(h.x, cx.to_f64() + e5, cx.to_f64() + 1.0 - e5)
+            let hy = jclamp(h.y, cy.to_f64() + e5, cy.to_f64() + 1.0 - e5)
+            let hz = jclamp(h.z, cz.to_f64() + e5, cz.to_f64() + 1.0 - e5)
+            let ox = floor(hx - sx * corner.0.to_f64())
+            let oy = floor(hy - sy * corner.1.to_f64())
+            let oz = floor(hz - sz * corner.2.to_f64())
+            let ps: Vec<(i32, i32, i32)> = []
+            corners_in_direction(mut ps, cx, cy, cz, ox, oy, oz, travel)
+            for p in ps {
+                if visited.insert(pos_long(p.0, p.1, p.2)) { out.push((p.0, p.1, p.2, iterations)) }
+            }
+        }
+    }
+    let last: Vec<(i32, i32, i32)> = []
+    corners_in_direction(mut last, floor(at_target.min_x), floor(at_target.min_y), floor(at_target.min_z), floor(at_target.max_x), floor(at_target.max_y), floor(at_target.max_z), travel)
+    for p in last {
+        if visited.insert(pos_long(p.0, p.1, p.2)) { out.push((p.0, p.1, p.2, iterations + 1)) }
+    }
+    out
+}
+
+priv fn furthest_corner(d: core.Vec3) -> (i32, i32, i32) {
+    let xd = jabs(d.x)
+    let yd = jabs(d.y)
+    let zd = jabs(d.z)
+    let xs: i32 = if d.x >= 0.0 { 1 } else { -1 }
+    let ys: i32 = if d.y >= 0.0 { 1 } else { -1 }
+    let zs: i32 = if d.z >= 0.0 { 1 } else { -1 }
+    if xd <= yd && xd <= zd { return (-xs, -zs, ys) }
+    if yd <= zd { (zs, -ys, -xs) } else { (-ys, xs, -zs) }
+}
+/// `Entity.checkFallDamage` by type (block landing effects for living entities come later).
+pub fn check_fall_damage(mut e: Entity) {
+    if e.kind is .Boat(_) {
+        let st = boat_state_of(e)
+        st.last_yd = e.delta.y
+        e.kind = .Boat(st)
+        if e.vehicle.is_none() && e.on_ground { e.fall_distance = 0.0 }
+        return
+    }
+    if e.on_ground { e.fall_distance = 0.0 }
+}
+
+priv fn boat_state_of(e: Entity) -> BoatState {
+    match e.kind {
+        .Boat(s) => s.clone(),
+        _ => BoatState {},
+    }
+}

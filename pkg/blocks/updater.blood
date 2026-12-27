@@ -1,0 +1,236 @@
+/// Vanilla Level.setBlock, block removal, and the collecting neighbour updater.
+namespace blocks
+
+/// One queued neighbour or shape update (CollectingNeighborUpdater).
+@derive(Copy)
+priv enum Update {
+    Full { state: u32, x: i32, y: i32, z: i32, block: u32, moved: bool }
+    Multi { x: i32, y: i32, z: i32, block: u32, skip: u64, idx: u64 }
+    Shape { dir: u64, neighbor: u32, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32, flags: u32, limit: i32 }
+    Simple { x: i32, y: i32, z: i32, block: u32 }
+}
+
+pub fn Context.block_at(cx: Context, level: world.Level, x: i32, y: i32, z: i32) -> u32 {
+    get(level, x, y, z)
+}
+
+priv fn section_empty(level: world.Level, x: i32, y: i32, z: i32) -> bool {
+    let .Some(chunk) = level.chunks.get_view(world.chunk_key(x >> 4, z >> 4)) else { return true }
+    if !level.in_height(y) { return true }
+    chunk.sections[level.dimension.section_index(y)].non_air == 0
+}
+
+/// Level.setBlock(pos, state, flags, updateLimit). Answers whether the block was set.
+pub fn Context.set_block(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, state: u32, flags: u32, limit: i32) -> bool needs { Host } {
+    if !level.in_height(y) { return false }
+    if !level.has_chunk(x >> 4, z >> 4) && !level.ensure(x >> 4, z >> 4) { return false }
+    let old: u32 = get(level, x, y, z)
+    let was_empty: bool = section_empty(level, x, y, z)
+    if !level.set_block(x, y, z, state, flags) { return false }
+    // LevelChunk.setBlockState: light, removal effects, placement effects.
+    let is_empty: bool = section_empty(level, x, y, z)
+    let change: light.SectionChange = if was_empty == is_empty { .Same } else if is_empty { .BecameEmpty } else { .BecameNotEmpty }
+    cx.light.on_block_changed(level, x, y, z, old, state, change)
+    let old_block: u32 = block_of(old)
+    let new_block: u32 = block_of(state)
+    if old_block != new_block && cx.kind(old) is .MovingPiston { cx.moving_piston_removed(mut level, x, y, z, flags) }
+    let moved: bool = (flags & UPDATE_MOVE_BY_PISTON) != 0
+    let block_changed: bool = old_block != new_block
+    if (block_changed || cx.is_rail(state)) && ((flags & UPDATE_NEIGHBORS) != 0 || moved) {
+        cx.affect_neighbors_after_removal(mut level, old, x, y, z, moved)
+    }
+    if block_of(get(level, x, y, z)) != new_block { return false }
+    if (flags & UPDATE_SKIP_ON_PLACE) == 0 {
+        cx.on_place(mut level, state, x, y, z, old, moved)
+    }
+    // Level.setBlock after the chunk accepted the state.
+    if get(level, x, y, z) != state { return true }
+    if (flags & UPDATE_NEIGHBORS) != 0 {
+        cx.update_neighbors_at(mut level, x, y, z, old_block)
+        if cx.data.has(state, F_ANALOG_OUTPUT) { cx.update_neighbour_for_output_signal(mut level, x, y, z, new_block) }
+    }
+    if (flags & UPDATE_KNOWN_SHAPE) == 0 && limit > 0 {
+        let nf: u32 = flags & ~(UPDATE_NEIGHBORS | UPDATE_SUPPRESS_DROPS)
+        cx.update_indirect_neighbour_shapes(mut level, old, x, y, z, nf, limit - 1)
+        cx.update_neighbour_shapes(mut level, state, x, y, z, nf, limit - 1)
+        cx.update_indirect_neighbour_shapes(mut level, state, x, y, z, nf, limit - 1)
+    }
+    true
+}
+
+/// Level.setBlock with the default limit.
+pub fn Context.set(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, state: u32, flags: u32) -> bool needs { Host } {
+    cx.set_block(mut level, x, y, z, state, flags, UPDATE_LIMIT)
+}
+
+/// Level.removeBlock: the block becomes the legacy block of its fluid (air or a fluid).
+pub fn Context.remove_block(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, moved: bool) -> bool needs { Host } {
+    let fluid: u32 = cx.fluid_block(get(level, x, y, z))
+    cx.set_block(mut level, x, y, z, fluid, UPDATE_ALL | (if moved { UPDATE_MOVE_BY_PISTON } else { 0 }), UPDATE_LIMIT)
+}
+
+/// Level.destroyBlock. Drops go through the host.
+pub fn Context.destroy_block(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, drop: bool, limit: i32) -> bool needs { Host } {
+    let state: u32 = get(level, x, y, z)
+    if cx.data.is_air(state) { return false }
+    destroy_effects(mut level, x, y, z, state)
+    if drop { Host.drop_resources(mut level, x, y, z, state) }
+    let fluid: u32 = cx.fluid_block(state)
+    let destroyed: bool = cx.set_block(mut level, x, y, z, fluid, UPDATE_ALL, limit)
+    if destroyed { Host.block_destroyed(mut level, x, y, z, state) }
+    destroyed
+}
+
+/// FluidState.createLegacyBlock: the block of the state's fluid (air for none).
+pub fn Context.fluid_block(cx: Context, state: u32) -> u32 {
+    let f: FluidState = cx.data.fluid(state)
+    match f.kind {
+        .Empty => cx.ids.air,
+        .Water => liquid_state(cx.ids.water, f),
+        .Lava => liquid_state(cx.ids.lava, f),
+    }
+}
+
+/// The liquid block state for a fluid state (LiquidBlock level: 0 source, 8 - amount flowing,
+/// plus 8 when falling).
+priv fn liquid_state(liquid: u32, f: FluidState) -> u32 {
+    let level: u32 = if f.source { 0 } else { (8 - f.amount.to_u32()) }
+    vanilla.block.with_value(liquid, "level", "$level") ?? liquid
+}
+
+/// Block.updateOrDestroy.
+pub fn Context.update_or_destroy(mut cx: Context, mut level: world.Level, old: u32, new: u32, x: i32, y: i32, z: i32, flags: u32, limit: i32) needs { Host } {
+    if new == old { return }
+    if cx.data.is_air(new) {
+        let _ = cx.destroy_block(mut level, x, y, z, (flags & UPDATE_SUPPRESS_DROPS) == 0, limit)
+    } else {
+        let _ = cx.set_block(mut level, x, y, z, new, flags & ~UPDATE_SUPPRESS_DROPS, limit)
+    }
+}
+
+// The collecting neighbour updater.
+
+priv fn Context.add_and_run(mut cx: Context, mut level: world.Level, move u: Update) needs { Host } {
+    let running: bool = cx.count > 0
+    let too_many: bool = cx.max_chained >= 0 && cx.count >= cx.max_chained
+    cx.count += 1
+    if !too_many {
+        if running { cx.added.push(u) } else { cx.stack.push(u) }
+    }
+    if !running { cx.run_updates(mut level) }
+}
+
+priv fn Context.run_updates(mut cx: Context, mut level: world.Level) needs { Host } {
+    while !cx.stack.is_empty() || !cx.added.is_empty() {
+        while !cx.added.is_empty() {
+            let u: Update = cx.added.pop() catch { NotFound { .. } => break }
+            cx.stack.push(u)
+        }
+        loop {
+            let top: Update = cx.stack.pop() catch { NotFound { .. } => break }
+            let more: bool = cx.run_next(mut level, mut top)
+            if more { cx.stack.push(top) }
+            if !more || !cx.added.is_empty() { break }
+        }
+    }
+    cx.stack.clear()
+    cx.added.clear()
+    cx.count = 0
+}
+
+/// Runs the next step of an update. Answers whether the update has more steps.
+priv fn Context.run_next(mut cx: Context, mut level: world.Level, mut u: Update) -> bool needs { Host } {
+    match u {
+        .Full { state, x, y, z, block, moved } => {
+            cx.neighbor_changed(mut level, state, x, y, z, block, moved)
+            false
+        },
+        .Simple { x, y, z, block } => {
+            let state: u32 = get(level, x, y, z)
+            cx.neighbor_changed(mut level, state, x, y, z, block, false)
+            false
+        },
+        .Shape { dir, neighbor, x, y, z, nx, ny, nz, flags, limit } => {
+            let current: u32 = get(level, x, y, z)
+            if (flags & UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE) == 0 || block_of(current) != cx.ids.redstone_wire {
+                let new: u32 = cx.update_shape(mut level, current, x, y, z, dir, nx, ny, nz, neighbor)
+                cx.update_or_destroy(mut level, current, new, x, y, z, flags, limit)
+            }
+            false
+        },
+        .Multi { x, y, z, block, skip, idx } => {
+            let d: u64 = NEIGHBOR_ORDER[idx]
+            let nx: i32 = x + dx(d)
+            let ny: i32 = y + dy(d)
+            let nz: i32 = z + dz(d)
+            let state: u32 = get(level, nx, ny, nz)
+            cx.neighbor_changed(mut level, state, nx, ny, nz, block, false)
+            let next: u64 = if idx + 1 < 6 && NEIGHBOR_ORDER[idx + 1] == skip { idx + 2 } else { idx + 1 }
+            u = .Multi { x, y, z, block, skip, idx: next }
+            next < 6
+        },
+    }
+}
+
+/// Level.updateNeighborsAt: neighbour updates in west, east, down, up, north, south order.
+pub fn Context.update_neighbors_at(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, block: u32) needs { Host } {
+    cx.update_neighbors_except(mut level, x, y, z, block, NO_DIRECTION)
+}
+
+/// Level.updateNeighborsAtExceptFromFacing.
+pub fn Context.update_neighbors_except(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, block: u32, skip: u64) needs { Host } {
+    let first: u64 = if NEIGHBOR_ORDER[0] == skip { 1 } else { 0 }
+    cx.add_and_run(mut level, .Multi { x, y, z, block, skip, idx: first })
+}
+
+/// Level.neighborChanged(pos, block): the update reads the state when it runs.
+pub fn Context.neighbor_changed_at(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, block: u32) needs { Host } {
+    cx.add_and_run(mut level, .Simple { x, y, z, block })
+}
+
+/// Level.neighborChanged(state, pos, block, orientation, movedByPiston).
+pub fn Context.neighbor_changed_with(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, block: u32, moved: bool) needs { Host } {
+    cx.add_and_run(mut level, .Full { state, x, y, z, block, moved })
+}
+
+/// Level.neighborShapeChanged: the block at (x, y, z) learns that its neighbour in `dir`, at
+/// (nx, ny, nz), is now `neighbor`.
+pub fn Context.neighbor_shape_changed(mut cx: Context, mut level: world.Level, dir: u64, x: i32, y: i32, z: i32, nx: i32, ny: i32, nz: i32, neighbor: u32, flags: u32, limit: i32) needs { Host } {
+    cx.add_and_run(mut level, .Shape { dir, neighbor, x, y, z, nx, ny, nz, flags, limit })
+}
+
+/// BlockState.updateNeighbourShapes: each neighbour in shape order hears about this state.
+pub fn Context.update_neighbour_shapes(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, flags: u32, limit: i32) needs { Host } {
+    for d in SHAPE_ORDER {
+        cx.neighbor_shape_changed(mut level, opposite(d), x + dx(d), y + dy(d), z + dz(d), x, y, z, state, flags, limit)
+    }
+}
+
+/// Level.updateNeighbourForOutputSignal: comparators next to the block, or behind a
+/// conductor, hear about it.
+pub fn Context.update_neighbour_for_output_signal(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, block: u32) needs { Host } {
+    for d in HORIZONTAL {
+        let px: i32 = x + dx(d)
+        let pz: i32 = z + dz(d)
+        if !level.has_chunk(px >> 4, pz >> 4) { continue }
+        let state: u32 = get(level, px, y, pz)
+        if block_of(state) == cx.ids.comparator {
+            cx.neighbor_changed_with(mut level, state, px, y, pz, block, false)
+        } else if cx.data.has(state, F_REDSTONE_CONDUCTOR) {
+            let qx: i32 = px + dx(d)
+            let qz: i32 = pz + dz(d)
+            let behind: u32 = get(level, qx, y, qz)
+            if block_of(behind) == cx.ids.comparator {
+                cx.neighbor_changed_with(mut level, behind, qx, y, qz, block, false)
+            }
+        }
+    }
+}
+
+/// ServerLevel.updateNeighboursOnBlockSet.
+pub fn Context.update_neighbours_on_block_set(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, old: u32) needs { Host } {
+    let state: u32 = get(level, x, y, z)
+    if block_of(old) != block_of(state) { cx.affect_neighbors_after_removal(mut level, old, x, y, z, false) }
+    cx.update_neighbors_at(mut level, x, y, z, block_of(state))
+    if cx.data.has(state, F_ANALOG_OUTPUT) { cx.update_neighbour_for_output_signal(mut level, x, y, z, block_of(state)) }
+}

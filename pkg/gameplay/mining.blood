@@ -1,0 +1,369 @@
+// Breaking blocks: vanilla's ServerPlayerGameMode (destroy progress, instant mining, delayed
+// destroy), Player.getDestroySpeed and the Tool component.
+namespace gameplay
+
+/// The digging state of one player (ServerPlayerGameMode).
+pub struct DigState {
+    pub game_ticks: i32
+    pub destroying: bool
+    pub pos: (i32, i32, i32)
+    pub direction: u8
+    pub progress_start: i32
+    pub has_delayed: bool
+    pub delayed_pos: (i32, i32, i32)
+    pub delayed_start: i32
+    pub last_sent: i32
+}
+
+pub fn new_dig_state() -> DigState {
+    DigState { game_ticks: 0, destroying: false, pos: (0, 0, 0), direction: 0, progress_start: 0, has_delayed: false, delayed_pos: (0, 0, 0), delayed_start: 0, last_sent: -1 }
+}
+
+/// Whether a block holder set (a codec-form tag: "#tag", one id or a list) holds the block.
+pub fn block_in_set(set: nbt.Tag, block: u32) -> bool {
+    let reg = vanilla.Registry.BLOCK
+    if set.as_str() is .Some(text) {
+        if text.starts_with("#") {
+            let name = text[1..].clone()
+            let .Some(t) = vanilla.config.tag_index(reg, name) else { return false }
+            return vanilla.config.tag_entries(reg, t).contains(block)
+        }
+        return reg.entry_id(text.to_owned()) == .Some(block)
+    }
+    if set.as_list() is .Some(items) {
+        for x in items {
+            if x.as_str() is .Some(v) {
+                if reg.entry_id(v.to_owned()) == .Some(block) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// ItemStack.getDestroySpeed: the Tool component's first rule with a speed for the block, else
+/// its default mining speed; 1 without a tool.
+pub fn tool_speed(s: component.Schemas, st: component.Stack, state: u32) -> f32 {
+    let .Some(tool) = s.get(st, vanilla.id.data_component_type.TOOL) else { return 1.0 }
+    let .Some(c) = tool.as_compound() else { return 1.0 }
+    let block = vanilla.block.block_of(state) ?? 0
+    if c.get_list("rules") is .Some(rules) {
+        for r in rules {
+            let .Some(rc) = r.as_compound() else { continue }
+            let .Some(speed) = rc.get("speed") else { continue }
+            let .Some(blocks) = rc.get("blocks") else { continue }
+            if block_in_set(blocks.clone(), block) { return (speed.as_f64() ?? 1.0).to_f32() }
+        }
+    }
+    (if c.get("default_mining_speed") is .Some(d) { d.as_f64() ?? 1.0 } else { 1.0 }).to_f32()
+}
+
+/// Tool.isCorrectForDrops.
+pub fn tool_correct_for(s: component.Schemas, st: component.Stack, state: u32) -> bool {
+    let .Some(tool) = s.get(st, vanilla.id.data_component_type.TOOL) else { return false }
+    let .Some(c) = tool.as_compound() else { return false }
+    let block = vanilla.block.block_of(state) ?? 0
+    let .Some(rules) = c.get_list("rules") else { return false }
+    for r in rules {
+        let .Some(rc) = r.as_compound() else { continue }
+        let .Some(correct) = rc.get_i64("correct_for_drops") else { continue }
+        let .Some(blocks) = rc.get("blocks") else { continue }
+        if block_in_set(blocks.clone(), block) { return correct != 0 }
+    }
+    false
+}
+
+/// Player.hasCorrectToolForDrops.
+pub fn Game.has_correct_tool(g: Game, p: PlayerState, state: u32) -> bool {
+    !vanilla.block.flag(state, .RequiresCorrectTool) || tool_correct_for(g.items, p.inventory.selected_stack(), state)
+}
+
+pub fn enchantment_level(s: component.Schemas, st: component.Stack, name: str) -> i32 {
+    let .Some(t) = s.get(st, vanilla.id.data_component_type.ENCHANTMENTS) else { return 0 }
+    let .Some(c) = t.as_compound() else { return 0 }
+    (c.get_i64(name) ?? 0).to_i32()
+}
+
+/// Player.getDestroySpeed.
+pub fn Game.destroy_speed(g: Game, p: PlayerState, state: u32, mut level: world.Level) -> f32 {
+    let held = p.inventory.selected_stack()
+    let speed = tool_speed(g.items, held, state)
+    if speed > 1.0 { speed += p.attribute("minecraft:mining_efficiency").to_f32() }
+    let haste = p.effect_amplifier("minecraft:haste")
+    let conduit = p.effect_amplifier("minecraft:conduit_power")
+    if haste >= 0 || conduit >= 0 {
+        let amp = std.num.max(std.num.max(haste, conduit), 0)
+        speed *= 1.0 + (amp + 1).to_f32() * 0.2
+    }
+    let fatigue = p.effect_amplifier("minecraft:mining_fatigue")
+    if fatigue >= 0 {
+        let scale = std.f64.pow(0.3, (fatigue + 1).to_f64()).to_f32()
+        speed *= scale
+    }
+    speed *= p.attribute("minecraft:block_break_speed").to_f32()
+    if p.eye_in_water(mut level) { speed *= p.attribute("minecraft:submerged_mining_speed").to_f32() }
+    if !p.on_ground { speed /= 5.0 }
+    speed
+}
+
+/// BlockBehaviour.getDestroyProgress.
+pub fn Game.destroy_progress(g: Game, p: PlayerState, state: u32, mut level: world.Level) -> f32 {
+    let hardness = vanilla.block.hardness(state) ?? 0.0
+    if hardness == -1.0 { return 0.0 }
+    let modifier: f32 = if g.has_correct_tool(p, state) { 30.0 } else { 100.0 }
+    g.destroy_speed(p, state, mut level) / hardness / modifier
+}
+
+priv fn Game.destroy_stage(mut g: Game, mut level: world.Level, p: PlayerState, pos: (i32, i32, i32), stage: i32) {
+    let (x, y, z) = pos
+    level.emit(.BlockDestruction { breaker: p.id.to_i32(), x, y, z, stage: stage.to_u8(), except: 0 })
+}
+
+priv fn Game.increment_progress(mut g: Game, mut level: world.Level, mut p: PlayerState, state: u32, pos: (i32, i32, i32), ticks: i32) -> f32 {
+    let progress = g.destroy_progress(p, state, mut level) * (ticks + 1).to_f32()
+    let stage = (progress * 10.0).to_i32()
+    if stage != p.dig.last_sent {
+        g.destroy_stage(mut level, p, pos, stage)
+        p.dig.last_sent = stage
+    }
+    progress
+}
+
+/// ServerPlayerGameMode.tick.
+pub fn Game.tick_digging(mut g: Game, mut level: world.Level, mut p: PlayerState) {
+    p.dig.game_ticks += 1
+    if p.dig.has_delayed {
+        let (x, y, z) = p.dig.delayed_pos
+        let state = level.block_at(x, y, z)
+        if vanilla.block.flag(state, .Air) {
+            p.dig.has_delayed = false
+        } else {
+            let ticks = p.dig.game_ticks - p.dig.delayed_start
+            let progress = g.increment_progress(mut level, mut p, state, p.dig.delayed_pos, ticks)
+            if progress >= 1.0 {
+                p.dig.has_delayed = false
+                let _ = g.destroy_block(mut level, mut p, x, y, z)
+            }
+        }
+    } else if p.dig.destroying {
+        let (x, y, z) = p.dig.pos
+        let state = level.block_at(x, y, z)
+        if vanilla.block.flag(state, .Air) {
+            g.destroy_stage(mut level, p, p.dig.pos, -1)
+            p.dig.last_sent = -1
+            p.dig.destroying = false
+        } else {
+            let ticks = p.dig.game_ticks - p.dig.progress_start
+            let progress = g.increment_progress(mut level, mut p, state, p.dig.pos, ticks)
+            if progress >= 0.0 && progress <= 1.0 {
+                let event = if ticks % 4 == 0 { 2020 } else { 2019 }
+                level.emit(.Level { event, x, y, z, data: p.dig.direction.to_i32(), global: false, except: 0 })
+            }
+        }
+    }
+}
+
+/// A Player Action that digs: 0 start, 1 change direction, 2 abort, 3 stop.
+pub struct DigAction {
+    pub action: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub face: u8
+    pub sequence: i32
+}
+
+/// Player.isWithinBlockInteractionRange(pos, extra).
+pub fn PlayerState.within_block_range(p: PlayerState, x: i32, y: i32, z: i32, extra: f64) -> bool {
+    let range = p.attribute("minecraft:block_interaction_range") + extra
+    let ex = p.x
+    let ey = p.y + 1.62
+    let ez = p.z
+    let cx = std.num.clamp(ex, x.to_f64(), x.to_f64() + 1.0)
+    let cy = std.num.clamp(ey, y.to_f64(), y.to_f64() + 1.0)
+    let cz = std.num.clamp(ez, z.to_f64(), z.to_f64() + 1.0)
+    let dx = ex - cx
+    let dy = ey - cy
+    let dz = ez - cz
+    dx * dx + dy * dy + dz * dz < range * range
+}
+
+/// ServerPlayerGameMode.handleBlockBreakAction.
+pub fn Game.handle_dig(mut g: Game, mut level: world.Level, mut p: PlayerState, a: DigAction, max_y: i32) {
+    let pos = (a.x, a.y, a.z)
+    if !p.within_block_range(a.x, a.y, a.z, 1.0) {
+        if p.dig.destroying && a.action == 2 { g.abort_dig(mut level, mut p, pos) }
+        return
+    }
+    if a.y > max_y {
+        g.emit(.BlockUpdate { player: p.id, x: a.x, y: a.y, z: a.z, state: level.block_at(a.x, a.y, a.z) })
+        return
+    }
+    if a.action == 0 {
+        if p.game_mode == CREATIVE {
+            g.destroy_and_ack(mut level, mut p, a.x, a.y, a.z)
+            return
+        }
+        if p.block_action_restricted() {
+            g.emit(.BlockUpdate { player: p.id, x: a.x, y: a.y, z: a.z, state: level.block_at(a.x, a.y, a.z) })
+            return
+        }
+        p.dig.progress_start = p.dig.game_ticks
+        let state = level.block_at(a.x, a.y, a.z)
+        let air = vanilla.block.flag(state, .Air)
+        let progress: f32 = if air { 1.0 } else { g.destroy_progress(p, state, mut level) }
+        if !air && progress >= 1.0 {
+            g.destroy_and_ack(mut level, mut p, a.x, a.y, a.z)
+        } else {
+            if p.dig.destroying {
+                let (ox, oy, oz) = p.dig.pos
+                g.emit(.BlockUpdate { player: p.id, x: ox, y: oy, z: oz, state: level.block_at(ox, oy, oz) })
+            }
+            p.dig.destroying = true
+            p.dig.pos = pos
+            p.dig.direction = a.face
+            let stage = (progress * 10.0).to_i32()
+            g.destroy_stage(mut level, p, pos, stage)
+            p.dig.last_sent = stage
+        }
+    } else if a.action == 1 {
+        p.dig.direction = a.face
+    } else if a.action == 3 {
+        if pos == p.dig.pos {
+            let ticks = p.dig.game_ticks - p.dig.progress_start
+            let state = level.block_at(a.x, a.y, a.z)
+            if !vanilla.block.flag(state, .Air) {
+                let progress = g.destroy_progress(p, state, mut level) * (ticks + 1).to_f32()
+                if progress >= 0.7 {
+                    p.dig.destroying = false
+                    g.destroy_stage(mut level, p, pos, -1)
+                    g.destroy_and_ack(mut level, mut p, a.x, a.y, a.z)
+                    return
+                }
+                if !p.dig.has_delayed {
+                    p.dig.destroying = false
+                    p.dig.has_delayed = true
+                    p.dig.delayed_pos = pos
+                    p.dig.delayed_start = p.dig.progress_start
+                }
+            }
+        }
+    } else if a.action == 2 {
+        g.abort_dig(mut level, mut p, pos)
+    }
+}
+
+priv fn Game.abort_dig(mut g: Game, mut level: world.Level, mut p: PlayerState, pos: (i32, i32, i32)) {
+    p.dig.destroying = false
+    if p.dig.pos != pos { g.destroy_stage(mut level, p, p.dig.pos, -1) }
+    g.destroy_stage(mut level, p, pos, -1)
+}
+
+pub fn Game.destroy_and_ack(mut g: Game, mut level: world.Level, mut p: PlayerState, x: i32, y: i32, z: i32) {
+    if !g.destroy_block(mut level, mut p, x, y, z) {
+        g.emit(.BlockUpdate { player: p.id, x: x, y: y, z: z, state: level.block_at(x, y, z) })
+    }
+}
+
+/// Player.blockActionRestricted: adventure mode without can_break, and spectators.
+pub fn PlayerState.block_action_restricted(p: PlayerState) -> bool {
+    p.game_mode == SPECTATOR || p.game_mode == ADVENTURE
+}
+
+/// ServerPlayerGameMode.destroyBlock.
+pub fn Game.destroy_block(mut g: Game, mut level: world.Level, mut p: PlayerState, x: i32, y: i32, z: i32) -> bool {
+    let state = level.block_at(x, y, z)
+    let held = p.inventory.selected_stack()
+    if !g.can_destroy_with(p, held) { return false }
+    let block = vanilla.block.block_of(state) ?? 0
+    let name = vanilla.block.name(block) ?? ""
+    if is_game_master_block(name) && !(p.game_mode == CREATIVE && p.op_level >= 2) {
+        return false
+    }
+    if p.block_action_restricted() { return false }
+    let be = level.block_entity(x, y, z)
+    // Block.playerWillDestroy: the break particles and sound for the other players.
+    level.emit(.Level { event: 2001, x, y, z, data: state.to_i32(), global: false, except: p.id })
+    let replacement = fluid_leftover(state, level.air)
+    let changed = level.set_block(x, y, z, replacement, world.UPDATE_ALL)
+    if p.game_mode == CREATIVE { return true }
+    let can_harvest = g.has_correct_tool(p, state)
+    g.mine_block_with(mut p, state)
+    if changed && can_harvest {
+        g.player_destroy(mut level, mut p, x, y, z, state, be, held)
+    }
+    true
+}
+
+/// Item.canDestroyBlock: swords and other tools that cannot break blocks in creative mode.
+pub fn Game.can_destroy_with(g: Game, p: PlayerState, held: component.Stack) -> bool {
+    let .Some(tool) = g.items.get(held, vanilla.id.data_component_type.TOOL) else { return true }
+    let .Some(c) = tool.as_compound() else { return true }
+    let allowed = (c.get_i64("can_destroy_blocks_in_creative") ?? 1) != 0
+    allowed || p.game_mode != CREATIVE
+}
+
+priv fn is_game_master_block(name: str) -> bool {
+    name == "minecraft:command_block" || name == "minecraft:chain_command_block" || name == "minecraft:repeating_command_block"
+        || name == "minecraft:structure_block" || name == "minecraft:jigsaw" || name == "minecraft:test_block"
+        || name == "minecraft:test_instance_block"
+}
+
+/// Level.removeBlock: a waterlogged block leaves its fluid.
+pub fn fluid_leftover(state: u32, air: u32) -> u32 {
+    if vanilla.block.value(state, "waterlogged") == .Some("true") {
+        let water = vanilla.block.by_name("minecraft:water") ?? 0
+        return vanilla.block.default_state(water) ?? air
+    }
+    air
+}
+
+/// ItemStack.mineBlock: the tool loses damage_per_block durability.
+pub fn Game.mine_block_with(mut g: Game, mut p: PlayerState, state: u32) {
+    let held = p.inventory.selected_stack()
+    let .Some(tool) = g.items.get(held, vanilla.id.data_component_type.TOOL) else { return }
+    let per_block = if tool.as_compound() is .Some(c) { c.get_i64("damage_per_block") ?? 1 } else { 1 }
+    let hardness = vanilla.block.hardness(state) ?? 0.0
+    if hardness != 0.0 && per_block > 0 {
+        g.hurt_and_break(mut p, p.inventory.selected, per_block.to_i32())
+    }
+}
+
+/// ItemStack.hurtAndBreak on an inventory slot.
+pub fn Game.hurt_and_break(mut g: Game, mut p: PlayerState, slot: u64, amount: i32) {
+    let st = p.inventory.get(slot)
+    if !item.is_damageable(g.items, st) || p.has_infinite_materials() { return }
+    let n = g.process_durability_change(st, amount)
+    if n == 0 { return }
+    let damage = item.damage(g.items, st) + n
+    g.items.set(mut st, vanilla.id.data_component_type.DAMAGE, component.int_tag(damage))
+    if damage >= item.max_damage(g.items, st) {
+        st.count -= 1
+        if st.count <= 0 { st = component.Stack.empty() }
+    }
+    p.inventory.set(slot, st)
+}
+
+/// EnchantmentHelper.processDurabilityChange: unbreaking gives each point a chance to be
+/// ignored. The chance comes from the enchantment data (level / (level + 1) to ignore).
+pub fn Game.process_durability_change(mut g: Game, st: component.Stack, amount: i32) -> i32 {
+    let level = enchantment_level(g.items, st, "minecraft:unbreaking")
+    if level <= 0 { return amount }
+    let is_armor = equipment_slot_for(g.items, st).is_humanoid_armor()
+    let kept: i32 = 0
+    for _ in 0..amount {
+        let ignore = if is_armor {
+            g.random.next_float() < 0.6 && g.random.next_int_bound(level + 1) > 0
+        } else {
+            g.random.next_int_bound(level + 1) > 0
+        }
+        if !ignore { kept += 1 }
+    }
+    kept
+}
+
+/// Block.playerDestroy: exhaustion, statistics and the drops.
+pub fn Game.player_destroy(mut g: Game, mut level: world.Level, mut p: PlayerState, x: i32, y: i32, z: i32, state: u32, be: Option<world.BlockEntity>, tool: component.Stack) {
+    p.cause_food_exhaustion(0.005)
+    g.drop_block_loot(mut level, mut p, x, y, z, state, be, tool)
+}
+

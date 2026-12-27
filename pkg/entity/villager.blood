@@ -1,0 +1,414 @@
+// Villagers (vanilla AbstractVillager, Villager): the constructor and brain, the server AI step
+// after the brain, restocking and demand, levelling, gossip events, POI release, and the saved
+// fields.
+namespace entity
+
+/// The state of `AbstractVillager` and `Villager`.
+pub struct VillagerState {
+    pub food_level: i32 = 0
+    pub gossips: GossipContainer = GossipContainer {}
+    pub last_gossip_time: i64 = 0
+    pub last_gossip_decay: i64 = 0
+    pub xp: i32 = 0
+    pub last_restock: i64 = 0
+    pub restocks_today: i32 = 0
+    pub last_restock_check_day: i64 = 0
+    /// `None` until the first trade request makes them (`getOffers`).
+    pub offers: Option<Vec<MerchantOffer>> = .None
+    /// The 8 inventory slots in codec form (`ItemStack.CODEC`), empty slots left out.
+    pub inventory: Vec<nbt.Tag> = []
+    pub trading_player: Option<i32> = .None
+    pub last_traded_player: Option<core.Uuid> = .None
+    /// Set by behaviors that change the profession; the brain is rebuilt after its tick.
+    pub refresh_brain: bool = false
+}
+
+pub fn is_villager(e: Entity) -> bool { e.type_id == vanilla.id.entity_type.VILLAGER }
+
+priv fn villager_field(name: str) -> u8 { (vanilla.entity.data_id(vanilla.id.entity_type.VILLAGER, name) ?? 255).to_u8() }
+
+pub fn villager_data(e: Entity) -> VillagerData {
+    match e.data.get(villager_field("DATA_VILLAGER_DATA")) {
+        .VillagerData { kind, profession, level } => VillagerData { kind, profession, level },
+        _ => default_villager_data(),
+    }
+}
+
+/// `Villager.setVillagerData`: a new profession drops the offers.
+pub fn set_villager_data(mut e: Entity, d: VillagerData) {
+    let old = villager_data(e)
+    if old.profession != d.profession && e.villager.is_some() {
+        let s = take_villager(mut e)
+        s.offers = .None
+        put_villager(mut e, s)
+    }
+    e.data.set(villager_field("DATA_VILLAGER_DATA"), DataValue.VillagerData { kind: d.kind, profession: d.profession, level: d.level })
+}
+
+pub fn villager_data_finalized(e: Entity) -> bool { e.data.boolean(villager_field("DATA_VILLAGER_DATA_FINALIZED")) }
+
+pub fn set_villager_data_finalized(mut e: Entity, v: bool) { e.data.set(villager_field("DATA_VILLAGER_DATA_FINALIZED"), DataValue.Boolean(v)) }
+
+pub fn unhappy_counter(e: Entity) -> i32 { e.data.int(villager_field("DATA_UNHAPPY_COUNTER")) }
+
+pub fn set_unhappy_counter(mut e: Entity, v: i32) { e.data.set(villager_field("DATA_UNHAPPY_COUNTER"), DataValue.Int(v)) }
+
+/// `new Villager(type, level)`.
+pub fn EntityWorld.new_villager(mut w: EntityWorld) -> Entity {
+    let e = w.new_entity(vanilla.id.entity_type.VILLAGER)
+    e.define_living_data()
+    e.define_mob_data()
+    e.define_ageable_data()
+    e.data.define(villager_field("DATA_UNHAPPY_COUNTER"), DataValue.Int(0))
+    let d = default_villager_data()
+    e.data.define(villager_field("DATA_VILLAGER_DATA"), DataValue.VillagerData { kind: d.kind, profession: d.profession, level: d.level })
+    e.data.define(villager_field("DATA_VILLAGER_DATA_FINALIZED"), DataValue.Boolean(false))
+    e.kind = .Living
+    e.init_living()
+    e.villager = .Some(VillagerState {})
+    e.brain = .Some(w.villager_brain(mut e, nbt.Compound.new()))
+    e.mob.ageable = true
+    e.mob.active = true
+    nav_init(mut e)
+    e.set_malus(.FireInNeighbor, 16.0)
+    e.set_malus(.Fire, -1.0)
+    e.mob.nav.can_open_doors = true
+    e.mob.nav.can_float = true
+    e.mob.nav.required_path_length = 48.0
+    e.mob.can_pick_up_loot = true
+    e
+}
+
+/// `Villager.makeBrain` with `registerBrainGoals`: the activities for the profession and age,
+/// the saved memories, then the schedule.
+pub fn EntityWorld.villager_brain(mut w: EntityWorld, mut e: Entity, packed: nbt.Compound) -> Brain {
+    let sensors: Vec<SensorKind> = [.NearestLivingEntities, .NearestPlayers, .NearestBed, .HurtBy, .VillagerHostiles, .VillagerBabies, .SecondaryPoi, .GolemDetected]
+    // TODO: the NEAREST_ITEMS sensor (third in vanilla's list).
+    let b = e.make_brain(sensors, [])
+    let prof = villager_data(e).profession
+    if e.is_baby() {
+        b.add_activity(activity("play"), w.villager_play_package(0.5), [], [])
+    } else {
+        b.add_activity(activity("work"), w.villager_work_package(0.5), [(mem("job_site"), .ValuePresent)], [])
+    }
+    b.add_activity(activity("core"), w.villager_core_package(prof, 0.5), [], [])
+    b.add_activity(activity("meet"), w.villager_meet_package(0.5), [(mem("meeting_point"), .ValuePresent)], [])
+    b.add_activity(activity("rest"), w.villager_rest_package(0.5), [], [])
+    b.add_activity(activity("idle"), w.villager_idle_package(0.5), [], [])
+    // TODO: the panic, pre_raid, raid and hide packages.
+    b.memories.load(packed)
+    b.use_default_activity()
+    b.schedule = if e.is_baby() { "minecraft:gameplay/baby_villager_activity" } else { "minecraft:gameplay/villager_activity" }
+    b.update_from_schedule(w.game_time, w.env.day_time)
+    b
+}
+
+/// `Villager.refreshBrain`: stop every behavior, then a new brain from the saved memories.
+pub fn EntityWorld.refresh_villager_brain(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    w.brain_stop_all(mut lvl, mut e)
+    let packed = match e.brain {
+        .Some(b) => memories_tag(b.memories),
+        .None => nbt.Compound.new(),
+    }
+    e.brain = .Some(w.villager_brain(mut e, packed))
+}
+
+/// `Villager.customServerAiStep` (the brain tick and the trade event), before the Mob part.
+pub fn EntityWorld.villager_custom_server_ai_step(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    w.brain_tick(mut lvl, mut e)
+    let s = take_villager(mut e)
+    let refresh = s.refresh_brain
+    s.refresh_brain = false
+    let traded = std.mem.take(mut s.last_traded_player)
+    let no_offers = match s.offers {
+        .Some(o) => o.is_empty(),
+        .None => true,
+    }
+    if no_offers { s.trading_player = .None }
+    put_villager(mut e, s)
+    if refresh { w.refresh_villager_brain(mut lvl, mut e) }
+    if traded.is_some() {
+        // TODO: `ServerLevel.onReputationEvent(TRADE)` for the player with this UUID.
+        w.entity_event(e, 14)
+    }
+    // TODO: the raid splash event (one in 100 ticks inside an active raid) draws `nextInt(100)`.
+    let _ = e.random.next_int_bound(100)
+}
+
+/// Takes the villager state out of the entity; give it back with `put_villager`.
+pub fn take_villager(mut e: Entity) -> VillagerState { std.mem.take(mut e.villager) ?? VillagerState {} }
+
+pub fn put_villager(mut e: Entity, move s: VillagerState) { e.villager = .Some(s) }
+
+/// A copy of the villager state for reading.
+pub fn villager_state_view(e: Entity) -> VillagerState {
+    match e.villager {
+        .Some(s) => s.clone(),
+        .None => VillagerState {},
+    }
+}
+
+/// `Villager.tick` after `LivingEntity.tick`: the unhappy counter and the gossip decay.
+pub fn EntityWorld.villager_tick_extra(mut w: EntityWorld, mut e: Entity) {
+    let n = unhappy_counter(e)
+    if n > 0 { set_unhappy_counter(mut e, n - 1) }
+    let now = w.game_time
+    let s = take_villager(mut e)
+    if s.last_gossip_decay == 0 {
+        s.last_gossip_decay = now
+    } else if now >= s.last_gossip_decay + 24000 {
+        s.gossips.decay()
+        s.last_gossip_decay = now
+    }
+    put_villager(mut e, s)
+}
+
+/// `Villager.getPlayerReputation`.
+pub fn player_reputation(e: Entity, player: core.Uuid) -> i32 { villager_state_view(e).gossips.reputation(player) }
+
+/// `Villager.updateSpecialPrices` (reset, then the reputation and the Hero of the Village effect).
+pub fn update_special_prices(mut e: Entity, player: core.Uuid, hero_amplifier: Option<i32>) {
+    let rep = player_reputation(e, player)
+    let hero: f64 = match hero_amplifier {
+        .Some(a) => (0.3f32 + 0.0625f32 * a.to_f32()).to_f64(),
+        .None => 0.0,
+    }
+    let s = take_villager(mut e)
+    if std.mem.take(mut s.offers) is .Some(list) {
+        let offers = list
+        for i in 0..offers.len() {
+            offers[i].special_price_diff = 0
+            if rep != 0 { offers[i].special_price_diff += -loot.mth_floor((rep.to_f32() * offers[i].price_multiplier).to_f64()) }
+            if hero > 0.0 {
+                let reduction = loot.java_d2i((hero * offers[i].buy.count.to_f64()).floor())
+                offers[i].special_price_diff += -std.num.max(reduction, 1)
+            }
+        }
+        s.offers = .Some(offers)
+    }
+    put_villager(mut e, s)
+}
+
+/// `Villager.restock`.
+pub fn EntityWorld.villager_restock(mut w: EntityWorld, mut e: Entity) {
+    let now = w.game_time
+    let s = take_villager(mut e)
+    if std.mem.take(mut s.offers) is .Some(list) {
+        let offers = list
+        for i in 0..offers.len() { offers[i].update_demand() }
+        for i in 0..offers.len() { offers[i].uses = 0 }
+        s.offers = .Some(offers)
+    }
+    // TODO: update the special prices of the trading player.
+    s.last_restock = now
+    s.restocks_today += 1
+    put_villager(mut e, s)
+}
+
+priv fn needs_to_restock(s: VillagerState) -> bool {
+    let .Some(offers) = s.offers else { return false }
+    for o in offers {
+        if o.needs_restock() { return true }
+    }
+    false
+}
+
+/// `Villager.shouldRestock`; `current_day` is the period count of the overworld day timeline.
+pub fn EntityWorld.villager_should_restock(mut w: EntityWorld, mut e: Entity, current_day: i64) -> bool {
+    let now = w.game_time
+    let s = take_villager(mut e)
+    let new_day = now > s.last_restock + 12000 || s.last_restock_check_day > 0 && current_day > s.last_restock_check_day
+    s.last_restock_check_day = current_day
+    if new_day {
+        s.last_restock = now
+        // `resetNumberOfRestocks`: catch up the demand of the missed restocks.
+        let missed = 2 - s.restocks_today
+        if std.mem.take(mut s.offers) is .Some(list) {
+            let offers = list
+            if missed > 0 {
+                for i in 0..offers.len() { offers[i].uses = 0 }
+            }
+            for _ in 0..std.num.max(missed, 0) {
+                for i in 0..offers.len() { offers[i].update_demand() }
+            }
+            s.offers = .Some(offers)
+        }
+        s.restocks_today = 0
+    }
+    let allowed = s.restocks_today == 0 || s.restocks_today < 2 && now > s.last_restock + 2400
+    let result = allowed && needs_to_restock(s)
+    put_villager(mut e, s)
+    result
+}
+
+/// The loot context entity of a villager for its trade sets.
+pub fn villager_loot_info(e: Entity) -> loot.EntityInfo {
+    let info = loot.EntityInfo { kind: type_name(e.type_id), pos: loot.Pos3 { x: e.pos.x, y: e.pos.y, z: e.pos.z }, baby: e.is_baby() }
+    info.components.put_string("minecraft:villager/variant", villager_type_name(villager_data(e).kind))
+    info
+}
+
+/// `Villager.updateTrades`: adds the offers of the current level's trade set.
+pub fn EntityWorld.villager_update_trades(mut w: EntityWorld, mut e: Entity, sch: component.Schemas, mut seqs: loot.RandomSequences, world_seed: i64) {
+    let d = villager_data(e)
+    let .Some(set) = profession_trade_set(d.profession, d.level) else { return }
+    let info = villager_loot_info(e)
+    let s = take_villager(mut e)
+    let offers = std.mem.take(mut s.offers) ?? []
+    add_offers_from_trade_set(sch, mut offers, set, info, mut seqs, world_seed, mut w.random)
+    s.offers = .Some(offers)
+    put_villager(mut e, s)
+}
+
+/// `AbstractVillager.getOffers`: makes the offers on the first request.
+pub fn EntityWorld.villager_offers(mut w: EntityWorld, mut e: Entity, sch: component.Schemas, mut seqs: loot.RandomSequences, world_seed: i64) -> Vec<MerchantOffer> {
+    let none = match e.villager {
+        .Some(s) => s.offers.is_none(),
+        .None => true,
+    }
+    if none {
+        let s = take_villager(mut e)
+        s.offers = .Some([])
+        put_villager(mut e, s)
+        w.villager_update_trades(mut e, sch, mut seqs, world_seed)
+    }
+    match e.villager {
+        .Some(s) => s.offers.clone() ?? [],
+        .None => [],
+    }
+}
+
+/// `Villager.rewardTradeXp`: the XP orb value, or 0 when the offer gives no XP.
+pub fn EntityWorld.villager_reward_trade_xp(mut w: EntityWorld, mut e: Entity, offer: MerchantOffer, trader: core.Uuid, sch: component.Schemas, mut seqs: loot.RandomSequences, world_seed: i64) -> i32 {
+    let pop = 3 + e.random.next_int_bound(4)
+    let s = take_villager(mut e)
+    s.xp += offer.xp
+    s.last_traded_player = .Some(trader)
+    let xp = s.xp
+    put_villager(mut e, s)
+    let d = villager_data(e)
+    if villager_can_level_up(d.level) && xp >= villager_max_xp(d.level) {
+        set_villager_data(mut e, VillagerData { kind: d.kind, profession: d.profession, level: d.level + 1 })
+        w.villager_update_trades(mut e, sch, mut seqs, world_seed)
+        let _ = w.add_effect(mut e, EffectInstance { effect: vanilla.id.mob_effect.REGENERATION, duration: 200 })
+        pop += 5
+    }
+    if offer.reward_exp { pop } else { 0 }
+}
+
+/// `ReputationEventType` for `Villager.onReputationEventFrom`.
+@derive(Copy, Eq, Show)
+pub enum ReputationEvent { ZombieVillagerCured, Trade, VillagerHurt, VillagerKilled, GolemKilled }
+
+pub fn villager_on_reputation_event(mut e: Entity, kind: ReputationEvent, source: core.Uuid) {
+    let g = take_villager(mut e)
+    match kind {
+        .ZombieVillagerCured => {
+            g.gossips.add(source, .MajorPositive, 20)
+            g.gossips.add(source, .MinorPositive, 25)
+        },
+        .Trade => g.gossips.add(source, .Trading, 2),
+        .VillagerHurt => g.gossips.add(source, .MinorNegative, 25),
+        .VillagerKilled => g.gossips.add(source, .MajorNegative, 25),
+        .GolemKilled => {},
+    }
+    put_villager(mut e, g)
+}
+
+/// `Villager.gossip` with another villager (the golem spawn check is a TODO).
+pub fn villager_gossip(mut e: Entity, mut target: Entity, timestamp: i64) {
+    let mine = villager_state_view(e).last_gossip_time
+    let theirs = villager_state_view(target).last_gossip_time
+    if (timestamp < mine || timestamp >= mine + 1200) && (timestamp < theirs || timestamp >= theirs + 1200) {
+        let source = villager_state_view(target).gossips
+        let g = take_villager(mut e)
+        let _ = g.gossips.transfer_from(source, mut e.random, 10)
+        g.last_gossip_time = timestamp
+        put_villager(mut e, g)
+        let t = take_villager(mut target)
+        t.last_gossip_time = timestamp
+        put_villager(mut target, t)
+        // TODO: `spawnGolemIfNeeded(level, timestamp, 5)`.
+    }
+}
+
+/// `Villager.POI_MEMORIES` test for a memory and a POI type.
+pub fn villager_poi_matches(e: Entity, memory: u32, poi: u32) -> bool {
+    if memory == mem("home") { return poi == poi_type("home") }
+    if memory == mem("job_site") { return profession_holds_job_site(villager_data(e).profession, poi) }
+    if memory == mem("potential_job_site") { return is_acquirable_job_site(poi) }
+    if memory == mem("meeting_point") { return poi == poi_type("meeting") }
+    false
+}
+
+/// `Villager.releasePoi`.
+pub fn EntityWorld.villager_release_poi(mut w: EntityWorld, e: Entity, memory: u32) {
+    let .Some(b) = e.brain else { return }
+    let .Some(.Global(g)) = b.memories.get(memory) else { return }
+    let .Some(kind) = w.poi.type_at(g.pos) else { return }
+    if villager_poi_matches(e, memory, kind) { let _ = w.poi.release(g.pos) }
+}
+
+/// `Villager.releaseAllPois` (on death and conversion).
+pub fn EntityWorld.villager_release_all_pois(mut w: EntityWorld, e: Entity) {
+    w.villager_release_poi(e, mem("home"))
+    w.villager_release_poi(e, mem("job_site"))
+    w.villager_release_poi(e, mem("potential_job_site"))
+    w.villager_release_poi(e, mem("meeting_point"))
+}
+
+/// `Villager.addAdditionalSaveData` with `AbstractVillager` and the brain (`Brain`).
+pub fn save_villager(e: Entity, mut c: nbt.Compound) {
+    if e.brain is .Some(b) { c.put("Brain", nbt.Tag.compound(memories_tag(b.memories))) }
+    let s = villager_state_view(e)
+    if s.offers is .Some(o) { c.put("Offers", nbt.Tag.compound(merchant_offers_tag(o))) }
+    c.put("Inventory", if s.inventory.is_empty() { nbt.Tag.empty_list(.End) } else { nbt.Tag.list(s.inventory.clone()) })
+    c.put("VillagerData", villager_data_tag(villager_data(e)))
+    c.put_bool("VillagerDataFinalized", villager_data_finalized(e))
+    c.put_byte("FoodLevel", s.food_level.to_i8())
+    c.put("Gossips", gossips_tag(s.gossips))
+    c.put_int("Xp", s.xp)
+    c.put_long("LastRestock", s.last_restock)
+    c.put_long("LastGossipDecay", s.last_gossip_decay)
+    c.put_int("RestocksToday", s.restocks_today)
+}
+
+/// `Villager.readAdditionalSaveData`; the brain is rebuilt from the saved memories.
+pub fn EntityWorld.load_villager(mut w: EntityWorld, mut e: Entity, c: nbt.Compound) {
+    let s = take_villager(mut e)
+    s.offers = match c.get_compound("Offers") {
+        .Some(o) => .Some(merchant_offers_of(o)),
+        .None => .None,
+    }
+    s.inventory = []
+    if c.get_list("Inventory") is .Some(items) {
+        for t in items {
+            if s.inventory.len() < 8 { s.inventory.push(t.clone()) }
+        }
+    }
+    s.food_level = (c.get_i64("FoodLevel") ?? 0).to_i8().to_i32()
+    s.gossips = match c.get("Gossips") {
+        .Some(t) => gossips_of(t.to_owned()),
+        .None => GossipContainer {},
+    }
+    s.xp = (c.get_i64("Xp") ?? 0).to_i32()
+    s.last_restock = c.get_i64("LastRestock") ?? 0
+    s.last_gossip_decay = c.get_i64("LastGossipDecay") ?? 0
+    s.restocks_today = (c.get_i64("RestocksToday") ?? 0).to_i32()
+    put_villager(mut e, s)
+    let data: Option<VillagerData> = match c.get("VillagerData") {
+        .Some(t) => villager_data_of(t.to_owned()),
+        .None => .None,
+    }
+    if (c.get_i64("VillagerDataFinalized") ?? 0) != 0 || data.is_some() {
+        set_villager_data_finalized(mut e, true)
+        let d = data ?? default_villager_data()
+        e.data.set(villager_field("DATA_VILLAGER_DATA"), DataValue.VillagerData { kind: d.kind, profession: d.profession, level: d.level })
+    }
+    // `LivingEntity.readAdditionalSaveData` makes the brain from `Brain`, then `refreshBrain`.
+    let packed = match c.get_compound("Brain") {
+        .Some(b) => b.to_owned(),
+        .None => nbt.Compound.new(),
+    }
+    e.brain = .Some(w.villager_brain(mut e, packed))
+}

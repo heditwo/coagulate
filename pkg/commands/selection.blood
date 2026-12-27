@@ -1,0 +1,453 @@
+// Resolving selectors and coordinates against the world, as EntitySelector and Coordinates do.
+namespace commands
+
+/// The holder name of an entity in the scoreboard: a player's name, else the UUID text.
+pub fn holder_name(info: EntityInfo) -> str {
+    if info.player { info.name.clone() } else { info.uuid.text() }
+}
+
+priv fn aabb_intersects(a: Aabb, b: Aabb) -> bool {
+    a.min_x < b.max_x && a.max_x > b.min_x && a.min_y < b.max_y && a.max_y > b.min_y && a.min_z < b.max_z && a.max_z > b.min_z
+}
+
+priv fn dist_sqr(info: EntityInfo, p: Vec3) -> f64 {
+    let dx = info.pos.x - p.x
+    let dy = info.pos.y - p.y
+    let dz = info.pos.z - p.z
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn rotation_ok(min: f32, max: f32, value: f32) -> bool {
+    let r = wrap_degrees_f(value)
+    if min > max { r >= min || r <= max } else { r >= min && r <= max }
+}
+
+pub fn test_pred<H: Host>(h: H, st: State, p: Pred, e: u64, info: EntityInfo) -> bool {
+    match p {
+        .Alive => info.alive,
+        .Name { name, inverted } => (info.name == name) != inverted,
+        .Gamemode { mode, inverted } => info.player && ((info.gamemode == mode) != inverted),
+        .Team { name, inverted } => {
+            let current: str = match st.team_of(holder_name(info)) {
+                .Some(t) => t.name.clone(),
+                .None => "",
+            }
+            (current == name) != inverted
+        },
+        .Type { id, inverted } => (info.kind == id) != inverted,
+        .TypeTag { tag, inverted } => {
+            let is_in = match vanilla.config.tag_index(vanilla.Registry.ENTITY_TYPE, tag) {
+                .Some(t) => match vanilla.Registry.ENTITY_TYPE.entry_id(info.kind) {
+                    .Some(k) => vanilla.config.tag_entries(vanilla.Registry.ENTITY_TYPE, t).contains(k),
+                    .None => false,
+                },
+                .None => false,
+            }
+            is_in != inverted
+        },
+        .Tag { tag, inverted } => {
+            if tag.is_empty() { info.tags.is_empty() != inverted } else { info.tags.contains(tag) != inverted }
+        },
+        .Nbt { tag, inverted } => {
+            let data = h.entity_nbt(e)
+            nbt_matches(nbt.Tag.compound(tag.clone()), nbt.Tag.compound(data), true) != inverted
+        },
+        .Scores(expected) => {
+            let name = holder_name(info)
+            for (objective, range) in expected {
+                if st.objective(objective).is_none() { return false }
+                let .Some(v) = st.score(name, objective) else { return false }
+                if !range.matches(v) { return false }
+            }
+            true
+        },
+        .Advancements(_) => false,
+        .Predicate { .. } => false,
+        .XRotation { min, max } => rotation_ok(min, max, info.x_rot),
+        .YRotation { min, max } => rotation_ok(min, max, info.y_rot),
+        .Level(range) => info.player && range.matches(info.xp_level),
+    }
+}
+
+/// NbtUtils.compareNbt: every field of `want` is in `have`; with `partial` lists, every item of
+/// `want` matches some item of `have`.
+pub fn nbt_matches(want: nbt.Tag, have: nbt.Tag, partial: bool) -> bool {
+    match (want, have) {
+        (.Compound { value: w }, .Compound { value: hv }) => {
+            for en in w.entries() {
+                let .Some(other) = hv.get(en.key) else { return false }
+                if !nbt_matches(en.value, other, partial) { return false }
+            }
+            true
+        },
+        (.List { items: w, .. }, .List { items: hv, .. }) => {
+            if !partial { return want == have }
+            if w.is_empty() { return hv.is_empty() }
+            for a in w {
+                let found = loop (k: u64 = 0) {
+                    if k >= hv.len() { break false }
+                    if nbt_matches(a, hv[k], partial) { break true }
+                    continue(k + 1)
+                }
+                if !found { return false }
+            }
+            true
+        },
+        _ => want == have,
+    }
+}
+
+priv fn selector_pos(sel: Selector, src: Source) -> Vec3 {
+    Vec3 { x: sel.x ?? src.pos.x, y: sel.y ?? src.pos.y, z: sel.z ?? src.pos.z }
+}
+
+priv fn abs_aabb(sel: Selector, p: Vec3) -> Option<Aabb> {
+    let .Some(a) = sel.aabb else { return .None }
+    .Some(Aabb { min_x: a.min_x + p.x, min_y: a.min_y + p.y, min_z: a.min_z + p.z, max_x: a.max_x + p.x, max_y: a.max_y + p.y, max_z: a.max_z + p.z })
+}
+
+priv fn matches_all<H: Host>(h: H, st: State, sel: Selector, e: u64, info: EntityInfo, p: Vec3, aabb: Option<Aabb>) -> bool {
+    for pr in sel.preds {
+        if !test_pred(h, st, pr, e, info) { return false }
+    }
+    if aabb is .Some(a) {
+        if !aabb_intersects(a, info.bbox) { return false }
+    }
+    if sel.range is .Some(r) {
+        if !r.matches_sqr(dist_sqr(info, p)) { return false }
+    }
+    true
+}
+
+priv fn check_permission(sel: Selector, src: Source) -> Result<(), Fail> {
+    if sel.uses_selector && !src.env().allows_selectors() {
+        return .Err(fail_tr("argument.entity.selector.not_allowed", []))
+    }
+    .Ok(())
+}
+
+priv fn sort_and_limit<H: Host>(h: H, mut st: State, sel: Selector, p: Vec3, move found: Vec<u64>) -> Vec<u64> {
+    let list = found
+    if list.len() > 1 {
+        match sel.order {
+            .Nearest | .Furthest => {
+                let keyed: Vec<(f64, u64)> = []
+                for e in list {
+                    let d = match h.entity(e) {
+                        .Some(info) => dist_sqr(info, p),
+                        .None => 0.0,
+                    }
+                    keyed.push((d, e))
+                }
+                let far = sel.order == .Furthest
+                keyed.sort_by { a, b => if far { cmp_f64(b.0, a.0) } else { cmp_f64(a.0, b.0) } }
+                list = []
+                for k in keyed { list.push(k.1) }
+            },
+            .Random => shuffle(mut st, mut list),
+            .Arbitrary => {},
+        }
+    }
+    let limit = std.num.max(sel.max_results, 0).to_u64()
+    if list.len() > limit {
+        list.truncate(limit)
+    }
+    list
+}
+
+@overflow(wrap)
+priv fn shuffle(mut st: State, mut list: Vec<u64>) {
+    let n = list.len()
+    if n < 2 { return }
+    let i = n - 1
+    while i > 0 {
+        st.rng = st.rng * 6364136223846793005 + 1442695040888963407
+        let j = (st.rng >> 33) % (i + 1)
+        let t = list[i]
+        list[i] = list[j]
+        list[j] = t
+        i -= 1
+    }
+}
+
+priv fn result_limit(sel: Selector) -> u64 {
+    if sel.order == .Arbitrary { std.num.max(sel.max_results, 0).to_u64() } else { std.u64.MAX }
+}
+
+pub fn find_players<H: Host>(h: H, mut st: State, sel: Selector, src: Source) -> Result<Vec<u64>, Fail> {
+    check_permission(sel, src)?
+    if sel.player_name is .Some(name) {
+        return .Ok(match h.player_by_name(name) { .Some(p) => [p], .None => [] })
+    }
+    if sel.uuid is .Some(u) {
+        return .Ok(match h.player_by_uuid(u) { .Some(p) => [p], .None => [] })
+    }
+    let p = selector_pos(sel, src)
+    let aabb = abs_aabb(sel, p)
+    if sel.current_entity {
+        let .Some(e) = src.entity else { return .Ok([]) }
+        let .Some(info) = h.entity(e) else { return .Ok([]) }
+        if info.player && matches_all(h, st, sel, e, info, p, aabb) { return .Ok([e]) }
+        return .Ok([])
+    }
+    let limit = result_limit(sel)
+    let found: Vec<u64> = []
+    for pl in h.players() {
+        let .Some(info) = h.entity(pl) else { continue }
+        if sel.world_limited && info.dimension != src.dimension { continue }
+        if matches_all(h, st, sel, pl, info, p, aabb) {
+            found.push(pl)
+            if found.len() >= limit { break }
+        }
+    }
+    .Ok(sort_and_limit(h, mut st, sel, p, found))
+}
+
+pub fn find_entities<H: Host>(h: H, mut st: State, sel: Selector, src: Source) -> Result<Vec<u64>, Fail> {
+    check_permission(sel, src)?
+    if !sel.includes_entities {
+        return find_players(h, mut st, sel, src)
+    }
+    if sel.player_name is .Some(name) {
+        return .Ok(match h.player_by_name(name) { .Some(p) => [p], .None => [] })
+    }
+    if sel.uuid is .Some(u) {
+        return .Ok(match h.entity_by_uuid(u) { .Some(e) => [e], .None => [] })
+    }
+    let p = selector_pos(sel, src)
+    let aabb = abs_aabb(sel, p)
+    if sel.current_entity {
+        let .Some(e) = src.entity else { return .Ok([]) }
+        let .Some(info) = h.entity(e) else { return .Ok([]) }
+        if matches_all(h, st, sel, e, info, p, aabb) { return .Ok([e]) }
+        return .Ok([])
+    }
+    let limit = result_limit(sel)
+    let found: Vec<u64> = []
+    let dims: Vec<str> = if sel.world_limited { [src.dimension.clone()] } else { h.dimensions() }
+    for d in dims {
+        if found.len() >= limit { break }
+        for e in h.entities_in(d) {
+            let .Some(info) = h.entity(e) else { continue }
+            if sel.type_limit is .Some(t) {
+                if info.kind != t { continue }
+            }
+            if matches_all(h, st, sel, e, info, p, aabb) {
+                found.push(e)
+                if found.len() >= limit { break }
+            }
+        }
+    }
+    .Ok(sort_and_limit(h, mut st, sel, p, found))
+}
+
+pub fn find_single_entity<H: Host>(h: H, mut st: State, sel: Selector, src: Source) -> Result<u64, Fail> {
+    let list = find_entities(h, mut st, sel, src)?
+    if list.is_empty() { return .Err(fail_tr("argument.entity.notfound.entity", [])) }
+    if list.len() > 1 { return .Err(fail_tr("argument.entity.toomany", [])) }
+    .Ok(list[0])
+}
+
+pub fn find_single_player<H: Host>(h: H, mut st: State, sel: Selector, src: Source) -> Result<u64, Fail> {
+    let list = find_players(h, mut st, sel, src)?
+    if list.len() != 1 { return .Err(fail_tr("argument.entity.notfound.player", [])) }
+    .Ok(list[0])
+}
+
+// ---- Context getters ----
+
+priv fn selector_arg(ctx: Context, name: str) -> Selector {
+    if ctx.arg(name) is .Some(v) {
+        if v is .Entity(s) { return s.clone() }
+    }
+    Selector {}
+}
+
+/// EntityArgument.getEntities: at least one entity.
+pub fn arg_entities<H: Host>(h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<Vec<u64>, Fail> {
+    let list = find_entities(h, mut st, selector_arg(ctx, name), src)?
+    if list.is_empty() { return .Err(fail_tr("argument.entity.notfound.entity", [])) }
+    .Ok(list)
+}
+
+pub fn arg_optional_entities<H: Host>(h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<Vec<u64>, Fail> {
+    find_entities(h, mut st, selector_arg(ctx, name), src)
+}
+
+pub fn arg_entity<H: Host>(h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<u64, Fail> {
+    find_single_entity(h, mut st, selector_arg(ctx, name), src)
+}
+
+pub fn arg_players<H: Host>(h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<Vec<u64>, Fail> {
+    let list = find_players(h, mut st, selector_arg(ctx, name), src)?
+    if list.is_empty() { return .Err(fail_tr("argument.entity.notfound.player", [])) }
+    .Ok(list)
+}
+
+pub fn arg_player<H: Host>(h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<u64, Fail> {
+    find_single_player(h, mut st, selector_arg(ctx, name), src)
+}
+
+pub fn arg_int(ctx: Context, name: str) -> i32 {
+    if ctx.arg(name) is .Some(v) {
+        match v {
+            .Int(i) => return i,
+            .Time(t) => return t,
+            _ => {},
+        }
+    }
+    0
+}
+
+pub fn arg_float(ctx: Context, name: str) -> f32 {
+    if ctx.arg(name) is .Some(v) {
+        if v is .Float(f) { return f }
+    }
+    0.0
+}
+
+pub fn arg_double(ctx: Context, name: str) -> f64 {
+    if ctx.arg(name) is .Some(v) {
+        if v is .Double(d) { return d }
+    }
+    0.0
+}
+
+pub fn arg_bool(ctx: Context, name: str) -> bool {
+    if ctx.arg(name) is .Some(v) {
+        if v is .Bool(b) { return b }
+    }
+    false
+}
+
+pub fn arg_str(ctx: Context, name: str) -> str {
+    if ctx.arg(name) is .Some(v) {
+        match v {
+            .Str(s) => return s.clone(),
+            .Id(s) => return s.clone(),
+            .Raw(s) => return s.clone(),
+            .IdOrTag { id, .. } => return id.clone(),
+            _ => {},
+        }
+    }
+    ""
+}
+
+// ---- Coordinates ----
+
+/// EntityAnchorArgument.Anchor.apply(source).
+pub fn anchor_pos<H: Host>(h: H, src: Source) -> Vec3 {
+    if src.eyes {
+        if src.entity is .Some(e) {
+            if h.entity(e) is .Some(info) {
+                return Vec3 { x: src.pos.x, y: src.pos.y + info.eye_height, z: src.pos.z }
+            }
+        }
+    }
+    src.pos
+}
+
+priv fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x }
+}
+
+pub fn Coords.position<H: Host>(c: Coords, h: H, src: Source) -> Vec3 {
+    match c {
+        .World { x, y, z } => Vec3 {
+            x: if x.relative { x.value + src.pos.x } else { x.value },
+            y: if y.relative { y.value + src.pos.y } else { y.value },
+            z: if z.relative { z.value + src.pos.z } else { z.value },
+        },
+        .Local { left, up, forwards } => {
+            let base = anchor_pos(h, src)
+            let rad = 0.017453292519943295f32
+            let y_cos = mth_cos(((src.y_rot + 90.0) * rad).to_f64())
+            let y_sin = mth_sin(((src.y_rot + 90.0) * rad).to_f64())
+            let x_cos = mth_cos((-src.x_rot * rad).to_f64())
+            let x_sin = mth_sin((-src.x_rot * rad).to_f64())
+            let x_cos_up = mth_cos(((-src.x_rot + 90.0) * rad).to_f64())
+            let x_sin_up = mth_sin(((-src.x_rot + 90.0) * rad).to_f64())
+            let fw = Vec3 { x: (y_cos * x_cos).to_f64(), y: x_sin.to_f64(), z: (y_sin * x_cos).to_f64() }
+            let upv = Vec3 { x: (y_cos * x_cos_up).to_f64(), y: x_sin_up.to_f64(), z: (y_sin * x_cos_up).to_f64() }
+            let c3 = cross(fw, upv)
+            let lf = Vec3 { x: -c3.x, y: -c3.y, z: -c3.z }
+            Vec3 {
+                x: base.x + (fw.x * forwards + upv.x * up + lf.x * left),
+                y: base.y + (fw.y * forwards + upv.y * up + lf.y * left),
+                z: base.z + (fw.z * forwards + upv.z * up + lf.z * left),
+            }
+        },
+    }
+}
+
+/// Local coordinates in two dimensions (LocalCoordinates.XZ).
+pub fn Coords.position_xz<H: Host>(c: Coords, h: H, src: Source) -> Vec3 {
+    match c {
+        .Local { left, forwards, .. } => {
+            let base = anchor_pos(h, src)
+            let rad = 0.017453292519943295f32
+            let y_cos = mth_cos(((src.y_rot + 90.0) * rad).to_f64()).to_f64()
+            let y_sin = mth_sin(((src.y_rot + 90.0) * rad).to_f64()).to_f64()
+            let fw = Vec3 { x: y_cos, y: 0.0, z: y_sin }
+            let c3 = cross(fw, Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+            Vec3 { x: base.x + (fw.x * forwards - c3.x * left), y: base.y, z: base.z + (fw.z * forwards - c3.z * left) }
+        },
+        _ => c.position(h, src),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BlockPos {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+pub fn Coords.block_pos<H: Host>(c: Coords, h: H, src: Source) -> BlockPos {
+    let p = c.position(h, src)
+    BlockPos { x: mth_floor(p.x), y: mth_floor(p.y), z: mth_floor(p.z) }
+}
+
+/// The rotation of a rotation argument (WorldCoordinates.getRotation): (x_rot, y_rot).
+pub fn Coords.rotation(c: Coords, src: Source) -> (f32, f32) {
+    match c {
+        .World { x, y, .. } => (
+            (if x.relative { x.value + src.x_rot.to_f64() } else { x.value }).to_f32(),
+            (if y.relative { y.value + src.y_rot.to_f64() } else { y.value }).to_f32(),
+        ),
+        .Local { .. } => (0.0, 0.0),
+    }
+}
+
+pub fn arg_coords(ctx: Context, name: str) -> Coords {
+    if ctx.arg(name) is .Some(v) {
+        if v is .Coords(c) { return c }
+    }
+    Coords.World { x: WorldCoord { relative: true, value: 0.0 }, y: WorldCoord { relative: true, value: 0.0 }, z: WorldCoord { relative: true, value: 0.0 } }
+}
+
+pub fn arg_block_pos<H: Host>(h: H, ctx: Context, src: Source, name: str) -> BlockPos {
+    arg_coords(ctx, name).block_pos(h, src)
+}
+
+/// BlockPosArgument.getLoadedBlockPos: loaded, then inside the world height.
+pub fn arg_loaded_pos<H: Host>(h: H, ctx: Context, src: Source, name: str) -> Result<BlockPos, Fail> {
+    let p = arg_block_pos(h, ctx, src, name)
+    check_loaded(h, src.dimension, p)?
+    .Ok(p)
+}
+
+pub fn in_world_bounds<H: Host>(h: H, dimension: str, p: BlockPos) -> bool {
+    let (min_y, height) = h.build_limits(dimension)
+    p.y >= min_y && p.y < min_y + height && p.x >= -30000000 && p.z >= -30000000 && p.x < 30000000 && p.z < 30000000
+}
+
+pub fn check_loaded<H: Host>(h: H, dimension: str, p: BlockPos) -> Result<(), Fail> {
+    if !h.is_loaded(dimension, p.x, p.z) { return .Err(fail_tr("argument.pos.unloaded", [])) }
+    if !in_world_bounds(h, dimension, p) { return .Err(fail_tr("argument.pos.outofworld", [])) }
+    .Ok(())
+}

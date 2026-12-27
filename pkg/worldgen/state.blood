@@ -1,0 +1,685 @@
+/// `RandomState` and `DensityFunctionCompiler`: seeds the noises, rewrites density functions the way
+/// vanilla does (inline references, share caches, slice uniform axes) and compiles them.
+namespace worldgen
+
+/// `VerticalAnchor.Context`.
+@derive(Copy, Eq, Show)
+pub struct Anchors {
+    pub min_y: i32
+    pub height: i32
+    pub sea_level: i32
+}
+
+pub fn Anchors.resolve(a: Anchors, kind: i32, value: i32) -> i32 {
+    if kind == ANCHOR_ABOVE_BOTTOM { return a.min_y + value }
+    if kind == ANCHOR_BELOW_TOP { return a.min_y + a.height - 1 - value }
+    if kind == ANCHOR_SEA_LEVEL { return a.sea_level + value }
+    value
+}
+
+pub struct RandomState {
+    pub seed: i64
+    pub legacy: bool
+    pub random: Positional
+    pub anchors: Anchors
+    pub graph: DfGraph
+    pub samplers: Samplers
+    priv noise_instances: Map<str, u32>
+    priv compiled: Map<u32, u32>
+    priv top: Map<u32, u32>
+    priv inline_memo: Map<u32, u32>
+    priv slice_memo: Map<str, u32>
+    priv prepared: Map<u32, u32>
+    priv next_cache_id: i32
+}
+
+pub fn RandomState.new(move graph: DfGraph, seed: i64, legacy: bool, anchors: Anchors) -> RandomState {
+    let base = Random.for_algorithm(legacy, seed)
+    RandomState {
+        seed, legacy, random: base.fork_positional(), anchors, graph, samplers: Samplers.new(),
+        noise_instances: Map.new(), compiled: Map.new(), top: Map.new(), inline_memo: Map.new(), slice_memo: Map.new(),
+        prepared: Map.new(), next_cache_id: 0,
+    }
+}
+
+/// `RandomState.getOrCreateNoise` and the nether exceptions of `createNoiseSampler`.
+pub fn RandomState.noise(mut rs: RandomState, noise_ref: u32) -> u32 {
+    let key = rs.graph.noises[noise_ref.to_u64()].key.clone()
+    if rs.noise_instances.lookup(key) is .Some(i) { return i }
+    let stack = if key == "minecraft:nether/temperature" {
+        let r = Random.legacy(rs.seed)
+        rs.graph.noises[noise_ref.to_u64()].noise.create_legacy_nether(mut r)
+    } else if key == "minecraft:nether/vegetation" {
+        let r = Random.legacy(rs.seed + 1)
+        rs.graph.noises[noise_ref.to_u64()].noise.create_legacy_nether(mut r)
+    } else {
+        let r = rs.random.from_hash_of(key)
+        rs.graph.noises[noise_ref.to_u64()].noise.create(mut r)
+    }
+    let i = rs.samplers.noises.len().to_u32()
+    rs.samplers.noises.push(stack)
+    rs.noise_instances.insert(key, i)
+    i
+}
+
+/// `RandomState.getOrCreateRandomFactory`.
+pub fn RandomState.random_factory(rs: RandomState, name: str) -> Positional {
+    let r = rs.random.from_hash_of(full_id(name))
+    r.fork_positional()
+}
+
+/// `DensityFunctionCompiler.getSampler`.
+pub fn RandomState.sampler(mut rs: RandomState, f: u32) -> u32 {
+    if rs.top.lookup(f) is .Some(s) { return s }
+    let optimized = rs.optimize(f)
+    let s = rs.compile(optimized)
+    rs.top.insert(f, s)
+    s
+}
+
+pub fn RandomState.sampler_by_name(mut rs: RandomState, name: str) -> Option<u32> {
+    let .Some(f) = rs.graph.functions.lookup(full_id(name)) else { return .None }
+    .Some(rs.sampler(f))
+}
+
+priv fn RandomState.optimize(mut rs: RandomState, f: u32) -> u32 {
+    let inlined = rs.inline_cache(f)
+    rs.slice_uniform(7, inlined)
+}
+
+priv fn RandomState.inline_cache(mut rs: RandomState, f0: u32) -> u32 {
+    if rs.inline_memo.lookup(f0) is .Some(r) { return r }
+    let f = f0
+    if rs.graph.nodes[f.to_u64()].kind == .Ref {
+        f = rs.graph.functions.lookup(rs.graph.nodes[f.to_u64()].name) ?? NO_NODE
+    }
+    let result = if rs.graph.nodes[f.to_u64()].kind == .Cache { rs.prepare_cache(f) } else { rs.rewrite_children(f, -1) }
+    rs.inline_memo.insert(f0, result)
+    result
+}
+
+priv fn RandomState.prepare_cache(mut rs: RandomState, cache: u32) -> u32 {
+    let input = rs.graph.kid(cache, 0)
+    if rs.prepared.lookup(input) is .Some(p) { return p }
+    let id = rs.next_cache_id
+    rs.next_cache_id = id + 1
+    let optimized = rs.optimize(input)
+    let inner = rs.compile(optimized)
+    let sm = Sampler.of(.Caching)
+    sm.op = id
+    sm.a = inner
+    let caching = rs.samplers.add(move sm)
+    let range = rs.graph.range(optimized)
+    let axes = rs.graph.domain_axes(optimized)
+    let n = rs.graph.node(.PreparedCache)
+    n.op = axes
+    n.i.push(id)
+    n.i.push(caching.to_i32())
+    n.i.push(if range.nai { 1 } else { 0 })
+    n.f.push(range.min)
+    n.f.push(range.max)
+    let p = rs.graph.add(move n)
+    rs.prepared.insert(input, p)
+    p
+}
+
+/// Applies a rule to a child: -1 is the inline-and-cache rule, 0 to 7 the slice rule with that parent.
+priv fn RandomState.apply_rule(mut rs: RandomState, rule: i32, f: u32) -> u32 {
+    if rule < 0 { rs.inline_cache(f) } else { rs.slice_uniform(rule, f) }
+}
+
+priv fn RandomState.rewrite_children(mut rs: RandomState, f: u32, rule: i32) -> u32 {
+    let n = rs.graph.nodes[f.to_u64()].clone()
+    let kind = n.kind
+    if kind == .Ref {
+        let target = rs.graph.functions.lookup(n.name) ?? NO_NODE
+        return rs.apply_rule(rule, target)
+    }
+    if kind == .PreparedCache { return f }
+    if kind == .Spline {
+        let s = n.i[0].to_u32()
+        let ns = rs.rewrite_spline(s, rule)
+        if ns == s { return f }
+        let m = rs.graph.node(.Spline)
+        m.i.push(ns.to_i32())
+        return rs.graph.add(move m)
+    }
+    let kids = n.kids.clone()
+    if kids.is_empty() { return f }
+    let new_kids: Vec<u32> = []
+    let changed = false
+    for k in kids {
+        let nk = rs.apply_rule(rule, k)
+        if nk != k { changed = true }
+        new_kids.push(nk)
+    }
+    if !changed { return f }
+    let m = DfNode { kind, op: n.op, kids: new_kids, f: n.f.clone(), d: n.d.clone(), i: n.i.clone(), name: n.name.clone() }
+    rs.graph.add(move m)
+}
+
+priv fn RandomState.rewrite_spline(mut rs: RandomState, s: u32, rule: i32) -> u32 {
+    let sp = rs.graph.splines[s.to_u64()].clone()
+    if sp.constant { return s }
+    let coordinate = sp.coordinate
+    let values = sp.values.clone()
+    let locations = sp.locations.clone()
+    let derivatives = sp.derivatives.clone()
+    let nc = rs.apply_rule(rule, coordinate)
+    let nv: Vec<u32> = []
+    for v in values { nv.push(rs.rewrite_spline(v, rule)) }
+    rs.graph.add_spline(SplineNode { constant: false, value: 0.0f32, coordinate: nc, locations, values: nv, derivatives })
+}
+
+priv fn RandomState.slice_uniform(mut rs: RandomState, parent: i32, f: u32) -> u32 {
+    if rs.graph.is_constant(f) { return f }
+    let key = "$parent:$f"
+    if rs.slice_memo.lookup(key) is .Some(r) { return r }
+    let axes = rs.graph.domain_axes(f)
+    let result = if parent == axes {
+        rs.rewrite_children(f, parent)
+    } else {
+        let nf = rs.rewrite_children(f, axes)
+        rs.remove_axes(nf, parent & ~axes)
+    }
+    rs.slice_memo.insert(key, result)
+    result
+}
+
+priv fn axis_bit_of(axis: i32) -> i32 { if axis == AXIS_X { 1 } else if axis == AXIS_Y { 2 } else { 4 } }
+
+priv fn RandomState.remove_axes(mut rs: RandomState, f: u32, axes: i32) -> u32 {
+    let existing: i32 = 0
+    let probe = f
+    while rs.graph.nodes[probe.to_u64()].kind == .Slice {
+        existing = existing | axis_bit_of(rs.graph.nodes[probe.to_u64()].op)
+        probe = rs.graph.kid(probe, 0)
+    }
+    let filtered = axes & ~existing
+    let result = f
+    if (filtered & 1) != 0 { result = rs.slice(AXIS_X, result) }
+    if (filtered & 4) != 0 { result = rs.slice(AXIS_Z, result) }
+    if (filtered & 2) != 0 { result = rs.slice(AXIS_Y, result) }
+    result
+}
+
+priv fn RandomState.slice(mut rs: RandomState, axis: i32, input: u32) -> u32 {
+    let n = rs.graph.node(.Slice)
+    n.op = axis
+    n.kids.push(input)
+    n.i.push(0)
+    rs.graph.add(move n)
+}
+
+// ---- Compilation (`compileSampler`) ----
+
+priv fn RandomState.leaf(mut rs: RandomState, kind: SK, a: u32, f0: f32) -> u32 {
+    let sm = Sampler.of(kind)
+    sm.a = a
+    sm.f0 = f0
+    rs.samplers.add(move sm)
+}
+
+priv fn RandomState.noise_sampler(mut rs: RandomState, noise: u32, xz: f64, y: f64) -> u32 {
+    let sm = Sampler.of(.Noise)
+    sm.a = noise
+    sm.d0 = xz
+    sm.d1 = y
+    rs.samplers.add(move sm)
+}
+
+pub fn RandomState.compile(mut rs: RandomState, f: u32) -> u32 {
+    if rs.compiled.lookup(f) is .Some(s) { return s }
+    let s = rs.compile_node(f)
+    rs.compiled.insert(f, s)
+    s
+}
+
+priv fn RandomState.compile_node(mut rs: RandomState, f: u32) -> u32 {
+    let n = rs.graph.nodes[f.to_u64()].clone()
+    let kind = n.kind
+    match kind {
+        .Constant => rs.leaf(.Const, NO_NODE, n.f[0]),
+        .Ref => {
+            let target = rs.graph.functions.lookup(n.name) ?? NO_NODE
+            rs.compile(target)
+        }
+        .PreparedCache => n.i[1].to_u32(),
+        .Cache => {
+            let input = n.kids[0]
+            rs.compile(input)
+        }
+        .BlendAlpha => rs.context_bound(KEY_BLEND_ALPHA, 1.0f32),
+        .BlendOffset => rs.context_bound(KEY_BLEND_OFFSET, 0.0f32),
+        .Beardifier => rs.context_bound(KEY_BEARDIFIER, 0.0f32),
+        .DistanceToPoint => {
+            let sm = Sampler.of(.DistanceToPoint)
+            sm.ints = n.i.clone()
+            rs.samplers.add(move sm)
+        }
+        .EndIslands => {
+            let r = Random.legacy(rs.seed)
+            r.consume_count(17292)
+            let simplex = Simplex.new(mut r, true)
+            let si = rs.samplers.simplexes.len().to_u32()
+            rs.samplers.simplexes.push(simplex)
+            rs.leaf(.EndIsland, si, 0.0f32)
+        }
+        .Gradient => {
+            let from = rs.anchors.resolve(n.i[1], n.i[2])
+            let to = rs.anchors.resolve(n.i[3], n.i[4])
+            if from == to { to = from + 1 }
+            let range = to - from
+            let factor = (n.f[1] - n.f[0]) / range.to_f32()
+            let tiling = n.i[0]
+            let sm = Sampler.of(if tiling == 0 { SK.GradClamp } else if tiling == 1 { SK.GradRepeat } else { SK.GradMirror })
+            sm.op = n.op
+            sm.f0 = n.f[0]
+            sm.f1 = factor
+            sm.ints.push(0)
+            sm.ints.push(from)
+            if tiling == 0 {
+                sm.ints.push(std.num.min(from, to))
+                sm.ints.push(std.num.max(from, to))
+            } else {
+                sm.ints.push(range)
+            }
+            rs.samplers.add(move sm)
+        }
+        .Noise => {
+            let noise = rs.noise(n.i[0].to_u32())
+            let xz = n.d[0]
+            let y = n.d[1]
+            let zero = rs.graph.zero()
+            let k0 = n.kids[0]
+            let k1 = n.kids[1]
+            let k2 = n.kids[2]
+            if k0 == zero && k1 == zero && k2 == zero { return rs.noise_sampler(noise, xz, y) }
+            let sx = rs.compile(k0)
+            let sz = rs.compile(k2)
+            let sm = Sampler.of(if k1 == zero { SK.NoiseXz } else { SK.NoiseXyz })
+            sm.a = noise
+            sm.b = sx
+            sm.c = sz
+            sm.d0 = xz
+            sm.d1 = y
+            if k1 != zero { sm.d = rs.compile(k1) }
+            rs.samplers.add(move sm)
+        }
+        .ShiftA | .Shift => {
+            let noise = rs.noise(n.i[0].to_u32())
+            let inner = rs.noise_sampler(noise, 0.25, if kind == .ShiftA { 0.0 } else { 0.25 })
+            rs.leaf(.ConstMul, inner, 4.0f32)
+        }
+        .ShiftB => {
+            let noise = rs.noise(n.i[0].to_u32())
+            rs.leaf(.ShiftB, noise, 0.0f32)
+        }
+        .Unary => {
+            let input = n.kids[0]
+            let a = rs.compile(input)
+            let sm = Sampler.of(.Unary)
+            sm.a = a
+            sm.op = n.op
+            rs.samplers.add(move sm)
+        }
+        .Round => {
+            let k0 = n.kids[0]
+            let k1 = n.kids[1]
+            let a = rs.compile(k0)
+            if rs.graph.is_constant(k1) && rs.graph.constant_value(k1) == 1.0f32 {
+                let sm = Sampler.of(.RoundInt)
+                sm.a = a
+                sm.op = n.op
+                return rs.samplers.add(move sm)
+            }
+            let sm = Sampler.of(.Round)
+            sm.a = a
+            sm.b = rs.compile(k1)
+            sm.op = n.op
+            rs.samplers.add(move sm)
+        }
+        .Binary => rs.compile_binary(n.op, n.kids[0], n.kids[1]),
+        .Pow => {
+            let k0 = n.kids[0]
+            let k1 = n.kids[1]
+            let base = rs.compile(k0)
+            let exponent = rs.compile(k1)
+            if rs.graph.is_constant(k0) {
+                let sm = Sampler.of(.PowConstBase)
+                sm.a = exponent
+                sm.d0 = rs.graph.constant_value(k0).to_f64()
+                return rs.samplers.add(move sm)
+            }
+            if rs.graph.is_constant(k1) { return rs.compile_const_exponent(base, rs.graph.constant_value(k1)) }
+            let sm = Sampler.of(.Pow)
+            sm.a = base
+            sm.b = exponent
+            rs.samplers.add(move sm)
+        }
+        .Spline => rs.compile_spline(n.i[0].to_u32()),
+        .Lerp => {
+            let k0 = n.kids[0]
+            let k1 = n.kids[1]
+            let k2 = n.kids[2]
+            let alpha = rs.compile(k0)
+            let first = rs.compile(k1)
+            let second = rs.compile(k2)
+            let sm = Sampler.of(.Lerp)
+            sm.a = alpha
+            sm.b = first
+            sm.c = second
+            if rs.graph.is_constant(k1) {
+                sm.kind = .LerpConstFirst
+                sm.f0 = rs.graph.constant_value(k1)
+            } else if rs.graph.is_constant(k2) {
+                sm.kind = .LerpConstSecond
+                sm.f1 = rs.graph.constant_value(k2)
+            }
+            rs.samplers.add(move sm)
+        }
+        .Clamp => {
+            let k0 = n.kids[0]
+            let lo = n.f[0]
+            let hi = n.f[1]
+            let r = rs.graph.range(k0)
+            let input = rs.compile(k0)
+            if lo <= r.min && hi >= r.max { return input }
+            if hi >= r.max { return rs.leaf(.ConstMax, input, lo) }
+            if lo <= r.min { return rs.leaf(.ConstMin, input, hi) }
+            let sm = Sampler.of(.Clamp)
+            sm.a = input
+            sm.f0 = lo
+            sm.f1 = hi
+            rs.samplers.add(move sm)
+        }
+        .RangeChoice => {
+            let k0 = n.kids[0]
+            let k1 = n.kids[1]
+            let k2 = n.kids[2]
+            let input = rs.compile(k0)
+            let sm = Sampler.of(.RangeChoice)
+            sm.a = input
+            sm.f0 = n.f[0]
+            sm.f1 = n.f[1]
+            if rs.graph.is_constant(k1) && rs.graph.is_constant(k2) {
+                sm.kind = .RangeChoiceConst
+                sm.fs.push(rs.graph.constant_value(k1))
+                sm.fs.push(rs.graph.constant_value(k2))
+                return rs.samplers.add(move sm)
+            }
+            sm.b = rs.compile(k1)
+            sm.c = rs.compile(k2)
+            rs.samplers.add(move sm)
+        }
+        .IntervalSelect => {
+            let kids = n.kids.clone()
+            let thresholds = n.f.clone()
+            let input = rs.compile(kids[0])
+            if thresholds.len() == 1 {
+                let sm = Sampler.of(.IntervalSingle)
+                sm.a = input
+                sm.f0 = thresholds[0]
+                sm.b = rs.compile(kids[1])
+                sm.c = rs.compile(kids[kids.len() - 1])
+                return rs.samplers.add(move sm)
+            }
+            let list: Vec<u32> = []
+            for k in 1..kids.len() { list.push(rs.compile(kids[k])) }
+            let sm = Sampler.of(.IntervalSelect)
+            sm.a = input
+            sm.fs = thresholds
+            sm.list = list
+            rs.samplers.add(move sm)
+        }
+        .BlendDensity => {
+            let k0 = n.kids[0]
+            let a = rs.compile(k0)
+            rs.leaf(.BlendDensity, a, 0.0f32)
+        }
+        .Upscale => {
+            let k0 = n.kids[0]
+            let a = rs.compile(k0)
+            let i = n.i.clone()
+            if i[0] == MODE_NEAREST && i[2] == MODE_NEAREST && i[4] == MODE_NEAREST {
+                let sm = Sampler.of(.UpscaleNearest)
+                sm.a = a
+                sm.ints = [i[1], i[3], i[5]]
+                return rs.samplers.add(move sm)
+            }
+            let sm = Sampler.of(.Upscale)
+            sm.a = a
+            sm.ints = i
+            rs.samplers.add(move sm)
+        }
+        .Slice => {
+            let k0 = n.kids[0]
+            let axis = n.op
+            let coordinate = n.i[0]
+            let inner = rs.graph.nodes[k0.to_u64()]
+            if inner.kind == .Slice && ((axis == AXIS_X && inner.op == AXIS_Z) || (axis == AXIS_Z && inner.op == AXIS_X)) {
+                let x = if axis == AXIS_X { coordinate } else { inner.i[0] }
+                let z = if axis == AXIS_X { inner.i[0] } else { coordinate }
+                let grand = inner.kids[0]
+                let a = rs.compile(grand)
+                let sm = Sampler.of(.SliceXz)
+                sm.a = a
+                sm.ints = [x, z]
+                return rs.samplers.add(move sm)
+            }
+            let a = rs.compile(k0)
+            let sm = Sampler.of(if axis == AXIS_X { SK.SliceX } else if axis == AXIS_Y { SK.SliceY } else { SK.SliceZ })
+            sm.a = a
+            sm.ints = [coordinate]
+            rs.samplers.add(move sm)
+        }
+        .FindTopSurface => {
+            let k0 = n.kids[0]
+            let k1 = n.kids[1]
+            let sm = Sampler.of(.FindTopSurface)
+            sm.a = rs.compile(k0)
+            sm.b = rs.compile(k1)
+            sm.ints = [n.i[0], n.i[1]]
+            let inner = rs.samplers.add(move sm)
+            let slice = Sampler.of(.SliceY)
+            slice.a = inner
+            slice.ints = [0]
+            rs.samplers.add(move slice)
+        }
+        .DomainWarp => {
+            let k0 = n.kids[0]
+            let kx = n.kids[1]
+            let ky = n.kids[2]
+            let kz = n.kids[3]
+            let input = rs.compile(k0)
+            if rs.graph.is_constant(kx) && rs.graph.is_constant(ky) && rs.graph.is_constant(kz) {
+                let sm = Sampler.of(.WarpConst)
+                sm.a = input
+                sm.ints = [rs.graph.constant_value(kx).to_i32(), rs.graph.constant_value(ky).to_i32(), rs.graph.constant_value(kz).to_i32()]
+                return rs.samplers.add(move sm)
+            }
+            let sm = Sampler.of(.Warp)
+            sm.a = input
+            sm.b = rs.compile(kx)
+            sm.d = rs.compile(kz)
+            if (rs.graph.domain_axes(k0) & 2) == 0 {
+                sm.kind = .WarpFlatXz
+            } else {
+                sm.c = rs.compile(ky)
+            }
+            rs.samplers.add(move sm)
+        }
+        .OldBlendedNoise => rs.compile_blended(n.d.clone()),
+    }
+}
+
+priv fn RandomState.context_bound(mut rs: RandomState, key: i32, fallback: f32) -> u32 {
+    let sm = Sampler.of(.ContextBound)
+    sm.op = key
+    sm.f0 = fallback
+    rs.samplers.add(move sm)
+}
+
+priv fn RandomState.compile_const_exponent(mut rs: RandomState, base: u32, exponent: f32) -> u32 {
+    let a = std.f32.abs(exponent)
+    let special: u32 = base
+    if a == 0.5f32 {
+        special = rs.unary(UN_SQRT, base)
+    } else if a == 1.0f32 {
+        special = base
+    } else if a == 2.0f32 {
+        special = rs.unary(UN_SQUARE, base)
+    } else if a == 3.0f32 {
+        special = rs.unary(UN_CUBE, base)
+    } else {
+        let sm = Sampler.of(.PowConstExp)
+        sm.a = base
+        sm.d0 = exponent.to_f64()
+        return rs.samplers.add(move sm)
+    }
+    if exponent >= 0.0f32 { special } else { rs.unary(UN_RECIPROCAL, special) }
+}
+
+priv fn RandomState.unary(mut rs: RandomState, op: i32, a: u32) -> u32 {
+    let sm = Sampler.of(.Unary)
+    sm.a = a
+    sm.op = op
+    rs.samplers.add(move sm)
+}
+
+priv fn RandomState.compile_binary(mut rs: RandomState, op: i32, l: u32, r: u32) -> u32 {
+    let left = rs.compile(l)
+    let right = rs.compile(r)
+    let lc = rs.graph.is_constant(l)
+    let rc = rs.graph.is_constant(r)
+    if op == BIN_ADD {
+        if lc { return rs.leaf(.ConstAdd, right, rs.graph.constant_value(l)) }
+        if rc { return rs.leaf(.ConstAdd, left, rs.graph.constant_value(r)) }
+        return rs.pair(.Add, left, right, 0.0f32)
+    }
+    if op == BIN_SUB {
+        if lc { return rs.leaf(.ConstSub, right, rs.graph.constant_value(l)) }
+        if rc { return rs.leaf(.ConstAdd, left, -rs.graph.constant_value(r)) }
+        return rs.pair(.Sub, left, right, 0.0f32)
+    }
+    if op == BIN_MUL {
+        if lc { return rs.leaf(.ConstMul, right, rs.graph.constant_value(l)) }
+        if rc { return rs.leaf(.ConstMul, left, rs.graph.constant_value(r)) }
+        return rs.pair(.Mul, left, right, 0.0f32)
+    }
+    if op == BIN_DIV {
+        if lc { return rs.leaf(.ConstDiv, right, rs.graph.constant_value(l)) }
+        if rc { return rs.leaf(.ConstMul, left, 1.0f32 / rs.graph.constant_value(r)) }
+        return rs.pair(.Div, left, right, 0.0f32)
+    }
+    let lr = rs.graph.range(l)
+    let rr = rs.graph.range(r)
+    if op == BIN_MIN {
+        if lr.max < rr.min { return left }
+        if rr.max < lr.min { return right }
+        if lc { return rs.leaf(.ConstMin, right, rs.graph.constant_value(l)) }
+        if rc { return rs.leaf(.ConstMin, left, rs.graph.constant_value(r)) }
+        return rs.pair(.Min, left, right, rr.min)
+    }
+    if lr.min > rr.max { return left }
+    if rr.min > lr.max { return right }
+    if lc { return rs.leaf(.ConstMax, right, rs.graph.constant_value(l)) }
+    if rc { return rs.leaf(.ConstMax, left, rs.graph.constant_value(r)) }
+    rs.pair(.Max, left, right, rr.max)
+}
+
+priv fn RandomState.pair(mut rs: RandomState, kind: SK, a: u32, b: u32, f0: f32) -> u32 {
+    let sm = Sampler.of(kind)
+    sm.a = a
+    sm.b = b
+    sm.f0 = f0
+    rs.samplers.add(move sm)
+}
+
+/// `SplineFunction.Sampler`: distinct coordinate functions get indices in first-visit order.
+priv fn RandomState.compile_spline(mut rs: RandomState, s: u32) -> u32 {
+    let sp = rs.graph.splines[s.to_u64()].clone()
+    if sp.constant { return rs.leaf(.Const, NO_NODE, sp.value) }
+    let coordinates: Vec<u32> = []
+    let samplers: Vec<u32> = []
+    let root = rs.map_spline(s, mut coordinates, mut samplers)
+    let sm = Sampler.of(.Spline)
+    sm.a = root
+    sm.list = samplers
+    rs.samplers.add(move sm)
+}
+
+priv fn RandomState.map_spline(mut rs: RandomState, s: u32, mut coordinates: Vec<u32>, mut samplers: Vec<u32>) -> u32 {
+    let sp = rs.graph.splines[s.to_u64()].clone()
+    if sp.constant {
+        let id = rs.samplers.csplines.len().to_u32()
+        rs.samplers.csplines.push(CSpline { constant: true, value: sp.value, coordinate: 0, locations: [], values: [], derivatives: [] })
+        return id
+    }
+    let coordinate = sp.coordinate
+    let values = sp.values.clone()
+    let locations = sp.locations.clone()
+    let derivatives = sp.derivatives.clone()
+    let index: u64 = coordinates.len()
+    for k in 0..coordinates.len() { if coordinates[k] == coordinate { index = k } }
+    if index == coordinates.len() {
+        coordinates.push(coordinate)
+        samplers.push(rs.compile(coordinate))
+    }
+    let mapped: Vec<u32> = []
+    for v in values { mapped.push(rs.map_spline(v, mut coordinates, mut samplers)) }
+    let id = rs.samplers.csplines.len().to_u32()
+    rs.samplers.csplines.push(CSpline { constant: false, value: 0.0f32, coordinate: index.to_u32(), locations, values: mapped, derivatives })
+    id
+}
+
+/// `BlendedNoise.compileSampler`.
+priv fn RandomState.compile_blended(mut rs: RandomState, d: Vec<f64>) -> u32 {
+    let xz_scale = d[0]
+    let y_scale = d[1]
+    let xz_factor = d[2]
+    let y_factor = d[3]
+    let smear = d[4]
+    let r = if rs.legacy { Random.legacy(rs.seed) } else { rs.random.from_hash_of("minecraft:terrain") }
+    let xz_mul = 684.412 * xz_scale
+    let y_mul = 684.412 * y_scale
+    let limit_smear = y_mul * smear
+    let main_smear = limit_smear / y_factor
+    let min_limit = blended_fbm(mut r, -15, limit_smear, 0.99998474f32.to_f64())
+    let max_limit = blended_fbm(mut r, -15, limit_smear, 0.99998474f32.to_f64())
+    let main = blended_fbm(mut r, -7, main_smear, 12.75)
+    let i_min = rs.samplers.noises.len().to_u32()
+    rs.samplers.noises.push(min_limit)
+    rs.samplers.noises.push(max_limit)
+    rs.samplers.noises.push(main)
+    let min_s = rs.noise_sampler(i_min, xz_mul, y_mul)
+    let max_s = rs.noise_sampler(i_min + 1, xz_mul, y_mul)
+    let main_s = rs.noise_sampler(i_min + 2, xz_mul / xz_factor, y_mul / y_factor)
+    let added = rs.leaf(.ConstAdd, main_s, 0.5f32)
+    let clamp = Sampler.of(.Clamp)
+    clamp.a = added
+    clamp.f0 = 0.0f32
+    clamp.f1 = 1.0f32
+    let choice = rs.samplers.add(move clamp)
+    let lerp = Sampler.of(.Lerp)
+    lerp.a = choice
+    lerp.b = min_s
+    lerp.c = max_s
+    rs.samplers.add(move lerp)
+}
+
+priv fn blended_fbm(mut random: Random, first_octave: i32, smear_y: f64, value_factor0: f64) -> NoiseStack {
+    let octaves = -first_octave + 1
+    let factor: f64 = 1.0
+    let value_factor = value_factor0 / (java_pow(2.0, octaves.to_f64()) - 1.0)
+    let layers: Vec<Layer> = []
+    loop (i: i32 = octaves - 1) {
+        if i < 0 { break }
+        let g = Gradient.smeared(mut random, smear_y * factor)
+        layers.push(Layer { noise: g, frequency: factor, amplitude: value_factor.to_f32() })
+        factor = factor / 2.0
+        value_factor = value_factor * 2.0
+        continue(i - 1)
+    }
+    NoiseStack.new(move layers)
+}

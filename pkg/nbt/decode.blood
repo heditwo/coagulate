@@ -1,0 +1,274 @@
+/// Binary NBT decoder for the named-root file form and the unnamed-root network form.
+///
+/// The decoder never trusts a length: it checks each length against the bytes that remain and
+/// against the quota before it allocates.
+namespace nbt
+
+/// A decoded root tag.
+pub struct Decoded {
+    /// The root name. It is empty for the network form.
+    pub name: str
+    pub tag: Tag
+    /// The number of input bytes that the root tag uses.
+    pub consumed: u64
+}
+
+@derive(Copy)
+priv struct State {
+    pos: u64
+    used: u64
+    depth: u64
+    options: Options
+}
+
+/// Decodes one network NBT tag (no root name, since 1.20.2) that fills all of `data`.
+///
+/// A single `00` byte gives `Tag.End`: packets use it for "no value".
+pub fn decode_network(data: [u8], options: Options) -> Tag fails { Error } {
+    let d: Decoded = read_network(data, options)?
+    if d.consumed != data.len() { fail Error { at: d.consumed, fault: .TrailingBytes } }
+    d.tag
+}
+
+/// Decodes one named-root NBT tag (the file form) that fills all of `data`.
+pub fn decode_named(data: [u8], options: Options) -> Decoded fails { Error } {
+    let d: Decoded = read_named(data, options)?
+    if d.consumed != data.len() { fail Error { at: d.consumed, fault: .TrailingBytes } }
+    d
+}
+
+/// Decodes one network NBT tag at the start of `data`. Bytes after the tag stay unread:
+/// `consumed` tells where the tag ends.
+pub fn read_network(data: [u8], options: Options) -> Decoded fails { Error } {
+    let st: State = State { pos: 0, used: 0, depth: 0, options }
+    let kind: TagType = read_type(data, mut st)?
+    let tag: Tag = if kind is .End { Tag.End } else { read_payload(data, mut st, kind)? }
+    Decoded { name: "", tag, consumed: st.pos }
+}
+
+/// Decodes one named-root NBT tag at the start of `data`. Bytes after the tag stay unread.
+///
+/// Vanilla reads but does not count the root name in the quota; this decoder does the same.
+pub fn read_named(data: [u8], options: Options) -> Decoded fails { Error } {
+    let st: State = State { pos: 0, used: 0, depth: 0, options }
+    let kind: TagType = read_type(data, mut st)?
+    if kind is .End { return Decoded { name: "", tag: .End, consumed: st.pos } }
+    let name: Mutf8Text = read_mutf8(data, mut st)?
+    let tag: Tag = read_payload(data, mut st, kind)?
+    Decoded { name: name.text, tag, consumed: st.pos }
+}
+
+priv fn unexpected_end(st: State) -> Error {
+    Error { at: st.pos, fault: .UnexpectedEnd }
+}
+
+priv fn need(data: [u8], st: State, n: u64) fails { Error } {
+    if n > data.len() - st.pos { fail unexpected_end(st) }
+}
+
+priv fn read_u8(data: [u8], mut st: State) -> u8 fails { Error } {
+    need(data, st, 1)?
+    let b: u8 = data[st.pos]
+    st.pos += 1
+    b
+}
+
+priv fn read_be(data: [u8], mut st: State, n: u64) -> u64 fails { Error } {
+    need(data, st, n)?
+    let v: u64 = 0
+    for i in 0..n {
+        v = (v << 8) | data[st.pos + i].to_u64()
+    }
+    st.pos += n
+    v
+}
+
+priv fn read_i16(data: [u8], mut st: State) -> i16 fails { Error } {
+    read_be(data, mut st, 2)?.to_u16().to_i16()
+}
+
+priv fn read_i32(data: [u8], mut st: State) -> i32 fails { Error } {
+    read_be(data, mut st, 4)?.to_u32().to_i32()
+}
+
+priv fn read_i64(data: [u8], mut st: State) -> i64 fails { Error } {
+    read_be(data, mut st, 8)?.to_i64()
+}
+
+priv fn read_type(data: [u8], mut st: State) -> TagType fails { Error } {
+    let at: u64 = st.pos
+    let id: u8 = read_u8(data, mut st)?
+    let .Some(kind) = TagType.from_id(id) else { fail Error { at, fault: .InvalidTagType { id } } }
+    kind
+}
+
+priv fn account(mut st: State, n: u64) fails { Error } {
+    if n > st.options.quota - st.used {
+        fail Error { at: st.pos, fault: .QuotaExceeded { quota: st.options.quota } }
+    }
+    st.used += n
+}
+
+priv fn account_items(mut st: State, per_item: u64, count: u64) fails { Error } {
+    if count > (st.options.quota - st.used) / per_item {
+        fail Error { at: st.pos, fault: .QuotaExceeded { quota: st.options.quota } }
+    }
+    st.used += per_item * count
+}
+
+priv fn push_depth(mut st: State) fails { Error } {
+    if st.depth >= st.options.max_depth {
+        fail Error { at: st.pos, fault: .DepthLimit { max: st.options.max_depth } }
+    }
+    st.depth += 1
+}
+
+priv fn read_length(data: [u8], mut st: State) -> u64 fails { Error } {
+    let at: u64 = st.pos
+    let n: i32 = read_i32(data, mut st)?
+    if n < 0 { fail Error { at, fault: .NegativeLength { length: n } } }
+    n.to_u64()
+}
+
+priv fn read_mutf8(data: [u8], mut st: State) -> Mutf8Text fails { Error } {
+    let len: u64 = read_be(data, mut st, 2)?
+    need(data, st, len)?
+    let start: u64 = st.pos
+    let text: Mutf8Text = decode_mutf8(data[start..start + len], st.options.surrogates) catch {
+        Mutf8Error { at, fault } => fail Error { at: start + at, fault: .MalformedString { fault } }
+    }
+    st.pos += len
+    text
+}
+
+/// Reads a string tag or a compound key with vanilla accounting: 36, then 2 per UTF-16 unit.
+priv fn read_string(data: [u8], mut st: State) -> str fails { Error } {
+    account(mut st, 36)?
+    let text: Mutf8Text = read_mutf8(data, mut st)?
+    account_items(mut st, 2, text.units)?
+    text.text
+}
+
+/// The smallest encoded size of one payload of type `kind`.
+priv fn min_payload_size(kind: TagType) -> u64 {
+    match kind {
+        .End => 0,
+        .Byte => 1,
+        .Short => 2,
+        .Int => 4,
+        .Long => 8,
+        .Float => 4,
+        .Double => 8,
+        .ByteArray => 4,
+        .String => 2,
+        .List => 5,
+        .Compound => 1,
+        .IntArray => 4,
+        .LongArray => 4,
+    }
+}
+
+priv const INITIAL_CAPACITY_CAP: u64 = 1024
+
+priv fn read_payload(data: [u8], mut st: State, kind: TagType) -> Tag fails { Error } {
+    match kind {
+        .End => {
+            account(mut st, 8)?
+            Tag.End
+        },
+        .Byte => {
+            account(mut st, 9)?
+            .Byte { value: read_u8(data, mut st)?.to_i8() }
+        },
+        .Short => {
+            account(mut st, 10)?
+            .Short { value: read_i16(data, mut st)? }
+        },
+        .Int => {
+            account(mut st, 12)?
+            .Int { value: read_i32(data, mut st)? }
+        },
+        .Long => {
+            account(mut st, 16)?
+            .Long { value: read_i64(data, mut st)? }
+        },
+        .Float => {
+            account(mut st, 12)?
+            .Float { value: std.f32.from_bits(read_be(data, mut st, 4)?.to_u32()) }
+        },
+        .Double => {
+            account(mut st, 16)?
+            .Double { value: std.f64.from_bits(read_be(data, mut st, 8)?) }
+        },
+        .ByteArray => {
+            account(mut st, 24)?
+            let n: u64 = read_length(data, mut st)?
+            account_items(mut st, 1, n)?
+            need(data, st, n)?
+            let value: Vec<u8> = data[st.pos..st.pos + n].to_vec()
+            st.pos += n
+            .ByteArray { value }
+        },
+        .String => .String { value: read_string(data, mut st)? },
+        .List => read_list(data, mut st)?,
+        .Compound => .Compound { value: read_compound(data, mut st)? },
+        .IntArray => {
+            account(mut st, 24)?
+            let n: u64 = read_length(data, mut st)?
+            account_items(mut st, 4, n)?
+            need(data, st, n * 4)?
+            let value: Vec<i32> = Vec.with_capacity(n)
+            for _ in 0..n {
+                value.push(read_i32(data, mut st)?)
+            }
+            .IntArray { value }
+        },
+        .LongArray => {
+            account(mut st, 24)?
+            let n: u64 = read_length(data, mut st)?
+            account_items(mut st, 8, n)?
+            need(data, st, n * 8)?
+            let value: Vec<i64> = Vec.with_capacity(n)
+            for _ in 0..n {
+                value.push(read_i64(data, mut st)?)
+            }
+            .LongArray { value }
+        },
+    }
+}
+
+priv fn read_list(data: [u8], mut st: State) -> Tag fails { Error } {
+    push_depth(mut st)?
+    account(mut st, 37)?
+    let kind: TagType = read_type(data, mut st)?
+    let at: u64 = st.pos
+    let n: u64 = read_length(data, mut st)?
+    if kind is .End && n > 0 { fail Error { at, fault: .MissingListType } }
+    account_items(mut st, 4, n)?
+    need(data, st, n * min_payload_size(kind))?
+    let items: Vec<Tag> = Vec.with_capacity(std.num.min(n, INITIAL_CAPACITY_CAP))
+    for _ in 0..n {
+        items.push(read_payload(data, mut st, kind)?)
+    }
+    st.depth -= 1
+    .List { kind, items }
+}
+
+priv fn read_compound(data: [u8], mut st: State) -> Compound fails { Error } {
+    push_depth(mut st)?
+    account(mut st, 48)?
+    let c: Compound = Compound.new()
+    loop {
+        let kind: TagType = read_type(data, mut st)?
+        if kind is .End { break }
+        let key: str = read_string(data, mut st)?
+        let value: Tag = read_payload(data, mut st, kind)?
+        // Vanilla charges 36 only for a new key. Duplicates are only found after the compound
+        // ends, so here every entry pays: hostile input with duplicates hits the quota sooner.
+        account(mut st, 36)?
+        compound_push_unchecked(mut c, move key, move value)
+    }
+    st.depth -= 1
+    compound_remove_duplicates(mut c)
+    c
+}

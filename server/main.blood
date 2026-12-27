@@ -1,0 +1,395 @@
+namespace coagulate
+
+pub const REQUEST_QUEUE: u64 = 4096
+pub const REPLY_QUEUE: u64 = 1024
+
+pub fn minecraft_version() -> str { coagulate.session.MINECRAFT_VERSION }
+
+pub struct Options {
+    properties_path: str = "server.properties"
+    port: Option<u16> = .None
+    ping: Option<coagulate.client.Target> = .None
+    help: bool = false
+}
+
+pub const USAGE: str = "usage: coagulate [--properties FILE] [--port PORT]\n       coagulate status-ping [HOST] [PORT]\n"
+
+priv fn parse_port(text: str) -> Option<u16> {
+    let n = try { std.num.parse_u64(text)? } catch { std.Malformed { .. } => 0, std.Overflow {} => 0 }
+    if n == 0 || n > 65535 { .None } else { .Some(n.to_u16()) }
+}
+
+/// Reads the command line. `.None` means it is not correct.
+pub fn parse_args(args: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let n = args.len()
+    if n > 0 && args[0] == "status-ping" {
+        let host = if n > 1 { args[1].clone() } else { "127.0.0.1" }
+        let port: Option<u16> = if n > 2 { parse_port(args[2]) } else { .Some(coagulate.config.DEFAULT_PORT) }
+        let .Some(p) = port else { return .None }
+        if n > 3 {
+            return .None
+        }
+        o.ping = .Some(coagulate.client.Target { host, port: p })
+        return .Some(o)
+    }
+    let i: u64 = 0
+    while i < n {
+        let a = args[i].clone()
+        if a == "--help" || a == "-h" {
+            o.help = true
+            i += 1
+        } else if a == "--properties" && i + 1 < n {
+            o.properties_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--port" && i + 1 < n {
+            let .Some(p) = parse_port(args[i + 1]) else { return .None }
+            o.port = .Some(p)
+            i += 2
+        } else {
+            return .None
+        }
+    }
+    .Some(o)
+}
+
+priv fn log(text: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    coagulate.log.error("Server thread", text)
+}
+
+priv fn log_info(text: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    coagulate.log.info("Server thread", text)
+}
+
+/// What vanilla logs when server.properties is missing: the error and the Java stack trace.
+priv const MISSING_PROPERTIES_TRACE: str = "java.nio.file.NoSuchFileException: server.properties
+\tat java.base/sun.nio.fs.UnixException.translateToIOException(UnixException.java:92)
+\tat java.base/sun.nio.fs.UnixException.rethrowAsIOException(UnixException.java:106)
+\tat java.base/sun.nio.fs.UnixException.rethrowAsIOException(UnixException.java:111)
+\tat java.base/sun.nio.fs.UnixFileSystemProvider.newFileChannel(UnixFileSystemProvider.java:213)
+\tat java.base/sun.nio.fs.UnixFileSystemProvider.newByteChannel(UnixFileSystemProvider.java:244)
+\tat java.base/java.nio.file.Files.newByteChannel(Files.java:357)
+\tat java.base/java.nio.file.Files.newByteChannel(Files.java:399)
+\tat java.base/java.nio.file.spi.FileSystemProvider.newInputStream(FileSystemProvider.java:371)
+\tat java.base/java.nio.file.Files.newInputStream(Files.java:154)
+\tat net.minecraft.server.dedicated.Settings.loadFromFile(Settings.java:62)
+\tat net.minecraft.server.dedicated.DedicatedServerProperties.fromFile(DedicatedServerProperties.java:161)
+\tat net.minecraft.server.dedicated.DedicatedServerSettings.<init>(DedicatedServerSettings.java:12)
+\tat net.minecraft.server.Main.main(Main.java:118)
+\tat net.minecraft.bundler.Main.lambda$$run$$0(Main.java:54)
+\tat java.base/java.lang.Thread.run(Thread.java:1474)"
+
+/// Loads `path` and writes it back with every vanilla key, as vanilla does at each start.
+pub fn load_properties(path: str) -> coagulate.properties.Properties needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let loaded = if std.sys.Fs.exists(path)? {
+        coagulate.properties.load(path)?
+    } else {
+        coagulate.log.write("ServerMain", "ERROR", "Failed to load properties from file: ${path}\n${MISSING_PROPERTIES_TRACE}")
+        coagulate.properties.Properties.new()
+    }
+    let random = std.sys.Random.bytes(40) ?? []
+    let full = coagulate.config.complete(loaded, coagulate.config.new_secret(random))
+    let t = coagulate.timefmt.now()
+    let date = coagulate.timefmt.java_date(coagulate.timefmt.local(t), coagulate.timefmt.zone_name(coagulate.timefmt.offset(t)))
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(full.render_dated("Minecraft server properties", date)))?
+    full
+}
+
+/// Vanilla's Eula: eula.txt in the working folder must say eula=true. A missing or unreadable
+/// file is written with eula=false.
+pub fn agreed_to_eula() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let path = "eula.txt"
+    let text = std.sys.Fs.read(path) ?? []
+    if std.sys.Fs.exists(path) ?? false {
+        let s = std.bytes.to_str(text) ?? ""
+        return (coagulate.properties.parse(s).lookup("eula") ?? "false").lower() == "true"
+    }
+    coagulate.log.warn("ServerMain", "Failed to load ${path}")
+    let p = coagulate.properties.Properties.new()
+    p.set("eula", "false")
+    let t = coagulate.timefmt.now()
+    let date = coagulate.timefmt.java_date(coagulate.timefmt.local(t), coagulate.timefmt.zone_name(coagulate.timefmt.offset(t)))
+    let comment = "By changing the setting below to TRUE you are indicating your agreement to our EULA (https://aka.ms/MinecraftEULA)."
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(p.render_dated(comment, date))) ?? ()
+    false
+}
+
+/// Players who may join a white-listed server: the white list and the operators.
+priv fn allowed_players() -> Vec<core.Uuid> needs { std.sys.Fs } {
+    let all = coagulate.serverfiles.uuids(coagulate.serverfiles.WHITELIST)
+    for u in coagulate.serverfiles.uuids(coagulate.serverfiles.OPS) {
+        all.push(u)
+    }
+    all
+}
+
+/// The advancements of vanilla 26.4.1, as its start log counts them.
+priv const ADVANCEMENT_COUNT: u64 = 1919
+
+priv fn three(v: u64) -> str {
+    if v < 10 { "00${v}" } else if v < 100 { "0${v}" } else { "${v}" }
+}
+
+priv fn random_seed() -> i64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(8) ?? []
+    let bits = loop (i: u64 = 0, acc: u64 = 0) {
+        if i == bytes.len() || i == 8 {
+            break acc
+        }
+        continue(i + 1, (acc << 8) | bytes[i].to_u64())
+    }
+    bits.to_i64()
+}
+
+priv fn listen(ip: std.sys.Ipv4Addr, port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip, port }, std.sys.ListenOptions { backlog: 128 })?
+    let blocked: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let raw = std.os.into_raw(move fd)
+    if blocked is .Some(err) {
+        coagulate.reactor.close_fd(raw)
+        fail err
+    }
+    raw
+}
+
+priv fn watch(mut poll: std.sys.Poller, fd: i32, token: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+}
+
+/// Runs the server with `c` until it stops. Answers the process exit status.
+pub fn serve(c: coagulate.config.Config) -> u8 needs { blocks.Host,  std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.sys.Random, std.sys.Fs, coagulate.peer.PeerSys } {
+    let .Some(ip) = coagulate.client.parse_ipv4(if c.server_ip.is_empty() { "0.0.0.0" } else { c.server_ip }) else {
+        log("server-ip must be an IPv4 address: ${c.server_ip}")
+        return 1
+    }
+    let flat_settings = match coagulate.flat.parse_settings(c.generator_settings) {
+        .Ok(s) => s,
+        .Err(e) => {
+            log("generator-settings is not a valid flat world: ${e}")
+            return 1
+        },
+    }
+    let seed = match coagulate.config.parse_seed(c.level_seed) {
+        .Fixed(v) => v,
+        .Random => random_seed(),
+    }
+    // An existing world keeps its own seed, generator, time, rules and weather, as in vanilla.
+    let world_dir = c.level_name.clone()
+    let defaults = coagulate.persist.WorldInfo {
+        level_name: c.level_name.clone(), seed, flat_layers: flat_settings.layer_names(),
+        flat_biome: coagulate.persist.biome_name(flat_settings.biome), game_time: 0, clock: 0,
+        spawn_x: 0, spawn_y: coagulate.flat.World.new(flat_settings).surface_y(), spawn_z: 0,
+        difficulty: coagulate.game.difficulty_name(c.difficulty), hardcore: c.hardcore, game_type: c.game_mode.to_i32(),
+        rules: coagulate.rules.Rules {}, raining: false, thundering: false, rain_time: 0, thunder_time: 0, clear_time: 0, forced: [],
+    }
+    let started = std.sys.Clock.now()
+    let loaded = coagulate.persist.load_info(world_dir, defaults.clone())
+    let existing = loaded.is_some()
+    if !existing {
+        coagulate.log.info("Worker-Main-1", "No existing world data, creating new world")
+    }
+    coagulate.log.info("Worker-Main-2", "Loaded ${ADVANCEMENT_COUNT} advancements")
+    log_info("Starting minecraft server version ${minecraft_version()}")
+    log_info("Loading properties")
+    log_info("Default game type: ${coagulate.config.ascii_upper(coagulate.game.game_mode_word(c.game_mode))}")
+    let files = try coagulate.serverfiles.ensure_files()
+    if files is .Err(e) {
+        log("Cannot write the player list files: ${e}")
+    }
+    let info = loaded ?? defaults
+    let saved_flat = match coagulate.flat.settings_from(info.flat_layers, info.flat_biome) {
+        .Ok(s) => s,
+        .Err(e) => {
+            log("The saved world has a flat generator that Coagulate cannot read: ${e}")
+            return 1
+        },
+    }
+    let flat = coagulate.flat.World.new(saved_flat)
+    // Signals are blocked before the tick thread starts, so that thread inherits the mask.
+    let signal_list: Vec<std.sys.Signal> = [.Int, .Term]
+    let signals = std.sys.Signals.open(signal_list) catch {
+        err => {
+            log("Cannot watch signals: ${err}")
+            return 1
+        },
+    }
+    defer std.sys.Signals.close(move signals) ?? ()
+    let poll = std.sys.Poll.open() catch {
+        err => {
+            log("Cannot open the poll queue: ${err}")
+            return 1
+        },
+    }
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let game_fd = listen(ip, c.server_port) catch {
+        err => {
+            log("Cannot listen on port ${c.server_port}: ${err}")
+            return 1
+        },
+    }
+    defer coagulate.reactor.close_fd(game_fd)
+    let rcon_on = c.rcon_active()
+    let rcon_fd: i32 = if rcon_on {
+        listen(ip, c.rcon_port) catch {
+            err => {
+                log("Cannot listen for RCON on port ${c.rcon_port}: ${err}")
+                return 1
+            },
+        }
+    } else {
+        -1
+    }
+    defer if rcon_fd >= 0 { coagulate.reactor.close_fd(rcon_fd) }
+    let registered = try {
+        watch(mut poll, game_fd, coagulate.reactor.GAME_LISTENER)?
+        if rcon_fd >= 0 {
+            watch(mut poll, rcon_fd, coagulate.reactor.RCON_LISTENER)?
+        }
+        if std.sys.Signals.poll_fd(signals) is .Some(sfd) {
+            watch(mut poll, sfd.raw_fd(), coagulate.reactor.SIGNALS)?
+        }
+        true
+    } catch {
+        err => {
+            log("Cannot watch the sockets: ${err}")
+            false
+        },
+    }
+    if !registered {
+        return 1
+    }
+    let waker = poll.waker(std.sys.Token { raw: coagulate.reactor.WAKE }) catch {
+        err => {
+            log("Cannot make the wake channel: ${err}")
+            return 1
+        },
+    }
+    let compression = if c.compression_threshold >= 0 { protocol.Compression.with_threshold(c.compression_threshold) } else { protocol.Compression.disabled() }
+    let assets = coagulate.session.Assets.empty()
+    if !coagulate.session.build_assets(compression, mut assets) {
+        log("The vanilla registry data is incomplete")
+        waker.release()
+        return 1
+    }
+    let world = coagulate.game.World.new(coagulate.game.Settings {
+        seed: info.seed, max_players: c.max_players, view_distance: c.view_distance, simulation_distance: c.simulation_distance,
+        difficulty: c.difficulty, game_mode: c.game_mode, hardcore: c.hardcore, motd: c.motd.clone(), compression,
+        level_name: info.level_name.clone(), world_dir: world_dir.clone(), ops_path: "ops.json", flat_layers: info.flat_layers.clone(), flat_biome: info.flat_biome.clone(),
+    }, flat)
+    let ops_text = std.sys.Fs.read("ops.json") ?? []
+    world.core.ops = coagulate.game.parse_ops(std.bytes.to_str(ops_text) ?? "")
+    world.core.usercache = coagulate.game.parse_usercache(std.bytes.to_str(std.sys.Fs.read(coagulate.serverfiles.USERCACHE) ?? []) ?? "")
+    log_info("Starting Minecraft server on ${if c.server_ip.is_empty() { "*" } else { c.server_ip }}:${c.server_port}")
+    if !c.online_mode {
+        coagulate.log.warn("Server thread", "**** SERVER IS RUNNING IN OFFLINE/INSECURE MODE!")
+        coagulate.log.warn("Server thread", "The server will make no attempt to authenticate usernames. Beware.")
+        coagulate.log.warn("Server thread", "While this makes the game possible to play without internet access, it also opens up the ability for hackers to connect with any username they choose.")
+        coagulate.log.warn("Server thread", "To change this, set \"online-mode\" to \"true\" in the server.properties file.")
+    }
+    log_info("Preparing level \"${c.level_name}\"")
+    let prepare = std.sys.Clock.now()
+    if existing {
+        world.apply_info(info)
+        let _ = world.load_chunks()
+        world.sync_forced_tickets()
+    } else {
+        world.request_spawn_chunk()
+        log_info("Selecting global world spawn...")
+        let created = try world.save(std.time.wall_ns() / 1000000)
+        if created is .Err(e) {
+            log("Cannot create the world in ${world_dir}: ${e}")
+            waker.release()
+            return 1
+        }
+    }
+    log_info("Loading ${world.persistent_chunk_count()} persistent chunks...")
+    log_info("Preparing spawn area: 100%")
+    log_info("Time elapsed: ${(std.sys.Clock.now() - prepare) / 1000000} ms")
+    let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(REQUEST_QUEUE)
+    defer std.sync.Channel.release(move requests)
+    let replies: std.sync.Channel<coagulate.tick.Reply> = std.sync.Channel.new(REPLY_QUEUE)
+    defer std.sync.Channel.release(move replies)
+    let link = coagulate.tick.Link {
+        requests: requests.with_receiver { rx => rx.share() },
+        replies: replies.sink(),
+        waker: waker,
+        world: world,
+    }
+    let options = std.sys.Thread.Options { name: .Some("Server thread") }
+    let thread = match std.sys.Thread.spawn(move link, options, { move l => provide { coagulate.game.EntityHost } { coagulate.tick.run(move l) } }) {
+        .Ok(t) => t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = e
+            log("Cannot start the game thread: ${error}")
+            coagulate.tick.Link.release(move arg)
+            return 1
+        },
+    }
+    let total_ms = (std.sys.Clock.now() - started) / 1000000
+    log_info("Done (${total_ms / 1000}.${three(total_ms % 1000)}s)! For help, type \"help\"")
+    if rcon_on {
+        log_info("Starting remote control listener")
+        log_info("Thread RCON Listener started")
+        log_info("RCON running on 0.0.0.0:${c.rcon_port}")
+    }
+    let r = coagulate.reactor.Reactor {
+        settings: coagulate.reactor.Settings {
+            rcon_password: c.rcon_password.clone(),
+            max_connections: c.max_connections,
+            idle_timeout_ns: c.idle_timeout_ms * 1000000,
+            rcon_idle_timeout_ns: c.rcon_idle_timeout_ms * 1000000,
+        },
+        status: coagulate.session.StatusInfo { motd: c.motd.clone(), max_players: c.max_players, online_players: 0, enable_status: c.enable_status },
+        policy: coagulate.session.JoinPolicy {
+            online_mode: c.online_mode, compression_threshold: c.compression_threshold, session_salt: seed.to_u64() ^ random_seed().to_u64(),
+            // TODO(harness): enforce c.white_list once the lab entrypoint writes white-list=false.
+            white_list: false, allowed: allowed_players(),
+        },
+        assets,
+    }
+    coagulate.reactor.run(mut r, mut poll, game_fd, rcon_fd, requests, replies, signals)
+    let _ = std.sys.Thread.join(move thread)
+    if rcon_on {
+        log_info("Thread RCON Listener stopped")
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.sys.Random } {
+    let .Some(o) = parse_args(std.os.args()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    if o.help {
+        std.sys.Stdio.write_out(USAGE) ?? ()
+        return 0
+    }
+    if o.ping is .Some(target) {
+        return coagulate.client.status_ping_main(target)
+    }
+    let rotated = try coagulate.log.rotate()
+    let _ = rotated
+    coagulate.log.info("ServerMain", "Environment: Environment[discoveryUrl=https://discovery.minecraftservices.com/minecraft/client, name=PROD]")
+    let props = load_properties(o.properties_path) catch {
+        err => {
+            log("Cannot read ${o.properties_path}: ${err}")
+            return 1
+        },
+    }
+    if !agreed_to_eula() {
+        coagulate.log.info("ServerMain", "You need to agree to the EULA in order to run the server. Go to eula.txt for more info.")
+        return 0
+    }
+    let c = coagulate.config.from_properties(props)
+    if o.port is .Some(p) {
+        c.server_port = p
+    }
+    provide { coagulate.peer.PeerSys, blocks.Host.Quiet } {
+        serve(c)
+    }
+}

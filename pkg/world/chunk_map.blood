@@ -1,0 +1,242 @@
+// Chunk loading as vanilla's DistanceManager and ChunkMap do it: tickets give chunks levels,
+// levels give generation statuses, and the level decides when a chunk unloads.
+namespace world
+
+/// Chunk statuses in vanilla's order (ChunkStatus).
+pub const STATUS_EMPTY: u8 = 0
+pub const STATUS_STRUCTURE_STARTS: u8 = 1
+pub const STATUS_STRUCTURE_REFERENCES: u8 = 2
+pub const STATUS_NOISE_BIOMES: u8 = 3
+pub const STATUS_BIOMES: u8 = 4
+pub const STATUS_TERRAIN: u8 = 5
+pub const STATUS_FEATURES: u8 = 6
+pub const STATUS_INITIALIZE_LIGHT: u8 = 7
+pub const STATUS_LIGHT: u8 = 8
+pub const STATUS_SPAWN: u8 = 9
+pub const STATUS_FULL: u8 = 10
+
+pub fn status_name(s: u8) -> str {
+    match s {
+        0 => "minecraft:empty",
+        1 => "minecraft:structure_starts",
+        2 => "minecraft:structure_references",
+        3 => "minecraft:noise_biomes",
+        4 => "minecraft:biomes",
+        5 => "minecraft:terrain",
+        6 => "minecraft:features",
+        7 => "minecraft:initialize_light",
+        8 => "minecraft:light",
+        9 => "minecraft:spawn",
+        _ => "minecraft:full",
+    }
+}
+
+pub fn status_of(name: str) -> Option<u8> {
+    for s in 0u8..=STATUS_FULL {
+        if status_name(s) == name {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// ChunkLevel: 33 and below is a full chunk, 44 is the last level with a chunk.
+pub const LEVEL_FULL: i32 = 33
+pub const LEVEL_BLOCK_TICKING: i32 = 32
+pub const LEVEL_ENTITY_TICKING: i32 = 31
+pub const LEVEL_MAX: i32 = 44
+
+/// The status a chunk needs at a level: the accumulated dependencies of FULL in the generation
+/// pyramid, by distance from the nearest full chunk.
+pub fn status_for_level(level: i32) -> Option<u8> {
+    if level <= LEVEL_FULL {
+        return .Some(STATUS_FULL)
+    }
+    match level - LEVEL_FULL {
+        1 => .Some(STATUS_INITIALIZE_LIGHT),
+        2 => .Some(STATUS_TERRAIN),
+        3 => .Some(STATUS_NOISE_BIOMES),
+        d => if d <= LEVEL_MAX - LEVEL_FULL { .Some(STATUS_STRUCTURE_STARTS) } else { .None },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TicketKind {
+    /// forceload: level 31, kept until removed.
+    Forced
+    /// A player's view: level 31.
+    PlayerLoading
+    /// A main-thread chunk request (spawn search): ends after one tick.
+    Unknown
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ticket {
+    kind: TicketKind
+    x: i32
+    z: i32
+    level: i32
+    /// Chunks this far from the ticket get the ticket level itself (a player's view distance).
+    radius: i32 = 0
+    /// Who holds it (a player's entity id), so that equal tickets of two players stay apart.
+    owner: i64 = 0
+    /// A timed ticket ends when its ticks left fall below zero.
+    timed: bool = false
+    ticks_left: i64 = 0
+}
+
+/// What a chunk with a holder has: its level, the status it reached, and the save flags.
+@derive(Copy, Eq, Show)
+pub struct Holder {
+    level: i32
+    status: u8 = STATUS_EMPTY
+    /// ChunkHolder.wasAccessibleSinceLastSave.
+    accessible: bool = false
+}
+
+/// The result of an update: what the server must generate, unload and save.
+pub struct Plan {
+    /// Chunks that must reach a higher status: (key, status before, status now).
+    raised: Vec<(i64, u8, u8)> = []
+    /// Chunks whose level went above LEVEL_MAX, with the status they had.
+    unloaded: Vec<(i64, u8)> = []
+}
+
+pub struct ChunkMap {
+    tickets: Vec<Ticket> = []
+    holders: Map<i64, Holder> = Map.new()
+    /// The status of each chunk on disk (ChunkMap.chunkTypeCache), for the full-chunk check.
+    disk: Map<i64, u8> = Map.new()
+}
+
+pub fn ChunkMap.add_ticket(mut m: ChunkMap, t: Ticket) {
+    m.tickets.push(t)
+}
+
+pub fn ChunkMap.remove_ticket(mut m: ChunkMap, kind: TicketKind, x: i32, z: i32, owner: i64) {
+    m.tickets.retain { t => !(t.kind == kind && t.x == x && t.z == z && t.owner == owner) }
+}
+
+pub fn ChunkMap.remove_owner(mut m: ChunkMap, kind: TicketKind, owner: i64) {
+    m.tickets.retain { t => !(t.kind == kind && t.owner == owner) }
+}
+
+/// TicketStorage.purgeStaleTickets: timed tickets lose a tick; those below zero end. Vanilla
+/// skips this while the game is frozen.
+pub fn ChunkMap.purge(mut m: ChunkMap) {
+    for i in 0..m.tickets.len() {
+        if m.tickets[i].timed {
+            m.tickets[i].ticks_left -= 1
+        }
+    }
+    m.tickets.retain { t => !t.timed || t.ticks_left >= 0 }
+}
+
+/// The level of every chunk that has one at or below LEVEL_MAX: the lowest ticket level plus
+/// the Chebyshev distance to the ticket.
+pub fn ChunkMap.levels(m: ChunkMap) -> Map<i64, i32> {
+    let out: Map<i64, i32> = Map.new()
+    for t in m.tickets {
+        let reach = LEVEL_MAX - t.level + t.radius
+        if reach < t.radius {
+            continue
+        }
+        for dx in -reach..=reach {
+            for dz in -reach..=reach {
+                let level = t.level + std.num.max(0, std.num.max(dx.abs(), dz.abs()) - t.radius)
+                let key = chunk_key(t.x + dx, t.z + dz)
+                let lower = match (try out.get(key)).ok() {
+                    .Some(l) => level < l,
+                    .None => true,
+                }
+                if lower {
+                    out.insert(key, level)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Applies the tickets: holders get their new levels, statuses rise (never fall) to what the
+/// level needs, and holders above LEVEL_MAX go. A chunk that gets a holder again starts at its
+/// disk status.
+pub fn ChunkMap.update(mut m: ChunkMap) -> Plan {
+    let plan = Plan {}
+    let levels = m.levels()
+    let keys: Vec<i64> = m.holders.keys()
+    for key in keys {
+        if !levels.contains(key) {
+            let .Some(h) = m.holders.remove(key) else { continue }
+            plan.unloaded.push((key, h.status))
+        }
+    }
+    let wanted: Vec<i64> = levels.keys()
+    for key in wanted {
+        let level = levels.get(key) ?? LEVEL_MAX
+        let h = m.holders.get(key) ?? Holder { level, status: m.disk.get(key) ?? STATUS_EMPTY }
+        let before = if m.holders.contains(key) { h.status } else { STATUS_EMPTY }
+        h.level = level
+        let target = status_for_level(level) ?? STATUS_EMPTY
+        if target > h.status {
+            h.status = target
+        }
+        if level <= LEVEL_FULL {
+            h.accessible = true
+        }
+        if h.status > before {
+            plan.raised.push((key, before, h.status))
+        }
+        m.holders.insert(key, h)
+    }
+    plan
+}
+
+pub fn ChunkMap.holder(m: ChunkMap, cx: i32, cz: i32) -> Option<Holder> {
+    (try m.holders.get(chunk_key(cx, cz))).ok()
+}
+
+/// A full chunk that game logic can use (level 33 or below).
+pub fn ChunkMap.is_full(m: ChunkMap, cx: i32, cz: i32) -> bool {
+    match (try m.holders.get(chunk_key(cx, cz))).ok() {
+        .Some(h) => h.level <= LEVEL_FULL && h.status == STATUS_FULL,
+        .None => false,
+    }
+}
+
+pub fn ChunkMap.is_block_ticking(m: ChunkMap, cx: i32, cz: i32) -> bool {
+    match (try m.holders.get(chunk_key(cx, cz))).ok() {
+        .Some(h) => h.level <= LEVEL_BLOCK_TICKING,
+        .None => false,
+    }
+}
+
+pub fn ChunkMap.is_entity_ticking(m: ChunkMap, cx: i32, cz: i32) -> bool {
+    match (try m.holders.get(chunk_key(cx, cz))).ok() {
+        .Some(h) => h.level <= LEVEL_ENTITY_TICKING,
+        .None => false,
+    }
+}
+
+/// ChunkMap.save's status checks: a proto chunk never replaces a full chunk on disk, and an
+/// empty chunk is not written.
+pub fn ChunkMap.may_write(m: ChunkMap, key: i64, status: u8) -> bool {
+    if status == STATUS_EMPTY {
+        return false
+    }
+    status == STATUS_FULL || (m.disk.get(key) ?? STATUS_EMPTY) != STATUS_FULL
+}
+
+/// Records a write (ChunkMap.markPosition).
+pub fn ChunkMap.wrote(mut m: ChunkMap, key: i64, status: u8) {
+    m.disk.insert(key, status)
+}
+
+/// ChunkHolder.refreshAccessibility after a save.
+pub fn ChunkMap.refresh_accessibility(mut m: ChunkMap, key: i64) {
+    if (try m.holders.get(key)).ok() is .Some(h) {
+        let fresh = h
+        fresh.accessible = h.level <= LEVEL_FULL
+        m.holders.insert(key, fresh)
+    }
+}

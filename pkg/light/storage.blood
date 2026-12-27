@@ -1,0 +1,294 @@
+/// Light section storage (vanilla LayerLightSectionStorage, with the sky light additions).
+namespace light
+
+@derive(Copy, Eq, Show)
+pub enum Layer {
+    Block
+    Sky
+}
+
+priv const HAS_DATA_BIT: u8 = 32
+priv const NEIGHBOR_BITS: u8 = 31
+
+pub struct Storage {
+    pub layer: Layer
+    priv states: Map<i64, u8>
+    priv columns_with_sources: Set<i64>
+    priv layers: Map<i64, DataLayer>
+    priv queued: Map<i64, DataLayer>
+    priv retain: Set<i64>
+    priv to_remove: Vec<i64>
+    priv inconsistent: bool
+    /// Sections whose light changed since the last `take_affected` (vanilla
+    /// sectionsAffectedByLightUpdates), in first-change order.
+    priv affected: Vec<i64>
+    priv affected_set: Set<i64>
+    // Sky only: the section y above the highest stored section of each column, and the lowest
+    // section y ever stored. The default top is `lowest_y`.
+    priv top_sections: Map<i64, i32>
+    priv lowest_y: i32
+}
+
+pub fn Storage.new(layer: Layer) -> Storage {
+    Storage {
+        layer,
+        states: Map.new(),
+        columns_with_sources: Set.new(),
+        layers: Map.new(),
+        queued: Map.new(),
+        retain: Set.new(),
+        to_remove: [],
+        inconsistent: false,
+        affected: [],
+        affected_set: Set.new(),
+        top_sections: Map.new(),
+        lowest_y: 2147483647,
+    }
+}
+
+pub fn Storage.storing(s: Storage, section: i64) -> bool { s.layers.contains(section) }
+
+pub fn Storage.layer_at(s: Storage, section: i64) -> Option<view DataLayer> { s.layers.get_view(section) }
+
+/// getDataLayerData: queued data first, then stored data.
+pub fn Storage.data(s: Storage, section: i64) -> Option<view DataLayer> {
+    if s.queued.get_view(section) is .Some(l) { return .Some(l) }
+    s.layers.get_view(section)
+}
+
+pub fn Storage.stored_level(s: Storage, block: i64) -> u8 {
+    let .Some(l) = s.layers.get_view(block_to_section(block)) else { return 0 }
+    l.get(block_x(block), block_y(block), block_z(block))
+}
+
+priv fn Storage.mark_affected(mut s: Storage, section: i64) {
+    if s.affected_set.insert(section) { s.affected.push(section) }
+}
+
+pub fn Storage.set_stored_level(mut s: Storage, block: i64, level: u8) {
+    let section: i64 = block_to_section(block)
+    let x: i32 = block_x(block)
+    let y: i32 = block_y(block)
+    let z: i32 = block_z(block)
+    let _ = s.layers.modify(section) { mut l => l.set(x, y, z, level) }
+    let min_x: i32 = (x - 1) >> 4
+    let max_x: i32 = (x + 1) >> 4
+    let min_y: i32 = (y - 1) >> 4
+    let max_y: i32 = (y + 1) >> 4
+    let min_z: i32 = (z - 1) >> 4
+    let max_z: i32 = (z + 1) >> 4
+    for sx in min_x..=max_x {
+        for sy in min_y..=max_y {
+            for sz in min_z..=max_z {
+                s.mark_affected(section_key(sx, sy, sz))
+            }
+        }
+    }
+}
+
+/// Changes a whole layer in place (vanilla getDataLayerToWrite).
+pub fn Storage.write_layer(mut s: Storage, section: i64, f: (mut DataLayer) -> ()) {
+    let _ = s.layers.modify(section) { mut l => f(mut l) }
+}
+
+priv fn Storage.mark_section_and_neighbors(mut s: Storage, section: i64) {
+    for dz in -1i32..=1 {
+        for dx in -1i32..=1 {
+            for dy in -1i32..=1 {
+                s.mark_affected(section_offset(section, dx, dy, dz))
+            }
+        }
+    }
+}
+
+pub fn Storage.take_affected(mut s: Storage) -> Vec<i64> {
+    s.affected_set.clear()
+    std.mem.replace(mut s.affected, [])
+}
+
+pub fn Storage.has_inconsistencies(s: Storage) -> bool { s.inconsistent }
+
+pub fn Storage.set_light_enabled(mut s: Storage, column: i64, enable: bool) {
+    if enable {
+        let _ = s.columns_with_sources.insert(column)
+    } else {
+        let _ = s.columns_with_sources.remove(column)
+    }
+}
+
+pub fn Storage.light_on_in_section(s: Storage, section: i64) -> bool {
+    s.columns_with_sources.contains(zero_node(section))
+}
+
+pub fn Storage.light_on_in_column(s: Storage, column: i64) -> bool {
+    s.columns_with_sources.contains(column)
+}
+
+pub fn Storage.retain_data(mut s: Storage, column: i64, retain: bool) {
+    if retain {
+        let _ = s.retain.insert(column)
+    } else {
+        let _ = s.retain.remove(column)
+    }
+}
+
+pub fn Storage.queue_section_data(mut s: Storage, section: i64, move data: Option<DataLayer>) {
+    match move data {
+        .Some(l) => {
+            s.queued.insert(section, move l)
+            s.inconsistent = true
+        },
+        .None => {
+            let _ = s.queued.remove(section)
+        },
+    }
+}
+
+pub fn Storage.update_section_status(mut s: Storage, section: i64, empty: bool) {
+    let state: u8 = s.states.lookup(section) ?? 0u8
+    let new_state: u8 = if empty { state & ~HAS_DATA_BIT } else { state | HAS_DATA_BIT }
+    if state == new_state { return }
+    s.put_state(section, new_state)
+    for dx in -1i32..=1 {
+        for dy in -1i32..=1 {
+            for dz in -1i32..=1 {
+                if dx == 0 && dy == 0 && dz == 0 { continue }
+                let n: i64 = section_offset(section, dx, dy, dz)
+                let ns: u8 = s.states.lookup(n) ?? 0u8
+                let count: u8 = ns & NEIGHBOR_BITS
+                let new_count: u8 = if empty { count - 1 } else { count + 1 }
+                s.put_state(n, (ns & ~NEIGHBOR_BITS) | (new_count & NEIGHBOR_BITS))
+            }
+        }
+    }
+}
+
+priv fn Storage.put_state(mut s: Storage, section: i64, state: u8) {
+    if state != 0 {
+        let had: bool = s.states.contains(section)
+        s.states.insert(section, state)
+        if !had { s.initialize_section(section) }
+    } else if s.states.remove(section).is_some() {
+        s.to_remove.push(section)
+        s.inconsistent = true
+    }
+}
+
+priv fn Storage.initialize_section(mut s: Storage, section: i64) {
+    for i in 0..s.to_remove.len() {
+        if s.to_remove[i] == section {
+            let _ = s.to_remove.remove(i) ?? 0
+            return
+        }
+    }
+    let l: DataLayer = s.create_layer(section)
+    s.layers.insert(section, move l)
+    s.on_node_added(section)
+    s.mark_section_and_neighbors(section)
+    s.inconsistent = true
+}
+
+priv fn Storage.top_section(s: Storage, column: i64) -> i32 {
+    s.top_sections.lookup(column) ?? s.lowest_y
+}
+
+priv fn Storage.create_layer(s: Storage, section: i64) -> DataLayer {
+    if s.queued.get_view(section) is .Some(q) { return q.to_owned() }
+    if s.layer is .Block { return DataLayer.filled(0) }
+    let top: i32 = s.top_section(zero_node(section))
+    if top != s.lowest_y && section_y(section) < top {
+        let above: i64 = loop (k: i64 = section_offset(section, 0, 1, 0)) {
+            if s.layers.contains(k) { break k }
+            continue(section_offset(k, 0, 1, 0))
+        }
+        if s.layers.get_view(above) is .Some(l) { return DataLayer.repeat_first_slice(l) }
+        return DataLayer.filled(0)
+    }
+    if s.light_on_in_section(section) { DataLayer.filled(15) } else { DataLayer.filled(0) }
+}
+
+priv fn Storage.on_node_added(mut s: Storage, section: i64) {
+    if s.layer is .Block { return }
+    let y: i32 = section_y(section)
+    if s.lowest_y > y { s.lowest_y = y }
+    let column: i64 = zero_node(section)
+    if s.top_section(column) < y + 1 { s.top_sections.insert(column, y + 1) }
+}
+
+priv fn Storage.on_node_removed(mut s: Storage, section: i64) {
+    if s.layer is .Block { return }
+    let column: i64 = zero_node(section)
+    let y: i32 = section_y(section)
+    if s.top_section(column) != y + 1 { return }
+    let node: i64 = section
+    while !s.storing(node) && s.has_data_at_or_below(y) {
+        y -= 1
+        node = section_offset(node, 0, -1, 0)
+    }
+    if s.storing(node) {
+        s.top_sections.insert(column, y + 1)
+    } else {
+        let _ = s.top_sections.remove(column)
+    }
+}
+
+pub fn Storage.has_data_at_or_below(s: Storage, section_y: i32) -> bool { section_y >= s.lowest_y }
+
+pub fn Storage.is_above_data(s: Storage, section: i64) -> bool {
+    let top: i32 = s.top_section(zero_node(section))
+    top == s.lowest_y || section_y(section) >= top
+}
+
+pub fn Storage.top_section_y(s: Storage, column: i64) -> i32 { s.top_section(column) }
+pub fn Storage.bottom_section_y(s: Storage) -> i32 { s.lowest_y }
+
+/// markNewInconsistencies: drop removed sections and move queued data into stored sections.
+pub fn Storage.apply_inconsistencies(mut s: Storage) {
+    if !s.inconsistent { return }
+    s.inconsistent = false
+    let removed: Vec<i64> = std.mem.replace(mut s.to_remove, [])
+    for node in removed {
+        let queued: Option<DataLayer> = s.queued.remove(node)
+        let stored: Option<DataLayer> = s.layers.remove(node)
+        if s.retain.contains(zero_node(node)) {
+            match move queued {
+                .Some(q) => s.queued.insert(node, move q),
+                .None => if stored is .Some(st) { s.queued.insert(node, st.clone()) },
+            }
+        }
+    }
+    for node in removed {
+        s.on_node_removed(node)
+    }
+    let keys: Vec<i64> = s.queued.keys_view().to_vec()
+    for k in keys {
+        if s.storing(k) {
+            let .Some(data) = s.queued.remove(k) else { continue }
+            s.layers.insert(k, move data)
+        }
+    }
+}
+
+/// Sky light value for gameplay (SkyLightSectionStorage.getLightValue, visible data).
+pub fn Storage.sky_value(s: Storage, block: i64) -> u8 {
+    let section: i64 = block_to_section(block)
+    let sy: i32 = section_y(section)
+    let top: i32 = s.top_section(zero_node(section))
+    if top != s.lowest_y && sy < top {
+        let node: i64 = section
+        let y: i32 = sy
+        loop {
+            if s.layers.get_view(node) is .Some(l) {
+                if node == section { return l.get(block_x(block), block_y(block), block_z(block)) }
+                return l.get(block_x(block), 0, block_z(block))
+            }
+            y += 1
+            if y >= top { return 15 }
+            node = section_offset(node, 0, 1, 0)
+        }
+    }
+    15
+}
+
+/// Block light value for gameplay.
+pub fn Storage.block_value(s: Storage, block: i64) -> u8 { s.stored_level(block) }

@@ -1,0 +1,433 @@
+// Brain behaviors: the Behavior and OneShot life cycle (status, duration from the level random,
+// entry memory conditions), GateBehavior and RunOne with their ShufflingList, and the behavior
+// kinds that brain mobs share.
+namespace entity
+
+/// The behavior kinds, with their parameters.
+@derive(Copy, Eq, Show)
+pub enum BehaviorKind {
+    Gate
+    DoNothing
+    RandomStroll { speed: f32, h: i32, v: i32 }
+    MoveToTargetSink
+    LookAtTargetSink
+    SetEntityLookTarget { type_id: u32, max_dist: f32 }
+    Swim { chance: f32 }
+    CountDownCooldownTicks { memory: u32 }
+    UpdateActivityFromSchedule
+    SetWalkTargetFromBlockMemory { memory: u32, speed: f32, close_enough: i32, too_far: i32, too_long: i32 }
+    StrollToPoi { memory: u32, speed: f32, close_enough: i32, max_dist: i32 }
+    StrollAroundPoi { memory: u32, speed: f32, max_dist: i32 }
+    ValidateNearbyPoi { memory: u32 }
+    SetWalkTargetFromLookTarget { speed: f32, close_enough: i32 }
+    AcquirePoi { filter: PoiFilter, memory: u32, adult_only: bool, event: i8 }
+    AssignProfession
+    ResetProfession
+    GoToPotentialJobSite { speed: f32 }
+}
+
+/// One child of a gate with its ShufflingList weight.
+pub struct GateChild {
+    pub node: BehaviorNode
+    pub weight: i32
+    pub rand_weight: f64 = 0.0
+}
+
+/// One behavior (`BehaviorControl`) with its state.
+pub struct BehaviorNode {
+    pub kind: BehaviorKind = .DoNothing
+    pub running: bool = false
+    pub one_shot: bool = false
+    pub end_timestamp: i64 = 0
+    pub min_duration: i32 = 60
+    pub max_duration: i32 = 60
+    pub entry: Vec<(u32, MemoryStatus)> = []
+    /// GateBehavior.
+    pub children: Vec<GateChild> = []
+    pub shuffled: bool = false
+    pub run_one: bool = false
+    pub exit_erased: Vec<u32> = []
+    /// The ShufflingList random (vanilla creates it with its own seed).
+    pub rng: core.LegacyRandom = core.LegacyRandom.new(0)
+    /// MoveToTargetSink.
+    pub cooldown: i32 = 0
+    pub path_target: Option<(i32, i32, i32)> = .None
+    pub pending_path: Option<Path> = .None
+    pub speed: f32 = 0.0
+    /// AcquirePoi.
+    pub next_start: i64 = 0
+    pub retries: Vec<RetryMarker> = []
+}
+
+/// A `Behavior` with entry conditions and a duration range.
+pub fn behavior(kind: BehaviorKind, move entry: Vec<(u32, MemoryStatus)>, min: i32, max: i32) -> BehaviorNode {
+    BehaviorNode { kind, entry, min_duration: min, max_duration: max }
+}
+
+/// A `OneShot` (BehaviorBuilder trigger) with its memory accessors as entry conditions.
+pub fn one_shot(kind: BehaviorKind, move entry: Vec<(u32, MemoryStatus)>) -> BehaviorNode {
+    BehaviorNode { kind, entry, one_shot: true }
+}
+
+/// `GateBehavior`; `RunOne` is shuffled and runs one.
+priv fn gate(move entry: Vec<(u32, MemoryStatus)>, move exit_erased: Vec<u32>, shuffled: bool, run_one: bool, move children: Vec<(BehaviorNode, i32)>, mut seed_source: core.LegacyRandom) -> BehaviorNode {
+    let list: Vec<GateChild> = []
+    for c in children { list.push(GateChild { node: c.0.clone(), weight: c.1 }) }
+    BehaviorNode { kind: .Gate, entry, exit_erased, shuffled, run_one, children: list, rng: core.LegacyRandom.new(seed_source.next_long()) }
+}
+
+pub fn run_one(move children: Vec<(BehaviorNode, i32)>, mut seed_source: core.LegacyRandom) -> BehaviorNode {
+    gate([], [], true, true, children, mut seed_source)
+}
+
+/// `getRequiredMemories`.
+pub fn behavior_required_memories(n: BehaviorNode) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for q in n.entry { out.push(q.0) }
+    for c in n.children {
+        for m in behavior_required_memories(c.node) { out.push(m) }
+    }
+    out
+}
+
+priv fn entry_met(b: Brain, n: BehaviorNode) -> bool {
+    for q in n.entry {
+        if !b.memories.check(q.0, q.1) { return false }
+    }
+    true
+}
+
+/// `ShufflingList.shuffle`: one float per entry, then a stable sort by -random^(1/weight).
+priv fn shuffle_children(mut n: BehaviorNode) {
+    for i in 0..n.children.len() {
+        let r = n.rng.next_float()
+        n.children[i].rand_weight = -std.f64.pow(r.to_f64(), (1.0f32 / n.children[i].weight.to_f32()).to_f64())
+    }
+    let list = std.mem.take(mut n.children)
+    let sorted: Vec<GateChild> = []
+    for c in move list {
+        let at = sorted.len()
+        while at > 0 && sorted[at - 1].rand_weight > c.rand_weight { at -= 1 }
+        let _ = try sorted.insert(at, c)
+    }
+    n.children = sorted
+}
+
+/// `BehaviorControl.tryStart`.
+pub fn EntityWorld.behavior_try_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, time: i64) -> bool {
+    if n.kind == .Gate {
+        if !entry_met(b, n) { return false }
+        n.running = true
+        if n.shuffled { shuffle_children(mut n) }
+        for i in 0..n.children.len() {
+            if n.children[i].node.running { continue }
+            let child = std.mem.replace(mut n.children[i].node, BehaviorNode {})
+            let started = w.behavior_try_start(mut lvl, mut e, mut b, mut child, time)
+            n.children[i].node = child
+            if started && n.run_one { break }
+        }
+        return true
+    }
+    if n.one_shot {
+        if !entry_met(b, n) { return false }
+        if w.one_shot_trigger(mut lvl, mut e, mut b, mut n, time) {
+            n.running = true
+            return true
+        }
+        return false
+    }
+    if !entry_met(b, n) || !w.behavior_extra_start(mut lvl, mut e, mut b, mut n, time) { return false }
+    n.running = true
+    let duration = n.min_duration + w.random.next_int_bound(n.max_duration + 1 - n.min_duration)
+    n.end_timestamp = time + duration.to_i64()
+    w.behavior_start(mut lvl, mut e, mut b, mut n, time)
+    true
+}
+
+/// `BehaviorControl.tickOrStop`.
+pub fn EntityWorld.behavior_tick_or_stop(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, time: i64) {
+    if n.kind == .Gate {
+        for i in 0..n.children.len() {
+            if !n.children[i].node.running { continue }
+            let child = std.mem.replace(mut n.children[i].node, BehaviorNode {})
+            w.behavior_tick_or_stop(mut lvl, mut e, mut b, mut child, time)
+            n.children[i].node = child
+        }
+        let any = false
+        for c in n.children {
+            if c.node.running { any = true }
+        }
+        if !any { w.behavior_stop(mut lvl, mut e, mut b, mut n, time) }
+        return
+    }
+    if n.one_shot {
+        n.running = false
+        return
+    }
+    if !(time > n.end_timestamp) && w.behavior_can_still_use(mut lvl, mut e, mut b, mut n, time) {
+        w.behavior_tick(mut lvl, mut e, mut b, mut n, time)
+    } else {
+        w.behavior_stop(mut lvl, mut e, mut b, mut n, time)
+    }
+}
+
+/// `BehaviorControl.doStop`.
+pub fn EntityWorld.behavior_stop(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, time: i64) {
+    n.running = false
+    if n.kind == .Gate {
+        for i in 0..n.children.len() {
+            if !n.children[i].node.running { continue }
+            let child = std.mem.replace(mut n.children[i].node, BehaviorNode {})
+            w.behavior_stop(mut lvl, mut e, mut b, mut child, time)
+            n.children[i].node = child
+        }
+        for m in n.exit_erased { b.memories.erase(m) }
+        return
+    }
+    if n.one_shot { return }
+    w.behavior_on_stop(mut lvl, mut e, mut b, mut n, time)
+}
+
+priv fn walk_target_block(t: WalkTarget) -> (i32, i32, i32) { (floor(t.target.x), floor(t.target.y), floor(t.target.z)) }
+
+priv fn manhattan_i(a: (i32, i32, i32), b: (i32, i32, i32)) -> i32 {
+    let dx = a.0 - b.0
+    let dy = a.1 - b.1
+    let dz = a.2 - b.2
+    (if dx < 0 { -dx } else { dx }) + (if dy < 0 { -dy } else { dy }) + (if dz < 0 { -dz } else { dz })
+}
+
+priv fn brain_walk_target(b: Brain) -> Option<WalkTarget> {
+    match b.memories.get(mem("walk_target")) {
+        .Some(.Walk(t)) => .Some(t),
+        _ => .None,
+    }
+}
+
+priv fn reached_target(e: Entity, t: WalkTarget) -> bool {
+    manhattan_i(walk_target_block(t), (e.block_x(), e.block_y(), e.block_z())) <= t.close_enough
+}
+
+/// `MoveToTargetSink.tryComputePath`.
+priv fn EntityWorld.try_compute_path(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, t: WalkTarget, time: i64) -> bool {
+    let target = walk_target_block(t)
+    let path = w.nav_create_path(mut lvl, mut e, target, 0)
+    n.speed = t.speed
+    let cant = mem("cant_reach_walk_target_since")
+    if reached_target(e, t) {
+        b.memories.erase(cant)
+    } else {
+        let can_reach = match path {
+            .Some(p) => p.reached,
+            .None => false,
+        }
+        if can_reach {
+            b.memories.erase(cant)
+        } else if !b.memories.has(cant) {
+            b.memories.set(cant, .Long(time))
+        }
+        if path.is_some() {
+            n.pending_path = path
+            return true
+        }
+        // TODO: `DefaultRandomPos.getPosTowards` for a partial step toward an unreachable target.
+    }
+    false
+}
+
+/// `checkExtraStartConditions` by kind.
+priv fn EntityWorld.behavior_extra_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, time: i64) -> bool {
+    match n.kind {
+        .MoveToTargetSink => {
+            if n.cooldown > 0 {
+                n.cooldown -= 1
+                return false
+            }
+            let .Some(t) = brain_walk_target(b) else { return false }
+            let reached = reached_target(e, t)
+            if !reached && w.try_compute_path(mut lvl, mut e, mut b, mut n, t, time) {
+                n.path_target = .Some(walk_target_block(t))
+                return true
+            }
+            b.memories.erase(mem("walk_target"))
+            if reached { b.memories.erase(mem("cant_reach_walk_target_since")) }
+            false
+        },
+        .Swim { .. } => e.is_in_water() && fluid_height_of(e, vanilla.id.fluid.WATER) > (if e.eye_height < 0.4f32 { 0.0 } else { 0.4 }) || e.is_in_lava(),
+        .GoToPotentialJobSite { .. } => go_to_job_site_can_start(b),
+        _ => true,
+    }
+}
+
+priv fn EntityWorld.behavior_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, time: i64) {
+    match n.kind {
+        .MoveToTargetSink => {
+            let path = std.mem.take(mut n.pending_path)
+            let _ = w.nav_move_to_path(mut lvl, mut e, path, n.speed.to_f64())
+            // TODO: the PATH memory holds the path object.
+        },
+        _ => {},
+    }
+}
+
+priv fn EntityWorld.behavior_can_still_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, time: i64) -> bool {
+    match n.kind {
+        .DoNothing => true,
+        .MoveToTargetSink => {
+            if n.path_target.is_none() { return false }
+            let .Some(t) = brain_walk_target(b) else { return false }
+            !nav_is_done(e) && !reached_target(e, t)
+        },
+        .LookAtTargetSink => b.memories.has(mem("look_target")),
+        .GoToPotentialJobSite { .. } => b.memories.has(mem("potential_job_site")),
+        .Swim { .. } => e.is_in_water() && fluid_height_of(e, vanilla.id.fluid.WATER) > (if e.eye_height < 0.4f32 { 0.0 } else { 0.4 }) || e.is_in_lava(),
+        _ => false,
+    }
+}
+
+priv fn EntityWorld.behavior_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, time: i64) {
+    match n.kind {
+        .MoveToTargetSink => {
+            let .Some(t) = brain_walk_target(b) else { return }
+            let .Some(last) = n.path_target else { return }
+            let cur = walk_target_block(t)
+            let dx = (cur.0 - last.0).to_f64()
+            let dy = (cur.1 - last.1).to_f64()
+            let dz = (cur.2 - last.2).to_f64()
+            if dx * dx + dy * dy + dz * dz > 4.0 && w.try_compute_path(mut lvl, mut e, mut b, mut n, t, time) {
+                n.path_target = .Some(cur)
+                w.behavior_start(mut lvl, mut e, mut b, mut n, time)
+            }
+        },
+        .LookAtTargetSink => {
+            if b.memories.get(mem("look_target")) is .Some(.Look { pos, .. }) { look_at(mut e, pos.x, pos.y, pos.z) }
+        },
+        .Swim { chance } => {
+            if e.random.next_float() < chance { e.mob.jump = true }
+        },
+        .GoToPotentialJobSite { speed } => {
+            if b.memories.get(mem("potential_job_site")) is .Some(.Global(g)) { set_walk_and_look_block(mut b, g.pos, speed, 1) }
+        },
+        _ => {},
+    }
+}
+
+priv fn EntityWorld.behavior_on_stop(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, time: i64) {
+    match n.kind {
+        .MoveToTargetSink => {
+            if brain_walk_target(b) is .Some(t) {
+                if !reached_target(e, t) && e.mob.nav.is_stuck { n.cooldown = w.random.next_int_bound(40) }
+            }
+            nav_stop(mut e)
+            b.memories.erase(mem("walk_target"))
+            b.memories.erase(mem("path"))
+            n.path_target = .None
+        },
+        .LookAtTargetSink => b.memories.erase(mem("look_target")),
+        .GoToPotentialJobSite { .. } => w.go_to_job_site_stop(mut b),
+        _ => {},
+    }
+}
+
+priv fn walk_to(mut b: Brain, x: f64, y: f64, z: f64, speed: f32, close_enough: i32) {
+    b.memories.set(mem("walk_target"), .Walk(WalkTarget { target: v3(x, y, z), speed, close_enough }))
+}
+
+priv fn global_pos_memory(b: Brain, m: u32) -> Option<GlobalPos> {
+    match b.memories.get(m) {
+        .Some(.Global(g)) => .Some(g),
+        _ => .None,
+    }
+}
+
+/// The trigger of a `OneShot` by kind.
+priv fn EntityWorld.one_shot_trigger(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, time: i64) -> bool {
+    match n.kind {
+        .RandomStroll { speed, h, v } => {
+            match w.land_random_pos(mut lvl, mut e, h, v) {
+                .Some(p) => walk_to(mut b, p.x, p.y, p.z, speed, 0),
+                .None => b.memories.erase(mem("walk_target")),
+            }
+            true
+        },
+        .SetEntityLookTarget { type_id, max_dist } => {
+            let .Some(.Entities(ids)) = b.memories.get(mem("visible_mobs")) else { return false }
+            let range = (max_dist * max_dist).to_f64()
+            for id in ids {
+                let .Some(t) = w.get(id) else { continue }
+                if (type_id == 0 || t.type_id == type_id) && t.pos.distance_to_sqr(e.pos) <= range {
+                    b.memories.set(mem("look_target"), .Look { pos: v3(t.pos.x, t.eye_y(), t.pos.z), entity: id })
+                    return true
+                }
+            }
+            false
+        },
+        .SetWalkTargetFromLookTarget { speed, close_enough } => {
+            let .Some(.Look { pos, .. }) = b.memories.get(mem("look_target")) else { return false }
+            walk_to(mut b, pos.x, pos.y, pos.z, speed, close_enough)
+            true
+        },
+        .CountDownCooldownTicks { memory } => {
+            let .Some(.Int(v)) = b.memories.get(memory) else { return false }
+            if v - 1 <= 0 { b.memories.erase(memory) } else { b.memories.set(memory, .Int(v - 1)) }
+            true
+        },
+        .UpdateActivityFromSchedule => {
+            b.update_from_schedule(w.game_time, w.env.day_time)
+            true
+        },
+        .SetWalkTargetFromBlockMemory { memory, speed, close_enough, too_far, too_long } => {
+            let .Some(g) = global_pos_memory(b, memory) else { return false }
+            let cant: Option<i64> = match b.memories.get(mem("cant_reach_walk_target_since")) {
+                .Some(.Long(t)) => .Some(t),
+                _ => .None,
+            }
+            if g.dimension != "minecraft:overworld" || cant is .Some(c) && time - c > too_long.to_i64() {
+                // TODO: other dimensions; vanilla compares with the entity's dimension.
+                b.memories.erase(memory)
+                return true
+            }
+            let dist = manhattan_i((g.pos.x, g.pos.y, g.pos.z), (e.block_x(), e.block_y(), e.block_z()))
+            if dist > too_far {
+                // TODO: `DefaultRandomPos.getPosTowards` toward a far target.
+                return true
+            }
+            walk_to(mut b, g.pos.x.to_f64() + 0.5, g.pos.y.to_f64(), g.pos.z.to_f64() + 0.5, speed, close_enough)
+            true
+        },
+        .StrollToPoi { memory, speed, close_enough, max_dist } => {
+            let .Some(g) = global_pos_memory(b, memory) else { return false }
+            let dx = g.pos.x.to_f64() + 0.5 - e.pos.x
+            let dy = g.pos.y.to_f64() + 0.5 - e.pos.y
+            let dz = g.pos.z.to_f64() + 0.5 - e.pos.z
+            if dx * dx + dy * dy + dz * dz < (max_dist * max_dist).to_f64() { walk_to(mut b, g.pos.x.to_f64() + 0.5, g.pos.y.to_f64(), g.pos.z.to_f64() + 0.5, speed, close_enough) }
+            true
+        },
+        .StrollAroundPoi { memory, speed, max_dist } => {
+            let .Some(g) = global_pos_memory(b, memory) else { return false }
+            let dx = g.pos.x.to_f64() + 0.5 - e.pos.x
+            let dy = g.pos.y.to_f64() + 0.5 - e.pos.y
+            let dz = g.pos.z.to_f64() + 0.5 - e.pos.z
+            if dx * dx + dy * dy + dz * dz < (max_dist * max_dist).to_f64() {
+                if w.land_random_pos(mut lvl, mut e, 8, 6) is .Some(p) { walk_to(mut b, p.x, p.y, p.z, speed, 1) }
+            }
+            true
+        },
+        .ValidateNearbyPoi { memory } => {
+            let .Some(g) = global_pos_memory(b, memory) else { return false }
+            let dx = g.pos.x.to_f64() + 0.5 - e.pos.x
+            let dy = g.pos.y.to_f64() + 0.5 - e.pos.y
+            let dz = g.pos.z.to_f64() + 0.5 - e.pos.z
+            if dx * dx + dy * dy + dz * dz > 256.0 { return false }
+            let state = block(mut lvl, g.pos.x, g.pos.y, g.pos.z)
+            let here = w.poi.type_at(g.pos)
+            // TODO: occupied beds also make the memory invalid (`bedIsOccupied`).
+            if here.is_none() || poi_type_of_state(state) != here {
+                b.memories.erase(memory)
+                w.poi.release(g.pos)
+            }
+            true
+        },
+        _ => w.village_one_shot(mut lvl, mut e, mut b, mut n, time),
+    }
+}

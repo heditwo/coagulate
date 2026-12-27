@@ -1,0 +1,496 @@
+/// The decoration step: placed features, placement modifiers, block state providers and the
+/// feature dispatcher. Feature configs stay JSON values; each feature reads what it needs.
+namespace worldgen
+
+/// Data shared by all decoration runs of one dimension.
+pub struct FeatureData {
+    pub pack: DataPack
+    pub palette: Palette
+    pub tags: BlockTags
+    pub biomes: BiomeRegistry
+    pub seed: i64
+    priv configured: Map<str, std.json.Value>
+    priv placed: Map<str, std.json.Value>
+    /// For each biome index, the placed feature ids of all its steps (`hasFeature`).
+    pub biome_features: Vec<Vec<str>>
+    /// The placed feature ids of each step, in `FeatureSorter` order.
+    pub steps: Vec<Vec<str>>
+    /// For each biome index, its features step by step.
+    pub biome_steps: Vec<Vec<Vec<str>>>
+}
+
+pub fn FeatureData.new(move pack: DataPack, possible_biomes: Vec<u32>, seed: i64) -> FeatureData fails { DataError } {
+    let biomes = BiomeRegistry.from_pack(pack)?
+    let biome_features: Vec<Vec<str>> = []
+    let biome_steps: Vec<Vec<Vec<str>>> = []
+    let n = pack.ids("worldgen/biome").len()
+    for i in 0..n {
+        let steps = biome_feature_steps(pack, biomes.name(i.to_u32()))?
+        let flat: Vec<str> = []
+        for s in steps { for f in s { if !flat.contains(f) { flat.push(f.clone()) } } }
+        biome_features.push(flat)
+        biome_steps.push(steps)
+    }
+    let sources: Vec<Vec<Vec<str>>> = []
+    for b in possible_biomes { sources.push(biome_steps[b.to_u64()].clone()) }
+    let steps = sort_features(sources)
+    let tags = BlockTags.new()
+    for t in ["minecraft:blocks_motion_in_heightmap", "minecraft:blocks_motion_in_heightmap_no_leaves"] { tags.load(pack, t)? }
+    for t in survive_tags() { tags.load(pack, t)? }
+    FeatureData { pack, palette: Palette.new(), tags, biomes, seed, configured: Map.new(), placed: Map.new(), biome_features, steps, biome_steps }
+}
+
+pub fn FeatureData.placed_json(mut d: FeatureData, id: str) -> std.json.Value fails { DataError } {
+    let key = full_id(id)
+    if d.placed.lookup(key) is .Some(v) { return v }
+    let v = d.pack.parse("worldgen/placed_feature", key)?
+    d.placed.insert(key, v.clone())
+    v
+}
+
+pub fn FeatureData.configured_json(mut d: FeatureData, id: str) -> std.json.Value fails { DataError } {
+    let key = full_id(id)
+    if d.configured.lookup(key) is .Some(v) { return v }
+    let v = d.pack.parse("worldgen/feature", key)?
+    d.configured.insert(key, v.clone())
+    v
+}
+
+/// A feature run: the region it writes into, plus the shared data.
+pub struct FeatureWorld {
+    pub level: Region
+    pub data: FeatureData
+    pub anchors: Anchors
+    /// `WorldGenRegion.getRandom()`.
+    pub random: Random
+}
+
+// ---- Block state providers ----
+
+/// `BlockStateProvider.getOptionalState`; `SOLID` stands for null.
+pub fn provide_optional(mut w: FeatureWorld, v: std.json.Value, mut random: Random, x: i32, y: i32, z: i32) -> u32 fails { DataError } {
+    if v.is_str() {
+        let s = json_str(v)?
+        if w.data.pack.lookup("worldgen/block_state_provider", s).is_some() {
+            let p = w.data.pack.parse("worldgen/block_state_provider", s)?
+            return provide_optional(mut w, p, mut random, x, y, z)?
+        }
+        return w.data.palette.id(s)
+    }
+    let .Some(tv) = json_opt(v, "type") else { return w.data.palette.parse_state(v)? }
+    let (_, t) = split_id(json_str(tv)?)
+    if t == "simple" { return w.data.palette.parse_state(json_field(v, "state")?)? }
+    if t == "weighted" {
+        let list = json_field(v, "entries")?
+        let weights: Vec<i32> = []
+        for i in 0..list.len() {
+            let .Some(e) = list.at_view(i) else { continue }
+            weights.push(json_i32(json_field(e.to_owned(), "weight")?)?)
+        }
+        let k = weighted_pick(mut random, weights)
+        let .Some(e) = list.at_view(k) else { return SOLID }
+        return w.data.palette.parse_state(json_field(e.to_owned(), "data")?)?
+    }
+    if t == "rule_based" {
+        let rules = json_field(v, "rules")?
+        for i in 0..rules.len() {
+            let .Some(e) = rules.at_view(i) else { continue }
+            let rule = e.to_owned()
+            let pred = BlockPredicate.parse(json_field(rule, "if_true")?, mut w.data)?
+            if pred.test(w, x, y, z) {
+                let s = provide_optional(mut w, json_field(rule, "then")?, mut random, x, y, z)?
+                if s != SOLID { return s }
+            }
+        }
+        if json_opt(v, "fallback") is .Some(f) { return provide_optional(mut w, f, mut random, x, y, z)? }
+        return SOLID
+    }
+    if t == "random_block" {
+        let names = holder_names(w.data.pack, "block", json_field(v, "blocks")?)?
+        if names.is_empty() { return SOLID }
+        let i = random.next_int_bound(names.len().to_i32()).to_u64()
+        return w.data.palette.id(names[i])
+    }
+    if t == "rotated" {
+        let s = provide(mut w, json_field(v, "state")?, mut random, x, y, z)?
+        let d = if json_opt(v, "direction") is .Some(dv) { direction_of(json_str(dv)?) } else { random.next_int_bound(6) }
+        let axis = if d < 2 { "y" } else if d < 4 { "z" } else { "x" }
+        let names: Vec<str> = ["down", "up", "north", "south", "west", "east"]
+        let ns = vanilla.block.with_value(s, "axis", axis) ?? s
+        ns = vanilla.block.with_value(ns, "facing", names[d.to_u64()]) ?? ns
+        return ns
+    }
+    if t == "randomized_int" {
+        let s = provide(mut w, json_field(v, "source")?, mut random, x, y, z)?
+        let prop = json_str(json_field(v, "property")?)?
+        if vanilla.block.value(s, prop).is_none() { return s }
+        let values = IntProvider.parse(json_field(v, "values")?)?
+        let n = values.sample(mut random)
+        return vanilla.block.with_value(s, prop, "$n") ?? s
+    }
+    if t == "copy_properties" {
+        let s = provide(mut w, json_field(v, "source")?, mut random, x, y, z)?
+        return copy_properties(s, w.level.get(x, y, z))
+    }
+    if t == "noise" || t == "dual_noise" || t == "noise_threshold" {
+        return provide_noise(mut w, v, t, mut random, x, y, z)?
+    }
+    fail DataError { fault: .UnknownType, detail: "block state provider $t" }
+}
+
+/// `BlockStateProvider.getState`: a null optional state falls back to the block in the world.
+pub fn provide(mut w: FeatureWorld, v: std.json.Value, mut random: Random, x: i32, y: i32, z: i32) -> u32 fails { DataError } {
+    let s = provide_optional(mut w, v, mut random, x, y, z)?
+    if s == SOLID { w.level.get(x, y, z) } else { s }
+}
+
+/// `BlockState.withPropertiesOf`: copies the properties that both blocks have.
+pub fn copy_properties(target: u32, source: u32) -> u32 {
+    let .Some(sb) = vanilla.block.block_of(source) else { return target }
+    let result = target
+    for i in 0..vanilla.block.property_count(sb) {
+        let .Some(name) = vanilla.block.property_name(sb, i) else { continue }
+        let .Some(val) = vanilla.block.value(source, name) else { continue }
+        result = vanilla.block.with_value(result, name, val) ?? result
+    }
+    result
+}
+
+priv fn noise_value(n: NoiseStack, x: i32, y: i32, z: i32, scale: f64) -> f32 {
+    n.get3(x.to_f64() * scale, y.to_f64() * scale, z.to_f64() * scale)
+}
+
+priv fn noise_pick(states: Vec<u32>, value: f32) -> u32 {
+    let placement = clamp_f32((1.0f32 + value) / 2.0f32, 0.0f32, 0.9999f32)
+    states[(placement * states.len().to_f32()).to_i32().to_u64()]
+}
+
+priv fn provider_noise(v: std.json.Value, key: str, seed: i64) -> NoiseStack fails { DataError } {
+    let params = NormalNoise.new(parse_noise_parameters(json_field(v, key)?)?)
+    let r = Random.worldgen(Random.legacy(seed))
+    params.create(mut r)
+}
+
+priv fn state_list(mut w: FeatureWorld, v: std.json.Value) -> Vec<u32> fails { DataError } {
+    let out: Vec<u32> = []
+    for i in 0..v.len() {
+        let .Some(e) = v.at_view(i) else { continue }
+        out.push(w.data.palette.parse_state(e.to_owned())?)
+    }
+    out
+}
+
+priv fn provide_noise(mut w: FeatureWorld, v: std.json.Value, t: str, mut random: Random, x: i32, y: i32, z: i32) -> u32 fails { DataError } {
+    let seed = json_field(v, "seed")?.as_i64() ?? 0
+    let scale = json_f32(json_field(v, "scale")?)?.to_f64()
+    let noise = provider_noise(v, "noise", seed)?
+    if t == "noise_threshold" {
+        let value = noise_value(noise, x, y, z, scale).to_f64()
+        let low = state_list(mut w, json_field(v, "low_states")?)?
+        let high = state_list(mut w, json_field(v, "high_states")?)?
+        if value < json_f32(json_field(v, "threshold")?)?.to_f64() {
+            return low[random.next_int_bound(low.len().to_i32()).to_u64()]
+        }
+        if random.next_float() < json_f32(json_field(v, "high_chance")?)? {
+            return high[random.next_int_bound(high.len().to_i32()).to_u64()]
+        }
+        return w.data.palette.parse_state(json_field(v, "default_state")?)?
+    }
+    let states = state_list(mut w, json_field(v, "states")?)?
+    if t == "noise" { return noise_pick(states, noise_value(noise, x, y, z, scale)) }
+    let slow = provider_noise(v, "slow_noise", seed)?
+    let slow_scale = json_f32(json_field(v, "slow_scale")?)?
+    let variety = json_field(v, "variety")?
+    let (vmin, vmax) = if variety.is_array() {
+        let .Some(a) = variety.at_view(0) else { return SOLID }
+        let .Some(b) = variety.at_view(1) else { return SOLID }
+        (json_i32(a.to_owned())?, json_i32(b.to_owned())?)
+    } else {
+        (json_i32(json_field(variety, "min_inclusive")?)?, json_i32(json_field(variety, "max_inclusive")?)?)
+    }
+    let variety_noise = slow_noise_at(slow, slow_scale, x, y, z).to_f64()
+    let local = clamped_map_f64(variety_noise, -1.0, 1.0, vmin.to_f64(), (vmax + 1).to_f64()).to_i32()
+    let possible: Vec<u32> = []
+    for i in 0..local {
+        possible.push(noise_pick(states, slow_noise_at(slow, slow_scale, x + i * 54545, y, z + i * 34234)))
+    }
+    noise_pick(possible, noise_value(noise, x, y, z, scale))
+}
+
+priv fn slow_noise_at(slow: NoiseStack, scale: f32, x: i32, y: i32, z: i32) -> f32 {
+    slow.get3((x.to_f32() * scale).to_f64(), (y.to_f32() * scale).to_f64(), (z.to_f32() * scale).to_f64())
+}
+
+/// Parses `NormalNoise` parameters from an inline JSON object.
+pub fn parse_noise_parameters(v: std.json.Value) -> NoiseParameters fails { DataError } {
+    let mods: Vec<f64> = []
+    if json_opt(v, "amplitude_modifiers") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(e) = list.at_view(i) else { continue }
+            mods.push(json_f64(e.to_owned())?)
+        }
+    }
+    let normalize: Normalization = .Enabled
+    if json_opt(v, "normalize") is .Some(nv) {
+        if nv.is_str() { normalize = .Legacy } else if nv.as_bool() ?? true { normalize = .Enabled } else { normalize = .Disabled }
+    }
+    let base_amplitude = if json_opt(v, "base_amplitude") is .Some(a) { json_f64(a)? } else { 1.0 }
+    let octave_count = if json_opt(v, "octave_count") is .Some(c) { json_i32(c)? } else { 1 }
+    NoiseParameters { base_amplitude, base_octave: json_i32(json_field(v, "base_octave")?)?, octave_count, normalize, amplitude_modifiers: mods }
+}
+
+// ---- Placement ----
+
+priv fn biome_info_noise_value(x: f64, z: f64) -> f64 {
+    let r = Random.worldgen(Random.legacy(2345))
+    let n = Simplex.new(mut r, true)
+    n.get2(x, z).to_f64()
+}
+
+/// `PlacementModifier.modify` for one modifier.
+pub fn apply_modifier(mut w: FeatureWorld, m: std.json.Value, top: Option<str>, mut random: Random, x: i32, y: i32, z: i32, mut out: Vec<(i32, i32, i32)>) fails { DataError } {
+    let (_, t) = split_id(json_str(json_field(m, "type")?)?)
+    if t == "count" {
+        let n = IntProvider.parse(json_field(m, "count")?)?.sample(mut random)
+        for _ in 0..std.num.max(n, 0) { out.push((x, y, z)) }
+    } else if t == "in_square" {
+        let nx = random.next_int_bound(16) + x
+        let nz = random.next_int_bound(16) + z
+        out.push((nx, y, nz))
+    } else if t == "biome" {
+        let .Some(feature) = top else { fail DataError { fault: .BadField, detail: "biome filter without a top feature" } }
+        let b = w.level.biome(x, y, z)
+        if w.data.biome_features[b.to_u64()].contains(feature) { out.push((x, y, z)) }
+    } else if t == "height_range" {
+        let h = HeightProvider.parse(json_field(m, "height")?)?
+        out.push((x, h.sample(mut random, w.anchors), z))
+    } else if t == "heightmap" {
+        let kind = heightmap_type(json_str(json_field(m, "heightmap")?)?) ?? 0
+        let h = w.level.height_at(kind, x, z)
+        if h > w.level.min_y() { out.push((x, h, z)) }
+    } else if t == "offset" {
+        let ox = IntProvider.parse(json_field(m, "x")?)?
+        let oy = IntProvider.parse(json_field(m, "y")?)?
+        let oz = IntProvider.parse(json_field(m, "z")?)?
+        let a = ox.sample(mut random)
+        let b = oy.sample(mut random)
+        let c = oz.sample(mut random)
+        out.push((x + a, y + b, z + c))
+    } else if t == "rarity_filter" {
+        let chance = json_i32(json_field(m, "chance")?)?
+        if random.next_float() < 1.0f32 / chance.to_f32() { out.push((x, y, z)) }
+    } else if t == "random_chance" {
+        if random.next_float() < json_f32(json_field(m, "chance")?)? { out.push((x, y, z)) }
+    } else if t == "block_predicate_filter" {
+        let p = BlockPredicate.parse(json_field(m, "predicate")?, mut w.data)?
+        if p.test(w, x, y, z) { out.push((x, y, z)) }
+    } else if t == "surface_water_depth_filter" {
+        let floor = w.level.height_at(HM_OCEAN_FLOOR, x, z)
+        let surface = w.level.height_at(HM_WORLD_SURFACE, x, z)
+        if surface - floor <= json_i32(json_field(m, "max_water_depth")?)? { out.push((x, y, z)) }
+    } else if t == "surface_relative_threshold_filter" {
+        let kind = heightmap_type(json_str(json_field(m, "heightmap")?)?) ?? 0
+        let surface = w.level.height_at(kind, x, z).to_i64()
+        let lo = if json_opt(m, "min_inclusive") is .Some(v) { json_i32(v)? } else { std.i32.MIN }
+        let hi = if json_opt(m, "max_inclusive") is .Some(v) { json_i32(v)? } else { std.i32.MAX }
+        if surface + lo.to_i64() <= y.to_i64() && y.to_i64() <= surface + hi.to_i64() { out.push((x, y, z)) }
+    } else if t == "noise_based_count" {
+        let ratio = json_i32(json_field(m, "noise_to_count_ratio")?)?
+        let factor = json_f64(json_field(m, "noise_factor")?)?
+        let offset = if json_opt(m, "noise_offset") is .Some(v) { json_f64(v)? } else { 0.0 }
+        let noise = biome_info_noise_value(x.to_f64() / factor, z.to_f64() / factor)
+        let n = std.f64.ceil((noise + offset) * ratio.to_f64()).to_i32()
+        for _ in 0..std.num.max(n, 0) { out.push((x, y, z)) }
+    } else if t == "noise_threshold_count" {
+        let noise = biome_info_noise_value(x.to_f64() / 200.0, z.to_f64() / 200.0)
+        let level = json_f64(json_field(m, "noise_level")?)?
+        let n = if noise < level { json_i32(json_field(m, "below_noise")?)? } else { json_i32(json_field(m, "above_noise")?)? }
+        for _ in 0..std.num.max(n, 0) { out.push((x, y, z)) }
+    } else if t == "environment_scan" {
+        environment_scan(mut w, m, x, y, z, mut out)?
+    } else if t == "count_on_every_layer" {
+        count_on_every_layer(mut w, m, mut random, x, y, z, mut out)?
+    } else if t == "fixed_placement" {
+        let list = json_field(m, "positions")?
+        for i in 0..list.len() {
+            let .Some(e) = list.at_view(i) else { continue }
+            let (px, py, pz) = parse_vec3(e.to_owned())?
+            if (px >> 4) == (x >> 4) && (pz >> 4) == (z >> 4) { out.push((px, py, pz)) }
+        }
+    } else if t == "randomly_selected" {
+        let list = json_field(m, "placements")?
+        let i = random.next_int_bound(list.len().to_i32()).to_u64()
+        let .Some(e) = list.at_view(i) else { return }
+        apply_modifier(mut w, e.to_owned(), top, mut random, x, y, z, mut out)?
+    } else if t == "cuboid" {
+        cuboid_placement(mut w, m, mut random, x, y, z, mut out)?
+    } else {
+        fail DataError { fault: .UnknownType, detail: "placement modifier $t" }
+    }
+}
+
+priv fn environment_scan(mut w: FeatureWorld, m: std.json.Value, x: i32, y0: i32, z: i32, mut out: Vec<(i32, i32, i32)>) fails { DataError } {
+    let d = direction_of(json_str(json_field(m, "direction_of_search")?)?)
+    let target = BlockPredicate.parse(json_field(m, "target_condition")?, mut w.data)?
+    let allowed = if json_opt(m, "allowed_search_condition") is .Some(a) { BlockPredicate.parse(a, mut w.data)? } else { BlockPredicate.always() }
+    let max_steps = json_i32(json_field(m, "max_steps")?)?
+    let px = x
+    let py = y0
+    let pz = z
+    if !allowed.test(w, px, py, pz) { return }
+    for _ in 0..max_steps {
+        if target.test(w, px, py, pz) {
+            out.push((px, py, pz))
+            return
+        }
+        px += dir_x(d)
+        py += dir_y(d)
+        pz += dir_z(d)
+        if py < w.level.min_y() || py >= w.level.min_y() + w.level.height() { return }
+        if !allowed.test(w, px, py, pz) { break }
+    }
+    if target.test(w, px, py, pz) { out.push((px, py, pz)) }
+}
+
+priv fn layer_empty(w: FeatureWorld, state: u32) -> bool {
+    is_air(state) || w.data.palette.is_block(state, "minecraft:water") || w.data.palette.is_block(state, "minecraft:lava")
+}
+
+priv fn count_on_every_layer(mut w: FeatureWorld, m: std.json.Value, mut random: Random, ox: i32, oy: i32, oz: i32, mut out: Vec<(i32, i32, i32)>) fails { DataError } {
+    let count = IntProvider.parse(json_field(m, "count")?)?
+    let layer: i32 = 0
+    loop {
+        let found = false
+        let i: i32 = 0
+        while i < count.sample(mut random) {
+            let x = random.next_int_bound(16) + ox
+            let z = random.next_int_bound(16) + oz
+            let start = w.level.height_at(HM_MOTION_BLOCKING, x, z)
+            let current_layer: i32 = 0
+            let current = w.level.get(x, start, z)
+            let result: i32 = std.i32.MAX
+            let yy = start
+            while yy >= w.level.min_y() + 1 {
+                let below = w.level.get(x, yy - 1, z)
+                if !layer_empty(w, below) && layer_empty(w, current) && !w.data.palette.is_block(below, "minecraft:bedrock") {
+                    if current_layer == layer {
+                        result = yy
+                        break
+                    }
+                    current_layer += 1
+                }
+                current = below
+                yy -= 1
+            }
+            if result != std.i32.MAX {
+                out.push((x, result, z))
+                found = true
+            }
+            i += 1
+        }
+        layer += 1
+        if !found { break }
+    }
+}
+
+priv fn cuboid_placement(mut w: FeatureWorld, m: std.json.Value, mut random: Random, x: i32, y: i32, z: i32, mut out: Vec<(i32, i32, i32)>) fails { DataError } {
+    cuboid_modify(m, mut random, x, y, z, mut out)?
+}
+
+/// `FeaturePlacer.place`: the modifiers run depth first, and the feature runs at each final
+/// position as soon as it is known, so feature and modifier draws interleave as in vanilla.
+pub fn place_placed(mut w: FeatureWorld, placed: std.json.Value, mut random: Random, x: i32, y: i32, z: i32, top: Option<str>) -> bool fails { DataError } {
+    let feature = json_field(placed, "feature")?
+    let placement = json_field(placed, "placement")?
+    if placement.len() == 0 { return place_feature(mut w, feature, mut random, x, y, z)? }
+    let placed_any = false
+    let positions: Vec<(i32, i32, i32)> = [(x, y, z)]
+    let indices: Vec<u64> = [0]
+    while !positions.is_empty() {
+        let pos = positions.pop() ?? (x, y, z)
+        let index = indices.pop() ?? 0
+        let .Some(m) = placement.at_view(index) else { break }
+        let modified: Vec<(i32, i32, i32)> = []
+        let (px, py, pz) = pos
+        apply_modifier(mut w, m.to_owned(), top, mut random, px, py, pz, mut modified)?
+        let next = index + 1
+        if next < placement.len() {
+            loop (i: u64 = modified.len()) {
+                if i == 0 { break }
+                positions.push(modified[i - 1])
+                indices.push(next)
+                continue(i - 1)
+            }
+        } else {
+            for p in modified {
+                let (fx, fy, fz) = p
+                if place_feature(mut w, feature, mut random, fx, fy, fz)? { placed_any = true }
+            }
+        }
+    }
+    placed_any
+}
+
+/// Places a placed feature given as an id or an inline object, without a biome check.
+pub fn place_placed_ref(mut w: FeatureWorld, v: std.json.Value, mut random: Random, x: i32, y: i32, z: i32) -> bool fails { DataError } {
+    let placed = if v.is_str() { w.data.placed_json(json_str(v)?)? } else { v }
+    place_placed(mut w, placed, mut random, x, y, z, .None)?
+}
+
+/// Places a configured feature given as an id or an inline object.
+pub fn place_feature(mut w: FeatureWorld, v: std.json.Value, mut random: Random, x: i32, y: i32, z: i32) -> bool fails { DataError } {
+    let config = if v.is_str() { w.data.configured_json(json_str(v)?)? } else { v }
+    let (_, t) = split_id(json_str(json_field(config, "type")?)?)
+    dispatch_feature(mut w, t, config, mut random, x, y, z)?
+}
+
+// ---- Decoration driver ----
+
+/// `ChunkGenerator.applyBiomeDecoration` for the center chunk of the region, features only.
+/// `WorldGen.decorate` (structure_step.blood) adds the structure pieces of each step.
+pub fn decorate_chunk(mut w: FeatureWorld) fails { DataError } {
+    let random = Random.worldgen(Random.xoroshiro(0))
+    let decoration_seed = random.set_decoration_seed(w.data.seed, w.level.center_x * 16, w.level.center_z * 16)
+    let possible = decoration_biomes(w)
+    for step in 0..w.data.steps.len() { decorate_step_features(mut w, step, decoration_seed, mut random, possible)? }
+}
+
+/// The biomes of the 3 x 3 chunks around the center chunk, which select the features.
+pub fn decoration_biomes(w: FeatureWorld) -> Vec<u32> {
+    let cx = w.level.center_x
+    let cz = w.level.center_z
+    let possible: Vec<u32> = []
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 {
+            let .Some(i) = w.level.chunk_index(cx + dx, cz + dz) else { continue }
+            for b in w.level.chunks[i].biomes { if !possible.contains(b) { possible.push(b) } }
+        }
+    }
+    possible
+}
+
+/// The features of one decoration step.
+pub fn decorate_step_features(mut w: FeatureWorld, step: u64, decoration_seed: i64, mut random: Random, possible: Vec<u32>) fails { DataError } {
+    if step >= w.data.steps.len() { return }
+    let origin_x = w.level.center_x * 16
+    let origin_z = w.level.center_z * 16
+    let origin_y = w.level.min_y()
+    let steps = w.data.steps.clone()
+    let indices: Vec<u64> = []
+    for b in possible {
+        let bs = w.data.biome_steps[b.to_u64()]
+        if step >= bs.len() { continue }
+        for f in bs[step] {
+            for k in 0..steps[step].len() {
+                if steps[step][k] == f && !indices.contains(k) { indices.push(k) }
+            }
+        }
+    }
+    indices.sort()
+    for k in indices {
+        let id = steps[step][k].clone()
+        random.set_feature_seed(decoration_seed, k.to_i32(), step.to_i32())
+        let placed = w.data.placed_json(id)?
+        let _ = place_placed(mut w, placed, mut random, origin_x, origin_y, origin_z, .Some(id))?
+    }
+}

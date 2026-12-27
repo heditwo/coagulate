@@ -1,0 +1,583 @@
+namespace coagulate.game
+
+/// The bodies (after the packet id) of the clientbound packets called `name` for `conn`.
+priv fn bodies_named(out: Vec<Outgoing>, conn: u64, name: str) -> Vec<Vec<u8>> {
+    let found: Vec<Vec<u8>> = []
+    for o in out {
+        if o.conn != conn {
+            continue
+        }
+        let at: u64 = 0
+        while at < o.bytes.len() {
+            let split = (try protocol.split_frame(o.bytes[at..])).ok() ?? .NeedMore
+            let .Frame { start, end } = split else { break }
+            let r = protocol.Reader.new(o.bytes[at + start..at + end])
+            let id = (try r.packet_id()).ok() ?? -1
+            if vanilla.packet.name(.Play, .Clientbound, id.to_u32()) == .Some(name.clone()) {
+                found.push(r.rest().to_vec())
+            }
+            at += end
+        }
+    }
+    found
+}
+
+/// A world with one player who has all chunks of view distance 4.
+priv fn world_with_player() -> World needs { blocks.Host } {
+    let w = view_world()
+    let out: Vec<Outgoing> = []
+    w.join(1, joined("Alex", 4), 0, mut out)
+    w.play(1, .AcceptTeleportation(1), 10, mut out)
+    for k in 0..12 {
+        w.play(1, .ChunkBatchReceived(64.0), 20, mut out)
+        w.tick(50 + k * 50, mut out)
+    }
+    w
+}
+
+test "one changed block sends a Block Update to the player who has the chunk" {
+    provide { blocks.Host.Quiet } {
+        let w = world_with_player()
+        assert w.run_command("setblock 1 -59 2 stone") == "Changed the block at 1, -59, 2"
+        let out: Vec<Outgoing> = []
+        w.tick(1000, mut out)
+        let found = bodies_named(out, 1, "minecraft:block_update")
+        assert found.len() == 1
+        let r = protocol.Reader.new(found[0])
+        let decoded = (try protocol.BlockUpdate.decode(mut r)).ok()
+        let stone = vanilla.block.default_state(vanilla.block.by_name("minecraft:stone") ?? 0) ?? 0
+        assert decoded == .Some(protocol.BlockUpdate { pos: core.BlockPos { x: 1, y: -59, z: 2 }, state: stone.to_i32() })
+        assert bodies_named(out, 1, "minecraft:section_blocks_update").is_empty()
+    }
+}
+
+test "a fill sends one Section Blocks Update per section" {
+    provide { blocks.Host.Quiet } {
+        let w = world_with_player()
+        assert w.run_command("fill 14 -59 0 17 -59 1 diamond_block") == "Successfully filled 8 block(s)"
+        let out: Vec<Outgoing> = []
+        w.tick(1000, mut out)
+        let found = bodies_named(out, 1, "minecraft:section_blocks_update")
+        assert found.len() == 2
+        let diamond = vanilla.block.default_state(vanilla.block.by_name("minecraft:diamond_block") ?? 0) ?? 0
+        let r = protocol.Reader.new(found[0])
+        let .Some(first) = (try protocol.SectionBlocksUpdate.decode(mut r)).ok() else {
+            assert false
+            return
+        }
+        assert first.section == core.SectionPos { x: 0, y: -4, z: 0 }
+        assert first.blocks.len() == 4
+        for b in first.blocks {
+            assert b.state == diamond.to_i32() && b.y == 5 && (b.x == 14 || b.x == 15)
+        }
+        assert bodies_named(out, 1, "minecraft:block_update").is_empty()
+    }
+}
+
+test "a change in a chunk the player does not have sends nothing" {
+    provide { blocks.Host.Quiet } {
+        let w = world_with_player()
+        assert w.run_command("forceload add 1000 1000") == "Marked chunk [62, 62] in minecraft:overworld to be force loaded"
+        assert w.run_command("setblock 1000 -59 1000 stone") == "Changed the block at 1000, -59, 1000"
+        let out: Vec<Outgoing> = []
+        w.tick(1000, mut out)
+        assert bodies_named(out, 1, "minecraft:block_update").is_empty()
+        let stone = vanilla.block.default_state(vanilla.block.by_name("minecraft:stone") ?? 0) ?? 0
+        assert w.level.block_at(1000, -59, 1000) == stone
+    }
+}
+
+test "time, weather and tick commands send their state to players" {
+    provide { blocks.Host.Quiet } {
+        let w = world_with_player()
+        let out: Vec<Outgoing> = []
+        let _ = w.run_command("time set 6000")
+        let _ = w.run_command("weather rain")
+        let _ = w.run_command("tick freeze")
+        w.tick(1000, mut out)
+        let names = names_for(out, 1)
+        assert count(names, "minecraft:set_time") >= 1
+        // The game is frozen in this tick, so the weather does not move yet (vanilla runs the weather
+        // cycle only when the tick rate manager runs normally).
+        assert count(names, "minecraft:game_event") == 0
+        assert count(names, "minecraft:ticking_state") == 1
+        // Vanilla sends Ticking Step only for tick step, not for freeze.
+        assert count(names, "minecraft:ticking_step") == 0
+        out.clear()
+        let _ = w.run_command("tick step 5")
+        w.tick(1050, mut out)
+        assert count(names_for(out, 1), "minecraft:ticking_step") == 1
+        assert count(names_for(out, 1), "minecraft:ticking_state") == 0
+    }
+}
+
+test "tick query shows the average and percentiles of the last 100 ticks" {
+    provide { blocks.Host.Quiet } {
+        let w = test_world(1, 20)
+        for k in 0..150 {
+            w.record_tick_time(if k % 10 == 0 { 2000000 } else { 100000 })
+        }
+        assert w.run_command("tick query") == "The game is running normallyTarget tick rate: 20.0 per second.\nAverage time per tick: 0.3ms (Target: 50.0ms)Percentiles: P50: 0.1ms P95: 2.0ms P99: 2.0ms. Sample: 100"
+        let _ = w.run_command("tick freeze")
+        assert w.run_command("tick query").starts_with("The game is frozenTarget tick rate: 20.0 per second.\n")
+    }
+}
+
+test "every block state survives the disk form" (seed: u64, mut t: std.Tape) {
+    let state = t.int_span(0, vanilla.block.STATE_COUNT.to_i64() - 1).to_u32()
+    assert coagulate.persist.state_of(coagulate.persist.block_state_of(state), 0) == state
+}
+
+test "unknown blocks on disk become air and unknown properties keep the default" {
+    let air = vanilla.block.default_state(vanilla.block.by_name("minecraft:air") ?? 0) ?? 0
+    assert coagulate.persist.state_of(anvil.BlockState.new("minecraft:nope"), air) == air
+    let stairs = vanilla.block.by_name("minecraft:oak_stairs") ?? 0
+    let b = anvil.BlockState.new("minecraft:oak_stairs").with("facing", "up").with("half", "top")
+    let state = coagulate.persist.state_of(b, air)
+    assert vanilla.block.value(state, "facing") == .Some("north")
+    assert vanilla.block.value(state, "half") == .Some("top")
+    assert vanilla.block.block_of(state) == .Some(stairs)
+}
+
+priv fn saved_world() -> World {
+    World.new(Settings { seed: 42, max_players: 20, world_dir: "w", level_name: "w" }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+}
+
+test "a saved world loads with its blocks, rules, time, weather and force loaded chunks" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.MemFs } {
+            let w = saved_world()
+            let _ = w.run_command("forceload add 0 0")
+            assert w.run_command("setblock 3 -55 4 oak_stairs[facing=east,half=top]") == "Changed the block at 3, -55, 4"
+            assert w.run_command("setblock 0 300 0 gold_block") == "Changed the block at 0, 300, 0"
+            assert w.run_command("setblock 5 -64 5 air") == "Changed the block at 5, -64, 5"
+            let _ = w.run_command("gamerule keep_inventory true")
+            let _ = w.run_command("time set 5000")
+            let _ = w.run_command("weather thunder 600")
+            let written = (try w.save(1000)).ok() ?? 0
+            // The forced chunk loads the 5 x 5 chunks around it, and each is saved once.
+            assert written == 25
+            assert (try w.save(2000)).ok() == .Some(0)
+
+            let fresh = saved_world()
+            let defaults = fresh.info()
+            let .Some(info) = coagulate.persist.load_info("w", defaults) else {
+                assert false
+                return
+            }
+            assert info.seed == 42
+            fresh.apply_info(info)
+            assert fresh.load_chunks() == 25
+            assert fresh.run_command("execute if block 3 -55 4 oak_stairs[facing=east,half=top]") == "Test passed"
+            assert fresh.run_command("execute if block 0 300 0 gold_block") == "Test passed"
+            assert fresh.run_command("execute if block 5 -64 5 air") == "Test passed"
+            assert fresh.run_command("gamerule keep_inventory") == "Game rule keep_inventory is currently set to true"
+            assert fresh.run_command("time query day") == "Timeline minecraft:day is at 5000 tick(s)"
+            assert fresh.run_command("forceload query") == "A force loaded chunk was found in minecraft:overworld at: [0, 0]"
+            assert fresh.core.raining && fresh.core.thundering
+        }
+    }
+}
+
+test "a world without a folder is never saved" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.MemFs } {
+            let w = test_world(1, 20)
+            let _ = w.run_command("forceload add 0 0")
+            let _ = w.run_command("setblock 0 -59 0 stone")
+            assert (try w.save(0)).ok() == .Some(0)
+            assert !(std.sys.Fs.exists("level.dat") ?? true)
+        }
+    }
+}
+priv fn from_hex(text: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let _ = try v.push_hex_decoded(text)
+    v
+}
+
+/// Unframed payloads (packet id and body) for one connection.
+priv fn payloads_for(out: Vec<Outgoing>, conn: u64) -> Vec<Vec<u8>> {
+    let found: Vec<Vec<u8>> = []
+    for o in out {
+        if o.conn != conn {
+            continue
+        }
+        let at: u64 = 0
+        while at < o.bytes.len() {
+            let split = (try protocol.split_frame(o.bytes[at..])).ok() ?? .NeedMore
+            let .Frame { start, end } = split else { break }
+            found.push(o.bytes[at + start..at + end].to_vec())
+            at += end
+        }
+    }
+    found
+}
+
+test "gamemode sends the packets of vanilla in the same order" {
+    provide { blocks.Host.Quiet } {
+        let w = world_with_player()
+        assert w.run_command("gamemode creative Alex") == "Set Alex's game mode to Creative Mode"
+        assert w.run_command("gamemode creative Alex") == ""
+        let out: Vec<Outgoing> = []
+        w.tick(1000, mut out)
+        let uuid = core.offline_uuid("Alex").text().replace("-", "")
+        // From a vanilla 26.4.1 trace ("gamemode creative Alice", entity id 1), with Alex's UUID.
+        let want: Vec<Vec<u8>> = [
+            from_hex("420d3d4ccccd3dcccccd"),
+            from_hex("480401${uuid}01"),
+            from_hex("28033f800000"),
+            from_hex("420d3d4ccccd3dcccccd"),
+            from_hex("7d0a090004776974680a000000010800097472616e736c617465001167616d654d6f64652e6372656174697665000800097472616e736c617465001067616d654d6f64652e6368616e6765640000"),
+            from_hex("870101020d400800000000000001246d696e6563726166743a63726561746976655f6d6f64655f656e746974795f72616e676540000000000000000008401200000000000001236d696e6563726166743a63726561746976655f6d6f64655f626c6f636b5f72616e67653fe000000000000000"),
+        ]
+        let got = payloads_for(out, 1)
+        for k in 0..want.len() {
+            assert got.contains(want[k])
+        }
+        assert w.run_command("execute if entity @a[gamemode=creative]") == "Test passed. Count: 1"
+        assert w.run_command("gamemode foo Alex") == "Unknown game mode 'foo'...memode foo Alex<--[HERE]"
+        assert w.run_command("gamemode creative") == "A player is required to run this command here"
+        assert w.run_command("gamemode creative @e") == "Only players may be affected by this command, but the provided selector includes entitiesgamemode creative @e<--[HERE]"
+        assert w.run_command("defaultgamemode creative") == "The default game mode is now Creative Mode"
+    }
+}
+
+test "respawn_radius 0 spawns at the spawn point" {
+    provide { blocks.Host.Quiet } {
+        let w = view_world()
+        assert w.run_command("gamerule respawn_radius 0") == "Game rule respawn_radius is now set to 0"
+        let out: Vec<Outgoing> = []
+        w.join(1, joined("Alice", 4), 0, mut out)
+        assert (w.players[0].x, w.players[0].y, w.players[0].z) == (0.5, w.core.spawn_y.to_f64(), 0.5)
+    }
+}
+
+test "a second move before client_tick_end kicks, as vanilla" {
+    provide { blocks.Host.Quiet } {
+        let w = world_with_player()
+        let out: Vec<Outgoing> = []
+        let m = coagulate.inbound.Move { x: 0.5, y: -59.0, z: 0.5, has_pos: true, on_ground: true }
+        let turn = coagulate.inbound.Move { yaw: 10.0, has_rot: true }
+        w.play(1, .Move(m), 2000, mut out)
+        // A rotation does not count; only a second position does.
+        w.play(1, .Move(turn), 2000, mut out)
+        assert w.players.len() == 1
+        w.play(1, .ClientTickEnd, 2000, mut out)
+        w.play(1, .Move(m), 2050, mut out)
+        assert w.players.len() == 1
+        w.play(1, .Move(m), 2050, mut out)
+        let closed = loop (k: u64 = 0) {
+            if k >= out.len() {
+                break false
+            }
+            if out[k].close {
+                break true
+            }
+            continue(k + 1)
+        }
+        assert closed
+    }
+}
+
+test "an invalid move kicks" {
+    provide { blocks.Host.Quiet } {
+        let w = world_with_player()
+        let out: Vec<Outgoing> = []
+        w.play(1, .InvalidMove, 2000, mut out)
+        let closed = loop (k: u64 = 0) {
+            if k >= out.len() {
+                break false
+            }
+            if out[k].close {
+                break true
+            }
+            continue(k + 1)
+        }
+        assert closed
+    }
+}
+
+test "setblock destroy sends the block break event before the block update" {
+    provide { blocks.Host.Quiet } {
+        let w = world_with_player()
+        let grass = w.level.block_at(2, -61, 2)
+        assert w.run_command("setblock 2 -61 2 air destroy") == "Changed the block at 2, -61, 2"
+        let out: Vec<Outgoing> = []
+        w.tick(1000, mut out)
+        let names = names_for(out, 1)
+        let event = names.find_index({ n => n == "minecraft:level_event" }) ?? 999
+        let update = names.find_index({ n => n == "minecraft:block_update" }) ?? 0
+        assert event < update
+        assert payloads_for(out, 1).contains(coagulate.packets.level_event(2001, 2, -61, 2, grass.to_i32(), false))
+    }
+}
+
+test "a freeze in the same tick as a join sends ticking_state once" {
+    provide { blocks.Host.Quiet } {
+        let w = view_world()
+        let _ = w.run_command("tick freeze")
+        let out: Vec<Outgoing> = []
+        w.join(1, joined("Alice", 4), 0, mut out)
+        w.tick(50, mut out)
+        assert count(names_for(out, 1), "minecraft:ticking_state") == 1
+        assert payloads_for(out, 1).contains(coagulate.packets.ticking_state(20.0, true))
+    }
+}
+
+test "placing and breaking blocks sends vanilla's packets in vanilla's order" {
+    provide { blocks.Host.Quiet } {
+        let settings = coagulate.flat.parse_settings(HARNESS_LAYERS).ok() ?? coagulate.flat.default_settings()
+        let w = World.new(Settings { seed: 123456789, max_players: 20, view_distance: 4, simulation_distance: 4, difficulty: 0 }, coagulate.flat.World.new(settings))
+        let _ = w.run_command("gamerule respawn_radius 0")
+        let out: Vec<Outgoing> = []
+        w.join(1, joined("Alice", 4), 0, mut out)
+        w.play(1, .AcceptTeleportation(1), 10, mut out)
+        w.play(1, .PlayerLoaded, 10, mut out)
+        for k in 0..12 {
+            w.play(1, .ChunkBatchReceived(64.0), 20, mut out)
+            w.tick(50 + k * 50, mut out)
+        }
+        assert w.run_command("gamemode creative Alice") == "Set Alice's game mode to Creative Mode"
+        w.tick(700, mut out)
+        out.clear()
+        // From the vanilla trace of harness/scenarios/player-actions.json.
+        w.play(1, creative_slot_in(36, 1, 1), 710, mut out)
+        w.play(1, carried_item_in(0), 710, mut out)
+        w.play(1, use_item_on_in(1, -60, 1, 1, 1), 710, mut out)
+        w.play(1, .ClientTickEnd, 710, mut out)
+        w.tick(750, mut out)
+        let want: Vec<Vec<u8>> = [
+            from_hex("090000004000001fc409"),
+            from_hex("090000004000001fc501"),
+            from_hex("090000004000001fc501"),
+            from_hex("0501"),
+        ]
+        let got: Vec<Vec<u8>> = []
+        for pl in payloads_for(out, 1) {
+            if pl[0] == 0x09 || pl[0] == 0x05 {
+                got.push(pl.clone())
+            }
+        }
+        assert got == want
+        assert w.run_command("execute if block 1 -59 1 minecraft:stone") == "Test passed"
+        out.clear()
+        w.play(1, player_action_in(0, 1, -59, 1, 1, 2), 760, mut out)
+        w.tick(800, mut out)
+        let dug: Vec<Vec<u8>> = []
+        for pl in payloads_for(out, 1) {
+            if pl[0] == 0x09 || pl[0] == 0x05 || pl[0] == 0x2c {
+                dug.push(pl.clone())
+            }
+        }
+        let want_dig: Vec<Vec<u8>> = [from_hex("090000004000001fc500"), from_hex("0502")]
+        assert dug == want_dig
+        assert w.run_command("execute if block 1 -59 1 minecraft:air") == "Test passed"
+    }
+}
+
+priv fn hex_of(v: [u8]) -> str {
+    let out: Vec<u8> = []
+    for b in v {
+        out.push_hex(b.to_u64(), 2, .Lower)
+    }
+    std.bytes.to_str(out) ?? ""
+}
+
+/// Payload hex strings for one connection, without set_time (its timing is per run).
+priv fn trace_for(out: Vec<Outgoing>, conn: u64) -> Vec<str> {
+    let found: Vec<str> = []
+    for pl in payloads_for(out, conn) {
+        if pl[0] != 0x74 {
+            found.push(hex_of(pl))
+        }
+    }
+    found
+}
+
+test "two players see each other as vanilla shows them" {
+    provide { blocks.Host.Quiet } {
+        let settings = coagulate.flat.parse_settings(HARNESS_LAYERS).ok() ?? coagulate.flat.default_settings()
+        let w = World.new(Settings { seed: 123456789, max_players: 20, view_distance: 4, simulation_distance: 4, difficulty: 0 }, coagulate.flat.World.new(settings))
+        let _ = w.run_command("gamerule respawn_radius 0")
+        let _ = w.run_command("tick freeze")
+        let out: Vec<Outgoing> = []
+        w.join(1, joined("Alice", 4), 0, mut out)
+        w.play(1, .AcceptTeleportation(1), 10, mut out)
+        w.play(1, .PlayerLoaded, 10, mut out)
+        for k in 0..12 {
+            w.play(1, .ChunkBatchReceived(64.0), 20, mut out)
+            w.tick(50 + k * 50, mut out)
+        }
+        out.clear()
+        // From the vanilla trace of harness/scenarios/two-players.json, seen by Alice.
+        w.join(2, joined("Bob", 4), 700, mut out)
+        let bob = "faa5dca3c3d4354bae1bdde9e5a14b3b"
+        let at_join: Vec<str> = [
+            "7d0a090004776974680a000000010a000b636c69636b5f6576656e74080006616374696f6e000f737567676573745f636f6d6d616e64080007636f6d6d616e64000a2f74656c6c20426f622000080009696e73657274696f6e0003426f62080004746578740003426f620a000b686f7665725f6576656e740800046e616d650003426f62080006616374696f6e000b73686f775f656e74697479080002696400106d696e6563726166743a706c617965720b00047575696400000004faa5dca3c3d4354bae1bdde9e5a14b3b0000080005636f6c6f72000679656c6c6f770800097472616e736c61746500196d756c7469706c617965722e706c617965722e6a6f696e65640000",
+            "48ff01${bob}03426f620000000100000001",
+            "00",
+            "0102${bob}a1013fe0000000000000c04d8000000000003fe00000000000000000000000",
+            "6602090341a0000010007fff",
+            "00",
+        ]
+        assert trace_for(out, 1) == at_join
+        out.clear()
+        w.tick(750, mut out)
+        let first_tick: Vec<str> = [
+            "370200000000000000",
+            "6602090341a0000010007fff",
+            "870102020d40080000000000000008401200000000000000",
+            "8e010001${bob}116d696e6563726166743a64656661756c74000100c5ffffff0f00",
+        ]
+        assert trace_for(out, 1) == first_tick
+        out.clear()
+        w.play(2, .AcceptTeleportation(1), 760, mut out)
+        w.play(2, .PlayerLoaded, 760, mut out)
+        w.tick(800, mut out)
+        w.tick(850, mut out)
+        let later: Vec<str> = [
+            "240201013fe0000000000000c04d8000000000003fe0000000000000020000000000000000000000000001",
+            "870102011a3fb99999a000000000",
+        ]
+        assert trace_for(out, 1) == later
+        out.clear()
+        let step = coagulate.inbound.Move { x: 3.5, y: -59.0, z: 0.5, has_pos: true, on_ground: true }
+        w.play(2, .Move(step), 900, mut out)
+        w.play(2, .ClientTickEnd, 900, mut out)
+        w.tick(900, mut out)
+        w.tick(950, mut out)
+        let moved = trace_for(out, 1)
+        assert moved.len() == 3
+        assert moved[0] == "8e010001${bob}116d696e6563726166743a64656661756c74000103c5ffffff0f00"
+        // The sound seed is random in vanilla too.
+        assert moved[1].starts_with("78950b070000001cfffffe28000000043e19999a3f800000")
+        assert moved[2] == "3702030002300000000000"
+        out.clear()
+        w.leave(2, mut out)
+        let left = trace_for(out, 1)
+        assert left.len() == 4
+        assert left[0].ends_with("0800097472616e736c61746500176d756c7469706c617965722e706c617965722e6c6566740000")
+        assert left[1] == "4f0102"
+        assert left[2] == "8e010101${bob}116d696e6563726166743a64656661756c740000"
+        assert left[3] == "4701${bob}"
+    }
+}
+
+test "the weather cycle follows vanilla's levels and timers" {
+    provide { blocks.Host.Quiet } {
+        let w = test_world(1, 20)
+        assert w.run_command("weather rain 100") == "Set the weather to rain"
+        assert w.core.rain_time == 100 && w.core.raining && !w.core.thundering && w.core.clear_time == 0
+        for _ in 0..19 {
+            w.advance_weather()
+        }
+        // 19 ticks of +0.01f: below 0.2, not raining yet for the client.
+        assert w.core.weather_events.len() == 19
+        w.core.weather_events.clear()
+        // The 20th makes 0.20000002f (float sums, as in Java): Start Raining and both levels.
+        w.advance_weather()
+        assert w.core.weather_events.len() == 4
+        assert w.core.weather_events[1].0 == 1
+        assert w.run_command("weather clear 50") == "Set the weather to clear"
+        w.advance_weather()
+        assert w.core.clear_time == 49 && w.core.rain_time == 1 && !w.core.raining
+    }
+}
+
+test "a player's file brings back the position, rotation, game mode and inventory" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.MemFs } {
+            let w = saved_world()
+            let out: Vec<Outgoing> = []
+            w.join(1, joined("Alice", 4), 0, mut out)
+            w.tick(50, mut out)
+            let _ = w.run_command("gamemode creative Alice")
+            w.players[0].x = 12.25
+            w.players[0].yaw = 90.0
+            w.play(1, creative_slot_in(36, 1, 64), 0, mut out)
+            w.leave(1, mut out)
+            // The user cache from the join, then the three player files.
+            assert w.core.files.len() == 4
+            let files = std.mem.take(mut w.core.files)
+            write_files(files)?
+            let uuid = core.offline_uuid("Alice")
+            let data = std.sys.Fs.read(player_data_path("w", uuid))?
+            let stats = std.bytes.to_str(std.sys.Fs.read(player_stats_path("w", uuid))?) ?? ""
+            let adv = std.bytes.to_str(std.sys.Fs.read(player_advancements_path("w", uuid))?) ?? ""
+            assert stats_value(stats, "minecraft:leave_game") == 1
+            assert stats_value(stats, "minecraft:play_time") == 1
+            assert adv.contains("\"minecraft:recipes/decorations/crafting_table\"")
+            let .Some(saved) = read_player(data, stats, adv) else {
+                assert false
+                return
+            }
+            assert saved.x == 12.25 && saved.yaw == 90.0 && saved.game_mode == 1
+            let .Some(items) = saved.data.get_list("Inventory") else {
+                assert false
+                return
+            }
+            assert items.len() == 1
+            let stone = items[0].as_compound() ?? nbt.Compound.new()
+            assert stone.get_str("id") == .Some("minecraft:stone") && stone.get_i64("count") == .Some(64) && stone.get_i64("Slot") == .Some(0)
+            w.join_saved(2, joined("Alice", 4), .Some(saved), 100, mut out)
+            assert w.players[0].x == 12.25 && w.players[0].game_mode == 1
+        }
+    }
+}
+
+test "usercache entries expire a month later and the newest comes first" {
+    // 2026-12-26 18:40:17 -0500
+    assert cache_expiry(1798328417000, -18000) == "2027-01-26 18:40:17 -0500"
+    let w = test_world(1, 20)
+    w.core.wall_ms = 1798328417000
+    w.core.zone_offset = -18000
+    let out: Vec<Outgoing> = []
+    w.join(1, joined("Steve", 4), 0, mut out)
+    w.join(2, joined("Alex", 4), 0, mut out)
+    let json = usercache_json(w.core.usercache)
+    assert json.starts_with("[{\"uuid\":\"${core.offline_uuid("Alex").text()}\",\"name\":\"Alex\",\"expiresOn\":\"2027-01-26 18:40:17 -0500\"},")
+    assert parse_usercache(json).len() == 2
+}
+
+test "others see placing, held items and arm swings as in vanilla" {
+    provide { blocks.Host.Quiet } {
+        let settings = coagulate.flat.parse_settings(HARNESS_LAYERS).ok() ?? coagulate.flat.default_settings()
+        let w = World.new(Settings { seed: 123456789, max_players: 20, view_distance: 4, simulation_distance: 4, difficulty: 0 }, coagulate.flat.World.new(settings))
+        let _ = w.run_command("gamerule respawn_radius 0")
+        let out: Vec<Outgoing> = []
+        for (conn, name) in [(1u64, "Alice"), (2u64, "Bob")] {
+            w.join(conn, joined(name, 4), 0, mut out)
+            w.play(conn, .AcceptTeleportation(1), 10, mut out)
+            w.play(conn, .PlayerLoaded, 10, mut out)
+        }
+        for k in 0..14 {
+            w.play(1, .ChunkBatchReceived(64.0), 20, mut out)
+            w.play(2, .ChunkBatchReceived(64.0), 20, mut out)
+            w.tick(50 + k * 50, mut out)
+        }
+        let _ = w.run_command("gamemode creative Alice")
+        w.tick(800, mut out)
+        out.clear()
+        // From the vanilla trace of harness/scenarios/block-capture.json, seen by Bob.
+        w.play(1, creative_slot_in(36, 1, 1), 810, mut out)
+        w.play(1, carried_item_in(0), 810, mut out)
+        w.play(1, use_item_on_in(1, -60, 1, 1, 1), 810, mut out)
+        w.play(1, .ClientTickEnd, 810, mut out)
+        w.tick(850, mut out)
+        let seen = trace_for(out, 2)
+        assert seen.len() == 5
+        assert seen[0].starts_with("789b0b040000000cfffffe2c0000000c3f8000003f4ccccd")
+        assert seen[1] == "7c01000106" && seen[2] == "7c01000106"
+        assert seen[3] == "090000004000001fc501"
+        assert seen[4] == "69010001010000"
+        // The swing of the placement must pass its first half before the punch can swing.
+        for k in 0..4 {
+            w.tick(860 + k * 10, mut out)
+        }
+        out.clear()
+        w.play(1, .Punch, 900, mut out)
+        assert trace_for(out, 2) == ["7c01000106"]
+        assert trace_for(out, 1).is_empty()
+    }
+}

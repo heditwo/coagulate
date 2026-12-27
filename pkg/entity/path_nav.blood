@@ -1,0 +1,347 @@
+// Mob navigation (vanilla PathNavigation with GroundPathNavigation): path creation, following,
+// stuck detection and time-outs.
+namespace entity
+
+pub struct Navigation {
+    pub path: Option<Path> = .None
+    pub speed_modifier: f64 = 0.0
+    pub tick: i32 = 0
+    pub last_stuck_check: i32 = 0
+    pub last_stuck_check_pos: core.Vec3 = ZERO
+    pub timeout_cached_node: (i32, i32, i32) = BLOCK_ORIGIN
+    pub timeout_timer: i64 = 0
+    pub last_timeout_check: i64 = 0
+    pub timeout_limit: f64 = 0.0
+    pub max_distance_to_waypoint: f32 = 0.5
+    pub has_delayed_recomputation: bool = false
+    pub time_last_recompute: i64 = 0
+    pub target_pos: Option<(i32, i32, i32)> = .None
+    pub reach_range: i32 = 0
+    pub max_visited_nodes_multiplier: f32 = 1.0
+    pub max_visited_nodes: i32 = 256
+    pub is_stuck: bool = false
+    pub required_path_length: f32 = 16.0
+    pub can_float: bool = false
+    pub can_open_doors: bool = false
+    pub can_pass_doors: bool = true
+    pub can_walk_over_fences: bool = false
+    pub avoid_sun: bool = false
+    /// `NAV_*`: which navigation class the type uses.
+    pub kind: i32 = 0
+}
+
+/// The navigation constructor: the node budget from the base follow range.
+pub fn nav_init(mut e: Entity) {
+    e.mob.nav.max_visited_nodes = floor(e.living.attributes.base_value(gameplay.ATTR_FOLLOW_RANGE) * 16.0)
+}
+
+/// `updatePathfinderMaxVisitedNodes`.
+pub fn nav_update_max_visited(mut e: Entity) {
+    e.mob.nav.max_visited_nodes = floor_f32(nav_max_path_length(e) * 16.0f32)
+}
+
+priv fn nav_max_path_length(e: Entity) -> f32 { std.f32.max(e.attribute(gameplay.ATTR_FOLLOW_RANGE).to_f32(), e.mob.nav.required_path_length) }
+
+pub fn nav_is_done(e: Entity) -> bool {
+    match e.mob.nav.path {
+        .None => true,
+        .Some(p) => p.is_done(),
+    }
+}
+
+pub fn nav_stop(mut e: Entity) { e.mob.nav.path = .None }
+
+/// `GroundPathNavigation.canUpdatePath`.
+priv fn nav_can_update_path(e: Entity) -> bool { if is_air_nav(e) { air_nav_can_update_path(e) } else { nav_can_update_ground(e) } }
+
+priv fn nav_can_update_ground(e: Entity) -> bool { e.on_ground || e.is_in_liquid() || e.vehicle.is_some() }
+
+/// `GroundPathNavigation.getSurfaceY`.
+priv fn nav_surface_y(mut lvl: world.Level, e: Entity) -> i32 {
+    if e.mob.nav.can_float && in_floatable(e) {
+        let surface = e.block_y()
+        let s = block(mut lvl, e.block_x(), surface, e.block_z())
+        let steps: i32 = 0
+        while fluid_of(s) == vanilla.id.fluid.WATER || fluid_of(s) == vanilla.id.fluid.LAVA {
+            surface += 1
+            s = block(mut lvl, e.block_x(), surface, e.block_z())
+            steps += 1
+            if steps > 16 { return e.block_y() }
+        }
+        return surface
+    }
+    floor(e.pos.y + 0.5)
+}
+
+priv fn in_floatable(e: Entity) -> bool {
+    for t in e.fluids {
+        if t.height > 0.0 && (t.fluid == vanilla.id.fluid.WATER || t.fluid == vanilla.id.fluid.LAVA) { return true }
+    }
+    false
+}
+
+priv fn nav_temp_mob_pos(mut lvl: world.Level, e: Entity) -> core.Vec3 { if is_air_nav(e) { air_nav_temp_mob_pos(e) } else { v3(e.pos.x, nav_surface_y(mut lvl, e).to_f64(), e.pos.z) } }
+
+/// The pathfinding malus of each path type for this mob (`Mob.getPathfindingMalus`).
+pub fn mob_malus(e: Entity, t: PathType) -> f32 {
+    for m in e.mob.malus {
+        if m.0 == t { return m.1 }
+    }
+    t.malus()
+}
+
+pub fn path_mob_of(e: Entity) -> PathMob {
+    let malus: [f32; 27] = [0.0; 27]
+    for t in all_path_types() { malus[t.index()] = mob_malus(e, t) }
+    PathMob {
+        malus, width: e.width, height: e.height, max_up_step: max_up_step(e), max_fall_distance: mob_max_fall_distance(e),
+        can_pass_doors: e.mob.nav.can_pass_doors, can_open_doors: e.mob.nav.can_open_doors,
+        can_float: e.mob.nav.can_float, can_walk_over_fences: e.mob.nav.can_walk_over_fences, evaluator: nav_evaluator(e),
+    }
+}
+
+/// `Mob.getMaxFallDistance`. TODO(combat): the larger distance of mobs with a target.
+pub fn mob_max_fall_distance(e: Entity) -> i32 { 3 }
+
+/// `GroundPathNavigation.findSurfacePosition`.
+priv fn EntityWorld.surface_position(mut w: EntityWorld, mut lvl: world.Level, p: (i32, i32, i32)) -> (i32, i32, i32) {
+    let x = p.0
+    let y = p.1
+    let z = p.2
+    let max_y = w.min_y + w.height - 1
+    if is_air(block(mut lvl, x, y, z)) {
+        let cy = y - 1
+        while cy >= w.min_y && is_air(block(mut lvl, x, cy, z)) { cy -= 1 }
+        if cy >= w.min_y { return (x, cy + 1, z) }
+        cy = y + 1
+        while cy <= max_y && is_air(block(mut lvl, x, cy, z)) { cy += 1 }
+        y = cy
+    }
+    if !vanilla.block.flag(block(mut lvl, x, y, z), .Solid) { return (x, y, z) }
+    let cy = y + 1
+    while cy <= max_y && vanilla.block.flag(block(mut lvl, x, cy, z), .Solid) { cy += 1 }
+    (x, cy, z)
+}
+
+/// `GroundPathNavigation.createPath(BlockPos, reachRange)`.
+pub fn EntityWorld.nav_create_path(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, pos0: (i32, i32, i32), reach: i32) -> Option<Path> {
+    if e.mob.nav.kind != NAV_GROUND { return w.custom_nav_create_path(mut lvl, mut e, pos0, reach) }
+    w.nav_create_path_ground(mut lvl, mut e, pos0, reach)
+}
+
+pub fn EntityWorld.nav_create_path_ground(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, pos0: (i32, i32, i32), reach: i32) -> Option<Path> {
+    if !lvl.has_chunk(pos0.0 >> 4, pos0.2 >> 4) { return .None }
+    let pos = w.surface_position(mut lvl, pos0)
+    if e.pos.y < w.min_y.to_f64() { return .None }
+    if !nav_can_update_path(e) { return .None }
+    if e.mob.nav.path is .Some(p) {
+        if !p.is_done() && e.mob.nav.target_pos == .Some(pos) { return .Some(p.clone()) }
+    }
+    let max_len = nav_max_path_length(e)
+    let pm = path_mob_of(e)
+    let found = w.find_path(mut lvl, e, move pm, [pos], max_len, reach, e.mob.nav.max_visited_nodes, e.mob.nav.max_visited_nodes_multiplier)
+    if found is .Some(p) {
+        e.mob.nav.target_pos = .Some(p.target)
+        e.mob.nav.reach_range = reach
+        nav_reset_timeout(mut e)
+    }
+    found
+}
+
+priv fn nav_reset_timeout(mut e: Entity) {
+    e.mob.nav.timeout_cached_node = BLOCK_ORIGIN
+    e.mob.nav.timeout_timer = 0
+    e.mob.nav.timeout_limit = 0.0
+    e.mob.nav.is_stuck = false
+}
+
+priv fn nav_reset_stuck_check(mut lvl: world.Level, mut e: Entity) {
+    e.mob.nav.last_stuck_check = e.mob.nav.tick
+    e.mob.nav.last_stuck_check_pos = nav_temp_mob_pos(mut lvl, e)
+}
+
+/// `moveTo(x, y, z, speedModifier)`.
+pub fn EntityWorld.nav_move_to(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, x: f64, y: f64, z: f64, speed: f64) -> bool {
+    let p = w.nav_create_path(mut lvl, mut e, (floor(x), floor(y), floor(z)), 1)
+    w.nav_move_to_path(mut lvl, mut e, p, speed)
+}
+
+/// `moveTo(Path, speedModifier)`.
+pub fn EntityWorld.nav_move_to_path(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, move np: Option<Path>, speed: f64) -> bool {
+    let .Some(p) = np else {
+        e.mob.nav.path = .None
+        return false
+    }
+    let changed = match e.mob.nav.path {
+        .Some(old) => !p.same_nodes(old),
+        .None => true,
+    }
+    if changed { e.mob.nav.path = .Some(p) }
+    if nav_is_done(e) { return false }
+    w.nav_trim_path(mut lvl, mut e)
+    let count = match e.mob.nav.path {
+        .Some(cur) => cur.count(),
+        .None => 0,
+    }
+    if count <= 0 { return false }
+    e.mob.nav.speed_modifier = speed
+    if changed { nav_reset_stuck_check(mut lvl, mut e) }
+    true
+}
+
+/// `trimPath`: nodes on cauldrons move up one block.
+priv fn EntityWorld.nav_trim_path(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let .Some(p) = e.mob.nav.path else { return }
+    let path = p.clone()
+    for i in 0..path.nodes.len() {
+        let n = path.nodes[i]
+        if w.tags.has(vanilla.Registry.BLOCK, "cauldrons", block_of(block(mut lvl, n.x, n.y, n.z))) {
+            path.nodes[i] = PathPoint { x: n.x, y: n.y + 1, z: n.z, kind: n.kind }
+            if i + 1 < path.nodes.len() {
+                let nx = path.nodes[i + 1]
+                if n.y >= nx.y { path.nodes[i + 1] = PathPoint { x: nx.x, y: n.y + 1, z: nx.z, kind: n.kind } }
+            }
+        }
+    }
+    if e.mob.nav.avoid_sun && !w.can_see_sky(mut lvl, e.block_x(), floor(e.pos.y + 0.5), e.block_z()) {
+        for i in 0..path.nodes.len() {
+            let n = path.nodes[i]
+            if w.can_see_sky(mut lvl, n.x, n.y, n.z) {
+                path.nodes.truncate(i)
+                break
+            }
+        }
+    }
+    e.mob.nav.path = .Some(path)
+}
+
+/// `recomputePath`.
+pub fn EntityWorld.nav_recompute(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if w.game_time - e.mob.nav.time_last_recompute <= 20 || !nav_can_update_path(e) {
+        e.mob.nav.has_delayed_recomputation = true
+    } else if e.mob.nav.target_pos is .Some(t) {
+        e.mob.nav.path = .None
+        let reach = e.mob.nav.reach_range
+        e.mob.nav.path = w.nav_create_path(mut lvl, mut e, t, reach)
+        e.mob.nav.time_last_recompute = w.game_time
+        e.mob.nav.has_delayed_recomputation = false
+    }
+}
+
+/// `PathNavigation.tick`.
+pub fn EntityWorld.nav_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if e.mob.nav.kind != NAV_GROUND {
+        w.custom_nav_tick(mut lvl, mut e)
+        return
+    }
+    w.nav_tick_ground(mut lvl, mut e)
+}
+
+pub fn EntityWorld.nav_tick_ground(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    e.mob.nav.tick += 1
+    if e.mob.nav.has_delayed_recomputation { w.nav_recompute(mut lvl, mut e) }
+    if nav_is_done(e) { return }
+    if nav_can_update_path(e) {
+        w.nav_follow_path(mut lvl, mut e)
+    } else if e.mob.nav.path is .Some(p) {
+        if !p.is_done() {
+            let mp = nav_temp_mob_pos(mut lvl, e)
+            let pos = p.next_entity_pos(e)
+            if mp.y > pos.y && !e.on_ground && floor(mp.x) == floor(pos.x) && floor(mp.z) == floor(pos.z) { nav_advance(mut lvl, mut e) }
+        }
+    }
+    if nav_is_done(e) { return }
+    let .Some(p) = e.mob.nav.path else { return }
+    let target = p.next_entity_pos(e)
+    let gy = nav_ground_y(mut w, mut lvl, target)
+    let speed = e.mob.nav.speed_modifier
+    move_control_set_wanted(mut e, target.x, gy, target.z, speed)
+}
+
+priv fn nav_advance(mut lvl: world.Level, mut e: Entity) {
+    if e.mob.nav.path is .Some(p) {
+        let q = p.clone()
+        q.advance()
+        e.mob.nav.path = .Some(q)
+        nav_reset_stuck_check(mut lvl, mut e)
+    }
+}
+
+/// `getGroundY`.
+priv fn nav_ground_y(mut w: EntityWorld, mut lvl: world.Level, t: core.Vec3) -> f64 {
+    let x = floor(t.x)
+    let y = floor(t.y)
+    let z = floor(t.z)
+    if is_air(block(mut lvl, x, y - 1, z)) { t.y } else { w.floor_level(mut lvl, x, y, z) }
+}
+
+/// `followThePath`.
+priv fn EntityWorld.nav_follow_path(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let mp = nav_temp_mob_pos(mut lvl, e)
+    e.mob.nav.max_distance_to_waypoint = if e.width > 0.75f32 { e.width / 2.0f32 } else { 0.75f32 - e.width / 2.0f32 }
+    let .Some(p) = e.mob.nav.path else { return }
+    let path = p.clone()
+    let n = path.next_node()
+    let xd = jabs(e.pos.x - (n.x.to_f64() + 0.5))
+    let yd = jabs(e.pos.y - n.y.to_f64())
+    let zd = jabs(e.pos.z - (n.z.to_f64() + 0.5))
+    let md = e.mob.nav.max_distance_to_waypoint.to_f64()
+    let close = xd < md && zd < md && yd < 1.0
+    if close || can_cut_corner(n.kind) && should_target_next_node(e, path, mp) { nav_advance(mut lvl, mut e) }
+    w.nav_stuck_detection(mut lvl, mut e, mp)
+}
+
+priv fn can_cut_corner(t: PathType) -> bool { t != .FireInNeighbor && t != .DamagingInNeighbor && t != .WalkableDoor }
+
+priv fn bottom_center(n: PathPoint) -> core.Vec3 { v3(n.x.to_f64() + 0.5, n.y.to_f64(), n.z.to_f64() + 0.5) }
+
+/// `shouldTargetNextNodeInDirection` (ground navigation cannot move directly).
+priv fn should_target_next_node(e: Entity, p: Path, mp: core.Vec3) -> bool {
+    if p.next + 1 >= p.count() { return false }
+    let current = bottom_center(p.next_node())
+    if !(mp.distance_to_sqr(current) < 4.0) { return false }
+    let next = bottom_center(p.node(p.next + 1))
+    let to_current = current.subtract(mp)
+    let to_next = next.subtract(mp)
+    let cs = to_current.length_sqr()
+    let ns = to_next.length_sqr()
+    if !(ns < cs) && !(cs < 0.5) { return false }
+    to_next.normalize().dot(to_current.normalize()) < 0.0
+}
+
+/// `doStuckDetection`.
+pub fn EntityWorld.nav_stuck_detection(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mp: core.Vec3) {
+    if e.mob.nav.tick - e.mob.nav.last_stuck_check > 100 {
+        let sp = e.living.speed
+        let eff = if sp >= 1.0f32 { sp } else { sp * sp }
+        let threshold = eff * 100.0f32 * 0.25f32
+        if mp.distance_to_sqr(e.mob.nav.last_stuck_check_pos) < (threshold * threshold).to_f64() {
+            e.mob.nav.is_stuck = true
+            nav_stop(mut e)
+        } else {
+            e.mob.nav.is_stuck = false
+        }
+        e.mob.nav.last_stuck_check = e.mob.nav.tick
+        e.mob.nav.last_stuck_check_pos = mp
+    }
+    let .Some(p) = e.mob.nav.path else { return }
+    if p.is_done() { return }
+    let n = p.next_node()
+    let pos = (n.x, n.y, n.z)
+    let time = w.game_time
+    if pos == e.mob.nav.timeout_cached_node {
+        e.mob.nav.timeout_timer += time - e.mob.nav.last_timeout_check
+    } else {
+        e.mob.nav.timeout_cached_node = pos
+        let d = mp.distance_to(bottom_center(n))
+        e.mob.nav.timeout_limit = if e.living.speed > 0.0f32 { d / e.living.speed.to_f64() * 20.0 } else { 0.0 }
+    }
+    if e.mob.nav.timeout_limit > 0.0 && e.mob.nav.timeout_timer.to_f64() > e.mob.nav.timeout_limit * 3.0 {
+        nav_reset_timeout(mut e)
+        nav_stop(mut e)
+    }
+    e.mob.nav.last_timeout_check = time
+}
+
+/// `isStableDestination`.
+pub fn nav_is_stable_destination(mut lvl: world.Level, x: i32, y: i32, z: i32) -> bool { vanilla.block.flag(block(mut lvl, x, y - 1, z), .SolidRender) }

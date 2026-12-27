@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""Compares the results of one or more scenarios on java-ref and coagulate by meaning.
+
+Input: a run folder made by orchestrate.py:
+  <run>/<scenario>/<server>/result.json     steps and observations (runner.py)
+  <run>/<scenario>/<server>/traces/<player>.jsonl
+  <run>/<scenario>/<server>/world/          saved world, if the scenario saves
+Output: <run>/report.json and a short text summary. Every difference is "known" (matches an entry
+in harness/known-differences.json) or "unknown". Unknown differences and stale known differences
+fail the run. A scenario with "negative_control": true must fail its expectations.
+Standard library only.
+"""
+
+import argparse
+import collections
+import fnmatch
+import json
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+from harness.diff import canon
+from harness.diff.records import cell, diff
+
+REFERENCE, CANDIDATE = "java-ref", "coagulate"
+GAME_TIME = re.compile(r"^The game time is (-?\d+) tick\(s\)$")
+TICK_QUERY_TIMES = re.compile(r"\d+(?:\.\d+)?ms")
+
+
+# Observations ----------------------------------------------------------------------------------
+
+def normalize_output(step: dict, state: dict):
+    """Applies the RCON rules (rcon_timing, game_time_base) to a step output."""
+    output = step.get("output")
+    if step.get("kind") != "rcon" or not isinstance(output, str):
+        return output
+    match = GAME_TIME.match(output)
+    if match and canon.on("game_time_base"):
+        value = int(match.group(1))
+        # The base is the first query of the scenario steps (the prelude query only if there is none),
+        # so that a scenario can freeze the game first and then take its base.
+        if "game_time_base" not in state or (step.get("phase") != "prelude" and state.get("base_phase") == "prelude"):
+            state["game_time_base"] = value
+            state["base_phase"] = step.get("phase", "steps")
+        return f"The game time is base+{value - state['game_time_base']} tick(s)"
+    if step["input"].strip().startswith("tick query") and canon.on("rcon_timing"):
+        return TICK_QUERY_TIMES.sub("<time>", output).split("Percentiles")[0]
+    return output
+
+
+def lane_failures(scenario: str, definition: dict, results: dict, dirs: dict) -> list:
+    """Failures of one lane on its own. They fail the scenario even when both lanes fail the same way,
+    because then nothing was compared: a runner error, or fewer scenario steps than the plan has."""
+    out = []
+    planned = len(definition.get("steps", []))
+    for server in (REFERENCE, CANDIDATE):
+        result = results[server]
+        if result.get("error"):
+            out.append(diff(scenario, "run", f"{dirs[server]}/error", server=dirs[server], detail=result["error"]))
+        done = sum(1 for step in result.get("steps", []) if step.get("phase", "steps") != "prelude")
+        if done < planned:
+            out.append(diff(scenario, "run", f"{dirs[server]}/incomplete", server=dirs[server],
+                            detail=f"{done} of {planned} scenario steps ran"))
+    return out
+
+
+def compare_steps(scenario: str, results: dict) -> list:
+    diffs = []
+    states = {server: {} for server in results}
+    ref_steps, cand_steps = results[REFERENCE]["steps"], results[CANDIDATE]["steps"]
+    # Client errors and disconnects (for example a kick) are compared between the servers, not failed on
+    # their own: vanilla kicks too.
+    errors = {server: (result.get("error"), {name: (bot.get("errors", []), bot.get("disconnect_reason"))
+                                            for name, bot in result.get("bots", {}).items()})
+              for server, result in results.items()}
+    for name in sorted(set(errors[REFERENCE][1]) | set(errors[CANDIDATE][1])):
+        a, b = errors[REFERENCE][1].get(name), errors[CANDIDATE][1].get(name)
+        if a != b:
+            diffs.append(diff(scenario, "client", name, field="errors", java=a, coagulate=b, cells=[cell("", a, b)]))
+    for index in range(max(len(ref_steps), len(cand_steps))):
+        if index >= len(ref_steps) or index >= len(cand_steps):
+            diffs.append(diff(scenario, "observation", f"step {index}", field="missing",
+                              detail="one server did not run this step"))
+            continue
+        a, b = ref_steps[index], cand_steps[index]
+        label = f"step {index} {a['kind']}: {json.dumps(a['input'])[:80]}"
+        na, nb = normalize_output(a, states[REFERENCE]), normalize_output(b, states[CANDIDATE])
+        for server, step, value in ((REFERENCE, a, na), (CANDIDATE, b, nb)):
+            if step.get("error"):
+                diffs.append(diff(scenario, "observation", label, field="error", server=server, detail=step["error"]))
+            if "expect" in step and value != step["expect"]:
+                diffs.append(diff(scenario, "expect", label, server=server, expected=step["expect"], got=value))
+        if na != nb:
+            diffs.append(diff(scenario, "observation", label, field="output", java=na, coagulate=nb,
+                              cells=[cell("", na, nb)]))
+    return diffs
+
+
+# Packets ---------------------------------------------------------------------------------------
+
+def _fields(a, b) -> list:
+    if isinstance(a, dict) and isinstance(b, dict):
+        return sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+    return ["value"]
+
+
+def _maybe_json(value):
+    if isinstance(value, str) and value[:1] in "[{":
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
+
+
+def paths(a, b, prefix: str = "", limit: int = 3) -> list:
+    """Up to limit (path, reference value, candidate value) where two decoded values differ."""
+    a, b = _maybe_json(a), _maybe_json(b)
+    if isinstance(a, dict) and isinstance(b, dict):
+        out = []
+        for key in sorted(set(a) | set(b), key=str):
+            if a.get(key) != b.get(key):
+                out += paths(a.get(key), b.get(key), f"{prefix}.{key}" if prefix else str(key), limit - len(out))
+                if len(out) >= limit:
+                    break
+        return out
+    if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        out = []
+        for index, (x, y) in enumerate(zip(a, b)):
+            if x != y:
+                out += paths(x, y, f"{prefix}[{index}]", limit - len(out))
+                if len(out) >= limit:
+                    break
+        return out
+    if isinstance(a, str) and isinstance(b, str) and prefix.endswith(("hex", "rest")) and len(a) > 40:
+        offset = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))) // 2
+        return [(f"{prefix}@byte {offset}", a[max(0, offset * 2 - 16):offset * 2 + 32], b[max(0, offset * 2 - 16):offset * 2 + 32])]
+    return [(prefix or "value", a, b)]
+
+
+def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon.Canonical, steps: list) -> list:
+    diffs = []
+    for server, canonical in ((REFERENCE, ref), (CANDIDATE, cand)):
+        for problem in canonical.problems:
+            diffs.append(diff(scenario, "trace-check", f"{server}/{player}", server=server, detail=problem))
+    by_step = collections.defaultdict(lambda: ([], []))
+    for side, canonical in enumerate((ref, cand)):
+        for event in canonical.events:
+            by_step[event.step][side].append(event)
+    for step in sorted(by_step):
+        label = _step_label(steps, step)
+        ref_events, cand_events = by_step[step]
+        groups = collections.defaultdict(lambda: ([], []))
+        for side, events in enumerate((ref_events, cand_events)):
+            for event in events:
+                groups[event.key()][side].append(event)
+        for key, (ea, eb) in sorted(groups.items()):
+            name = key.rsplit("/", 1)[1]
+            ta, tb = [e.text() for e in ea], [e.text() for e in eb]
+            if name in canon.PERIODIC and canon.on("timestamps"):
+                ta, tb = sorted(set(ta)), sorted(set(tb))
+            else:
+                ta, tb = sorted(ta), sorted(tb)
+            if ta == tb:
+                continue
+            first = (ea or eb)[0]
+            if name in ("level_chunk_with_light", "light_update"):
+                diffs += _keyed_chunks(scenario, player, label, key, ea, eb)
+                if not canon.on("chunk_order"):
+                    oa = [(e.payload.get("x"), e.payload.get("z")) for e in ea]
+                    ob = [(e.payload.get("x"), e.payload.get("z")) for e in eb]
+                    if oa != ob:
+                        diffs.append(diff(scenario, "order", key, field="chunk order", player=player, step=label,
+                                          cells=[cell("", oa, ob)]))
+                continue
+            if len(ta) != len(tb):
+                missing = list((collections.Counter(ta) - collections.Counter(tb)).elements())
+                extra = list((collections.Counter(tb) - collections.Counter(ta)).elements())
+                diffs.append(diff(scenario, "packet", key, field="count", player=player, step=label,
+                                  java=len(ta), coagulate=len(tb), first_seq=first.seq,
+                                  only_java=[m[:300] for m in missing[:3]], only_coagulate=[m[:300] for m in extra[:3]],
+                                  cells=[cell("", ta, tb)]))
+                continue
+            changed = set()
+            sample = None
+            for xa, xb in zip(ta, tb):
+                if xa != xb:
+                    pa, pb = json.loads(xa), json.loads(xb)
+                    changed.update(_fields(pa, pb))
+                    sample = sample or ((None, xa), (None, xb))
+            detail = [f"{p}: {json.dumps(x, default=str)[:120]} vs {json.dumps(y, default=str)[:120]}"
+                      for p, x, y in paths(json.loads(sample[0][1]), json.loads(sample[1][1]))]
+            for field_name in sorted(changed):
+                diffs.append(diff(scenario, "packet", key, field=field_name, player=player, step=label,
+                                  first_seq=first.seq, where=detail, cells=[cell("", ta, tb)]))
+        if not canon.on("step_order"):
+            sa = [e.key() for e in ref_events if e.name not in canon.PERIODIC]
+            sb = [e.key() for e in cand_events if e.name not in canon.PERIODIC]
+            if sa != sb and sorted(sa) == sorted(sb):
+                index = next(i for i, (x, y) in enumerate(zip(sa, sb)) if x != y)
+                diffs.append(diff(scenario, "order", "event order", player=player, step=label, field=sa[index],
+                                  java=sa[max(0, index - 1):index + 3], coagulate=sb[max(0, index - 1):index + 3],
+                                  cells=[cell("", sa, sb)]))
+        order_a = _first_order(ref_events)
+        order_b = _first_order(cand_events)
+        if order_a != order_b and sorted(order_a) == sorted(order_b):
+            index = next(i for i, (x, y) in enumerate(zip(order_a, order_b)) if x != y)
+            diffs.append(diff(scenario, "order", "s2c first-occurrence order", player=player, step=label,
+                              field=order_a[index], java=order_a[max(0, index - 1):index + 3],
+                              coagulate=order_b[max(0, index - 1):index + 3], cells=[cell("", order_a, order_b)]))
+    return diffs
+
+
+def _keyed_chunks(scenario: str, player: str, label: str, key: str, ea: list, eb: list) -> list:
+    """Rule chunk_order: chunks are keyed by coordinates; report missing, extra and changed chunks."""
+    def by_coords(events):
+        out = collections.defaultdict(list)
+        for event in events:
+            payload = event.payload
+            if "x" not in payload:
+                payload = {"x": "?", "z": f"seq {event.seq}", "sha1": json.dumps(payload)}
+            out[(payload["x"], payload["z"])].append(payload)
+        return out
+    a, b = by_coords(ea), by_coords(eb)
+    groups = {"missing in coagulate": [], "only in coagulate": [], "count": []}
+    for coords in sorted(set(a) | set(b)):
+        if coords not in b:
+            groups["missing in coagulate"].append(coords)
+        elif coords not in a:
+            groups["only in coagulate"].append(coords)
+        elif len(a[coords]) != len(b[coords]):
+            groups["count"].append(coords)
+        else:
+            for pa, pb in zip(a[coords], b[coords]):
+                if pa.get("parts", pa["sha1"]) != pb.get("parts", pb["sha1"]):
+                    parts = [p for p in pa.get("parts", {}) if pa["parts"][p] != pb.get("parts", {}).get(p)] or ["bytes"]
+                    for part in parts:
+                        groups.setdefault(f"bytes:{part}", []).append(coords)
+                    break
+    return [diff(scenario, "packet", key, field=field_name, player=player, step=label, count=len(items),
+                 examples=[f"{x},{z}" for x, z in items[:5]], coords=[list(c) for c in items],
+                 cells=[cell(list(c), a.get(c), b.get(c)) for c in items])
+            for field_name, items in groups.items() if items]
+
+
+def _first_order(events: list) -> list:
+    seen, order = set(), []
+    for event in events:
+        if event.dir != "s2c" or event.name in canon.PERIODIC or event.name in ("level_chunk_with_light", "light_update"):
+            continue
+        if event.key() not in seen:
+            seen.add(event.key())
+            order.append(event.key())
+    return order
+
+
+def _step_label(steps: list, index: int) -> str:
+    if 0 <= index < len(steps):
+        step = steps[index]
+        return f"step {index} {step['kind']}: {json.dumps(step['input'])[:60]}"
+    return f"step {index}"
+
+
+# Known differences -----------------------------------------------------------------------------
+
+def load_known(path: str) -> list:
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return []
+    with open(path) as handle:
+        entries = json.load(handle)["differences"]
+    required = {"id", "scenario", "kind", "key", "field", "first", "cause", "owner"}
+    for entry in entries:
+        missing = required - set(entry)
+        if missing:
+            raise ValueError(f"known difference {entry.get('id')} misses {sorted(missing)}")
+    return entries
+
+
+def _match(value: str, patterns) -> bool:
+    """patterns: one glob or a list of globs."""
+    return any(fnmatch.fnmatchcase(value, p) for p in ([patterns] if isinstance(patterns, str) else patterns))
+
+
+def classify(diffs: list, known: list, scenarios_run: set) -> tuple[list, list, list]:
+    used = set()
+    unknown = []
+    for d in diffs:
+        for entry in known:
+            if (_match(d["scenario"], entry["scenario"]) and _match(d["kind"], entry["kind"])
+                    and _match(d["key"], entry["key"]) and _match(d["field"], entry["field"])
+                    and ("server" not in entry or entry["server"] == d.get("server"))):
+                d["known"] = entry["id"]
+                used.add(entry["id"])
+                break
+        else:
+            unknown.append(d)
+    stale = [e for e in known if e["id"] not in used and any(_match(s, e["scenario"]) for s in scenarios_run)]
+    return [d for d in diffs if "known" in d], unknown, stale
+
+
+# Run -------------------------------------------------------------------------------------------
+
+def compare_scenario(folder: str, candidate_dir: str = CANDIDATE) -> dict:
+    """candidate_dir: the folder compared with java-ref (coagulate, or java-ref-2 for the vanilla mask)."""
+    definition_path = os.path.join(folder, "scenario.json")
+    strict = set()
+    if os.path.isfile(definition_path):
+        with open(definition_path) as handle:
+            strict = set(json.load(handle).get("strict_rules", []))
+    previous = set(canon.SCENARIO_DISABLED)
+    canon.SCENARIO_DISABLED.clear()
+    canon.SCENARIO_DISABLED.update(strict)
+    try:
+        return _compare_scenario(folder, candidate_dir)
+    finally:
+        canon.SCENARIO_DISABLED.clear()
+        canon.SCENARIO_DISABLED.update(previous)
+
+
+def _compare_scenario(folder: str, candidate_dir: str) -> dict:
+    scenario = os.path.basename(folder.rstrip("/"))
+    results, canonicals = {}, {}
+    dirs = {REFERENCE: REFERENCE, CANDIDATE: candidate_dir}
+    for server in (REFERENCE, CANDIDATE):
+        path = os.path.join(folder, dirs[server], "result.json")
+        if not os.path.isfile(path):
+            return {"scenario": scenario, "diffs": [diff(scenario, "run", f"{server}/missing", detail=f"no {path}")],
+                    "unstable": [], "negative_control": False}
+        with open(path) as handle:
+            results[server] = json.load(handle)
+    with open(os.path.join(folder, "scenario.json")) as handle:
+        definition = json.load(handle)
+    diffs = lane_failures(scenario, definition, results, dirs)
+    diffs += compare_steps(scenario, results)
+    players = sorted(set(results[REFERENCE].get("bots", {})) | set(results[CANDIDATE].get("bots", {})))
+    for server in (REFERENCE, CANDIDATE):
+        starts = [s["start"] for s in results[server]["steps"]]
+        commands = step_commands(results[server]["steps"])
+        for player in players:
+            path = os.path.join(folder, dirs[server], "traces", f"{player}.jsonl")
+            if os.path.isfile(path):
+                canonicals[(server, player)] = canon.canonicalize(path, players, starts, commands)
+    for player in players:
+        if (REFERENCE, player) in canonicals and (CANDIDATE, player) in canonicals:
+            diffs += compare_traces(scenario, player, canonicals[(REFERENCE, player)], canonicals[(CANDIDATE, player)],
+                                    results[REFERENCE]["steps"])
+        else:
+            lanes = [dirs[s] for s in (REFERENCE, CANDIDATE) if (s, player) not in canonicals]
+            diffs.append(diff(scenario, "run", f"traces/{player}", detail=f"no trace in {', '.join(lanes)}"))
+    worlds = [os.path.join(folder, dirs[s], "world") for s in (REFERENCE, CANDIDATE)]
+    saves = any("save" in step for step in definition.get("steps", []))
+    if all(os.path.isdir(w) for w in worlds):
+        from harness.diff import worlddiff
+        diffs += worlddiff.compare_worlds(scenario, *worlds)
+    elif saves:
+        for server, world in zip((REFERENCE, CANDIDATE), worlds):
+            if not os.path.isdir(world):
+                diffs.append(diff(scenario, "run", f"{dirs[server]}/world", server=dirs[server],
+                                  detail="the scenario saves, but there is no saved world"))
+    elif any(os.path.isdir(w) for w in worlds):
+        diffs.append(diff(scenario, "world", "world folder", field="missing",
+                          detail="only one server produced a saved world"))
+    unstable = []
+    if candidate_dir == CANDIDATE and os.path.isfile(os.path.join(folder, SECOND_REFERENCE, "result.json")):
+        diffs, unstable = mask_vanilla_unstable(diffs, compare_scenario(folder, SECOND_REFERENCE)["diffs"])
+    return {"scenario": scenario, "diffs": diffs, "unstable": unstable,
+            "negative_control": bool(definition.get("negative_control"))}
+
+
+SECOND_REFERENCE = "java-ref-2"
+
+
+def step_commands(steps: list) -> list:
+    return [s["input"] if s.get("kind") == "rcon" else None for s in steps]
+
+
+def _mask_key(d: dict) -> tuple:
+    return (d["kind"], d["key"], d["field"], d.get("player"), d.get("step"))
+
+
+# Differences that a vanilla-vs-vanilla difference can never mask: harness and decode failures and
+# wrong expectations are failures on their own.
+NEVER_MASKED = {"run", "expect", "trace-check"}
+
+
+def mask_vanilla_unstable(diffs: list, vanilla_diffs: list) -> tuple[list, list]:
+    """Rule vanilla_unstable: a difference is masked only where a vanilla-vs-vanilla run (java-ref against
+    java-ref-2) shows it too: the same difference (kind, key, field, player, step), at the same exact
+    place (cell: a block position, a chunk, or the whole value), with the same java-ref value and a
+    Coagulate value equal to java-ref-2's. Other cells of the same difference stay (for example a stable
+    block in a chunk where one other block varies in vanilla)."""
+    if not canon.on("vanilla_unstable"):
+        return diffs, []
+    allowed = collections.defaultdict(set)
+    for v in vanilla_diffs:
+        if v["kind"] not in NEVER_MASKED and v.get("field") != "error":
+            allowed[_mask_key(v)].update(_cell_key(c) for c in v.get("cells", []))
+    kept, masked = [], []
+    for d in diffs:
+        cells = d.get("cells") or []
+        if d["kind"] in NEVER_MASKED or d.get("field") == "error" or not cells:
+            kept.append(d)
+            continue
+        remaining = [c for c in cells if _cell_key(c) not in allowed[_mask_key(d)]]
+        if not remaining:
+            masked.append(d)
+        elif len(remaining) < len(cells):
+            kept.append(dict(d, cells=remaining, count=len(remaining), masked_cells=len(cells) - len(remaining)))
+            masked.append(dict(d, cells=[c for c in cells if c not in remaining]))
+        else:
+            kept.append(d)
+    return kept, masked
+
+
+def _brief(d: dict) -> dict:
+    """A difference for the report: the first cells only (a world difference can have thousands)."""
+    cells = d.get("cells")
+    if not cells or len(cells) <= 20:
+        return d
+    return dict(d, cells=cells[:20], cell_count=len(cells))
+
+
+def _cell_key(item: list) -> str:
+    return json.dumps(item, sort_keys=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("run", help="run folder")
+    parser.add_argument("--known", default=os.path.join(HERE, "..", "known-differences.json"))
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+
+    known = load_known(args.known)
+    folders = sorted(os.path.join(args.run, d) for d in os.listdir(args.run)
+                     if os.path.isfile(os.path.join(args.run, d, "scenario.json")))
+    report = {"run": args.run, "scenarios": [], "stale_known": []}
+    all_ok = True
+    scenarios_run = set()
+    for folder in folders:
+        with open(os.path.join(folder, "scenario.json")) as handle:
+            if json.load(handle).get("capture_only"):
+                # Vanilla itself does not repeat these scenarios (explosions, random mob behaviour): they make
+                # traces for codec golden tests and are not compared.
+                report["scenarios"].append({"scenario": os.path.basename(folder), "ok": True, "capture_only": True})
+                continue
+        result = compare_scenario(folder)
+        scenarios_run.add(result["scenario"])
+        diffs = result["diffs"]
+        if result["negative_control"]:
+            detected = {d.get("server") for d in diffs if d["kind"] == "expect"}
+            ok = detected >= {REFERENCE, CANDIDATE}
+            entry = {"scenario": result["scenario"], "negative_control": True, "ok": ok,
+                     "detected_on": sorted(s for s in detected if s), "diffs": len(diffs)}
+        else:
+            known_diffs, unknown, _ = classify(diffs, known, {result["scenario"]})
+            ok = not unknown
+            unknown = [_brief(d) for d in unknown]
+            entry = {"scenario": result["scenario"], "ok": ok, "known": len(known_diffs), "unknown": unknown,
+                     "known_ids": sorted({d["known"] for d in known_diffs}), "unstable_in_vanilla": len(result.get("unstable", []))}
+            if args.verbose:
+                entry["known_diffs"] = known_diffs
+        all_ok = all_ok and ok
+        report["scenarios"].append(entry)
+    positive = {s["scenario"] for s in report["scenarios"] if not s.get("negative_control") and not s.get("capture_only")}
+    all_diffs = []
+    for folder in folders:
+        if os.path.basename(folder) in positive:
+            all_diffs += compare_scenario(folder)["diffs"]
+    _, _, stale = classify(all_diffs, known, positive)
+    report["stale_known"] = [e["id"] for e in stale]
+    all_ok = all_ok and not stale
+    report["ok"] = all_ok
+    with open(os.path.join(args.run, "report.json"), "w") as handle:
+        json.dump(report, handle, indent=1, default=str)
+    print_summary(report)
+    sys.exit(0 if all_ok else 1)
+
+
+def print_summary(report: dict) -> None:
+    print(f"== Differential run: {report['run']}")
+    for entry in report["scenarios"]:
+        state = "PASS" if entry["ok"] else "FAIL"
+        if entry.get("negative_control"):
+            print(f"{state} {entry['scenario']}: negative control, detected on {', '.join(entry['detected_on']) or 'nothing'}")
+            continue
+        if entry.get("capture_only"):
+            print(f"---- {entry['scenario']}: capture only (not compared)")
+            continue
+        unstable = f", {entry['unstable_in_vanilla']} unstable in vanilla" if entry.get("unstable_in_vanilla") else ""
+        print(f"{state} {entry['scenario']}: {entry['known']} known ({', '.join(entry['known_ids']) or '-'}), "
+              f"{len(entry['unknown'])} unknown{unstable}")
+        for d in entry["unknown"][:10]:
+            extra = {k: v for k, v in d.items() if k not in ("scenario", "kind", "key", "field")}
+            print(f"    unknown {d['kind']} {d['key']} [{d['field']}] {json.dumps(extra, default=str)[:400]}")
+        if len(entry["unknown"]) > 10:
+            print(f"    ... {len(entry['unknown']) - 10} more in report.json")
+    if report["stale_known"]:
+        print(f"FAIL stale known differences (no longer seen): {', '.join(report['stale_known'])}")
+    print("RESULT:", "PASS" if report["ok"] else "FAIL")
+
+
+if __name__ == "__main__":
+    main()

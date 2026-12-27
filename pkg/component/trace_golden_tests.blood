@@ -1,0 +1,207 @@
+namespace component
+
+// Golden tests: the item stacks in captured vanilla packets (traces in ~/.cache/coagulate) decode
+// and encode to the same bytes. The tests pass with nothing to check when no trace exists.
+
+@derive(Copy, Eq)
+enum TraceForm { Normal, Untrusted, Hashed }
+
+struct TracePacket {
+    name: str
+    state: str
+    serverbound: bool
+    payload: Vec<u8>
+}
+
+fn trace_hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let digits: Vec<u8> = []
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let v: i32 = if c >= '0' && c <= '9' { (c - '0').to_i32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_i32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_i32() + 10 } else { -1 }
+        if v >= 0 { digits.push(v.to_u8()) }
+    }
+    let k: u64 = 0
+    while k + 1 < digits.len() {
+        out.push(digits[k] * 16 + digits[k + 1])
+        k += 2
+    }
+    out
+}
+
+fn trace_line(line: [u8]) -> Option<TracePacket> {
+    let state = (try { std.json.Cursor.new(line).field("state")?.as_str()? }).ok()?
+    let name = (try { std.json.Cursor.new(line).field("name")?.as_str()? }).ok() ?? "?"
+    if (try { std.json.Cursor.new(line).field("hex")?.as_str()? }).ok() is .Some(full) {
+        let dir = (try { std.json.Cursor.new(line).field("dir")?.as_str()? }).ok()?
+        return .Some(TracePacket { name, state, serverbound: dir == "c2s", payload: trace_hex(full) })
+    }
+    let body = (try { std.json.Cursor.new(line).field("body")?.as_str()? }).ok()?
+    let direction = (try { std.json.Cursor.new(line).field("direction")?.as_str()? }).ok()?
+    let id = (try { std.json.Cursor.new(line).field("id")?.as_u64()? }).ok()?
+    let w = Writer.new()
+    w.var_int(id.to_i32())
+    w.bytes(trace_hex(body))
+    .Some(TracePacket { name, state, serverbound: direction == "serverbound", payload: w.into_vec() })
+}
+
+fn trace_dir_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let files = (try std.sys.Fs.list(dir)).ok() ?? []
+    for f in files {
+        if f.name.ends_with(".jsonl") && f.name != "latest.jsonl" { out.push(std.path.join(dir, f.name)) }
+    }
+}
+
+fn trace_files() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Some(home) = std.sys.Env.var("HOME") else { return out }
+    let diff = std.path.join(home, ".cache/coagulate/diff")
+    for run in (try std.sys.Fs.list(diff)).ok() ?? [] {
+        if run.name == "latest" { continue }
+        let run_dir = std.path.join(diff, run.name)
+        for sc in (try std.sys.Fs.list(run_dir)).ok() ?? [] {
+            trace_dir_files(std.path.join(std.path.join(run_dir, sc.name), "java-ref/traces"), mut out)
+        }
+    }
+    let root = std.path.join(home, ".cache/coagulate/traces")
+    for d in (try std.sys.Fs.list(root)).ok() ?? [] {
+        if d.name == "coagulate" { continue }
+        trace_dir_files(std.path.join(root, d.name), mut out)
+    }
+    out
+}
+
+fn trace_same(s: Schemas, d: [u8], mut r: Reader, form: TraceForm) -> bool fails { DecodeError } {
+    let start = r.pos()
+    let w = Writer.new()
+    let ok = match form {
+        .Normal => (try s.write_stack(s.read_stack(mut r, 0)?, mut w)).is_ok(),
+        .Untrusted => (try s.write_stack_untrusted(s.read_stack_untrusted(mut r)?, mut w)).is_ok(),
+        .Hashed => {
+            HashedStack.decode(mut r)?.encode(mut w)
+            true
+        },
+    }
+    ok && w.view_of() == d[start..r.pos()]
+}
+
+/// The stacks of one packet: answers how many were the same, or fails on a difference.
+fn trace_packet(s: Schemas, name: str, d: [u8]) -> u64 fails { DecodeError } {
+    let r = Reader.new(d)
+    let _ = r.var_int()?
+    let n: u64 = 0
+    if name == "container_set_content" {
+        let _ = r.var_int()?
+        let _ = r.var_int()?
+        let count = r.length(2147483647)?
+        for _ in 0..count + 1 {
+            if !trace_same(s, d, mut r, .Normal)? { fail .InvalidValue }
+            n += 1
+        }
+        r.finish()?
+    } else if name == "container_set_slot" {
+        let _ = r.var_int()?
+        let _ = r.var_int()?
+        let _ = r.i16()?
+        if !trace_same(s, d, mut r, .Normal)? { fail .InvalidValue }
+        n += 1
+        r.finish()?
+    } else if name == "set_cursor_item" {
+        if !trace_same(s, d, mut r, .Normal)? { fail .InvalidValue }
+        n += 1
+        r.finish()?
+    } else if name == "set_player_inventory" {
+        let _ = r.var_int()?
+        if !trace_same(s, d, mut r, .Normal)? { fail .InvalidValue }
+        n += 1
+        r.finish()?
+    } else if name == "set_equipment" {
+        let _ = r.var_int()?
+        loop {
+            let slot = r.u8()?
+            if !trace_same(s, d, mut r, .Normal)? { fail .InvalidValue }
+            n += 1
+            if slot & 0x80 == 0 { break }
+        }
+        r.finish()?
+    } else if name == "set_creative_mode_slot" {
+        let _ = r.i16()?
+        if !trace_same(s, d, mut r, .Untrusted)? { fail .InvalidValue }
+        n += 1
+        r.finish()?
+    } else if name == "container_click" {
+        let _ = r.var_int()?
+        let _ = r.var_int()?
+        let _ = r.i16()?
+        let _ = r.i8()?
+        let _ = r.var_int()?
+        let changed = r.length(128)?
+        for _ in 0..changed {
+            let _ = r.i16()?
+            if !trace_same(s, d, mut r, .Hashed)? { fail .InvalidValue }
+            n += 1
+        }
+        if !trace_same(s, d, mut r, .Hashed)? { fail .InvalidValue }
+        n += 1
+        r.finish()?
+    } else if name == "set_entity_data" {
+        let _ = r.var_int()?
+        loop {
+            let index = r.u8()?
+            if index == 0xFF { break }
+            let kind = r.var_int()?
+            if kind == 0 || kind == 8 {
+                let _ = r.u8()?
+            } else if kind == 1 || kind == 12 || (kind >= 19 && kind <= 33) {
+                let _ = r.var_int()?
+            } else if kind == 2 {
+                let _ = r.var_long()?
+            } else if kind == 3 {
+                let _ = r.f32()?
+            } else if kind == 4 {
+                let _ = r.string(MAX_STRING_UNITS)?
+            } else if kind == 5 {
+                let _ = r.nbt(nbt.Options.file())?
+            } else if kind == 6 {
+                if r.bool()? { let _ = r.nbt(nbt.Options.file())? }
+            } else if kind == 7 {
+                if !trace_same(s, d, mut r, .Normal)? { fail .InvalidValue }
+                n += 1
+            } else {
+                // A serializer this test does not skip: the rest of the packet is not checked.
+                break
+            }
+        }
+    }
+    n
+}
+
+test "item stacks in captured vanilla packets re-encode to identical bytes" {
+    provide { std.sys.Host } {
+        let s = Schemas.vanilla()
+        let total: u64 = 0
+        let bad: u64 = 0
+        let names: Vec<str> = ["container_set_content", "container_set_slot", "set_cursor_item", "set_player_inventory", "set_equipment", "set_entity_data", "set_creative_mode_slot", "container_click"]
+        let files = trace_files()
+        for path in files {
+            let text = std.sys.Fs.read_text(path)?
+            for line in text.lines() {
+                let .Some(p) = trace_line(std.bytes.of_str(line)) else { continue }
+                if p.state != "play" || !names.contains(p.name) { continue }
+                let from_client = p.name == "set_creative_mode_slot" || p.name == "container_click"
+                if p.serverbound != from_client { continue }
+                match try trace_packet(s, p.name, p.payload) {
+                    .Ok(k) => total += k,
+                    .Err(e) => {
+                        bad += 1
+                        if bad <= 10 { let _ = dbg("${p.name} ${e}") }
+                    },
+                }
+            }
+        }
+        let _ = dbg("trace golden: ${total} stacks same, ${bad} packets differ")
+        assert bad == 0
+        // Captures that exist must give stacks: a reader that silently skips them would pass.
+        assert files.is_empty() || total > 0
+    }
+}

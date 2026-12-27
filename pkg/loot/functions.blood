@@ -1,0 +1,575 @@
+// Vanilla's loot item functions (item modifiers). A modifier is an object with a "type", a list
+// (applied in order, as SequenceFunction), or the id of an item_modifier in the data pack.
+//
+// Not supported (the stack passes unchanged): exploration_map (vanilla's result when no structure
+// is found), set_attributes, set_banner_pattern, set_random_dyes, set_random_potion,
+// set_fireworks, set_firework_explosion, set_book_cover, set_written_book_pages,
+// set_writable_book_pages, fill_player_head, copy_custom_data, set_custom_model_data,
+// toggle_tooltips, set_contents and modify_contents. set_name does not resolve text with an
+// entity.
+namespace loot
+
+pub fn component_id(sch: component.Schemas, name: str) -> Option<u32> {
+    .Some(sch.component_by_name(with_ns(name))?.id)
+}
+
+/// Sets a component from a codec-form value; the schema normalises it when it can.
+pub fn set_component(sch: component.Schemas, mut st: component.Stack, name: str, value: nbt.Tag) {
+    let .Some(def) = sch.component_by_name(with_ns(name)) else { return }
+    let kind = def.id
+    let v: nbt.Tag = (try sch.normalize(def.node, value)).ok() ?? value.clone()
+    sch.set(mut st, kind, v)
+}
+
+pub fn get_component(sch: component.Schemas, st: component.Stack, name: str) -> Option<nbt.Tag> {
+    let def = sch.component_by_name(with_ns(name))?
+    .Some(sch.get(st, def.id)?.to_owned())
+}
+
+pub fn item_name(st: component.Stack) -> str { vanilla.Registry.ITEM.entry_name(st.item) ?? "minecraft:air" }
+
+pub fn item_id(name: str) -> u32 { vanilla.Registry.ITEM.entry_id(with_ns(name)) ?? 0 }
+
+priv fn is_item(st: component.Stack, name: str) -> bool { !st.is_empty() && item_name(st) == name }
+
+/// ItemStack.transmuteCopy: the same count and component patch on another item.
+pub fn transmute(sch: component.Schemas, st: component.Stack, to: u32) -> component.Stack {
+    if st.is_empty() { return component.Stack.empty() }
+    let out = component.Stack { item: to, count: st.count, patch: st.patch.clone() }
+    sch.clean_patch(mut out)
+    out
+}
+
+/// The enchantment data of an id.
+pub fn enchantment_data(name: str) -> Option<nbt.Tag> { data_tag("enchantment", with_ns(name)) }
+
+/// Enchantment.Cost.calculate: base + per_level_above_first * (level - 1).
+priv fn enchantment_cost(c: nbt.Compound, key: str, level: i32) -> i32 {
+    let .Some(cost) = c.get_compound(key) else { return 0 }
+    ((cost.get_i64("base") ?? 0) + (cost.get_i64("per_level_above_first") ?? 0) * (level - 1).to_i64()).to_i32()
+}
+
+/// The enchantments component of a stack: STORED_ENCHANTMENTS on enchanted books.
+priv fn enchantments_kind(st: component.Stack) -> str {
+    if is_item(st, "minecraft:enchanted_book") { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
+}
+
+priv fn levels_of(sch: component.Schemas, st: component.Stack, kind: str) -> nbt.Compound {
+    let .Some(t) = get_component(sch, st, kind) else { return nbt.Compound.new() }
+    let .Some(l) = enchantment_levels(t) else { return nbt.Compound.new() }
+    l.to_owned()
+}
+
+/// EnchantmentHelper.updateEnchantments: writes the levels back (a level of 0 or less removes).
+priv fn write_levels(sch: component.Schemas, mut st: component.Stack, kind: str, levels: nbt.Compound) {
+    if get_component(sch, st, kind).is_none() { return }
+    let clean = nbt.Compound.new()
+    for e in levels.entries() {
+        let level = e.value.as_i64() ?? 0
+        if level > 0 { clean.put_int(e.key, level.to_i32()) }
+    }
+    set_component(sch, mut st, kind, nbt.Tag.compound(clean))
+}
+
+/// ItemStack.enchant: the level rises to `level` when it is higher.
+pub fn enchant(sch: component.Schemas, mut st: component.Stack, enchantment: str, level: i32) {
+    let kind = enchantments_kind(st)
+    let levels = levels_of(sch, st, kind)
+    let name = with_ns(enchantment)
+    let old = (levels.get_i64(name) ?? 0).to_i32()
+    if level > 0 && level > old { levels.put_int(name, level) }
+    write_levels(sch, mut st, kind, levels)
+}
+
+/// Enchantment.isSupportedItem / canEnchant.
+pub fn enchantment_supports(c: nbt.Compound, st: component.Stack) -> bool {
+    let .Some(set) = c.get("supported_items") else { return false }
+    holder_set_contains("minecraft:item", set, item_name(st))
+}
+
+/// Enchantment.isPrimaryItem.
+pub fn enchantment_primary(c: nbt.Compound, st: component.Stack) -> bool {
+    if !enchantment_supports(c, st) { return false }
+    let .Some(set) = c.get("primary_items") else { return true }
+    holder_set_contains("minecraft:item", set, item_name(st))
+}
+
+/// Enchantment.areCompatible.
+pub fn enchantments_compatible(a: str, b: str) -> bool {
+    if with_ns(a) == with_ns(b) { return false }
+    if exclusive_contains(a, b) { return false }
+    !exclusive_contains(b, a)
+}
+
+priv fn exclusive_contains(a: str, b: str) -> bool {
+    let .Some(t) = enchantment_data(a) else { return false }
+    let .Some(c) = t.as_compound() else { return false }
+    let .Some(set) = c.get("exclusive_set") else { return false }
+    holder_set_contains("minecraft:enchantment", set, b)
+}
+
+/// One enchantment choice of EnchantmentHelper.selectEnchantment.
+pub struct EnchantmentPick {
+    pub id: str
+    pub level: i32
+    pub weight: i32
+}
+
+priv fn pick_weighted_enchantment(list: [EnchantmentPick], mut r: Random) -> Option<u64> {
+    let total: i32 = 0
+    for e in list { total += e.weight }
+    if total <= 0 { return .None }
+    let pick = r.next_int(total)
+    for i in 0..list.len() {
+        pick -= list[i].weight
+        if pick < 0 { return .Some(i) }
+    }
+    .None
+}
+
+/// EnchantmentHelper.selectEnchantment over a source of enchantment ids.
+pub fn select_enchantments(sch: component.Schemas, st: component.Stack, cost0: i32, source: [str], mut r: Random) -> Vec<EnchantmentPick> {
+    let results: Vec<EnchantmentPick> = []
+    let .Some(enchantable) = get_component(sch, st, "minecraft:enchantable") else { return results }
+    let value = if enchantable.as_compound() is .Some(ec) { (ec.get_i64("value") ?? 0).to_i32() } else { (enchantable.as_i64() ?? 0).to_i32() }
+    let cost = cost0 + 1 + r.next_int(value / 4 + 1) + r.next_int(value / 4 + 1)
+    let span = (r.next_float() + r.next_float() - 1.0) * 0.15
+    let rounded = java_round(cost.to_f32() + cost.to_f32() * span)
+    cost = std.num.max(rounded, 1)
+    let is_book = is_item(st, "minecraft:book")
+    let available: Vec<EnchantmentPick> = []
+    for id in source {
+        let .Some(t) = enchantment_data(id) else { continue }
+        let .Some(c) = t.as_compound() else { continue }
+        if !(is_book || enchantment_primary(c, st)) { continue }
+        let max_level = (c.get_i64("max_level") ?? 1).to_i32()
+        let weight = (c.get_i64("weight") ?? 0).to_i32()
+        let level = max_level
+        while level >= 1 {
+            if cost >= enchantment_cost(c, "min_cost", level) && cost <= enchantment_cost(c, "max_cost", level) {
+                available.push(EnchantmentPick { id: id.clone(), level, weight })
+                break
+            }
+            level -= 1
+        }
+    }
+    if available.is_empty() { return results }
+    if pick_weighted_enchantment(available, mut r) is .Some(i) { results.push(available[i].clone()) }
+    while r.next_int(50) <= cost {
+        if results.len() > 0 {
+            let last = results[results.len() - 1].id.clone()
+            available.retain { e => enchantments_compatible(last, e.id) }
+        }
+        if available.is_empty() { break }
+        if pick_weighted_enchantment(available, mut r) is .Some(i) { results.push(available[i].clone()) }
+        cost = cost / 2
+    }
+    results
+}
+
+/// EnchantmentHelper.enchantItem.
+pub fn enchant_item(sch: component.Schemas, move st: component.Stack, cost: i32, source: [str], mut r: Random) -> component.Stack {
+    let picks = select_enchantments(sch, st, cost, source, mut r)
+    let out = if is_item(st, "minecraft:book") { component.Stack.of(item_id("minecraft:enchanted_book"), 1) } else { st }
+    for p in picks { enchant(sch, mut out, p.id, p.level) }
+    out
+}
+
+/// The ids of an optional enchantment holder set, else every enchantment in registry order.
+priv fn enchantment_source(c: nbt.Compound) -> Vec<str> {
+    if c.get("options") is .Some(set) { return holder_set_names("minecraft:enchantment", set) }
+    let out: Vec<str> = []
+    let reg = vanilla.Registry.ENCHANTMENT
+    for i in 0..reg.len() {
+        if reg.entry_name(i) is .Some(n) { out.push(n) }
+    }
+    out
+}
+
+/// The smelting recipes of the data pack, in registry order.
+pub fn load_smelting(sch: component.Schemas) -> Vec<SmeltingRecipe> {
+    let out: Vec<SmeltingRecipe> = []
+    for id in vanilla.data.ids("recipe") {
+        let .Some(text) = vanilla.data.get("recipe", id) else { continue }
+        if !text.contains("\"minecraft:smelting\"") { continue }
+        let .Some(t) = (try component.parse_json_tag(text)).ok() else { continue }
+        let .Some(c) = t.as_compound() else { continue }
+        if type_of(c) != "smelting" { continue }
+        let .Some(ing) = c.get("ingredient") else { continue }
+        let inputs: Vec<u32> = []
+        for n in holder_set_names("minecraft:item", ing) { inputs.push(item_id(n)) }
+        let .Some(res) = c.get("result") else { continue }
+        let result: component.Stack = if res.as_str() is .Some(n) { component.Stack.of(item_id(n.to_owned()), 1) } else {
+            (try component.Stack.from_codec(sch, res)).ok() ?? component.Stack.empty()
+        }
+        out.push(SmeltingRecipe { inputs, result })
+    }
+    out
+}
+
+/// CompoundTag.merge: values of `from` replace, compounds merge.
+pub fn merge_compound(mut into: nbt.Compound, from: nbt.Compound) {
+    for e in from.entries() {
+        if e.value.as_compound() is .Some(fc) {
+            if into.get_compound(e.key) is .Some(ic) {
+                let merged: nbt.Compound = ic.to_owned()
+                merge_compound(mut merged, fc)
+                into.put(e.key, nbt.Tag.compound(merged))
+                continue
+            }
+        }
+        into.put(e.key, e.value.clone())
+    }
+}
+
+/// The components of a copy source: an entity, the block entity, or the tool.
+priv fn source_components(sch: component.Schemas, source: str, ctx: Context) -> Option<nbt.Compound> {
+    if source == "block_entity" {
+        if ctx.block_entity.is_none() { return .None }
+        return .Some(ctx.block_entity_components.clone())
+    }
+    if source == "tool" {
+        let tool = ctx.tool.clone()?
+        let out = nbt.Compound.new()
+        for e in tool.patch {
+            if e.value is .Some(v) {
+                if sch.component(e.kind) is .Some(def) {
+                    if vanilla.Registry.by_name("minecraft:data_component_type") is .Some(reg) {
+                        if reg.entry_name(def.id) is .Some(n) { out.put(n, v.clone()) }
+                    }
+                }
+            }
+        }
+        return .Some(out)
+    }
+    .Some(ctx.entity(source)?.components.clone())
+}
+
+priv fn name_listed(list: Option<view Vec<nbt.Tag>>, name: str) -> bool {
+    let .Some(l) = list else { return false }
+    for x in l {
+        if with_ns(x.as_str() ?? "") == name { return true }
+    }
+    false
+}
+
+/// ListOperation on a list of values.
+priv fn list_operation(old: [nbt.Tag], new: [nbt.Tag], op: nbt.Compound) -> Vec<nbt.Tag> {
+    let mode = strip_ns(op.get_str("mode") ?? "append")
+    let offset = std.num.max(op.get_i64("offset") ?? 0, 0).to_u64()
+    let out: Vec<nbt.Tag> = []
+    if mode == "replace_all" {
+        for x in new { out.push(x.clone()) }
+        return out
+    }
+    if mode == "insert" || mode == "replace_section" {
+        let at = std.num.min(offset, old.len())
+        let size: u64 = if mode == "replace_section" {
+            if op.get_i64("size") is .Some(n) { std.num.max(n, 0).to_u64() } else { new.len() }
+        } else { 0 }
+        for i in 0..at { out.push(old[i].clone()) }
+        for x in new { out.push(x.clone()) }
+        for i in std.num.min(at + size, old.len())..old.len() { out.push(old[i].clone()) }
+        return out
+    }
+    for x in old { out.push(x.clone()) }
+    for x in new { out.push(x.clone()) }
+    out
+}
+
+/// LootItemFunction.apply.
+pub fn apply_modifier(sch: component.Schemas, f: nbt.Tag, move st: component.Stack, mut ctx: Context) -> component.Stack {
+    if f.as_str() is .Some(id) {
+        if ctx.depth >= 64 { return st }
+        let .Some(t) = data_tag("item_modifier", id.to_owned()) else { return st }
+        ctx.depth += 1
+        let out = apply_modifier(sch, t, st, mut ctx)
+        ctx.depth -= 1
+        return out
+    }
+    if f.as_list() is .Some(list) {
+        let cur = st
+        for x in list { cur = apply_modifier(sch, x, cur, mut ctx) }
+        return cur
+    }
+    let .Some(c) = f.as_compound() else { return st }
+    if c.get("condition") is .Some(cond) {
+        if !condition(sch, cond, mut ctx) { return st }
+    }
+    run_function(sch, c, st, mut ctx)
+}
+
+priv fn run_function(sch: component.Schemas, c: nbt.Compound, move st: component.Stack, mut ctx: Context) -> component.Stack {
+    let kind = type_of(c)
+    let out = st
+    if kind == "set_count" {
+        let base = if (c.get_i64("add") ?? 0) != 0 { out.count } else { 0 }
+        let v = if c.get("count") is .Some(t) { int_value(sch, t, mut ctx) } else { 0 }
+        out.count = base + v
+        return out
+    }
+    if kind == "explosion_decay" {
+        let .Some(radius) = ctx.explosion_radius else { return out }
+        let p = 1.0 / radius
+        let n: i32 = 0
+        for _ in 0..std.num.max(out.count, 0).to_u64() {
+            if ctx.random.next_float() <= p { n += 1 }
+        }
+        out.count = n
+        return out
+    }
+    if kind == "apply_bonus" {
+        let .Some(tool) = ctx.tool.clone() else { return out }
+        let level = item_enchantment_level(sch, tool, c.get_str("enchantment") ?? "")
+        let formula = strip_ns(c.get_str("formula") ?? "")
+        let params = c.get_compound("parameters")
+        if formula == "ore_drops" {
+            if level > 0 {
+                let bonus = std.num.max(ctx.random.next_int(level + 2) - 1, 0)
+                out.count = out.count * (bonus + 1)
+            }
+        } else if formula == "binomial_with_bonus_count" {
+            let extra = if params is .Some(p) { (p.get_i64("extra") ?? 0).to_i32() } else { 0 }
+            let probability = if params is .Some(p) { num_field(p, "probability") } else { 0.0 }
+            for _ in 0..std.num.max(level + extra, 0).to_u64() {
+                if ctx.random.next_float() < probability { out.count += 1 }
+            }
+        } else if formula == "uniform_bonus_count" {
+            let m = if params is .Some(p) { (p.get_i64("bonusMultiplier") ?? 0).to_i32() } else { 0 }
+            out.count = out.count + ctx.random.next_int(m * level + 1)
+        }
+        return out
+    }
+    if kind == "enchanted_count_increase" {
+        let .Some(killer) = ctx.attacking_entity.clone() else { return out }
+        let level = entity_enchantment_level(sch, c.get_str("enchantment") ?? "", killer)
+        if level == 0 { return out }
+        let per = if c.get("count") is .Some(t) { float_value(sch, t, mut ctx) } else { 0.0 }
+        out.count = out.count + java_round(level.to_f32() * per)
+        let limit = (c.get_i64("limit") ?? 0).to_i32()
+        if limit > 0 && !out.is_empty() && out.count > limit { out.count = limit }
+        return out
+    }
+    if kind == "limit_count" {
+        let .Some(lim) = c.get_compound("limit") else { return out }
+        let n = out.count
+        let lo = if lim.get("min") is .Some(t) { Option<i32>.Some(int_value(sch, t, mut ctx)) } else { Option<i32>.None }
+        let hi = if lim.get("max") is .Some(t) { Option<i32>.Some(int_value(sch, t, mut ctx)) } else { Option<i32>.None }
+        match lo {
+            .Some(a) => match hi {
+                .Some(b) => out.count = std.num.clamp(n, a, std.num.max(a, b)),
+                .None => out.count = std.num.max(a, n),
+            },
+            .None => if hi is .Some(b) { out.count = std.num.min(b, n) },
+        }
+        return out
+    }
+    if kind == "set_damage" {
+        if !item.is_damageable(sch, out) { return out }
+        let max = item.max_damage(sch, out)
+        let base: f32 = if (c.get_i64("add") ?? 0) != 0 { 1.0 - item.damage(sch, out).to_f32() / max.to_f32() } else { 0.0 }
+        let d = if c.get("damage") is .Some(t) { float_value(sch, t, mut ctx) } else { 0.0 }
+        let pct = 1.0 - std.f32.clamp(d + base, 0.0, 1.0)
+        let value = std.num.clamp(mth_floor((pct * max.to_f32()).to_f64()), 0, max)
+        set_component(sch, mut out, "minecraft:damage", component.int_tag(value))
+        return out
+    }
+    if kind == "set_enchantments" {
+        if is_item(out, "minecraft:book") { out = transmute(sch, out, item_id("minecraft:enchanted_book")) }
+        let kind_name = enchantments_kind(out)
+        let levels = levels_of(sch, out, kind_name)
+        let add = (c.get_i64("add") ?? 0) != 0
+        if c.get_compound("enchantments") is .Some(map) {
+            for e in map.entries() {
+                let name = with_ns(e.key)
+                let v = int_value(sch, e.value, mut ctx).to_i64()
+                let level = if add { (levels.get_i64(name) ?? 0) + v } else { v }
+                levels.put_int(name, std.num.clamp(level, 0, 255).to_i32())
+            }
+        }
+        write_levels(sch, mut out, kind_name, levels)
+        return out
+    }
+    if kind == "enchant_randomly" {
+        let is_book = is_item(out, "minecraft:book")
+        let check = !is_book && (if c.get("only_compatible") is .Some(v) { (v.as_i64() ?? 1) != 0 } else { true })
+        let candidates: Vec<str> = []
+        for id in enchantment_source(c) {
+            if check {
+                let .Some(t) = enchantment_data(id) else { continue }
+                let .Some(ec) = t.as_compound() else { continue }
+                if !enchantment_supports(ec, out) { continue }
+            }
+            candidates.push(id.clone())
+        }
+        if candidates.is_empty() { return out }
+        let chosen = candidates[ctx.random.next_int(candidates.len().to_i32()).to_u64()].clone()
+        let max_level = if enchantment_data(chosen) is .Some(t) { if t.as_compound() is .Some(ec) { (ec.get_i64("max_level") ?? 1).to_i32() } else { 1 } } else { 1 }
+        let level = ctx.random.between(1, max_level)
+        if is_item(out, "minecraft:book") { out = component.Stack.of(item_id("minecraft:enchanted_book"), 1) }
+        enchant(sch, mut out, chosen, level)
+        if (c.get_i64("include_additional_cost_component") ?? 0) != 0 && ctx.additional_cost_allowed {
+            let extra = 2 + ctx.random.next_int(5 + level * 10) + 3 * level
+            set_component(sch, mut out, "minecraft:additional_trade_cost", component.int_tag(extra))
+        }
+        return out
+    }
+    if kind == "enchant_with_levels" {
+        let cost = if c.get("levels") is .Some(t) { int_value(sch, t, mut ctx) } else { 0 }
+        let source = enchantment_source(c)
+        let result = enchant_item(sch, out, cost, source, mut ctx.random)
+        if (c.get_i64("include_additional_cost_component") ?? 0) != 0 && ctx.additional_cost_allowed && !result.is_empty() && cost > 0 {
+            set_component(sch, mut result, "minecraft:additional_trade_cost", component.int_tag(cost))
+        }
+        return result
+    }
+    if kind == "furnace_smelt" {
+        if out.is_empty() { return out }
+        if ctx.smelting.is_empty() { ctx.smelting = load_smelting(sch) }
+        for r in ctx.smelting {
+            if r.inputs.contains(out.item) && !r.result.is_empty() {
+                let use_input = if c.get("use_input_count") is .Some(v) { (v.as_i64() ?? 1) != 0 } else { true }
+                let n = (if use_input { out.count } else { 1 }) * r.result.count
+                let res = r.result.clone()
+                res.count = std.num.min(n, item.max_stack_size(sch, res))
+                return res
+            }
+        }
+        return out
+    }
+    if kind == "copy_components" {
+        let source = (c.get_str("source") ?? "").to_owned()
+        let .Some(comps) = source_components(sch, source, ctx) else { return out }
+        let include = c.get_list("include")
+        let exclude = c.get_list("exclude")
+        for e in comps.entries() {
+            let name = with_ns(e.key)
+            if include.is_some() && !name_listed(include, name) { continue }
+            if name_listed(exclude, name) { continue }
+            set_component(sch, mut out, name, e.value)
+        }
+        return out
+    }
+    if kind == "copy_name" {
+        let source = (c.get_str("source") ?? "this").to_owned()
+        let .Some(comps) = source_components(sch, source, ctx) else { return out }
+        if comps.get("minecraft:custom_name") is .Some(n) { set_component(sch, mut out, "minecraft:custom_name", n) }
+        return out
+    }
+    if kind == "copy_state" {
+        let .Some(state) = ctx.block_state else { return out }
+        let block = vanilla.block.block_of(state) ?? 0
+        let props: nbt.Compound = if get_component(sch, out, "minecraft:block_state") is .Some(t) { if t.as_compound() is .Some(pc) { pc.to_owned() } else { nbt.Compound.new() } } else { nbt.Compound.new() }
+        if c.get_list("properties") is .Some(names) {
+            for n in names {
+                let name: str = (n.as_str() ?? "").to_owned()
+                if vanilla.block.property_index(block, name).is_none() { continue }
+                if vanilla.block.value(state, name) is .Some(v) { props.put_string(name, v) }
+            }
+        }
+        set_component(sch, mut out, "minecraft:block_state", nbt.Tag.compound(props))
+        return out
+    }
+    if kind == "set_potion" {
+        let .Some(id) = c.get_str("id") else { return out }
+        let pc: nbt.Compound = if get_component(sch, out, "minecraft:potion_contents") is .Some(t) {
+            if t.as_compound() is .Some(x) { x.to_owned() } else { nbt.Compound.new() }
+        } else { nbt.Compound.new() }
+        pc.put_string("potion", with_ns(id))
+        set_component(sch, mut out, "minecraft:potion_contents", nbt.Tag.compound(pc))
+        return out
+    }
+    if kind == "set_stew_effect" {
+        if !is_item(out, "minecraft:suspicious_stew") { return out }
+        let .Some(effects) = c.get_list("effects") else { return out }
+        if effects.is_empty() { return out }
+        let e = effects[ctx.random.next_int(effects.len().to_i32()).to_u64()].clone()
+        let .Some(ec) = e.as_compound() else { return out }
+        let id = with_ns(ec.get_str("type") ?? "")
+        let duration = if ec.get("duration") is .Some(t) { int_value(sch, t, mut ctx) } else { 0 }
+        let instant = id == "minecraft:instant_health" || id == "minecraft:instant_damage" || id == "minecraft:saturation"
+        if !instant { duration = duration * 20 }
+        let list: Vec<nbt.Tag> = if get_component(sch, out, "minecraft:suspicious_stew_effects") is .Some(t) { if t.as_list() is .Some(l) { l.to_owned() } else { [] } } else { [] }
+        let entry = nbt.Compound.new()
+        entry.put_string("id", id)
+        entry.put_int("duration", duration)
+        list.push(nbt.Tag.compound(entry))
+        set_component(sch, mut out, "minecraft:suspicious_stew_effects", nbt.Tag.list(list))
+        return out
+    }
+    if kind == "set_ominous_bottle_amplifier" {
+        let v = if c.get("amplifier") is .Some(t) { int_value(sch, t, mut ctx) } else { 0 }
+        set_component(sch, mut out, "minecraft:ominous_bottle_amplifier", component.int_tag(std.num.clamp(v, 0, 4)))
+        return out
+    }
+    if kind == "set_instrument" {
+        let .Some(set) = c.get("options") else { return out }
+        let names = holder_set_names("minecraft:instrument", set)
+        if names.is_empty() { return out }
+        let chosen = names[ctx.random.next_int(names.len().to_i32()).to_u64()].clone()
+        set_component(sch, mut out, "minecraft:instrument", nbt.Tag.string(chosen))
+        return out
+    }
+    if kind == "set_name" {
+        let .Some(name) = c.get("name") else { return out }
+        let target = strip_ns(c.get_str("target") ?? "custom_name")
+        set_component(sch, mut out, "minecraft:$target", name)
+        return out
+    }
+    if kind == "set_lore" {
+        let .Some(lore) = c.get_list("lore") else { return out }
+        let old: Vec<nbt.Tag> = if get_component(sch, out, "minecraft:lore") is .Some(t) { if t.as_list() is .Some(l) { l.to_owned() } else { [] } } else { [] }
+        let lore_list: Vec<nbt.Tag> = lore.to_owned()
+        let merged = list_operation(old, lore_list, c)
+        set_component(sch, mut out, "minecraft:lore", nbt.Tag.list(merged))
+        return out
+    }
+    if kind == "set_components" {
+        let .Some(patch) = c.get_compound("components") else { return out }
+        let .Some(entries) = (try sch.patch_from_codec(patch)).ok() else { return out }
+        for e in entries {
+            match e.value {
+                .Some(v) => sch.set(mut out, e.kind, v.clone()),
+                .None => sch.remove(mut out, e.kind),
+            }
+        }
+        return out
+    }
+    if kind == "set_custom_data" {
+        let .Some(t) = c.get("tag") else { return out }
+        let .Some(add) = nbt_predicate_tag(t) else { return out }
+        let .Some(addc) = add.as_compound() else { return out }
+        let data: nbt.Compound = if get_component(sch, out, "minecraft:custom_data") is .Some(cur) {
+            if nbt_predicate_tag(cur) is .Some(ct) { if ct.as_compound() is .Some(x) { x.to_owned() } else { nbt.Compound.new() } } else { nbt.Compound.new() }
+        } else { nbt.Compound.new() }
+        merge_compound(mut data, addc)
+        set_component(sch, mut out, "minecraft:custom_data", nbt.Tag.compound(data))
+        return out
+    }
+    if kind == "set_item" {
+        let .Some(name) = c.get_str("item") else { return out }
+        return transmute(sch, out, item_id(name))
+    }
+    if kind == "set_loot_table" {
+        if out.is_empty() { return out }
+        let .Some(name) = c.get_str("name") else { return out }
+        let loot = nbt.Compound.new()
+        loot.put_string("loot_table", with_ns(name))
+        let seed = c.get_i64("seed") ?? 0
+        if seed != 0 { loot.put_long("seed", seed) }
+        set_component(sch, mut out, "minecraft:container_loot", nbt.Tag.compound(loot))
+        return out
+    }
+    if kind == "filtered" {
+        let .Some(filter) = c.get("item_filter") else { return out }
+        let key = if item_predicate(sch, filter, out) { "on_pass" } else { "on_fail" }
+        let .Some(next) = c.get(key) else { return out }
+        return apply_modifier(sch, next, out, mut ctx)
+    }
+    if kind == "sequence" {
+        let .Some(fs) = c.get("functions") else { return out }
+        return apply_modifier(sch, fs, out, mut ctx)
+    }
+    if kind == "discard" { return component.Stack.empty() }
+    out
+}

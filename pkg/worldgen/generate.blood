@@ -1,0 +1,158 @@
+/// The chunk pipeline for the server: every vanilla step up to `FEATURES` for one chunk, with
+/// the neighbour chunks that the steps need kept in memory.
+namespace worldgen
+
+/// What `ChunkPipeline.generate` gives for one chunk. Vanilla runs the `FULL` step on it:
+/// post-processing, then ticks (proto chunks save every delay as 0), then entities, then light.
+pub struct GeneratedChunk {
+    /// Blocks, biomes and block entities with their default data; status `FEATURES`.
+    pub chunk: world.Chunk
+    pub block_ticks: Vec<(i32, i32, i32, u32)>
+    pub fluid_ticks: Vec<(i32, i32, i32, u32)>
+    pub post_processing: Vec<(i32, i32, i32)>
+    /// Block entity data that structure templates give, to merge over the default data.
+    pub block_entity_data: Vec<(i32, i32, i32, nbt.Tag)>
+    /// Bee nests and beehives: position and `ticks_in_hive` of each bee.
+    pub hive_bees: Vec<(i32, i32, i32, Vec<i32>)>
+    /// Entities that structure templates place, as NBT.
+    pub entities: Vec<nbt.Tag>
+    /// The heightmaps of the chunk (vanilla `Heightmap.Types` order), first free y per column.
+    pub heightmaps: Vec<Vec<i32>>
+}
+
+/// One dimension: the generator, the feature data and the proto chunks around the chunks that
+/// were asked for. A chunk is complete when the chunks around it have their features too,
+/// because features write into neighbour chunks.
+pub struct ChunkPipeline {
+    pub wg: WorldGen
+    pub data: FeatureData
+    priv protos: Map<i64, ProtoChunk>
+}
+
+pub fn ChunkPipeline.new(preset: str, dimension: str, seed: i64) -> ChunkPipeline fails { DataError } {
+    let pack = DataPack.vanilla()
+    let wg = WorldGen.new(pack.clone(), preset, dimension, seed)?
+    let data = FeatureData.new(pack, wg.source.possible_biomes(), seed)?
+    ChunkPipeline { wg, data, protos: Map.new() }
+}
+
+priv fn ChunkPipeline.proto(mut p: ChunkPipeline, cx: i32, cz: i32) -> ProtoChunk fails { DataError } {
+    let key = chunk_key(cx, cz)
+    if p.protos.lookup(key) is .Some(c) { return c }
+    let c = p.wg.terrain(p.data.tags, cx, cz)?
+    p.protos.insert(key, c.clone())
+    c
+}
+
+/// The `FEATURES` step of one chunk, written into the 3 x 3 proto chunks around it.
+priv fn ChunkPipeline.decorate(mut p: ChunkPipeline, cx: i32, cz: i32) fails { DataError } {
+    if p.proto(cx, cz)?.status >= STATUS_FEATURES { return }
+    let chunks: Vec<ProtoChunk> = []
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 { chunks.push(p.proto(cx + dx, cz + dz)?) }
+    }
+    let level = Region { center_x: cx, center_z: cz, radius: 1, write_radius: 1, seed: p.wg.seed, chunks, tags: p.data.tags.clone(), sea_level: p.wg.gen.sea_level }
+    let random = p.wg.gen.rs.random_factory("minecraft:worldgen_region_random").at(cx * 16, 0, cz * 16)
+    let w = FeatureWorld { level, data: p.data.clone(), anchors: p.wg.gen.rs.anchors, random }
+    p.wg.decorate(mut w)?
+    let FeatureWorld { level: done, data: back, .. } = w
+    p.data = back
+    for c in done.chunks {
+        let k = chunk_key(c.x, c.z)
+        let finished = if c.x == cx && c.z == cz {
+            let f = c.clone()
+            f.status = STATUS_FEATURES
+            f
+        } else { c.clone() }
+        p.protos.insert(k, finished)
+    }
+}
+
+/// Runs the steps up to `FEATURES` for the chunk and its neighbours, and gives the chunk.
+pub fn ChunkPipeline.generate(mut p: ChunkPipeline, cx: i32, cz: i32) -> GeneratedChunk fails { DataError } {
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 { p.decorate(cx + dx, cz + dz)? }
+    }
+    to_generated(p.proto(cx, cz)?)
+}
+
+/// Drops the proto chunks that are more than `radius` chunks from every given center.
+pub fn ChunkPipeline.forget_except(mut p: ChunkPipeline, centers: Vec<(i32, i32)>, radius: i32) {
+    let drop: Vec<i64> = []
+    for k in p.protos.keys_view() {
+        let x = (k >> 32).to_i32()
+        let z = (k & 0xFFFFFFFF).to_i32()
+        let near = false
+        for c in centers {
+            let (ccx, ccz) = c
+            if iabs(x - ccx) <= radius && iabs(z - ccz) <= radius { near = true; break }
+        }
+        if !near { drop.push(k) }
+    }
+    for k in drop { let _ = p.protos.remove(k) }
+}
+
+priv fn unpacked(p: i64) -> (i32, i32, i32) { (unpack_x(p), unpack_y(p), unpack_z(p)) }
+
+priv fn to_generated(c: ProtoChunk) -> GeneratedChunk {
+    let sections: Vec<world.Section> = []
+    for s in 0..(c.height / 16) {
+        let blocks: Vec<u32> = []
+        let biomes: Vec<u32> = []
+        let non_air: u32 = 0
+        let base = (s * 4096).to_u64()
+        for i in 0..4096u64 {
+            let b = c.blocks[base + i]
+            blocks.push(b)
+            biomes.push(c.biomes[base + i])
+            if !is_air(b) { non_air += 1 }
+        }
+        sections.push(world.Section { blocks: world.Container.from_values(blocks, world.Format.blocks()), biomes: world.Container.from_values(biomes, world.Format.biomes()), non_air })
+    }
+    let chunk = world.Chunk { x: c.x, z: c.z, sections, status: world.STATUS_FEATURES }
+    for p in c.block_entities {
+        let (x, y, z) = unpacked(p)
+        let name = block_name_of(c.get(x, y, z))
+        if world.kind_of(name) is .Some(kind) {
+            chunk.block_entities.insert(world.block_entity_key(x, y, z), world.BlockEntity { kind: kind.clone(), data: world.default_data(kind, 0) })
+        }
+    }
+    let block_ticks: Vec<(i32, i32, i32, u32)> = []
+    for t in c.block_ticks {
+        let (p, b) = t
+        let (x, y, z) = unpacked(p)
+        block_ticks.push((x, y, z, b))
+    }
+    let fluid_ticks: Vec<(i32, i32, i32, u32)> = []
+    for t in c.fluid_ticks {
+        let (p, f) = t
+        let (x, y, z) = unpacked(p)
+        fluid_ticks.push((x, y, z, f))
+    }
+    let post: Vec<(i32, i32, i32)> = []
+    for p in c.post_processing { post.push(unpacked(p)) }
+    let data: Vec<(i32, i32, i32, nbt.Tag)> = []
+    for e in c.block_entity_data {
+        let (p, tag) = e
+        let (x, y, z) = unpacked(p)
+        data.push((x, y, z, tag.clone()))
+    }
+    let bees: Vec<(i32, i32, i32, Vec<i32>)> = []
+    for e in c.hive_bees {
+        let (p, list) = e
+        let (x, y, z) = unpacked(p)
+        bees.push((x, y, z, list.clone()))
+    }
+    GeneratedChunk { chunk, block_ticks, fluid_ticks, post_processing: post, block_entity_data: data, hive_bees: bees, entities: c.entities.clone(), heightmaps: c.heightmaps.clone() }
+}
+
+/// `Climate.findSpawnPosition`: the column (x, z) where the vanilla spawn search starts. The
+/// block search around it (`MinecraftServer.setInitialSpawn`) needs generated chunks and is not
+/// part of this call.
+pub fn ChunkPipeline.spawn_column(mut p: ChunkPipeline, preset: str) -> (i32, i32) fails { DataError } {
+    let v = p.wg.pack.parse("worldgen/world_preset", preset)?
+    let generator = json_field(json_field(json_field(v, "dimensions")?, p.wg.dimension)?, "generator")?
+    let settings = p.wg.pack.parse("worldgen/noise_settings", json_str(json_field(generator, "settings")?)?)?
+    let targets = parse_spawn_targets(mut p.wg.gen.rs, p.wg.pack, settings)?
+    find_spawn_position(p.wg.gen.rs, targets)
+}

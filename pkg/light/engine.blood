@@ -1,0 +1,460 @@
+/// The block and sky light engines (vanilla Engine, BlockLightEngine, SkyLightEngine).
+namespace light
+
+// Queue entry bits: level in bits 0..3, one bit per direction in bits 4..9, then flags.
+priv const LEVEL_MASK: i64 = 15
+priv const ALL_DIRECTIONS: i64 = 1008
+priv const FROM_EMPTY_SHAPE: i64 = 1024
+priv const FROM_EMISSION: i64 = 2048
+
+priv fn entry_level(e: i64) -> u8 { (e & LEVEL_MASK).to_u8() }
+priv fn with_level(e: i64, level: u8) -> i64 { (e & -16) | (level.to_i64() & 15) }
+priv fn dir_bit(d: u64) -> i64 { 1i64 << (d + 4).to_i64() }
+priv fn propagates(e: i64, d: u64) -> bool { (e & dir_bit(d)) != 0 }
+
+priv fn decrease_skip(old_level: u8, skip: u64) -> i64 { with_level(ALL_DIRECTIONS & ~dir_bit(skip), old_level) }
+priv fn decrease_all(old_level: u8) -> i64 { with_level(ALL_DIRECTIONS, old_level) }
+priv fn increase_emission(level: u8, empty: bool) -> i64 {
+    let e: i64 = ALL_DIRECTIONS | FROM_EMISSION
+    with_level(if empty { e | FROM_EMPTY_SHAPE } else { e }, level)
+}
+priv fn increase_skip(level: u8, empty: bool, skip: u64) -> i64 {
+    let e: i64 = ALL_DIRECTIONS & ~dir_bit(skip)
+    with_level(if empty { e | FROM_EMPTY_SHAPE } else { e }, level)
+}
+priv fn increase_only(level: u8, empty: bool, d: u64) -> i64 {
+    let e: i64 = dir_bit(d)
+    with_level(if empty { e | FROM_EMPTY_SHAPE } else { e }, level)
+}
+
+priv const PULL_LIGHT_IN: i64 = 1009
+
+/// A FIFO of (node, entry) pairs.
+priv struct Queue {
+    items: Vec<i64>
+    head: u64
+}
+
+priv fn Queue.new() -> Queue { Queue { items: [], head: 0 } }
+priv fn Queue.is_empty(q: Queue) -> bool { q.head >= q.items.len() }
+priv fn Queue.push(mut q: Queue, node: i64, entry: i64) {
+    q.items.push(node)
+    q.items.push(entry)
+}
+priv fn Queue.pop(mut q: Queue) -> (i64, i64) {
+    let r: (i64, i64) = (q.items[q.head], q.items[q.head + 1])
+    q.head += 2
+    if q.head >= q.items.len() {
+        q.items.clear()
+        q.head = 0
+    }
+    r
+}
+
+/// One layer engine: its storage, the blocks to check and the two queues.
+pub struct LayerEngine {
+    pub storage: Storage
+    priv to_check: Vec<i64>
+    priv to_check_set: Set<i64>
+    priv decreases: Queue
+    priv increases: Queue
+}
+
+pub fn LayerEngine.new(layer: Layer) -> LayerEngine {
+    LayerEngine { storage: Storage.new(layer), to_check: [], to_check_set: Set.new(), decreases: Queue.new(), increases: Queue.new() }
+}
+
+pub fn LayerEngine.check_block(mut e: LayerEngine, block: i64) {
+    if e.to_check_set.insert(block) { e.to_check.push(block) }
+}
+
+pub fn LayerEngine.has_work(e: LayerEngine) -> bool {
+    e.storage.has_inconsistencies() || !e.to_check.is_empty() || !e.decreases.is_empty() || !e.increases.is_empty()
+}
+
+/// The world and the tables that the engines read.
+pub struct Context {
+    pub table: Table
+    pub height: Height
+    /// Sky light sources of each present chunk, by column key.
+    pub sources: Map<i64, SkySources>
+}
+
+priv fn state_at<W: World>(w: W, t: Table, block: i64) -> u32 {
+    let x: i32 = block_x(block)
+    let z: i32 = block_z(block)
+    if !w.light_chunk_present(x >> 4, z >> 4) { return t.missing_state }
+    w.light_state(x, block_y(block), z)
+}
+
+priv fn opacity(t: Table, state: u32) -> u8 { std.num.max(1u8, t.dampening(state)) }
+
+/// Block light emission, 0 when light is not on in the section's column.
+priv fn emission_at(e: LayerEngine, t: Table, block: i64, state: u32) -> u8 {
+    let em: u8 = t.emission(state)
+    if em > 0 && e.storage.light_on_in_section(block_to_section(block)) { em } else { 0 }
+}
+
+priv fn lowest_source_y(c: Context, x: i32, z: i32, fallback: i32) -> i32 {
+    let .Some(s) = c.sources.get_view(column_key(x >> 4, z >> 4)) else { return fallback }
+    s.lowest_source_y(x, z)
+}
+
+/// runLightUpdates for one layer.
+pub fn LayerEngine.run<W: World>(mut e: LayerEngine, w: W, mut c: Context) -> u64 {
+    let checks: Vec<i64> = std.mem.replace(mut e.to_check, [])
+    e.to_check_set.clear()
+    for node in checks {
+        if e.storage.layer is .Block { e.check_block_node(w, c.table, node) } else { e.check_sky_node(w, mut c, node) }
+    }
+    let count: u64 = 0
+    while !e.decreases.is_empty() {
+        let (node, data) = e.decreases.pop()
+        if e.storage.layer is .Block { e.block_decrease(w, c.table, node, data) } else { e.sky_decrease(node, data) }
+        count += 1
+    }
+    while !e.increases.is_empty() {
+        let (node, data) = e.increases.pop()
+        let from_level: u8 = e.storage.stored_level(node)
+        let target: u8 = entry_level(data)
+        if (data & FROM_EMISSION) != 0 && from_level < target {
+            e.storage.set_stored_level(node, target)
+            from_level = target
+        }
+        if from_level == target {
+            if e.storage.layer is .Block { e.block_increase(w, mut c.table, node, data, from_level) } else { e.sky_increase(w, mut c.table, node, data, from_level) }
+        }
+        count += 1
+    }
+    e.storage.apply_inconsistencies()
+    count
+}
+
+priv fn LayerEngine.check_block_node<W: World>(mut e: LayerEngine, w: W, t: Table, node: i64) {
+    if !e.storage.storing(block_to_section(node)) { return }
+    let state: u32 = state_at(w, t, node)
+    let em: u8 = emission_at(e, t, node, state)
+    let old: u8 = e.storage.stored_level(node)
+    if em < old {
+        e.storage.set_stored_level(node, 0)
+        e.decreases.push(node, decrease_all(old))
+    } else {
+        e.decreases.push(node, PULL_LIGHT_IN)
+    }
+    if em > 0 { e.increases.push(node, increase_emission(em, t.empty_shape(state))) }
+}
+
+priv fn LayerEngine.block_increase<W: World>(mut e: LayerEngine, w: W, mut t: Table, from: i64, data: i64, from_level: u8) {
+    let from_state: Option<u32> = .None
+    for d in 0..DIRECTIONS {
+        if !propagates(data, d) { continue }
+        let to: i64 = block_offset(from, d)
+        if !e.storage.storing(block_to_section(to)) { continue }
+        let to_level: u8 = e.storage.stored_level(to)
+        if from_level == 0 || from_level - 1 <= to_level { continue }
+        let to_state: u32 = state_at(w, t, to)
+        let op: u8 = opacity(t, to_state)
+        if op >= from_level { continue }
+        let new_level: u8 = from_level - op
+        if new_level <= to_level { continue }
+        if from_state.is_none() {
+            from_state = .Some(if (data & FROM_EMPTY_SHAPE) != 0 { t.air_state } else { state_at(w, t, from) })
+        }
+        let fs: u32 = from_state ?? t.air_state
+        if !t.shape_occludes(fs, to_state, d) {
+            e.storage.set_stored_level(to, new_level)
+            if new_level > 1 { e.increases.push(to, increase_skip(new_level, t.empty_shape(to_state), opposite(d))) }
+        }
+    }
+}
+
+priv fn LayerEngine.block_decrease<W: World>(mut e: LayerEngine, w: W, t: Table, from: i64, data: i64) {
+    let old_from: u8 = entry_level(data)
+    for d in 0..DIRECTIONS {
+        if !propagates(data, d) { continue }
+        let to: i64 = block_offset(from, d)
+        if !e.storage.storing(block_to_section(to)) { continue }
+        let to_level: u8 = e.storage.stored_level(to)
+        if to_level == 0 { continue }
+        if old_from > 0 && to_level <= old_from - 1 {
+            let to_state: u32 = state_at(w, t, to)
+            let em: u8 = emission_at(e, t, to, to_state)
+            e.storage.set_stored_level(to, 0)
+            if em < to_level { e.decreases.push(to, decrease_skip(to_level, opposite(d))) }
+            if em > 0 { e.increases.push(to, increase_emission(em, t.empty_shape(to_state))) }
+        } else {
+            e.increases.push(to, increase_only(to_level, false, opposite(d)))
+        }
+    }
+}
+
+/// BlockLightEngine.propagateLightSources: light on, then every emitting block of the chunk.
+pub fn LayerEngine.propagate_block_sources<W: World>(mut e: LayerEngine, w: W, t: Table, h: Height, chunk_x: i32, chunk_z: i32) {
+    e.storage.set_light_enabled(column_key(chunk_x, chunk_z), true)
+    if !w.light_chunk_present(chunk_x, chunk_z) { return }
+    for sy in h.min_section()..=h.max_section() {
+        if w.light_section_only_air(chunk_x, sy, chunk_z) { continue }
+        for ly in 0..16 {
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    let x: i32 = chunk_x * 16 + lx.to_i32()
+                    let y: i32 = sy * 16 + ly.to_i32()
+                    let z: i32 = chunk_z * 16 + lz.to_i32()
+                    let state: u32 = w.light_state(x, y, z)
+                    let em: u8 = t.emission(state)
+                    if em != 0 { e.increases.push(block_key(x, y, z), increase_emission(em, t.empty_shape(state))) }
+                }
+            }
+        }
+    }
+}
+
+// Sky light.
+
+priv const REMOVE_TOP_SKY_SOURCE: i64 = 1023
+priv fn remove_sky_source() -> i64 { decrease_skip(15, UP) }
+priv fn add_sky_source() -> i64 { increase_skip(15, false, UP) }
+
+priv fn sky_source_directions(down: bool, north: bool, south: bool, west: bool, east: bool) -> i64 {
+    let e: i64 = 15
+    if down { e = e | dir_bit(DOWN) }
+    if north { e = e | dir_bit(NORTH) }
+    if south { e = e | dir_bit(SOUTH) }
+    if west { e = e | dir_bit(WEST) }
+    if east { e = e | dir_bit(EAST) }
+    e
+}
+
+priv fn LayerEngine.check_sky_node<W: World>(mut e: LayerEngine, w: W, mut c: Context, node: i64) {
+    let x: i32 = block_x(node)
+    let y: i32 = block_y(node)
+    let z: i32 = block_z(node)
+    let section: i64 = block_to_section(node)
+    let lowest: i32 = if e.storage.light_on_in_section(section) { lowest_source_y(c, x, z, 2147483647) } else { 2147483647 }
+    if lowest != 2147483647 { e.update_sources_in_column(c, x, z, lowest) }
+    if !e.storage.storing(section) { return }
+    if y >= lowest {
+        e.decreases.push(node, remove_sky_source())
+        e.increases.push(node, add_sky_source())
+    } else {
+        let old: u8 = e.storage.stored_level(node)
+        if old > 0 {
+            e.storage.set_stored_level(node, 0)
+            e.decreases.push(node, decrease_all(old))
+        } else {
+            e.decreases.push(node, PULL_LIGHT_IN)
+        }
+    }
+}
+
+priv fn LayerEngine.update_sources_in_column(mut e: LayerEngine, c: Context, x: i32, z: i32, lowest: i32) {
+    let bottom_y: i32 = e.storage.bottom_section_y() * 16
+    e.remove_sources_below(x, z, lowest, bottom_y)
+    e.add_sources_above(c, x, z, lowest, bottom_y)
+}
+
+priv fn LayerEngine.remove_sources_below(mut e: LayerEngine, x: i32, z: i32, lowest: i32, bottom_y: i32) {
+    if lowest <= bottom_y { return }
+    let start_y: i32 = lowest - 1
+    let sy: i32 = start_y >> 4
+    while e.storage.has_data_at_or_below(sy) {
+        if e.storage.storing(section_key(x >> 4, sy, z >> 4)) {
+            let section_bottom: i32 = sy * 16
+            let y: i32 = std.num.min(section_bottom + 15, start_y)
+            while y >= section_bottom {
+                let node: i64 = block_key(x, y, z)
+                if e.storage.stored_level(node) != 15 { return }
+                e.storage.set_stored_level(node, 0)
+                e.decreases.push(node, if y == lowest - 1 { REMOVE_TOP_SKY_SOURCE } else { remove_sky_source() })
+                y -= 1
+            }
+        }
+        sy -= 1
+    }
+}
+
+priv fn LayerEngine.add_sources_above(mut e: LayerEngine, c: Context, x: i32, z: i32, lowest: i32, bottom_y: i32) {
+    let neighbor: i32 = std.num.max(
+        std.num.max(lowest_source_y(c, x - 1, z, NEGATIVE_INFINITY), lowest_source_y(c, x + 1, z, NEGATIVE_INFINITY)),
+        std.num.max(lowest_source_y(c, x, z - 1, NEGATIVE_INFINITY), lowest_source_y(c, x, z + 1, NEGATIVE_INFINITY)),
+    )
+    let start_y: i32 = std.num.max(lowest, bottom_y)
+    let section: i64 = section_key(x >> 4, start_y >> 4, z >> 4)
+    while !e.storage.is_above_data(section) {
+        if e.storage.storing(section) {
+            let section_bottom: i32 = section_y(section) * 16
+            for y in std.num.max(section_bottom, start_y)..=(section_bottom + 15) {
+                let node: i64 = block_key(x, y, z)
+                if e.storage.stored_level(node) == 15 { return }
+                e.storage.set_stored_level(node, 15)
+                if y < neighbor || y == lowest { e.increases.push(node, add_sky_source()) }
+            }
+        }
+        section = section_offset(section, 0, 1, 0)
+    }
+}
+
+priv fn LayerEngine.empty_sections_below_if_border(e: LayerEngine, node: i64) -> i32 {
+    let y: i32 = block_y(node)
+    if (y & 15) != 0 { return 0 }
+    let x: i32 = block_x(node)
+    let z: i32 = block_z(node)
+    let lx: i32 = x & 15
+    let lz: i32 = z & 15
+    if lx != 0 && lx != 15 && lz != 0 && lz != 15 { return 0 }
+    let sx: i32 = x >> 4
+    let sy: i32 = y >> 4
+    let sz: i32 = z >> 4
+    loop (n: i32 = 0) {
+        let below: i32 = sy - n - 1
+        if e.storage.storing(section_key(sx, below, sz)) || !e.storage.has_data_at_or_below(below) { break n }
+        continue(n + 1)
+    }
+}
+
+priv fn crossed_section_edge(d: u64, lx: i32, lz: i32) -> bool {
+    if d == NORTH { lz == 15 } else if d == SOUTH { lz == 0 } else if d == WEST { lx == 15 } else if d == EAST { lx == 0 } else { false }
+}
+
+priv fn LayerEngine.from_empty_sections(mut e: LayerEngine, to: i64, d: u64, level: u8, increase: bool, empty_below: i32) {
+    if empty_below == 0 { return }
+    let x: i32 = block_x(to)
+    let z: i32 = block_z(to)
+    if !crossed_section_edge(d, x & 15, z & 15) { return }
+    let sx: i32 = x >> 4
+    let sz: i32 = z >> 4
+    let sy: i32 = (block_y(to) >> 4) - 1
+    let bottom: i32 = sy - empty_below + 1
+    while sy >= bottom {
+        if e.storage.storing(section_key(sx, sy, sz)) {
+            let min_y: i32 = sy * 16
+            for k in 0..16 {
+                let node: i64 = block_key(x, min_y + 15 - k.to_i32(), z)
+                if increase {
+                    e.storage.set_stored_level(node, level)
+                    if level > 1 { e.increases.push(node, increase_skip(level, true, opposite(d))) }
+                } else {
+                    e.storage.set_stored_level(node, 0)
+                    e.decreases.push(node, decrease_skip(level, opposite(d)))
+                }
+            }
+        }
+        sy -= 1
+    }
+}
+
+priv fn LayerEngine.sky_increase<W: World>(mut e: LayerEngine, w: W, mut t: Table, from: i64, data: i64, from_level: u8) {
+    let from_state: Option<u32> = .None
+    let empty_below: i32 = e.empty_sections_below_if_border(from)
+    for d in 0..DIRECTIONS {
+        if !propagates(data, d) { continue }
+        let to: i64 = block_offset(from, d)
+        if !e.storage.storing(block_to_section(to)) { continue }
+        let to_level: u8 = e.storage.stored_level(to)
+        if from_level == 0 || from_level - 1 <= to_level { continue }
+        let to_state: u32 = state_at(w, t, to)
+        let op: u8 = opacity(t, to_state)
+        if op >= from_level { continue }
+        let new_level: u8 = from_level - op
+        if new_level <= to_level { continue }
+        if from_state.is_none() {
+            from_state = .Some(if (data & FROM_EMPTY_SHAPE) != 0 { t.air_state } else { state_at(w, t, from) })
+        }
+        let fs: u32 = from_state ?? t.air_state
+        if !t.shape_occludes(fs, to_state, d) {
+            e.storage.set_stored_level(to, new_level)
+            if new_level > 1 { e.increases.push(to, increase_skip(new_level, t.empty_shape(to_state), opposite(d))) }
+            e.from_empty_sections(to, d, new_level, true, empty_below)
+        }
+    }
+}
+
+priv fn LayerEngine.sky_decrease(mut e: LayerEngine, from: i64, data: i64) {
+    let empty_below: i32 = e.empty_sections_below_if_border(from)
+    let old_from: u8 = entry_level(data)
+    for d in 0..DIRECTIONS {
+        if !propagates(data, d) { continue }
+        let to: i64 = block_offset(from, d)
+        if !e.storage.storing(block_to_section(to)) { continue }
+        let to_level: u8 = e.storage.stored_level(to)
+        if to_level == 0 { continue }
+        if old_from > 0 && to_level <= old_from - 1 {
+            e.storage.set_stored_level(to, 0)
+            e.decreases.push(to, decrease_skip(to_level, opposite(d)))
+            e.from_empty_sections(to, d, to_level, false, empty_below)
+        } else {
+            e.increases.push(to, increase_only(to_level, false, opposite(d)))
+        }
+    }
+}
+
+/// SkyLightEngine.setLightEnabled.
+pub fn LayerEngine.set_sky_light_enabled(mut e: LayerEngine, c: Context, chunk_x: i32, chunk_z: i32, enable: bool) {
+    let column: i64 = column_key(chunk_x, chunk_z)
+    e.storage.set_light_enabled(column, enable)
+    if !enable { return }
+    let highest: i32 = if c.sources.get_view(column) is .Some(s) { s.highest_lowest_source_y() } else { NEGATIVE_INFINITY }
+    // Vanilla subtracts 1 with Java int wrapping: no source at all gives Integer.MAX_VALUE.
+    let highest_non_source: i32 = if highest == NEGATIVE_INFINITY { 2147483647 } else { highest - 1 }
+    let lowest_full: i32 = (highest_non_source >> 4) + 1
+    let top: i32 = e.storage.top_section_y(column)
+    let bottom: i32 = std.num.max(e.storage.bottom_section_y(), lowest_full)
+    let sy: i32 = top - 1
+    while sy >= bottom {
+        let section: i64 = section_key(chunk_x, sy, chunk_z)
+        if e.storage.layer_at(section) is .Some(l) {
+            if l.is_empty() { e.storage.write_layer(section) { mut layer => layer.fill_with(15) } }
+        }
+        sy -= 1
+    }
+}
+
+priv fn source_or(c: Context, chunk_x: i32, chunk_z: i32, x: i32, z: i32) -> i32 {
+    let .Some(s) = c.sources.get_view(column_key(chunk_x, chunk_z)) else { return NEGATIVE_INFINITY }
+    s.lowest_source_y(x, z)
+}
+
+/// SkyLightEngine.propagateLightSources.
+pub fn LayerEngine.propagate_sky_sources(mut e: LayerEngine, c: Context, chunk_x: i32, chunk_z: i32) {
+    let column: i64 = column_key(chunk_x, chunk_z)
+    e.storage.set_light_enabled(column, true)
+    let top: i32 = e.storage.top_section_y(column)
+    let bottom: i32 = e.storage.bottom_section_y()
+    let min_x: i32 = chunk_x * 16
+    let min_z: i32 = chunk_z * 16
+    let sy: i32 = top - 1
+    while sy >= bottom {
+        let section: i64 = section_key(chunk_x, sy, chunk_z)
+        if e.storage.storing(section) {
+            let section_min: i32 = sy * 16
+            let section_max: i32 = section_min + 15
+            let below: bool = false
+            for zz in 0..16 {
+                for xx in 0..16 {
+                    let x: i32 = xx.to_i32()
+                    let z: i32 = zz.to_i32()
+                    let lowest: i32 = source_or(c, chunk_x, chunk_z, x, z)
+                    if lowest > section_max { continue }
+                    let north: i32 = if z == 0 { source_or(c, chunk_x, chunk_z - 1, x, 15) } else { source_or(c, chunk_x, chunk_z, x, z - 1) }
+                    let south: i32 = if z == 15 { source_or(c, chunk_x, chunk_z + 1, x, 0) } else { source_or(c, chunk_x, chunk_z, x, z + 1) }
+                    let west: i32 = if x == 0 { source_or(c, chunk_x - 1, chunk_z, 15, z) } else { source_or(c, chunk_x, chunk_z, x - 1, z) }
+                    let east: i32 = if x == 15 { source_or(c, chunk_x + 1, chunk_z, 0, z) } else { source_or(c, chunk_x, chunk_z, x + 1, z) }
+                    let neighbor: i32 = std.num.max(std.num.max(north, south), std.num.max(west, east))
+                    let y: i32 = section_max
+                    while y >= std.num.max(section_min, lowest) {
+                        let bx: i32 = min_x + x
+                        let bz: i32 = min_z + z
+                        e.storage.write_layer(section) { mut layer => layer.set(bx, y, bz, 15) }
+                        if y == lowest || y < neighbor {
+                            e.increases.push(block_key(bx, y, bz), sky_source_directions(y == lowest, y < north, y < south, y < west, y < east))
+                        }
+                        y -= 1
+                    }
+                    if lowest < section_min { below = true }
+                }
+            }
+            if !below { break }
+        }
+        sy -= 1
+    }
+}

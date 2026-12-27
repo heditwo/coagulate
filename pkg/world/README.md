@@ -1,0 +1,41 @@
+# world (shared world model)
+
+The game state of one dimension in memory, for all packages: chunks, block and biome access, block entities, scheduled ticks, entities and the events that players see. The package has no file or network access. The server loads, generates, saves and sends.
+
+Dependencies: `core`, `nbt`, `vanilla`. Caps: none.
+
+## Model
+
+```mermaid
+classDiagram
+    Level "1" *-- "many" Chunk
+    Level *-- Dimension
+    Level *-- TickQueue : block_ticks, fluid_ticks
+    Level *-- EntityStore
+    Level *-- "many" Event
+    Chunk "1" *-- "many" Section
+    Chunk "1" *-- "many" BlockEntity
+    Section *-- Container : blocks, biomes
+```
+
+## API
+
+- `Dimension.overworld() / nether() / end()`: `min_y`, `height`, `has_skylight`, `has_ceiling`, `section_index(y)`, `contains_y(y)`.
+- `Level.new(dimension)`. Fields: `chunks` (`Map<i64, Chunk>` by `chunk_key(cx, cz)`), `template` (sections that a missing chunk gets; empty when the server supplies chunks), `air`, `void_air`, `game_time`, `entities`, `block_ticks`, `fluid_ticks`, `random`.
+- Blocks: `block_at(x, y, z) -> u32` (state id; `void_air` outside the height or in a missing chunk). `set_block(x, y, z, state, flags) -> bool` (true when the state changed). Flags are vanilla's `UPDATE_*` values (`UPDATE_ALL` = 3). The level records each change as `Change { x, y, z, state, old, flags }` (`take_changes()`); the server sends the changes to players. The level does no neighbor or shape updates: block behaviour does them on top of `set_block`.
+- Biomes: `biome_at(x, y, z)`, `set_biome(x, y, z, id)` (one biome per block since 26.4; ids of `minecraft:worldgen/biome`).
+- Block entities: `block_entity(x, y, z) -> Option<BlockEntity { kind, data }>`, `put_block_entity`, `remove_block_entity`, `merge_block_entity`. `set_block` removes the block entity when the block changes, and makes one with vanilla's default data (`default_data(kind, game_time)`) when the new block has one (`kind_of(block_name)`). `full_tag(be, x, y, z)` is the saved form; `text(tag)` is vanilla's text form of NBT (keys in Java HashMap order).
+- Chunks: `ensure(cx, cz)` (from `template`), `put(chunk)`, `remove(cx, cz)`, `has_chunk`, `keys()`, `unload_except(keep)`. `Chunk { x, z, sections, dirty, changed, version, block_entities }`; `version` counts changes, for caches.
+- Sections: `Section { blocks, biomes, non_air }`; `Container` is a paletted container of 4096 entries (`get(i)`, `set(i, v, format)`, `values()`, `compact(format)`, `encode(writer)`), `index_of(x, y, z)` = y * 256 + z * 16 + x; `Format.blocks()`, `Format.biomes()`.
+- Scheduled ticks: `schedule_block_tick(x, y, z, block, delay, priority)`, `schedule_fluid_tick(x, y, z, fluid, delay)`; `block_ticks.take_due(game_time, max)` gives due ticks in vanilla order (trigger time, then priority, then schedule order); a second tick of the same kind at the same position is ignored while the first is pending. `in_chunk` and `remove_chunk` for saving and unloading. Priorities: `PRIORITY_*`.
+- Random ticks: `random.section(cx, section_y, cz, random_tick_speed)` gives the positions vanilla picks (its linear congruential value).
+- Entities: `entities.allocate_id()` (players use the same counter), `add`, `get`, `put`, `remove`, `ids()`, `in_chunk(cx, cz)`. `Entity { id, uuid, kind, x, y, z, vx, vy, vz, yaw, pitch, head_yaw, on_ground, removed, data }`.
+- Events to players: `emit(Event)`, `take_events()`. `Event.Level` (level event, for example 2001 block break), `BlockDestruction`, `Sound`, `EntityEvent`; `except` is a connection that does not get it (0 for none). The server sends each event to the players that have the chunk.
+
+## Who uses it
+
+The server owns the `Level` on the tick thread and calls the packages of the other leads with `mut level` during a tick. Ask the server lead for hooks.
+
+## Entity requests and the level random
+
+`Level.entity_requests` (`entity_request.blood`): block behaviour queues entity side effects (block drops, primed TNT); the server drains them right after the block operation. `Level.rng` is vanilla's `level.random` (`core.LegacyRandom`).

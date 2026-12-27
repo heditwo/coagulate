@@ -1,0 +1,209 @@
+// Chunk data for the flat world, in the 26.4.1 wire form read from vanilla traces. Every flat
+// chunk has the same body, so it is encoded once.
+namespace coagulate.chunk
+
+/// Heightmap types in the order vanilla sends them: MOTION_BLOCKING_NO_LEAVES, WORLD_SURFACE,
+/// MOTION_BLOCKING.
+pub const HEIGHTMAP_TYPES: [i32; 3] = [5, 1, 4]
+pub const HEIGHTMAP_LONGS: u64 = 37
+pub const SECTION_VOLUME: u64 = 4096
+pub const LIGHT_BYTES: u64 = 2048
+
+/// 9-bit heightmap values, 7 per long, with the high bit of each long unused. `heights` has 256
+/// columns, index z * 16 + x.
+pub fn pack_heights(heights: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..HEIGHTMAP_LONGS {
+        let word = loop (k: u64 = 0, acc: u64 = 0) {
+            let column = i * 7 + k
+            if k == 7 || column >= 256 {
+                break acc
+            }
+            continue(k + 1, acc | ((heights[column].to_u64() & 0x1FF) << (9 * k)))
+        }
+        out.push(word)
+    }
+    out
+}
+
+/// A light mask in the 26.3+ form (BitSet.toByteArray), written by pkg/protocol.
+pub fn push_bitset(mut w: protocol.Writer, bits: u64) {
+    let words: Vec<u64> = if bits == 0 { [] } else { [bits] }
+    w.bitset(protocol.BitSet { words }) ?? ()
+}
+
+/// For each column (z * 16 + x), the number of levels from the bottom of the world up to and with
+/// the highest non-air block.
+pub fn column_heights(chunk: world.Chunk, air: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(256, 0u32)
+    let top = chunk.sections.len()
+    for column in 0..256 {
+        let x = (column % 16).to_u32()
+        let z = (column / 16).to_u32()
+        let found = loop (s: u64 = top) {
+            if s == 0 {
+                break 0u32
+            }
+            let section = chunk.sections[s - 1]
+            if section.non_air == 0 {
+                continue(s - 1)
+            }
+            let y_hit = loop (y: u32 = 16) {
+                if y == 0 {
+                    break 0u32
+                }
+                if section.blocks.get(world.index_of(x, y - 1, z)) != air {
+                    break y
+                }
+                continue(y - 1)
+            }
+            if y_hit > 0 {
+                break ((s - 1) * 16).to_u32() + y_hit
+            }
+            continue(s - 1)
+        }
+        out[column] = found
+    }
+    out
+}
+
+/// Sky light nibbles for light section `index` (0 is the section below the world), with full
+/// light above each column's top block and none below. Blocks are taken as opaque.
+pub fn sky_array(heights: [u32], index: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(LIGHT_BYTES, 0)
+    let base: i64 = (index.to_i64() - 1) * 16
+    for y in 0..16 {
+        let level_y = base + y.to_i64()
+        for column in 0..256 {
+            if level_y >= heights[column].to_i64() {
+                let i = (y << 8) | column
+                out[i >> 1] = out[i >> 1] | (if i & 1 == 0 { 0x0F } else { 0xF0 })
+            }
+        }
+    }
+    out
+}
+
+/// The body of Level Chunk With Light after the chunk position.
+pub fn encode_body(chunk: world.Chunk, air: u32) -> Vec<u8> {
+    let heights = column_heights(chunk, air)
+    let longs = pack_heights(heights)
+    let w = protocol.Writer.new()
+    w.var_int(3)
+    for t in HEIGHTMAP_TYPES {
+        w.var_int(t)
+        w.var_int(HEIGHTMAP_LONGS.to_i32())
+        for v in longs {
+            w.u64(v)
+        }
+    }
+    let data = protocol.Writer.new()
+    let lowest: Option<u32> = .None
+    let highest: Option<u32> = .None
+    for s in 0..chunk.sections.len() {
+        let section = chunk.sections[s]
+        if section.non_air > 0 {
+            if lowest is .None {
+                lowest = .Some(s.to_u32())
+            }
+            highest = .Some(s.to_u32())
+        }
+        data.i16(section.non_air.to_i16())
+        data.i16(0)
+        if section.blocks.stale {
+            let blocks = section.blocks.clone()
+            blocks.compact(world.Format.blocks())
+            encode_container(blocks, mut data)
+        } else {
+            encode_container(section.blocks, mut data)
+        }
+        if section.biomes.stale {
+            let biomes = section.biomes.clone()
+            biomes.compact(world.Format.biomes())
+            encode_container(biomes, mut data)
+        } else {
+            encode_container(section.biomes, mut data)
+        }
+    }
+    w.var_int(data.len().to_i32())
+    w.bytes(data.view_of())
+    w.var_int(0)
+    // Light exists for the sections next to blocks: one below the lowest, one above the highest.
+    let sky_mask: u64 = 0
+    let empty_sky: u64 = 0
+    let empty_block: u64 = 0
+    let arrays: Vec<Vec<u8>> = []
+    let light_sections = chunk.sections.len().to_u32() + 2
+    if lowest is .Some(lo) && highest is .Some(hi) {
+        for index in lo..hi + 3 {
+            if index >= light_sections {
+                break
+            }
+            let sky = sky_array(heights, index)
+            let dark = sky.view_of().all { b => b == 0 }
+            if dark {
+                empty_sky |= 1u64 << index.to_u64()
+            } else {
+                sky_mask |= 1u64 << index.to_u64()
+                arrays.push(sky)
+            }
+            empty_block |= 1u64 << index.to_u64()
+        }
+    }
+    push_bitset(mut w, sky_mask)
+    push_bitset(mut w, 0)
+    push_bitset(mut w, empty_sky)
+    push_bitset(mut w, empty_block)
+    w.var_int(arrays.len().to_i32())
+    for a in arrays {
+        w.var_int(a.len().to_i32())
+        w.bytes(a)
+    }
+    w.var_int(0)
+    w.into_vec()
+}
+
+/// The chunks a player with view distance `vd` at chunk (cx, cz) sees, as vanilla's
+/// ChunkTrackingView counts them, nearest first.
+pub fn chunks_in_view(cx: i32, cz: i32, vd: i32) -> Vec<(i32, i32)> {
+    let r = vd + 2
+    let found: Vec<(i64, i32, i32)> = []
+    for dx in -r..=r {
+        for dz in -r..=r {
+            if in_view(cx, cz, vd, cx + dx, cz + dz) {
+                found.push(((dx * dx + dz * dz).to_i64(), cx + dx, cz + dz))
+            }
+        }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<(i32, i32)> = []
+    for f in found {
+        out.push((f.1, f.2))
+    }
+    out
+}
+
+pub fn in_view(cx: i32, cz: i32, vd: i32, x: i32, z: i32) -> bool {
+    let dx = std.num.max(0i64, (x - cx).to_i64().abs() - 2)
+    let dz = std.num.max(0i64, (z - cz).to_i64().abs() - 2)
+    dx * dx + dz * dz < (vd * vd).to_i64()
+}
+
+/// The network form of a paletted container: bits, then the single value, the palette and
+/// longs, or the longs.
+priv fn encode_container(c: world.Container, mut w: protocol.Writer) {
+    w.u8(c.bits.to_u8())
+    if c.bits == 0 {
+        w.var_int(c.palette[0].to_i32())
+        return
+    }
+    if !c.direct() {
+        w.var_int(c.palette.len().to_i32())
+        for p in c.palette {
+            w.var_int(p.to_i32())
+        }
+    }
+    for v in c.data {
+        w.u64(v)
+    }
+}

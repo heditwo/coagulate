@@ -1,0 +1,53 @@
+# AGENTS.md
+
+Coagulate is a rewrite of the Minecraft Java Edition server in Blood. Target: Minecraft 26.4.1, protocol 779, data version 5141. Compiler: Blood 0.0.24 (pinned in `workspace.blood`).
+
+## Parity rule
+
+Vanilla Minecraft Java Edition 26.4.1 is the specification. Coagulate must be identical to the vanilla server: same packets, same behaviour, same command output, same saved worlds, same world generation for the same seed, with vanilla's default `server.properties`. A player must be able to join with an unmodified vanilla client and play the full game.
+
+- Accepted differences are not allowed. `harness/known-differences.json` must stay empty.
+- The only allowed comparison rules are normalisations for things that vanilla itself does not repeat between two runs. Each rule needs proof from a vanilla-against-vanilla run (`harness/diff/orchestrate.py --self`) and self-tests.
+- A Coagulate gap is a failing test until it is fixed. Do not hide it.
+- When you are not sure how vanilla behaves, check the vanilla server in the lab or read the vanilla jar behaviour with tools. Do not guess.
+
+## Setup
+
+- Blood: `export PATH="$HOME/.local/share/coagulate/bin:$HOME/.blood/bin:$PATH"`. The first entry is a guard wrapper: it runs heavy `blood` commands in a memory-limited scope and allows only 3 at the same time on this machine. Always use it. Learn the language with `blood guide`, `blood guide list`, `blood guide <topic>` and `~/.blood/toolchains/v0.0.24/share/skill/SKILL.md`. Look up APIs with `blood map --sig '<glob>'` and `blood show --sig <symbol>`.
+- Set `MISE_QUIET=1` in every shell command. Java 25 comes from `mise.toml`.
+- Research notes are in `research/`. Start with `research/00-summary.md`.
+
+## Architecture
+
+`docs/architecture.md` is the map of the code base: layers, allowed dependencies, package layout, repository layout. Follow it. `tools/check_architecture.py` checks it, and `tools/check.sh` runs every check. Organise code like a principal engineer: one home per concept, no duplicates, small public APIs, one concept per file, no tooling inside packages.
+
+## Workflow
+
+- Run `blood check` and `blood test <your package path>` after each change. Run `blood lint` and `python3 tools/check_architecture.py` before you finish. A change is ready when `tools/check.sh` passes.
+- Write property tests (`(seed: u64, mut t: std.Tape)` or `pkg/verify`) for every decoder. Decoders get untrusted input: a runtime trap stops the whole server, so never index, slice or do arithmetic on untrusted values without a bound check. Return typed failures instead.
+- Use known-good byte vectors from the research notes in tests.
+
+## Ownership
+
+Several agents work in this repository at the same time. Edit only the paths your task gives you. Do not edit `workspace.blood`, `AGENTS.md`, `README.md` or another agent's package. If you need a change there, put it in your final reply.
+
+## Shared lab and machine limits
+
+- The machine has 16 cores and 15 GiB RAM, shared by many agents. Use your own compose project name (`docker compose -p coagulate-<your-area>`) for private servers, use at most one private vanilla server at a time (`MEMORY=1G`), and stop it when you finish. The `coagulate-lab` project belongs to the harness lead.
+- `/tmp` is RAM on this machine. Put scratch copies and large files in `~/.cache/coagulate/scratch/<your-area>/`.
+- Run long fuzz jobs with a time limit.
+- Memory is the main limit: the system kills the whole OpenCode service when memory runs out, which stops every agent. Run at most one `blood` command at a time yourself, run at most two subagents at the same time, and never call `~/.blood/bin/blood` directly.
+
+- Second machine: the x570 (`ssh hedi@x570`). The `blood` wrapper runs check, test, lint and bench there automatically. Run Docker lab jobs, private vanilla servers and the real client there with `x570-run <command>` from inside the repository. Do not run any heavy process on this machine: no JVM, no Docker containers, no real client, no fuzz jobs, no long harness runs.
+
+## Rules
+
+- Each lead works only in its own Git worktree, `~/Work/worktrees/coagulate/<area>`, on its own branch `lead/<area>`. Never edit files in `/home/hedi/Work/personal/coagulate` (that is the orchestrator's main tree) or in another lead's worktree.
+- Commit on your branch freely, in small commits with meaningful messages. Every commit on your branch must pass `blood check` at your worktree root. Never push, never commit to `main` or another branch, and never rewrite history that the orchestrator has merged.
+- Sync with `git merge main` in your worktree when the orchestrator announces a new `main` or when you need work that was merged. Resolve conflicts in your own area; ask the owner about conflicts in theirs.
+- When a piece of work is finished and `tools/check.sh` passes on your branch, send a final report. The orchestrator merges your branch into `main` after the reviewer's check. Only the orchestrator pushes.
+- Scripts must not hard-code `/home/hedi/Work/personal/coagulate`; use the repository root of the current worktree. `pkg/vanilla` is generated per worktree (`python3 tools/codegen/gen.py`).
+- The repository must not contain Mojang files or data derived from them: no server jar, mappings, decompiled code, generated reports or assets. Generated vanilla data goes to `~/.cache/coagulate/` or to a path listed in `.gitignore`.
+- Do not copy code from other server projects. Use specifications and research notes, and write your own code.
+- Comments explain "why" only. Keep code self-documenting.
+- User-facing text and documentation use ASD-STE100 Simplified Technical English.

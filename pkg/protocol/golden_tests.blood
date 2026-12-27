@@ -1,0 +1,183 @@
+namespace protocol
+
+// Golden tests against packets captured from the vanilla 26.4.1 server by the harness proxy
+// (~/.cache/coagulate/traces, never in Git). The `coagulate` folder holds our own server's output
+// and is not ground truth, so it is skipped. Each known packet is decoded and encoded again; the
+// bytes must be identical. Without the cache the tests pass with nothing to check.
+
+@derive(Copy, Eq, Show)
+enum Outcome { Same, Unknown, Mismatch, Failed(DecodeError), EncodeFailed }
+
+fn roundtrip(state: str, serverbound: bool, payload: [u8]) -> Outcome {
+    let again: Result<Vec<u8>, DecodeError> = if state == "handshake" {
+        try { (Handshake.from_payload(payload)?.payload() ?? []) }
+    } else if state == "login" && serverbound {
+        try { (decode_login_serverbound(payload)?.payload() ?? []) }
+    } else if state == "login" {
+        try { (decode_login_clientbound(payload)?.payload() ?? []) }
+    } else if state == "configuration" && serverbound {
+        try { (decode_configuration_serverbound(payload)?.payload() ?? []) }
+    } else if state == "configuration" {
+        try { (decode_configuration_clientbound(payload)?.payload() ?? []) }
+    } else if state == "play" && serverbound {
+        try { (decode_play_serverbound(payload)?.payload() ?? []) }
+    } else if state == "play" {
+        try { (decode_play_clientbound(payload)?.payload() ?? []) }
+    } else {
+        return .Unknown
+    }
+    match again {
+        .Ok(bytes) => if bytes.is_empty() { .EncodeFailed } else if same(bytes, payload) { .Same } else { .Mismatch },
+        .Err(e) => if e == .UnknownPacket { .Unknown } else { .Failed(e) },
+    }
+}
+
+/// One captured frame: state, direction and payload (packet id and body).
+struct Captured {
+    name: str,
+    state: str,
+    serverbound: bool,
+    payload: Vec<u8>,
+}
+
+fn field(line: [u8], key: str) -> Option<str> {
+    try { .Some(std.json.Cursor.new(line).field(key)?.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+fn parse_line(line: [u8]) -> Option<Captured> {
+    let state = try { std.json.Cursor.new(line).field("state")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+    let name = field(line, "name") ?? "?"
+    if field(line, "hex") is .Some(full) {
+        let dir = try { std.json.Cursor.new(line).field("dir")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+        return .Some(Captured { name, state, serverbound: dir == "c2s", payload: hex(full) })
+    }
+    let body = try { std.json.Cursor.new(line).field("body")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+    let direction = try { std.json.Cursor.new(line).field("direction")?.as_str()? } catch { std.json.Bad { .. } => return .None }
+    let id = try { std.json.Cursor.new(line).field("id")?.as_u64()? } catch { std.json.Bad { .. } => return .None }
+    let w = Writer.new()
+    w.var_int(id.to_i32())
+    w.bytes(hex(body))
+    .Some(Captured { name, state, serverbound: direction == "serverbound", payload: w.into_vec() })
+}
+
+/// Traces from differential runs: `~/.cache/coagulate/diff/<run>/<scenario>/java-ref/traces/*.jsonl`.
+/// Their clientbound packets come from vanilla; their serverbound packets come from the test
+/// client and vanilla accepted them.
+fn diff_trace_files(home: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let root = std.path.join(home, ".cache/coagulate/diff")
+    let runs = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return }
+    for run in runs {
+        if run.name == "latest" { continue }
+        let run_dir = std.path.join(root, run.name)
+        let scenarios = try { std.sys.Fs.list(run_dir)? } catch { std.sys.IoError { .. } => [] }
+        for sc in scenarios {
+            let dir = std.path.join(std.path.join(run_dir, sc.name), "java-ref/traces")
+            let files = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+            for f in files {
+                if f.name.ends_with(".jsonl") { out.push(std.path.join(dir, f.name)) }
+            }
+        }
+    }
+}
+
+fn trace_files() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Some(home) = std.sys.Env.var("HOME") else { return out }
+    diff_trace_files(home, mut out)
+    let root = std.path.join(home, ".cache/coagulate/traces")
+    let dirs = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => return out }
+    for d in dirs {
+        if d.name == "coagulate" { continue }
+        let sub = std.path.join(root, d.name)
+        let files = try { std.sys.Fs.list(sub)? } catch { std.sys.IoError { .. } => [] }
+        for f in files {
+            if f.name.ends_with(".jsonl") && f.name != "latest.jsonl" { out.push(std.path.join(sub, f.name)) }
+        }
+    }
+    out
+}
+
+fn read_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            let _ = dbg("cannot read trace ${path}")
+            return []
+        },
+    }
+    text.lines()
+}
+
+test "captured vanilla packets re-encode to identical bytes" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0
+        let unknown: u64 = 0
+        let bad: Vec<str> = []
+        let covered: Set<str> = Set.new()
+        for path in trace_files() {
+            for line in read_lines(path) {
+                let .Some(c) = parse_line(std.bytes.of_str(line)) else { continue }
+                match roundtrip(c.state, c.serverbound, c.payload) {
+                    .Same => {
+                        checked += 1
+                        let _ = covered.insert(c.name.clone())
+                    },
+                    .Unknown => unknown += 1,
+                    o => if bad.len() < 20 { bad.push("${c.state} ${c.name} ${o}") },
+                }
+            }
+        }
+        let _ = dbg("golden: ${checked} same, ${unknown} not modelled")
+        for b in bad { let _ = dbg(b.clone()) }
+        assert bad.is_empty()
+        if checked > 0 {
+            for name in ["hello", "login_finished", "login_acknowledged", "client_information", "select_known_packs", "registry_data", "update_tags", "login", "player_position", "level_chunk_with_light", "player_info_update", "set_default_spawn_position", "game_event", "accept_teleportation", "player_loaded", "chunk_batch_received", "set_entity_data", "update_attributes", "container_set_content", "recipe_book_settings", "block_update", "level_event", "add_entity", "remove_entities", "set_entity_motion", "use_item_on", "player_action", "set_creative_mode_slot", "set_carried_item", "block_changed_ack", "section_blocks_update", "block_destruction", "player_info_remove", "punch", "swing_animation", "recipe_book_add", "update_recipes", "move_entity_pos", "rotate_head", "entity_position_sync", "set_equipment", "sound", "waypoint", "update_advancements", "commands"] {
+                if !covered.contains(name) { let _ = dbg("not covered: ${name}") }
+                assert covered.contains(name)
+            }
+        }
+    }
+}
+
+const OVERWORLD_SECTIONS: u64 = 24
+
+test "captured chunk sections decode and re-encode" {
+    provide { std.sys.Host } {
+        let blocks = ContainerFormat.block_states()
+        let biome_count = (vanilla.Registry.by_name("worldgen/biome") ?? vanilla.Registry.BLOCK).len()
+        let biomes = ContainerFormat.biomes_for(biome_count.to_u64())
+        let chunks: u64 = 0
+        let bad: u64 = 0
+        for path in trace_files() {
+            for line in read_lines(path) {
+                let .Some(c) = parse_line(std.bytes.of_str(line)) else { continue }
+                if c.name != "level_chunk_with_light" { continue }
+                let res: Result<bool, DecodeError> = try {
+                    let .ChunkDataAndLight(p) = decode_play_clientbound(c.payload)? else { fail DecodeError.UnknownPacket }
+                    let s = decode_sections(p.data, OVERWORLD_SECTIONS, blocks, biomes)?
+                    same(encode_sections(s) ?? [], p.data)
+                }
+                chunks += 1
+                if !(res is .Ok(true)) {
+                    bad += 1
+                    let _ = dbg(res)
+                }
+            }
+        }
+        let _ = dbg("chunks: ${chunks} checked, ${bad} bad")
+        assert bad == 0
+    }
+}
+
+/// Every captured payload (packet id and body) of one packet, from all vanilla traces. Empty
+/// when the trace cache is absent. Use it in golden tests:
+/// `provide { std.sys.Host } { for p in captured("play", false, "boss_event") { ... } }`.
+fn captured(state: str, serverbound: bool, name: str) -> Vec<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<Vec<u8>> = []
+    for path in trace_files() {
+        for line in read_lines(path) {
+            let .Some(c) = parse_line(std.bytes.of_str(line)) else { continue }
+            if c.state == state && c.serverbound == serverbound && c.name == name { out.push(c.payload) }
+        }
+    }
+    out
+}

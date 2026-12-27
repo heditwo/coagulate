@@ -1,0 +1,217 @@
+namespace light
+
+// Golden tests against light that the vanilla 26.4.1 server saved in the lab world
+// ~/.cache/coagulate/worlds/java-ref, with the light properties that the extractor wrote to
+// ~/.cache/coagulate/blocks-lab (light_states.txt, light_shapes.txt). Both are Mojang-derived
+// and never in Git. Without them the tests pass with nothing to check.
+
+priv fn cache_path(rel: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    "$home/.cache/coagulate/$rel"
+}
+
+priv fn parse_box(text: str) -> Option<Box> {
+    let parts = text.split(",")
+    if parts.len() != 6 { return .None }
+    let v: Vec<f64> = []
+    for p in parts {
+        v.push(std.num.parse_f64(p) ?? 0.0)
+    }
+    .Some(Box { min_x: v[0], min_y: v[1], min_z: v[2], max_x: v[3], max_y: v[4], max_z: v[5] })
+}
+
+/// Reads the extractor output: one line per state (emission, dampening, canOcclude,
+/// useShapeForLightOcclusion, propagatesSkylightDown, six face shape ids) and one line per
+/// face shape (boxes `minX,minY,minZ,maxX,maxY,maxZ;`).
+priv fn load_table(missing: u32) -> Option<Table> needs { std.sys.Env, std.sys.Fs } {
+    let states_text = try { std.sys.Fs.read_text(cache_path("blocks-lab/light_states.txt"))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let shapes_text = try { std.sys.Fs.read_text(cache_path("blocks-lab/light_shapes.txt"))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let shape_boxes: Vec<Vec<Box>> = []
+    for line in shapes_text.lines() {
+        let boxes: Vec<Box> = []
+        for part in line.split(";") {
+            if part.is_empty() { continue }
+            if parse_box(part) is .Some(b) { boxes.push(b) }
+        }
+        shape_boxes.push(boxes)
+    }
+    let t = Table.new(missing, 0)
+    // Each distinct 3D shape gets one id per direction (the 2D projection depends on it).
+    let ids: Map<u64, u16> = Map.new()
+    for line in states_text.lines() {
+        let f = line.split(" ")
+        if f.len() < 11 { continue }
+        let faces: [u16; 6] = [0, 0, 0, 0, 0, 0]
+        for d in 0..6 {
+            let sid = std.num.parse_u64(f[5 + d]) ?? 0
+            if sid == 0 { continue }
+            let key = sid * 8 + d
+            if ids.lookup(key) is .Some(id) {
+                faces[d] = id
+            } else {
+                let id = t.add_shape(shape_boxes[sid - 1], d)
+                ids.insert(key, id)
+                faces[d] = id
+            }
+        }
+        t.add_state(StateLight {
+            emission: (std.num.parse_u64(f[0]) ?? 0).to_u8(),
+            dampening: (std.num.parse_u64(f[1]) ?? 0).to_u8(),
+            can_occlude: f[2] == "1",
+            use_shape: f[3] == "1",
+            faces,
+        })
+    }
+    .Some(t)
+}
+
+/// A world made of chunks from the saved region files.
+priv struct SavedWorld {
+    chunks: Map<i64, Vec<u32>>
+    min_y: i32
+}
+
+priv fn chunk_states(chunk: anvil.Chunk, min_section: i32, sections: i32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(sections.to_u64() * 4096, 0)
+    for s in chunk.sections {
+        let si: i32 = s.y.to_i32() - min_section
+        if si < 0 || si >= sections { continue }
+        let .Some(states) = s.block_states else { continue }
+        let ids: Vec<u32> = []
+        for p in states.palette {
+            let text: str = "$p"
+            ids.push(vanilla.block.parse_state(text) ?? 0)
+        }
+        for i in 0..4096 {
+            out[si.to_u64() * 4096 + i] = ids[states.index_at(i)]
+        }
+    }
+    out
+}
+
+impl World for SavedWorld {
+    fn light_chunk_present(w: SavedWorld, chunk_x: i32, chunk_z: i32) -> bool {
+        w.chunks.contains(column_key(chunk_x, chunk_z))
+    }
+    fn light_state(w: SavedWorld, x: i32, y: i32, z: i32) -> u32 {
+        let .Some(c) = w.chunks.get_view(column_key(x >> 4, z >> 4)) else { return 0 }
+        let rel: i32 = y - w.min_y
+        if rel < 0 || rel >= (c.len() / 256).to_i32() { return 0 }
+        c[rel.to_u64() * 256 + ((z & 15) * 16 + (x & 15)).to_u64()]
+    }
+    fn light_section_only_air(w: SavedWorld, chunk_x: i32, section_y: i32, chunk_z: i32) -> bool {
+        let .Some(c) = w.chunks.get_view(column_key(chunk_x, chunk_z)) else { return true }
+        let rel: i32 = section_y * 16 - w.min_y
+        if rel < 0 || (rel.to_u64() + 16) * 256 > c.len() { return true }
+        let start: u64 = rel.to_u64() * 256
+        for i in start..(start + 4096) {
+            if c[i] != 0 { return false }
+        }
+        true
+    }
+}
+
+priv fn load_world(dir: str, mut full: Map<i64, anvil.Chunk>) -> SavedWorld needs { std.sys.Fs } {
+    let w = SavedWorld { chunks: Map.new(), min_y: -64 }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return w }
+    for e in entries {
+        if !e.name.ends_with(".mca") { continue }
+        let bytes = try { std.sys.Fs.read("$dir/${e.name}")? } catch { std.sys.IoError { .. } => continue }
+        let r = try { anvil.Region.parse(bytes)? } catch { anvil.RegionFault.HeaderTruncated { .. } => continue }
+        for i in r.chunks() {
+            let root = try { r.read(i, anvil.ReadOptions {})? } catch { f => { let _ = dbg("chunk $i: $f"); continue } }
+            let .Some(c) = root else { continue }
+            let chunk = try { anvil.Chunk.from_nbt(c)? } catch { f => { let _ = dbg("chunk model: $f"); continue } }
+            if chunk.status != "minecraft:full" { continue }
+            w.chunks.insert(column_key(chunk.x, chunk.z), chunk_states(chunk, -4, 24))
+            full.insert(column_key(chunk.x, chunk.z), chunk)
+        }
+    }
+    w
+}
+
+priv fn saved_layer(s: anvil.Section, layer: Layer) -> Option<Vec<u8>> {
+    match layer {
+        .Block => s.block_light.clone(),
+        .Sky => s.sky_light.clone(),
+    }
+}
+
+/// Lights the full chunks of a saved world from scratch and compares every light section of
+/// the interior chunks with the saved light. Returns the number of sections compared and the
+/// differences.
+priv fn check_world(world: str, presence: bool) -> (u64, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+        let bedrock = vanilla.block.parse_state("minecraft:bedrock") ?? 0
+        let table = load_table(bedrock) ?? Table.new(0, 0)
+        if table.state_count() == 0 { return (0, []) }
+        let full: Map<i64, anvil.Chunk> = Map.new()
+        let w = load_world(cache_path("worlds/$world/dimensions/minecraft/overworld/region"), mut full)
+        if full.is_empty() { return (0, []) }
+        let e = Engine.new(table, Height { min_y: -64, sections: 24 }, true)
+        let keys: Vec<i64> = full.keys_view().to_vec()
+        for k in keys {
+            e.initialize_light(w, section_x(k), section_z(k), false)
+        }
+        e.run(w)
+        for k in keys {
+            e.light_chunk(section_x(k), section_z(k), false)
+        }
+        e.run(w)
+        let checked: u64 = 0
+        let bad: Vec<str> = []
+        for k in keys {
+            let cx = section_x(k)
+            let cz = section_z(k)
+            // Interior: all eight neighbours are full chunks.
+            let interior = loop (i: i32 = -1) {
+                if i > 1 { break true }
+                let ok = loop (j: i32 = -1) {
+                    if j > 1 { break true }
+                    if !full.contains(column_key(cx + i, cz + j)) { break false }
+                    continue(j + 1)
+                }
+                if !ok { break false }
+                continue(i + 1)
+            }
+            if !interior { continue }
+            let .Some(chunk) = full.get_view(k) else { continue }
+            for layer in [Layer.Block, Layer.Sky] {
+                for sy in -5i32..21 {
+                    let saved: Option<Vec<u8>> = loop (i: u64 = 0) {
+                        if i >= chunk.sections.len() { break .None }
+                        if chunk.sections[i].y.to_i32() == sy { break saved_layer(chunk.sections[i], layer) }
+                        continue(i + 1)
+                    }
+                    let ours: Option<Vec<u8>> = if e.section_data(layer, cx, sy, cz) is .Some(l) {
+                        if l.is_empty() { .None } else { .Some(l.bytes()) }
+                    } else {
+                        .None
+                    }
+                    checked += 1
+                    let zeros: Vec<u8> = Vec.filled(LAYER_BYTES, 0)
+                    let saved_values: Vec<u8> = saved.clone() ?? zeros.clone()
+                    let our_values: Vec<u8> = ours.clone() ?? zeros
+                    let differs: bool = if presence { saved != ours } else { saved_values != our_values }
+                    if differs && bad.len() < 10 {
+                        bad.push("chunk $cx,$cz section $sy ${layer}: saved ${saved.is_some()} ours ${ours.is_some()}")
+                    }
+                }
+            }
+        }
+        (checked, bad)
+}
+
+test "golden: light of the lab worlds matches vanilla in the interior chunks" {
+    provide { std.sys.Host } {
+        // The LZ4 world was edited after it was lit (a plank layer covers a torch), so vanilla
+        // keeps some all-zero arrays that a fresh lighting does not make: compare values only.
+        for (world, presence) in [("java-ref", true), ("java-ref-lz4", false), ("java-ref/persistence", true)] {
+            let (checked, bad) = check_world(world, presence)
+            for b in bad { let _ = dbg("$world: $b") }
+            assert bad.is_empty()
+            let _ = checked
+        }
+        let (first, _) = check_world("java-ref", true)
+        assert first == 0 || first == 3328
+    }
+}

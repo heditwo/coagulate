@@ -1,0 +1,581 @@
+/// Pistons (vanilla PistonBaseBlock, PistonStructureResolver, MovingPistonBlock,
+/// PistonMovingBlockEntity, PistonHeadBlock), block events and block entity tickers.
+namespace blocks
+
+/// A PistonMovingBlockEntity.
+@derive(Copy)
+pub struct Moving {
+    pub moved: u32
+    pub facing: u64
+    pub extending: bool
+    pub source: bool
+    pub progress: f32 = 0.0
+    pub progress_o: f32 = 0.0
+    pub last_ticked: i64 = 0
+}
+
+/// A queued block event (BlockEventData).
+@derive(Copy, Eq)
+pub struct BlockEvent {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub block: u32
+    pub a: i32
+    pub b: i32
+}
+
+/// A block entity ticker (LevelChunk.RebindableTickingBlockEntityWrapper). It is live while
+/// `ticker_at` maps its position to its generation: a new block entity at the same position
+/// rebinds the wrapper and keeps its place in the list.
+@derive(Copy)
+pub struct Ticker {
+    x: i32
+    y: i32
+    z: i32
+    generation: i64
+}
+
+/// BlockPos.asLong.
+pub fn pos_key(x: i32, y: i32, z: i32) -> i64 {
+    ((x.to_i64() & 0x3FFFFFF) << 38) | ((z.to_i64() & 0x3FFFFFF) << 12) | (y.to_i64() & 0xFFF)
+}
+
+priv fn offset(p: (i32, i32, i32), d: u64, n: i32) -> (i32, i32, i32) {
+    (p.0 + dx(d) * n, p.1 + dy(d) * n, p.2 + dz(d) * n)
+}
+
+priv fn index_in(list: Vec<(i32, i32, i32)>, p: (i32, i32, i32)) -> i64 {
+    for i in 0..list.len() {
+        if list[i] == p { return i.to_i64() }
+    }
+    -1
+}
+
+/// The moving piston block entity at a position.
+pub fn Context.moving_at(cx: Context, x: i32, y: i32, z: i32) -> Option<Moving> {
+    cx.moving.lookup(pos_key(x, y, z))
+}
+
+priv fn state_tag(state: u32) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    let block: u32 = block_of(state)
+    c.put_string("Name", vanilla.block.name(block) ?? "minecraft:air")
+    let n: u32 = vanilla.block.property_count(block)
+    if n > 0 {
+        let props = nbt.Compound.new()
+        for i in 0..n {
+            let name: str = vanilla.block.property_name(block, i) ?? ""
+            props.put_string(name, prop(state, name))
+        }
+        c.put("Properties", nbt.Tag.compound(props))
+    }
+    c
+}
+
+/// PistonMovingBlockEntity.saveAdditional, kept in the level for saving.
+priv fn save_moving(mut level: world.Level, x: i32, y: i32, z: i32, m: Moving) {
+    let c = nbt.Compound.new()
+    c.put("blockState", nbt.Tag.compound(state_tag(m.moved)))
+    c.put_int("facing", m.facing.to_i32())
+    c.put_float("progress", m.progress_o)
+    c.put_bool("extending", m.extending)
+    c.put_bool("source", m.source)
+    c.put("components", nbt.Tag.compound(nbt.Compound.new()))
+    level.put_block_entity(x, y, z, world.BlockEntity { kind: "minecraft:piston", data: c })
+}
+
+/// Level.setBlockEntity for a moving piston, with the ticker registration of
+/// LevelChunk.updateBlockEntityTicker and Level.addBlockEntityTicker.
+pub fn Context.set_moving(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, m: Moving) {
+    if !(cx.kind(get(level, x, y, z)) is .MovingPiston) { return }
+    let key: i64 = pos_key(x, y, z)
+    cx.moving.insert(key, m)
+    save_moving(mut level, x, y, z, m)
+    if cx.ticker_at.contains(key) { return }
+    let t = Ticker { x, y, z, generation: cx.next_ticker }
+    cx.next_ticker += 1
+    cx.ticker_at.insert(key, t.generation)
+    if cx.ticking_block_entities { cx.pending_tickers.push(t) } else { cx.tickers.push(t) }
+}
+
+/// Level.removeBlockEntity for a moving piston.
+pub fn Context.remove_moving(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32) {
+    let key: i64 = pos_key(x, y, z)
+    if !cx.moving.contains(key) { return }
+    let _ = cx.moving.remove(key)
+    let _ = cx.ticker_at.remove(key)
+    let _ = level.remove_block_entity(x, y, z)
+}
+
+/// Called by setBlock when a moving piston block goes: BlockEntity.preRemoveSideEffects (unless
+/// the flags skip block entity side effects), then the block entity is removed.
+pub fn Context.moving_piston_removed(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, flags: u32) needs { Host } {
+    if !cx.moving.contains(pos_key(x, y, z)) { return }
+    if (flags & UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS) == 0 { cx.piston_final_tick(mut level, x, y, z) }
+    cx.remove_moving(mut level, x, y, z)
+}
+
+/// PistonMovingBlockEntity.finalTick.
+pub fn Context.piston_final_tick(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32) needs { Host } {
+    let .Some(m) = cx.moving_at(x, y, z) else { return }
+    if m.progress_o >= 1.0 { return }
+    cx.remove_moving(mut level, x, y, z)
+    if !(cx.kind(get(level, x, y, z)) is .MovingPiston) { return }
+    let new: u32 = if m.source { cx.ids.air } else { cx.update_from_neighbour_shapes(mut level, m.moved, x, y, z) }
+    let _ = cx.set(mut level, x, y, z, new, UPDATE_ALL)
+    cx.neighbor_changed_at(mut level, x, y, z, block_of(new))
+}
+
+/// PistonMovingBlockEntity.tick.
+priv fn Context.piston_tick(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32) needs { Host } {
+    let .Some(found) = cx.moving_at(x, y, z) else { return }
+    let m: Moving = found
+    m.last_ticked = level.game_time
+    m.progress_o = m.progress
+    if m.progress_o >= 1.0 {
+        cx.remove_moving(mut level, x, y, z)
+        if !(cx.kind(get(level, x, y, z)) is .MovingPiston) { return }
+        let new: u32 = cx.update_from_neighbour_shapes(mut level, m.moved, x, y, z)
+        if cx.data.is_air(new) {
+            let _ = cx.set(mut level, x, y, z, m.moved, UPDATE_CLIENTS | UPDATE_KNOWN_SHAPE | UPDATE_MOVE_BY_PISTON | UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS)
+            cx.update_or_destroy(mut level, m.moved, new, x, y, z, UPDATE_ALL, UPDATE_LIMIT)
+        } else {
+            let placed: u32 = if prop(new, "waterlogged") == "true" { with_prop(new, "waterlogged", "false") } else { new }
+            let _ = cx.set(mut level, x, y, z, placed, UPDATE_ALL | UPDATE_MOVE_BY_PISTON)
+            cx.neighbor_changed_at(mut level, x, y, z, block_of(placed))
+        }
+        return
+    }
+    let next: f32 = m.progress + 0.5
+    Host.piston_entities(mut level, x, y, z, m, next)
+    m.progress = if next >= 1.0 { 1.0 } else { next }
+    cx.moving.insert(pos_key(x, y, z), m)
+    save_moving(mut level, x, y, z, m)
+}
+
+/// Level.tickBlockEntities. `runs` is TickRateManager.runsNormally: a frozen game only drops
+/// removed tickers.
+pub fn Context.tick_block_entities(mut cx: Context, mut level: world.Level, runs: bool) needs { Host } {
+    cx.ticking_block_entities = true
+    for t in cx.pending_tickers {
+        cx.tickers.push(t)
+    }
+    cx.pending_tickers.clear()
+    let kept: Vec<Ticker> = []
+    let i: u64 = 0
+    while i < cx.tickers.len() {
+        let t: Ticker = cx.tickers[i]
+        i += 1
+        let live: bool = if cx.ticker_at.lookup(pos_key(t.x, t.y, t.z)) is .Some(g) { g == t.generation } else { false }
+        if !live { continue }
+        kept.push(t)
+        if runs && cx.kind(get(level, t.x, t.y, t.z)) is .MovingPiston { cx.piston_tick(mut level, t.x, t.y, t.z) }
+    }
+    cx.tickers = kept
+    cx.ticking_block_entities = false
+}
+
+/// ServerLevel.blockEvent: a set in insertion order, so an equal pending event is not added.
+pub fn Context.block_event(mut cx: Context, x: i32, y: i32, z: i32, block: u32, a: i32, b: i32) {
+    let e = BlockEvent { x, y, z, block, a, b }
+    let i: u64 = cx.block_events_at
+    while i < cx.block_events.len() {
+        if cx.block_events[i] == e { return }
+        i += 1
+    }
+    cx.block_events.push(e)
+}
+
+/// ServerLevel.runBlockEvents. It ends the part of the tick where
+/// ServerLevel.isHandlingTick is true (see `handling_tick`).
+pub fn Context.run_block_events(mut cx: Context, mut level: world.Level) needs { Host } {
+    while cx.block_events_at < cx.block_events.len() {
+        let e: BlockEvent = cx.block_events[cx.block_events_at]
+        cx.block_events_at += 1
+        let state: u32 = get(level, e.x, e.y, e.z)
+        if block_of(state) == e.block && cx.trigger_event(mut level, state, e.x, e.y, e.z, e.a, e.b) {
+            Host.block_event(mut level, e.x, e.y, e.z, e.block, e.a, e.b)
+        }
+    }
+    cx.block_events.clear()
+    cx.block_events_at = 0
+    cx.handling_tick = false
+}
+
+/// BlockBehaviour.triggerEvent.
+pub fn Context.trigger_event(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, a: i32, b: i32) -> bool needs { Host } {
+    match cx.kind(state) {
+        .PistonBase => cx.piston_trigger(mut level, state, x, y, z, a, b),
+        .Note => cx.note_trigger_event(mut level, state, x, y, z),
+        _ => false,
+    }
+}
+
+priv fn Context.is_sticky_piston(cx: Context, state: u32) -> bool { block_of(state) == cx.ids.sticky_piston }
+
+priv fn Context.is_piston_base(cx: Context, state: u32) -> bool {
+    let b: u32 = block_of(state)
+    b == cx.ids.piston || b == cx.ids.sticky_piston
+}
+
+/// PistonBaseBlock.getNeighborSignal, with the quasi-connectivity check above the piston.
+priv fn Context.piston_signal(cx: Context, level: world.Level, x: i32, y: i32, z: i32, push: u64) -> bool {
+    for d in 0u64..6 {
+        if d != push && cx.has_signal(level, x + dx(d), y + dy(d), z + dz(d), d) { return true }
+    }
+    if cx.has_signal(level, x, y, z, DOWN) { return true }
+    for d in 1u64..6 {
+        if cx.has_signal(level, x + dx(d), y + 1 + dy(d), z + dz(d), d) { return true }
+    }
+    false
+}
+
+/// PistonBaseBlock.checkIfExtend.
+pub fn Context.piston_check(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) {
+    let dir: u64 = facing(state)
+    let extend: bool = cx.piston_signal(level, x, y, z, dir)
+    let extended: bool = prop(state, "extended") == "true"
+    if extend && !extended {
+        let s = Structure.new((x, y, z), dir, true)
+        if cx.resolve(mut s, level) { cx.block_event(x, y, z, block_of(state), 0, dir.to_i32()) }
+    } else if !extend && extended {
+        let p = offset((x, y, z), dir, 2)
+        let pushed: u32 = get(level, p.0, p.1, p.2)
+        let event: i32 = if cx.kind(pushed) is .MovingPiston && facing(pushed) == dir && cx.moving_at(p.0, p.1, p.2) is .Some(m)
+            && m.extending && (m.progress_o < 0.5 || level.game_time == m.last_ticked || cx.handling_tick) { 2 } else { 1 }
+        cx.block_event(x, y, z, block_of(state), event, dir.to_i32())
+    }
+}
+
+/// PistonBaseBlock.isPushable.
+pub fn Context.is_pushable(cx: Context, level: world.Level, state: u32, x: i32, y: i32, z: i32, dir: u64, allow_destroy: bool, connection: u64) -> bool {
+    if !level.in_height(y) { return false }
+    if cx.data.is_air(state) { return true }
+    if dir == DOWN && !level.in_height(y - 1) { return false }
+    if dir == UP && !level.in_height(y + 1) { return false }
+    if !cx.is_piston_base(state) {
+        if cx.data.destroy_speed(state) == -1.0 { return false }
+        match cx.data.push(state) {
+            .Immoveable => return false,
+            .Popped => return allow_destroy,
+            .PushOnly => return dir == connection,
+            _ => {},
+        }
+    } else if prop(state, "extended") == "true" {
+        return false
+    }
+    !cx.data.has(state, F_BLOCK_ENTITY)
+}
+
+/// PistonStructureResolver.
+pub struct Structure {
+    pub piston: (i32, i32, i32)
+    pub piston_dir: u64
+    pub push_dir: u64
+    pub extending: bool
+    pub start: (i32, i32, i32)
+    pub to_push: Vec<(i32, i32, i32)> = []
+    pub to_destroy: Vec<(i32, i32, i32)> = []
+}
+
+pub fn Structure.new(piston: (i32, i32, i32), dir: u64, extending: bool) -> Structure {
+    Structure {
+        piston,
+        piston_dir: dir,
+        push_dir: if extending { dir } else { opposite(dir) },
+        extending,
+        start: offset(piston, dir, if extending { 1 } else { 2 }),
+    }
+}
+
+priv fn Context.is_slime_or_honey(cx: Context, state: u32) -> bool {
+    let b: u32 = block_of(state)
+    b == cx.ids.slime_block || b == cx.ids.honey_block
+}
+
+priv fn Context.can_stick(cx: Context, a: u32, b: u32) -> bool {
+    let ab: u32 = block_of(a)
+    let bb: u32 = block_of(b)
+    if ab == cx.ids.honey_block && bb == cx.ids.slime_block { return false }
+    if ab == cx.ids.slime_block && bb == cx.ids.honey_block { return false }
+    cx.is_slime_or_honey(a) || cx.is_slime_or_honey(b)
+}
+
+/// PistonStructureResolver.resolve.
+pub fn Context.resolve(cx: Context, mut s: Structure, level: world.Level) -> bool {
+    s.to_push.clear()
+    s.to_destroy.clear()
+    let st: u32 = get(level, s.start.0, s.start.1, s.start.2)
+    if !cx.is_pushable(level, st, s.start.0, s.start.1, s.start.2, s.push_dir, false, s.piston_dir) {
+        if s.extending && cx.data.push(st) is .Popped {
+            s.to_destroy.push(s.start)
+            return true
+        }
+        return false
+    }
+    if !cx.add_block_line(mut s, level, s.start, s.push_dir) { return false }
+    let i: u64 = 0
+    while i < s.to_push.len() {
+        let p = s.to_push[i]
+        if cx.is_slime_or_honey(get(level, p.0, p.1, p.2)) && !cx.add_branching(mut s, level, p) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn Context.add_block_line(cx: Context, mut s: Structure, level: world.Level, start: (i32, i32, i32), direction: u64) -> bool {
+    let next: u32 = get(level, start.0, start.1, start.2)
+    if cx.data.is_air(next) { return true }
+    if !cx.is_pushable(level, next, start.0, start.1, start.2, s.push_dir, false, direction) { return true }
+    if start == s.piston { return true }
+    if index_in(s.to_push, start) >= 0 { return true }
+    let count: i32 = 1
+    if count.to_u64() + s.to_push.len() > 12 { return false }
+    let back: u64 = opposite(s.push_dir)
+    while cx.is_slime_or_honey(next) {
+        let p = offset(start, back, count)
+        let previous: u32 = next
+        next = get(level, p.0, p.1, p.2)
+        if cx.data.is_air(next) || !cx.can_stick(previous, next) || !cx.is_pushable(level, next, p.0, p.1, p.2, s.push_dir, false, back) || p == s.piston {
+            break
+        }
+        count += 1
+        if count.to_u64() + s.to_push.len() > 12 { return false }
+    }
+    let added: u64 = 0
+    let k: i32 = count - 1
+    while k >= 0 {
+        s.to_push.push(offset(start, back, k))
+        added += 1
+        k -= 1
+    }
+    let i: i32 = 1
+    loop {
+        let p = offset(start, s.push_dir, i)
+        let collision: i64 = index_in(s.to_push, p)
+        if collision > -1 {
+            s.reorder_at_collision(added, collision.to_u64())
+            for j in 0..(collision.to_u64() + added + 1) {
+                let q = s.to_push[j]
+                if cx.is_slime_or_honey(get(level, q.0, q.1, q.2)) && !cx.add_branching(mut s, level, q) { return false }
+            }
+            return true
+        }
+        next = get(level, p.0, p.1, p.2)
+        if cx.data.is_air(next) { return true }
+        if !cx.is_pushable(level, next, p.0, p.1, p.2, s.push_dir, true, s.push_dir) || p == s.piston { return false }
+        if cx.data.push(next) is .Popped {
+            s.to_destroy.push(p)
+            return true
+        }
+        if s.to_push.len() >= 12 { return false }
+        s.to_push.push(p)
+        added += 1
+        i += 1
+    }
+}
+
+/// PistonStructureResolver.reorderListAtCollision.
+priv fn Structure.reorder_at_collision(mut s: Structure, added: u64, collision: u64) {
+    let n: u64 = s.to_push.len()
+    let out: Vec<(i32, i32, i32)> = s.to_push.view_of()[..collision].to_vec()
+    for p in s.to_push.view_of()[n - added..] {
+        out.push(p)
+    }
+    for p in s.to_push.view_of()[collision..n - added] {
+        out.push(p)
+    }
+    s.to_push = out
+}
+
+priv fn Context.add_branching(cx: Context, mut s: Structure, level: world.Level, from: (i32, i32, i32)) -> bool {
+    let fs: u32 = get(level, from.0, from.1, from.2)
+    for d in 0u64..6 {
+        if d / 2 == s.push_dir / 2 { continue }
+        let p = offset(from, d, 1)
+        if cx.can_stick(get(level, p.0, p.1, p.2), fs) && !cx.add_block_line(mut s, level, p, d) { return false }
+    }
+    true
+}
+
+/// The iteration order of a Java HashMap<BlockPos, BlockState> of up to 12 entries (16
+/// buckets): by bucket, then by insertion.
+priv fn hash_map_order(entries: Vec<((i32, i32, i32), u32)>) -> Vec<((i32, i32, i32), u32)> {
+    let out: Vec<((i32, i32, i32), u32)> = []
+    for b in 0i32..16 {
+        for e in entries {
+            if hash_bucket(e.0.0, e.0.1, e.0.2) == b { out.push(e) }
+        }
+    }
+    out
+}
+
+priv fn Context.moving_piston_state(cx: Context, dir: u64, sticky: bool) -> u32 {
+    with_prop(with_prop(cx.ids.moving_piston, "facing", dir_name(dir)), "type", if sticky { "sticky" } else { "normal" })
+}
+
+/// PistonBaseBlock.moveBlocks.
+priv fn Context.move_blocks(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, dir: u64, extending: bool, sticky: bool) -> bool needs { Host } {
+    let arm = offset((x, y, z), dir, 1)
+    if !extending && block_of(get(level, arm.0, arm.1, arm.2)) == cx.ids.piston_head {
+        let _ = cx.set(mut level, arm.0, arm.1, arm.2, cx.ids.air, UPDATE_CLIENTS | UPDATE_KNOWN_SHAPE | UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS)
+    }
+    let s = Structure.new((x, y, z), dir, extending)
+    if !cx.resolve(mut s, level) { return false }
+    let delete: Vec<((i32, i32, i32), u32)> = []
+    let shapes: Vec<u32> = []
+    for p in s.to_push {
+        let st: u32 = get(level, p.0, p.1, p.2)
+        shapes.push(st)
+        delete.push((p, st))
+    }
+    let updates: Vec<u32> = []
+    let push_dir: u64 = if extending { dir } else { opposite(dir) }
+    let i: i64 = s.to_destroy.len().to_i64() - 1
+    while i >= 0 {
+        let p = s.to_destroy[i.to_u64()]
+        let st: u32 = get(level, p.0, p.1, p.2)
+        Host.drop_resources(mut level, p.0, p.1, p.2, st)
+        let _ = cx.set(mut level, p.0, p.1, p.2, cx.ids.air, UPDATE_CLIENTS | UPDATE_KNOWN_SHAPE)
+        Host.game_event(mut level, "minecraft:block_destroy", p.0, p.1, p.2, -1)
+        updates.push(st)
+        i -= 1
+    }
+    i = s.to_push.len().to_i64() - 1
+    while i >= 0 {
+        let from = s.to_push[i.to_u64()]
+        let st: u32 = get(level, from.0, from.1, from.2)
+        let p = offset(from, push_dir, 1)
+        delete.retain { e => e.0 != p }
+        let moving: u32 = with_prop(cx.ids.moving_piston, "facing", dir_name(dir))
+        let _ = cx.set(mut level, p.0, p.1, p.2, moving, UPDATE_INVISIBLE | UPDATE_MOVE_BY_PISTON | UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS)
+        cx.set_moving(mut level, p.0, p.1, p.2, Moving { moved: shapes[i.to_u64()], facing: dir, extending, source: false })
+        updates.push(st)
+        i -= 1
+    }
+    if extending {
+        let head: u32 = with_prop(with_prop(cx.ids.piston_head_state, "facing", dir_name(dir)), "type", if sticky { "sticky" } else { "normal" })
+        let moving: u32 = cx.moving_piston_state(dir, sticky)
+        delete.retain { e => e.0 != arm }
+        let _ = cx.set(mut level, arm.0, arm.1, arm.2, moving, UPDATE_INVISIBLE | UPDATE_MOVE_BY_PISTON | UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS)
+        cx.set_moving(mut level, arm.0, arm.1, arm.2, Moving { moved: head, facing: dir, extending: true, source: true })
+    }
+    let ordered = hash_map_order(delete)
+    for e in ordered {
+        let _ = cx.set(mut level, e.0.0, e.0.1, e.0.2, cx.ids.air, UPDATE_CLIENTS | UPDATE_KNOWN_SHAPE | UPDATE_MOVE_BY_PISTON)
+    }
+    for e in ordered {
+        let p = e.0
+        cx.update_indirect_neighbour_shapes(mut level, e.1, p.0, p.1, p.2, UPDATE_CLIENTS, UPDATE_LIMIT)
+        cx.update_neighbour_shapes(mut level, cx.ids.air, p.0, p.1, p.2, UPDATE_CLIENTS, UPDATE_LIMIT)
+        cx.update_indirect_neighbour_shapes(mut level, cx.ids.air, p.0, p.1, p.2, UPDATE_CLIENTS, UPDATE_LIMIT)
+    }
+    let u: u64 = 0
+    i = s.to_destroy.len().to_i64() - 1
+    while i >= 0 {
+        let st: u32 = updates[u]
+        u += 1
+        let p = s.to_destroy[i.to_u64()]
+        cx.affect_neighbors_after_removal(mut level, st, p.0, p.1, p.2, false)
+        cx.update_indirect_neighbour_shapes(mut level, st, p.0, p.1, p.2, UPDATE_CLIENTS, UPDATE_LIMIT)
+        cx.update_neighbors_at(mut level, p.0, p.1, p.2, block_of(st))
+        i -= 1
+    }
+    i = s.to_push.len().to_i64() - 1
+    while i >= 0 {
+        let p = s.to_push[i.to_u64()]
+        cx.update_neighbors_at(mut level, p.0, p.1, p.2, block_of(updates[u]))
+        u += 1
+        i -= 1
+    }
+    if extending { cx.update_neighbors_at(mut level, arm.0, arm.1, arm.2, cx.ids.piston_head) }
+    true
+}
+
+/// PistonBaseBlock.triggerEvent.
+priv fn Context.piston_trigger(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, a: i32, b: i32) -> bool needs { Host } {
+    let dir: u64 = facing(state)
+    let extended: u32 = with_prop(state, "extended", "true")
+    let sticky: bool = cx.is_sticky_piston(state)
+    let extend: bool = cx.piston_signal(level, x, y, z, dir)
+    if extend && (a == 1 || a == 2) {
+        let _ = cx.set(mut level, x, y, z, extended, UPDATE_CLIENTS)
+        return false
+    }
+    if !extend && a == 0 { return false }
+    if a == 0 {
+        if !cx.move_blocks(mut level, x, y, z, dir, true, sticky) { return false }
+        let _ = cx.set(mut level, x, y, z, extended, UPDATE_ALL | UPDATE_MOVE_BY_PISTON)
+        let pitch: f32 = cx.random.next_float() * 0.25 + 0.6
+        cx.play_block_sound(mut level, x, y, z, "minecraft:block.piston.extend", 0.5, pitch, -1)
+        Host.game_event(mut level, "minecraft:block_activate", x, y, z, -1)
+        return true
+    }
+    if a != 1 && a != 2 { return true }
+    let arm = offset((x, y, z), dir, 1)
+    if cx.moving_at(arm.0, arm.1, arm.2) is .Some(_) { cx.piston_final_tick(mut level, arm.0, arm.1, arm.2) }
+    let moving: u32 = cx.moving_piston_state(dir, sticky)
+    let _ = cx.set(mut level, x, y, z, moving, UPDATE_INVISIBLE | UPDATE_KNOWN_SHAPE | UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS)
+    let base: u32 = with_prop(vanilla.block.default_state(block_of(state)) ?? state, "facing", dir_name((b & 7).to_u64()))
+    cx.set_moving(mut level, x, y, z, Moving { moved: base, facing: dir, extending: false, source: true })
+    cx.update_neighbors_at(mut level, x, y, z, block_of(moving))
+    cx.update_neighbour_shapes(mut level, moving, x, y, z, UPDATE_CLIENTS, UPDATE_LIMIT)
+    if sticky {
+        let two = offset((x, y, z), dir, 2)
+        let ms: u32 = get(level, two.0, two.1, two.2)
+        let piece: bool = if cx.kind(ms) is .MovingPiston && cx.moving_at(two.0, two.1, two.2) is .Some(m) && m.facing == dir && m.extending {
+            cx.piston_final_tick(mut level, two.0, two.1, two.2)
+            true
+        } else {
+            false
+        }
+        if !piece {
+            if a != 1 || cx.data.is_air(ms) || !cx.is_pushable(level, ms, two.0, two.1, two.2, opposite(dir), false, dir)
+                || (!(cx.data.push(ms) is .PushPull) && !cx.is_piston_base(ms)) {
+                let _ = cx.remove_block(mut level, arm.0, arm.1, arm.2, false)
+            } else {
+                let _ = cx.move_blocks(mut level, x, y, z, dir, false, sticky)
+            }
+        }
+    } else {
+        let _ = cx.remove_block(mut level, arm.0, arm.1, arm.2, false)
+    }
+    let pitch: f32 = cx.random.next_float() * 0.15 + 0.6
+    cx.play_block_sound(mut level, x, y, z, "minecraft:block.piston.contract", 0.5, pitch, -1)
+    Host.game_event(mut level, "minecraft:block_deactivate", x, y, z, -1)
+    true
+}
+
+/// PistonBaseBlock.onPlace.
+pub fn Context.piston_on_place(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, old: u32) {
+    if block_of(old) == block_of(state) { return }
+    if cx.moving_at(x, y, z) is .Some(_) { return }
+    cx.piston_check(mut level, state, x, y, z)
+}
+
+/// PistonHeadBlock.isFittingBase.
+priv fn Context.is_fitting_base(cx: Context, head: u32, base: u32) -> bool {
+    let want: u32 = if prop(head, "type") == "sticky" { cx.ids.sticky_piston } else { cx.ids.piston }
+    block_of(base) == want && prop(base, "extended") == "true" && facing(base) == facing(head)
+}
+
+/// PistonHeadBlock.canSurvive.
+pub fn Context.head_survives(cx: Context, level: world.Level, state: u32, x: i32, y: i32, z: i32) -> bool {
+    let b = offset((x, y, z), opposite(facing(state)), 1)
+    let base: u32 = get(level, b.0, b.1, b.2)
+    cx.is_fitting_base(state, base) || (cx.kind(base) is .MovingPiston && facing(base) == facing(state))
+}
+
+/// PistonHeadBlock.affectNeighborsAfterRemoval.
+pub fn Context.head_after_removal(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    let b = offset((x, y, z), opposite(facing(state)), 1)
+    if cx.is_fitting_base(state, get(level, b.0, b.1, b.2)) { let _ = cx.destroy_block(mut level, b.0, b.1, b.2, true, UPDATE_LIMIT) }
+}
+
+/// PistonHeadBlock.neighborChanged.
+pub fn Context.head_neighbor_changed(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, block: u32) needs { Host } {
+    if !cx.head_survives(level, state, x, y, z) { return }
+    let b = offset((x, y, z), opposite(facing(state)), 1)
+    cx.neighbor_changed_at(mut level, b.0, b.1, b.2, block)
+}

@@ -1,0 +1,251 @@
+// The server side of pkg/gameplay: serverbound packets become gameplay actions, and gameplay
+// events become clientbound packets. Gameplay knows players by entity id.
+namespace coagulate.game
+
+pub fn new_gameplay(seed: i64) -> gameplay.Game {
+    let s = component.Schemas.vanilla()
+    let _ = s.load_defaults()
+    let g = gameplay.Game.new(s)
+    g.world_seed = seed
+    g
+}
+
+priv fn sb(name: str) -> i32 { (vanilla.packet.id(.Play, .Serverbound, name) ?? 9999).to_i32() }
+
+priv fn cb(name: str) -> i32 { (vanilla.packet.id(.Play, .Clientbound, name) ?? 0).to_i32() }
+
+/// The serverbound Play packets that gameplay handles.
+pub fn gameplay_owns(packet_id: i32) -> bool {
+    packet_id == sb("container_click") || packet_id == sb("container_close") || packet_id == sb("set_creative_mode_slot")
+        || packet_id == sb("player_action") || packet_id == sb("use_item_on") || packet_id == sb("use_item")
+        || packet_id == sb("set_carried_item")
+}
+
+/// The packet id and the body of a raw Play payload.
+pub fn split_payload(payload: [u8]) -> Option<(i32, Vec<u8>)> {
+    let r = protocol.Reader.new(payload)
+    let id = (try r.var_int()).ok()?
+    .Some((id, payload[payload.len() - r.remaining()..].to_vec()))
+}
+
+priv fn gp_id(w: World, i: u64) -> u64 { w.players[i].entity_id.to_u64() }
+
+/// Gives gameplay the values that the server owns: position, rotation and game mode.
+priv fn World.gameplay_sync(mut w: World, i: u64) {
+    let id = gp_id(w, i)
+    let .Some(found) = w.gameplay.take_player(id) else { return }
+    let p = found
+    let q = w.players[i]
+    p.x = q.x
+    p.y = q.y
+    p.z = q.z
+    p.yaw = q.yaw
+    p.pitch = q.pitch
+    p.on_ground = q.on_ground
+    p.game_mode = q.game_mode
+    w.gameplay.put_player(p)
+}
+
+/// Adds the player to gameplay at the join: the saved fields, then the first Container Set
+/// Content into `payloads` (the join packets).
+pub fn World.gameplay_join(mut w: World, i: u64, saved: Option<nbt.Compound>, mut payloads: Vec<Vec<u8>>) {
+    let p = gameplay.PlayerState { id: gp_id(w, i) }
+    if saved is .Some(c) {
+        p.load_inventory(w.gameplay.items, c)
+        p.load_food(c)
+        p.load_experience(c)
+    }
+    w.gameplay.put_player(p)
+    w.gameplay_sync(i)
+    w.gameplay.join_sync(gp_id(w, i))
+    w.gameplay_events(mut payloads, i)
+}
+
+/// The selected hotbar slot (Set Held Slot at the join).
+pub fn World.selected_slot(w: World, i: u64) -> u64 {
+    match w.gameplay.players.get_view(gp_id(w, i)) {
+        .Some(p) => p.inventory.selected,
+        .None => 0,
+    }
+}
+
+/// The fields that gameplay saves in the file of the player with `entity_id`.
+pub fn World.gameplay_fields(w: World, entity_id: i32) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    let .Some(p) = w.gameplay.players.get_view(entity_id.to_u64()) else { return c }
+    p.save_inventory(w.gameplay.items, mut c)
+    p.save_food(mut c)
+    p.save_experience(mut c)
+    c
+}
+
+pub fn World.gameplay_leave(mut w: World, entity_id: i32) {
+    let _ = w.gameplay.take_player(entity_id.to_u64())
+}
+
+/// handlePunch: the arm swing of a left click.
+pub fn World.gameplay_punch(mut w: World, i: u64, mut out: Vec<Outgoing>) {
+    w.gameplay.punch(gp_id(w, i))
+    w.gameplay_send(mut out)
+}
+
+/// The stacks a player shows to others, in vanilla's EquipmentSlot order: main hand, off hand,
+/// feet, legs, chest, head.
+pub fn World.worn(w: World, i: u64) -> Vec<protocol.Slot> {
+    let out: Vec<protocol.Slot> = []
+    let .Some(p) = w.gameplay.players.get_view(gp_id(w, i)) else {
+        for _ in 0..6 { out.push(protocol.Slot.empty()) }
+        return out
+    }
+    for slot in [p.inventory.selected, 40u64, 36u64, 37u64, 38u64, 39u64] {
+        out.push(wire_slot(w.gameplay.items, p.inventory.get(slot)))
+    }
+    out
+}
+
+// TODO(protocol): protocol.Slot becomes component.Stack; this copy then goes.
+priv fn wire_slot(s: component.Schemas, st: component.Stack) -> protocol.Slot {
+    if st.is_empty() { return protocol.Slot.empty() }
+    let .Some(bytes) = (try s.stack_bytes(st)).ok() else { return protocol.Slot.empty() }
+    let r = protocol.Reader.new(bytes)
+    (try protocol.Slot.decode(mut r)).ok() ?? protocol.Slot.empty()
+}
+
+/// One serverbound packet that gameplay owns. A body that does not decode is ignored.
+pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], mut out: Vec<Outgoing>) needs { blocks.Host } {
+    // hasClientLoaded: vanilla ignores these until the client says it has loaded.
+    let gated = packet_id == sb("player_action") || packet_id == sb("use_item_on") || packet_id == sb("use_item")
+    if gated && !w.players[i].loaded { return }
+    w.gameplay_sync(i)
+    let player = gp_id(w, i)
+    let mark = w.level_event_mark()
+    let r = protocol.Reader.new(body)
+    if packet_id == sb("container_click") {
+        let ir = component.Reader.new(body)
+        if (try decode_click(mut ir)).ok() is .Some(c) { w.gameplay.container_click(player, c) }
+    } else if packet_id == sb("container_close") {
+        if (try r.var_int()).ok() is .Some(id) { w.gameplay.container_closed(player, id) }
+    } else if packet_id == sb("set_creative_mode_slot") {
+        let ir = component.Reader.new(body)
+        let .Some(slot) = (try ir.i16()).ok() else { return }
+        let .Some(st) = (try w.gameplay.items.read_stack_untrusted(mut ir)).ok() else { return }
+        w.gameplay.creative_slot(player, slot.to_i32(), st)
+    } else if packet_id == sb("player_action") {
+        let .Some(action) = (try r.var_int()).ok() else { return }
+        let .Some(pos) = (try r.position()).ok() else { return }
+        let .Some(face) = (try r.u8()).ok() else { return }
+        let .Some(sequence) = (try r.var_int()).ok() else { return }
+        w.gameplay.player_action(mut w.level, player, action, pos.x, pos.y, pos.z, face, sequence)
+    } else if packet_id == sb("use_item_on") {
+        if (try decode_use_on(mut r)).ok() is .Some(u) { w.gameplay.handle_use_item_on(mut w.level, player, u) }
+    } else if packet_id == sb("use_item") {
+        if (try decode_use(mut r)).ok() is .Some(u) { w.gameplay.handle_use_item(mut w.level, player, u) }
+    } else if packet_id == sb("set_carried_item") {
+        if (try r.i16()).ok() is .Some(slot) { w.gameplay.set_carried_item(player, slot.to_i32()) }
+    }
+    w.gameplay_level_events(mark, mut out)
+    w.gameplay_send(mut out)
+}
+
+/// ServerPlayer.tick for each player, in the level's entity tick.
+pub fn World.gameplay_level_tick(mut w: World, mut out: Vec<Outgoing>) {
+    w.gameplay.now_ms = w.core.wall_ms
+    let mark = w.level_event_mark()
+    for i in 0..w.players.len() {
+        w.gameplay_sync(i)
+        w.gameplay.player_level_tick(mut w.level, gp_id(w, i))
+    }
+    w.gameplay_level_events(mark, mut out)
+    w.gameplay_send(mut out)
+}
+
+/// ServerPlayer.doTick of one player, in its connection tick: the packets go to `payloads`.
+pub fn World.gameplay_connection_tick(mut w: World, i: u64, mut payloads: Vec<Vec<u8>>) {
+    w.gameplay_sync(i)
+    w.gameplay.player_connection_tick(mut w.level, gp_id(w, i))
+    w.gameplay_events(mut payloads, i)
+}
+
+priv fn World.level_event_mark(mut w: World) -> u64 {
+    let events = w.level.take_events()
+    let n = events.len()
+    for e in events { w.level.emit(e) }
+    n
+}
+
+/// Vanilla sends level events, sounds and block destruction stages at once, to the players near
+/// them; gameplay names players by entity id in `except` and `breaker`. Entity events stay for
+/// the server.
+priv fn World.gameplay_level_events(mut w: World, mark: u64, mut out: Vec<Outgoing>) {
+    let events = w.level.take_events()
+    for k in 0..events.len() {
+        let e = events[k].clone()
+        if k < mark {
+            w.level.emit(e)
+            continue
+        }
+        match e {
+            .Level { event, x, y, z, data, global, except } => {
+                let payload = coagulate.packets.level_event(event, x, y, z, data, global)
+                w.send_near(payload, except, x.to_f64(), y.to_f64(), z.to_f64(), if global { -1.0 } else { 64.0 }, mut out)
+            },
+            .Sound { sound, category, x, y, z, volume, pitch, seed, except } => {
+                let source = protocol.SoundSource.from_id(category.to_i32()) ?? .Master
+                let payload = coagulate.packets.sound(sound, source, x, y, z, volume, pitch, seed)
+                w.send_near(payload, except, x, y, z, if volume > 1.0 { 16.0 * volume.to_f64() } else { 16.0 }, mut out)
+            },
+            .BlockDestruction { breaker, x, y, z, stage, .. } => {
+                let payload = block_destruction_payload(breaker, x, y, z, stage)
+                w.send_near(payload, breaker.to_u64(), x.to_f64(), y.to_f64(), z.to_f64(), 32.0, mut out)
+            },
+            .EntityEvent { .. } => w.level.emit(e),
+        }
+    }
+}
+
+/// PlayerList.broadcast: the players closer than `range` (all with a negative range), except
+/// the player with entity id `except`.
+priv fn World.send_near(w: World, payload: Vec<u8>, except: u64, x: f64, y: f64, z: f64, range: f64, mut out: Vec<Outgoing>) {
+    for p in w.players {
+        if p.entity_id.to_u64() == except { continue }
+        let dx = x - p.x
+        let dy = y - p.y
+        let dz = z - p.z
+        if range < 0.0 || dx * dx + dy * dy + dz * dz < range * range {
+            send(w.core, mut out, p.conn, [payload.clone()])
+        }
+    }
+}
+
+/// Sends the events of the last gameplay calls to their players. Items that players and blocks
+/// drop wait in `w.gameplay` for the item entities.
+priv fn World.gameplay_send(mut w: World, mut out: Vec<Outgoing>) {
+    for e in w.gameplay.take_events() {
+        let to_trackers = e is .LivingFlags { .. } || e is .Swing { .. }
+        let to_self = match e {
+            .Swing { to_self, .. } => to_self,
+            _ => true,
+        }
+        let (player, payload) = encode_event(w.gameplay.items, e)
+        // TrackedEntity.broadcastAndSend: the trackers first, then the player.
+        for p in w.players {
+            if p.entity_id.to_u64() != player { continue }
+            if to_trackers {
+                for c in p.tracking.seen_by { send(w.core, mut out, c, [payload.clone()]) }
+            }
+            if to_self { send(w.core, mut out, p.conn, [payload.clone()]) }
+            break
+        }
+    }
+}
+
+/// The events of player `i` into `payloads`; the events of other players wait for the next send.
+priv fn World.gameplay_events(mut w: World, mut payloads: Vec<Vec<u8>>, i: u64) {
+    let own = gp_id(w, i)
+    let others: Vec<gameplay.Event> = []
+    for e in w.gameplay.take_events() {
+        let (player, payload) = encode_event(w.gameplay.items, e.clone())
+        if player == own { payloads.push(payload) } else { others.push(e.clone()) }
+    }
+    w.gameplay.events = others
+}

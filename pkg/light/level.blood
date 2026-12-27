@@ -1,0 +1,346 @@
+/// The level light engine with the server task queue (vanilla LevelLightEngine and
+/// ThreadedLevelLightEngine), driven at a fixed point by the server.
+namespace light
+
+/// One queued light task, as ThreadedLevelLightEngine queues them.
+priv enum Task {
+    CheckBlock { block: i64 }
+    SectionStatus { section: i64, empty: bool }
+    ChunkUnloaded { x: i32, z: i32 }
+    PropagateSources { x: i32, z: i32 }
+    SetLightEnabled { x: i32, z: i32, enable: bool }
+    QueueData { layer: Layer, section: i64, data: Option<DataLayer> }
+    RetainData { x: i32, z: i32, retain: bool }
+    // initializeLight: section status (pre), then light enabled and retain off (post).
+    InitializePre { x: i32, z: i32 }
+    InitializePost { x: i32, z: i32, lighted: bool }
+    // lightChunk: propagation when not lighted (pre), then "light correct" (post).
+    LightPre { x: i32, z: i32, lighted: bool }
+    LightPost { x: i32, z: i32 }
+}
+
+priv fn Task.is_post(t: Task) -> bool {
+    t is .InitializePost { .. } | .LightPost { .. }
+}
+
+/// The batch size of ThreadedLevelLightEngine.
+pub const TASKS_PER_BATCH: u64 = 1000
+
+pub struct Engine {
+    pub block: LayerEngine
+    /// Used only when `has_sky`.
+    pub sky: LayerEngine
+    pub has_sky: bool
+    pub ctx: Context
+    priv tasks: Vec<Task>
+    /// Chunks whose lightChunk task finished since the last `take_lit_chunks`.
+    priv lit: Vec<(i32, i32)>
+}
+
+pub fn Engine.new(move table: Table, height: Height, has_sky: bool) -> Engine {
+    Engine {
+        block: LayerEngine.new(.Block),
+        sky: LayerEngine.new(.Sky),
+        has_sky,
+        ctx: Context { table, height, sources: Map.new() },
+        tasks: [],
+        lit: [],
+    }
+}
+
+// Sky light sources live on the chunk in vanilla; here the engine keeps them by column.
+
+/// ChunkAccess.initializeLightSources.
+pub fn Engine.fill_sources<W: World>(mut e: Engine, w: W, chunk_x: i32, chunk_z: i32) {
+    let s: SkySources = SkySources.empty(e.ctx.height)
+    s.fill(w, mut e.ctx.table, e.ctx.height, chunk_x, chunk_z)
+    e.ctx.sources.insert(column_key(chunk_x, chunk_z), move s)
+}
+
+/// Forgets the sky light sources of an unloaded chunk.
+pub fn Engine.remove_sources(mut e: Engine, chunk_x: i32, chunk_z: i32) {
+    let _ = e.ctx.sources.remove(column_key(chunk_x, chunk_z))
+}
+
+/// Whether a block change made its section empty (only air) or not empty.
+@derive(Copy, Eq, Show)
+pub enum SectionChange {
+    Same
+    BecameEmpty
+    BecameNotEmpty
+}
+
+/// The light part of LevelChunk.setBlockState, after the block at (x, y, z) changed from
+/// `old` to `new`.
+pub fn Engine.on_block_changed<W: World>(mut e: Engine, w: W, x: i32, y: i32, z: i32, old: u32, new: u32, change: SectionChange) {
+    if change != .Same {
+        e.tasks.push(.SectionStatus { section: section_key(x >> 4, y >> 4, z >> 4), empty: change == .BecameEmpty })
+    }
+    if e.ctx.table.different_light(old, new) {
+        let column: i64 = column_key(x >> 4, z >> 4)
+        if e.ctx.sources.remove(column) is .Some(found) {
+            let s: SkySources = found
+            let _ = s.update(w, mut e.ctx.table, x, y, z)
+            e.ctx.sources.insert(column, move s)
+        }
+        e.tasks.push(.CheckBlock { block: block_key(x, y, z) })
+    }
+}
+
+pub fn Engine.check_block(mut e: Engine, x: i32, y: i32, z: i32) {
+    e.tasks.push(.CheckBlock { block: block_key(x, y, z) })
+}
+
+pub fn Engine.update_section_status(mut e: Engine, chunk_x: i32, section_y: i32, chunk_z: i32, empty: bool) {
+    e.tasks.push(.SectionStatus { section: section_key(chunk_x, section_y, chunk_z), empty })
+}
+
+/// ChunkStatusTasks.initializeLight: fills the sky sources, then queues the tasks.
+/// `lighted` is true for a chunk read from disk with `isLightOn` at status light or later.
+pub fn Engine.initialize_light<W: World>(mut e: Engine, w: W, chunk_x: i32, chunk_z: i32, lighted: bool) {
+    e.fill_sources(w, chunk_x, chunk_z)
+    e.tasks.push(.InitializePre { x: chunk_x, z: chunk_z })
+    e.tasks.push(.InitializePost { x: chunk_x, z: chunk_z, lighted })
+}
+
+/// ChunkStatusTasks.light (lightChunk). The chunk is "light correct" when it appears in
+/// `take_lit_chunks`.
+pub fn Engine.light_chunk(mut e: Engine, chunk_x: i32, chunk_z: i32, lighted: bool) {
+    e.tasks.push(.LightPre { x: chunk_x, z: chunk_z, lighted })
+    e.tasks.push(.LightPost { x: chunk_x, z: chunk_z })
+}
+
+/// ThreadedLevelLightEngine.updateChunkStatus, for an unloaded chunk.
+pub fn Engine.chunk_unloaded(mut e: Engine, chunk_x: i32, chunk_z: i32) {
+    e.tasks.push(.ChunkUnloaded { x: chunk_x, z: chunk_z })
+}
+
+/// Queues saved light data of a chunk read from disk (SerializableChunkData.read).
+pub fn Engine.queue_section_data(mut e: Engine, layer: Layer, chunk_x: i32, section_y: i32, chunk_z: i32, move data: Option<DataLayer>) {
+    e.tasks.push(.QueueData { layer, section: section_key(chunk_x, section_y, chunk_z), data })
+}
+
+pub fn Engine.retain_data(mut e: Engine, chunk_x: i32, chunk_z: i32, retain: bool) {
+    e.tasks.push(.RetainData { x: chunk_x, z: chunk_z, retain })
+}
+
+pub fn Engine.set_light_enabled(mut e: Engine, chunk_x: i32, chunk_z: i32, enable: bool) {
+    e.tasks.push(.SetLightEnabled { x: chunk_x, z: chunk_z, enable })
+}
+
+pub fn Engine.has_work(e: Engine) -> bool {
+    if !e.tasks.is_empty() || e.block.has_work() { return true }
+    e.has_sky && e.sky.has_work()
+}
+
+priv fn Engine.run_pre<W: World>(mut e: Engine, w: W, t: Task) {
+    match t {
+        .CheckBlock { block } => {
+            e.block.check_block(block)
+            if e.has_sky { e.sky.check_block(block) }
+        },
+        .SectionStatus { section, empty } => e.section_status(section, empty),
+        .ChunkUnloaded { x, z } => {
+            let column: i64 = column_key(x, z)
+            e.block.storage.retain_data(column, false)
+            e.block.storage.set_light_enabled(column, false)
+            e.with_sky { mut s => {
+                s.storage.retain_data(column, false)
+                s.storage.set_light_enabled(column, false)
+            } }
+            let h: Height = e.ctx.height
+            for sy in h.min_light_section()..h.max_light_section() {
+                e.block.storage.queue_section_data(section_key(x, sy, z), .None)
+                e.with_sky { mut s => s.storage.queue_section_data(section_key(x, sy, z), .None) }
+            }
+            for sy in h.min_section()..=h.max_section() {
+                e.section_status(section_key(x, sy, z), true)
+            }
+        },
+        .PropagateSources { x, z } => e.propagate_sources(w, x, z),
+        .SetLightEnabled { x, z, enable } => e.enable_light(x, z, enable),
+        .QueueData { layer, section, data } => {
+            match layer {
+                .Block => e.block.storage.queue_section_data(section, data.clone()),
+                .Sky => e.with_sky { mut s => s.storage.queue_section_data(section, data.clone()) },
+            }
+        },
+        .RetainData { x, z, retain } => {
+            e.block.storage.retain_data(column_key(x, z), retain)
+            e.with_sky { mut s => s.storage.retain_data(column_key(x, z), retain) }
+        },
+        .InitializePre { x, z } => {
+            if !w.light_chunk_present(x, z) { return }
+            let h: Height = e.ctx.height
+            for sy in h.min_section()..=h.max_section() {
+                if !w.light_section_only_air(x, sy, z) { e.section_status(section_key(x, sy, z), false) }
+            }
+        },
+        .LightPre { x, z, lighted } => if !lighted { e.propagate_sources(w, x, z) },
+        _ => {},
+    }
+}
+
+priv fn Engine.run_post(mut e: Engine, t: Task) {
+    match t {
+        .InitializePost { x, z, lighted } => {
+            e.enable_light(x, z, lighted)
+            e.block.storage.retain_data(column_key(x, z), false)
+            e.with_sky { mut s => s.storage.retain_data(column_key(x, z), false) }
+        },
+        .LightPost { x, z } => e.lit.push((x, z)),
+        _ => {},
+    }
+}
+
+priv fn Engine.with_sky(mut e: Engine, f: (mut LayerEngine) -> ()) {
+    if e.has_sky { f(mut e.sky) }
+}
+
+priv fn Engine.section_status(mut e: Engine, section: i64, empty: bool) {
+    e.block.storage.update_section_status(section, empty)
+    e.with_sky { mut s => s.storage.update_section_status(section, empty) }
+}
+
+priv fn Engine.enable_light(mut e: Engine, x: i32, z: i32, enable: bool) {
+    e.block.storage.set_light_enabled(column_key(x, z), enable)
+    if e.has_sky { e.sky.set_sky_light_enabled(e.ctx, x, z, enable) }
+}
+
+priv fn Engine.propagate_sources<W: World>(mut e: Engine, w: W, x: i32, z: i32) {
+    e.block.propagate_block_sources(w, e.ctx.table, e.ctx.height, x, z)
+    if e.has_sky { e.sky.propagate_sky_sources(e.ctx, x, z) }
+}
+
+/// LevelLightEngine.runLightUpdates: block engine, then sky engine.
+priv fn Engine.run_light_updates<W: World>(mut e: Engine, w: W) -> u64 {
+    let count: u64 = e.block.run(w, mut e.ctx)
+    if e.has_sky { count += e.sky.run(w, mut e.ctx) }
+    count
+}
+
+/// Runs queued tasks and light updates until no work remains, in batches of 1000 tasks as
+/// ThreadedLevelLightEngine.runUpdate does: the batch's pre-update tasks, then the light
+/// updates, then the batch's post-update tasks.
+pub fn Engine.run<W: World>(mut e: Engine, w: W) {
+    loop {
+        if !e.has_work() { break }
+        let n: u64 = std.num.min(e.tasks.len(), TASKS_PER_BATCH)
+        let all: Vec<Task> = std.mem.replace(mut e.tasks, [])
+        let batch: Vec<Task> = []
+        let rest: Vec<Task> = []
+        let i: u64 = 0
+        for t in move all {
+            if i < n { batch.push(t) } else { rest.push(t) }
+            i += 1
+        }
+        e.tasks = rest
+        for t in batch {
+            if !t.is_post() { e.run_pre(w, t) }
+        }
+        let _ = e.run_light_updates(w)
+        for t in batch {
+            if t.is_post() { e.run_post(t) }
+        }
+    }
+}
+
+/// Chunks that became "light correct" since the last call.
+pub fn Engine.take_lit_chunks(mut e: Engine) -> Vec<(i32, i32)> {
+    std.mem.replace(mut e.lit, [])
+}
+
+/// Sections whose light changed since the last call (block and sky), for light update
+/// packets: (layer, chunk x, section y, chunk z).
+pub fn Engine.take_changed_sections(mut e: Engine) -> Vec<(Layer, i32, i32, i32)> {
+    let out: Vec<(Layer, i32, i32, i32)> = []
+    for k in e.block.storage.take_affected() {
+        out.push((Layer.Block, section_x(k), section_y(k), section_z(k)))
+    }
+    if e.has_sky {
+        for k in e.sky.storage.take_affected() {
+            out.push((Layer.Sky, section_x(k), section_y(k), section_z(k)))
+        }
+    }
+    out
+}
+
+/// The light data of a section that vanilla saves and sends (getDataLayerData), or `.None`.
+pub fn Engine.section_data(e: Engine, layer: Layer, chunk_x: i32, section_y: i32, chunk_z: i32) -> Option<view DataLayer> {
+    let k: i64 = section_key(chunk_x, section_y, chunk_z)
+    match layer {
+        .Block => e.block.storage.data(k),
+        .Sky => if e.has_sky { e.sky.storage.data(k) } else { .None },
+    }
+}
+
+/// The block light level at a position (gameplay value).
+pub fn Engine.block_light(e: Engine, x: i32, y: i32, z: i32) -> u8 {
+    e.block.storage.block_value(block_key(x, y, z))
+}
+
+/// The sky light level at a position (gameplay value; 0 without sky light).
+pub fn Engine.sky_light(e: Engine, x: i32, y: i32, z: i32) -> u8 {
+    if e.has_sky { e.sky.storage.sky_value(block_key(x, y, z)) } else { 0 }
+}
+
+/// LevelLightEngine.getRawBrightness.
+pub fn Engine.raw_brightness(e: Engine, x: i32, y: i32, z: i32, sky_darken: i32) -> i32 {
+    let sky: i32 = e.sky_light(x, y, z).to_i32() - sky_darken
+    std.num.max(e.block_light(x, y, z).to_i32(), sky)
+}
+
+/// LevelLightEngine.lightOnInColumn.
+pub fn Engine.light_on_in_column(e: Engine, chunk_x: i32, chunk_z: i32) -> bool {
+    let column: i64 = column_key(chunk_x, chunk_z)
+    if !e.block.storage.light_on_in_column(column) { return false }
+    if e.has_sky { e.sky.storage.light_on_in_column(column) } else { true }
+}
+
+/// The light data of Level Chunk With Light and Light Update (ClientboundLightUpdatePacketData).
+/// Bit i of each mask is light section `min_light_section + i`.
+pub struct PacketData {
+    pub sky_mask: u64
+    pub block_mask: u64
+    pub empty_sky_mask: u64
+    pub empty_block_mask: u64
+    /// 2048 bytes for each bit of `sky_mask`, in bit order.
+    pub sky: Vec<Vec<u8>>
+    pub block: Vec<Vec<u8>>
+}
+
+/// The packet light data of a chunk. A filter (bit i = light section index i) limits the
+/// sections, as for the changed sections of a light update; `.None` takes all, as for a
+/// chunk packet.
+pub fn Engine.packet_data(e: Engine, chunk_x: i32, chunk_z: i32, sky_filter: Option<u64>, block_filter: Option<u64>) -> PacketData {
+    let out: PacketData = PacketData { sky_mask: 0, block_mask: 0, empty_sky_mask: 0, empty_block_mask: 0, sky: [], block: [] }
+    let h: Height = e.ctx.height
+    let count: i32 = h.sections + 2
+    for i in 0..count {
+        let bit: u64 = 1u64 << i.to_u64()
+        let sy: i32 = h.min_light_section() + i
+        let take_sky: bool = if sky_filter is .Some(f) { (f & bit) != 0 } else { true }
+        if take_sky && e.has_sky {
+            if e.sky.storage.data(section_key(chunk_x, sy, chunk_z)) is .Some(l) {
+                if l.is_empty() {
+                    out.empty_sky_mask = out.empty_sky_mask | bit
+                } else {
+                    out.sky_mask = out.sky_mask | bit
+                    out.sky.push(l.bytes())
+                }
+            }
+        }
+        let take_block: bool = if block_filter is .Some(f) { (f & bit) != 0 } else { true }
+        if take_block {
+            if e.block.storage.data(section_key(chunk_x, sy, chunk_z)) is .Some(l) {
+                if l.is_empty() {
+                    out.empty_block_mask = out.empty_block_mask | bit
+                } else {
+                    out.block_mask = out.block_mask | bit
+                    out.block.push(l.bytes())
+                }
+            }
+        }
+    }
+    out
+}

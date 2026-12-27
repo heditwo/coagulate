@@ -1,0 +1,790 @@
+/// Density function trees as vanilla parses them, with structural equality by interning: two
+/// equal records get the same node id, like Java record `equals`.
+namespace worldgen
+
+pub const NO_NODE: u32 = 4294967295
+
+@derive(Copy, Eq, Show)
+pub enum DfKind {
+    Constant, Ref, Noise, EndIslands, DistanceToPoint, Gradient, ShiftA, ShiftB, Shift, Unary, Round,
+    Binary, Pow, Spline, Lerp, Clamp, RangeChoice, IntervalSelect, Cache, BlendDensity, Upscale, Slice,
+    FindTopSurface, DomainWarp, OldBlendedNoise, BlendAlpha, BlendOffset, Beardifier, PreparedCache
+}
+
+// Unary operations, in `UnaryFunction.Type` order.
+pub const UN_ABS: i32 = 0
+pub const UN_SQUARE: i32 = 1
+pub const UN_CUBE: i32 = 2
+pub const UN_SQRT: i32 = 3
+pub const UN_HALF_NEGATIVE: i32 = 4
+pub const UN_QUARTER_NEGATIVE: i32 = 5
+pub const UN_RECIPROCAL: i32 = 6
+pub const UN_NEGATE: i32 = 7
+pub const UN_SQUEEZE: i32 = 8
+pub const UN_LOG: i32 = 9
+pub const UN_SIGN: i32 = 10
+pub const BIN_ADD: i32 = 0
+pub const BIN_SUB: i32 = 1
+pub const BIN_MUL: i32 = 2
+pub const BIN_DIV: i32 = 3
+pub const BIN_MIN: i32 = 4
+pub const BIN_MAX: i32 = 5
+pub const ROUND_FLOOR: i32 = 0
+pub const ROUND_ROUND: i32 = 1
+pub const ROUND_CEIL: i32 = 2
+pub const ROUND_TRUNCATE: i32 = 3
+pub const AXIS_X: i32 = 0
+pub const AXIS_Y: i32 = 1
+pub const AXIS_Z: i32 = 2
+pub const MODE_NEAREST: i32 = 0
+pub const MODE_LINEAR: i32 = 1
+pub const MODE_COSINE: i32 = 2
+pub const MODE_CUBIC: i32 = 3
+pub const MODE_BSPLINE: i32 = 4
+// Gradient coordinate kinds: absolute, then the `VerticalAnchor.Type` order.
+pub const COORD_ABSOLUTE: i32 = -1
+pub const ANCHOR_ABSOLUTE: i32 = 0
+pub const ANCHOR_ABOVE_BOTTOM: i32 = 1
+pub const ANCHOR_BELOW_TOP: i32 = 2
+pub const ANCHOR_SEA_LEVEL: i32 = 3
+
+pub struct DfNode {
+    pub kind: DfKind
+    pub op: i32
+    pub kids: Vec<u32>
+    pub f: Vec<f32>
+    pub d: Vec<f64>
+    pub i: Vec<i32>
+    pub name: str
+}
+
+pub struct SplineNode {
+    pub constant: bool
+    pub value: f32
+    pub coordinate: u32
+    pub locations: Vec<f32>
+    pub values: Vec<u32>
+    pub derivatives: Vec<f32>
+}
+
+/// A noise holder: a registry reference or an inline value.
+pub struct NoiseRef {
+    pub key: str
+    pub noise: NormalNoise
+}
+
+pub struct DfGraph {
+    pub nodes: Vec<DfNode>
+    priv intern: Map<str, u32>
+    pub splines: Vec<SplineNode>
+    priv spline_intern: Map<str, u32>
+    pub noises: Vec<NoiseRef>
+    priv noise_intern: Map<str, u32>
+    /// Registry id to the node of its value.
+    pub functions: Map<str, u32>
+    priv ranges: Vec<Option<Interval>>
+    priv axes: Vec<i32>
+}
+
+pub fn DfGraph.new() -> DfGraph {
+    DfGraph {
+        nodes: [], intern: Map.new(), splines: [], spline_intern: Map.new(), noises: [], noise_intern: Map.new(),
+        functions: Map.new(), ranges: [], axes: [],
+    }
+}
+
+priv fn push_bits_f(mut key: str, f: Vec<f32>) {
+    for v in f { key.push(","); std.text.push_u64(mut key, v.to_bits().to_u64()) }
+}
+
+/// Interns a node and returns its id.
+pub fn DfGraph.add(mut g: DfGraph, move n: DfNode) -> u32 {
+    let key = "${n.kind}|${n.op}|"
+    for k in n.kids { key.push(","); std.text.push_u64(mut key, k.to_u64()) }
+    key.push("|")
+    push_bits_f(mut key, n.f)
+    key.push("|")
+    for v in n.d { key.push(","); std.text.push_u64(mut key, v.to_bits()) }
+    key.push("|")
+    for v in n.i { key.push(","); std.text.push_i64(mut key, v.to_i64()) }
+    key.push("|")
+    key.push(n.name)
+    if g.intern.lookup(key) is .Some(id) { return id }
+    let id = g.nodes.len().to_u32()
+    g.nodes.push(n)
+    g.intern.insert(key, id)
+    id
+}
+
+pub fn DfGraph.node(g: DfGraph, kind: DfKind) -> DfNode {
+    DfNode { kind, op: 0, kids: [], f: [], d: [], i: [], name: "" }
+}
+
+pub fn DfGraph.constant(mut g: DfGraph, v: f32) -> u32 {
+    let n = g.node(.Constant)
+    n.f.push(v)
+    g.add(move n)
+}
+
+pub fn DfGraph.add_spline(mut g: DfGraph, move s: SplineNode) -> u32 {
+    let key = if s.constant { "k" } else { "m" }
+    key.push(",")
+    std.text.push_u64(mut key, s.value.to_bits().to_u64())
+    key.push(",")
+    std.text.push_u64(mut key, s.coordinate.to_u64())
+    key.push("|")
+    push_bits_f(mut key, s.locations)
+    key.push("|")
+    for v in s.values { key.push(","); std.text.push_u64(mut key, v.to_u64()) }
+    key.push("|")
+    push_bits_f(mut key, s.derivatives)
+    if g.spline_intern.lookup(key) is .Some(id) { return id }
+    let id = g.splines.len().to_u32()
+    g.splines.push(s)
+    g.spline_intern.insert(key, id)
+    id
+}
+
+pub fn DfGraph.kid(g: DfGraph, id: u32, k: u64) -> u32 { g.nodes[id.to_u64()].kids[k] }
+
+pub fn DfGraph.is_constant(g: DfGraph, id: u32) -> bool { g.nodes[id.to_u64()].kind == .Constant }
+
+pub fn DfGraph.constant_value(g: DfGraph, id: u32) -> f32 { g.nodes[id.to_u64()].f[0] }
+
+pub fn DfGraph.zero(mut g: DfGraph) -> u32 { g.constant(0.0f32) }
+
+// ---- Parsing ----
+
+priv fn parse_noise_params(v: std.json.Value) -> NoiseParameters fails { DataError } {
+    let mods: Vec<f64> = []
+    if json_opt(v, "amplitude_modifiers") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(e) = list.at_view(i) else { continue }
+            mods.push(json_f64(e.to_owned())?)
+        }
+    }
+    let normalize: Normalization = .Enabled
+    if json_opt(v, "normalize") is .Some(nv) {
+        if nv.is_str() { normalize = .Legacy } else if nv.as_bool() ?? true { normalize = .Enabled } else { normalize = .Disabled }
+    }
+    let base_amplitude = if json_opt(v, "base_amplitude") is .Some(a) { json_f64(a)? } else { 1.0 }
+    let octave_count = if json_opt(v, "octave_count") is .Some(c) { json_i32(c)? } else { 1 }
+    NoiseParameters { base_amplitude, base_octave: json_i32(json_field(v, "base_octave")?)?, octave_count, normalize, amplitude_modifiers: mods }
+}
+
+/// Resolves a noise holder (a registry id or an inline object) to its index in `noises`.
+pub fn DfGraph.noise_ref(mut g: DfGraph, pack: DataPack, v: std.json.Value) -> u32 fails { DataError } {
+    if v.is_str() {
+        let key = full_id(json_str(v)?)
+        if g.noise_intern.lookup(key) is .Some(id) { return id }
+        let params = parse_noise_params(pack.parse("worldgen/noise", key)?)?
+        let id = g.noises.len().to_u32()
+        g.noises.push(NoiseRef { key: key.clone(), noise: NormalNoise.new(move params) })
+        g.noise_intern.insert(key, id)
+        return id
+    }
+    let key = "inline:${v.encode()}"
+    if g.noise_intern.lookup(key) is .Some(id) { return id }
+    let params = parse_noise_params(v)?
+    let id = g.noises.len().to_u32()
+    g.noises.push(NoiseRef { key: "", noise: NormalNoise.new(move params) })
+    g.noise_intern.insert(key, id)
+    id
+}
+
+/// Loads a registry density function and returns the node of its value.
+pub fn DfGraph.function(mut g: DfGraph, pack: DataPack, id: str) -> u32 fails { DataError } {
+    let key = full_id(id)
+    if g.functions.lookup(key) is .Some(n) { return n }
+    let v = pack.parse("worldgen/density_function", key)?
+    let n = g.parse(pack, v)?
+    g.functions.insert(key, n)
+    n
+}
+
+priv fn axis_of(s: str) -> i32 fails { DataError } {
+    if s == "x" { return AXIS_X }
+    if s == "y" { return AXIS_Y }
+    if s == "z" { return AXIS_Z }
+    fail DataError { fault: .BadField, detail: "axis $s" }
+}
+
+priv fn mode_of(s: str) -> i32 fails { DataError } {
+    if s == "nearest_neighbor" { return MODE_NEAREST }
+    if s == "interpolate_linear" { return MODE_LINEAR }
+    if s == "interpolate_cosine" { return MODE_COSINE }
+    if s == "interpolate_cubic" { return MODE_CUBIC }
+    if s == "b_spline_cubic" { return MODE_BSPLINE }
+    fail DataError { fault: .BadField, detail: "upscale mode $s" }
+}
+
+/// Parses a gradient coordinate into (kind, value).
+priv fn parse_coordinate(v: std.json.Value) -> (i32, i32) fails { DataError } {
+    if v.is_number() { return (COORD_ABSOLUTE, json_i32(v)?) }
+    if json_opt(v, "absolute") is .Some(a) { return (ANCHOR_ABSOLUTE, json_i32(a)?) }
+    if json_opt(v, "above_bottom") is .Some(a) { return (ANCHOR_ABOVE_BOTTOM, json_i32(a)?) }
+    if json_opt(v, "below_top") is .Some(a) { return (ANCHOR_BELOW_TOP, json_i32(a)?) }
+    if json_opt(v, "relative_to_sea_level") is .Some(a) { return (ANCHOR_SEA_LEVEL, json_i32(a)?) }
+    fail DataError { fault: .BadField, detail: "gradient coordinate" }
+}
+
+priv fn unary_op(t: str) -> i32 {
+    let names: Vec<str> = ["abs", "square", "cube", "sqrt", "half_negative", "quarter_negative", "reciprocal", "negate", "squeeze", "log", "sign"]
+    for i in 0..names.len() { if names[i] == t { return i.to_i32() } }
+    -1
+}
+
+priv fn binary_op(t: str) -> i32 {
+    let names: Vec<str> = ["add", "sub", "mul", "div", "min", "max"]
+    for i in 0..names.len() { if names[i] == t { return i.to_i32() } }
+    -1
+}
+
+priv fn round_op(t: str) -> i32 {
+    let names: Vec<str> = ["floor", "round", "ceil", "truncate"]
+    for i in 0..names.len() { if names[i] == t { return i.to_i32() } }
+    -1
+}
+
+priv fn DfGraph.parse_opt(mut g: DfGraph, pack: DataPack, v: std.json.Value, key: str) -> u32 fails { DataError } {
+    if json_opt(v, key) is .Some(c) { return g.parse(pack, c)? }
+    g.zero()
+}
+
+pub fn DfGraph.parse_spline(mut g: DfGraph, pack: DataPack, v: std.json.Value) -> u32 fails { DataError } {
+    if v.is_number() {
+        return g.add_spline(SplineNode { constant: true, value: json_f32(v)?, coordinate: NO_NODE, locations: [], values: [], derivatives: [] })
+    }
+    let coordinate = g.parse(pack, json_field(v, "coordinate")?)?
+    let points = json_field(v, "points")?
+    let locations: Vec<f32> = []
+    let values: Vec<u32> = []
+    let derivatives: Vec<f32> = []
+    for i in 0..points.len() {
+        let .Some(p) = points.at_view(i) else { continue }
+        let pv = p.to_owned()
+        locations.push(json_f32(json_field(pv, "location")?)?)
+        values.push(g.parse_spline(pack, json_field(pv, "value")?)?)
+        derivatives.push(json_f32(json_field(pv, "derivative")?)?)
+    }
+    if locations.is_empty() { fail DataError { fault: .BadField, detail: "spline without points" } }
+    g.add_spline(SplineNode { constant: false, value: 0.0f32, coordinate, locations, values, derivatives })
+}
+
+/// Parses a density function: a number, a registry reference or a typed object.
+pub fn DfGraph.parse(mut g: DfGraph, pack: DataPack, v: std.json.Value) -> u32 fails { DataError } {
+    if v.is_number() { return g.constant(json_f32(v)?) }
+    if v.is_str() {
+        let name = full_id(json_str(v)?)
+        let _ = g.function(pack, name)?
+        let n = g.node(.Ref)
+        n.name = name
+        return g.add(move n)
+    }
+    let (tns, t) = split_id(json_str(json_field(v, "type")?)?)
+    if tns != "minecraft" { fail DataError { fault: .UnknownType, detail: t } }
+    if t == "constant" { return g.constant(json_f32(json_field(v, "value")?)?) }
+    if t == "blend_alpha" { return g.add(g.node(.BlendAlpha)) }
+    if t == "blend_offset" { return g.add(g.node(.BlendOffset)) }
+    if t == "beardifier" { return g.add(g.node(.Beardifier)) }
+    if t == "end_outer_islands" { return g.add(g.node(.EndIslands)) }
+    if t == "noise" {
+        let n = g.node(.Noise)
+        n.i.push(g.noise_ref(pack, json_field(v, "noise")?)?.to_i32())
+        n.d.push(json_f64(json_field(v, "xz_scale")?)?)
+        n.d.push(json_f64(json_field(v, "y_scale")?)?)
+        n.kids.push(g.parse_opt(pack, v, "shift_x")?)
+        n.kids.push(g.parse_opt(pack, v, "shift_y")?)
+        n.kids.push(g.parse_opt(pack, v, "shift_z")?)
+        return g.add(move n)
+    }
+    if t == "distance_to_point" {
+        let n = g.node(.DistanceToPoint)
+        let p = json_field(v, "point")?
+        for k in 0..3 {
+            let .Some(e) = p.at_view(k) else { fail DataError { fault: .BadField, detail: "point" } }
+            n.i.push(json_i32(e.to_owned())?)
+        }
+        let m = json_str(json_field(v, "metric")?)?
+        let metrics: Vec<str> = ["euclidean", "euclidean_squared", "manhattan", "chebyshev"]
+        let metric: i32 = -1
+        for k in 0..metrics.len() { if metrics[k] == m { metric = k.to_i32() } }
+        if metric < 0 { fail DataError { fault: .BadField, detail: "metric $m" } }
+        n.i.push(metric)
+        return g.add(move n)
+    }
+    if t == "gradient" {
+        let n = g.node(.Gradient)
+        n.op = axis_of(json_str(json_field(v, "axis")?)?)?
+        let tiling: i32 = 0
+        if json_opt(v, "tiling") is .Some(tv) {
+            let ts = json_str(tv)?
+            if ts == "repeat" { tiling = 1 } else if ts == "mirrored_repeat" { tiling = 2 } else if ts != "clamp_to_edge" { fail DataError { fault: .BadField, detail: "tiling $ts" } }
+        }
+        let (fk, fv) = parse_coordinate(json_field(v, "from_coordinate")?)?
+        let (tk, tv2) = parse_coordinate(json_field(v, "to_coordinate")?)?
+        n.i.push(tiling)
+        n.i.push(fk)
+        n.i.push(fv)
+        n.i.push(tk)
+        n.i.push(tv2)
+        n.f.push(json_f32(json_field(v, "from_value")?)?)
+        n.f.push(json_f32(json_field(v, "to_value")?)?)
+        return g.add(move n)
+    }
+    if t == "shift_a" || t == "shift_b" || t == "shift" {
+        let n = g.node(if t == "shift_a" { DfKind.ShiftA } else if t == "shift_b" { DfKind.ShiftB } else { DfKind.Shift })
+        n.i.push(g.noise_ref(pack, json_field(v, "noise")?)?.to_i32())
+        return g.add(move n)
+    }
+    let un = unary_op(t)
+    if un >= 0 {
+        let n = g.node(.Unary)
+        n.op = un
+        n.kids.push(g.parse(pack, json_field(v, "input")?)?)
+        return g.add(move n)
+    }
+    let ro = round_op(t)
+    if ro >= 0 {
+        let n = g.node(.Round)
+        n.op = ro
+        n.kids.push(g.parse(pack, json_field(v, "input")?)?)
+        n.kids.push(if json_opt(v, "multiple") is .Some(m) { g.parse(pack, m)? } else { g.constant(1.0f32) })
+        return g.add(move n)
+    }
+    let bo = binary_op(t)
+    if bo >= 0 {
+        let n = g.node(.Binary)
+        n.op = bo
+        n.kids.push(g.parse(pack, json_field(v, "left")?)?)
+        n.kids.push(g.parse(pack, json_field(v, "right")?)?)
+        return g.add(move n)
+    }
+    if t == "pow" {
+        let n = g.node(.Pow)
+        n.kids.push(g.parse(pack, json_field(v, "base")?)?)
+        n.kids.push(g.parse(pack, json_field(v, "exponent")?)?)
+        return g.add(move n)
+    }
+    if t == "spline" {
+        let n = g.node(.Spline)
+        n.i.push(g.parse_spline(pack, json_field(v, "spline")?)?.to_i32())
+        return g.add(move n)
+    }
+    if t == "lerp" {
+        let n = g.node(.Lerp)
+        n.kids.push(g.parse(pack, json_field(v, "alpha")?)?)
+        n.kids.push(g.parse(pack, json_field(v, "first")?)?)
+        n.kids.push(g.parse(pack, json_field(v, "second")?)?)
+        return g.add(move n)
+    }
+    if t == "clamp" {
+        let n = g.node(.Clamp)
+        n.kids.push(g.parse(pack, json_field(v, "input")?)?)
+        n.f.push(json_f32(json_field(v, "min")?)?)
+        n.f.push(json_f32(json_field(v, "max")?)?)
+        return g.add(move n)
+    }
+    if t == "range_choice" {
+        let n = g.node(.RangeChoice)
+        n.kids.push(g.parse(pack, json_field(v, "input")?)?)
+        n.kids.push(g.parse(pack, json_field(v, "when_in_range")?)?)
+        n.kids.push(g.parse(pack, json_field(v, "when_out_of_range")?)?)
+        n.f.push(json_f32(json_field(v, "min_inclusive")?)?)
+        n.f.push(json_f32(json_field(v, "max_exclusive")?)?)
+        return g.add(move n)
+    }
+    if t == "interval_select" {
+        let n = g.node(.IntervalSelect)
+        n.kids.push(g.parse(pack, json_field(v, "input")?)?)
+        let th = json_field(v, "thresholds")?
+        for k in 0..th.len() {
+            let .Some(e) = th.at_view(k) else { continue }
+            n.f.push(json_f32(e.to_owned())?)
+        }
+        let fs = json_field(v, "functions")?
+        for k in 0..fs.len() {
+            let .Some(e) = fs.at_view(k) else { continue }
+            n.kids.push(g.parse(pack, e.to_owned())?)
+        }
+        if n.f.len() + 2 != n.kids.len() { fail DataError { fault: .BadField, detail: "interval_select sizes" } }
+        return g.add(move n)
+    }
+    if t == "cache" || t == "blend_density" {
+        let n = g.node(if t == "cache" { DfKind.Cache } else { DfKind.BlendDensity })
+        n.kids.push(g.parse(pack, json_field(v, "input")?)?)
+        return g.add(move n)
+    }
+    if t == "upscale" {
+        let n = g.node(.Upscale)
+        n.kids.push(g.parse(pack, json_field(v, "input")?)?)
+        for axis in ["x", "y", "z"] {
+            let a = json_field(v, axis)?
+            n.i.push(mode_of(json_str(json_field(a, "mode")?)?)?)
+            n.i.push(json_i32(json_field(a, "cell_size")?)?)
+        }
+        return g.add(move n)
+    }
+    if t == "slice" {
+        let n = g.node(.Slice)
+        n.op = axis_of(json_str(json_field(v, "axis")?)?)?
+        n.kids.push(g.parse(pack, json_field(v, "input")?)?)
+        n.i.push(json_i32(json_field(v, "coordinate")?)?)
+        return g.add(move n)
+    }
+    if t == "find_top_surface" {
+        let n = g.node(.FindTopSurface)
+        n.kids.push(g.parse(pack, json_field(v, "density")?)?)
+        n.kids.push(g.parse(pack, json_field(v, "upper_bound")?)?)
+        n.i.push(json_i32(json_field(v, "lower_bound")?)?)
+        n.i.push(json_i32(json_field(v, "cell_height")?)?)
+        return g.add(move n)
+    }
+    if t == "domain_warp" {
+        let n = g.node(.DomainWarp)
+        n.kids.push(g.parse(pack, json_field(v, "input")?)?)
+        n.kids.push(g.parse_opt(pack, v, "offset_x")?)
+        n.kids.push(g.parse_opt(pack, v, "offset_y")?)
+        n.kids.push(g.parse_opt(pack, v, "offset_z")?)
+        return g.add(move n)
+    }
+    if t == "old_blended_noise" {
+        let n = g.node(.OldBlendedNoise)
+        for k in ["xz_scale", "y_scale", "xz_factor", "y_factor", "smear_scale_multiplier"] {
+            n.d.push(json_f64(json_field(v, k)?)?)
+        }
+        return g.add(move n)
+    }
+    fail DataError { fault: .UnknownType, detail: t }
+}
+
+// ---- Domain axes and ranges ----
+
+priv fn axis_bit(axis: i32) -> i32 { if axis == AXIS_X { 1 } else if axis == AXIS_Y { 2 } else { 4 } }
+
+/// `DensityFunction.domainAxes`: bit 1 = X, 2 = Y, 4 = Z.
+pub fn DfGraph.domain_axes(mut g: DfGraph, id: u32) -> i32 {
+    let ix = id.to_u64()
+    while g.axes.len() <= ix { g.axes.push(-1) }
+    if g.axes[ix] >= 0 { return g.axes[ix] }
+    let n = g.nodes[ix]
+    let kind = n.kind
+    let axes: i32 = match kind {
+        .Constant => 0,
+        .Ref => {
+            let target = g.functions.lookup(n.name) ?? NO_NODE
+            g.domain_axes(target)
+        }
+        .Noise => {
+            let a: i32 = 7
+            if n.d[1] == 0.0 { a = a & -3 }
+            if n.d[0] == 0.0 { a = a & -6 }
+            let k0 = n.kids[0]
+            let k1 = n.kids[1]
+            let k2 = n.kids[2]
+            a | g.domain_axes(k0) | g.domain_axes(k1) | g.domain_axes(k2)
+        }
+        .EndIslands => 5,
+        .DistanceToPoint => 7,
+        .Gradient => axis_bit(n.op),
+        .ShiftA | .ShiftB => 5,
+        .Shift => 7,
+        .Spline => {
+            let s = n.i[0].to_u32()
+            g.spline_axes(s)
+        }
+        .FindTopSurface => {
+            let k0 = n.kids[0]
+            let k1 = n.kids[1]
+            (g.domain_axes(k0) | g.domain_axes(k1)) & -3
+        }
+        .Slice => {
+            let k0 = n.kids[0]
+            g.domain_axes(k0) & ~axis_bit(n.op)
+        }
+        .OldBlendedNoise => 7,
+        .BlendAlpha | .BlendOffset => 5,
+        .Beardifier => 7,
+        .PreparedCache => n.op,
+        _ => {
+            let kids = n.kids.clone()
+            let a: i32 = 0
+            for k in kids { a = a | g.domain_axes(k) }
+            a
+        }
+    }
+    g.axes[ix] = axes
+    axes
+}
+
+priv fn DfGraph.spline_axes(mut g: DfGraph, s: u32) -> i32 {
+    let sp = g.splines[s.to_u64()]
+    if sp.constant { return 0 }
+    let coordinate = sp.coordinate
+    let values = sp.values.clone()
+    let a = g.domain_axes(coordinate)
+    for v in values { a = a | g.spline_axes(v) }
+    a
+}
+
+priv fn DfGraph.set_range(mut g: DfGraph, ix: u64, r: Interval) -> Interval {
+    g.ranges[ix] = .Some(r)
+    r
+}
+
+pub fn DfGraph.range(mut g: DfGraph, id: u32) -> Interval {
+    let ix = id.to_u64()
+    while g.ranges.len() <= ix { g.ranges.push(.None) }
+    if g.ranges[ix] is .Some(r) { return r }
+    let n = g.nodes[ix]
+    let kind = n.kind
+    let r: Interval = match kind {
+        .Constant => Interval.exact(n.f[0]),
+        .Ref => {
+            let target = g.functions.lookup(n.name) ?? NO_NODE
+            g.range(target)
+        }
+        .Noise => g.noises[n.i[0].to_u64()].noise.range,
+        .EndIslands => Interval.of(-0.84375f32, 0.5625f32),
+        .DistanceToPoint => Interval.of(0.0f32, std.f32.INFINITY),
+        .Gradient => Interval.encapsulating_values(n.f[0], n.f[1]),
+        .ShiftA | .ShiftB | .Shift => Interval.mul(g.noises[n.i[0].to_u64()].noise.range, Interval.exact(4.0f32)),
+        .Unary => {
+            let op = n.op
+            let input = n.kids[0]
+            let ir = g.range(input)
+            unary_range(op, ir)
+        }
+        .Round => {
+            let op = n.op
+            let k0 = n.kids[0]
+            let k1 = n.kids[1]
+            let mr = g.range(k1)
+            let q = Interval.div(g.range(k0), mr)
+            let mapped = if q.nai { q } else { Interval.from_mapped(round_to_integer(q.min, op), round_to_integer(q.max, op)) }
+            Interval.mul(mapped, mr)
+        }
+        .Binary => {
+            let op = n.op
+            let k0 = n.kids[0]
+            let k1 = n.kids[1]
+            let l = g.range(k0)
+            let rr = g.range(k1)
+            if op == BIN_ADD { Interval.add(l, rr) } else if op == BIN_SUB { Interval.sub(l, rr) } else if op == BIN_MUL { Interval.mul(l, rr) } else if op == BIN_DIV { Interval.div(l, rr) } else if op == BIN_MIN { Interval.min_of(l, rr) } else { Interval.max_of(l, rr) }
+        }
+        .Pow => {
+            let k0 = n.kids[0]
+            let k1 = n.kids[1]
+            Interval.pow(g.range(k0), g.range(k1))
+        }
+        .Spline => {
+            let s = n.i[0].to_u32()
+            g.spline_range(s)
+        }
+        .Lerp => {
+            let k0 = n.kids[0]
+            let k1 = n.kids[1]
+            let k2 = n.kids[2]
+            Interval.lerp(g.range(k0), g.range(k1), g.range(k2))
+        }
+        .Clamp => {
+            let k0 = n.kids[0]
+            let lo = n.f[0]
+            let hi = n.f[1]
+            Interval.clamp(g.range(k0), lo, hi)
+        }
+        .RangeChoice => {
+            let k1 = n.kids[1]
+            let k2 = n.kids[2]
+            Interval.encapsulating2(g.range(k1), g.range(k2))
+        }
+        .IntervalSelect => {
+            let kids = n.kids.clone()
+            let list: Vec<Interval> = []
+            for k in 1..kids.len() { list.push(g.range(kids[k])) }
+            Interval.encapsulating_list(list)
+        }
+        .Cache | .BlendDensity | .Slice | .DomainWarp => {
+            let k0 = n.kids[0]
+            g.range(k0)
+        }
+        .Upscale => {
+            let k0 = n.kids[0]
+            let i = n.i.clone()
+            let base = g.range(k0)
+            let rz = upscale_modify_range(base, i[5], i[4])
+            let rx = upscale_modify_range(rz, i[1], i[0])
+            upscale_modify_range(rx, i[3], i[2])
+        }
+        .FindTopSurface => {
+            let k1 = n.kids[1]
+            let lower = n.i[0].to_f32()
+            Interval.of(lower, java_max_f32(lower, g.range(k1).max))
+        }
+        .OldBlendedNoise => blended_noise_range(n.d[1], n.d[4]),
+        .BlendAlpha => Interval.of(0.0f32, 1.0f32),
+        .BlendOffset | .Beardifier => Interval.infinite(),
+        .PreparedCache => if n.i[2] != 0 { Interval.nai_value() } else { Interval.of(n.f[0], n.f[1]) },
+    }
+    g.set_range(ix, r)
+}
+
+pub fn unary_range(op: i32, input: Interval) -> Interval {
+    if op == UN_ABS { return Interval.abs(input) }
+    if op == UN_SQUARE { return Interval.square(input) }
+    if op == UN_SQRT { return Interval.pow(input, Interval.exact(0.5f32)) }
+    if op == UN_RECIPROCAL { return Interval.reciprocal(input) }
+    if op == UN_NEGATE { return Interval.sub(Interval.exact(0.0f32), input) }
+    if op == UN_LOG { return Interval.log(input) }
+    if op == UN_SIGN { return Interval.sign(input) }
+    if input.nai { return input }
+    Interval.from_mapped(apply_unary(op, input.min), apply_unary(op, input.max))
+}
+
+/// The monotonic unary operations used by both samplers and ranges.
+pub fn apply_unary(op: i32, v: f32) -> f32 {
+    if op == UN_ABS { return std.f32.abs(v) }
+    if op == UN_SQUARE { return v * v }
+    if op == UN_CUBE { return v * v * v }
+    if op == UN_SQRT { return sqrt_f32(v) }
+    if op == UN_HALF_NEGATIVE { return if v > 0.0f32 { v } else { v * 0.5f32 } }
+    if op == UN_QUARTER_NEGATIVE { return if v > 0.0f32 { v } else { v * 0.25f32 } }
+    if op == UN_RECIPROCAL { return 1.0f32 / v }
+    if op == UN_NEGATE { return -v }
+    if op == UN_SQUEEZE {
+        let c = clamp_f32(v, -1.0f32, 1.0f32)
+        return c / 2.0f32 - c * c * c / 24.0f32
+    }
+    if op == UN_LOG { return java_log(v.to_f64()).to_f32() }
+    signum_f32(v)
+}
+
+pub fn round_to_integer(v: f32, op: i32) -> f32 {
+    if op == ROUND_FLOOR { return std.f64.floor(v.to_f64()).to_f32() }
+    if op == ROUND_ROUND { return java_round_f32(v) }
+    if op == ROUND_CEIL { return std.f64.ceil(v.to_f64()).to_f32() }
+    if v > 0.0f32 { std.f64.floor(v.to_f64()).to_f32() } else { std.f64.ceil(v.to_f64()).to_f32() }
+}
+
+priv fn spline_linear_extend(input: f32, locations: Vec<f32>, value: f32, derivatives: Vec<f32>, index: u64) -> f32 {
+    let d = derivatives[index]
+    if d == 0.0f32 { value } else { value + d * (input - locations[index]) }
+}
+
+pub fn DfGraph.spline_range(mut g: DfGraph, s: u32) -> Interval {
+    let sp = g.splines[s.to_u64()]
+    if sp.constant { return Interval.exact(sp.value) }
+    let coordinate = sp.coordinate
+    let locations = sp.locations.clone()
+    let values = sp.values.clone()
+    let derivatives = sp.derivatives.clone()
+    let last = locations.len() - 1
+    let min_value = std.f32.INFINITY
+    let max_value = std.f32.NEG_INFINITY
+    let input = g.range(coordinate)
+    if input.nai { return input }
+    if input.min < locations[0] {
+        let fr = g.spline_range(values[0])
+        let e1 = spline_linear_extend(input.min, locations, fr.min, derivatives, 0)
+        let e2 = spline_linear_extend(input.min, locations, fr.max, derivatives, 0)
+        min_value = java_min_f32(min_value, java_min_f32(e1, e2))
+        max_value = java_max_f32(max_value, java_max_f32(e1, e2))
+    }
+    if input.max > locations[last] {
+        let lr = g.spline_range(values[last])
+        let e1 = spline_linear_extend(input.max, locations, lr.min, derivatives, last)
+        let e2 = spline_linear_extend(input.max, locations, lr.max, derivatives, last)
+        min_value = java_min_f32(min_value, java_min_f32(e1, e2))
+        max_value = java_max_f32(max_value, java_max_f32(e1, e2))
+    }
+    let ranges: Vec<Interval> = []
+    for v in values { ranges.push(g.spline_range(v)) }
+    for r in ranges {
+        min_value = java_min_f32(min_value, r.min)
+        max_value = java_max_f32(max_value, r.max)
+    }
+    for i in 0..last {
+        let x1 = locations[i]
+        let x2 = locations[i + 1]
+        let dx = x2 - x1
+        let r1 = ranges[i]
+        let r2 = ranges[i + 1]
+        let d1 = derivatives[i]
+        let d2 = derivatives[i + 1]
+        if d1 != 0.0f32 || d2 != 0.0f32 {
+            let p1 = d1 * dx
+            let p2 = d2 * dx
+            let min_lerp1 = java_min_f32(r1.min, r2.min)
+            let max_lerp1 = java_max_f32(r1.max, r2.max)
+            let min_a = p1 - r2.max + r1.min
+            let max_a = p1 - r2.min + r1.max
+            let min_b = -p2 + r2.min - r1.max
+            let max_b = -p2 + r2.max - r1.min
+            let min_lerp2 = java_min_f32(min_a, min_b)
+            let max_lerp2 = java_max_f32(max_a, max_b)
+            min_value = java_min_f32(min_value, min_lerp1 + 0.25f32 * min_lerp2)
+            max_value = java_max_f32(max_value, max_lerp1 + 0.25f32 * max_lerp2)
+        }
+    }
+    Interval.of(min_value, max_value)
+}
+
+/// `Upscaler.Coefficients.compute` as a list of coefficients.
+pub fn upscale_coefficients(mode: i32, alpha: f32) -> Vec<f32> {
+    if mode == MODE_NEAREST { return [1.0f32] }
+    if mode == MODE_LINEAR { return [1.0f32 - alpha, alpha] }
+    if mode == MODE_COSINE {
+        let a = -(mth_cos((std.f32.PI * alpha).to_f64()) - 1.0f32) / 2.0f32
+        return [1.0f32 - a, a]
+    }
+    let a2 = alpha * alpha
+    let a3 = alpha * alpha * alpha
+    if mode == MODE_CUBIC {
+        return [
+            -0.5f32 * a3 + a2 - 0.5f32 * alpha,
+            1.5f32 * a3 - 2.5f32 * a2 + 1.0f32,
+            -1.5f32 * a3 + 2.0f32 * a2 + 0.5f32 * alpha,
+            0.5f32 * a3 - 0.5f32 * a2,
+        ]
+    }
+    let om = 1.0f32 - alpha
+    [
+        om * om * om / 6.0f32,
+        (3.0f32 * a3 - 6.0f32 * a2 + 4.0f32) / 6.0f32,
+        (-3.0f32 * a3 + 3.0f32 * a2 + 3.0f32 * alpha + 1.0f32) / 6.0f32,
+        a3 / 6.0f32,
+    ]
+}
+
+pub fn upscale_table(cell_size: i32, mode: i32) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for i in 0..cell_size { out.push(upscale_coefficients(mode, i.to_f32() / cell_size.to_f32())) }
+    out
+}
+
+priv fn upscale_modify_range(input: Interval, cell_size: i32, mode: i32) -> Interval {
+    let list: Vec<Interval> = []
+    for c in upscale_table(cell_size, mode) {
+        let sum = Interval.exact(0.0f32)
+        for k in c { sum = Interval.add(sum, Interval.mul(Interval.exact(k), input)) }
+        list.push(sum)
+    }
+    Interval.encapsulating_list(list)
+}
+
+priv fn blended_noise_range(y_scale: f64, smear: f64) -> Interval {
+    let smear_y = 684.412 * y_scale * smear
+    let octaves: i32 = 16
+    let factor: f64 = 1.0
+    let value_factor = 0.99998474f32.to_f64() / (java_pow(2.0, octaves.to_f64()) - 1.0)
+    let range = Interval.exact(0.0f32)
+    loop (i: i32 = octaves - 1) {
+        if i < 0 { break }
+        let layer = Interval.mul(Interval.symmetric((std.f64.abs(smear_y * factor) + 2.0).to_f32()), Interval.exact(value_factor.to_f32()))
+        range = Interval.add(range, layer)
+        factor = factor / 2.0
+        value_factor = value_factor * 2.0
+        continue(i - 1)
+    }
+    range
+}

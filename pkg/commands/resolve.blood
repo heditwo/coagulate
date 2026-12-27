@@ -1,0 +1,185 @@
+// Resolving the score, selector and nbt contents of a text component for a command source, as
+// vanilla's ComponentUtils.resolve does with a ResolutionContext.
+// GAP: nbt contents resolve to an empty text (NbtContents needs NBT paths and data sources).
+namespace commands
+
+/// ResolutionContext's default depth limit; deeper parts are copied as they are.
+const RESOLVE_DEPTH_LIMIT: i32 = 100
+
+/// ComponentUtils.resolve with ResolutionContext.builder().withSource(src).withEntityOverride(entity):
+/// `entity` is the default score holder for the `*` name (vanilla's source entity unless a
+/// command overrides it).
+pub fn resolve_component<H: Host>(h: H, mut st: State, src: Source, entity: Option<u64>, c: Component) -> Result<Component, Fail> {
+    resolve_at(h, mut st, src, entity, c, 0)
+}
+
+/// ResolutionContext.create(src): the source's entity is the default score holder.
+pub fn resolve_for_source<H: Host>(h: H, mut st: State, src: Source, c: Component) -> Result<Component, Fail> {
+    resolve_at(h, mut st, src, src.entity, c, 0)
+}
+
+priv fn resolve_at<H: Host>(h: H, mut st: State, src: Source, entity: Option<u64>, c: Component, depth: i32) -> Result<Component, Fail> {
+    if depth > RESOLVE_DEPTH_LIMIT { return .Ok(c.clone()) }
+    let out = resolve_contents(h, mut st, src, entity, c.content, depth + 1)?
+    for sibling in c.extra {
+        out.append(resolve_at(h, mut st, src, entity, sibling, depth + 1)?)
+    }
+    let style = resolve_style(h, mut st, src, entity, c.style, depth)?
+    out.style = style_apply_to(style, out.style)
+    .Ok(out)
+}
+
+/// Style.applyTo: the fields of `top` where set, else those of `base`.
+pub fn style_apply_to(top: Style, base: Style) -> Style {
+    Style {
+        color: first_some(top.color.clone(), base.color.clone()),
+        shadow_color: first_some(top.shadow_color, base.shadow_color),
+        bold: first_some(top.bold, base.bold),
+        italic: first_some(top.italic, base.italic),
+        underlined: first_some(top.underlined, base.underlined),
+        strikethrough: first_some(top.strikethrough, base.strikethrough),
+        obfuscated: first_some(top.obfuscated, base.obfuscated),
+        click_event: first_some(top.click_event.clone(), base.click_event.clone()),
+        hover_event: first_some(top.hover_event.clone(), base.hover_event.clone()),
+        insertion: first_some(top.insertion.clone(), base.insertion.clone()),
+        font: first_some(top.font.clone(), base.font.clone()),
+    }
+}
+
+priv fn first_some<T>(move a: Option<T>, move b: Option<T>) -> Option<T> {
+    match move a {
+        .Some(v) => .Some(v),
+        .None => b,
+    }
+}
+
+/// The text of a show_text hover event is resolved too.
+priv fn resolve_style<H: Host>(h: H, mut st: State, src: Source, entity: Option<u64>, s: Style, depth: i32) -> Result<Style, Fail> {
+    let out = s.clone()
+    let .Some(hover) = s.hover_event else { return .Ok(out) }
+    let .Some(c) = hover.as_compound() else { return .Ok(out) }
+    if c.get_str("action") != .Some("show_text") { return .Ok(out) }
+    let .Some(value) = c.get("value") else { return .Ok(out) }
+    let .Ok(text) = component_from_tag(value.to_owned()) else { return .Ok(out) }
+    let resolved = resolve_at(h, mut st, src, entity, text, depth + 1)?
+    let next = c.to_owned()
+    next.put("value", resolved.to_tag())
+    out.hover_event = .Some(nbt.Tag.compound(move next))
+    .Ok(out)
+}
+
+priv fn resolve_contents<H: Host>(h: H, mut st: State, src: Source, entity: Option<u64>, content: Content, depth: i32) -> Result<Component, Fail> {
+    match content {
+        .Translatable { key, fallback, args } => {
+            let out: Vec<Arg> = []
+            for a in args {
+                match a {
+                    .Text(c) => out.push(.Text(resolve_at(h, mut st, src, entity, c, depth)?)),
+                    other => out.push(other.clone()),
+                }
+            }
+            .Ok(Component { content: .Translatable { key: key.clone(), fallback: fallback.clone(), args: out } })
+        },
+        .Score { name, objective } => resolve_score(h, mut st, src, entity, name, objective),
+        .Selector { pattern, separator } => {
+            let sel = compile_selector(pattern)?
+            let found = find_entities(h, mut st, sel, src)?
+            let sep: Component = match separator.get_view(0) {
+                .Some(s) => resolve_at(h, mut st, src, entity, s, depth)?,
+                .None => literal(", ").with_color("gray"),
+            }
+            let names: Vec<Component> = []
+            for e in found {
+                names.push(display_of(h, st, e))
+            }
+            .Ok(format_list_with(names, sep))
+        },
+        .Nbt { .. } => .Ok(empty()),
+        other => .Ok(Component { content: other.clone() }),
+    }
+}
+
+/// EntitySelector.COMPILABLE_CODEC: a selector that must use the whole text.
+priv fn compile_selector(pattern: str) -> Result<Selector, Fail> {
+    let r = reader(pattern)
+    let sel = r.read_selector(true)?
+    if r.can_read() {
+        let parsed: str = pattern[0..r.cursor].clone()
+        let rest: str = pattern[r.cursor..].clone()
+        return .Err(fail_tr("command.trailing_data", [.Str("$parsed[$rest]")]))
+    }
+    .Ok(sel)
+}
+
+/// ScoreContents.resolve: the holder (a selector's single entity, else the name; `*` is the
+/// default entity), then its formatted score, or an empty text.
+priv fn resolve_score<H: Host>(h: H, mut st: State, src: Source, entity: Option<u64>, name: str, objective: str) -> Result<Component, Fail> {
+    let holder: str = match compile_selector(name) {
+        .Ok(sel) => {
+            let found = find_entities(h, mut st, sel, src)?
+            if found.len() > 1 { return .Err(fail_tr("argument.entity.toomany", [])) }
+            match found.get_view(0) {
+                .Some(e) => match h.entity(e) {
+                    .Some(info) => holder_name(info),
+                    .None => name.clone(),
+                },
+                .None => name.clone(),
+            }
+        },
+        .Err(_) => name.clone(),
+    }
+    let target: str = if holder == "*" {
+        match entity {
+            .Some(e) => match h.entity(e) {
+                .Some(info) => holder_name(info),
+                .None => holder,
+            },
+            .None => holder,
+        }
+    } else {
+        holder
+    }
+    .Ok(formatted_score(st, target, objective))
+}
+
+/// ReadOnlyScoreInfo.formatValue with the objective's format, or no style, as the default.
+pub fn formatted_score(st: State, holder: str, objective: str) -> Component {
+    let .Some(o) = st.objective(objective) else { return empty() }
+    let .Some(list) = st.scores.get_view(holder) else { return empty() }
+    for sc in list {
+        if sc.objective == objective {
+            let format: Option<nbt.Tag> = match sc.number_format {
+                .Some(f) => .Some(f.clone()),
+                .None => o.number_format.clone(),
+            }
+            return format_number(format, sc.value)
+        }
+    }
+    empty()
+}
+
+/// NumberFormat.format for the NBT form of a number format (blank, fixed, styled).
+pub fn format_number(format: Option<nbt.Tag>, value: i32) -> Component {
+    let plain = literal("$value")
+    let .Some(f) = format else { return plain }
+    let .Some(c) = f.as_compound() else { return plain }
+    match c.get_str("type") {
+        .Some("blank") => empty(),
+        .Some("fixed") => {
+            let .Some(v) = c.get("value") else { return empty() }
+            match component_from_tag(v.to_owned()) {
+                .Ok(t) => t,
+                .Err(_) => empty(),
+            }
+        },
+        .Some("styled") => {
+            let out = plain
+            out.style = match style_from(c.to_owned()) {
+                .Ok(st) => st,
+                .Err(_) => Style {},
+            }
+            out
+        },
+        _ => plain,
+    }
+}

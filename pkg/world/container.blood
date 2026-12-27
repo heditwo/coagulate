@@ -1,0 +1,214 @@
+// Paletted containers: 4096 entries (16 x 16 x 16) for block states and, since 26.4, for biomes.
+namespace world
+
+pub const SECTION_VOLUME: u64 = 4096
+
+/// Index of a block in its section: y, then z, then x.
+pub fn index_of(x: u32, y: u32, z: u32) -> u64 {
+    ((y.to_u64() & 15) << 8) | ((z.to_u64() & 15) << 4) | (x.to_u64() & 15)
+}
+
+/// How a kind of container picks its bits per entry: indirect palettes from `min_bits` to
+/// `max_bits`, global ids with `direct_bits` above that.
+@derive(Copy, Eq, Show)
+pub struct Format {
+    min_bits: u32
+    max_bits: u32
+    direct_bits: u32
+}
+
+pub fn Format.blocks() -> Format {
+    Format { min_bits: 4, max_bits: 8, direct_bits: vanilla.block.STATE_BITS }
+}
+
+priv fn ceil_log2(n: u64) -> u32 {
+    loop (b: u32 = 0) {
+        if (1u64 << b.to_u64()) >= n {
+            break b
+        }
+        continue(b + 1)
+    }
+}
+
+pub fn Format.biomes() -> Format {
+    let count = match vanilla.Registry.by_name("minecraft:worldgen/biome") {
+        .Some(r) => r.len().to_u64(),
+        .None => 64,
+    }
+    Format { min_bits: 1, max_bits: 8, direct_bits: ceil_log2(count) }
+}
+
+/// `bits == 0` means one value for all entries; a container without a palette and with bits
+/// holds global ids.
+pub struct Container {
+    bits: u32 = 0
+    palette: Vec<u32> = []
+    data: Vec<u64> = []
+    /// Set after an edit: the palette may hold values no entry uses any more.
+    stale: bool = false
+}
+
+pub fn Container.single(value: u32) -> Container {
+    Container { palette: [value] }
+}
+
+priv fn per_long(bits: u32) -> u64 {
+    64 / bits.to_u64()
+}
+
+pub fn longs_for(bits: u32) -> u64 {
+    if bits == 0 { 0 } else { (SECTION_VOLUME + per_long(bits) - 1) / per_long(bits) }
+}
+
+/// Whether the entries are global ids (no palette).
+pub fn Container.direct(c: Container) -> bool {
+    c.bits > 0 && c.palette.is_empty()
+}
+
+priv fn raw_get(c: Container, i: u64) -> u64 {
+    let per = per_long(c.bits)
+    let word = c.data[i / per]
+    let shift = (i % per) * c.bits.to_u64()
+    (word >> shift) & ((1u64 << c.bits.to_u64()) - 1)
+}
+
+priv fn raw_set(mut c: Container, i: u64, v: u64) {
+    let per = per_long(c.bits)
+    let shift = (i % per) * c.bits.to_u64()
+    let mask = ((1u64 << c.bits.to_u64()) - 1) << shift
+    let at = i / per
+    c.data[at] = (c.data[at] & ~mask) | (v << shift)
+}
+
+pub fn Container.get(c: Container, i: u64) -> u32 {
+    if c.bits == 0 {
+        return c.palette[0]
+    }
+    let v = raw_get(c, i)
+    if c.direct() { v.to_u32() } else { c.palette[v] }
+}
+
+/// Every entry, in index order.
+pub fn Container.values(c: Container) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(SECTION_VOLUME)
+    for i in 0..SECTION_VOLUME {
+        out.push(c.get(i))
+    }
+    out
+}
+
+/// The form vanilla picks for these 4096 values: single, indirect or direct.
+pub fn Container.from_values(values: [u32], f: Format) -> Container {
+    let palette: Vec<u32> = []
+    for v in values {
+        if !palette.contains(v) {
+            palette.push(v)
+        }
+    }
+    if palette.len() <= 1 {
+        return Container { palette: if palette.is_empty() { [0] } else { palette } }
+    }
+    let wanted = std.num.max(f.min_bits, ceil_log2(palette.len()))
+    let c = if wanted > f.max_bits {
+        Container { bits: f.direct_bits, data: Vec.filled(longs_for(f.direct_bits), 0u64) }
+    } else {
+        Container { bits: wanted, palette, data: Vec.filled(longs_for(wanted), 0u64) }
+    }
+    for i in 0..SECTION_VOLUME {
+        let v = values[i]
+        let raw: u64 = if c.direct() { v.to_u64() } else { (c.palette.find_index { p => p == v } ?? 0) }
+        raw_set(mut c, i, raw)
+    }
+    c
+}
+
+/// A section where each of the 16 levels has one value (bottom first), as a flat world has.
+/// Same result as from_values, without visiting 4096 entries.
+pub fn Container.layered(levels: [u32], f: Format) -> Container {
+    let palette: Vec<u32> = []
+    for v in levels {
+        if !palette.contains(v) {
+            palette.push(v)
+        }
+    }
+    if palette.len() == 1 {
+        return Container { palette }
+    }
+    let bits = std.num.max(f.min_bits, ceil_log2(palette.len()))
+    if bits != 4 {
+        let values: Vec<u32> = Vec.with_capacity(SECTION_VOLUME)
+        for y in 0..16 {
+            for _ in 0..256 {
+                values.push(levels[y])
+            }
+        }
+        return Container.from_values(values, f)
+    }
+    // 4 bits per entry: 16 entries per long, 16 longs per level.
+    let data: Vec<u64> = Vec.with_capacity(256)
+    for y in 0..16 {
+        let k = palette.find_index { p => p == levels[y] } ?? 0
+        let word = k * 0x1111111111111111
+        for _ in 0..16 {
+            data.push(word)
+        }
+    }
+    Container { bits: 4, palette, data }
+}
+
+/// Sets entry `i`. The container grows its bits per entry when the palette is full, as vanilla
+/// does; it never shrinks here (see `compact`).
+pub fn Container.set(mut c: Container, i: u64, value: u32, f: Format) {
+    if c.bits == 0 && c.palette[0] == value {
+        return
+    }
+    c.stale = true
+    if !c.direct() {
+        if c.palette.find_index({ p => p == value }) is .Some(k) {
+            if c.bits == 0 {
+                return
+            }
+            raw_set(mut c, i, k)
+            return
+        }
+        if c.bits > 0 && c.palette.len() < (1u64 << c.bits.to_u64()) {
+            c.palette.push(value)
+            raw_set(mut c, i, c.palette.len() - 1)
+            return
+        }
+        // The palette is full: re-encode with one more bit (or direct storage).
+        let values = c.values()
+        values[i] = value
+        let grown = std.num.max(f.min_bits, c.bits + 1)
+        let next = if grown > f.max_bits {
+            Container.from_values(values, f)
+        } else {
+            let palette = c.palette.clone()
+            palette.push(value)
+            let n = Container { bits: grown, palette, data: Vec.filled(longs_for(grown), 0u64) }
+            for k in 0..SECTION_VOLUME {
+                let v = values[k]
+                raw_set(mut n, k, n.palette.find_index { p => p == v } ?? 0)
+            }
+            n
+        }
+        c.bits = next.bits
+        c.palette = next.palette
+        c.data = next.data
+        return
+    }
+    raw_set(mut c, i, value.to_u64())
+}
+
+/// Re-encodes with only the values in use, so that bits per entry shrink after edits. Vanilla
+/// does this when it writes a container.
+pub fn Container.compact(mut c: Container, f: Format) {
+    if c.bits == 0 || !c.stale {
+        c.stale = false
+        return
+    }
+    let fresh = Container.from_values(c.values(), f)
+    c.bits = fresh.bits
+    c.palette = fresh.palette
+    c.data = fresh.data
+}

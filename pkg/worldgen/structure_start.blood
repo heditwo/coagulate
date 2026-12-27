@@ -1,0 +1,172 @@
+/// The STRUCTURE_STARTS step (`ChunkGenerator.createStructures`) and the STRUCTURE_REFERENCES step.
+namespace worldgen
+
+/// Everything the structure steps of one dimension need.
+pub struct StructureWorld {
+    pub seed: i64
+    pub gen: NoiseGenerator
+    pub src: BiomeSource
+    pub cs: ClimateSampler
+    pub biomes: BiomeRegistry
+    pub reg: StructureRegistry
+    pub state: StructureState
+    pub pools: PoolRegistry
+    pub templates: TemplateCache
+    /// The level height (`LevelHeightAccessor`): the dimension type, not the noise settings.
+    pub min_y: i32
+    pub height: i32
+}
+
+/// Builds the structure state of a dimension. `settings` is the noise settings id, `min_y` and
+/// `height` come from the dimension type.
+pub fn StructureWorld.new(pack: DataPack, settings: str, seed: i64, move src: BiomeSource, min_y: i32, height: i32) -> StructureWorld fails { DataError } {
+    let gen = NoiseGenerator.new(pack, settings, seed)?
+    let cs = ClimateSampler.from_settings(mut gen.rs, pack, settings)?
+    let biomes = BiomeRegistry.from_pack(pack)?
+    let reg = StructureRegistry.from_pack(pack, biomes)?
+    let state = StructureState.new(reg, seed, mut src, gen.rs.samplers, cs, biomes.names.len())
+    let pools = PoolRegistry.from_pack(pack)?
+    StructureWorld { seed, gen, src, cs, biomes, reg, state, pools, templates: TemplateCache.new(), min_y, height }
+}
+
+/// `VerticalAnchor.Context.from(generator, level)`.
+pub fn StructureWorld.anchors(w: StructureWorld) -> Anchors {
+    let min = std.num.max(w.min_y, w.gen.min_y)
+    let depth = std.num.min(w.height, w.gen.height)
+    Anchors { min_y: min, height: depth, sea_level: w.gen.sea_level }
+}
+
+priv fn StructureWorld.biome_allowed(w: StructureWorld, structure: u32, b: u32) -> bool {
+    let flags = w.reg.structures[structure.to_u64()].biomes
+    b.to_u64() < flags.len() && flags[b.to_u64()]
+}
+
+/// `GenerationContext.isValidBiome` at a block position.
+pub fn StructureWorld.is_valid_biome(mut w: StructureWorld, structure: u32, mut ctx: Ctx, p: Pos) -> bool {
+    let b = w.src.noise_biome(w.gen.rs.samplers, mut ctx, w.cs, p.x >> 2, p.y >> 2, p.z >> 2)
+    w.biome_allowed(structure, b)
+}
+
+/// `GenerationContext.couldStructureExistInColumn`.
+pub fn StructureWorld.could_exist_in_column(mut w: StructureWorld, structure: u32, mut ctx: Ctx, x: i32, z: i32, min_y: i32, max_y: i32) -> bool {
+    let qx = x >> 2
+    let qz = z >> 2
+    for qy in (min_y >> 2)..=(max_y >> 2) {
+        let b = w.src.noise_biome(w.gen.rs.samplers, mut ctx, w.cs, qx, qy, qz)
+        if w.biome_allowed(structure, b) { return true }
+    }
+    false
+}
+
+/// `couldValidBiomeExistOnTopOfChunkCenter`.
+pub fn StructureWorld.biome_on_chunk_center(mut w: StructureWorld, structure: u32, mut ctx: Ctx, chunk_x: i32, chunk_z: i32) -> bool {
+    let min = w.min_y - 1
+    let max = w.min_y + w.height - 1
+    w.could_exist_in_column(structure, mut ctx, chunk_x * 16 + 8, chunk_z * 16 + 8, min, max)
+}
+
+/// `Structure.generate`: the pieces of one structure in one chunk, or none.
+pub fn StructureWorld.generate_structure(mut w: StructureWorld, structure: u32, chunk_x: i32, chunk_z: i32, mut ctx: Ctx) -> Option<Vec<Piece>> {
+    let random = Random.worldgen(Random.legacy(0))
+    random.set_large_feature_seed(w.seed, chunk_x, chunk_z)
+    let kind = w.reg.structures[structure.to_u64()].kind.clone()
+    let pieces: Option<Vec<Piece>> = if kind == "minecraft:jigsaw" {
+        jigsaw_generate(mut w, structure, chunk_x, chunk_z, mut random, mut ctx)
+    } else {
+        generate_other(mut w, structure, kind, chunk_x, chunk_z, mut random, mut ctx)
+    }
+    let .Some(list) = pieces else { return .None }
+    if list.is_empty() { return .None }
+    .Some(list)
+}
+
+/// `StructureSet.tryGenerateStartInChunk`.
+pub fn StructureWorld.try_start(mut w: StructureWorld, set: u64, chunk_x: i32, chunk_z: i32, mut ctx: Ctx) -> Option<Start> {
+    let def = w.reg.sets[set].clone()
+    if def.structures.len() == 1 {
+        let .Some(pieces) = w.generate_structure(def.structures[0], chunk_x, chunk_z, mut ctx) else { return .None }
+        return .Some(Start { structure: def.structures[0], set, chunk_x, chunk_z, references: 0, pieces })
+    }
+    let options: Vec<u64> = []
+    for i in 0..def.structures.len() { options.push(i) }
+    let random = Random.worldgen(Random.legacy(0))
+    random.set_large_feature_seed(w.seed, chunk_x, chunk_z)
+    let total: i32 = 0
+    for k in options { total += def.weights[k] }
+    loop {
+        if options.is_empty() { break .None }
+        let choice = random.next_int_bound(total)
+        let index: u64 = 0
+        for k in options {
+            choice -= def.weights[k]
+            if choice < 0 { break }
+            index += 1
+        }
+        let selected = options[index]
+        let s = def.structures[selected]
+        if w.generate_structure(s, chunk_x, chunk_z, mut ctx) is .Some(pieces) {
+            break .Some(Start { structure: s, set, chunk_x, chunk_z, references: 0, pieces })
+        }
+        let _ = try options.remove(index)
+        total -= def.weights[selected]
+    }
+}
+
+/// `ChunkGenerator.createStructures` for one chunk: the starts, in structure set order.
+pub fn StructureWorld.chunk_starts(mut w: StructureWorld, chunk_x: i32, chunk_z: i32) -> Vec<Start> {
+    let out: Vec<Start> = []
+    let ctx = Ctx.cached()
+    for i in w.state.possible.clone() {
+        if !w.state.is_structure_chunk(w.reg, i, chunk_x, chunk_z) { continue }
+        if w.try_start(i, chunk_x, chunk_z, mut ctx) is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+/// `ChunkGenerator.createReferences`: the (structure, source chunk) pairs whose start box touches the chunk.
+/// `starts_at` gives the starts of a source chunk.
+pub fn references_of(reg: StructureRegistry, starts: Vec<Start>, chunk_x: i32, chunk_z: i32) -> Vec<(u32, i32, i32)> {
+    let out: Vec<(u32, i32, i32)> = []
+    for s in starts {
+        if (s.chunk_x - chunk_x).abs() > 8 || (s.chunk_z - chunk_z).abs() > 8 { continue }
+        if s.bbox(reg).intersects_xz(chunk_x * 16, chunk_z * 16, chunk_x * 16 + 15, chunk_z * 16 + 15) { out.push((s.structure, s.chunk_x, s.chunk_z)) }
+    }
+    out
+}
+
+/// `StructurePiece.createTag`.
+pub fn StructureWorld.piece_nbt(w: StructureWorld, p: Piece) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.put("id", nbt.Tag.string(p.kind))
+    c.put("BB", nbt_bbox(p.bb))
+    c.put("O", nbt_int_tag(dir_2d(p.orientation)))
+    c.put("GD", nbt_int_tag(p.gen_depth))
+    if p.kind == "minecraft:jigsaw" {
+        c.put("PosX", nbt_int_tag(p.pos.x))
+        c.put("PosY", nbt_int_tag(p.pos.y))
+        c.put("PosZ", nbt_int_tag(p.pos.z))
+        c.put("ground_level_delta", nbt_int_tag(p.ground_level_delta))
+        c.put("pool_element", json_to_nbt(w.pools.pools[p.pool.to_u64()].element_json[p.element.to_u64()]))
+        c.put("rotation", nbt.Tag.string(rotation_legacy_name(p.rotation)))
+        let js: Vec<nbt.Tag> = []
+        for j in p.junctions {
+            let jc = nbt.Compound.new()
+            jc.put("source_x", nbt_int_tag(j.x))
+            jc.put("source_ground_y", nbt_int_tag(j.ground_y))
+            jc.put("source_z", nbt_int_tag(j.z))
+            jc.put("delta_y", nbt_int_tag(j.delta_y))
+            jc.put("dest_proj", nbt.Tag.string(if j.rigid { "rigid" } else { "terrain_matching" }))
+            js.push(nbt.Tag.compound(move jc))
+        }
+        c.put("junctions", if js.is_empty() { nbt.Tag.empty_list(.End) } else { nbt.Tag.list(move js) })
+        if p.ignore_waterlogging { c.put("liquid_settings", nbt.Tag.string("ignore_waterlogging")) }
+        return c
+    }
+    pieces_extra_nbt(p, mut c)
+    c
+}
+
+/// The structures that are not jigsaw structures.
+priv fn generate_other(mut w: StructureWorld, structure: u32, kind: str, chunk_x: i32, chunk_z: i32, mut random: Random, mut ctx: Ctx) -> Option<Vec<Piece>> {
+    generate_scattered(mut w, structure, kind, chunk_x, chunk_z, mut random, mut ctx)
+}

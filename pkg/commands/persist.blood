@@ -1,0 +1,452 @@
+// Saving and loading of the state that commands own, as vanilla's saved data files:
+// data/minecraft/scoreboard.dat, data/<namespace>/command_storage.dat and
+// data/minecraft/scheduled_events.dat. Each function gives or takes the content of the root's
+// `data` compound; anvil.SavedData adds the root with DataVersion, as for the boss bars.
+// Keys are in Java HashMap order at every level, because vanilla's CompoundTag is a HashMap and
+// NbtIo writes its entries in that order.
+namespace commands
+
+priv const VISIBILITIES: [str; 4] = ["always", "never", "hideForOtherTeams", "hideForOwnTeam"]
+priv const COLLISION_RULES: [str; 4] = ["always", "never", "pushOtherTeams", "pushOwnTeam"]
+
+priv fn one_of(names: [str], v: str) -> bool {
+    for n in names {
+        if n == v { return true }
+    }
+    false
+}
+
+// ---- Java number conversions of NbtOps (NumericTag.longValue, intValue, byteValue) ----
+
+priv fn floor_long(x: f64) -> i64 {
+    if x != x { return 0 }
+    if x >= 9223372036854775807.0 { return std.i64.MAX }
+    if x <= -9223372036854775808.0 { return std.i64.MIN }
+    x.floor().to_i64()
+}
+
+priv fn floor_int(x: f64) -> i32 {
+    if x != x { return 0 }
+    if x >= 2147483647.0 { return std.i32.MAX }
+    if x <= -2147483648.0 { return std.i32.MIN }
+    x.floor().to_i32()
+}
+
+priv fn low_int(v: i64) -> i32 {
+    let u = bits(v) & 0xFFFFFFFF
+    if u >= 0x80000000 { (u.to_i64() - 0x100000000).to_i32() } else { u.to_i32() }
+}
+
+/// Codec.LONG: the value of any numeric tag.
+priv fn tag_long(t: nbt.Tag) -> Option<i64> {
+    match t {
+        .Byte { value } => .Some(value.to_i64()),
+        .Short { value } => .Some(value.to_i64()),
+        .Int { value } => .Some(value.to_i64()),
+        .Long { value } => .Some(value),
+        .Float { value } => .Some(floor_long(value.to_f64())),
+        .Double { value } => .Some(floor_long(value)),
+        _ => .None,
+    }
+}
+
+/// Codec.INT: intValue, which wraps a long and floors a float.
+priv fn tag_int(t: nbt.Tag) -> Option<i32> {
+    match t {
+        .Float { value } => .Some(floor_int(value.to_f64())),
+        .Double { value } => .Some(floor_int(value)),
+        _ => match tag_long(t) {
+            .Some(v) => .Some(low_int(v)),
+            .None => .None,
+        },
+    }
+}
+
+/// Codec.BOOL: byteValue != 0.
+priv fn tag_bool(t: nbt.Tag) -> Option<bool> {
+    match tag_int(t) {
+        .Some(v) => .Some((bits(v.to_i64()) & 0xFF) != 0),
+        .None => .None,
+    }
+}
+
+/// An optional field: the default when it is absent, `.None` when it has the wrong type.
+priv fn opt_int(c: nbt.Compound, key: str, default: i32) -> Option<i32> {
+    match c.get(key) {
+        .Some(t) => tag_int(t),
+        .None => .Some(default),
+    }
+}
+
+priv fn opt_bool(c: nbt.Compound, key: str, default: bool) -> Option<bool> {
+    match c.get(key) {
+        .Some(t) => tag_bool(t),
+        .None => .Some(default),
+    }
+}
+
+/// An optional string field limited to `names`.
+priv fn opt_name(c: nbt.Compound, key: str, names: [str], default: str) -> Option<str> {
+    let .Some(t) = c.get(key) else { return .Some(default.clone()) }
+    let .Some(v) = t.as_str() else { return .None }
+    if one_of(names, v) { .Some(v.to_owned()) } else { .None }
+}
+
+/// An optional component field: `.Some(.None)` when it is absent, `.None` when it does not decode.
+priv fn opt_component(c: nbt.Compound, key: str) -> Option<Option<Component>> {
+    let .Some(t) = c.get(key) else { return .Some(.None) }
+    match component_from_tag(t.to_owned()) {
+        .Ok(v) => .Some(.Some(v)),
+        .Err(_) => .None,
+    }
+}
+
+// ---- Number formats ----
+
+/// NumberFormatTypes.CODEC: the in-memory format keeps the type without its namespace.
+priv fn saved_number_format(f: nbt.Tag) -> nbt.Tag {
+    let .Some(c) = f.as_compound() else { return f.clone() }
+    let out = nbt.Compound.new()
+    if c.get_str("type") is .Some(kind) {
+        if kind.contains(":") { out.put_string("type", kind) } else { out.put_string("type", "minecraft:$kind") }
+    }
+    for e in c.entries() {
+        if e.key != "type" { out.put(e.key, e.value.clone()) }
+    }
+    nbt.Tag.compound(move out)
+}
+
+priv fn loaded_number_format(t: nbt.Tag) -> Option<nbt.Tag> {
+    let .Some(c) = t.as_compound() else { return .None }
+    let .Some(raw) = c.get_str("type") else { return .None }
+    let .Some(id) = parse_identifier(raw) else { return .None }
+    let kind: str = match id {
+        "minecraft:blank" => "blank",
+        "minecraft:fixed" => "fixed",
+        "minecraft:styled" => "styled",
+        _ => return .None,
+    }
+    let out = nbt.Compound.new()
+    out.put_string("type", kind)
+    if kind == "fixed" {
+        let .Some(value) = c.get("value") else { return .None }
+        if component_from_tag(value.to_owned()).is_err() { return .None }
+    }
+    for e in c.entries() {
+        if e.key != "type" { out.put(e.key, e.value.clone()) }
+    }
+    .Some(nbt.Tag.compound(move out))
+}
+
+priv fn opt_number_format(c: nbt.Compound, key: str) -> Option<Option<nbt.Tag>> {
+    let .Some(t) = c.get(key) else { return .Some(.None) }
+    match loaded_number_format(t.to_owned()) {
+        .Some(f) => .Some(.Some(f)),
+        .None => .None,
+    }
+}
+
+// ---- Scoreboard (ScoreboardSaveData.Packed) ----
+
+/// Objective.Packed. Fields with the default value are left out, as optionalFieldOf does.
+priv fn objective_to_nbt(o: Objective) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.put_string("Name", o.name)
+    if o.criteria != "dummy" { c.put_string("CriteriaName", o.criteria) }
+    c.put("DisplayName", o.display.to_tag())
+    if o.render != "integer" { c.put_string("RenderType", o.render) }
+    if o.auto_update { c.put_bool("display_auto_update", true) }
+    if o.number_format is .Some(f) { c.put("format", saved_number_format(f)) }
+    c
+}
+
+/// Scoreboard.PackedScore.
+priv fn score_to_nbt(holder: str, sc: Score) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.put_string("Name", holder)
+    c.put_string("Objective", sc.objective)
+    if sc.value != 0 { c.put_int("Score", sc.value) }
+    if sc.locked { c.put_bool("Locked", true) }
+    if sc.display is .Some(d) { c.put("display", d.to_tag()) }
+    if sc.number_format is .Some(f) { c.put("format", saved_number_format(f)) }
+    c
+}
+
+/// PlayerTeam.Packed. The members are a HashSet in vanilla, so they are written in its order.
+priv fn team_to_nbt(t: Team) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.put_string("Name", t.name)
+    c.put("DisplayName", t.display.to_tag())
+    if t.color is .Some(color) { c.put_string("TeamColor", color) }
+    if !t.friendly_fire { c.put_bool("AllowFriendlyFire", false) }
+    if !t.see_friendly_invisibles { c.put_bool("SeeFriendlyInvisibles", false) }
+    if t.prefix != empty() { c.put("MemberNamePrefix", t.prefix.to_tag()) }
+    if t.suffix != empty() { c.put("MemberNameSuffix", t.suffix.to_tag()) }
+    if t.nametag_visibility != "always" { c.put_string("NameTagVisibility", t.nametag_visibility) }
+    if t.death_message_visibility != "always" { c.put_string("DeathMessageVisibility", t.death_message_visibility) }
+    if t.collision_rule != "always" { c.put_string("CollisionRule", t.collision_rule) }
+    if !t.members.is_empty() {
+        let items: Vec<nbt.Tag> = []
+        for m in java_hash_order(t.members) { items.push(nbt.Tag.string(m)) }
+        c.put("Players", nbt.Tag.list(move items))
+    }
+    c
+}
+
+/// The keys in the order of a fastutil map's stream: its spliterator walks the table from the
+/// start, while its iterator (FastOrder.keys) walks it from the end.
+priv fn stream_order(m: FastOrder) -> Vec<str> {
+    let keys = m.keys()
+    let out: Vec<str> = []
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        out.push(keys[i].clone())
+    }
+    out
+}
+
+/// The content of data/minecraft/scoreboard.dat (ServerScoreboard.store): objectives, scores
+/// and teams in the iteration order of vanilla's hash maps, and the display slots.
+pub fn State.scoreboard_to_nbt(st: State) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    let objectives: Vec<nbt.Tag> = []
+    for name in stream_order(st.objective_order) {
+        if st.objective(name) is .Some(o) { objectives.push(nbt.Tag.compound(objective_to_nbt(o))) }
+    }
+    if !objectives.is_empty() { out.put("Objectives", nbt.Tag.list(move objectives)) }
+    let scores: Vec<nbt.Tag> = []
+    for holder in stream_order(st.holders) {
+        let .Some(list) = st.scores.get_view(holder) else { continue }
+        for sc in list {
+            if st.objective(sc.objective).is_some() { scores.push(nbt.Tag.compound(score_to_nbt(holder, sc))) }
+        }
+    }
+    if !scores.is_empty() { out.put("PlayerScores", nbt.Tag.list(move scores)) }
+    let slots = nbt.Compound.new()
+    for slot in DISPLAY_SLOTS {
+        if st.display.get_view(slot) is .Some(name) {
+            if st.objective(name).is_some() { slots.put_string(slot, name) }
+        }
+    }
+    if !slots.is_empty() { out.put("DisplaySlots", nbt.Tag.compound(move slots)) }
+    let teams: Vec<nbt.Tag> = []
+    for name in stream_order(st.team_order) {
+        if st.team(name) is .Some(t) { teams.push(nbt.Tag.compound(team_to_nbt(t))) }
+    }
+    if !teams.is_empty() { out.put("Teams", nbt.Tag.list(move teams)) }
+    component.java_order(out)
+}
+
+priv fn objective_from_nbt(c: nbt.Compound) -> Option<Objective> {
+    let .Some(name) = c.get_str("Name") else { return .None }
+    let criteria: str = match c.get("CriteriaName") {
+        .Some(t) => {
+            let .Some(v) = t.as_str() else { return .None }
+            if !criterion_exists(v) { return .None }
+            v.to_owned()
+        },
+        .None => "dummy",
+    }
+    let .Some(display_tag) = c.get("DisplayName") else { return .None }
+    let .Ok(display) = component_from_tag(display_tag.to_owned()) else { return .None }
+    let render = opt_name(c, "RenderType", ["integer", "hearts"], "integer")?
+    let auto_update = opt_bool(c, "display_auto_update", false)?
+    let number_format = opt_number_format(c, "format")?
+    .Some(Objective { name: name.to_owned(), criteria, display, render, auto_update, number_format })
+}
+
+priv fn score_from_nbt(c: nbt.Compound) -> Option<(str, Score)> {
+    let .Some(holder) = c.get_str("Name") else { return .None }
+    let .Some(objective) = c.get_str("Objective") else { return .None }
+    let value = opt_int(c, "Score", 0)?
+    let locked = opt_bool(c, "Locked", false)?
+    let display = opt_component(c, "display")?
+    let number_format = opt_number_format(c, "format")?
+    .Some((holder.to_owned(), Score { objective: objective.to_owned(), value, locked, display, number_format }))
+}
+
+priv fn team_from_nbt(c: nbt.Compound) -> Option<Team> {
+    let .Some(name_view) = c.get_str("Name") else { return .None }
+    let name: str = name_view.to_owned()
+    let display = opt_component(c, "DisplayName")? ?? literal(name)
+    let color: Option<str> = match c.get("TeamColor") {
+        .Some(t) => {
+            let .Some(v) = t.as_str() else { return .None }
+            if !one_of(TEAM_COLOR_NAMES, v) { return .None }
+            .Some(v.to_owned())
+        },
+        .None => .None,
+    }
+    let friendly_fire = opt_bool(c, "AllowFriendlyFire", true)?
+    let see_friendly_invisibles = opt_bool(c, "SeeFriendlyInvisibles", true)?
+    let prefix = opt_component(c, "MemberNamePrefix")? ?? empty()
+    let suffix = opt_component(c, "MemberNameSuffix")? ?? empty()
+    let nametag_visibility = opt_name(c, "NameTagVisibility", VISIBILITIES, "always")?
+    let death_message_visibility = opt_name(c, "DeathMessageVisibility", VISIBILITIES, "always")?
+    let collision_rule = opt_name(c, "CollisionRule", COLLISION_RULES, "always")?
+    let members: Vec<str> = []
+    if c.get("Players") is .Some(t) {
+        let .Some(list) = t.as_list() else { return .None }
+        for p in list {
+            let .Some(s) = p.as_str() else { return .None }
+            members.push(s.to_owned())
+        }
+    }
+    .Some(Team {
+        name, display, color, prefix, suffix, friendly_fire, see_friendly_invisibles,
+        nametag_visibility, death_message_visibility, collision_rule, members,
+    })
+}
+
+/// Loads the content of data/minecraft/scoreboard.dat (ServerScoreboard.load) in place of the
+/// current scoreboard. As in vanilla, the hash maps get the entries in file order, entries that
+/// do not decode are skipped, and a score of an unknown objective is ignored.
+pub fn State.load_scoreboard(mut st: State, data: nbt.Compound) {
+    st.objectives = []
+    st.objective_order = FastOrder.new(16, 0.5)
+    st.holders = FastOrder.new(16, 0.5)
+    st.scores = Map.new()
+    st.display = Map.new()
+    st.teams = []
+    st.team_order = FastOrder.new(16, 0.75)
+    if data.get_list("Objectives") is .Some(list) {
+        for t in list {
+            let .Some(c) = t.as_compound() else { continue }
+            let .Some(o) = objective_from_nbt(c) else { continue }
+            if st.objective(o.name).is_some() { continue }
+            st.objective_order.insert(o.name)
+            st.objectives.push(o)
+        }
+    }
+    if data.get_list("PlayerScores") is .Some(list) {
+        for t in list {
+            let .Some(c) = t.as_compound() else { continue }
+            let .Some((holder, score)) = score_from_nbt(c) else { continue }
+            if st.objective(score.objective).is_none() { continue }
+            let (i, _) = st.score_entry(holder, score.objective)
+            st.put_score(holder, i, score)
+        }
+    }
+    if data.get_compound("DisplaySlots") is .Some(slots) {
+        for slot in DISPLAY_SLOTS {
+            let .Some(name) = slots.get_str(slot) else { continue }
+            if st.objective(name).is_some() { st.display.insert(slot.clone(), name.to_owned()) }
+        }
+    }
+    if data.get_list("Teams") is .Some(list) {
+        for t in list {
+            let .Some(c) = t.as_compound() else { continue }
+            let .Some(team) = team_from_nbt(c) else { continue }
+            if st.team(team.name).is_some() { continue }
+            let members = std.mem.take(mut team.members)
+            st.team_order.insert(team.name)
+            st.teams.push(team)
+            let index = st.teams.len() - 1
+            for m in members {
+                for i in 0..st.teams.len() {
+                    st.teams[i].members.retain { x => x != m }
+                }
+                st.teams[index].members.push(m.clone())
+            }
+        }
+    }
+}
+
+// ---- Command storage (CommandStorage.Container) ----
+
+/// The command storage files: for each namespace, the namespace (the file is
+/// data/<namespace>/command_storage.dat) and the file's `data` content. Empty storages are left
+/// out of `contents`, as Container.put removes them, but their namespace still gets a file.
+pub fn State.storage_files(st: State) -> Vec<(str, nbt.Compound)> {
+    let namespaces: Vec<str> = []
+    let contents: Vec<nbt.Compound> = []
+    for id in st.storage.keys_view() {
+        let colon = id.find(":") ?? continue
+        let ns: str = id[0..colon].clone()
+        let path: str = id[colon + 1..].clone()
+        let i = match (namespaces.find_index { n => n == ns }) {
+            .Some(i) => i,
+            .None => {
+                namespaces.push(ns.clone())
+                contents.push(nbt.Compound.new())
+                namespaces.len() - 1
+            },
+        }
+        let .Some(value) = st.storage.get_view(id) else { continue }
+        if !value.is_empty() { contents[i].put(path, nbt.Tag.compound(value.to_owned())) }
+    }
+    let out: Vec<(str, nbt.Compound)> = []
+    for i in 0..namespaces.len() {
+        let data = nbt.Compound.new()
+        data.put("contents", nbt.Tag.compound(contents[i].clone()))
+        out.push((namespaces[i].clone(), component.java_order(data)))
+    }
+    out
+}
+
+/// Loads the `data` content of data/<namespace>/command_storage.dat. Entries with an invalid
+/// path or a value that is not a compound are skipped.
+pub fn State.load_storage(mut st: State, ns: str, data: nbt.Compound) {
+    let .Some(contents) = data.get_compound("contents") else { return }
+    for e in contents.entries() {
+        let .Some(value) = e.value.as_compound() else { continue }
+        let id = "$ns:${e.key}"
+        if parse_identifier(id) != .Some(id.clone()) { continue }
+        st.storage.insert(id, value.to_owned())
+    }
+}
+
+// ---- Scheduled functions (TimerQueue) ----
+
+priv fn cmp_timer(a: TimerEvent, b: TimerEvent) -> Ordering {
+    if a.trigger != b.trigger { return if a.trigger < b.trigger { .Less } else { .Greater } }
+    if a.seq < b.seq { .Less } else if a.seq > b.seq { .Greater } else { .Equal }
+}
+
+/// The content of data/minecraft/scheduled_events.dat (TimerQueue.pack): the events in trigger
+/// then schedule order.
+pub fn State.timers_to_nbt(st: State) -> nbt.Compound {
+    let events = st.timers.events.clone()
+    events.sort_by { a, b => cmp_timer(a, b) }
+    let items: Vec<nbt.Tag> = []
+    for ev in events {
+        let callback = nbt.Compound.new()
+        callback.put_string("type", if ev.tag { "minecraft:function_tag" } else { "minecraft:function" })
+        callback.put_string("id", ev.name)
+        let c = nbt.Compound.new()
+        c.put_long("trigger_time", ev.trigger)
+        c.put_string("id", ev.id)
+        c.put("callback", nbt.Tag.compound(move callback))
+        items.push(nbt.Tag.compound(move c))
+    }
+    let data = nbt.Compound.new()
+    data.put("events", nbt.Tag.list(move items))
+    component.java_order(data)
+}
+
+priv fn timer_from_nbt(c: nbt.Compound) -> Option<TimerEvent> {
+    let trigger = tag_long(c.get("trigger_time")?.to_owned())?
+    let id = c.get_str("id")?
+    let callback = c.get_compound("callback")?
+    let kind = parse_identifier(callback.get_str("type")?)?
+    let tag = match kind {
+        "minecraft:function" => false,
+        "minecraft:function_tag" => true,
+        _ => return .None,
+    }
+    let name = parse_identifier(callback.get_str("id")?)?
+    .Some(TimerEvent { trigger, seq: 0, id: id.to_owned(), tag, name })
+}
+
+/// Loads the content of data/minecraft/scheduled_events.dat in place of the current queue. The
+/// events are scheduled again in file order, as the TimerQueue constructor does.
+pub fn State.load_timers(mut st: State, data: nbt.Compound) {
+    st.timers = Timers {}
+    let .Some(list) = data.get_list("events") else { return }
+    for t in list {
+        let .Some(c) = t.as_compound() else { continue }
+        let .Some(ev) = timer_from_nbt(c) else { continue }
+        st.timers.schedule(ev.id, ev.trigger, ev.tag, ev.name)
+    }
+}

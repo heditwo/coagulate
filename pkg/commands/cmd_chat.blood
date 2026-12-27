@@ -1,0 +1,241 @@
+// /say, /me, /msg (tell, w), /teammsg (tm) and /tellraw. Chat that vanilla can sign goes to the
+// host as a ChatMessage (Host.send_chat); the host signs it or sends it as disguised chat.
+namespace commands
+
+/// One chat message of a command with its bound chat type (PlayerChatMessage and
+/// ChatType.Bound).
+pub struct ChatMessage {
+    /// The chat type id, such as minecraft:say_command.
+    pub chat_type: str
+    /// ChatType.Bound.name: the display name of the command source.
+    pub sender_name: Component
+    /// ChatType.Bound.targetName: the receiver (msg) or the team (teammsg).
+    pub target_name: Option<Component> = .None
+    /// The text that the player typed for the argument (the signed body).
+    pub text: str
+    /// The content with resolved selectors (the unsigned and decorated content).
+    pub content: Component
+    /// The player of the source (CommandSourceStack.getPlayer). Only this player can have
+    /// signed the argument.
+    pub sender: Option<u64> = .None
+    /// The name of the signed command argument: message or action.
+    pub argument: str
+}
+
+/// ChatType.Bound.decorate with vanilla's default chat types: the chat text that a disguised
+/// chat shows and that the log and non-player sources get.
+pub fn ChatMessage.decorated(m: ChatMessage) -> Component {
+    let sender = Arg.Text(m.sender_name.clone())
+    let target = Arg.Text(m.target_name.clone() ?? empty())
+    let content = Arg.Text(m.content.clone())
+    match m.chat_type {
+        "minecraft:say_command" => translatable("chat.type.announcement", [sender, content]),
+        "minecraft:emote_command" => translatable("chat.type.emote", [sender, content]),
+        "minecraft:msg_command_incoming" => gray_italic(translatable("commands.message.display.incoming", [sender, content])),
+        "minecraft:msg_command_outgoing" => gray_italic(translatable("commands.message.display.outgoing", [target, content])),
+        "minecraft:team_msg_command_incoming" => translatable("chat.type.team.text", [target, sender, content]),
+        "minecraft:team_msg_command_outgoing" => translatable("chat.type.team.sent", [target, sender, content]),
+        _ => translatable("chat.type.text", [sender, content]),
+    }
+}
+
+priv fn gray_italic(move c: Component) -> Component {
+    let out = c
+    out.style.color = .Some("gray")
+    out.style.italic = .Some(true)
+    out
+}
+
+/// CommandSourceStack.getPlayer: the source entity when it is a player.
+pub fn source_player<H: Host>(h: H, src: Source) -> Option<u64> {
+    let .Some(e) = src.entity else { return .None }
+    let .Some(info) = h.entity(e) else { return .None }
+    if info.player { .Some(e) } else { .None }
+}
+
+/// CommandSourceStack.getDisplayName, with the team format of the source entity.
+pub fn source_display<H: Host>(h: H, st: State, src: Source) -> Component {
+    match src.entity {
+        .Some(e) => match h.entity(e) {
+            .Some(info) => st.entity_display(info),
+            .None => src.display.clone(),
+        },
+        .None => src.display.clone(),
+    }
+}
+
+/// CommandSourceStack.shouldFilterMessageTo.
+priv fn should_filter<H: Host>(h: H, sender: Option<u64>, receiver: u64) -> bool {
+    if sender == .Some(receiver) { return false }
+    let sender_filters = match sender {
+        .Some(p) => h.text_filtering(p),
+        .None => false,
+    }
+    sender_filters || h.text_filtering(receiver)
+}
+
+/// MessageArgument.Message.toComponent: the text with each selector replaced by the names of
+/// the entities that it finds, when the source may use selectors.
+pub fn resolve_message<H: Host>(h: H, mut st: State, src: Source, m: MessageArg) -> Result<Component, Fail> {
+    if m.parts.is_empty() || !src.env().allows_selectors() { return .Ok(literal(m.text)) }
+    let first = m.parts[0].start
+    let out = literal(m.text[0..first].clone())
+    let read_to = first
+    for part in m.parts {
+        let found = find_entities(h, mut st, part.selector, src)?
+        let names: Vec<Component> = []
+        for e in found {
+            names.push(display_of(h, st, e))
+        }
+        if read_to < part.start {
+            out.append(literal(m.text[read_to..part.start].clone()))
+        }
+        out.append(format_list(names))
+        read_to = part.end
+    }
+    if read_to < m.text.len() {
+        out.append(literal(m.text[read_to..].clone()))
+    }
+    .Ok(out)
+}
+
+priv fn message_arg(ctx: Context, name: str) -> MessageArg {
+    if ctx.arg(name) is .Some(v) {
+        if v is .Message(m) { return m.clone() }
+    }
+    MessageArg { text: "", parts: [] }
+}
+
+/// The chat message of a message argument (MessageArgument.resolveChatMessage).
+priv fn chat_message<H: Host>(h: H, mut st: State, src: Source, ctx: Context, argument: str, chat_type: str) -> Result<ChatMessage, Fail> {
+    let m = message_arg(ctx, argument)
+    let content = resolve_message(h, mut st, src, m)?
+    .Ok(ChatMessage {
+        chat_type: chat_type.clone(),
+        sender_name: source_display(h, st, src),
+        text: m.text.clone(),
+        content,
+        sender: source_player(h, src),
+        argument: argument.clone(),
+    })
+}
+
+/// PlayerList.broadcastChatMessage: the log line, then every player.
+pub fn broadcast_chat<H: Host>(mut h: H, msg: ChatMessage) {
+    h.log_chat(msg)
+    let fully_filtered = false
+    for p in h.players() {
+        let filtered = should_filter(h, msg.sender, p)
+        let full = h.send_chat(p, msg, filtered)
+        if filtered && full { fully_filtered = true }
+    }
+    if fully_filtered {
+        if msg.sender is .Some(sp) { h.deliver(.Player(sp), tr("chat.filtered_full")) }
+    }
+}
+
+/// CommandSourceStack.sendChatMessage: a player source gets the chat, another source gets the
+/// decorated text as a system message.
+priv fn source_chat<H: Host>(mut h: H, src: Source, msg: ChatMessage) {
+    if src.silent { return }
+    match source_player(h, src) {
+        .Some(p) => {
+            let _ = h.send_chat(p, msg, false)
+        },
+        .None => h.deliver(src.origin, msg.decorated()),
+    }
+}
+
+pub fn cmd_chat<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> Result<i32, Fail> {
+    match ctx.word(0) {
+        "say" => {
+            let msg = chat_message(h, mut st, src, ctx, "message", "minecraft:say_command")?
+            broadcast_chat(mut h, msg)
+            .Ok(1)
+        },
+        "me" => {
+            let msg = chat_message(h, mut st, src, ctx, "action", "minecraft:emote_command")?
+            broadcast_chat(mut h, msg)
+            .Ok(1)
+        },
+        "msg" | "tell" | "w" => cmd_msg(mut h, mut st, ctx, src),
+        "teammsg" | "tm" => cmd_teammsg(mut h, mut st, ctx, src),
+        _ => cmd_tellraw(mut h, mut st, ctx, src),
+    }
+}
+
+priv fn cmd_msg<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> Result<i32, Fail> {
+    let players = arg_players(h, mut st, ctx, src, "targets")?
+    let incoming = chat_message(h, mut st, src, ctx, "message", "minecraft:msg_command_incoming")?
+    let fully_filtered = false
+    for p in players {
+        let outgoing = incoming.clone()
+        outgoing.chat_type = "minecraft:msg_command_outgoing"
+        outgoing.target_name = .Some(display_of(h, st, p))
+        source_chat(mut h, src, outgoing)
+        let filtered = should_filter(h, incoming.sender, p)
+        let full = h.send_chat(p, incoming, filtered)
+        if filtered && full { fully_filtered = true }
+    }
+    if fully_filtered {
+        src.send_system(mut h, tr("chat.filtered_full"))
+    }
+    .Ok(players.len().to_i32())
+}
+
+priv fn cmd_teammsg<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> Result<i32, Fail> {
+    let entity = src.entity_or_fail()?
+    let holder = match h.entity(entity) {
+        .Some(info) => holder_name(info),
+        .None => "",
+    }
+    let .Some(team) = st.team_of(holder) else { return .Err(fail_tr("commands.teammsg.failed.noteam", [])) }
+    let team_name = team.name.clone()
+    let shown = team.formatted()
+    let receivers: Vec<u64> = []
+    for p in h.players() {
+        let same = p == entity || match h.entity(p) {
+            .Some(info) => match st.team_of(holder_name(info)) {
+                .Some(t) => t.name == team_name,
+                .None => false,
+            },
+            .None => false,
+        }
+        if same { receivers.push(p) }
+    }
+    if receivers.is_empty() { return .Ok(0) }
+    let hover = nbt.Compound.new()
+    hover.put_string("action", "show_text")
+    hover.put("value", tr("chat.type.team.hover").to_tag())
+    let click = nbt.Compound.new()
+    click.put_string("action", "suggest_command")
+    click.put_string("command", "/teammsg ")
+    shown.style.hover_event = .Some(nbt.Tag.compound(move hover))
+    shown.style.click_event = .Some(nbt.Tag.compound(move click))
+    let incoming = chat_message(h, mut st, src, ctx, "message", "minecraft:team_msg_command_incoming")?
+    incoming.target_name = .Some(shown)
+    let outgoing = incoming.clone()
+    outgoing.chat_type = "minecraft:team_msg_command_outgoing"
+    let fully_filtered = false
+    for p in receivers {
+        let filtered = should_filter(h, incoming.sender, p)
+        let full = if p == entity { h.send_chat(p, outgoing, filtered) } else { h.send_chat(p, incoming, filtered) }
+        if filtered && full { fully_filtered = true }
+    }
+    if fully_filtered {
+        src.send_system(mut h, tr("chat.filtered_full"))
+    }
+    .Ok(receivers.len().to_i32())
+}
+
+priv fn cmd_tellraw<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> Result<i32, Fail> {
+    let players = arg_players(h, mut st, ctx, src, "targets")?
+    let raw = component_arg(ctx, "message")
+    let count: i32 = 0
+    for p in players {
+        let c = resolve_component(h, mut st, src, .Some(p), raw)?
+        h.deliver(.Player(p), c)
+        count += 1
+    }
+    .Ok(count)
+}

@@ -1,0 +1,418 @@
+/// `StructureTemplate.placeInWorld` and `processBlockInfos`, on the region of a decoration step.
+namespace worldgen
+
+/// `StructurePlaceSettings`.
+pub struct PlaceSettings {
+    pub rotation: i32
+    pub mirror: i32
+    pub pivot: Pos
+    pub bb: Option<BBox>
+    pub ignore_entities: bool
+    pub known_shape: bool
+    pub finalize_entities: bool
+    pub waterlogging: bool
+    pub processors: Vec<Processor>
+    /// `setRandom(random)`: processors draw from the random that placement gets, not from
+    /// a random seeded by the block position.
+    pub shared_random: bool
+}
+
+pub fn PlaceSettings.new() -> PlaceSettings {
+    PlaceSettings {
+        rotation: ROT_NONE, mirror: MIRROR_NONE, pivot: Pos.of(0, 0, 0), bb: .None, ignore_entities: false, known_shape: false,
+        finalize_entities: false, waterlogging: true, processors: [], shared_random: false,
+    }
+}
+
+/// `StructurePlaceSettings.getRandom(pos)` without a set random.
+priv fn position_random(p: Pos) -> Random { Random.legacy(position_seed(p.x, p.y, p.z)) }
+
+/// `StructureTemplate.StructureBlockInfo`.
+pub struct BlockInfo {
+    pub pos: Pos
+    pub state: u32
+    pub nbt: Option<nbt.Compound>
+}
+
+/// What placement makes besides blocks: block entity data (the template NBT with the loot
+/// seed, still to be loaded into a block entity), entities (template NBT with the new position)
+/// and the scheduled fluid ticks of waterlogged blocks.
+pub struct StructureOutput {
+    pub block_entities: Vec<(Pos, nbt.Compound)>
+    pub entities: Vec<nbt.Compound>
+    pub fluid_ticks: Vec<Pos>
+}
+
+pub fn StructureOutput.new() -> StructureOutput { StructureOutput { block_entities: [], entities: [], fluid_ticks: [] } }
+
+priv fn block_named_any(state: u32, names: Vec<str>) -> bool {
+    let .Some(b) = vanilla.block.block_of(state) else { return false }
+    names.contains(vanilla.block.name(b) ?? "")
+}
+
+priv fn block_id_in(state: u32, blocks: Vec<u32>) -> bool {
+    let .Some(b) = vanilla.block.block_of(state) else { return false }
+    blocks.contains(b)
+}
+
+/// `Block.isShapeFullBlock(state.getShape(...))` with the outline shape.
+priv fn outline_is_full(state: u32) -> bool {
+    let .Some(s) = vanilla.block.outline_shape(state) else { return false }
+    let boxes = vanilla.block.shape_boxes(s)
+    if boxes.len() != 1 { return false }
+    let b = boxes[0]
+    b.min_x == 0.0 && b.min_y == 0.0 && b.min_z == 0.0 && b.max_x == 1.0 && b.max_y == 1.0 && b.max_z == 1.0
+}
+
+priv fn pos_rule_test(r: PosRule, world: Pos, reference: Pos, mut random: Random) -> bool {
+    if r.kind == POS_ALWAYS_TRUE { return true }
+    let dist: i32 = if r.kind == POS_LINEAR {
+        (world.x - reference.x).abs() + (world.y - reference.y).abs() + (world.z - reference.z).abs()
+    } else {
+        let xd = ((world.x - reference.x) * dir_step_x(r.axis)).abs().to_f32()
+        let yd = ((world.y - reference.y) * dir_step_y(r.axis)).abs().to_f32()
+        let zd = ((world.z - reference.z) * dir_step_z(r.axis)).abs().to_f32()
+        (xd + yd + zd).to_i32()
+    }
+    let rnd = random.next_float()
+    rnd <= clamped_lerp_f32(inverse_lerp_f32(dist.to_f32(), r.min_dist.to_f32(), r.max_dist.to_f32()), r.min_chance, r.max_chance)
+}
+
+priv fn random_stairs(mut w: FeatureWorld, mut random: Random, block: str) -> u32 {
+    let base = w.data.palette.id(block)
+    let facing = random_horizontal_dir(mut random)
+    let half = if random.next_int_bound(2) == 0 { "top" } else { "bottom" }
+    let s = vanilla.block.with_value(base, "facing", dir_name(facing)) ?? base
+    vanilla.block.with_value(s, "half", half) ?? s
+}
+
+/// `Block.withPropertiesOf`: the properties that both blocks have keep their value.
+pub fn with_properties_of(mut w: FeatureWorld, block: str, from: u32) -> u32 {
+    let out = w.data.palette.id(block)
+    let .Some(fb) = vanilla.block.block_of(from) else { return out }
+    for i in 0..vanilla.block.property_count(fb) {
+        let .Some(name) = vanilla.block.property_name(fb, i) else { continue }
+        let .Some(v) = vanilla.block.value(from, name) else { continue }
+        out = vanilla.block.with_value(out, name, v) ?? out
+    }
+    out
+}
+
+priv fn block_age(mut w: FeatureWorld, mossiness: f32, move info: BlockInfo, mut random: Random) -> BlockInfo fails { DataError } {
+    let state = info.state
+    let new_state: u32 = SOLID
+    for t in ["minecraft:stairs", "minecraft:slabs", "minecraft:walls"] { w.data.tags.load(w.data.pack, t)? }
+    if block_named_any(state, ["minecraft:stone_bricks", "minecraft:stone", "minecraft:chiseled_stone_bricks"]) {
+        if random.next_float() < 0.5f32 {
+            let non_mossy = [w.data.palette.id("minecraft:cracked_stone_bricks"), random_stairs(mut w, mut random, "minecraft:stone_brick_stairs")]
+            let mossy = [w.data.palette.id("minecraft:mossy_stone_bricks"), random_stairs(mut w, mut random, "minecraft:mossy_stone_brick_stairs")]
+            new_state = if random.next_float() < mossiness { mossy[random.next_int_bound(2).to_u64()] } else { non_mossy[random.next_int_bound(2).to_u64()] }
+        }
+    } else if w.data.tags.has("minecraft:stairs", state) {
+        if random.next_float() < 0.5f32 {
+            let non_mossy = [w.data.palette.id("minecraft:stone_slab"), w.data.palette.id("minecraft:stone_brick_slab")]
+            let mossy = [with_properties_of(mut w, "minecraft:mossy_stone_brick_stairs", state), w.data.palette.id("minecraft:mossy_stone_brick_slab")]
+            new_state = if random.next_float() < mossiness { mossy[random.next_int_bound(2).to_u64()] } else { non_mossy[random.next_int_bound(2).to_u64()] }
+        }
+    } else if w.data.tags.has("minecraft:slabs", state) {
+        if random.next_float() < mossiness { new_state = with_properties_of(mut w, "minecraft:mossy_stone_brick_slab", state) }
+    } else if w.data.tags.has("minecraft:walls", state) {
+        if random.next_float() < mossiness { new_state = with_properties_of(mut w, "minecraft:mossy_stone_brick_wall", state) }
+    } else if is_block_named(state, "minecraft:obsidian") {
+        if random.next_float() < 0.15f32 { new_state = w.data.palette.id("minecraft:crying_obsidian") }
+    }
+    if new_state == SOLID { return info }
+    BlockInfo { pos: info.pos, state: new_state, nbt: info.nbt }
+}
+
+priv fn blackstone_replace(mut w: FeatureWorld, move info: BlockInfo) -> BlockInfo {
+    let from: Vec<str> = [
+        "cobblestone", "mossy_cobblestone", "stone", "stone_bricks", "mossy_stone_bricks", "cobblestone_stairs", "mossy_cobblestone_stairs",
+        "stone_stairs", "stone_brick_stairs", "mossy_stone_brick_stairs", "cobblestone_slab", "mossy_cobblestone_slab", "smooth_stone_slab",
+        "stone_slab", "stone_brick_slab", "mossy_stone_brick_slab", "stone_brick_wall", "mossy_stone_brick_wall", "cobblestone_wall",
+        "mossy_cobblestone_wall", "chiseled_stone_bricks", "cracked_stone_bricks", "iron_bars",
+    ]
+    let to: Vec<str> = [
+        "blackstone", "blackstone", "polished_blackstone", "polished_blackstone_bricks", "polished_blackstone_bricks", "blackstone_stairs",
+        "blackstone_stairs", "polished_blackstone_stairs", "polished_blackstone_brick_stairs", "polished_blackstone_brick_stairs",
+        "blackstone_slab", "blackstone_slab", "polished_blackstone_slab", "polished_blackstone_slab", "polished_blackstone_brick_slab",
+        "polished_blackstone_brick_slab", "polished_blackstone_brick_wall", "polished_blackstone_brick_wall", "blackstone_wall",
+        "blackstone_wall", "chiseled_polished_blackstone", "cracked_polished_blackstone_bricks", "iron_chain",
+    ]
+    let name = block_name_of(info.state)
+    for i in 0..from.len() {
+        if name != "minecraft:${from[i]}" { continue }
+        let ns = w.data.palette.id("minecraft:${to[i]}")
+        for p in ["facing", "half", "type"] {
+            if vanilla.block.value(info.state, p) is .Some(v) { ns = vanilla.block.with_value(ns, p, v) ?? ns }
+        }
+        return BlockInfo { pos: info.pos, state: ns, nbt: info.nbt }
+    }
+    info
+}
+
+/// `StructureProcessor.processBlock`; none when the block is dropped.
+pub fn process_block(mut w: FeatureWorld, p: Processor, position: Pos, reference: Pos, relative: Pos, move info: BlockInfo, s: PlaceSettings, mut shared: Random) -> Option<BlockInfo> fails { DataError } {
+    let k = p.kind
+    if k == SPR_BLOCK_IGNORE { return if block_id_in(info.state, p.blocks) { .None } else { .Some(info) } }
+    if k == SPR_BLOCK_ROT {
+        let rottable = p.tag.is_empty() || w.data.tags.has(p.tag, info.state)
+        let draw = if s.shared_random { shared.next_float() } else {
+            let r = position_random(info.pos)
+            r.next_float()
+        }
+        if rottable && !(draw <= p.value) { return .None }
+        return .Some(info)
+    }
+    if k == SPR_GRAVITY {
+        let height = w.level.height_at(p.heightmap, info.pos.x, info.pos.z) + p.offset
+        return .Some(BlockInfo { pos: Pos.of(info.pos.x, height + relative.y, info.pos.z), state: info.state, nbt: info.nbt })
+    }
+    if k == SPR_JIGSAW_REPLACEMENT {
+        if !is_block_named(info.state, "minecraft:jigsaw") { return .Some(info) }
+        let .Some(n) = info.nbt else { return .Some(info) }
+        let text = nbt_str(n, "final_state", "minecraft:air")
+        let plain = if text.contains("{") { text[0..text.find("{") ?? text.len()].clone() } else { text }
+        let state = w.data.palette.id(plain)
+        if is_block_named(state, "minecraft:structure_void") { return .None }
+        return .Some(BlockInfo { pos: info.pos, state, nbt: .None })
+    }
+    if k == SPR_RULE {
+        let random = Random.legacy(position_seed(info.pos.x, info.pos.y, info.pos.z))
+        for r in p.rules {
+            if !r.input.test(w.data.tags, info.state, info.pos.x, info.pos.y, info.pos.z, mut random) { continue }
+            let here = w.level.get(info.pos.x, info.pos.y, info.pos.z)
+            if !r.location.test(w.data.tags, here, info.pos.x, info.pos.y, info.pos.z, mut random) { continue }
+            if !pos_rule_test(r.position, info.pos, reference, mut random) { continue }
+            let tag = info.nbt.clone()
+            if !r.loot_table.is_empty() {
+                let c = if tag is .Some(t) { t } else { nbt.Compound.new() }
+                c.put("LootTable", nbt.Tag.string(r.loot_table))
+                c.put("LootTableSeed", nbt.Tag.Long { value: random.next_long() })
+                tag = .Some(c)
+            }
+            return .Some(BlockInfo { pos: info.pos, state: r.output, nbt: tag })
+        }
+        return .Some(info)
+    }
+    if k == SPR_BLOCK_AGE {
+        if s.shared_random { return .Some(block_age(mut w, p.value, move info, mut shared)?) }
+        let r = position_random(info.pos)
+        return .Some(block_age(mut w, p.value, move info, mut r)?)
+    }
+    if k == SPR_BLACKSTONE_REPLACE { return .Some(blackstone_replace(mut w, move info)) }
+    if k == SPR_LAVA_SUBMERGED {
+        let was_lava = is_block_named(w.level.get(info.pos.x, info.pos.y, info.pos.z), "minecraft:lava")
+        if was_lava && !outline_is_full(info.state) { return .Some(BlockInfo { pos: info.pos, state: w.data.palette.id("minecraft:lava"), nbt: info.nbt }) }
+        return .Some(info)
+    }
+    if k == SPR_PROTECTED_BLOCKS {
+        if w.data.tags.has(p.tag, w.level.get(info.pos.x, info.pos.y, info.pos.z)) { return .None }
+        return .Some(info)
+    }
+    .Some(info)
+}
+
+priv fn info_equal(a: BlockInfo, b: BlockInfo) -> bool {
+    if a.pos != b.pos || a.state != b.state { return false }
+    match (a.nbt, b.nbt) {
+        (.Some(x), .Some(y)) => x.equivalent(y),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+/// `CappedProcessor.finalizeProcessing`.
+priv fn capped_finalize(mut w: FeatureWorld, p: Processor, position: Pos, reference: Pos, originals: Vec<TemplateBlock>, mut processed: Vec<BlockInfo>, s: PlaceSettings, mut shared: Random) fails { DataError } {
+    if p.limit.max_inclusive() == 0 || processed.is_empty() || originals.len() != processed.len() { return }
+    let root = Random.legacy(w.level.seed)
+    let positional = root.fork_positional()
+    let random = positional.at(position.x, position.y, position.z)
+    let max = std.num.min(p.limit.sample(mut random), processed.len().to_i32())
+    if max < 1 { return }
+    let indices: Vec<u32> = []
+    for i in 0..processed.len() { indices.push(i.to_u32()) }
+    shuffle_u32(mut indices, mut random)
+    let replaced: i32 = 0
+    for idx in indices {
+        if replaced >= max { break }
+        let i = idx.to_u64()
+        let current = processed[i].clone()
+        let altered = process_block(mut w, p.delegate[0], position, reference, originals[i].pos, current.clone(), s, mut shared)?
+        if altered is .Some(a) {
+            if !info_equal(current, a) {
+                replaced += 1
+                processed[i] = a
+            }
+        }
+    }
+}
+
+/// `StructureTemplate.processBlockInfos`.
+pub fn process_block_infos(mut w: FeatureWorld, position: Pos, reference: Pos, s: PlaceSettings, blocks: Vec<TemplateBlock>, mut random: Random) -> Vec<BlockInfo> fails { DataError } {
+    let only_chunk = true
+    for p in s.processors { if p.kind == SPR_CAPPED { only_chunk = false } }
+    let originals: Vec<TemplateBlock> = []
+    let processed: Vec<BlockInfo> = []
+    for b in blocks {
+        let wp = transform_pos(b.pos, s.mirror, s.rotation, s.pivot).offset(position.x, position.y, position.z)
+        if only_chunk && s.bb is .Some(bb) {
+            if !bb.is_inside(wp) { continue }
+        }
+        let info: Option<BlockInfo> = .Some(BlockInfo { pos: wp, state: b.state, nbt: b.nbt.clone() })
+        for p in s.processors {
+            let .Some(cur) = std.mem.take(mut info) else { break }
+            info = process_block(mut w, p, position, reference, b.pos, move cur, s, mut random)?
+        }
+        if info is .Some(i) {
+            processed.push(i.clone())
+            originals.push(b.clone())
+        }
+    }
+    for p in s.processors {
+        if p.kind == SPR_CAPPED { capped_finalize(mut w, p, position, reference, originals, mut processed, s, mut random)? }
+    }
+    processed
+}
+
+priv fn is_randomizable_container(state: u32) -> bool {
+    let name = block_name_of(state)
+    (name.ends_with("chest") && name != "minecraft:ender_chest") || name == "minecraft:barrel" || name == "minecraft:crafter"
+        || name == "minecraft:decorated_pot" || name == "minecraft:dispenser" || name == "minecraft:dropper" || name == "minecraft:hopper"
+        || name.ends_with("shulker_box")
+}
+
+priv fn is_liquid_container(state: u32) -> bool {
+    if vanilla.block.value(state, "waterlogged").is_some() { return true }
+    block_named_any(state, ["minecraft:kelp", "minecraft:kelp_plant", "minecraft:seagrass", "minecraft:tall_seagrass"])
+}
+
+/// `LiquidBlockContainer.placeLiquid` for a water source; true when the block took the water.
+priv fn place_liquid(mut w: FeatureWorld, mut out: StructureOutput, p: Pos, state: u32, fluid_state: u32) -> bool {
+    if vanilla.block.value(state, "waterlogged") is .Some(v) {
+        if v == "false" && is_water_source(fluid_state) {
+            let _ = w.level.set_block(p.x, p.y, p.z, vanilla.block.with_value(state, "waterlogged", "true") ?? state, 3)
+            out.fluid_ticks.push(p)
+            return true
+        }
+    }
+    false
+}
+
+priv fn fluid_is_source(state: u32) -> bool { vanilla.block.fluid(state) != 0 && vanilla.block.flag(state, .FluidSource) }
+
+/// `StructureTemplate.placeInWorld`.
+pub fn place_template(mut w: FeatureWorld, mut out: StructureOutput, t: Template, position: Pos, reference: Pos, s: PlaceSettings, mut random: Random, flags: i32) -> bool fails { DataError } {
+    if t.palettes.is_empty() { return false }
+    let palette = t.palettes[t.palette_index(position)].clone()
+    if palette.blocks.is_empty() && (s.ignore_entities || t.entities.is_empty()) { return false }
+    if t.size.x < 1 || t.size.y < 1 || t.size.z < 1 { return false }
+    let to_fill: Vec<Pos> = []
+    let locked: Vec<Pos> = []
+    let placed: Vec<Pos> = []
+    let min = Pos.of(std.i32.MAX, std.i32.MAX, std.i32.MAX)
+    let max = Pos.of(std.i32.MIN, std.i32.MIN, std.i32.MIN)
+    for info in process_block_infos(mut w, position, reference, s, palette.blocks, mut random)? {
+        let p = info.pos
+        if s.bb is .Some(bb) {
+            if !bb.is_inside(p) { continue }
+        }
+        let previous = if s.waterlogging { w.level.get(p.x, p.y, p.z) } else { AIR }
+        let state = rotate_state(mirror_state(info.state, s.mirror), s.rotation)
+        if info.nbt.is_some() { let _ = w.level.set_block(p.x, p.y, p.z, w.data.palette.id("minecraft:barrier"), 820) }
+        if !w.level.set_block(p.x, p.y, p.z, state, flags) { continue }
+        min = Pos.of(std.num.min(min.x, p.x), std.num.min(min.y, p.y), std.num.min(min.z, p.z))
+        max = Pos.of(std.num.max(max.x, p.x), std.num.max(max.y, p.y), std.num.max(max.z, p.z))
+        placed.push(p)
+        if info.nbt is .Some(n) {
+            if vanilla.block.flag(state, .BlockEntity) {
+                let tag = n.clone()
+                if is_randomizable_container(state) { tag.put("LootTableSeed", nbt.Tag.Long { value: random.next_long() }) }
+                out.block_entities.push((p, tag))
+            }
+        }
+        if s.waterlogging {
+            if fluid_is_source(state) {
+                locked.push(p)
+            } else if is_liquid_container(state) {
+                let _ = place_liquid(mut w, mut out, p, state, previous)
+                if !fluid_is_source(previous) { to_fill.push(p) }
+            }
+        }
+    }
+    let filled = true
+    let dirs: Vec<i32> = [DIR_UP, DIR_NORTH, DIR_EAST, DIR_SOUTH, DIR_WEST]
+    while filled && !to_fill.is_empty() {
+        filled = false
+        let keep: Vec<Pos> = []
+        for p in to_fill {
+            let here = w.level.get(p.x, p.y, p.z)
+            let source: u32 = if fluid_is_source(here) { here } else { SOLID }
+            for d in dirs {
+                if source != SOLID { break }
+                let n = p.relative(d)
+                let ns = w.level.get(n.x, n.y, n.z)
+                if fluid_is_source(ns) && !locked.contains(n) { source = ns }
+            }
+            if source != SOLID && is_liquid_container(here) {
+                let _ = place_liquid(mut w, mut out, p, here, source)
+                filled = true
+            } else {
+                keep.push(p)
+            }
+        }
+        to_fill = keep
+    }
+    if min.x <= max.x && !s.known_shape {
+        let shape = ShapeGrid.new(min.x, min.y, min.z, max.x - min.x + 1, max.y - min.y + 1, max.z - min.z + 1)
+        for p in placed { shape.fill_at(p.x, p.y, p.z) }
+        update_shape_at_edge(mut w, flags, shape)?
+        for p in placed {
+            let state = w.level.get(p.x, p.y, p.z)
+            let ns = update_from_neighbour_shapes(mut w, state, p)?
+            if ns != state { let _ = w.level.set_block(p.x, p.y, p.z, ns, (flags & -2) | 16) }
+        }
+    }
+    if !s.ignore_entities { place_template_entities(mut out, t, position, s) }
+    true
+}
+
+/// `Block.updateFromNeighbourShapes`.
+pub fn update_from_neighbour_shapes(mut w: FeatureWorld, state: u32, p: Pos) -> u32 fails { DataError } {
+    let out = state
+    for d in [DIR_WEST, DIR_EAST, DIR_NORTH, DIR_SOUTH, DIR_DOWN, DIR_UP] {
+        let n = p.relative(d)
+        out = update_shape(mut w, out, p.x, p.y, p.z, d, n.x, n.y, n.z, w.level.get(n.x, n.y, n.z))?
+    }
+    out
+}
+
+/// `StructureTemplate.transform(Vec3, ...)`.
+priv fn transform_vec(x0: f64, y: f64, z0: f64, mirror: i32, rot: i32, pivot: Pos) -> (f64, f64, f64) {
+    let x = x0
+    let z = z0
+    if mirror == MIRROR_LEFT_RIGHT { z = 1.0 - z } else if mirror == MIRROR_FRONT_BACK { x = 1.0 - x }
+    let px = pivot.x.to_f64()
+    let pz = pivot.z.to_f64()
+    if rot == ROT_CCW_90 { return (px - pz + z, y, px + pz + 1.0 - x) }
+    if rot == ROT_CW_90 { return (px + pz + 1.0 - z, y, pz - px + x) }
+    if rot == ROT_180 { return (px + px + 1.0 - x, y, pz + pz + 1.0 - z) }
+    (x, y, z)
+}
+
+/// The entity part of `placeEntities`: the NBT with its new position. Creating the entity,
+/// its rotation and `finalizeSpawn` belong to the entity code.
+priv fn place_template_entities(mut out: StructureOutput, t: Template, position: Pos, s: PlaceSettings) {
+    for e in t.entities {
+        let bp = transform_pos(e.block_pos, s.mirror, s.rotation, s.pivot).offset(position.x, position.y, position.z)
+        if s.bb is .Some(bb) {
+            if !bb.is_inside(bp) { continue }
+        }
+        let (x, y, z) = transform_vec(e.x, e.y, e.z, s.mirror, s.rotation, s.pivot)
+        let tag = e.nbt.clone()
+        tag.put("Pos", nbt.Tag.list([nbt.Tag.Double { value: x + position.x.to_f64() }, nbt.Tag.Double { value: y + position.y.to_f64() }, nbt.Tag.Double { value: z + position.z.to_f64() }]))
+        let _ = tag.remove("UUID")
+        if tag.contains("block_pos") { tag.put("block_pos", nbt.Tag.IntArray { value: [bp.x, bp.y, bp.z] }) }
+        out.entities.push(tag)
+    }
+}

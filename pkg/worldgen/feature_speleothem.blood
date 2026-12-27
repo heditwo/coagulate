@@ -1,0 +1,399 @@
+/// `speleothem`, `speleothem_cluster` and `large_speleothem` (pointed dripstone, icicles, sulfur
+/// spikes), with `SpeleothemUtils`.
+namespace worldgen
+
+priv fn empty_or_water(s: u32) -> bool { is_air(s) || is_block_named(s, "minecraft:water") }
+
+priv fn empty_or_water_or_lava(s: u32) -> bool { is_air(s) || is_block_named(s, "minecraft:water") || is_block_named(s, "minecraft:lava") }
+
+priv fn speleothem_base(s: u32, base: u32, replaceable: Vec<u32>) -> bool { same_block(s, base) || in_blocks(replaceable, s) }
+
+priv fn place_base_if_possible(mut w: FeatureWorld, x: i32, y: i32, z: i32, base: u32, replaceable: Vec<u32>) -> bool {
+    if in_blocks(replaceable, w.level.get(x, y, z)) {
+        let _ = w.level.set_block(x, y, z, vanilla.block.default_state(vanilla.block.block_of(base) ?? 0) ?? base, 2)
+        return true
+    }
+    false
+}
+
+priv fn pointed_state(pointed: u32, tip: i32, thickness: str) -> u32 {
+    let s = vanilla.block.default_state(vanilla.block.block_of(pointed) ?? 0) ?? pointed
+    set_prop(set_prop(s, "vertical_direction", dir_name(tip)), "thickness", thickness)
+}
+
+/// `SpeleothemUtils.growSpeleothem` with the base block transformer (`attached` sets the
+/// `attached` property of the base state when the block has it).
+priv fn grow_speleothem(mut w: FeatureWorld, x: i32, y0: i32, z: i32, tip: i32, height: i32, merged: bool, base: u32, pointed: u32, replaceable: Vec<u32>, attached: bool) {
+    let back = dir_opposite(tip)
+    if !speleothem_base(w.level.get(x, y0 + dir_y(back), z), base, replaceable) { return }
+    let y = y0
+    loop (remaining: i32 = height) {
+        if remaining <= 0 { break }
+        let column_base = remaining == height
+        let thickness = if remaining == 2 { "frustum" } else if remaining == 1 { if merged { "tip_merge" } else { "tip" } } else if column_base { "base" } else { "middle" }
+        let s = pointed_state(pointed, tip, thickness)
+        if column_base && attached && vanilla.block.value(s, "attached").is_some() { s = set_prop(s, "attached", "true") }
+        if same_block(s, pointed) { s = set_prop(s, "waterlogged", if fluid_tag(w, "water", w.level.get(x, y, z)) { "true" } else { "false" }) }
+        let _ = w.level.set_block(x, y, z, s, 2)
+        y += dir_y(tip)
+        continue(remaining - 1)
+    }
+}
+
+pub fn place_speleothem(mut w: FeatureWorld, c: std.json.Value, mut random: Random, x: i32, y: i32, z: i32) -> bool fails { DataError } {
+    let base = w.data.palette.parse_state(json_field(c, "base_block")?)?
+    let pointed = w.data.palette.parse_state(json_field(c, "pointed_block")?)?
+    let replaceable = block_ids(w, json_field(c, "replaceable_blocks")?)?
+    let taller = json_f32_or(c, "chance_of_taller_generation", 0.2f32)?
+    let spread = json_f32_or(c, "chance_of_directional_spread", 0.7f32)?
+    let r2 = json_f32_or(c, "chance_of_spread_radius2", 0.5f32)?
+    let r3 = json_f32_or(c, "chance_of_spread_radius3", 0.5f32)?
+    let above = speleothem_base(w.level.get(x, y + 1, z), base, replaceable)
+    let below = speleothem_base(w.level.get(x, y - 1, z), base, replaceable)
+    let tip = if above && below { if random.next_bool() { DIR_DOWN } else { DIR_UP } } else if above { DIR_DOWN } else if below { DIR_UP } else { return false }
+    let rx = x
+    let ry = y - dir_y(tip)
+    let rz = z
+    let _ = place_base_if_possible(mut w, rx, ry, rz, base, replaceable)
+    for d in horizontal_dirs() {
+        if random.next_float() > spread { continue }
+        let x1 = rx + dir_x(d)
+        let z1 = rz + dir_z(d)
+        let _ = place_base_if_possible(mut w, x1, ry, z1, base, replaceable)
+        if random.next_float() > r2 { continue }
+        let d2 = random.next_int_bound(6)
+        let x2 = x1 + dir_x(d2)
+        let y2 = ry + dir_y(d2)
+        let z2 = z1 + dir_z(d2)
+        let _ = place_base_if_possible(mut w, x2, y2, z2, base, replaceable)
+        if random.next_float() > r3 { continue }
+        let d3 = random.next_int_bound(6)
+        let _ = place_base_if_possible(mut w, x2 + dir_x(d3), y2 + dir_y(d3), z2 + dir_z(d3), base, replaceable)
+    }
+    let height = if random.next_float() < taller && empty_or_water(w.level.get(x, y + dir_y(tip), z)) { 2 } else { 1 }
+    grow_speleothem(mut w, x, y, z, tip, height, false, base, pointed, replaceable, false)
+    true
+}
+
+priv struct Cluster {
+    base: u32
+    pointed: u32
+    replaceable: Vec<u32>
+    search: i32
+    max_diff: i32
+    deviation: i32
+    layer: IntProvider
+    center_bias: i32
+    mode: str
+    attached: bool
+    water: bool
+}
+
+priv fn cluster_can_place(cl: Cluster, s: u32) -> bool { if cl.water { empty_or_water(s) } else { is_air(s) } }
+
+priv fn cluster_height(cl: Cluster, mut random: Random, dx: i32, dz: i32, density: f32, max_height: i32) -> i32 {
+    if random.next_float() > density { return 0 }
+    let dist = std.num.max(dx, -dx) + std.num.max(dz, -dz)
+    let mean = clamped_map_f64(dist.to_f64(), 0.0, cl.center_bias.to_f64(), max_height.to_f64() / 2.0, 0.0).to_f32()
+    let v = clamp_f32(mean + random.next_gaussian().to_f32() * cl.deviation.to_f32(), 0.0f32, max_height.to_f32())
+    v.to_i32()
+}
+
+priv fn cluster_replace_base(mut w: FeatureWorld, cl: Cluster, x: i32, y: i32, z: i32, count: i32, d: i32) {
+    let py = y
+    for _ in 0..count {
+        if !place_base_if_possible(mut w, x, py, z, cl.base, cl.replaceable) { return }
+        py += dir_y(d)
+    }
+}
+
+priv fn cluster_available(w: FeatureWorld, cl: Cluster, x: i32, y: i32, z: i32, d: i32, desired: i32) -> i32 {
+    let py = y
+    let n: i32 = 0
+    while n < desired && cluster_can_place(cl, w.level.get(x, py, z)) {
+        n += 1
+        py += dir_y(d)
+    }
+    n
+}
+
+priv fn cluster_pool_ok(mut w: FeatureWorld, cl: Cluster, x: i32, y: i32, z: i32) -> bool fails { DataError } {
+    let s = w.level.get(x, y, z)
+    if is_block_named(s, "minecraft:water") || same_block(s, cl.base) || same_block(s, cl.pointed) { return false }
+    if fluid_tag(w, "water", w.level.get(x, y + 1, z)) { return false }
+    for d in horizontal_dirs() {
+        let n = w.level.get(x + dir_x(d), y, z + dir_z(d))
+        if !(in_tag(mut w, "minecraft:base_stone_overworld", n)? || fluid_tag(w, "water", n)) { return false }
+    }
+    let b = w.level.get(x, y - 1, z)
+    in_tag(mut w, "minecraft:base_stone_overworld", b)? || fluid_tag(w, "water", b)
+}
+
+priv fn cluster_column(mut w: FeatureWorld, cl: Cluster, mut random: Random, x: i32, y: i32, z: i32, dx: i32, dz: i32, wet: f32, chance: f64, cluster_h: i32, density: f32) fails { DataError } {
+    if !cluster_can_place(cl, w.level.get(x, y, z)) { return }
+    let (sfloor, sceiling) = scan_column(w, cl, x, y, z)
+    let scanned_height: Option<i32> = if sfloor is .Some(f) { if sceiling is .Some(c) { .Some(c - f - 1) } else { .None } } else { .None }
+    let floor0: Option<i32> = if cl.mode != "ceiling_only" { sfloor } else { .None }
+    let ceiling: Option<i32> = if cl.mode != "floor_only" { sceiling } else { .None }
+    if ceiling.is_none() && floor0.is_none() { return }
+    let want_pool = random.next_float() < wet
+    let floor = floor0
+    if want_pool && floor0 is .Some(bf) {
+        if cluster_pool_ok(mut w, cl, x, bf, z)? {
+            floor = .Some(bf - 1)
+            let _ = w.level.set_block(x, bf, z, state_of("minecraft:water"), 2)
+        }
+    }
+    let col_height: Option<i32> = if floor is .Some(f) { if ceiling is .Some(c) { .Some(c - f - 1) } else { .None } } else { .None }
+    let max_for_column = if cl.mode != "floor_and_ceiling" && scanned_height is .Some(h) { std.num.min(cluster_h, h) } else { cluster_h }
+    let want_stalactite = random.next_double() < chance
+    let stalactite: i32 = 0
+    if ceiling is .Some(cy) {
+        if want_stalactite && !is_block_named(w.level.get(x, cy, z), "minecraft:lava") {
+            let thick = cl.layer.sample(mut random)
+            cluster_replace_base(mut w, cl, x, cy, z, thick, DIR_UP)
+            let m = max_for_column
+            if cl.mode == "floor_and_ceiling" && floor is .Some(f) { m = std.num.min(cluster_h, cy - f) }
+            stalactite = cluster_height(cl, mut random, dx, dz, density, m)
+        }
+    }
+    let want_stalagmite = random.next_double() < chance
+    let stalagmite: i32 = 0
+    if floor is .Some(fy) {
+        if want_stalagmite && !is_block_named(w.level.get(x, fy, z), "minecraft:lava") {
+            let thick = cl.layer.sample(mut random)
+            cluster_replace_base(mut w, cl, x, fy, z, thick, DIR_DOWN)
+            if ceiling.is_some() {
+                stalagmite = std.num.max(0, stalactite + random_between_inclusive(mut random, -cl.max_diff, cl.max_diff))
+            } else {
+                stalagmite = cluster_height(cl, mut random, dx, dz, density, max_for_column)
+            }
+        }
+    }
+    let act_c = stalactite
+    let act_g = stalagmite
+    if ceiling is .Some(cy) {
+        if floor is .Some(fy) {
+            if cy - stalactite <= fy + stalagmite {
+                let lowest = std.num.max(cy - stalactite, fy + 1)
+                let highest = std.num.min(fy + stalagmite, cy - 1)
+                let bottom = random.next_int_bound(highest + 1 - lowest + 1) + lowest
+                act_c = cy - bottom
+                act_g = bottom - 1 - fy
+            }
+        }
+    }
+    if ceiling is .Some(cy) { act_c = cluster_available(w, cl, x, cy - 1, z, DIR_DOWN, act_c) }
+    if floor is .Some(fy) { act_g = cluster_available(w, cl, x, fy + 1, z, DIR_UP, act_g) }
+    let merge = random.next_bool() && act_c > 0 && act_g > 0 && col_height is .Some(h) && act_c + act_g == h
+    if ceiling is .Some(cy) { grow_speleothem(mut w, x, cy - 1, z, DIR_DOWN, act_c, merge, cl.base, cl.pointed, cl.replaceable, cl.attached) }
+    if floor is .Some(fy) { grow_speleothem(mut w, x, fy + 1, z, DIR_UP, act_g, merge, cl.base, cl.pointed, cl.replaceable, cl.attached) }
+}
+
+/// `Column.scan` with the cluster's tests: (floor, ceiling).
+priv fn scan_column(w: FeatureWorld, cl: Cluster, x: i32, y: i32, z: i32) -> (Option<i32>, Option<i32>) {
+    let cy = y
+    let i: i32 = 1
+    while i < cl.search && cluster_can_place(cl, w.level.get(x, cy, z)) {
+        cy += 1
+        i += 1
+    }
+    let ceiling: Option<i32> = if !empty_or_water(w.level.get(x, cy, z)) { .Some(cy) } else { .None }
+    let fy = y
+    let j: i32 = 1
+    while j < cl.search && cluster_can_place(cl, w.level.get(x, fy, z)) {
+        fy -= 1
+        j += 1
+    }
+    let floor: Option<i32> = if !empty_or_water(w.level.get(x, fy, z)) { .Some(fy) } else { .None }
+    (floor, ceiling)
+}
+
+pub fn place_speleothem_cluster(mut w: FeatureWorld, c: std.json.Value, mut random: Random, ox: i32, oy: i32, oz: i32) -> bool fails { DataError } {
+    let options = json_opt(c, "placement_options")
+    let mode = if options is .Some(o) { json_str(json_field(o, "placement_mode")?)? } else { "floor_and_ceiling" }
+    let attached = if options is .Some(o) { json_str(json_field(o, "base_block_transformer")?)? == "set_attached" } else { false }
+    let water = if options is .Some(o) { json_field(o, "allow_water_placement")?.as_bool() ?? true } else { true }
+    let cl = Cluster {
+        base: w.data.palette.parse_state(json_field(c, "base_block")?)?,
+        pointed: w.data.palette.parse_state(json_field(c, "pointed_block")?)?,
+        replaceable: block_ids(w, json_field(c, "replaceable_blocks")?)?,
+        search: json_i32(json_field(c, "floor_to_ceiling_search_range")?)?,
+        max_diff: json_i32(json_field(c, "max_stalagmite_stalactite_height_diff")?)?,
+        deviation: json_i32(json_field(c, "height_deviation")?)?,
+        layer: IntProvider.parse(json_field(c, "speleothem_block_layer_thickness")?)?,
+        center_bias: json_i32(json_field(c, "max_distance_from_center_affecting_height_bias")?)?,
+        mode,
+        attached,
+        water,
+    }
+    let edge_chance = json_f32(json_field(c, "chance_of_speleothem_at_max_distance_from_center")?)?
+    let edge_max = json_i32(json_field(c, "max_distance_from_edge_affecting_chance_of_speleothem")?)?
+    if !empty_or_water(w.level.get(ox, oy, oz)) { return false }
+    let height = IntProvider.parse(json_field(c, "height")?)?.sample(mut random)
+    let wet = FloatProvider.parse(json_field(c, "wetness")?)?.sample(mut random)
+    let density = FloatProvider.parse(json_field(c, "density")?)?.sample(mut random)
+    let radius = IntProvider.parse(json_field(c, "radius")?)?
+    let xr = radius.sample(mut random)
+    let zr = radius.sample(mut random)
+    for dx in -xr..=xr {
+        for dz in -zr..=zr {
+            let from_edge = std.num.min(xr - std.num.max(dx, -dx), zr - std.num.max(dz, -dz))
+            let chance = clamped_map_f32(from_edge.to_f32(), 0.0f32, edge_max.to_f32(), edge_chance, 1.0f32).to_f64()
+            cluster_column(mut w, cl, mut random, ox + dx, oy, oz + dz, dx, dz, wet, chance, height, density)?
+        }
+    }
+    true
+}
+
+/// `SpeleothemUtils.getSpeleothemHeight`.
+priv fn speleothem_height(d0: f64, radius: f64, scale: f64, bluntness: f64) -> f64 {
+    let d = if d0 < bluntness { bluntness } else { d0 }
+    let r = d / radius * 0.384
+    let part1 = 0.75 * java_pow(r, 1.3333333333333333)
+    let part2 = java_pow(r, 0.6666666666666666)
+    let part3 = 0.3333333333333333 * java_log(r)
+    let h = java_max_f64(scale * (part1 - part2 - part3), 0.0)
+    h / 0.384 * radius
+}
+
+priv struct Wind {
+    on: bool
+    origin_y: i32
+    sx: f64
+    sz: f64
+    max: i32
+}
+
+priv fn wind_offset(wd: Wind, x: i32, y: i32, z: i32) -> (i32, i32) {
+    if !wd.on { return (x, z) }
+    let dy = (wd.origin_y - y).to_f64()
+    let dx = clamp_i64(floor_i32(wd.sx * dy).to_i64(), (-wd.max).to_i64(), wd.max.to_i64()).to_i32()
+    let dz = clamp_i64(floor_i32(wd.sz * dy).to_i64(), (-wd.max).to_i64(), wd.max.to_i64()).to_i32()
+    (x + dx, z + dz)
+}
+
+priv struct Large {
+    x: i32
+    y: i32
+    z: i32
+    up: bool
+    radius: i32
+    bluntness: f64
+    scale: f64
+}
+
+priv fn large_height_at(l: Large, r: f32) -> i32 { speleothem_height(r.to_f64(), l.radius.to_f64(), l.scale, l.bluntness).to_i32() }
+
+priv fn circle_embedded(w: FeatureWorld, x: i32, y: i32, z: i32, r: i32) -> bool {
+    if empty_or_water_or_lava(w.level.get(x, y, z)) { return false }
+    let inc = 6.0f32 / r.to_f32()
+    let angle: f32 = 0.0f32
+    while angle < (std.f64.PI * 2.0).to_f32() {
+        let dx = (mth_cos(angle.to_f64()) * r.to_f32()).to_i32()
+        let dz = (mth_sin(angle.to_f64()) * r.to_f32()).to_i32()
+        if empty_or_water_or_lava(w.level.get(x + dx, y, z + dz)) { return false }
+        angle += inc
+    }
+    true
+}
+
+priv fn large_move_back(w: FeatureWorld, mut l: Large, wd: Wind) -> bool {
+    while l.radius > 1 {
+        let ry = l.y
+        let tries = std.num.min(10, large_height_at(l, 0.0f32))
+        for _ in 0..tries {
+            if is_block_named(w.level.get(l.x, ry, l.z), "minecraft:lava") { return false }
+            let (wx, wz) = wind_offset(wd, l.x, ry, l.z)
+            if circle_embedded(w, wx, ry, wz, l.radius) {
+                l.y = ry
+                return true
+            }
+            ry += if l.up { -1 } else { 1 }
+        }
+        l.radius = l.radius / 2
+    }
+    false
+}
+
+priv fn large_place(mut w: FeatureWorld, l: Large, base: u32, mut random: Random, wd: Wind) fails { DataError } {
+    for dx in -l.radius..=l.radius {
+        for dz in -l.radius..=l.radius {
+            let cr = std.f64.sqrt((dx * dx + dz * dz).to_f32().to_f64()).to_f32()
+            if cr > l.radius.to_f32() { continue }
+            let h = large_height_at(l, cr)
+            if h <= 0 { continue }
+            if random.next_float().to_f64() < 0.2 { h = (h.to_f32() * (random.next_float() * (1.0f32 - 0.8f32) + 0.8f32)).to_i32() }
+            let x = l.x + dx
+            let z = l.z + dz
+            let y = l.y
+            let out = false
+            let max_y = if l.up { w.level.height_at(HM_WORLD_SURFACE_WG, x, z) } else { std.i32.MAX }
+            let i: i32 = 0
+            while i < h && y < max_y {
+                let (wx, wz) = wind_offset(wd, x, y, z)
+                let s = w.level.get(wx, y, wz)
+                if empty_or_water_or_lava(s) {
+                    out = true
+                    let _ = w.level.set_block(wx, y, wz, vanilla.block.default_state(vanilla.block.block_of(base) ?? 0) ?? base, 2)
+                } else if out && in_tag(mut w, "minecraft:base_stone_overworld", s)? {
+                    break
+                }
+                y += if l.up { 1 } else { -1 }
+                i += 1
+            }
+        }
+    }
+}
+
+pub fn place_large_speleothem(mut w: FeatureWorld, c: std.json.Value, mut random: Random, ox: i32, oy: i32, oz: i32) -> bool fails { DataError } {
+    let base = w.data.palette.parse_state(json_field(c, "base_block")?)?
+    let replaceable = block_ids(w, json_field(c, "replaceable_blocks")?)?
+    let search = json_i32_or(c, "floor_to_ceiling_search_range", 30)?
+    let column_radius = IntProvider.parse(json_field(c, "column_radius")?)?
+    let height_scale = FloatProvider.parse(json_field(c, "height_scale")?)?
+    let ratio = json_f32(json_field(c, "max_column_radius_to_cave_height_ratio")?)?
+    let stalactite_blunt = FloatProvider.parse(json_field(c, "stalactite_bluntness")?)?
+    let stalagmite_blunt = FloatProvider.parse(json_field(c, "stalagmite_bluntness")?)?
+    let wind_speed = FloatProvider.parse(json_field(c, "wind_speed")?)?
+    let min_radius_wind = json_i32(json_field(c, "min_radius_for_wind")?)?
+    let min_blunt_wind = json_f32(json_field(c, "min_bluntness_for_wind")?)?
+    if !empty_or_water(w.level.get(ox, oy, oz)) { return false }
+    let cy = oy
+    let i: i32 = 1
+    while i < search && empty_or_water(w.level.get(ox, cy, oz)) {
+        cy += 1
+        i += 1
+    }
+    let ceiling_ok = speleothem_base(w.level.get(ox, cy, oz), base, replaceable) || is_block_named(w.level.get(ox, cy, oz), "minecraft:lava")
+    let fy = oy
+    let j: i32 = 1
+    while j < search && empty_or_water(w.level.get(ox, fy, oz)) {
+        fy -= 1
+        j += 1
+    }
+    let floor_ok = speleothem_base(w.level.get(ox, fy, oz), base, replaceable) || is_block_named(w.level.get(ox, fy, oz), "minecraft:lava")
+    if !ceiling_ok || !floor_ok { return false }
+    let col_h = cy - fy - 1
+    if col_h < 4 { return false }
+    let by_height = (col_h.to_f32() * ratio).to_i32()
+    let max_r = clamp_i32(by_height, column_radius.min_inclusive(), column_radius.max_inclusive())
+    let radius = random_between_inclusive(mut random, column_radius.min_inclusive(), max_r)
+    let b1 = stalactite_blunt.sample(mut random).to_f64()
+    let s1 = height_scale.sample(mut random).to_f64()
+    let stalactite = Large { x: ox, y: cy - 1, z: oz, up: false, radius, bluntness: b1, scale: s1 }
+    let b2 = stalagmite_blunt.sample(mut random).to_f64()
+    let s2 = height_scale.sample(mut random).to_f64()
+    let stalagmite = Large { x: ox, y: fy + 1, z: oz, up: true, radius, bluntness: b2, scale: s2 }
+    let wd = Wind { on: false, origin_y: 0, sx: 0.0, sz: 0.0, max: 0 }
+    if stalactite.radius >= min_radius_wind && stalactite.bluntness >= min_blunt_wind.to_f64() && stalagmite.radius >= min_radius_wind && stalagmite.bluntness >= min_blunt_wind.to_f64() {
+        let speed = wind_speed.sample(mut random)
+        let dir = random.next_float() * (std.f32.PI - 0.0f32) + 0.0f32
+        wd = Wind { on: true, origin_y: oy, sx: (mth_cos(dir.to_f64()) * speed).to_f64(), sz: (mth_sin(dir.to_f64()) * speed).to_f64(), max: 16 - radius }
+    }
+    let up_ok = large_move_back(w, mut stalactite, wd)
+    let down_ok = large_move_back(w, mut stalagmite, wd)
+    if up_ok { large_place(mut w, stalactite, base, mut random, wd)? }
+    if down_ok { large_place(mut w, stalagmite, base, mut random, wd)? }
+    true
+}

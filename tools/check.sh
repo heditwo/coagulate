@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Runs every repository check. A change is ready when this passes.
+set -uo pipefail
+export MISE_QUIET=1 PATH="$HOME/.local/share/coagulate/bin:$HOME/.blood/bin:$PATH"
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo"
+failed=0
+step() { echo "== $1"; shift; "$@" || { echo "FAILED: $*"; failed=1; }; }
+
+step "architecture" python3 tools/check_architecture.py
+step "blood check" blood check
+step "blood test" blood test
+step "blood lint" blood lint
+step "python tests (harness)" python3 -m unittest discover -s harness -t . -p 'test_*.py' -q
+step "python tests (codegen)" python3 -m unittest discover -s tools/codegen -p 'test_*.py' -q
+
+exit "$failed"

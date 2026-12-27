@@ -1,0 +1,742 @@
+// Container menus: vanilla's AbstractContainerMenu, its click logic and its synchronisation.
+namespace gameplay
+
+/// Where the items of a slot live.
+@derive(Copy, Eq, Show)
+pub enum Store {
+    /// The player's Inventory.
+    Inventory
+    /// The menu's own input slots (crafting grid, anvil inputs and others).
+    Input
+    /// The menu's own result slots.
+    Output
+    /// A block container that players share, by its key in Game.blocks.
+    Block(i64)
+    /// The player's ender chest.
+    EnderChest
+}
+
+/// The rules of a slot.
+@derive(Copy, Eq, Show)
+pub enum SlotKind {
+    Plain
+    Armor(EquipmentSlot)
+    OffHand
+    CraftResult
+    FurnaceFuel
+    FurnaceResult
+    ShulkerBox
+    /// A slot that takes nothing (result-only slots of some menus).
+    TakeOnly
+}
+
+@derive(Copy, Eq, Show)
+pub struct Slot {
+    pub store: Store
+    pub index: u64
+    pub kind: SlotKind
+}
+
+/// Vanilla's MenuType registry entries that the server opens. `Player` is the inventory menu,
+/// which has no menu type.
+@derive(Copy, Eq, Show)
+pub enum MenuKind {
+    Player
+    Generic9x1
+    Generic9x2
+    Generic9x3
+    Generic9x4
+    Generic9x5
+    Generic9x6
+    Generic3x3
+    Crafter3x3
+    Anvil
+    Beacon
+    BlastFurnace
+    BrewingStand
+    Crafting
+    Enchantment
+    Furnace
+    Grindstone
+    Hopper
+    Lectern
+    Loom
+    Merchant
+    ShulkerBox
+    Smithing
+    Smoker
+    CartographyTable
+    Stonecutter
+}
+
+/// What the client last saw of a slot: a stack sent by the server, a hash from a click, or
+/// nothing yet.
+pub enum Remote {
+    Unknown
+    Known(component.Stack)
+    Hashed(component.HashedStack)
+}
+
+pub struct Menu {
+    pub kind: MenuKind
+    pub container_id: i32
+    pub slots: Vec<Slot> = []
+    pub input: Vec<component.Stack> = []
+    pub output: Vec<component.Stack> = []
+    pub carried: component.Stack = component.Stack.empty()
+    pub remote: Vec<Remote> = []
+    /// What the slot listeners last saw (AbstractContainerMenu.lastSlots).
+    pub last: Vec<component.Stack> = []
+    pub remote_carried: Remote = .Unknown
+    pub data: Vec<i32> = []
+    pub remote_data: Vec<i32> = []
+    pub state_id: i32 = 0
+    pub quickcraft_type: i32 = -1
+    pub quickcraft_status: i32 = 0
+    pub quickcraft_slots: Vec<u64> = []
+    pub suppress_remote: bool = false
+    /// For block menus: the block position that must stay in reach and stay the same block.
+    pub block_pos: Option<(i32, i32, i32)> = .None
+    pub block_id: u32 = 0
+    /// The index in Game.recipes of the recipe that made the current result.
+    pub recipe_used: Option<u64> = .None
+}
+
+pub fn Menu.new(kind: MenuKind, container_id: i32) -> Menu { Menu { kind, container_id } }
+
+pub fn Menu.add_slot(mut m: Menu, store: Store, index: u64, kind: SlotKind) {
+    m.slots.push(Slot { store, index, kind })
+    m.remote.push(.Unknown)
+    m.last.push(component.Stack.empty())
+}
+
+pub fn Menu.add_data(mut m: Menu, value: i32) {
+    m.data.push(value)
+    m.remote_data.push(0)
+}
+
+pub fn Menu.increment_state_id(mut m: Menu) -> i32 {
+    m.state_id = (m.state_id + 1) & 32767
+    m.state_id
+}
+
+pub fn Menu.is_valid_slot_index(m: Menu, i: i32) -> bool {
+    i == -1 || i == -999 || (i >= 0 && i.to_u64() < m.slots.len())
+}
+
+// ---- Slot access ----
+
+pub fn Game.slot_stack(g: Game, p: PlayerState, m: Menu, i: u64) -> component.Stack {
+    let slot = m.slots[i]
+    match slot.store {
+        .Inventory => p.inventory.get(slot.index),
+        .Input => m.input.get_cloned(slot.index) ?? component.Stack.empty(),
+        .Output => m.output.get_cloned(slot.index) ?? component.Stack.empty(),
+        .Block(key) => g.block_stack(key, slot.index),
+        .EnderChest => p.ender_chest.get_cloned(slot.index) ?? component.Stack.empty(),
+    }
+}
+
+/// Slot.set: stores the stack and marks the container changed.
+pub fn Game.slot_set(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64, move st: component.Stack) {
+    let slot = m.slots[i]
+    match slot.store {
+        .Inventory => p.inventory.set(slot.index, st),
+        .Input => if slot.index < m.input.len() { m.input[slot.index] = st },
+        .Output => if slot.index < m.output.len() { m.output[slot.index] = st },
+        .Block(key) => g.set_block_stack(key, slot.index, st),
+        .EnderChest => if slot.index < p.ender_chest.len() { p.ender_chest[slot.index] = st },
+    }
+    // A crafting container tells its menu on every setItem (TransientCraftingContainer).
+    if slot.store == .Input { g.inputs_changed(mut p, mut m) }
+    g.slot_changed(mut p, mut m, i)
+}
+
+/// Stores a stack without Container.setItem: vanilla changes the stack in the slot in place
+/// (grow, shrink, setCount) and then calls only Slot.setChanged.
+pub fn Game.slot_put(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64, move st: component.Stack) {
+    let slot = m.slots[i]
+    match slot.store {
+        .Inventory => p.inventory.set(slot.index, st),
+        .Input => if slot.index < m.input.len() { m.input[slot.index] = st },
+        .Output => if slot.index < m.output.len() { m.output[slot.index] = st },
+        .Block(key) => g.set_block_stack(key, slot.index, st),
+        .EnderChest => if slot.index < p.ender_chest.len() { p.ender_chest[slot.index] = st },
+    }
+    g.slot_changed(mut p, mut m, i)
+}
+
+/// Slot.setChanged: Container.setChanged.
+pub fn Game.slot_changed(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64) {
+    let slot = m.slots[i]
+    if slot.store is .Block(key) { g.mark_block_changed(key) }
+}
+
+/// Slot.setByPlayer: armor and offhand slots play the equip sound first.
+pub fn Game.slot_set_by_player(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64, move st: component.Stack) {
+    let previous = g.slot_stack(p, m, i)
+    let kind = m.slots[i].kind
+    match kind {
+        .Armor(e) => g.on_equip(mut p, e, previous, st),
+        .OffHand => g.on_equip(mut p, .OffHand, previous, st),
+        _ => {},
+    }
+    g.slot_set(mut p, mut m, i, st)
+}
+
+priv fn Game.container_max(g: Game, m: Menu, i: u64) -> i32 {
+    match m.slots[i].kind {
+        .Armor(_) => 1,
+        _ => 99,
+    }
+}
+
+/// Slot.getMaxStackSize(stack).
+pub fn Game.slot_max(g: Game, m: Menu, i: u64, st: component.Stack) -> i32 {
+    std.num.min(g.container_max(m, i), item.max_stack_size(g.items, st))
+}
+
+pub fn Game.may_place(g: Game, p: PlayerState, m: Menu, i: u64, st: component.Stack) -> bool {
+    match m.slots[i].kind {
+        .Plain => true,
+        .Armor(e) => is_equippable_in(g.items, st, e),
+        .OffHand => true,
+        .CraftResult | .FurnaceResult | .TakeOnly => false,
+        .FurnaceFuel => g.is_furnace_fuel(m.kind, st) || st.item == item_id("minecraft:bucket"),
+        .ShulkerBox => g.can_fit_in_container_item(st),
+    }
+}
+
+pub fn Game.may_pickup(g: Game, p: PlayerState, m: Menu, i: u64) -> bool {
+    match m.slots[i].kind {
+        .Armor(_) => {
+            let st = g.slot_stack(p, m, i)
+            !(!st.is_empty() && !p.is_creative() && has_enchantment(g.items, st, "minecraft:binding_curse"))
+        },
+        _ => true,
+    }
+}
+
+priv fn Game.allow_modification(g: Game, p: PlayerState, m: Menu, i: u64) -> bool {
+    g.may_pickup(p, m, i) && g.may_place(p, m, i, g.slot_stack(p, m, i))
+}
+
+/// Slot.remove(amount): Container.removeItem on the slot.
+pub fn Game.slot_remove(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64, amount: i32) -> component.Stack {
+    let st = g.slot_stack(p, m, i)
+    if st.is_empty() || amount <= 0 { return component.Stack.empty() }
+    let slot = m.slots[i]
+    if slot.store == .Output {
+        // ResultContainer.removeItem takes the whole stack.
+        g.slot_set(mut p, mut m, i, component.Stack.empty())
+        return st
+    }
+    let n = std.num.min(amount, st.count)
+    g.slot_set(mut p, mut m, i, st.with_count(st.count - n))
+    st.with_count(n)
+}
+
+/// Slot.tryRemove.
+pub fn Game.try_remove(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64, amount: i32, max: i32) -> Option<component.Stack> {
+    if !g.may_pickup(p, m, i) { return .None }
+    if !g.allow_modification(p, m, i) && max < g.slot_stack(p, m, i).count { return .None }
+    let result = g.slot_remove(mut p, mut m, i, std.num.min(amount, max))
+    if result.is_empty() { return .None }
+    if g.slot_stack(p, m, i).is_empty() {
+        g.slot_set_by_player_prev(mut p, mut m, i, component.Stack.empty(), result.clone())
+    }
+    .Some(result)
+}
+
+priv fn Game.slot_set_by_player_prev(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64, move st: component.Stack, previous: component.Stack) {
+    let kind = m.slots[i].kind
+    match kind {
+        .Armor(e) => g.on_equip(mut p, e, previous, st),
+        .OffHand => g.on_equip(mut p, .OffHand, previous, st),
+        _ => {},
+    }
+    g.slot_set(mut p, mut m, i, st)
+}
+
+/// Slot.safeTake.
+pub fn Game.safe_take(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64, amount: i32, max: i32) -> component.Stack {
+    let .Some(taken) = g.try_remove(mut p, mut m, i, amount, max) else { return component.Stack.empty() }
+    g.on_take(mut p, mut m, i, taken)
+    taken
+}
+
+/// Slot.safeInsert: puts up to `amount` of `input` in the slot; `input` keeps the rest.
+pub fn Game.safe_insert(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64, mut input: component.Stack, amount: i32) {
+    if input.is_empty() || !g.may_place(p, m, i, input) { return }
+    let in_slot = g.slot_stack(p, m, i)
+    let n = std.num.min(std.num.min(amount, input.count), g.slot_max(m, i, input) - in_slot.count)
+    if n <= 0 { return }
+    if in_slot.is_empty() {
+        let part = input.with_count(n)
+        input.count -= n
+        g.slot_set_by_player(mut p, mut m, i, part)
+    } else if component.same_item_same_components(in_slot, input) {
+        input.count -= n
+        let grown = in_slot.with_count(in_slot.count + n)
+        g.slot_set_by_player(mut p, mut m, i, grown)
+    }
+}
+
+/// Slot.onTake: result slots consume their inputs.
+pub fn Game.on_take(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64, taken: component.Stack) {
+    match m.slots[i].kind {
+        .CraftResult => g.take_craft_result(mut p, mut m, taken),
+        .FurnaceResult => g.take_furnace_result(mut p, mut m, i, taken),
+        _ => g.slot_changed(mut p, mut m, i),
+    }
+}
+
+// ---- Clicks ----
+
+/// Vanilla's ContainerInput.
+@derive(Copy, Eq, Show)
+pub enum ClickType {
+    Pickup
+    QuickMove
+    Swap
+    Clone
+    Throw
+    QuickCraft
+    PickupAll
+}
+
+pub fn ClickType.from_id(id: i32) -> Option<ClickType> {
+    match id {
+        0 => .Some(.Pickup),
+        1 => .Some(.QuickMove),
+        2 => .Some(.Swap),
+        3 => .Some(.Clone),
+        4 => .Some(.Throw),
+        5 => .Some(.QuickCraft),
+        6 => .Some(.PickupAll),
+        _ => .None,
+    }
+}
+
+priv fn quickcraft_header(mask: i32) -> i32 { mask & 3 }
+priv fn quickcraft_type(mask: i32) -> i32 { (mask >> 2) & 3 }
+
+priv fn Game.can_quick_replace(g: Game, p: PlayerState, m: Menu, i: u64, st: component.Stack, ignore_size: bool) -> bool {
+    let in_slot = g.slot_stack(p, m, i)
+    if in_slot.is_empty() { return true }
+    if !component.same_item_same_components(st, in_slot) { return false }
+    in_slot.count + (if ignore_size { 0 } else { st.count }) <= item.max_stack_size(g.items, st)
+}
+
+priv fn quickcraft_place_count(slots: u64, kind: i32, s: component.Schemas, st: component.Stack) -> i32 {
+    match kind {
+        0 => (st.count.to_f32() / slots.to_f32()).to_i32(),
+        1 => 1,
+        2 => item.max_stack_size(s, st),
+        _ => st.count,
+    }
+}
+
+priv fn Game.reset_quickcraft(g: Game, mut m: Menu) {
+    m.quickcraft_status = 0
+    m.quickcraft_slots = []
+}
+
+/// AbstractContainerMenu.doClick.
+pub fn Game.click(mut g: Game, mut p: PlayerState, mut m: Menu, slot: i32, button: i32, kind: ClickType) {
+    if kind == .QuickCraft {
+        let expected = m.quickcraft_status
+        m.quickcraft_status = quickcraft_header(button)
+        if (expected != 1 || m.quickcraft_status != 2) && expected != m.quickcraft_status {
+            g.reset_quickcraft(mut m)
+        } else if m.carried.is_empty() {
+            g.reset_quickcraft(mut m)
+        } else if m.quickcraft_status == 0 {
+            m.quickcraft_type = quickcraft_type(button)
+            let valid = m.quickcraft_type == 0 || m.quickcraft_type == 1 || (m.quickcraft_type == 2 && p.has_infinite_materials())
+            if valid {
+                m.quickcraft_status = 1
+                m.quickcraft_slots = []
+            } else {
+                g.reset_quickcraft(mut m)
+            }
+        } else if m.quickcraft_status == 1 {
+            if slot < 0 || slot.to_u64() >= m.slots.len() {
+                p.kick_requested = true
+                return
+            }
+            let i = slot.to_u64()
+            let carried = m.carried.clone()
+            if g.can_quick_replace(p, m, i, carried, true) && g.may_place(p, m, i, carried)
+                && (m.quickcraft_type == 2 || carried.count.to_u64() > m.quickcraft_slots.len())
+                && !m.quickcraft_slots.contains(i) {
+                m.quickcraft_slots.push(i)
+            }
+        } else if m.quickcraft_status == 2 {
+            if !m.quickcraft_slots.is_empty() {
+                if m.quickcraft_slots.len() == 1 {
+                    let only = m.quickcraft_slots[0]
+                    let t = m.quickcraft_type
+                    g.reset_quickcraft(mut m)
+                    g.click(mut p, mut m, only.to_i32(), t, .Pickup)
+                    return
+                }
+                let source = m.carried.clone()
+                if source.is_empty() {
+                    g.reset_quickcraft(mut m)
+                    return
+                }
+                let remaining = m.carried.count
+                let targets = m.quickcraft_slots.clone()
+                for i in targets {
+                    let carried = m.carried.clone()
+                    if g.can_quick_replace(p, m, i, carried, true) && g.may_place(p, m, i, carried)
+                        && (m.quickcraft_type == 2 || carried.count.to_u64() >= targets.len()) {
+                        let in_slot = g.slot_stack(p, m, i)
+                        let have = if in_slot.is_empty() { 0 } else { in_slot.count }
+                        let max = std.num.min(item.max_stack_size(g.items, source), g.slot_max(m, i, source))
+                        let n = std.num.min(quickcraft_place_count(targets.len(), m.quickcraft_type, g.items, source) + have, max)
+                        remaining -= n - have
+                        g.slot_set_by_player(mut p, mut m, i, source.with_count(n))
+                    }
+                }
+                m.carried = source.with_count(remaining)
+            }
+            g.reset_quickcraft(mut m)
+        } else {
+            g.reset_quickcraft(mut m)
+        }
+        return
+    }
+    if m.quickcraft_status != 0 {
+        g.reset_quickcraft(mut m)
+        return
+    }
+    if (kind == .Pickup || kind == .QuickMove) && (button == 0 || button == 1) {
+        let primary = button == 0
+        if slot == -999 {
+            if !m.carried.is_empty() {
+                if primary {
+                    let all = std.mem.replace(mut m.carried, component.Stack.empty())
+                    g.drop_item(mut p, all, true)
+                } else {
+                    let one = m.carried.with_count(1)
+                    m.carried.count -= 1
+                    g.drop_item(mut p, one, true)
+                }
+            }
+        } else if kind == .QuickMove {
+            if slot < 0 { return }
+            let i = slot.to_u64()
+            if !g.may_pickup(p, m, i) { return }
+            let moved = g.quick_move(mut p, mut m, i)
+            while !moved.is_empty() && g.slot_stack(p, m, i).item == moved.item {
+                moved = g.quick_move(mut p, mut m, i)
+            }
+        } else {
+            if slot < 0 { return }
+            let i = slot.to_u64()
+            let clicked = g.slot_stack(p, m, i)
+            let carried = m.carried.clone()
+            if !g.click_override(mut p, mut m, i, primary, clicked, carried) {
+                if clicked.is_empty() {
+                    if !carried.is_empty() {
+                        let amount = if primary { carried.count } else { 1 }
+                        let rest = carried.clone()
+                        g.safe_insert(mut p, mut m, i, mut rest, amount)
+                        m.carried = rest
+                    }
+                } else if g.may_pickup(p, m, i) {
+                    if carried.is_empty() {
+                        let amount = if primary { clicked.count } else { (clicked.count + 1) / 2 }
+                        if g.try_remove(mut p, mut m, i, amount, 2147483647) is .Some(taken) {
+                            m.carried = taken.clone()
+                            g.on_take(mut p, mut m, i, taken)
+                        }
+                    } else if g.may_place(p, m, i, carried) {
+                        if component.same_item_same_components(clicked, carried) {
+                            let amount = if primary { carried.count } else { 1 }
+                            let rest = carried.clone()
+                            g.safe_insert(mut p, mut m, i, mut rest, amount)
+                            m.carried = rest
+                        } else if carried.count <= g.slot_max(m, i, carried) {
+                            m.carried = clicked.clone()
+                            g.slot_set_by_player(mut p, mut m, i, carried)
+                        }
+                    } else if component.same_item_same_components(clicked, carried) {
+                        let room = item.max_stack_size(g.items, carried) - carried.count
+                        if g.try_remove(mut p, mut m, i, clicked.count, room) is .Some(taken) {
+                            m.carried = carried.with_count(carried.count + taken.count)
+                            g.on_take(mut p, mut m, i, taken)
+                        }
+                    }
+                }
+            }
+            g.slot_changed(mut p, mut m, i)
+        }
+    } else if kind == .Swap && ((button >= 0 && button < 9) || button == 40) {
+        if slot < 0 || slot.to_u64() >= m.slots.len() {
+            p.kick_requested = true
+            return
+        }
+        let i = slot.to_u64()
+        let b = button.to_u64()
+        let source = p.inventory.get(b)
+        let target = g.slot_stack(p, m, i)
+        if source.is_empty() && target.is_empty() { return }
+        if source.is_empty() {
+            if g.may_pickup(p, m, i) {
+                p.inventory.set(b, target.clone())
+                g.on_swap_craft(mut p, mut m, i, target.count)
+                g.slot_set_by_player(mut p, mut m, i, component.Stack.empty())
+                g.on_take(mut p, mut m, i, target)
+            }
+        } else if target.is_empty() {
+            if g.may_place(p, m, i, source) {
+                let max = g.slot_max(m, i, source)
+                if source.count > max {
+                    p.inventory.set(b, source.with_count(source.count - max))
+                    g.slot_set_by_player(mut p, mut m, i, source.with_count(max))
+                } else {
+                    p.inventory.set(b, component.Stack.empty())
+                    g.slot_set_by_player(mut p, mut m, i, source)
+                }
+            }
+        } else if g.may_pickup(p, m, i) && g.may_place(p, m, i, source) {
+            let max = g.slot_max(m, i, source)
+            if source.count > max {
+                p.inventory.set(b, source.with_count(source.count - max))
+                g.slot_set_by_player(mut p, mut m, i, source.with_count(max))
+                g.on_take(mut p, mut m, i, target.clone())
+                let rest = target.clone()
+                let infinite = p.has_infinite_materials()
+                if !p.inventory.add(g.items, mut rest, infinite) {
+                    g.drop_item(mut p, rest, true)
+                }
+            } else {
+                p.inventory.set(b, target.clone())
+                g.slot_set_by_player(mut p, mut m, i, source)
+                g.on_take(mut p, mut m, i, target)
+            }
+        }
+    } else if kind == .Clone && p.has_infinite_materials() && m.carried.is_empty() && slot >= 0 {
+        if slot.to_u64() >= m.slots.len() {
+            p.kick_requested = true
+            return
+        }
+        let st = g.slot_stack(p, m, slot.to_u64())
+        if !st.is_empty() { m.carried = st.with_count(item.max_stack_size(g.items, st)) }
+    } else if kind == .Throw && m.carried.is_empty() && slot >= 0 {
+        if slot.to_u64() >= m.slots.len() {
+            p.kick_requested = true
+            return
+        }
+        let i = slot.to_u64()
+        let amount = if button == 0 { 1 } else { g.slot_stack(p, m, i).count }
+        if !p.can_drop_items() { return }
+        let taken = g.safe_take(mut p, mut m, i, amount, 2147483647)
+        g.drop_item(mut p, taken.clone(), true)
+        if button == 1 {
+            while !taken.is_empty() && g.slot_stack(p, m, i).item == taken.item {
+                if !p.can_drop_items() { return }
+                taken = g.safe_take(mut p, mut m, i, amount, 2147483647)
+                g.drop_item(mut p, taken.clone(), true)
+            }
+        }
+    } else if kind == .PickupAll && slot >= 0 {
+        if slot.to_u64() >= m.slots.len() {
+            p.kick_requested = true
+            return
+        }
+        let i = slot.to_u64()
+        let carried = m.carried.clone()
+        if !carried.is_empty() && (g.slot_stack(p, m, i).is_empty() || !g.may_pickup(p, m, i)) {
+            let n = m.slots.len().to_i64()
+            let start: i64 = if button == 0 { 0 } else { n - 1 }
+            let step: i64 = if button == 0 { 1 } else { -1 }
+            for pass in 0..2 {
+                let j = start
+                while j >= 0 && j < n && m.carried.count < item.max_stack_size(g.items, m.carried) {
+                    let t = j.to_u64()
+                    let st = g.slot_stack(p, m, t)
+                    if !st.is_empty() && g.can_quick_replace(p, m, t, m.carried, true) && g.may_pickup(p, m, t)
+                        && g.can_take_for_pick_all(m, t) {
+                        if pass != 0 || st.count != item.max_stack_size(g.items, st) {
+                            let room = item.max_stack_size(g.items, m.carried) - m.carried.count
+                            let removed = g.safe_take(mut p, mut m, t, st.count, room)
+                            m.carried.count += removed.count
+                        }
+                    }
+                    j += step
+                }
+            }
+        }
+    }
+}
+
+priv fn Game.can_take_for_pick_all(g: Game, m: Menu, i: u64) -> bool {
+    m.slots[i].store != .Output
+}
+
+/// Items that react when another stack is put on them (bundles). Answers whether it handled
+/// the click.
+pub fn Game.click_override(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64, primary: bool, clicked: component.Stack, carried: component.Stack) -> bool {
+    false
+}
+
+pub fn Game.on_swap_craft(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64, count: i32) {}
+
+/// AbstractContainerMenu.moveItemStackTo: `st` keeps what did not move.
+pub fn Game.move_to(mut g: Game, mut p: PlayerState, mut m: Menu, mut st: component.Stack, start: u64, end: u64, backwards: bool) -> bool {
+    let changed = false
+    if item.is_stackable(g.items, st) {
+        let d: i64 = if backwards { end.to_i64() - 1 } else { start.to_i64() }
+        while !st.is_empty() && (if backwards { d >= start.to_i64() } else { d < end.to_i64() }) {
+            let i = d.to_u64()
+            let target = g.slot_stack(p, m, i)
+            if !target.is_empty() && component.same_item_same_components(st, target) {
+                let total = target.count + st.count
+                let max = g.slot_max(m, i, target)
+                if total <= max {
+                    st.count = 0
+                    g.slot_put(mut p, mut m, i, target.with_count(total))
+                    changed = true
+                } else if target.count < max {
+                    st.count -= max - target.count
+                    g.slot_put(mut p, mut m, i, target.with_count(max))
+                    changed = true
+                }
+            }
+            d += if backwards { -1 } else { 1 }
+        }
+    }
+    if !st.is_empty() {
+        let d: i64 = if backwards { end.to_i64() - 1 } else { start.to_i64() }
+        while if backwards { d >= start.to_i64() } else { d < end.to_i64() } {
+            let i = d.to_u64()
+            let target = g.slot_stack(p, m, i)
+            if target.is_empty() && g.may_place(p, m, i, st) {
+                let max = g.slot_max(m, i, st)
+                let n = std.num.min(st.count, max)
+                let part = st.with_count(n)
+                st.count -= n
+                g.slot_set_by_player(mut p, mut m, i, part)
+                changed = true
+                break
+            }
+            d += if backwards { -1 } else { 1 }
+        }
+    }
+    changed
+}
+
+// ---- Synchronisation ----
+
+priv fn remote_matches(s: component.Schemas, mut r: Remote, local: component.Stack) -> bool {
+    match r {
+        .Known(st) => component.stacks_match(st, local),
+        .Hashed(h) => {
+            if s.hash_matches(h, local) {
+                r = .Known(local.clone())
+                true
+            } else {
+                false
+            }
+        },
+        .Unknown => false,
+    }
+}
+
+/// AbstractContainerMenu.broadcastChanges.
+pub fn Game.broadcast_changes(mut g: Game, mut p: PlayerState, mut m: Menu) {
+    for i in 0..m.slots.len() {
+        let current = g.slot_stack(p, m, i)
+        g.trigger_slot_listener(mut p, mut m, i, current)
+        if !m.suppress_remote {
+            let r = std.mem.replace(mut m.remote[i], .Unknown)
+            let ok = remote_matches(g.items, mut r, current)
+            m.remote[i] = r
+            if !ok {
+                m.remote[i] = .Known(current.clone())
+                let id = m.increment_state_id()
+                g.emit(.SetSlot { player: p.id, container: m.container_id, state: id, slot: i.to_i32(), stack: current })
+            }
+        }
+    }
+    if !m.suppress_remote {
+        let r = std.mem.replace(mut m.remote_carried, .Unknown)
+        let ok = remote_matches(g.items, mut r, m.carried)
+        m.remote_carried = r
+        if !ok {
+            m.remote_carried = .Known(m.carried.clone())
+            g.emit(.SetCursor { player: p.id, stack: m.carried.clone() })
+        }
+    }
+    for i in 0..m.data.len() {
+        if !m.suppress_remote && m.remote_data[i] != m.data[i] {
+            m.remote_data[i] = m.data[i]
+            g.emit(.SetData { player: p.id, container: m.container_id, id: i.to_i32(), value: m.data[i] })
+        }
+    }
+}
+
+/// AbstractContainerMenu.sendAllDataToRemote.
+pub fn Game.send_all(mut g: Game, mut p: PlayerState, mut m: Menu) {
+    let items: Vec<component.Stack> = []
+    for i in 0..m.slots.len() {
+        let st = g.slot_stack(p, m, i)
+        m.remote[i] = .Known(st.clone())
+        items.push(st)
+    }
+    m.remote_carried = .Known(m.carried.clone())
+    for i in 0..m.data.len() { m.remote_data[i] = m.data[i] }
+    let id = m.increment_state_id()
+    g.emit(.SetContent { player: p.id, container: m.container_id, state: id, items, carried: m.carried.clone() })
+    for i in 0..m.data.len() {
+        g.emit(.SetData { player: p.id, container: m.container_id, id: i.to_i32(), value: m.remote_data[i] })
+    }
+}
+
+/// One container click (serverbound container_click, decoded by the server).
+pub struct ClickPacket {
+    pub container_id: i32
+    pub state_id: i32
+    pub slot: i16
+    pub button: i8
+    pub kind: i32
+    pub changed: Vec<(i16, component.HashedStack)> = []
+    pub carried: component.HashedStack = component.HashedStack.empty()
+}
+
+
+/// ServerGamePacketListenerImpl.handleContainerClick on the current menu.
+pub fn Game.handle_click(mut g: Game, mut p: PlayerState, mut m: Menu, c: ClickPacket) {
+    if m.container_id != c.container_id { return }
+    if p.is_spectator() || p.is_dead() {
+        g.send_all(mut p, mut m)
+        return
+    }
+    if !g.still_valid(p, m) { return }
+    let slot = c.slot.to_i32()
+    if !m.is_valid_slot_index(slot) { return }
+    let .Some(kind) = ClickType.from_id(c.kind) else { return }
+    let resync = c.state_id != m.state_id
+    m.suppress_remote = true
+    g.click(mut p, mut m, slot, c.button.to_i32(), kind)
+    for (s, h) in c.changed {
+        if s >= 0 && s.to_u64() < m.remote.len() { m.remote[s.to_u64()] = .Hashed(h.clone()) }
+    }
+    m.remote_carried = .Hashed(c.carried.clone())
+    m.suppress_remote = false
+    if resync { g.send_all(mut p, mut m) } else { g.broadcast_changes(mut p, mut m) }
+}
+
+/// triggerSlotListeners with ServerPlayer's listener: a changed inventory slot (not a result
+/// slot) fires the inventory_changed trigger.
+pub fn Game.trigger_slot_listener(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64, current: component.Stack) {
+    if component.stacks_match(m.last[i], current) { return }
+    m.last[i] = current.clone()
+    let slot = m.slots[i]
+    if slot.kind == .CraftResult || slot.kind == .FurnaceResult { return }
+    if slot.store == .Inventory { g.trigger_inventory_changed(mut p, current) }
+}

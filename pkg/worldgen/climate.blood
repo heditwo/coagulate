@@ -1,0 +1,302 @@
+/// `Climate`: quantized climate parameters and the R-tree that finds the nearest parameter point.
+namespace worldgen
+
+pub const CLIMATE_DIMENSIONS: u64 = 7
+
+priv const CHILDREN_PER_NODE: u64 = 19
+
+/// `Climate.quantizeCoord`: the float product, then a saturating cast to long.
+pub fn quantize_coord(v: f32) -> i64 { (v * 10000.0f32).to_i64() }
+
+/// `Climate.Parameter`.
+@derive(Copy, Eq, Show)
+pub struct Param {
+    pub min: i64
+    pub max: i64
+}
+
+pub fn Param.point(v: f32) -> Param { Param.span(v, v) }
+
+pub fn Param.span(min: f32, max: f32) -> Param { Param { min: quantize_coord(min), max: quantize_coord(max) } }
+
+/// `Parameter.span(Parameter, Parameter)`.
+pub fn Param.join(a: Param, b: Param) -> Param { Param { min: a.min, max: b.max } }
+
+/// The `+ 1` makes the upper bound exclusive, as in vanilla.
+@overflow(wrap)
+pub fn Param.distance(p: Param, target: i64) -> i64 {
+    let above = target - p.max + 1
+    let below = p.min - target
+    if above > 0 { above } else { std.num.max(below, 0) }
+}
+
+/// `Climate.TargetPoint`.
+@derive(Copy, Eq, Show)
+pub struct TargetPoint {
+    pub temperature: i64
+    pub humidity: i64
+    pub continentalness: i64
+    pub erosion: i64
+    pub depth: i64
+    pub weirdness: i64
+}
+
+/// `Climate.target`.
+pub fn TargetPoint.of(temperature: f32, humidity: f32, continentalness: f32, erosion: f32, depth: f32, weirdness: f32) -> TargetPoint {
+    TargetPoint {
+        temperature: quantize_coord(temperature), humidity: quantize_coord(humidity), continentalness: quantize_coord(continentalness),
+        erosion: quantize_coord(erosion), depth: quantize_coord(depth), weirdness: quantize_coord(weirdness),
+    }
+}
+
+pub fn TargetPoint.to_array(t: TargetPoint) -> Vec<i64> { [t.temperature, t.humidity, t.continentalness, t.erosion, t.depth, t.weirdness, 0] }
+
+/// `Climate.ParameterPoint` as its parameter space: the six parameters, then the offset as a point.
+pub struct ParamPoint {
+    pub space: Vec<Param>
+}
+
+pub fn ParamPoint.of(temperature: Param, humidity: Param, continentalness: Param, erosion: Param, depth: Param, weirdness: Param, offset: f32) -> ParamPoint {
+    let o = quantize_coord(offset)
+    ParamPoint { space: [temperature, humidity, continentalness, erosion, depth, weirdness, Param { min: o, max: o }] }
+}
+
+/// `ParameterPoint.fitness`.
+@overflow(wrap)
+pub fn ParamPoint.fitness(p: ParamPoint, t: TargetPoint) -> i64 {
+    let a = t.to_array()
+    let total: i64 = 0
+    for i in 0..6 {
+        let d = p.space[i].distance(a[i])
+        total += d * d
+    }
+    let o = p.space[6].min
+    total + o * o
+}
+
+priv struct RNode {
+    space: Vec<Param>
+    children: Vec<u32>
+    value: u32
+    leaf: bool
+}
+
+/// `Climate.ParameterList` with its `RTree`. The values are biome indices.
+pub struct ClimateList {
+    pub points: Vec<ParamPoint>
+    pub values: Vec<u32>
+    priv nodes: Vec<RNode>
+    priv root: u32
+    /// `RTree.lastResult`: the search starts from the previous leaf, so on equal distances the result depends on the previous query, as in vanilla.
+    priv last: i64
+}
+
+pub fn ClimateList.empty() -> ClimateList { ClimateList { points: [], values: [], nodes: [], root: 0, last: -1 } }
+
+pub fn ClimateList.new(move points: Vec<ParamPoint>, move values: Vec<u32>) -> ClimateList {
+    let list = ClimateList { points, values, nodes: [], root: 0, last: -1 }
+    if list.points.is_empty() { return list }
+    let leaves: Vec<u32> = []
+    for i in 0..list.points.len() {
+        list.nodes.push(RNode { space: list.points[i].space.clone(), children: [], value: list.values[i], leaf: true })
+        leaves.push(i.to_u32())
+    }
+    list.root = list.build(move leaves)
+    list
+}
+
+pub fn ClimateList.is_empty(l: ClimateList) -> bool { l.nodes.is_empty() }
+
+/// Forgets the last result, like a new thread in vanilla.
+pub fn ClimateList.reset_last(mut l: ClimateList) { l.last = -1 }
+
+priv fn center(p: Param) -> i64 { (p.min + p.max) / 2 }
+
+priv fn abs_i64(v: i64) -> i64 { if v < 0 { -v } else { v } }
+
+priv fn ClimateList.add_subtree(mut l: ClimateList, move children: Vec<u32>) -> u32 {
+    let space: Vec<Param> = []
+    for d in 0..CLIMATE_DIMENSIONS {
+        let p = l.nodes[children[0].to_u64()].space[d]
+        for c in children {
+            let q = l.nodes[c.to_u64()].space[d]
+            p = Param { min: std.num.min(q.min, p.min), max: std.num.max(q.max, p.max) }
+        }
+        space.push(p)
+    }
+    let id = l.nodes.len().to_u32()
+    l.nodes.push(RNode { space, children, value: 0, leaf: false })
+    id
+}
+
+priv fn ClimateList.build(mut l: ClimateList, move children: Vec<u32>) -> u32 {
+    if children.len() == 1 { return children[0] }
+    if children.len() <= CHILDREN_PER_NODE {
+        let keys: Vec<Vec<i64>> = []
+        for c in children {
+            let total: i64 = 0
+            for d in 0..CLIMATE_DIMENSIONS { total += abs_i64(center(l.nodes[c.to_u64()].space[d])) }
+            keys.push([total])
+        }
+        stable_sort(mut children, keys)
+        return l.add_subtree(move children)
+    }
+    let min_cost = std.i64.MAX
+    let min_dimension: u64 = 0
+    let min_buckets: Vec<Vec<u32>> = []
+    for d in 0..CLIMATE_DIMENSIONS {
+        l.sort_nodes(mut children, d, false)
+        let buckets = bucketize(children)
+        let total: i64 = 0
+        for b in buckets { total += l.cost(b) }
+        if min_cost > total {
+            min_cost = total
+            min_dimension = d
+            min_buckets = buckets
+        }
+    }
+    // The buckets are sorted as subtrees, by their spanned parameter space.
+    let bucket_nodes: Vec<u32> = []
+    for b in min_buckets { bucket_nodes.push(l.add_subtree(b.clone())) }
+    l.sort_nodes(mut bucket_nodes, min_dimension, true)
+    let built: Vec<u32> = []
+    for b in bucket_nodes {
+        let kids = l.nodes[b.to_u64()].children.clone()
+        built.push(l.build(move kids))
+    }
+    l.add_subtree(move built)
+}
+
+priv fn ClimateList.cost(l: ClimateList, children: Vec<u32>) -> i64 {
+    let result: i64 = 0
+    for d in 0..CLIMATE_DIMENSIONS {
+        let p = l.nodes[children[0].to_u64()].space[d]
+        for c in children {
+            let q = l.nodes[c.to_u64()].space[d]
+            p = Param { min: std.num.min(q.min, p.min), max: std.num.max(q.max, p.max) }
+        }
+        result += abs_i64(p.max - p.min)
+    }
+    result
+}
+
+priv fn ClimateList.sort_nodes(l: ClimateList, mut children: Vec<u32>, dimension: u64, absolute: bool) {
+    let keys: Vec<Vec<i64>> = []
+    for c in children {
+        let k: Vec<i64> = []
+        for i in 0..CLIMATE_DIMENSIONS {
+            let v = center(l.nodes[c.to_u64()].space[(dimension + i) % CLIMATE_DIMENSIONS])
+            k.push(if absolute { abs_i64(v) } else { v })
+        }
+        keys.push(k)
+    }
+    stable_sort(mut children, keys)
+}
+
+priv fn bucketize(nodes: Vec<u32>) -> Vec<Vec<u32>> {
+    let n = nodes.len().to_f64() - 0.01
+    let power = std.f64.floor(java_log(n) / java_log(CHILDREN_PER_NODE.to_f64()))
+    let expected = std.f64.pow(CHILDREN_PER_NODE.to_f64(), power).to_i64().to_u64()
+    let buckets: Vec<Vec<u32>> = []
+    let current: Vec<u32> = []
+    for c in nodes {
+        current.push(c)
+        if current.len() >= expected {
+            buckets.push(std.mem.take(mut current))
+        }
+    }
+    if !current.is_empty() { buckets.push(current) }
+    buckets
+}
+
+priv fn keys_less(a: Vec<i64>, b: Vec<i64>) -> bool {
+    for i in 0..a.len() {
+        if a[i] < b[i] { return true }
+        if a[i] > b[i] { return false }
+    }
+    false
+}
+
+/// A stable merge sort, because `List.sort` is stable and equal keys keep their order.
+priv fn stable_sort(mut items: Vec<u32>, keys: Vec<Vec<i64>>) {
+    let n = items.len()
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    let tmp: Vec<u64> = Vec.filled(n, 0u64)
+    let width: u64 = 1
+    while width < n {
+        let start: u64 = 0
+        while start < n {
+            let mid = std.num.min(start + width, n)
+            let end = std.num.min(start + 2 * width, n)
+            let i = start
+            let j = mid
+            let k = start
+            while k < end {
+                if i < mid && (j >= end || !keys_less(keys[order[j]], keys[order[i]])) {
+                    tmp[k] = order[i]
+                    i += 1
+                } else {
+                    tmp[k] = order[j]
+                    j += 1
+                }
+                k += 1
+            }
+            start = end
+        }
+        for x in 0..n { order[x] = tmp[x] }
+        width = width * 2
+    }
+    let copy = items.clone()
+    for x in 0..n { items[x] = copy[order[x]] }
+}
+
+@overflow(wrap)
+priv fn ClimateList.distance(l: ClimateList, node: u32, target: Vec<i64>) -> i64 {
+    let space = l.nodes[node.to_u64()].space
+    let total: i64 = 0
+    for i in 0..CLIMATE_DIMENSIONS {
+        let d = space[i].distance(target[i])
+        total += d * d
+    }
+    total
+}
+
+priv fn ClimateList.search(l: ClimateList, node: u32, target: Vec<i64>, candidate: i64) -> u32 {
+    if l.nodes[node.to_u64()].leaf { return node }
+    let min_distance = if candidate < 0 { std.i64.MAX } else { l.distance(candidate.to_u32(), target) }
+    let closest = candidate
+    for child in l.nodes[node.to_u64()].children {
+        let child_distance = l.distance(child, target)
+        if min_distance > child_distance {
+            let leaf = l.search(child, target, closest)
+            let leaf_distance = if child == leaf { child_distance } else { l.distance(leaf, target) }
+            if min_distance > leaf_distance {
+                min_distance = leaf_distance
+                closest = leaf.to_i64()
+            }
+        }
+    }
+    closest.to_u32()
+}
+
+/// `ParameterList.findValue`.
+pub fn ClimateList.find(mut l: ClimateList, t: TargetPoint) -> u32 {
+    let leaf = l.search(l.root, t.to_array(), l.last)
+    l.last = leaf.to_i64()
+    l.nodes[leaf.to_u64()].value
+}
+
+/// `ParameterList.findValueBruteForce`.
+pub fn ClimateList.find_brute_force(l: ClimateList, t: TargetPoint) -> u32 {
+    let best = l.points[0].fitness(t)
+    let value = l.values[0]
+    for i in 1..l.points.len() {
+        let f = l.points[i].fitness(t)
+        if f < best {
+            best = f
+            value = l.values[i]
+        }
+    }
+    value
+}

@@ -1,0 +1,130 @@
+// Using the held item in the air: ServerGamePacketListenerImpl.handleUseItem, ServerPlayerGameMode.useItem
+// and the Item.use behaviours.
+namespace gameplay
+
+pub struct UseItem {
+    pub main_hand: bool
+    pub sequence: i32
+    pub yaw: f32
+    pub pitch: f32
+}
+
+/// Mth.wrapDegrees.
+pub fn wrap_degrees(v: f32) -> f32 {
+    let w = v - (v / 360.0).floor() * 360.0
+    if w >= 180.0 { w - 360.0 } else { w }
+}
+
+/// handleUseItem.
+pub fn Game.handle_use_item(mut g: Game, mut level: world.Level, id: u64, u: UseItem) {
+    let .Some(found) = g.take_player(id) else { return }
+    let p = found
+    if u.sequence >= 0 { p.ack_up_to = std.num.max(u.sequence, p.ack_up_to) } else { p.kick_requested = true }
+    let slot = if u.main_hand { p.inventory.selected } else { SLOT_OFFHAND }
+    let held = p.inventory.get(slot)
+    if !held.is_empty() {
+        let yaw = wrap_degrees(u.yaw)
+        let pitch = wrap_degrees(u.pitch)
+        if yaw != p.yaw || pitch != p.pitch {
+            p.yaw = yaw
+            p.pitch = pitch
+        }
+        let anim = g.interact_animation(held)
+        if g.use_item(mut level, mut p, slot, u.main_hand).should_swing() {
+            let _ = g.swing(mut p, u.main_hand, anim, false)
+        }
+    }
+    g.put_player(p)
+}
+
+/// ServerPlayerGameMode.useItem.
+pub fn Game.use_item(mut g: Game, mut level: world.Level, mut p: PlayerState, slot: u64, main_hand: bool) -> Interaction {
+    if p.game_mode == SPECTATOR { return .Pass }
+    let before = p.inventory.get(slot)
+    let result = g.item_use(mut level, mut p, slot, main_hand)
+    let after = p.inventory.get(slot)
+    let unchanged = component.stacks_match(before, after) && g.use_duration(after) <= 0
+    if unchanged { return result }
+    if result == .Fail && g.use_duration(after) > 0 && !p.using_item { return result }
+    if !p.using_item {
+        let m = std.mem.replace(mut p.inventory_menu, Menu.new(.Player, 0))
+        g.send_all(mut p, mut m)
+        p.inventory_menu = m
+    }
+    result
+}
+
+/// ItemStack.getUseDuration: the consumable time in ticks, else 0. Coagulate gap: bows, crossbows,
+/// tridents, spyglasses, horns and brushes have their own durations.
+pub fn Game.use_duration(g: Game, st: component.Stack) -> i32 {
+    let .Some(c) = g.items.get(st, vanilla.id.data_component_type.CONSUMABLE) else { return 0 }
+    let .Some(cc) = c.as_compound() else { return 0 }
+    let secs = if cc.get("consume_seconds") is .Some(t) { t.as_f64() ?? 1.6 } else { 1.6 }
+    (secs.to_f32() * 20.0).to_i32()
+}
+
+/// Item.use and the item classes that override it.
+pub fn Game.item_use(mut g: Game, mut level: world.Level, mut p: PlayerState, slot: u64, main_hand: bool) -> Interaction {
+    let st = p.inventory.get(slot)
+    let cls = vanilla.item.item_class(st.item) ?? "Item"
+    if cls == "WrittenBookItem" || cls == "WritableBookItem" {
+        g.open_item_gui(mut p, slot, main_hand)
+        return .Success
+    }
+    if g.items.has(st, vanilla.id.data_component_type.CONSUMABLE) {
+        return g.start_consuming(mut level, mut p, slot, main_hand)
+    }
+    if g.items.get(st, vanilla.id.data_component_type.EQUIPPABLE) is .Some(eq) {
+        let swappable = if eq.as_compound() is .Some(c) { (c.get_i64("swappable") ?? 1) != 0 } else { true }
+        if swappable && g.items.get(st, vanilla.id.data_component_type.CONSUMABLE).is_none() {
+            return g.swap_with_equipment(mut p, slot)
+        }
+    }
+    .Pass
+}
+
+/// ServerPlayer.openItemGui: a written book is marked resolved, then Open Book.
+pub fn Game.open_item_gui(mut g: Game, mut p: PlayerState, slot: u64, main_hand: bool) {
+    let st = p.inventory.get(slot)
+    let kind = vanilla.id.data_component_type.WRITTEN_BOOK_CONTENT
+    let .Some(content) = g.items.get(st, kind) else { return }
+    let .Some(c) = content.as_compound() else { return }
+    if (c.get_i64("resolved") ?? 0) == 0 {
+        // Coagulate gap: selector, score and NBT text contents are not resolved, only marked.
+        let next = c.to_owned()
+        next.put_byte("resolved", 1)
+        g.items.set(mut st, kind, nbt.Tag.compound(next))
+        p.inventory.set(slot, st)
+        g.tick_menu(mut p)
+    }
+    g.emit(.OpenBook { player: p.id, main_hand })
+}
+
+/// Equippable.swapWithEquipmentSlot.
+pub fn Game.swap_with_equipment(mut g: Game, mut p: PlayerState, slot: u64) -> Interaction {
+    let in_hand = p.inventory.get(slot)
+    let target = equipment_slot_for(g.items, in_hand)
+    if target == .MainHand || !is_equippable_in(g.items, in_hand, target) { return .Pass }
+    let eq_slot = target.inventory_slot()
+    let in_equipment = p.inventory.get(eq_slot)
+    let binding = has_enchantment(g.items, in_equipment, "minecraft:binding_curse")
+    if (binding && !p.is_creative()) || component.same_item_same_components(in_hand, in_equipment) { return .Fail }
+    if in_hand.count <= 1 {
+        // copyAndClear empties the hand stack itself unless the player is creative, so an empty
+        // equipment slot leaves the survival hand empty.
+        let hand_after = if !in_equipment.is_empty() { in_equipment.clone() } else if p.is_creative() { in_hand.clone() } else { component.Stack.empty() }
+        g.on_equip(mut p, target, in_equipment, in_hand)
+        p.inventory.set(eq_slot, in_hand.clone())
+        p.inventory.set(slot, hand_after)
+    } else {
+        let to_inventory = in_equipment.clone()
+        let to_equipment = in_hand.with_count(1)
+        if !p.is_creative() { p.inventory.set(slot, in_hand.with_count(in_hand.count - 1)) }
+        g.on_equip(mut p, target, in_equipment, to_equipment)
+        p.inventory.set(eq_slot, to_equipment)
+        let rest = to_inventory
+        let infinite = p.has_infinite_materials()
+        if !rest.is_empty() && !p.inventory.add(g.items, mut rest, infinite) { g.drop_item(mut p, rest, false) }
+    }
+    .Success
+}

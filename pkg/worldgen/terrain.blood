@@ -1,0 +1,503 @@
+/// Terrain filling: `NoiseChunk`, `Aquifer`, `NoiseColumn`, `ChunkTerrainBuilder` and the
+/// eroded badlands and frozen ocean `SurfaceExtensions`.
+namespace worldgen
+
+pub const DIM_MIN_Y: i32 = -2032
+pub const WAY_BELOW_MIN_Y: i32 = -32512
+
+@derive(Copy, Eq)
+pub struct FluidStatus {
+    pub level: i32
+    pub fluid: u32
+}
+
+pub fn FluidStatus.at(s: FluidStatus, y: i32) -> u32 { if y < s.level { s.fluid } else { AIR } }
+
+/// The global fluid picker of `NoiseBasedChunkGenerator`.
+@derive(Copy)
+pub struct FluidPicker {
+    pub sea_level: i32
+    pub default_fluid: u32
+    pub water: u32
+    pub lava: u32
+}
+
+pub fn FluidPicker.compute(p: FluidPicker, y: i32) -> FluidStatus {
+    if y < std.num.min(-54, p.sea_level) { FluidStatus { level: -54, fluid: p.lava } } else { FluidStatus { level: p.sea_level, fluid: p.default_fluid } }
+}
+
+priv fn unpack_x(l: i64) -> i32 { (l >> 38).to_i32() }
+
+priv fn unpack_y(l: i64) -> i32 { ((l << 52) >> 52).to_i32() }
+
+priv fn unpack_z(l: i64) -> i32 { ((l << 26) >> 38).to_i32() }
+
+/// `Aquifer`: the noise-based one, or the disabled one when `enabled` is false.
+pub struct Aquifer {
+    pub enabled: bool
+    pub picker: FluidPicker
+    pub barrier: u32
+    pub floodedness: u32
+    pub spread: u32
+    pub lava: u32
+    pub exclusion: u32
+    pub surface: u32
+    pub random: Positional
+    pub cache: Vec<Option<FluidStatus>>
+    pub location_cache: Vec<i64>
+    pub schedule_update: bool
+    pub skip_above_y: i32
+    pub min_grid_x: i32
+    pub min_grid_y: i32
+    pub min_grid_z: i32
+    pub grid_size_x: i32
+    pub grid_size_z: i32
+    pub surface_cache: Map<i64, i32>
+}
+
+priv fn grid_y(b: i32) -> i32 { floor_div(b, 12) }
+
+priv fn chunk_pack(x: i32, z: i32) -> i64 { (x.to_i64() & 0xFFFFFFFF) | ((z.to_i64() & 0xFFFFFFFF) << 32) }
+
+pub fn Aquifer.disabled(picker: FluidPicker) -> Aquifer {
+    Aquifer {
+        enabled: false, picker, barrier: 0, floodedness: 0, spread: 0, lava: 0, exclusion: 0, surface: 0,
+        random: Positional { kind: .Legacy, lo: 0, hi: 0 }, cache: [], location_cache: [], schedule_update: false, skip_above_y: 0,
+        min_grid_x: 0, min_grid_y: 0, min_grid_z: 0, grid_size_x: 0, grid_size_z: 0, surface_cache: Map.new(),
+    }
+}
+
+/// `NoiseBasedAquifer`; the samplers are compiled `Aquifer.Config` functions.
+pub fn Aquifer.noise_based(rs: RandomState, mut ctx: Ctx, samplers: Vec<u32>, random: Positional, v: Volume, picker: FluidPicker) -> Aquifer {
+    let a = Aquifer.disabled(picker)
+    a.enabled = true
+    a.barrier = samplers[0]
+    a.floodedness = samplers[1]
+    a.spread = samplers[2]
+    a.lava = samplers[3]
+    a.exclusion = samplers[4]
+    a.surface = samplers[5]
+    a.random = random
+    a.min_grid_x = ((v.min_x - 5) >> 4)
+    let max_grid_x = ((v.max_x() - 5) >> 4) + 1
+    a.grid_size_x = max_grid_x - a.min_grid_x + 1
+    a.min_grid_y = grid_y(v.min_y + 1) - 1
+    let max_grid_y = grid_y(v.max_y() + 1) + 1
+    let grid_size_y = max_grid_y - a.min_grid_y + 1
+    a.min_grid_z = ((v.min_z - 5) >> 4)
+    let max_grid_z = ((v.max_z() - 5) >> 4) + 1
+    a.grid_size_z = max_grid_z - a.min_grid_z + 1
+    let total = (a.grid_size_x * grid_size_y * a.grid_size_z).to_u64()
+    a.cache = Vec.filled(total, Option.None)
+    a.location_cache = Vec.filled(total, std.i64.MAX)
+    let max_surface = a.max_surface_level(rs, mut ctx, a.min_grid_x << 4, a.min_grid_z << 4, (max_grid_x << 4) + 9, (max_grid_z << 4) + 9)
+    let skip_grid_y = grid_y(max_surface + 8 + 12) + 1
+    a.skip_above_y = skip_grid_y * 12 + 11 - 1
+    a
+}
+
+priv fn Aquifer.max_surface_level(mut a: Aquifer, rs: RandomState, mut ctx: Ctx, min_x: i32, min_z: i32, max_x: i32, max_z: i32) -> i32 {
+    let qx0 = min_x >> 2
+    let qx1 = max_x >> 2
+    let qz0 = min_z >> 2
+    let qz1 = max_z >> 2
+    let v = Volume.of(qx1 - qx0 + 1, 1, qz1 - qz0 + 1, qx0 << 2, 0, qz0 << 2, 4, 1, 4)
+    let b = buffer(v.size())
+    rs.samplers.volume(mut ctx, a.surface, mut b, v)
+    let max_y: i32 = std.i32.MIN
+    for x in 0..v.size_x {
+        for z in 0..v.size_z {
+            let level = floor_f32_i32(b[v.index(x, 0, z)])
+            a.surface_cache.insert(chunk_pack(v.block_x(x), v.block_z(z)), level)
+            if level > max_y { max_y = level }
+        }
+    }
+    max_y
+}
+
+priv fn Aquifer.surface_level(mut a: Aquifer, rs: RandomState, mut ctx: Ctx, x: i32, z: i32) -> i32 {
+    let qx = (x >> 2) << 2
+    let qz = (z >> 2) << 2
+    let key = chunk_pack(qx, qz)
+    if a.surface_cache.lookup(key) is .Some(v) { return v }
+    let v = floor_f32_i32(rs.samplers.value(mut ctx, a.surface, qx, 0, qz))
+    a.surface_cache.insert(key, v)
+    v
+}
+
+priv fn Aquifer.index(a: Aquifer, gx: i32, gy: i32, gz: i32) -> u64 {
+    (((gy - a.min_grid_y) * a.grid_size_z + (gz - a.min_grid_z)) * a.grid_size_x + (gx - a.min_grid_x)).to_u64()
+}
+
+priv fn similarity(d1: i32, d2: i32) -> f64 { 1.0 - (d2 - d1).to_f64() / 25.0 }
+
+priv fn flowing_update_similarity() -> f64 { similarity(100, 144) }
+
+/// `Aquifer.computeSubstance`: a fluid or air state, or `SOLID`.
+pub fn Aquifer.compute_substance(mut a: Aquifer, rs: RandomState, mut ctx: Ctx, x: i32, y: i32, z: i32, density: f64) -> u32 {
+    if !a.enabled { return if density > 0.0 { SOLID } else { a.picker.compute(y).at(y) } }
+    if density > 0.0 {
+        a.schedule_update = false
+        return SOLID
+    }
+    let global = a.picker.compute(y)
+    if y > a.skip_above_y {
+        a.schedule_update = false
+        return global.at(y)
+    }
+    if global.at(y) == a.picker.lava {
+        a.schedule_update = false
+        return a.picker.lava
+    }
+    let xa = (x - 5) >> 4
+    let ya = grid_y(y + 1)
+    let za = (z - 5) >> 4
+    let d1: i32 = std.i32.MAX
+    let d2: i32 = std.i32.MAX
+    let d3: i32 = std.i32.MAX
+    let d4: i32 = std.i32.MAX
+    let c1: u64 = 0
+    let c2: u64 = 0
+    let c3: u64 = 0
+    let c4: u64 = 0
+    for x1 in 0i32..=1 {
+        for y1 in -1i32..=1 {
+            for z1 in 0i32..=1 {
+                let gx = xa + x1
+                let gy = ya + y1
+                let gz = za + z1
+                let index = a.index(gx, gy, gz)
+                let location = a.location_cache[index]
+                if location == std.i64.MAX {
+                    let r = a.random.at(gx, gy, gz)
+                    let lx = (gx << 4) + r.next_int_bound(10)
+                    let ly = gy * 12 + r.next_int_bound(9)
+                    let lz = (gz << 4) + r.next_int_bound(10)
+                    location = pack_block_pos(lx, ly, lz)
+                    a.location_cache[index] = location
+                }
+                let dx = unpack_x(location) - x
+                let dy = unpack_y(location) - y
+                let dz = unpack_z(location) - z
+                let nd = dx * dx + dy * dy + dz * dz
+                if d1 >= nd {
+                    c4 = c3
+                    c3 = c2
+                    c2 = c1
+                    c1 = index
+                    d4 = d3
+                    d3 = d2
+                    d2 = d1
+                    d1 = nd
+                } else if d2 >= nd {
+                    c4 = c3
+                    c3 = c2
+                    c2 = index
+                    d4 = d3
+                    d3 = d2
+                    d2 = nd
+                } else if d3 >= nd {
+                    c4 = c3
+                    c3 = index
+                    d4 = d3
+                    d3 = nd
+                } else if d4 >= nd {
+                    c4 = index
+                    d4 = nd
+                }
+            }
+        }
+    }
+    let s1 = a.status(rs, mut ctx, c1)
+    let sim12 = similarity(d1, d2)
+    let fluid = s1.at(y)
+    let flowing = flowing_update_similarity()
+    if sim12 <= 0.0 {
+        if sim12 >= flowing {
+            let s2 = a.status(rs, mut ctx, c2)
+            a.schedule_update = s1 != s2
+        } else {
+            a.schedule_update = false
+        }
+        return fluid
+    }
+    if fluid == a.picker.water && a.picker.compute(y - 1).at(y - 1) == a.picker.lava {
+        a.schedule_update = true
+        return fluid
+    }
+    let barrier: f64 = std.f64.NAN
+    let s2 = a.status(rs, mut ctx, c2)
+    let b12 = sim12 * a.pressure(rs, mut ctx, x, y, z, mut barrier, s1, s2)
+    if density + b12 > 0.0 {
+        a.schedule_update = false
+        return SOLID
+    }
+    let s3 = a.status(rs, mut ctx, c3)
+    let sim13 = similarity(d1, d3)
+    if sim13 > 0.0 {
+        let b13 = sim12 * sim13 * a.pressure(rs, mut ctx, x, y, z, mut barrier, s1, s3)
+        if density + b13 > 0.0 {
+            a.schedule_update = false
+            return SOLID
+        }
+    }
+    let sim23 = similarity(d2, d3)
+    if sim23 > 0.0 {
+        let b23 = sim12 * sim23 * a.pressure(rs, mut ctx, x, y, z, mut barrier, s2, s3)
+        if density + b23 > 0.0 {
+            a.schedule_update = false
+            return SOLID
+        }
+    }
+    let flow12 = s1 != s2
+    let flow23 = sim23 >= flowing && s2 != s3
+    let flow13 = sim13 >= flowing && s1 != s3
+    if !flow12 && !flow23 && !flow13 {
+        a.schedule_update = sim13 >= flowing && similarity(d1, d4) >= flowing && s1 != a.status(rs, mut ctx, c4)
+    } else {
+        a.schedule_update = true
+    }
+    fluid
+}
+
+priv fn Aquifer.pressure(mut a: Aquifer, rs: RandomState, mut ctx: Ctx, x: i32, y: i32, z: i32, mut barrier: f64, s1: FluidStatus, s2: FluidStatus) -> f64 {
+    let t1 = s1.at(y)
+    let t2 = s2.at(y)
+    let water = a.picker.water
+    let lava = a.picker.lava
+    if (t1 == lava && t2 == water) || (t1 == water && t2 == lava) { return 2.0 }
+    let diff = std.num.max(s1.level - s2.level, s2.level - s1.level)
+    if diff == 0 { return 0.0 }
+    let average = 0.5 * (s1.level + s2.level).to_f64()
+    let above = y.to_f64() + 0.5 - average
+    let base = diff.to_f64() / 2.0
+    let toward_middle = base - std.f64.abs(above)
+    let gradient: f64 = 0.0
+    if above > 0.0 {
+        let center = 0.0 + toward_middle
+        gradient = if center > 0.0 { center / 1.5 } else { center / 2.5 }
+    } else {
+        let center = 3.0 + toward_middle
+        gradient = if center > 0.0 { center / 3.0 } else { center / 10.0 }
+    }
+    let noise: f64 = 0.0
+    if !(gradient < -2.0) && !(gradient > 2.0) {
+        if barrier != barrier {
+            barrier = rs.samplers.value(mut ctx, a.barrier, x, y, z).to_f64()
+        }
+        noise = barrier
+    }
+    2.0 * (noise + gradient)
+}
+
+priv fn Aquifer.status(mut a: Aquifer, rs: RandomState, mut ctx: Ctx, index: u64) -> FluidStatus {
+    if a.cache[index] is .Some(s) { return s }
+    let location = a.location_cache[index]
+    let s = a.compute_fluid(rs, mut ctx, unpack_x(location), unpack_y(location), unpack_z(location))
+    a.cache[index] = .Some(s)
+    s
+}
+
+const SURFACE_OFFSETS_X: [i32; 13] = [0, -2, -1, 0, 1, -3, -2, -1, 1, -2, -1, 0, 1]
+const SURFACE_OFFSETS_Z: [i32; 13] = [0, -1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1]
+
+priv fn Aquifer.compute_fluid(mut a: Aquifer, rs: RandomState, mut ctx: Ctx, x: i32, y: i32, z: i32) -> FluidStatus {
+    let global = a.picker.compute(y)
+    let lowest: i32 = std.i32.MAX
+    let top = y + 12
+    let bottom = y - 12
+    let center_under_fluid = false
+    for k in 0..13 {
+        let sx = x + (SURFACE_OFFSETS_X[k] << 4)
+        let sz = z + (SURFACE_OFFSETS_Z[k] << 4)
+        let level = a.surface_level(rs, mut ctx, sx, sz)
+        let adjusted = level + 8
+        let start = k == 0
+        if start && bottom > adjusted { return global }
+        let pokes = top > adjusted
+        if pokes || start {
+            let at_surface = a.picker.compute(adjusted)
+            if at_surface.at(adjusted) != AIR {
+                if start { center_under_fluid = true }
+                if pokes { return at_surface }
+            }
+        }
+        lowest = std.num.min(lowest, level)
+    }
+    let level = a.surface_fluid_level(rs, mut ctx, x, y, z, global, lowest, center_under_fluid)
+    FluidStatus { level, fluid: a.fluid_type(rs, mut ctx, x, y, z, global, level) }
+}
+
+priv fn Aquifer.surface_fluid_level(mut a: Aquifer, rs: RandomState, mut ctx: Ctx, x: i32, y: i32, z: i32, global: FluidStatus, lowest: i32, center_under_fluid: bool) -> i32 {
+    let partially: f64 = -1.0
+    let fully: f64 = -1.0
+    if !(rs.samplers.value(mut ctx, a.exclusion, x, y, z).to_f64() > 0.0) {
+        let below = lowest + 8 - y
+        let factor = if center_under_fluid { clamped_map_f64(below.to_f64(), 0.0, 64.0, 1.0, 0.0) } else { 0.0 }
+        let noise = clamp_f64(rs.samplers.value(mut ctx, a.floodedness, x, y, z).to_f64(), -1.0, 1.0)
+        let fully_threshold = map_f64(factor, 1.0, 0.0, -0.3, 0.8)
+        let partially_threshold = map_f64(factor, 1.0, 0.0, -0.8, 0.4)
+        partially = noise - partially_threshold
+        fully = noise - fully_threshold
+    }
+    if fully > 0.0 { return global.level }
+    if partially > 0.0 {
+        let cx = floor_div(x, 16)
+        let cy = floor_div(y, 40)
+        let cz = floor_div(z, 16)
+        let middle = cy * 40 + 20
+        let spread = (rs.samplers.value(mut ctx, a.spread, cx, cy, cz) * 10.0f32).to_f64()
+        let quantized = floor_i32(spread / 3.0) * 3
+        return std.num.min(lowest, middle + quantized)
+    }
+    WAY_BELOW_MIN_Y
+}
+
+priv fn Aquifer.fluid_type(mut a: Aquifer, rs: RandomState, mut ctx: Ctx, x: i32, y: i32, z: i32, global: FluidStatus, level: i32) -> u32 {
+    let fluid = global.fluid
+    if level <= -10 && level != WAY_BELOW_MIN_Y && global.fluid != a.picker.lava {
+        let v = rs.samplers.value(mut ctx, a.lava, floor_div(x, 64), floor_div(y, 40), floor_div(z, 64)).to_f64()
+        if std.f64.abs(v) > 0.3 { fluid = a.picker.lava }
+    }
+    fluid
+}
+
+// ---- NoiseChunk ----
+
+pub struct NoiseColumn {
+    pub min_y: i32
+    pub blocks: Vec<u32>
+    pub fluid_updates: Vec<bool>
+    pub top_index: i32
+    pub gradient_x: i32
+    pub gradient_z: i32
+}
+
+pub fn NoiseColumn.block_y(c: NoiseColumn, i: i32) -> i32 { i + c.min_y }
+
+pub fn NoiseColumn.get(c: NoiseColumn, y: i32) -> u32 {
+    let i = y - c.min_y
+    if i >= 0 && i < c.blocks.len().to_i32() { c.blocks[i.to_u64()] } else { AIR }
+}
+
+pub fn NoiseColumn.set_solid(mut c: NoiseColumn, y: i32) {
+    let i = y - c.min_y
+    c.blocks[i.to_u64()] = SOLID
+    c.top_index = std.num.max(c.top_index, i)
+}
+
+pub fn NoiseColumn.ceiling_below(c: NoiseColumn, index: i32) -> i32 {
+    loop (p: i32 = index - 1) {
+        if p < 0 { break WAY_BELOW_MIN_Y }
+        if c.blocks[p.to_u64()] != SOLID { break p + 1 }
+        continue(p - 1)
+    }
+}
+
+pub struct NoiseChunk {
+    pub volume: Volume
+    pub aquifer: Aquifer
+    pub density: Vec<f32>
+    pub column_max_ys: Vec<i32>
+}
+
+pub fn NoiseChunk.new(rs: RandomState, mut ctx: Ctx, v: Volume, final_density: u32, aquifer_samplers: Option<Vec<u32>>, picker: FluidPicker) -> NoiseChunk {
+    let aquifer = if aquifer_samplers is .Some(s) {
+        Aquifer.noise_based(rs, mut ctx, s, rs.random_factory("minecraft:aquifer"), v, picker)
+    } else {
+        Aquifer.disabled(picker)
+    }
+    let density = buffer(v.size())
+    rs.samplers.volume(mut ctx, final_density, mut density, v)
+    let chunk = NoiseChunk { volume: v, aquifer, density, column_max_ys: Vec.filled((v.size_x * v.size_z).to_u64(), 0i32) }
+    for z in 0..v.size_z {
+        for x in 0..v.size_x {
+            let m = chunk.find_column_max_y(rs, mut ctx, x, z)
+            chunk.column_max_ys[(x + z * v.size_x).to_u64()] = m
+        }
+    }
+    chunk
+}
+
+priv fn NoiseChunk.find_column_max_y(mut c: NoiseChunk, rs: RandomState, mut ctx: Ctx, x: i32, z: i32) -> i32 {
+    let v = c.volume
+    let bx = v.block_x(x)
+    let bz = v.block_z(z)
+    let index = v.index(x, v.size_y - 1, z)
+    loop (y: i32 = v.size_y - 1) {
+        if y < 0 { break -1 }
+        let d = c.density[index]
+        let block = c.aquifer.compute_substance(rs, mut ctx, bx, v.block_y(y), bz, d.to_f64())
+        if block != AIR { break y }
+        if index > 0 { index -= 1 }
+        continue(y - 1)
+    }
+}
+
+priv fn NoiseChunk.max_y_at(c: NoiseChunk, x: i32, z: i32) -> i32 { c.column_max_ys[(x + z * c.volume.size_x).to_u64()] }
+
+pub fn NoiseChunk.prepare_column(mut c: NoiseChunk, rs: RandomState, mut ctx: Ctx, x: i32, z: i32) -> NoiseColumn {
+    let v = c.volume
+    let max_y = c.max_y_at(x, z)
+    let col = NoiseColumn {
+        min_y: v.min_y, blocks: Vec.filled(v.size_y.to_u64(), AIR), fluid_updates: Vec.filled(v.size_y.to_u64(), false), top_index: max_y,
+        gradient_x: c.max_y_at(std.num.min(x + 1, v.size_x - 1), z) - c.max_y_at(std.num.max(x - 1, 0), z),
+        gradient_z: c.max_y_at(x, std.num.min(z + 1, v.size_z - 1)) - c.max_y_at(x, std.num.max(z - 1, 0)),
+    }
+    let bx = v.block_x(x)
+    let bz = v.block_z(z)
+    let index = v.index(x, 0, z)
+    for y in 0i32..=max_y {
+        let d = c.density[index]
+        index += 1
+        let block = c.aquifer.compute_substance(rs, mut ctx, bx, v.block_y(y), bz, d.to_f64())
+        if block != AIR {
+            col.blocks[y.to_u64()] = block
+            if block != SOLID && c.aquifer.enabled && c.aquifer.schedule_update { col.fluid_updates[y.to_u64()] = true }
+        }
+    }
+    col
+}
+
+pub fn NoiseChunk.volume_with_blocks(c: NoiseChunk) -> Volume {
+    let max_index: i32 = std.i32.MIN
+    for m in c.column_max_ys { if m > max_index { max_index = m } }
+    let max_block_y = c.volume.block_y(max_index)
+    let v = c.volume
+    Volume.blocks(v.size_x, std.num.max(max_block_y - v.min_y + 1, 1), v.size_z, v.min_x, v.min_y, v.min_z)
+}
+
+// ---- Terrain output ----
+
+/// The blocks of one chunk column after terrain filling, indexed `((y - min_y) * 16 + z) * 16 + x`.
+pub struct TerrainChunk {
+    pub min_x: i32
+    pub min_z: i32
+    pub min_y: i32
+    pub height: i32
+    pub blocks: Vec<u32>
+    /// Positions marked for post-processing (fluid ticks), as packed block positions.
+    pub post_processing: Vec<i64>
+}
+
+pub fn TerrainChunk.new(min_x: i32, min_z: i32, min_y: i32, height: i32) -> TerrainChunk {
+    TerrainChunk { min_x, min_z, min_y, height, blocks: Vec.filled((16 * 16 * height).to_u64(), AIR), post_processing: [] }
+}
+
+pub fn TerrainChunk.index(c: TerrainChunk, x: i32, y: i32, z: i32) -> u64 { (((y - c.min_y) * 16 + (z & 15)) * 16 + (x & 15)).to_u64() }
+
+pub fn TerrainChunk.get(c: TerrainChunk, x: i32, y: i32, z: i32) -> u32 {
+    if y < c.min_y || y >= c.min_y + c.height { return AIR }
+    c.blocks[c.index(x, y, z)]
+}
+
+pub fn TerrainChunk.set(mut c: TerrainChunk, x: i32, y: i32, z: i32, state: u32) {
+    if y < c.min_y || y >= c.min_y + c.height { return }
+    let i = c.index(x, y, z)
+    c.blocks[i] = state
+}
+
+pub fn TerrainChunk.mark(mut c: TerrainChunk, x: i32, y: i32, z: i32) {
+    let p = pack_block_pos(x, y, z)
+    if !c.post_processing.contains(p) { c.post_processing.push(p) }
+}

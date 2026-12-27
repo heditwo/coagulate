@@ -1,0 +1,675 @@
+// The world on disk in vanilla 26.4.1's layout, through pkg/anvil: level.dat, the data/minecraft
+// saved data files, and the overworld region files. All calls block, so the tick thread runs
+// them (autosave, save-all, stop) and the start-up code before the tick thread exists.
+namespace coagulate.persist
+
+pub const DATA_VERSION: i32 = 5141
+pub const SECTION_COUNT: u32 = 24
+pub const MIN_SECTION: i32 = -4
+
+pub fn region_dir(dir: str) -> str {
+    std.path.join(dir, "dimensions/minecraft/overworld/region")
+}
+
+pub fn data_dir(dir: str) -> str {
+    std.path.join(dir, "data/minecraft")
+}
+
+pub fn overworld_data_dir(dir: str) -> str {
+    std.path.join(dir, "dimensions/minecraft/overworld/data/minecraft")
+}
+
+// ---- Block states ----
+
+/// The disk form of a state: the block id, and every property unless it is the default state.
+pub fn block_state_of(state: u32) -> anvil.BlockState {
+    let block = vanilla.block.block_of(state) ?? 0
+    let name = vanilla.block.name(block) ?? "minecraft:air"
+    let out = anvil.BlockState.new(name)
+    if vanilla.block.default_state(block) == .Some(state) {
+        return out
+    }
+    for i in 0..vanilla.block.property_count(block) {
+        let .Some(key) = vanilla.block.property_name(block, i) else { continue }
+        let .Some(value) = vanilla.block.value(state, key) else { continue }
+        out = out.with(key, value)
+    }
+    out
+}
+
+/// The state of a disk block state. Unknown blocks become air; unknown or missing properties keep
+/// the default value, as vanilla reads them.
+pub fn state_of(b: anvil.BlockState, air: u32) -> u32 {
+    let .Some(block) = vanilla.block.by_name(b.name) else { return air }
+    let state = vanilla.block.default_state(block) ?? air
+    for p in b.properties {
+        state = vanilla.block.with_value(state, p.key, p.value) ?? state
+    }
+    state
+}
+
+pub fn biome_name(id: u32) -> str {
+    match vanilla.Registry.by_name("minecraft:worldgen/biome") {
+        .Some(r) => r.entry_name(id) ?? "minecraft:plains",
+        .None => "minecraft:plains",
+    }
+}
+
+// ---- Chunks ----
+
+priv fn empty_lists(n: u32) -> nbt.Tag {
+    let items: Vec<nbt.Tag> = []
+    for _ in 0..n {
+        items.push(nbt.Tag.empty_list(.End))
+    }
+    nbt.Tag.list(items)
+}
+
+/// The disk form of a chunk. Light is left out (no isLightOn), so vanilla lights it on load.
+pub fn to_anvil(chunk: world.Chunk, air: u32, game_time: i64) -> anvil.Chunk {
+    let out = anvil.Chunk.new(chunk.x, chunk.z, MIN_SECTION, 0, "minecraft:plains")
+    out.last_update = game_time
+    out.status = world.status_name(chunk.status)
+    out.is_light_on = chunk.light_on
+    // SerializableChunkData.write: noise biomes exist from noise_biomes until features drops them.
+    let noise_biomes = chunk.status >= world.STATUS_NOISE_BIOMES && chunk.status < world.STATUS_FEATURES
+    let below = light_of(chunk, MIN_SECTION - 1)
+    if below.0 is .Some(_) || below.1 is .Some(_) {
+        let sec = anvil.Section { y: (MIN_SECTION - 1).to_i8(), block_states: .None, biomes: .None, block_light: below.0, sky_light: below.1, rest: nbt.Compound.new() }
+        out.sections.push(sec)
+    }
+    for s in 0..chunk.sections.len() {
+        let section = chunk.sections[s]
+        let values = section.blocks.values()
+        let palette: Vec<u32> = []
+        let indices: Vec<u16> = Vec.with_capacity(world.SECTION_VOLUME)
+        for v in values {
+            let k = match palette.find_index({ p => p == v }) {
+                .Some(k) => k,
+                .None => {
+                    palette.push(v)
+                    palette.len() - 1
+                },
+            }
+            indices.push(k.to_u16())
+        }
+        let states: Vec<anvil.BlockState> = []
+        for v in palette {
+            states.push(block_state_of(v))
+        }
+        let n = states.len()
+        let data: Option<Vec<i64>> = if n > 1 { .Some(anvil.pack(indices, anvil.BitsRule.Blocks.bits(n))) } else { .None }
+        let blocks = anvil.Paletted.from_packed(states, data, .Blocks) ?? anvil.Paletted.uniform(anvil.BlockState.new("minecraft:air"))
+        let sec = anvil.Section.empty((MIN_SECTION + s.to_i32()).to_i8(), biome_name(section.biomes.get(0)))
+        sec.block_states = .Some(blocks)
+        if section.biomes.bits > 0 {
+            let bvalues = section.biomes.values()
+            let bpalette: Vec<u32> = []
+            let bindices: Vec<u16> = Vec.with_capacity(world.SECTION_VOLUME)
+            for v in bvalues {
+                let k = match bpalette.find_index({ q => q == v }) {
+                    .Some(k) => k,
+                    .None => {
+                        bpalette.push(v)
+                        bpalette.len() - 1
+                    },
+                }
+                bindices.push(k.to_u16())
+            }
+            let names: Vec<str> = []
+            for v in bpalette {
+                names.push(biome_name(v))
+            }
+            let n = names.len()
+            let bdata: Option<Vec<i64>> = if n > 1 { .Some(anvil.pack(bindices, anvil.BitsRule.Biomes.bits(n))) } else { .None }
+            if (try anvil.Paletted.from_packed(names, bdata, .Biomes)).ok() is .Some(b) {
+                sec.biomes = .Some(b)
+            }
+        }
+        let (block_light, sky_light) = light_of(chunk, MIN_SECTION + s.to_i32())
+        sec.block_light = block_light
+        sec.sky_light = sky_light
+        if noise_biomes {
+            let nb = nbt.Compound.new()
+            nb.put("palette", nbt.Tag.list([nbt.Tag.string("minecraft:plains")]))
+            sec.rest.put("noise_biomes", nbt.Tag.compound(move nb))
+        }
+        out.sections.push(sec)
+    }
+    let above = light_of(chunk, MIN_SECTION + chunk.sections.len().to_i32())
+    if above.0 is .Some(_) || above.1 is .Some(_) {
+        out.sections.push(anvil.Section { y: (MIN_SECTION + chunk.sections.len().to_i32()).to_i8(), block_states: .None, biomes: .None, block_light: above.0, sky_light: above.1, rest: nbt.Compound.new() })
+    }
+    if chunk.status < world.STATUS_FULL {
+        // Proto chunks: no heightmaps before the terrain step, and an entities list.
+        // TODO(worldgen): the worldgen heightmaps of terrain, features and initialize_light chunks.
+        out.rest.put("PostProcessing", empty_lists(SECTION_COUNT))
+        out.rest.put("block_ticks", nbt.Tag.empty_list(.Compound))
+        out.rest.put("entities", nbt.Tag.empty_list(.Compound))
+        out.rest.put("fluid_ticks", nbt.Tag.empty_list(.Compound))
+        let structures = nbt.Compound.new()
+        structures.put("References", nbt.Tag.compound(nbt.Compound.new()))
+        structures.put("starts", nbt.Tag.compound(nbt.Compound.new()))
+        out.rest.put("structures", nbt.Tag.compound(move structures))
+        if chunk.status < world.STATUS_TERRAIN {
+            return out
+        }
+    }
+    let heights = coagulate.chunk.column_heights(chunk, air)
+    let values: Vec<u16> = []
+    for h in heights {
+        values.push(h.to_u16())
+    }
+    let bits = anvil.heightmap_bits(coagulate.flat.HEIGHT.to_u64())
+    for name in ["MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES", "OCEAN_FLOOR", "WORLD_SURFACE"] {
+        out.heightmaps.push(anvil.Heightmap.from_values(name, values, bits))
+    }
+    let keys: Vec<i64> = chunk.block_entities.keys()
+    keys.sort()
+    for k in keys {
+        if chunk.block_entities.get_view(k) is .Some(be) {
+            let y = (k >> 8).to_i32()
+            let tag = world.full_tag(be.to_owned(), chunk.x * 16 + (k & 15).to_i32(), y, chunk.z * 16 + ((k >> 4) & 15).to_i32())
+            tag.put_byte("keepPacked", 0)
+            out.block_entities.push(tag)
+        }
+    }
+    if chunk.status == world.STATUS_FULL {
+        out.rest.put("PostProcessing", empty_lists(SECTION_COUNT))
+        out.rest.put("block_ticks", nbt.Tag.empty_list(.Compound))
+        out.rest.put("fluid_ticks", nbt.Tag.empty_list(.Compound))
+        let structures = nbt.Compound.new()
+        structures.put("References", nbt.Tag.compound(nbt.Compound.new()))
+        structures.put("starts", nbt.Tag.compound(nbt.Compound.new()))
+        out.rest.put("structures", nbt.Tag.compound(move structures))
+    }
+    out
+}
+
+priv fn light_of(chunk: world.Chunk, y: i32) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    for l in chunk.light {
+        if l.y == y {
+            let block: Option<Vec<u8>> = if l.block.is_empty() { .None } else { .Some(l.block.clone()) }
+            let sky: Option<Vec<u8>> = if l.sky.is_empty() { .None } else { .Some(l.sky.clone()) }
+            return (block, sky)
+        }
+    }
+    (.None, .None)
+}
+
+/// A chunk read from disk, with the sections Coagulate uses (y -4 to 19).
+pub fn from_anvil(c: anvil.Chunk, air: u32, default_biome: u32) -> world.Chunk {
+    let sections: Vec<world.Section> = []
+    let biomes = vanilla.Registry.by_name("minecraft:worldgen/biome")
+    for s in 0..SECTION_COUNT {
+        let y = MIN_SECTION + s.to_i32()
+        let found = c.section_at(y * 16)
+        let section = match found {
+            .None => world.Section { blocks: world.Container.single(air), biomes: world.Container.single(default_biome), non_air: 0 },
+            .Some(i) => {
+                let disk = c.sections[i]
+                let biome = match disk.biomes {
+                    .Some(b) => {
+                        let ids: Vec<u32> = []
+                        for name in b.palette {
+                            ids.push(match biomes {
+                                .Some(r) => r.entry_id(name) ?? default_biome,
+                                .None => default_biome,
+                            })
+                        }
+                        if ids.len() == 1 {
+                            world.Container.single(ids[0])
+                        } else {
+                            let values: Vec<u32> = Vec.with_capacity(world.SECTION_VOLUME)
+                            for k in 0..world.SECTION_VOLUME {
+                                values.push(ids[b.index_at(k)])
+                            }
+                            world.Container.from_values(values, world.Format.biomes())
+                        }
+                    },
+                    .None => world.Container.single(default_biome),
+                }
+                match disk.block_states {
+                    .None => world.Section { blocks: world.Container.single(air), biomes: biome, non_air: 0 },
+                    .Some(p) => {
+                        let mapped: Vec<u32> = []
+                        for b in p.palette {
+                            mapped.push(state_of(b, air))
+                        }
+                        let values: Vec<u32> = Vec.with_capacity(world.SECTION_VOLUME)
+                        let non_air: u32 = 0
+                        for k in 0..world.SECTION_VOLUME {
+                            let v = mapped[p.index_at(k)]
+                            if v != air {
+                                non_air += 1
+                            }
+                            values.push(v)
+                        }
+                        world.Section { blocks: world.Container.from_values(values, world.Format.blocks()), biomes: biome, non_air }
+                    },
+                }
+            },
+        }
+        sections.push(section)
+    }
+    let block_entities: Map<i64, world.BlockEntity> = Map.new()
+    for tag in c.block_entities {
+        let data = tag.clone()
+        let x = data.get_i64("x") ?? 0
+        let y = data.get_i64("y") ?? 0
+        let z = data.get_i64("z") ?? 0
+        let .Some(kind) = data.get_str("id") else { continue }
+        let kind_name = kind.to_owned()
+        for key in ["x", "y", "z", "id", "keepPacked"] {
+            let _ = data.remove(key)
+        }
+        block_entities.insert(world.block_entity_key(x.to_i32(), y.to_i32(), z.to_i32()), world.BlockEntity { kind: kind_name, data })
+    }
+    let light: Vec<world.SectionLight> = []
+    for s in c.sections {
+        if s.block_light is .Some(_) || s.sky_light is .Some(_) {
+            light.push(world.SectionLight { y: s.y.to_i32(), block: s.block_light.clone() ?? [], sky: s.sky_light.clone() ?? [] })
+        }
+    }
+    let status = world.status_of(c.status) ?? world.STATUS_EMPTY
+    world.Chunk { x: c.x, z: c.z, sections, block_entities, status, light_on: c.is_light_on, light }
+}
+
+// ---- Region files ----
+
+priv fn region_path(dir: str, cx: i32, cz: i32) -> str {
+    let (rx, rz) = anvil.region_of(cx, cz)
+    std.path.join(region_dir(dir), anvil.region_file_name(rx, rz))
+}
+
+/// Reads one chunk, or `.None` when it was never saved. A damaged chunk is reported as `.None`
+/// too, and the world generator makes it again, as vanilla does.
+pub fn load_chunk(dir: str, cx: i32, cz: i32, air: u32, default_biome: u32) -> Option<world.Chunk> needs { std.sys.Fs } {
+    let path = region_path(dir, cx, cz)
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(path) ?? []
+    let parsed = (try anvil.Region.parse(bytes)).ok()
+    let .Some(r) = parsed else { return .None }
+    let .Some(root) = read_root(dir, r, cx, cz) else { return .None }
+    let chunk = try anvil.Chunk.from_nbt(root)
+    let .Some(c) = chunk.ok() else { return .None }
+    if c.status != "minecraft:full" {
+        return .None
+    }
+    .Some(from_anvil(c, air, default_biome))
+}
+
+/// The NBT of one chunk in a parsed region file, also when it is in its own c.X.Z.mcc file
+/// (vanilla does that for chunks of 1 MiB or more).
+pub fn read_root(dir: str, r: anvil.Region, cx: i32, cz: i32) -> Option<nbt.Compound> needs { std.sys.Fs } {
+    let read = try r.read(anvil.chunk_index(cx, cz), anvil.ReadOptions {})
+    if read is .Err(.External { compression }) {
+        let bytes = std.sys.Fs.read(std.path.join(region_dir(dir), anvil.external_file_name(cx, cz))) ?? []
+        return (try anvil.decode_external(bytes, compression, anvil.ReadOptions {})).ok()
+    }
+    let .Some(.Some(root)) = read.ok() else { return .None }
+    .Some(root)
+}
+
+/// Writes chunks, grouped by region file. Answers how many were written.
+pub fn save_chunks(dir: str, chunks: [(world.Chunk, i64)], air: u32, now_s: u32) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(region_dir(dir))?
+    let paths: Vec<str> = []
+    for (c, _) in chunks {
+        let p = region_path(dir, c.x, c.z)
+        if !paths.contains(p) {
+            paths.push(p)
+        }
+    }
+    let written: u64 = 0
+    for path in paths {
+        let exists = std.sys.Fs.exists(path)?
+        let rf = if exists {
+            let bytes = std.sys.Fs.read(path)?
+            (try anvil.Region.parse(bytes)).ok() ?? anvil.Region.new()
+        } else {
+            anvil.Region.new()
+        }
+        for (c, game_time) in chunks {
+            if region_path(dir, c.x, c.z) != path {
+                continue
+            }
+            let root = to_anvil(c, air, game_time).to_nbt()
+            let .Some(result) = (try rf.write(anvil.chunk_index(c.x, c.z), root, .Zlib, now_s)).ok() else { continue }
+            let external = std.path.join(region_dir(dir), anvil.external_file_name(c.x, c.z))
+            if result.external is .Some(bytes) {
+                std.sys.Fs.write_atomic(external, bytes)?
+            } else if result.remove_external {
+                if std.sys.Fs.exists(external)? {
+                    std.sys.Fs.remove(external)?
+                }
+            }
+            written += 1
+        }
+        std.sys.Fs.write_atomic(path, rf.bytes())?
+    }
+    written
+}
+
+// ---- Saved data files ----
+
+priv fn saved_data(move data: nbt.Compound) -> Vec<u8> {
+    let root = nbt.Compound.new()
+    root.put_int("DataVersion", DATA_VERSION)
+    root.put("data", nbt.Tag.compound(move data))
+    anvil.write_gzip_nbt("", nbt.Tag.compound(move root)) ?? []
+}
+
+priv fn read_saved_data(path: str) -> Option<nbt.Compound> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(path) ?? []
+    let decoded = try anvil.read_gzip_nbt(bytes, nbt.Options.file())
+    let .Some(d) = decoded.ok() else { return .None }
+    let .Some(root) = d.tag.as_compound() else { return .None }
+    let .Some(data) = root.get_compound("data") else { return .None }
+    .Some(data.to_owned())
+}
+
+/// What Coagulate keeps of a world besides its chunks.
+pub struct WorldInfo {
+    level_name: str
+    seed: i64
+    flat_layers: Vec<(str, u32)>
+    flat_biome: str
+    game_time: i64
+    clock: i64
+    spawn_x: i32
+    spawn_y: i32
+    spawn_z: i32
+    difficulty: str
+    hardcore: bool
+    game_type: i32
+    rules: coagulate.rules.Rules
+    raining: bool
+    thundering: bool
+    rain_time: i64
+    thunder_time: i64
+    clear_time: i64
+    forced: Vec<i64>
+}
+
+priv fn put_flag(mut c: nbt.Compound, key: str, v: bool) {
+    c.put_byte(key, if v { 1 } else { 0 })
+}
+
+/// Writes level.dat and the saved data files that a flat 26.4.1 world has.
+pub fn save_info(dir: str, info: WorldInfo, now_ms: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(data_dir(dir))?
+    std.sys.Fs.make_dir_all(overworld_data_dir(dir))?
+    // An existing level.dat keeps the fields Coagulate does not know, for example DataPacks.
+    let level_path = std.path.join(dir, "level.dat")
+    let previous: Option<anvil.LevelData> = if std.sys.Fs.exists(level_path) ?? false {
+        let old = std.sys.Fs.read(level_path) ?? []
+        (try anvil.read_level_dat(old)).ok()
+    } else {
+        .None
+    }
+    let fresh = previous.is_none()
+    let level = previous ?? anvil.LevelData.new(info.level_name, info.spawn_x, info.spawn_y, info.spawn_z)
+    if fresh {
+        // A new vanilla 26.4.1 world lists the experimental packs it does not enable.
+        let packs = nbt.Compound.new()
+        let disabled: Vec<nbt.Tag> = []
+        for name in ["minecart_improvements", "redstone_experiments", "trade_rebalance"] {
+            disabled.push(nbt.Tag.string(name))
+        }
+        packs.put("Disabled", nbt.Tag.list(disabled))
+        packs.put("Enabled", nbt.Tag.list([nbt.Tag.string("vanilla")]))
+        level.rest.put("DataPacks", nbt.Tag.compound(move packs))
+    }
+    level.level_name = info.level_name.clone()
+    level.spawn.x = info.spawn_x
+    level.spawn.y = info.spawn_y
+    level.spawn.z = info.spawn_z
+    level.time = info.game_time
+    level.last_played = now_ms
+    level.difficulty = info.difficulty.clone()
+    level.hardcore = info.hardcore
+    level.game_type = info.game_type
+    let bytes = anvil.write_level_dat(level) ?? []
+    std.sys.Fs.write_atomic(level_path, bytes)?
+
+    let layers: Vec<nbt.Tag> = []
+    for (block, height) in info.flat_layers {
+        let l = nbt.Compound.new()
+        l.put_string("block", block)
+        l.put_int("height", height.to_i32())
+        layers.push(nbt.Tag.compound(move l))
+    }
+    let settings = nbt.Compound.new()
+    settings.put_string("biome", info.flat_biome)
+    put_flag(mut settings, "features", false)
+    put_flag(mut settings, "lakes", false)
+    settings.put("layers", nbt.Tag.list(layers))
+    let generator = nbt.Compound.new()
+    generator.put("settings", nbt.Tag.compound(move settings))
+    generator.put_string("type", "minecraft:flat")
+    let overworld = nbt.Compound.new()
+    overworld.put("generator", nbt.Tag.compound(move generator))
+    overworld.put_string("type", "minecraft:overworld")
+    let end_source = nbt.Compound.new()
+    end_source.put_string("type", "minecraft:the_end")
+    let end_gen = nbt.Compound.new()
+    end_gen.put("biome_source", nbt.Tag.compound(move end_source))
+    end_gen.put_string("settings", "minecraft:end")
+    end_gen.put_string("type", "minecraft:noise")
+    let the_end = nbt.Compound.new()
+    the_end.put("generator", nbt.Tag.compound(move end_gen))
+    the_end.put_string("type", "minecraft:the_end")
+    let nether_source = nbt.Compound.new()
+    nether_source.put_string("preset", "minecraft:nether")
+    nether_source.put_string("type", "minecraft:multi_noise")
+    let nether_gen = nbt.Compound.new()
+    nether_gen.put("biome_source", nbt.Tag.compound(move nether_source))
+    nether_gen.put_string("settings", "minecraft:nether")
+    nether_gen.put_string("type", "minecraft:noise")
+    let nether = nbt.Compound.new()
+    nether.put("generator", nbt.Tag.compound(move nether_gen))
+    nether.put_string("type", "minecraft:the_nether")
+    let dims = nbt.Compound.new()
+    dims.put("minecraft:overworld", nbt.Tag.compound(move overworld))
+    dims.put("minecraft:the_end", nbt.Tag.compound(move the_end))
+    dims.put("minecraft:the_nether", nbt.Tag.compound(move nether))
+    let gen = nbt.Compound.new()
+    put_flag(mut gen, "bonus_chest", false)
+    gen.put("dimensions", nbt.Tag.compound(move dims))
+    put_flag(mut gen, "generate_structures", false)
+    gen.put_long("seed", info.seed)
+    std.sys.Fs.write_atomic(std.path.join(data_dir(dir), "world_gen_settings.dat"), saved_data(gen))?
+
+    let rules = nbt.Compound.new()
+    for r in info.rules.list {
+        match r.kind {
+            .Bool => rules.put_byte("minecraft:${r.name}", r.value.to_i8()),
+            .Int => rules.put_int("minecraft:${r.name}", r.value.to_i32()),
+        }
+    }
+    std.sys.Fs.write_atomic(std.path.join(data_dir(dir), "game_rules.dat"), saved_data(rules))?
+
+    let weather = nbt.Compound.new()
+    weather.put_int("clear_weather_time", info.clear_time.to_i32())
+    weather.put_int("rain_time", info.rain_time.to_i32())
+    put_flag(mut weather, "raining", info.raining)
+    weather.put_int("thunder_time", info.thunder_time.to_i32())
+    put_flag(mut weather, "thundering", info.thundering)
+    std.sys.Fs.write_atomic(std.path.join(data_dir(dir), "weather.dat"), saved_data(weather))?
+
+    let clocks = nbt.Compound.new()
+    let ow = nbt.Compound.new()
+    ow.put_long("total_ticks", info.clock)
+    clocks.put("minecraft:overworld", nbt.Tag.compound(move ow))
+    let end = nbt.Compound.new()
+    end.put_long("total_ticks", info.game_time)
+    clocks.put("minecraft:the_end", nbt.Tag.compound(move end))
+    std.sys.Fs.write_atomic(std.path.join(data_dir(dir), "world_clocks.dat"), saved_data(clocks))?
+
+    let tickets: Vec<nbt.Tag> = []
+    for key in info.forced {
+        let t = nbt.Compound.new()
+        t.put("chunk_pos", .IntArray { value: [world.key_x(key), world.key_z(key)] })
+        t.put_int("level", 31)
+        t.put_string("type", "minecraft:forced")
+        tickets.push(nbt.Tag.compound(move t))
+    }
+    // Vanilla leaves the compound empty when there are no tickets.
+    let td = nbt.Compound.new()
+    if !tickets.is_empty() {
+        td.put("tickets", nbt.Tag.list(tickets))
+    }
+    std.sys.Fs.write_atomic(std.path.join(overworld_data_dir(dir), "chunk_tickets.dat"), saved_data(td))?
+    save_layout(dir, info)?
+}
+
+priv fn empty_compound() -> nbt.Compound {
+    nbt.Compound.new()
+}
+
+priv fn world_border() -> nbt.Compound {
+    let b = nbt.Compound.new()
+    b.put_double("center_x", 0.0)
+    b.put_double("center_z", 0.0)
+    b.put_double("damage_per_block", 0.2)
+    b.put_double("lerp_target", 59999968.0)
+    b.put_long("lerp_time", 0)
+    b.put_double("safe_zone", 5.0)
+    b.put_double("size", 59999968.0)
+    b.put_int("warning_blocks", 5)
+    b.put_int("warning_time", 300)
+    b
+}
+
+/// Writes a saved data file only when it does not exist yet (Coagulate does not change them yet).
+priv fn write_new(path: str, move data: nbt.Compound) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(path)?) {
+        std.sys.Fs.write_atomic(path, saved_data(data))?
+    }
+}
+
+/// The rest of vanilla's world folder: player and data pack folders, the session lock, the
+/// saved data that a new world has, and the data folders of the other two dimensions.
+priv fn save_layout(dir: str, info: WorldInfo) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "players/data"))?
+    std.sys.Fs.make_dir_all(std.path.join(dir, "datapacks"))?
+    // Vanilla's session.lock holds a snowman, U+2603.
+    std.sys.Fs.write_atomic(std.path.join(dir, "session.lock"), [0xE2u8, 0x98, 0x83])?
+    let data = data_dir(dir)
+    write_new(std.path.join(data, "custom_boss_events.dat"), empty_compound())?
+    let sequences = nbt.Compound.new()
+    sequences.put_int("salt", 0)
+    sequences.put("sequences", nbt.Tag.compound(nbt.Compound.new()))
+    write_new(std.path.join(data, "random_sequences.dat"), sequences)?
+    let events = nbt.Compound.new()
+    events.put("events", nbt.Tag.empty_list(.End))
+    write_new(std.path.join(data, "scheduled_events.dat"), events)?
+    write_new(std.path.join(data, "scoreboard.dat"), empty_compound())?
+    let watches = nbt.Compound.new()
+    watches.put("stopwatches", nbt.Tag.compound(nbt.Compound.new()))
+    write_new(std.path.join(data, "stopwatches.dat"), watches)?
+    for name in ["overworld", "the_nether", "the_end"] {
+        let d = std.path.join(dir, "dimensions/minecraft/${name}/data/minecraft")
+        std.sys.Fs.make_dir_all(d)?
+        if name != "overworld" {
+            write_new(std.path.join(d, "chunk_tickets.dat"), empty_compound())?
+        }
+        let raids = nbt.Compound.new()
+        raids.put_int("next_id", 1)
+        raids.put_int("tick", info.game_time.to_i32())
+        std.sys.Fs.write_atomic(std.path.join(d, "raids.dat"), saved_data(raids))?
+        write_new(std.path.join(d, "world_border.dat"), world_border())?
+    }
+}
+
+priv fn int_of(c: nbt.Compound, key: str, fallback: i64) -> i64 {
+    c.get_i64(key) ?? fallback
+}
+
+/// Reads level.dat and the saved data files. `.None` when the world does not exist yet.
+pub fn load_info(dir: str, move defaults: WorldInfo) -> Option<WorldInfo> needs { std.sys.Fs } {
+    let path = std.path.join(dir, "level.dat")
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(path) ?? []
+    let read = try anvil.read_level_dat(bytes)
+    let .Some(level) = read.ok() else { return .None }
+    let info = defaults
+    info.level_name = level.level_name.clone()
+    info.game_time = level.time
+    info.spawn_x = level.spawn.x
+    info.spawn_y = level.spawn.y
+    info.spawn_z = level.spawn.z
+    info.difficulty = level.difficulty.clone()
+    info.hardcore = level.hardcore
+    info.game_type = level.game_type
+    if read_saved_data(std.path.join(data_dir(dir), "world_gen_settings.dat")) is .Some(gen) {
+        info.seed = gen.get_i64("seed") ?? info.seed
+        if gen.get_compound("dimensions") is .Some(d) {
+            if d.get_compound("minecraft:overworld") is .Some(ow) {
+                if ow.get_compound("generator") is .Some(g) {
+                    if g.get_compound("settings") is .Some(settings) {
+                        info.flat_biome = (settings.get_str("biome") ?? "minecraft:plains").to_owned()
+                        if settings.get_list("layers") is .Some(list) {
+                            let out: Vec<(str, u32)> = []
+                            for t in list {
+                                if t.as_compound() is .Some(l) {
+                                    out.push(((l.get_str("block") ?? "minecraft:air").to_owned(), int_of(l, "height", 1).to_u32()))
+                                }
+                            }
+                            info.flat_layers = out
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if read_saved_data(std.path.join(data_dir(dir), "game_rules.dat")) is .Some(rules) {
+        for k in 0..info.rules.list.len() {
+            let key = "minecraft:${info.rules.list[k].name}"
+            if rules.get_i64(key) is .Some(v) {
+                info.rules.list[k].value = v
+            }
+        }
+    }
+    if read_saved_data(std.path.join(data_dir(dir), "weather.dat")) is .Some(w) {
+        info.raining = int_of(w, "raining", 0) != 0
+        info.thundering = int_of(w, "thundering", 0) != 0
+        info.rain_time = int_of(w, "rain_time", 0)
+        info.thunder_time = int_of(w, "thunder_time", 0)
+        info.clear_time = int_of(w, "clear_weather_time", 0)
+    }
+    if read_saved_data(std.path.join(data_dir(dir), "world_clocks.dat")) is .Some(c) {
+        if c.get_compound("minecraft:overworld") is .Some(ow) {
+            info.clock = ow.get_i64("total_ticks") ?? info.clock
+        }
+    }
+    if read_saved_data(std.path.join(overworld_data_dir(dir), "chunk_tickets.dat")) is .Some(t) {
+        let forced: Vec<i64> = []
+        if t.get_list("tickets") is .Some(list) {
+            for item in list {
+                let .Some(ticket) = item.as_compound() else { continue }
+                if ticket.get_str("type") != .Some("minecraft:forced") {
+                    continue
+                }
+                if ticket.get("chunk_pos") is .Some(.IntArray { value }) {
+                    if value.len() == 2 {
+                        forced.push(world.chunk_key(value[0], value[1]))
+                    }
+                }
+            }
+        }
+        info.forced = forced
+    }
+    .Some(info)
+}

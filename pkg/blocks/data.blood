@@ -1,0 +1,351 @@
+/// Per-state block properties that vanilla computes from block classes and shapes.
+///
+/// The package has no vanilla data of its own: the table is filled from pkg/vanilla (when the
+/// generator provides it) or from extractor output in tests.
+namespace blocks
+
+// State flags, in the extractor's bit order.
+pub const F_CAN_OCCLUDE: u32 = 1
+pub const F_USE_SHAPE_FOR_LIGHT: u32 = 2
+pub const F_PROPAGATES_SKYLIGHT: u32 = 4
+pub const F_AIR: u32 = 8
+pub const F_SOLID_RENDER: u32 = 16
+pub const F_SOLID: u32 = 32
+pub const F_RANDOMLY_TICKING: u32 = 64
+pub const F_REPLACEABLE: u32 = 128
+pub const F_IGNITED_BY_LAVA: u32 = 256
+pub const F_LIQUID: u32 = 512
+pub const F_BLOCK_ENTITY: u32 = 1024
+pub const F_SIGNAL_SOURCE: u32 = 2048
+pub const F_ANALOG_OUTPUT: u32 = 4096
+pub const F_CORRECT_TOOL: u32 = 8192
+pub const F_REDSTONE_CONDUCTOR: u32 = 16384
+pub const F_SUFFOCATING: u32 = 32768
+pub const F_COLLISION_FULL_BLOCK: u32 = 65536
+pub const F_LARGE_COLLISION: u32 = 262144
+pub const F_EMISSIVE: u32 = 524288
+
+@derive(Copy, Eq, Show)
+pub enum Push {
+    PushPull
+    PushOnly
+    Popped
+    Immoveable
+    IgnoreEntity
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fluid {
+    Empty
+    Water
+    Lava
+}
+
+/// The fluid of a state: kind, amount (1 to 8) and source flag.
+@derive(Copy, Eq, Show)
+pub struct FluidState {
+    pub kind: Fluid
+    pub amount: u8
+    pub source: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Support {
+    Full
+    Center
+    Rigid
+}
+
+pub fn Support.index(s: Support) -> u64 {
+    match s {
+        .Full => 0,
+        .Center => 1,
+        .Rigid => 2,
+    }
+}
+
+/// Shape kinds kept per state.
+@derive(Copy, Eq, Show)
+pub enum ShapeKind {
+    Collision
+    Outline
+    Occlusion
+    BlockSupport
+}
+
+pub struct Data {
+    priv flags: Vec<u32>
+    priv emission: Vec<u8>
+    priv dampening: Vec<u8>
+    priv push: Vec<Push>
+    priv fluid: Vec<FluidState>
+    priv sturdy: Vec<u32>
+    priv destroy: Vec<f32>
+    /// Four shape ids per state, in ShapeKind order; 0 is the empty shape.
+    priv shapes: Vec<u16>
+    pub boxes: Vec<Vec<light.Box>>
+    /// The block class name of each block id (for example `RedstoneWireBlock`).
+    pub class_names: Vec<str>
+}
+
+pub fn Data.new() -> Data {
+    Data { flags: [], emission: [], dampening: [], push: [], fluid: [], sturdy: [], destroy: [], shapes: [], boxes: [[]], class_names: [] }
+}
+
+/// One state's properties, for `Data.add_state`.
+@derive(Copy)
+pub struct StateRow {
+    pub flags: u32
+    pub emission: u8
+    pub dampening: u8
+    pub push: Push
+    pub fluid: FluidState
+    /// 18 bits: Full, Center, Rigid, each for the six directions.
+    pub sturdy: u32
+    pub destroy: f32
+    pub shapes: [u16; 4]
+}
+
+pub fn Data.add_state(mut d: Data, r: StateRow) {
+    d.flags.push(r.flags)
+    d.emission.push(r.emission)
+    d.dampening.push(r.dampening)
+    d.push.push(r.push)
+    d.fluid.push(r.fluid)
+    d.sturdy.push(r.sturdy)
+    d.destroy.push(r.destroy)
+    for i in 0..4 {
+        d.shapes.push(r.shapes[i])
+    }
+}
+
+pub fn Data.state_count(d: Data) -> u64 { d.flags.len() }
+
+priv fn idx(d: Data, state: u32) -> u64 {
+    let s: u64 = state.to_u64()
+    if s < d.flags.len() { s } else { 0 }
+}
+
+pub fn Data.has(d: Data, state: u32, flag: u32) -> bool { (d.flags[idx(d, state)] & flag) != 0 }
+pub fn Data.is_air(d: Data, state: u32) -> bool { d.has(state, F_AIR) }
+pub fn Data.emission(d: Data, state: u32) -> u8 { d.emission[idx(d, state)] }
+pub fn Data.dampening(d: Data, state: u32) -> u8 { d.dampening[idx(d, state)] }
+pub fn Data.push(d: Data, state: u32) -> Push { d.push[idx(d, state)] }
+pub fn Data.fluid(d: Data, state: u32) -> FluidState { d.fluid[idx(d, state)] }
+pub fn Data.destroy_speed(d: Data, state: u32) -> f32 { d.destroy[idx(d, state)] }
+
+/// BlockState.isFaceSturdy(level, pos, direction, support) for the state's own shape.
+pub fn Data.face_sturdy(d: Data, state: u32, direction: u64, support: Support) -> bool {
+    (d.sturdy[idx(d, state)] & (1u32 << (support.index() * 6 + direction).to_u32())) != 0
+}
+
+pub fn Data.shape_id(d: Data, state: u32, kind: ShapeKind) -> u16 {
+    let k: u64 = match kind {
+        .Collision => 0,
+        .Outline => 1,
+        .Occlusion => 2,
+        .BlockSupport => 3,
+    }
+    d.shapes[idx(d, state) * 4 + k]
+}
+
+pub fn Data.shape(d: Data, state: u32, kind: ShapeKind) -> view Vec<light.Box> {
+    d.boxes[d.shape_id(state, kind).to_u64()]
+}
+
+/// The light table for pkg/light. Face occlusion shapes come from the occlusion shape as
+/// vanilla's getFaceShape makes them: the boxes that touch each face.
+pub fn Data.light_table(d: Data, missing_state: u32, air_state: u32) -> light.Table {
+    let t = light.Table.new(missing_state, air_state)
+    let ids: Map<u64, u16> = Map.new()
+    for s in 0..d.flags.len() {
+        let state: u32 = s.to_u32()
+        let can_occlude: bool = d.has(state, F_CAN_OCCLUDE)
+        let use_shape: bool = d.has(state, F_USE_SHAPE_FOR_LIGHT)
+        let faces: [u16; 6] = [0, 0, 0, 0, 0, 0]
+        let occlusion: u16 = d.shape_id(state, .Occlusion)
+        if can_occlude && use_shape && occlusion != 0 {
+            for dir in 0..6 {
+                let key: u64 = occlusion.to_u64() * 8 + dir
+                if ids.lookup(key) is .Some(id) {
+                    faces[dir] = id
+                } else {
+                    let touching: Vec<light.Box> = face_boxes(d.boxes[occlusion.to_u64()], dir)
+                    let id: u16 = if touching.is_empty() { 0 } else { t.add_shape(touching, dir) }
+                    ids.insert(key, id)
+                    faces[dir] = id
+                }
+            }
+        }
+        t.add_state(light.StateLight { emission: d.emission(state), dampening: d.dampening(state), can_occlude, use_shape, faces })
+    }
+    t
+}
+
+/// The boxes of a shape that touch the face in `dir`.
+pub fn face_boxes(boxes: [light.Box], dir: u64) -> Vec<light.Box> {
+    let out: Vec<light.Box> = []
+    for b in boxes {
+        let touches: bool = match dir {
+            0 => b.min_y <= 0.0000001,
+            1 => b.max_y >= 0.9999999,
+            2 => b.min_z <= 0.0000001,
+            3 => b.max_z >= 0.9999999,
+            4 => b.min_x <= 0.0000001,
+            _ => b.max_x >= 0.9999999,
+        }
+        if touches { out.push(b) }
+    }
+    out
+}
+
+priv fn parse_push(s: str) -> Push {
+    match s {
+        "PUSH_PULL" => .PushPull,
+        "PUSH" => .PushOnly,
+        "POPPED" => .Popped,
+        "IMMOVEABLE" => .Immoveable,
+        _ => .IgnoreEntity,
+    }
+}
+
+priv fn parse_fluid(s: str) -> FluidState {
+    if s == "-" { return FluidState { kind: .Empty, amount: 0, source: false } }
+    let p = s.split(":")
+    if p.len() != 3 { return FluidState { kind: .Empty, amount: 0, source: false } }
+    let kind: Fluid = if p[0].contains("lava") { .Lava } else { .Water }
+    FluidState { kind, amount: (std.num.parse_u64(p[1]) ?? 0).to_u8(), source: p[2] == "1" }
+}
+
+priv fn parse_box(text: str) -> Option<light.Box> {
+    let parts = text.split(",")
+    if parts.len() != 6 { return .None }
+    let v: Vec<f64> = []
+    for p in parts {
+        v.push(std.num.parse_f64(p) ?? 0.0)
+    }
+    .Some(light.Box { min_x: v[0], min_y: v[1], min_z: v[2], max_x: v[3], max_y: v[4], max_z: v[5] })
+}
+
+/// Reads the extractor output (`block_states.tsv` and `block_shapes.txt`, Mojang-derived and
+/// kept out of Git) into a table.
+pub fn Data.from_extractor(states_tsv: str, shapes_txt: str) -> Data {
+    let d = Data.new()
+    for line in shapes_txt.lines() {
+        let boxes: Vec<light.Box> = []
+        for part in line.split(";") {
+            if part.is_empty() { continue }
+            if parse_box(part) is .Some(b) { boxes.push(b) }
+        }
+        d.boxes.push(boxes)
+    }
+    let last_block: str = ""
+    let first: bool = true
+    for line in states_tsv.lines() {
+        if first {
+            first = false
+            continue
+        }
+        let f = line.split("\t")
+        if f.len() < 20 { continue }
+        if f[1] != last_block {
+            d.class_names.push(f[2].clone())
+            last_block = f[1].clone()
+        }
+        let shapes: [u16; 4] = [0, 0, 0, 0]
+        for k in 0..4 {
+            shapes[k] = (std.num.parse_u64(f[14 + k]) ?? 0).to_u16()
+        }
+        d.add_state(StateRow {
+            flags: (std.num.parse_u64(f[5]) ?? 0).to_u32(),
+            emission: (std.num.parse_u64(f[3]) ?? 0).to_u8(),
+            dampening: (std.num.parse_u64(f[4]) ?? 0).to_u8(),
+            push: parse_push(f[6]),
+            fluid: parse_fluid(f[12]),
+            sturdy: (std.num.parse_u64(f[13]) ?? 0).to_u32(),
+            destroy: (std.num.parse_f64(f[7]) ?? 0.0).to_f32(),
+            shapes,
+        })
+    }
+    d
+}
+
+/// The table from pkg/vanilla (the codegen extractor output).
+pub fn Data.from_vanilla() -> Data {
+    let d = Data.new()
+    let ids: Map<u32, u16> = Map.new()
+    let block: u32 = 0
+    while vanilla.block.block_class(block) is .Some(c) {
+        d.class_names.push(c)
+        block += 1
+    }
+    let state: u32 = 0
+    while vanilla.block.is_valid_state(state) {
+        let flags: u32 = 0
+        if vanilla.block.flag(state, .CanOcclude) { flags = flags | F_CAN_OCCLUDE }
+        if vanilla.block.flag(state, .UseShapeForLightOcclusion) { flags = flags | F_USE_SHAPE_FOR_LIGHT }
+        if vanilla.block.flag(state, .PropagatesSkylightDown) { flags = flags | F_PROPAGATES_SKYLIGHT }
+        if vanilla.block.flag(state, .Air) { flags = flags | F_AIR }
+        if vanilla.block.flag(state, .SolidRender) { flags = flags | F_SOLID_RENDER }
+        if vanilla.block.flag(state, .Solid) { flags = flags | F_SOLID }
+        if vanilla.block.flag(state, .RandomTicking) { flags = flags | F_RANDOMLY_TICKING }
+        if vanilla.block.flag(state, .Replaceable) { flags = flags | F_REPLACEABLE }
+        if vanilla.block.flag(state, .IgnitedByLava) { flags = flags | F_IGNITED_BY_LAVA }
+        if vanilla.block.flag(state, .Liquid) { flags = flags | F_LIQUID }
+        if vanilla.block.flag(state, .BlockEntity) { flags = flags | F_BLOCK_ENTITY }
+        if vanilla.block.flag(state, .SignalSource) { flags = flags | F_SIGNAL_SOURCE }
+        if vanilla.block.flag(state, .AnalogOutput) { flags = flags | F_ANALOG_OUTPUT }
+        if vanilla.block.flag(state, .RequiresCorrectTool) { flags = flags | F_CORRECT_TOOL }
+        if vanilla.block.flag(state, .RedstoneConductor) { flags = flags | F_REDSTONE_CONDUCTOR }
+        if vanilla.block.flag(state, .Suffocating) { flags = flags | F_SUFFOCATING }
+        if vanilla.block.flag(state, .CollisionFullBlock) { flags = flags | F_COLLISION_FULL_BLOCK }
+        if vanilla.block.flag(state, .LargeCollision) { flags = flags | F_LARGE_COLLISION }
+        let sturdy: u32 = 0
+        for dir in 0u8..6 {
+            if vanilla.block.is_face_sturdy(state, dir, .Full) { sturdy = sturdy | (1u32 << dir.to_u32()) }
+            if vanilla.block.is_face_sturdy(state, dir, .Center) { sturdy = sturdy | (1u32 << (6 + dir.to_u32())) }
+            if vanilla.block.is_face_sturdy(state, dir, .Rigid) { sturdy = sturdy | (1u32 << (12 + dir.to_u32())) }
+        }
+        let fluid_id: u32 = vanilla.block.fluid(state)
+        let fluid_name: str = (vanilla.Registry.by_name("fluid") ?? vanilla.Registry.BLOCK).entry_name(fluid_id) ?? ""
+        let kind: Fluid = if fluid_name == "minecraft:water" { .Water } else if fluid_name == "minecraft:lava" { .Lava } else { .Empty }
+        let shapes: [u16; 4] = [0, 0, 0, 0]
+        let kinds: [vanilla.block.ShapeKind; 4] = [.Collision, .Outline, .Occlusion, .Support]
+        for k in 0..4 {
+            let vid: u32 = vanilla.block.shape(state, kinds[k]) ?? 0
+            shapes[k] = if ids.lookup(vid) is .Some(m) {
+                m
+            } else {
+                let boxes: Vec<light.Box> = []
+                for b in vanilla.block.shape_boxes(vid) {
+                    boxes.push(light.Box { min_x: b.min_x, min_y: b.min_y, min_z: b.min_z, max_x: b.max_x, max_y: b.max_y, max_z: b.max_z })
+                }
+                let m: u16 = if boxes.is_empty() { 0 } else {
+                    d.boxes.push(boxes)
+                    (d.boxes.len() - 1).to_u16()
+                }
+                ids.insert(vid, m)
+                m
+            }
+        }
+        let push: Push = match vanilla.block.push_reaction(state) ?? .PushPull {
+            .PushPull => .PushPull,
+            .Push => .PushOnly,
+            .Popped => .Popped,
+            .Immoveable => .Immoveable,
+            .IgnoreEntity => .IgnoreEntity,
+        }
+        d.add_state(StateRow {
+            flags,
+            emission: vanilla.block.light_emission(state),
+            dampening: vanilla.block.light_dampening(state),
+            push,
+            fluid: FluidState { kind, amount: vanilla.block.fluid_amount(state), source: vanilla.block.flag(state, .FluidSource) },
+            sturdy,
+            destroy: vanilla.block.hardness(state) ?? 0.0,
+            shapes,
+        })
+        state += 1
+    }
+    d
+}

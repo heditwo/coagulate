@@ -1,0 +1,417 @@
+// Natural spawning (NaturalSpawner): mob caps per category (global and LocalMobCapCalculator),
+// the spawn potential of charged types (PotentialCalculator), the biome spawn lists and the
+// spawn attempts of one chunk. Chunk choice, heightmaps and light come from the server.
+namespace entity
+
+/// `MobCategory`: name, cap per chunk, friendly, persistent, despawn distance.
+@derive(Copy, Eq, Show)
+pub struct MobCategory {
+    pub index: u32
+    pub max_per_chunk: i32
+    pub friendly: bool
+    pub persistent: bool
+    pub despawn_distance: i32
+}
+
+priv const CATEGORY_NAMES: [str; 8] = ["monster", "creature", "ambient", "axolotls", "underground_water_creature", "water_creature", "water_ambient", "misc"]
+
+pub fn mob_category(index: u32) -> MobCategory {
+    match index {
+        0 => MobCategory { index, max_per_chunk: 70, friendly: false, persistent: false, despawn_distance: 128 },
+        1 => MobCategory { index, max_per_chunk: 10, friendly: true, persistent: true, despawn_distance: 128 },
+        2 => MobCategory { index, max_per_chunk: 15, friendly: true, persistent: false, despawn_distance: 128 },
+        3 => MobCategory { index, max_per_chunk: 5, friendly: true, persistent: false, despawn_distance: 128 },
+        4 => MobCategory { index, max_per_chunk: 5, friendly: true, persistent: false, despawn_distance: 128 },
+        5 => MobCategory { index, max_per_chunk: 5, friendly: true, persistent: false, despawn_distance: 128 },
+        6 => MobCategory { index, max_per_chunk: 20, friendly: true, persistent: false, despawn_distance: 64 },
+        _ => MobCategory { index: 7, max_per_chunk: -1, friendly: true, persistent: true, despawn_distance: 128 },
+    }
+}
+
+pub fn category_of_type(type_id: u32) -> MobCategory {
+    let name = vanilla.entity.category(type_id) ?? "misc"
+    for i in 0..8 {
+        if CATEGORY_NAMES[i] == name { return mob_category(i.to_u32()) }
+    }
+    mob_category(7)
+}
+
+/// One `SpawnerData` of a biome: type, weight and count range.
+@derive(Copy, Eq, Show)
+pub struct SpawnerData {
+    pub type_id: u32
+    pub weight: i32
+    pub min_count: i32
+    pub max_count: i32
+}
+
+/// `MobSpawnCost`.
+@derive(Copy, Eq, Show)
+pub struct SpawnCost {
+    pub type_id: u32
+    pub energy_budget: f64
+    pub charge: f64
+}
+
+/// The natural mob spawns of one biome (the `natural_mob_spawns` attribute).
+pub struct BiomeSpawns {
+    pub by_category: Vec<Vec<SpawnerData>> = [[], [], [], [], [], [], [], []]
+    pub costs: Vec<SpawnCost> = []
+}
+
+priv fn json_num(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(x) => x.as_f64(),
+        .None => .None,
+    }
+}
+
+/// Reads the spawn lists of a biome from the vanilla biome data.
+pub fn biome_spawns(biome_name: str) -> BiomeSpawns {
+    let out = BiomeSpawns {}
+    let .Some(text) = vanilla.data.get("worldgen/biome", biome_name) else { return out }
+    let .Some(root) = (try std.json.Value.parse(text)).ok() else { return out }
+    let .Some(attrs) = root.get_view("attributes") else { return out }
+    let .Some(spawns) = attrs.get_view("minecraft:gameplay/natural_mob_spawns") else { return out }
+    let .Some(arg) = spawns.get_view("argument") else { return out }
+    if arg.get_view("spawns_by_category") is .Some(cats) {
+        for i in 0..8 {
+            let .Some(list) = cats.get_view(CATEGORY_NAMES[i]) else { continue }
+            for j in 0..list.len() {
+                let .Some(entry) = list.at_view(j) else { continue }
+                let name = match entry.get_view("type") {
+                    .Some(t) => (t.as_str() ?? "").clone(),
+                    .None => "",
+                }
+                let .Some(t) = vanilla.Registry.ENTITY_TYPE.entry_id(name) else { continue }
+                let weight = (json_num(entry, "weight") ?? 0.0).to_i32()
+                let lo: i32 = 1
+                let hi: i32 = 1
+                if entry.get_view("count") is .Some(c) {
+                    match c.as_f64() {
+                        .Some(n) => {
+                            lo = n.to_i32()
+                            hi = n.to_i32()
+                        },
+                        .None => {
+                            lo = (json_num(c, "min_inclusive") ?? 1.0).to_i32()
+                            hi = (json_num(c, "max_inclusive") ?? 1.0).to_i32()
+                        },
+                    }
+                }
+                out.by_category[i].push(SpawnerData { type_id: t, weight, min_count: lo, max_count: hi })
+            }
+        }
+    }
+    if arg.get_view("spawn_costs") is .Some(costs) {
+        if costs.is_object() && costs.len() > 0 {
+            // std.json has no key iteration: look up every entity type.
+            for t in 0..vanilla.Registry.ENTITY_TYPE.len() {
+                let name = vanilla.Registry.ENTITY_TYPE.entry_name(t) ?? ""
+                let .Some(c) = costs.get_view(name) else { continue }
+                out.costs.push(SpawnCost { type_id: t, energy_budget: json_num(c, "energy_budget") ?? 0.0, charge: json_num(c, "charge") ?? 0.0 })
+            }
+        }
+    }
+    out
+}
+
+/// `WeightedList.getRandom`.
+priv fn weighted_pick(list: Vec<SpawnerData>, mut r: core.LegacyRandom) -> Option<SpawnerData> {
+    let total: i32 = 0
+    for d in list { total += d.weight }
+    if total <= 0 { return .None }
+    let selection = r.next_int_bound(total)
+    for d in list {
+        selection -= d.weight
+        if selection < 0 { return .Some(d) }
+    }
+    .None
+}
+
+/// `NaturalSpawner.SpawnState` with `PotentialCalculator` and `LocalMobCapCalculator`.
+pub struct SpawnState {
+    pub spawnable_chunks: i32
+    pub counts: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    /// Charges of the spawn potential: (x, y, z, charge).
+    pub charges: Vec<(i32, i32, i32, f64)> = []
+    /// Mob counts per player id near the chunks of the counted mobs.
+    pub player_counts: Map<i32, [i32; 8]> = Map.new()
+    pub last_checked: Option<(i32, i32, i32, u32)> = .None
+    pub last_charge: f64 = 0.0
+    pub biome_cache: Map<u32, BiomeSpawns> = Map.new()
+    /// Spawn attempts that stopped because the type cannot be made yet (counted TODO).
+    pub skipped_types: Map<u32, i32> = Map.new()
+}
+
+/// `ChunkMap.getPlayersCloseForSpawning`.
+priv fn EntityWorld.players_close_for_spawning(w: EntityWorld, cx: i32, cz: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let x = (cx * 16 + 8).to_f64()
+    let z = (cz * 16 + 8).to_f64()
+    for p in w.players {
+        if p.spectator { continue }
+        let dx = x - p.pos.x
+        let dz = z - p.pos.z
+        if dx * dx + dz * dz < 16384.0 { out.push(p.id) }
+    }
+    out
+}
+
+priv fn EntityWorld.add_local_mob(w: EntityWorld, mut s: SpawnState, cx: i32, cz: i32, category: u32) {
+    for pid in w.players_close_for_spawning(cx, cz) {
+        let counts: [i32; 8] = match s.player_counts.get_view(pid) {
+            .Some(c) => c.to_owned(),
+            .None => [0, 0, 0, 0, 0, 0, 0, 0],
+        }
+        counts[category.to_u64()] = counts[category.to_u64()] + 1
+        s.player_counts.insert(pid, counts)
+    }
+}
+
+priv fn biome_registry() -> vanilla.Registry { vanilla.Registry.by_name("minecraft:worldgen/biome") ?? vanilla.Registry.BLOCK }
+
+priv fn spawns_at(mut s: SpawnState, mut lvl: world.Level, x: i32, y: i32, z: i32) -> BiomeSpawns {
+    let biome = lvl.biome_at(x, y, z)
+    if !s.biome_cache.contains(biome) { s.biome_cache.insert(biome, biome_spawns(biome_registry().entry_name(biome) ?? "")) }
+    match s.biome_cache.get_view(biome) {
+        .Some(b) => b.to_owned(),
+        .None => BiomeSpawns {},
+    }
+}
+
+priv fn cost_of(b: BiomeSpawns, type_id: u32) -> Option<SpawnCost> {
+    for c in b.costs {
+        if c.type_id == type_id { return .Some(c) }
+    }
+    .None
+}
+
+priv fn add_charge(mut s: SpawnState, x: i32, y: i32, z: i32, charge: f64) {
+    if charge != 0.0 { s.charges.push((x, y, z, charge)) }
+}
+
+/// `PotentialCalculator.getPotentialEnergyChange`.
+priv fn potential_change(s: SpawnState, x: i32, y: i32, z: i32, charge: f64) -> f64 {
+    if charge == 0.0 { return 0.0 }
+    let change: f64 = 0.0
+    for c in s.charges {
+        let dx = (c.0 - x).to_f64()
+        let dy = (c.1 - y).to_f64()
+        let dz = (c.2 - z).to_f64()
+        let d = dx * dx + dy * dy + dz * dz
+        change += if d == 0.0 { std.f64.INFINITY } else { c.3 / std.f64.sqrt(d) }
+    }
+    change * charge
+}
+
+/// `NaturalSpawner.createState`. `chunk_ticking` answers whether entities in a chunk tick.
+pub fn EntityWorld.create_spawn_state(mut w: EntityWorld, mut lvl: world.Level, spawnable_chunks: i32, chunk_ticking: (i32, i32) -> bool) -> SpawnState {
+    let s = SpawnState { spawnable_chunks }
+    for id in w.tick_order.clone() {
+        let .Some(ev) = w.get(id) else { continue }
+        let e = ev.to_owned()
+        if e.mob.active && e.mob.persistence_required { continue }
+        let cat = category_of_type(e.type_id)
+        if cat.index == 7 { continue }
+        let bx = e.block_x()
+        let by = e.block_y()
+        let bz = e.block_z()
+        if !chunk_ticking(bx >> 4, bz >> 4) { continue }
+        let b = spawns_at(mut s, mut lvl, bx, by, bz)
+        if cost_of(b, e.type_id) is .Some(c) { add_charge(mut s, bx, by, bz, c.charge) }
+        if e.mob.active { w.add_local_mob(mut s, bx >> 4, bz >> 4, cat.index) }
+        s.counts[cat.index.to_u64()] = s.counts[cat.index.to_u64()] + 1
+    }
+    s
+}
+
+/// `NaturalSpawner.getFilteredSpawningCategories`.
+pub fn filtered_spawning_categories(s: SpawnState, spawn_enemies: bool, spawn_persistent: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..7 {
+        let c = mob_category(i.to_u32())
+        let max = c.max_per_chunk * s.spawnable_chunks / 289
+        if (spawn_enemies || c.friendly) && (spawn_persistent || !c.persistent) && s.counts[i] < max { out.push(c.index) }
+    }
+    out
+}
+
+priv fn EntityWorld.can_spawn_local(w: EntityWorld, s: SpawnState, category: u32, cx: i32, cz: i32) -> bool {
+    let max = mob_category(category).max_per_chunk
+    for pid in w.players_close_for_spawning(cx, cz) {
+        match s.player_counts.get_view(pid) {
+            .Some(c) => if c[category.to_u64()] < max { return true },
+            .None => return true,
+        }
+    }
+    false
+}
+
+/// The facts of the level that `spawn_for_chunk` needs from the server.
+pub struct SpawnLevel {
+    pub light: SpawnLight = SpawnLight {}
+}
+
+/// `NaturalSpawner.spawnForChunk`. `top_block_y` is the WORLD_SURFACE height minus one,
+/// `sky_light` and `block_light` the light levels, `chunk_ticking` the entity-ticking chunks.
+pub fn EntityWorld.spawn_for_chunk(mut w: EntityWorld, mut lvl: world.Level, mut s: SpawnState, sl: SpawnLevel, cx: i32, cz: i32, categories: Vec<u32>, top_block_y: (i32, i32) -> i32, sky_light: (i32, i32, i32) -> i32, block_light: (i32, i32, i32) -> i32, chunk_ticking: (i32, i32) -> bool) {
+    for cat in categories {
+        if !w.can_spawn_local(s, cat, cx, cz) { continue }
+        let x = cx * 16 + w.random.next_int_bound(16)
+        let z = cz * 16 + w.random.next_int_bound(16)
+        let top = top_block_y(x, z) + 1
+        let y = w.random.next_int_bound(top - w.min_y + 1) + w.min_y
+        if y >= w.min_y + 1 { w.spawn_category_for_position(mut lvl, mut s, sl, cat, cx, cz, x, y, z, sky_light, block_light, chunk_ticking) }
+    }
+}
+
+/// `NaturalSpawner.spawnCategoryForPosition` with the `SpawnState` predicate and callback.
+pub fn EntityWorld.spawn_category_for_position(mut w: EntityWorld, mut lvl: world.Level, mut s: SpawnState, sl: SpawnLevel, cat: u32, cx: i32, cz: i32, sx: i32, sy: i32, sz: i32, sky_light: (i32, i32, i32) -> i32, block_light: (i32, i32, i32) -> i32, chunk_ticking: (i32, i32) -> bool) {
+    if vanilla.block.flag(block(mut lvl, sx, sy, sz), .RedstoneConductor) { return }
+    let cluster: i32 = 0
+    for _ in 0..3 {
+        let x = sx
+        let z = sz
+        let current: Option<SpawnerData> = .None
+        let max = ceil((w.random.next_float() * 4.0f32).to_f64())
+        let group: i32 = 0
+        let ll: i32 = 0
+        while ll < max {
+            ll += 1
+            x += w.random.next_int_bound(6) - w.random.next_int_bound(6)
+            z += w.random.next_int_bound(6) - w.random.next_int_bound(6)
+            let xx = x.to_f64() + 0.5
+            let zz = z.to_f64() + 0.5
+            let .Some(pi) = w.nearest_player(v3(xx, sy.to_f64(), zz), -1.0) else { continue }
+            let dist = w.players[pi].distance_to_sqr(v3(xx, sy.to_f64(), zz))
+            if !w.right_distance(sl, cx, cz, x, sy, z, dist, chunk_ticking) { continue }
+            if current.is_none() {
+                let .Some(d) = w.random_spawn_mob_at(mut lvl, mut s, cat, x, sy, z) else { break }
+                current = .Some(d)
+                max = d.min_count + (if d.max_count > d.min_count { w.random.next_int_bound(d.max_count - d.min_count + 1) } else { 0 })
+            }
+            let .Some(data) = current else { break }
+            if !w.valid_spawn_position_for_type(mut lvl, mut s, sl, cat, data, x, sy, z, dist, sky_light, block_light) { continue }
+            if !spawn_state_can_spawn(mut s, mut lvl, data.type_id, x, sy, z) { continue }
+            if !is_supported_mob(data.type_id) {
+                // TODO: the mob types that `create` cannot make yet; vanilla spawns them here.
+                let n: i32 = match s.skipped_types.get_view(data.type_id) {
+                    .Some(v) => v.to_owned(),
+                    .None => 0,
+                }
+                s.skipped_types.insert(data.type_id, n + 1)
+                return
+            }
+            let mob = w.new_mob(data.type_id)
+            let yaw = w.random.next_float() * 360.0f32
+            mob.set_pos(xx, sy.to_f64(), zz)
+            mob.y_rot = yaw
+            mob.y_head_rot = yaw
+            mob.set_old_pos_and_rot()
+            if !w.valid_position_for_mob(mut lvl, mob, dist) { continue }
+            let r = w.random
+            w.finalize_mob_spawn(mut mob, mut r)
+            w.random = r
+            cluster += 1
+            group += 1
+            let mb = (mob.block_x(), mob.block_y(), mob.block_z(), mob.type_id)
+            w.add(mob)
+            w.after_spawn(mut lvl, mut s, mb)
+            // TODO: `getMaxSpawnClusterSize` overrides (wolves 8, ghasts 1, ...) and `isMaxGroupSizeReached`.
+            if cluster >= 4 { return }
+            let _ = group
+        }
+    }
+}
+
+/// `isRightDistanceToPlayerAndSpawnPoint`.
+priv fn EntityWorld.right_distance(w: EntityWorld, sl: SpawnLevel, cx: i32, cz: i32, x: i32, y: i32, z: i32, dist: f64, chunk_ticking: (i32, i32) -> bool) -> bool {
+    if dist <= 576.0 { return false }
+    let sp = sl.light.spawn_point
+    let c = v3(floor(sp.x).to_f64() + 0.5, floor(sp.y).to_f64() + 0.5, floor(sp.z).to_f64() + 0.5)
+    if c.distance_to_sqr(v3(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5)) < 576.0 { return false }
+    (x >> 4 == cx && z >> 4 == cz) || chunk_ticking(x >> 4, z >> 4)
+}
+
+/// `getRandomSpawnMobAt`.
+priv fn EntityWorld.random_spawn_mob_at(mut w: EntityWorld, mut lvl: world.Level, mut s: SpawnState, cat: u32, x: i32, y: i32, z: i32) -> Option<SpawnerData> {
+    let biome = lvl.biome_at(x, y, z)
+    if cat == 6 && w.tags.has(biome_registry(), "reduced_water_ambient_spawns", biome) && w.random.next_float() < 0.98f32 { return .None }
+    // TODO: nether fortress spawns (structures are not in the entity package).
+    let b = spawns_at(mut s, mut lvl, x, y, z)
+    let r = w.random
+    let pick = weighted_pick(b.by_category[cat.to_u64()], mut r)
+    w.random = r
+    pick
+}
+
+/// `isValidSpawnPostitionForType`.
+priv fn EntityWorld.valid_spawn_position_for_type(mut w: EntityWorld, mut lvl: world.Level, mut s: SpawnState, sl: SpawnLevel, cat: u32, data: SpawnerData, x: i32, y: i32, z: i32, dist: f64, sky_light: (i32, i32, i32) -> i32, block_light: (i32, i32, i32) -> i32) -> bool {
+    let t = data.type_id
+    let tc = category_of_type(t)
+    if tc.index == 7 { return false }
+    let dd = (tc.despawn_distance * tc.despawn_distance).to_f64()
+    if !vanilla.entity.flag(t, .CanSpawnFarFromPlayer) && dist > dd { return false }
+    if !vanilla.entity.flag(t, .CanSummon) { return false }
+    let b = spawns_at(mut s, mut lvl, x, y, z)
+    if !b.by_category[cat.to_u64()].contains(data) { return false }
+    if !w.is_spawn_position_ok(mut lvl, t, x, y, z) { return false }
+    let rule = w.check_spawn_rules(mut lvl, sl.light, t, x, y, z, sky_light, block_light) ?? false
+    if !rule { return false }
+    let width = (vanilla.entity.width(t) ?? 0.6f32).to_f64()
+    let height = (vanilla.entity.height(t) ?? 1.8f32).to_f64()
+    let cx = x.to_f64() + 0.5
+    let cz = z.to_f64() + 0.5
+    // TODO: entity collisions of `noCollision` (boats, shulkers) and the spawn dimension scale.
+    w.no_block_collision(mut lvl, aabb(cx - width / 2.0, y.to_f64(), cz - width / 2.0, cx + width / 2.0, y.to_f64() + height, cz + width / 2.0))
+}
+
+/// `SpawnState.canSpawn`: the spawn potential test of charged types.
+priv fn spawn_state_can_spawn(mut s: SpawnState, mut lvl: world.Level, t: u32, x: i32, y: i32, z: i32) -> bool {
+    s.last_checked = .Some((x, y, z, t))
+    let b = spawns_at(mut s, mut lvl, x, y, z)
+    let .Some(c) = cost_of(b, t) else {
+        s.last_charge = 0.0
+        return true
+    }
+    s.last_charge = c.charge
+    potential_change(s, x, y, z, c.charge) <= c.energy_budget
+}
+
+/// `isValidPositionForMob`.
+priv fn EntityWorld.valid_position_for_mob(mut w: EntityWorld, mut lvl: world.Level, e: Entity, dist: f64) -> bool {
+    let tc = category_of_type(e.type_id)
+    let dd = (tc.despawn_distance * tc.despawn_distance).to_f64()
+    if dist > dd && remove_when_far_away(e) { return false }
+    if w.walk_target_value(mut lvl, e, e.block_x(), e.block_y(), e.block_z()) < 0.0f32 { return false }
+    // TODO: `isUnobstructed` (entities that block building in the box).
+    !w.contains_any_liquid(mut lvl, e.bb)
+}
+
+/// `Level.containsAnyLiquid`.
+pub fn EntityWorld.contains_any_liquid(mut w: EntityWorld, mut lvl: world.Level, b: core.Aabb) -> bool {
+    for x in floor(b.min_x)..ceil(b.max_x) {
+        for y in floor(b.min_y)..ceil(b.max_y) {
+            for z in floor(b.min_z)..ceil(b.max_z) {
+                if fluid_of(block(mut lvl, x, y, z)) != 0 { return true }
+            }
+        }
+    }
+    false
+}
+
+/// `SpawnState.afterSpawn`.
+priv fn EntityWorld.after_spawn(mut w: EntityWorld, mut lvl: world.Level, mut s: SpawnState, m: (i32, i32, i32, u32)) {
+    let charge = if s.last_checked == .Some(m) { s.last_charge } else {
+        let b = spawns_at(mut s, mut lvl, m.0, m.1, m.2)
+        match cost_of(b, m.3) {
+            .Some(c) => c.charge,
+            .None => 0.0,
+        }
+    }
+    add_charge(mut s, m.0, m.1, m.2, charge)
+    let cat = category_of_type(m.3).index
+    s.counts[cat.to_u64()] = s.counts[cat.to_u64()] + 1
+    w.add_local_mob(mut s, m.0 >> 4, m.2 >> 4, cat)
+}

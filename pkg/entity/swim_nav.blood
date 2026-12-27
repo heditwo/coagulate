@@ -1,0 +1,388 @@
+// Water, amphibious and flying navigation (vanilla WaterBoundPathNavigation,
+// AmphibiousPathNavigation, FlyingPathNavigation and the PathNavigation parts they share), with
+// the SwimNodeEvaluator and FlyNodeEvaluator searches.
+namespace entity
+
+/// `PathMob.evaluator`: the vanilla node evaluator classes.
+pub const EVAL_WALK: i32 = 0
+pub const EVAL_SWIM: i32 = 1
+pub const EVAL_SWIM_BREACH: i32 = 2
+pub const EVAL_FLY: i32 = 3
+
+/// The node evaluator of a mob's navigation. TODO(ai): AmphibiousNodeEvaluator; amphibious
+/// navigation uses the walk evaluator.
+pub fn nav_evaluator(e: Entity) -> i32 {
+    let k = e.mob.nav.kind
+    if k == NAV_WATER { return if e.type_id == vanilla.id.entity_type.DOLPHIN { EVAL_SWIM_BREACH } else { EVAL_SWIM } }
+    if k == NAV_FLYING { return EVAL_FLY }
+    EVAL_WALK
+}
+
+pub fn is_air_nav(e: Entity) -> bool { e.mob.nav.kind == NAV_WATER || e.mob.nav.kind == NAV_FLYING || e.mob.nav.kind == NAV_AMPHIBIOUS }
+
+/// `canUpdatePath` of the water, amphibious and flying navigations.
+pub fn air_nav_can_update_path(e: Entity) -> bool {
+    let k = e.mob.nav.kind
+    if k == NAV_WATER { return e.type_id == vanilla.id.entity_type.DOLPHIN || e.is_in_liquid() }
+    if k == NAV_FLYING { return e.mob.nav.can_float && e.is_in_liquid() || e.vehicle.is_none() }
+    true
+}
+
+/// `getTempMobPos` of the water, amphibious and flying navigations.
+pub fn air_nav_temp_mob_pos(e: Entity) -> core.Vec3 {
+    if e.mob.nav.kind == NAV_FLYING { return e.pos }
+    v3(e.pos.x, e.pos.y + e.height.to_f64() * 0.5, e.pos.z)
+}
+
+/// `BlockState.isPathfindable(PathComputationType.WATER)`.
+pub fn pathfindable_water(state: u32) -> bool {
+    let b = block_of(state)
+    let class = vanilla.block.block_class(b) ?? ""
+    if class == "DoorBlock" || class == "WeatheringCopperDoorBlock" || class == "FenceGateBlock" || class == "SnowLayerBlock" { return false }
+    if class == "TrapDoorBlock" || class == "WeatheringCopperTrapDoorBlock" { return (vanilla.block.value(state, "waterlogged") ?? "") == "true" }
+    if class == "LiquidBlock" { return b == vanilla.id.block.WATER }
+    if class == "PowderSnowBlock" { return true }
+    let water = fluid_of(state) == vanilla.id.fluid.WATER
+    if class == "SlabBlock" || class == "WeatheringCopperSlabBlock" || class == "ShelfBlock" || class == "CopperGolemStatueBlock" || class == "WeatheringCopperGolemStatueBlock" { return water }
+    for c in NOT_PATHFINDABLE {
+        if c == class { return false }
+    }
+    water
+}
+
+/// `PathNavigation.isStableDestination` by navigation class.
+pub fn EntityWorld.mob_stable_destination(mut w: EntityWorld, mut lvl: world.Level, e: Entity, x: i32, y: i32, z: i32) -> bool {
+    let k = e.mob.nav.kind
+    if k == NAV_WATER { return !vanilla.block.flag(block(mut lvl, x, y, z), .SolidRender) }
+    if k == NAV_AMPHIBIOUS {
+        if e.type_id == vanilla.id.entity_type.TURTLE && e.mob.water.travel_pos.is_some() { return block_is(block(mut lvl, x, y, z), vanilla.id.block.WATER) }
+        return !is_air(block(mut lvl, x, y - 1, z))
+    }
+    if k == NAV_FLYING {
+        if e.type_id == vanilla.id.entity_type.BEE { return !is_air(block(mut lvl, x, y - 1, z)) }
+        // TODO(blocks): `entityCanStandOn` tests the top face of the collision shape.
+        return vanilla.block.flag(block(mut lvl, x, y, z), .CollisionFullBlock)
+    }
+    nav_is_stable_destination(mut lvl, x, y, z)
+}
+
+/// `PathNavigation.createPath(Set, ...)` of the water, amphibious and flying navigations.
+pub fn EntityWorld.air_nav_create_path(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, pos: (i32, i32, i32), reach: i32) -> Option<Path> {
+    if e.pos.y < w.min_y.to_f64() { return .None }
+    if !air_nav_can_update_path(e) { return .None }
+    if e.mob.nav.path is .Some(p) {
+        if !p.is_done() && e.mob.nav.target_pos == .Some(pos) { return .Some(p.clone()) }
+    }
+    let max_len = nav_max_path_length(e)
+    let pm = path_mob_of(e)
+    if pm.evaluator == EVAL_FLY { pm.start = .Some(w.fly_start_pos(mut lvl, mut e, pm.clone())) }
+    let found = w.find_path(mut lvl, e, move pm, [pos], max_len, reach, e.mob.nav.max_visited_nodes, e.mob.nav.max_visited_nodes_multiplier)
+    if found is .Some(p) {
+        e.mob.nav.target_pos = .Some(p.target)
+        e.mob.nav.reach_range = reach
+        nav_reset_timeout(mut e)
+    }
+    found
+}
+
+/// `PathNavigation.tick` (`FlyingPathNavigation.tick` for flying navigation).
+pub fn EntityWorld.air_nav_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    e.mob.nav.tick += 1
+    if e.mob.nav.has_delayed_recomputation { w.nav_recompute(mut lvl, mut e) }
+    if nav_is_done(e) { return }
+    if air_nav_can_update_path(e) {
+        w.air_follow_path(mut lvl, mut e)
+    } else if e.mob.nav.path is .Some(p) {
+        if !p.is_done() {
+            let pos = p.next_entity_pos(e)
+            if e.mob.nav.kind == NAV_FLYING {
+                if e.block_x() == floor(pos.x) && e.block_y() == floor(pos.y) && e.block_z() == floor(pos.z) {
+                    let q = p.clone()
+                    q.advance()
+                    e.mob.nav.path = .Some(q)
+                }
+            } else {
+                let mp = air_nav_temp_mob_pos(e)
+                if mp.y > pos.y && !e.on_ground && floor(mp.x) == floor(pos.x) && floor(mp.z) == floor(pos.z) { nav_advance(mut lvl, mut e) }
+            }
+        }
+    }
+    if nav_is_done(e) { return }
+    let .Some(p) = e.mob.nav.path else { return }
+    let target = p.next_entity_pos(e)
+    let speed = e.mob.nav.speed_modifier
+    move_control_set_wanted(mut e, target.x, target.y, target.z, speed)
+}
+
+/// `followThePath` with the class's vertical reach and `canMoveDirectly`.
+priv fn EntityWorld.air_follow_path(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let mp = air_nav_temp_mob_pos(e)
+    e.mob.nav.max_distance_to_waypoint = if e.width > 0.75f32 { e.width / 2.0f32 } else { 0.75f32 - e.width / 2.0f32 }
+    let .Some(p) = e.mob.nav.path else { return }
+    let path = p.clone()
+    let n = path.next_node()
+    let xd = jabs(e.pos.x - (n.x.to_f64() + 0.5))
+    let yd = jabs(e.pos.y - n.y.to_f64())
+    let zd = jabs(e.pos.z - (n.z.to_f64() + 0.5))
+    let md = e.mob.nav.max_distance_to_waypoint.to_f64()
+    let max_vertical: f64 = if e.mob.nav.kind == NAV_WATER { 0.5f32.to_f64() } else { 1.0 }
+    let close = xd < md && zd < md && yd < max_vertical
+    if close || can_cut_corner(n.kind) && w.air_should_target_next(mut lvl, e, path, mp) { nav_advance(mut lvl, mut e) }
+    w.nav_stuck_detection(mut lvl, mut e, mp)
+}
+
+priv fn EntityWorld.air_should_target_next(mut w: EntityWorld, mut lvl: world.Level, e: Entity, p: Path, mp: core.Vec3) -> bool {
+    if p.next + 1 >= p.count() { return false }
+    let current = bottom_center(p.next_node())
+    if !(mp.distance_to_sqr(current) < 4.0) { return false }
+    if w.air_can_move_directly(mut lvl, e, mp, p.next_entity_pos(e)) { return true }
+    let next = bottom_center(p.node(p.next + 1))
+    let to_current = current.subtract(mp)
+    let to_next = next.subtract(mp)
+    let cs = to_current.length_sqr()
+    let ns = to_next.length_sqr()
+    if !(ns < cs) && !(cs < 0.5) { return false }
+    to_next.normalize().dot(to_current.normalize()) < 0.0
+}
+
+/// `canMoveDirectly` with `isClearForMovementBetween`.
+priv fn EntityWorld.air_can_move_directly(mut w: EntityWorld, mut lvl: world.Level, e: Entity, from: core.Vec3, stop: core.Vec3) -> bool {
+    let k = e.mob.nav.kind
+    if k == NAV_AMPHIBIOUS && !e.is_in_liquid() { return false }
+    let fluids: ClipFluid = if k == NAV_FLYING { .Any } else { .None }
+    let to = v3(stop.x, stop.y + e.height.to_f64() * 0.5, stop.z)
+    w.clip(mut lvl, from, to, .Collider, fluids).miss
+}
+
+// ---- Node evaluators ----
+
+/// The path type of one block for the evaluator (`getPathType` inside `getPathTypeOfMob`).
+pub fn EntityWorld.eval_path_type(mut w: EntityWorld, mut lvl: world.Level, evaluator: i32, x: i32, y: i32, z: i32, mob_pos: (i32, i32, i32)) -> PathType {
+    if evaluator == EVAL_FLY { return w.fly_path_type(mut lvl, x, y, z, mob_pos) }
+    w.path_type_static(mut lvl, x, y, z)
+}
+
+/// `FlyNodeEvaluator.getPathType`.
+priv fn EntityWorld.fly_path_type(mut w: EntityWorld, mut lvl: world.Level, x: i32, y: i32, z: i32, mob_pos: (i32, i32, i32)) -> PathType {
+    let t = w.path_type_from_state(mut lvl, x, y, z)
+    if t == .Open && y >= w.min_y + 1 {
+        let below = w.path_type_from_state(mut lvl, x, y - 1, z)
+        if below == .Fire || below == .Lava {
+            t = .Fire
+        } else if below == .Damaging {
+            t = .Damaging
+        } else if below == .AvoidInAir {
+            t = .AvoidInAir
+        } else if below == .Fence {
+            if (x, y - 1, z) != mob_pos { t = .Fence }
+        } else {
+            t = if below != .Walkable && below != .Open && below != .Water { .Walkable } else { .Open }
+        }
+    }
+    if t == .Walkable || t == .Open { t = w.check_neighbour_blocks(mut lvl, x, y, z, t) }
+    t
+}
+
+/// `FlyNodeEvaluator.getStart`, run before the search because it can draw from the mob random.
+priv fn EntityWorld.fly_start_pos(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, move pm: PathMob) -> (i32, i32, i32) {
+    let ew = floor_f32(pm.width + 1.0f32)
+    let eh = floor_f32(pm.height + 1.0f32)
+    let s = PathSearch { mob: pm, entity_width: ew, entity_height: eh, entity_depth: ew }
+    let start_y = floor(e.pos.y + 0.5)
+    if s.mob.can_float && e.is_in_water() {
+        start_y = e.block_y()
+        while block_is(block(mut lvl, floor(e.pos.x), start_y, floor(e.pos.z)), vanilla.id.block.WATER) { start_y += 1 }
+    }
+    let start = (floor(e.pos.x), start_y, floor(e.pos.z))
+    if w.fly_can_start_at(mut lvl, mut s, e, start) { return start }
+    let b = e.bb
+    if b.size() < 1.0 {
+        let zp = jmax(0.0, 1.1f32.to_f64() - b.zsize())
+        let xp = jmax(0.0, 1.1f32.to_f64() - b.xsize())
+        let yp = jmax(0.0, 1.1f32.to_f64() - b.ysize())
+        let ib = b.inflate(xp, yp, zp)
+        let x0 = floor(ib.min_x)
+        let y0 = floor(ib.min_y)
+        let z0 = floor(ib.min_z)
+        let width = floor(ib.max_x) - x0 + 1
+        let height = floor(ib.max_y) - y0 + 1
+        let depth = floor(ib.max_z) - z0 + 1
+        for _ in 0..10 {
+            let c = (x0 + e.random.next_int_bound(width), y0 + e.random.next_int_bound(height), z0 + e.random.next_int_bound(depth))
+            if w.fly_can_start_at(mut lvl, mut s, e, c) { return c }
+        }
+        return start
+    }
+    let corners: [(f64, f64); 4] = [(b.min_x, b.min_z), (b.min_x, b.max_z), (b.max_x, b.min_z), (b.max_x, b.max_z)]
+    for c in corners {
+        let p = (floor(c.0), e.block_y(), floor(c.1))
+        if w.fly_can_start_at(mut lvl, mut s, e, p) { return p }
+    }
+    start
+}
+
+priv fn EntityWorld.fly_can_start_at(mut w: EntityWorld, mut lvl: world.Level, mut s: PathSearch, e: Entity, p: (i32, i32, i32)) -> bool {
+    s.mob.malus_of(w.cached_path_type(mut lvl, mut s, e, p.0, p.1, p.2)) >= 0.0f32
+}
+
+/// `getStart` of the swim and fly evaluators.
+pub fn EntityWorld.air_path_start(mut w: EntityWorld, mut lvl: world.Level, mut s: PathSearch, e: Entity) -> Option<u64> {
+    if s.mob.evaluator == EVAL_FLY {
+        let p = s.mob.start ?? (floor(e.pos.x), floor(e.pos.y + 0.5), floor(e.pos.z))
+        return .Some(w.start_node(mut lvl, mut s, e, p.0, p.1, p.2))
+    }
+    .Some(s.node_at(floor(e.bb.min_x), floor(e.bb.min_y + 0.5), floor(e.bb.min_z)))
+}
+
+/// `Direction.values()` order: down, up, north, south, west, east.
+priv const SWIM_DIRS: [(i32, i32, i32); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
+
+/// `Plane.HORIZONTAL` (north, east, south, west) as indices into `SWIM_DIRS`, with their clockwise
+/// neighbours.
+priv const SWIM_HORIZONTAL: [(u64, u64); 4] = [(2, 5), (5, 3), (3, 4), (4, 2)]
+
+priv fn PathSearch.open_node(s: PathSearch, n: Option<u64>) -> bool {
+    let .Some(i) = n else { return false }
+    !s.nodes[i].closed
+}
+
+priv fn PathSearch.node_has_malus(s: PathSearch, n: Option<u64>) -> bool {
+    let .Some(i) = n else { return false }
+    s.nodes[i].cost_malus >= 0.0f32
+}
+
+/// `getNeighbors` of the swim and fly evaluators.
+pub fn EntityWorld.air_path_neighbors(mut w: EntityWorld, mut lvl: world.Level, mut s: PathSearch, e: Entity, pos: u64) -> Vec<u64> {
+    if s.mob.evaluator == EVAL_FLY { return w.fly_neighbors(mut lvl, mut s, e, pos) }
+    let out: Vec<u64> = []
+    let p = s.nodes[pos]
+    let found: [Option<u64>; 6] = [.None, .None, .None, .None, .None, .None]
+    for i in 0..6 {
+        let d = SWIM_DIRS[i]
+        let n = w.swim_accepted(mut lvl, mut s, e, p.x + d.0, p.y + d.1, p.z + d.2)
+        found[i] = n
+        if s.open_node(n) {
+            if n is .Some(k) { out.push(k) }
+        }
+    }
+    for h in SWIM_HORIZONTAL {
+        if s.node_has_malus(found[h.0]) && s.node_has_malus(found[h.1]) {
+            let a = SWIM_DIRS[h.0]
+            let b = SWIM_DIRS[h.1]
+            let n = w.swim_accepted(mut lvl, mut s, e, p.x + a.0 + b.0, p.y, p.z + a.2 + b.2)
+            if s.open_node(n) {
+                if n is .Some(k) { out.push(k) }
+            }
+        }
+    }
+    out
+}
+
+/// `SwimNodeEvaluator.findAcceptedNode`.
+priv fn EntityWorld.swim_accepted(mut w: EntityWorld, mut lvl: world.Level, mut s: PathSearch, e: Entity, x: i32, y: i32, z: i32) -> Option<u64> {
+    let t = w.swim_cached_type(mut lvl, mut s, x, y, z)
+    if !(s.mob.evaluator == EVAL_SWIM_BREACH && t == .Breach || t == .Water) { return .None }
+    let cost = s.mob.malus_of(t)
+    if cost < 0.0f32 { return .None }
+    let n = s.node_at(x, y, z)
+    s.nodes[n].kind = t
+    s.nodes[n].cost_malus = std.f32.max(s.nodes[n].cost_malus, cost)
+    if fluid_of(block(mut lvl, x, y, z)) == 0 { s.nodes[n].cost_malus += 8.0f32 }
+    .Some(n)
+}
+
+priv fn EntityWorld.swim_cached_type(mut w: EntityWorld, mut lvl: world.Level, mut s: PathSearch, x: i32, y: i32, z: i32) -> PathType {
+    let k = pos_key(x, y, z)
+    if s.types.get_view(k) is .Some(t) { return t.to_owned() }
+    let t = w.swim_type_of_mob(mut lvl, s, x, y, z)
+    s.types.insert(k, t)
+    t
+}
+
+/// `SwimNodeEvaluator.getPathTypeOfMob`.
+priv fn EntityWorld.swim_type_of_mob(mut w: EntityWorld, mut lvl: world.Level, s: PathSearch, x: i32, y: i32, z: i32) -> PathType {
+    for xx in x..x + s.entity_width {
+        for yy in y..y + s.entity_height {
+            for zz in z..z + s.entity_depth {
+                let state = block(mut lvl, xx, yy, zz)
+                let f = fluid_of(state)
+                if f == 0 && pathfindable_water(block(mut lvl, xx, yy - 1, zz)) && is_air(state) { return .Breach }
+                if f != vanilla.id.fluid.WATER { return .Blocked }
+            }
+        }
+    }
+    let last = block(mut lvl, x + s.entity_width - 1, y + s.entity_height - 1, z + s.entity_depth - 1)
+    if pathfindable_water(last) { .Water } else { .Blocked }
+}
+
+/// `FlyNodeEvaluator.findAcceptedNode`.
+priv fn EntityWorld.fly_accepted(mut w: EntityWorld, mut lvl: world.Level, mut s: PathSearch, e: Entity, x: i32, y: i32, z: i32) -> Option<u64> {
+    let t = w.cached_path_type(mut lvl, mut s, e, x, y, z)
+    let cost = s.mob.malus_of(t)
+    if cost < 0.0f32 { return .None }
+    let n = s.node_at(x, y, z)
+    s.nodes[n].kind = t
+    s.nodes[n].cost_malus = std.f32.max(s.nodes[n].cost_malus, cost)
+    if t == .Walkable { s.nodes[n].cost_malus += 1.0f32 }
+    .Some(n)
+}
+
+/// `FlyNodeEvaluator.getNeighbors`: the faces, then the edges, then the corners, each only when
+/// the nodes beside it have no negative cost.
+priv fn EntityWorld.fly_neighbors(mut w: EntityWorld, mut lvl: world.Level, mut s: PathSearch, e: Entity, pos: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let p = s.nodes[pos]
+    let south = w.fly_accepted(mut lvl, mut s, e, p.x, p.y, p.z + 1)
+    let west = w.fly_accepted(mut lvl, mut s, e, p.x - 1, p.y, p.z)
+    let east = w.fly_accepted(mut lvl, mut s, e, p.x + 1, p.y, p.z)
+    let north = w.fly_accepted(mut lvl, mut s, e, p.x, p.y, p.z - 1)
+    let up = w.fly_accepted(mut lvl, mut s, e, p.x, p.y + 1, p.z)
+    let down = w.fly_accepted(mut lvl, mut s, e, p.x, p.y - 1, p.z)
+    for n in [south, west, east, north, up, down] { s.push_open(mut out, n, true) }
+    let south_up = w.fly_accepted(mut lvl, mut s, e, p.x, p.y + 1, p.z + 1)
+    s.push_open(mut out, south_up, s.node_has_malus(south) && s.node_has_malus(up))
+    let west_up = w.fly_accepted(mut lvl, mut s, e, p.x - 1, p.y + 1, p.z)
+    s.push_open(mut out, west_up, s.node_has_malus(west) && s.node_has_malus(up))
+    let east_up = w.fly_accepted(mut lvl, mut s, e, p.x + 1, p.y + 1, p.z)
+    s.push_open(mut out, east_up, s.node_has_malus(east) && s.node_has_malus(up))
+    let north_up = w.fly_accepted(mut lvl, mut s, e, p.x, p.y + 1, p.z - 1)
+    s.push_open(mut out, north_up, s.node_has_malus(north) && s.node_has_malus(up))
+    let south_down = w.fly_accepted(mut lvl, mut s, e, p.x, p.y - 1, p.z + 1)
+    s.push_open(mut out, south_down, s.node_has_malus(south) && s.node_has_malus(down))
+    let west_down = w.fly_accepted(mut lvl, mut s, e, p.x - 1, p.y - 1, p.z)
+    s.push_open(mut out, west_down, s.node_has_malus(west) && s.node_has_malus(down))
+    let east_down = w.fly_accepted(mut lvl, mut s, e, p.x + 1, p.y - 1, p.z)
+    s.push_open(mut out, east_down, s.node_has_malus(east) && s.node_has_malus(down))
+    let north_down = w.fly_accepted(mut lvl, mut s, e, p.x, p.y - 1, p.z - 1)
+    s.push_open(mut out, north_down, s.node_has_malus(north) && s.node_has_malus(down))
+    let north_east = w.fly_accepted(mut lvl, mut s, e, p.x + 1, p.y, p.z - 1)
+    s.push_open(mut out, north_east, s.node_has_malus(north) && s.node_has_malus(east))
+    let south_east = w.fly_accepted(mut lvl, mut s, e, p.x + 1, p.y, p.z + 1)
+    s.push_open(mut out, south_east, s.node_has_malus(south) && s.node_has_malus(east))
+    let north_west = w.fly_accepted(mut lvl, mut s, e, p.x - 1, p.y, p.z - 1)
+    s.push_open(mut out, north_west, s.node_has_malus(north) && s.node_has_malus(west))
+    let south_west = w.fly_accepted(mut lvl, mut s, e, p.x - 1, p.y, p.z + 1)
+    s.push_open(mut out, south_west, s.node_has_malus(south) && s.node_has_malus(west))
+    // (edge, face a, face b, vertical, vertical edge a, vertical edge b) for each corner.
+    let corners: [(Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>, i32, i32, i32); 8] = [
+        (north_east, north, east, up, north_up, east_up, 1, 1, -1),
+        (south_east, south, east, up, south_up, east_up, 1, 1, 1),
+        (north_west, north, west, up, north_up, west_up, -1, 1, -1),
+        (south_west, south, west, up, south_up, west_up, -1, 1, 1),
+        (north_east, north, east, down, north_down, east_down, 1, -1, -1),
+        (south_east, south, east, down, south_down, east_down, 1, -1, 1),
+        (north_west, north, west, down, north_down, west_down, -1, -1, -1),
+        (south_west, south, west, down, south_down, west_down, -1, -1, 1),
+    ]
+    for c in corners {
+        let n = w.fly_accepted(mut lvl, mut s, e, p.x + c.6, p.y + c.7, p.z + c.8)
+        let ok = s.node_has_malus(c.0) && s.node_has_malus(c.1) && s.node_has_malus(c.2) && s.node_has_malus(c.3) && s.node_has_malus(c.4) && s.node_has_malus(c.5)
+        s.push_open(mut out, n, ok)
+    }
+    out
+}
+
+priv fn PathSearch.push_open(s: PathSearch, mut out: Vec<u64>, n: Option<u64>, ok: bool) {
+    if !ok || !s.open_node(n) { return }
+    if n is .Some(k) { out.push(k) }
+}

@@ -1,0 +1,421 @@
+// Functions from data packs (.mcfunction), macros, the function and return commands, and
+// execute if|unless function.
+namespace commands
+
+/// A function line: a parsed command, or a macro template with its variable indices.
+pub enum FnEntry {
+    Plain(FunctionLine)
+    Macro { segments: Vec<str>, variables: Vec<u64> }
+}
+
+pub struct Function {
+    pub id: str
+    pub entries: Vec<FnEntry>
+    /// Macro parameter names; empty for a plain function.
+    pub params: Vec<str>
+}
+
+pub struct FunctionLibrary {
+    pub functions: Map<str, Function> = Map.new()
+    pub tags: Map<str, Vec<str>> = Map.new()
+    /// The #minecraft:load functions are due on the next tick.
+    pub post_reload: bool = false
+    /// Load errors, as vanilla logs them.
+    pub errors: Vec<str> = []
+}
+
+/// CommandSyntaxException.getMessage: the message, " at position n: " and the context up to the
+/// cursor.
+pub fn Fail.java_message(f: Fail) -> str {
+    let out = f.message.plain()
+    if f.context is .Some(ctx) {
+        let at = ctx.0.floor_char_boundary(std.num.min(ctx.1, ctx.0.len()))
+        let from = ctx.0.floor_char_boundary(if at > 10 { at - 10 } else { 0 })
+        out.push(" at position ")
+        std.text.push_u64(mut out, utf16_count(ctx.0[0..at].clone()))
+        out.push(": ")
+        if at > 10 { out.push("...") }
+        out.push(ctx.0[from..at])
+        out.push("<--[HERE]")
+    }
+    out
+}
+
+priv fn valid_variable(name: str) -> bool {
+    for c in name.chars() {
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0xC0
+        if !ok { return false }
+    }
+    true
+}
+
+/// StringTemplate.fromString.
+priv fn template(input: str) -> Result<(Vec<str>, Vec<str>), str> {
+    let segments: Vec<str> = []
+    let variables: Vec<str> = []
+    let n = input.len()
+    let start: u64 = 0
+    let index = input.find("$") ?? n
+    while index < n {
+        if index != n - 1 && input.byte(index + 1) == '(' {
+            segments.push(input[start..index].clone())
+            let end = input.find_from(")", index + 1) ?? return .Err("Unterminated macro variable")
+            let variable: str = input[index + 2..end].clone()
+            if !valid_variable(variable) { return .Err("Invalid macro variable name '$variable'") }
+            variables.push(variable)
+            start = end + 1
+            index = input.find_from("$", start) ?? n
+        } else {
+            index = input.find_from("$", index + 1) ?? n
+        }
+    }
+    if start == 0 { return .Err("No variables in macro") }
+    if start != n { segments.push(input[start..].clone()) }
+    .Ok((segments, variables))
+}
+
+/// CommandFunction.fromLines: parses a .mcfunction file. A failure is vanilla's load error text.
+pub fn compile_function(tree: Tree, id: str, text: str, level: u8) -> Result<Function, str> {
+    let lines = text.lines()
+    let entries: Vec<FnEntry> = []
+    let params: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line_number = i + 1
+        let line: str = lines[i].trim()
+        while line.ends_with("\\") {
+            i += 1
+            if i == lines.len() { return .Err("Line continuation at end of file") }
+            line = line[0..line.len() - 1].clone()
+            line.push(lines[i].trim())
+        }
+        i += 1
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("/") {
+            if line.len() > 1 && line.byte(1) == '/' {
+                return .Err("Unknown or invalid command '$line' on line $line_number (if you intended to make a comment, use '#' not '//')")
+            }
+            let r = reader(line)
+            r.skip()
+            let name = r.read_unquoted()
+            return .Err("Unknown or invalid command '$line' on line $line_number (did you mean '$name'? Do not use a preceding forwards slash.)")
+        }
+        if line.starts_with("$") {
+            let body: str = line[1..].clone()
+            let (segments, vars) = match template(body) {
+                .Ok(t) => t,
+                .Err(m) => return .Err("Can't parse function line $line_number: '$body'"),
+            }
+            let idx: Vec<u64> = []
+            for v in vars {
+                let at = params.find_index { p => p == v }
+                match at {
+                    .Some(k) => idx.push(k),
+                    .None => {
+                        params.push(v.clone())
+                        idx.push(params.len() - 1)
+                    },
+                }
+            }
+            entries.push(.Macro { segments, variables: idx })
+            continue
+        }
+        match unpack(tree, line, Env { level }) {
+            .Ok(chain) => entries.push(.Plain(FunctionLine { input: line.clone(), chain })),
+            .Err(f) => return .Err("Whilst parsing command on line $line_number: ${f.java_message()}"),
+        }
+    }
+    .Ok(Function { id: id.clone(), entries, params })
+}
+
+/// Loads the functions and function tags of the data packs (ServerFunctionLibrary.reload).
+/// \`tags\` maps a tag id to its entries (function ids or #tags), already merged from the packs.
+pub fn State.load_functions(mut st: State, tree: Tree, files: Vec<(str, str)>, tags: Vec<(str, Vec<str>)>, level: u8) {
+    let lib = FunctionLibrary {}
+    for (id, text) in files {
+        match compile_function(tree, id, text, level) {
+            .Ok(f) => lib.functions.insert(id.clone(), f),
+            .Err(e) => lib.errors.push("Failed to load function $id: $e"),
+        }
+    }
+    for (tag, entries) in tags {
+        let ids: Vec<str> = []
+        expand_tag(tags, entries, mut ids, 0)
+        let known: Vec<str> = []
+        for f in ids {
+            if lib.functions.contains(f) && !known.contains(f) { known.push(f.clone()) }
+        }
+        lib.tags.insert(tag.clone(), known)
+    }
+    lib.post_reload = true
+    st.functions = lib
+}
+
+priv fn expand_tag(tags: Vec<(str, Vec<str>)>, entries: Vec<str>, mut out: Vec<str>, depth: u64) {
+    if depth > 64 { return }
+    for e in entries {
+        if e.starts_with("#") {
+            let name: str = e[1..].clone()
+            for t in tags {
+                if t.0 == name { expand_tag(tags, t.1, mut out, depth + 1) }
+            }
+        } else {
+            out.push(e.clone())
+        }
+    }
+}
+
+/// MacroFunction.stringify.
+priv fn macro_value(t: nbt.Tag) -> str {
+    match t {
+        .Float { value } => decimal_15(value.to_f64()),
+        .Double { value } => decimal_15(value),
+        .Byte { value } => "$value",
+        .Short { value } => "$value",
+        .Int { value } => "$value",
+        .Long { value } => "$value",
+        .String { value } => value.clone(),
+        _ => nbt.to_snbt(t),
+    }
+}
+
+/// DecimalFormat("#") with up to 15 fraction digits (HALF_EVEN).
+priv fn decimal_15(v: f64) -> str {
+    let shown = java_double(v)
+    if shown.contains("E") || shown.contains("N") || shown.contains("I") {
+        let r = (v * 1000000000000000.0).round() / 1000000000000000.0
+        let t = std.text.show(r)
+        if t.ends_with(".0") { return t[0..t.len() - 2].clone() }
+        return t
+    }
+    if shown.ends_with(".0") { return shown[0..shown.len() - 2].clone() }
+    shown
+}
+
+/// CommandFunction.instantiate: the lines to run, or the instantiation failure message.
+pub fn Function.instantiate(f: Function, tree: Tree, args: Option<nbt.Compound>, level: u8) -> Result<Vec<FunctionLine>, Component> {
+    if f.params.is_empty() {
+        let out: Vec<FunctionLine> = []
+        for e in f.entries {
+            if e is .Plain(l) { out.push(l.clone()) }
+        }
+        return .Ok(out)
+    }
+    let .Some(a) = args else {
+        return .Err(translatable("commands.function.error.missing_arguments", [.Text(literal(f.id))]))
+    }
+    let values: Vec<str> = []
+    for p in f.params {
+        let .Some(v) = a.get(p) else {
+            return .Err(translatable("commands.function.error.missing_argument", [.Text(literal(f.id)), .Str(p.clone())]))
+        }
+        values.push(macro_value(v.to_owned()))
+    }
+    let out: Vec<FunctionLine> = []
+    for e in f.entries {
+        match e {
+            .Plain(l) => out.push(l.clone()),
+            .Macro { segments, variables } => {
+                let cmd: str = ""
+                for k in 0..variables.len() {
+                    cmd.push(segments[k])
+                    cmd.push(values[variables[k]])
+                }
+                if segments.len() > variables.len() { cmd.push(segments[segments.len() - 1]) }
+                match unpack(tree, cmd, Env { level }) {
+                    .Ok(chain) => out.push(FunctionLine { input: cmd.clone(), chain }),
+                    .Err(fail) => return .Err(translatable("commands.function.error.parse", [.Text(literal(f.id)), .Str(cmd), .Str(fail.java_message())])),
+                }
+            },
+        }
+    }
+    .Ok(out)
+}
+
+/// FunctionArgument: the id and the functions it names.
+pub fn arg_functions(st: State, ctx: Context, name: str) -> Result<(str, Vec<str>), Fail> {
+    let .Some(v) = ctx.arg(name) else { return .Ok(("", [])) }
+    let .IdOrTag { id, tag } = v else { return .Ok(("", [])) }
+    if tag {
+        match st.functions.tags.get_cloned(id) {
+            .Some(list) => .Ok((id.clone(), list)),
+            .None => .Err(fail_tr("arguments.function.tag.unknown", [.Str(id.clone())])),
+        }
+    } else {
+        if !st.functions.functions.contains(id) {
+            return .Err(fail_tr("arguments.function.unknown", [.Str(id.clone())]))
+        }
+        .Ok((id.clone(), [id.clone()]))
+    }
+}
+
+/// FunctionCommand.modifySenderForExecution: silent, at least game master level.
+pub fn function_sender(s: Source) -> Source {
+    let out = s.clone()
+    out.silent = true
+    if out.level < 2 { out.level = 2 }
+    out
+}
+
+/// The function command (FunctionCustomExecutor).
+pub fn run_function_command<H: Host>(mut e: Engine, mut h: H, mut st: State, tree: Tree, frame: Frame, ctx: Context, src: Source, mods: u8) -> Result<(), Fail> {
+    let (id, names) = arg_functions(st, ctx, "name")?
+    if names.is_empty() {
+        return .Err(fail_tr("commands.function.scheduled.no_functions", [.Text(literal(id))]))
+    }
+    let args: Option<nbt.Compound> = if ctx.arg("arguments") is .Some(v) {
+        if v is .Compound(c) { .Some(c.clone()) } else { .None }
+    } else { .None }
+    let sender = function_sender(src)
+    if names.len() == 1 {
+        src.success(mut h, translatable("commands.function.scheduled.single", [.Text(literal(names[0]))]), true)
+    } else {
+        let items: Vec<Component> = []
+        for n in names { items.push(literal(n)) }
+        src.success(mut h, translatable("commands.function.scheduled.multiple", [.Text(format_list(items))]), true)
+    }
+    let level = sender.level
+    let no_callback = sender.clone()
+    no_callback.callback = []
+    if mods & IS_RETURN != 0 {
+        let out_cb = src.callback.clone()
+        for cb in frame.ret { out_cb.push(cb.clone()) }
+        for n in names {
+            let cbs = with_result_signal(src, n, out_cb)
+            queue_call(mut e, st, tree, frame, n, args, level, no_callback, cbs, true)?
+        }
+        e.queue_next(Entry { frame: frame.clone(), action: .Fallthrough })
+        return .Ok(())
+    }
+    let original = src.callback.clone()
+    if names.len() == 1 || original.is_empty() {
+        for n in names {
+            let cbs = with_result_signal(src, n, original)
+            queue_call(mut e, st, tree, frame, n, args, level, no_callback, cbs, false)?
+        }
+        return .Ok(())
+    }
+    e.sums.push((false, 0))
+    let slot = e.sums.len() - 1
+    for n in names {
+        let cbs = with_result_signal(src, n, [Callback.Accumulate(slot)])
+        queue_call(mut e, st, tree, frame, n, args, level, no_callback, cbs, false)?
+    }
+    e.queue_next(Entry { frame: frame.clone(), action: .Flush { slot, callback: original } })
+    .Ok(())
+}
+
+/// decorateOutputIfNeeded: a non-silent source also gets "Function x returned n".
+priv fn with_result_signal(src: Source, id: str, cbs: Vec<Callback>) -> Vec<Callback> {
+    if src.silent { return cbs.clone() }
+    let out: Vec<Callback> = [Callback.FunctionResult { source: src.clone(), id: id.clone() }]
+    for c in cbs { out.push(c.clone()) }
+    out
+}
+
+priv fn queue_call(mut e: Engine, st: State, tree: Tree, frame: Frame, id: str, args: Option<nbt.Compound>, level: u8, source: Source, cbs: Vec<Callback>, return_parent: bool) -> Result<(), Fail> {
+    let .Some(f) = st.functions.functions.get_view(id) else { return .Ok(()) }
+    match f.instantiate(tree, args, level) {
+        .Ok(lines) => {
+            e.queue_next(Entry { frame: frame.clone(), action: .Call { lines, source: source.clone(), callback: cbs.clone(), return_parent, id: id.clone() } })
+            .Ok(())
+        },
+        .Err(reason) => .Err(fail_tr("commands.function.instantiationFailure", [.Text(literal(id)), .Text(reason)])),
+    }
+}
+
+/// execute if|unless function (scheduleFunctionConditionsAndTest).
+pub fn execute_if_function<H: Host>(mut e: Engine, mut h: H, mut st: State, tree: Tree, frame: Frame, input: str, chain: Vec<Context>, stage: u64, original: Source, sources: Vec<Source>, mods: u8, ctx: Context) {
+    let forked = mods & FORKED != 0
+    let norm = ctx.normalized()
+    let expected = norm.has_literal("if")
+    let (_, names) = match arg_functions(st, norm, "name") {
+        .Ok(x) => x,
+        .Err(f) => {
+            original.handle_error(mut h, f, forked)
+            return
+        },
+    }
+    if names.is_empty() { return }
+    let calls: Vec<(Vec<FunctionLine>, str)> = []
+    let failed = false
+    for n in names {
+        let .Some(f) = st.functions.functions.get_view(n) else { continue }
+        match f.instantiate(tree, .None, 2) {
+            .Ok(lines) => calls.push((lines, n.clone())),
+            .Err(reason) => {
+                original.handle_error(mut h, fail_tr("commands.execute.function.instantiationFailure", [.Text(literal(n)), .Text(reason)]), forked)
+                failed = true
+                break
+            },
+        }
+    }
+    let _ = failed
+    e.filters.push([])
+    let slot = e.filters.len() - 1
+    for s in sources {
+        let cleared = s.clone()
+        cleared.callback = []
+        let sender = function_sender(cleared)
+        e.queue_next(Entry { frame: frame.clone(), action: .Isolated { calls: calls.clone(), source: sender, ret: [Callback.Filter { slot, nonzero: expected, source: s.clone() }] } })
+    }
+    e.queue_next(Entry { frame: frame.clone(), action: .BuildFiltered { input: input.clone(), chain: chain.clone(), stage: stage + 1, original: original.clone(), slot, mods } })
+}
+
+/// Executors that queue work instead of giving a result: function, return and return fail.
+pub fn is_custom_executor(ctx: Context) -> bool {
+    let n = ctx.normalized()
+    let root = n.word(0)
+    root == "function" || root == "return"
+}
+
+pub fn run_custom<H: Host>(mut e: Engine, mut h: H, mut st: State, tree: Tree, frame: Frame, ctx: Context, src: Source, mods: u8) {
+    let n = ctx.normalized()
+    if n.word(0) == "function" {
+        if run_function_command(mut e, mut h, mut st, tree, frame, n, src, mods) is .Err(f) {
+            src.handle_error(mut h, f, mods & FORKED != 0)
+            fire(mut e, mut h, mut st, src.callback.clone(), false, 0)
+        }
+        return
+    }
+    if n.has_literal("fail") {
+        fire(mut e, mut h, mut st, src.callback.clone(), false, 0)
+        fire(mut e, mut h, mut st, frame.ret.clone(), false, 0)
+        e.discard(frame)
+        return
+    }
+    let value = arg_int(n, "value")
+    fire(mut e, mut h, mut st, src.callback.clone(), true, value)
+    fire(mut e, mut h, mut st, frame.ret.clone(), true, value)
+    e.discard(frame)
+}
+
+/// ServerFunctionManager.tick: #minecraft:load after a reload, then #minecraft:tick, as the
+/// server at game master level with no output. Call it when the tick rate manager runs normally.
+pub fn tick_functions<H: Host>(mut h: H, mut st: State, tree: Tree) {
+    let names: Vec<str> = []
+    if st.functions.post_reload {
+        st.functions.post_reload = false
+        for n in st.functions.tags.get_cloned("minecraft:load") ?? [] { names.push(n.clone()) }
+        run_functions(mut h, mut st, tree, names)
+        names = []
+    }
+    for n in st.functions.tags.get_cloned("minecraft:tick") ?? [] { names.push(n.clone()) }
+    run_functions(mut h, mut st, tree, names)
+}
+
+pub fn run_functions<H: Host>(mut h: H, mut st: State, tree: Tree, names: Vec<str>) {
+    for n in names {
+        let base = server_source(h, .Console)
+        base.level = 2
+        base.silent = true
+        let .Some(f) = st.functions.functions.get_cloned(n) else { continue }
+        let .Ok(lines) = f.instantiate(tree, .None, 2) else { continue }
+        let limit = h.rule("max_command_sequence_length") ?? 65536
+        let forks = h.rule("max_command_forks") ?? 65536
+        let e = Engine.new(std.num.max(1i64, limit), forks)
+        let frame = e.top_frame([])
+        e.queue_next(Entry { frame, action: .Call { lines, source: base, callback: [], return_parent: false, id: n.clone() } })
+        e.run(mut h, mut st, tree)
+    }
+}

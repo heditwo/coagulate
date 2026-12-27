@@ -1,0 +1,138 @@
+namespace blocks
+
+// Golden tests against the scenario traces of the private vanilla server
+// (tools/oracles/blocks/run_scenarios.py writes them to ~/.cache/coagulate/blocks-traces; they are
+// Mojang-derived and never in Git). The scenarios run one after the other in one flat world,
+// so the replay does the same. Without the traces the tests pass with nothing to check.
+
+/// A level of air with no template chunks; the floor comes from the first scenario.
+priv fn air_level() -> world.Level {
+    let level = world.Level.new(world.Dimension.overworld())
+    let biomes = vanilla.Registry.by_name("worldgen/biome") ?? vanilla.Registry.BLOCK
+    let plains = biomes.entry_id("minecraft:plains") ?? 0
+    for _ in 0..24 {
+        level.template.push(world.Section.uniform(level.air, plains, level.air))
+    }
+    level
+}
+
+priv fn flat_level() -> world.Level {
+    let level = world.Level.new(world.Dimension.overworld())
+    let biomes = vanilla.Registry.by_name("worldgen/biome") ?? vanilla.Registry.BLOCK
+    let plains = biomes.entry_id("minecraft:plains") ?? 0
+    let bedrock = state_of("minecraft:bedrock")
+    let stone = state_of("minecraft:stone")
+    let dirt = state_of("minecraft:dirt")
+    let grass = state_of("minecraft:grass_block")
+    let levels: Vec<u32> = [bedrock, stone, stone, dirt, grass]
+    for _ in 5..16 {
+        levels.push(level.air)
+    }
+    let first = world.Section { blocks: world.Container.layered(levels, world.Format.blocks()), biomes: world.Container.single(plains), non_air: 1280 }
+    level.template = [first]
+    for _ in 1..24 {
+        level.template.push(world.Section.uniform(level.air, plains, level.air))
+    }
+    level
+}
+
+priv fn scenario_names() -> Vec<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("tools/oracles/blocks/scenarios")? } catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".txt") { names.push(e.name[0..e.name.len() - 4].clone()) }
+    }
+    names.sort()
+    names
+}
+
+priv fn int_at(words: Vec<str>, i: u64) -> i32 {
+    (std.num.parse_i64(words[i]) ?? 0).to_i32()
+}
+
+/// The states of chunk (0, 0) in a saved observation, from y 192 to 223 (sections 12 and 13).
+priv fn saved_states(dir: str) -> Vec<u32> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read("$dir/r.0.0.mca")? } catch { std.sys.IoError { .. } => return [] }
+    let r = try { anvil.Region.parse(bytes)? } catch { anvil.RegionFault.HeaderTruncated { .. } => return [] }
+    let root = try { r.read(0, anvil.ReadOptions {})? } catch { f => {
+        let _ = dbg("$f")
+        return []
+    } }
+    let .Some(c) = root else { return [] }
+    let chunk = try { anvil.Chunk.from_nbt(c)? } catch { e => {
+        let _ = dbg("$e")
+        return []
+    } }
+    let out: Vec<u32> = Vec.filled(2 * 4096, 0)
+    for s in chunk.sections {
+        let si: i32 = s.y.to_i32() - 12
+        if si < 0 || si >= 2 { continue }
+        let .Some(states) = s.block_states else { continue }
+        let ids: Vec<u32> = [vanilla.block.parse_state("$p") ?? 0 for p in states.palette]
+        for i in 0..4096 {
+            out[si.to_u64() * 4096 + i] = ids[states.index_at(i)]
+        }
+    }
+    out
+}
+
+priv fn describe(state: u32) -> str {
+    vanilla.block.state_string(state) ?? "?"
+}
+
+test "golden: scenarios match the vanilla traces" {
+    provide { std.sys.Host, Host.Quiet } {
+        let cx = test_context()
+        let home = std.sys.Env.var("HOME") ?? ""
+        let traces = "$home/.cache/coagulate/blocks-traces"
+        assert traces.ends_with("blocks-traces")
+        let level = air_level()
+        let bad: Vec<str> = []
+        let compared: u64 = 0
+        for name in scenario_names() {
+            let text = try { std.sys.Fs.read_text("tools/oracles/blocks/scenarios/$name.txt")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+            let captured = try { std.sys.Fs.exists("$traces/$name/log.txt")? } catch { std.sys.IoError { .. } => false }
+            if !captured { continue }
+            let index: u64 = 0
+            for raw in text.lines() {
+                let line = raw.trim()
+                if line.is_empty() || line.starts_with("#") { continue }
+                let words = line.split(" ")
+                if words[0] == "/setblock" {
+                    let state = vanilla.block.parse_state(words[4]) ?? 0
+                    let mode: PlaceMode = if words.len() > 5 && words[5] == "destroy" { .Destroy } else if words.len() > 5 && words[5] == "keep" { .Keep } else { .Replace }
+                    let _ = cx.setblock_command(mut level, int_at(words, 1), int_at(words, 2), int_at(words, 3), state, named_properties(words[4]), mode, words.len() > 5 && words[5] == "strict")
+                } else if words[0] == "/fill" {
+                    let state = vanilla.block.parse_state(words[7]) ?? 0
+                    let _ = cx.fill_command(mut level, int_at(words, 1), int_at(words, 2), int_at(words, 3), int_at(words, 4), int_at(words, 5), int_at(words, 6), state, named_properties(words[7]), false)
+                } else if words[0] == "tick" {
+                    for _ in 0..int_at(words, 1) {
+                        level.game_time += 1
+                        cx.run_block_ticks(mut level)
+                        cx.run_fluid_ticks(mut level)
+                        cx.run_block_events(mut level)
+                        cx.tick_block_entities(mut level, true)
+                    }
+                } else if words[0] == "observe" {
+                    let want = saved_states("$traces/$name/$index")
+                    if want.is_empty() { return }
+                    for i in 0..want.len() {
+                        let y: i32 = (i / 256).to_i32() + 192
+                        if y < 199 || y > 215 { continue }
+                        let z: i32 = ((i / 16) % 16).to_i32()
+                        let x: i32 = (i % 16).to_i32()
+                        let ours = get(level, x, y, z)
+                        compared += 1
+                        if ours != want[i] && bad.len() < 20 {
+                            bad.push("$name obs $index at $x $y $z: vanilla ${describe(want[i])} ours ${describe(ours)}")
+                        }
+                    }
+                    index += 1
+                }
+            }
+        }
+        for b in bad { let _ = dbg(b.clone()) }
+        assert bad.is_empty()
+        assert compared == 0 || compared > 10000
+    }
+}

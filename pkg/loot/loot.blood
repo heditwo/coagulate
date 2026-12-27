@@ -1,0 +1,320 @@
+// Loot tables (LootTable, LootPool and the pool entries) and vanilla's stack splitter.
+// Items flow out of an entry through the entry modifiers (inner first), then the pool
+// modifier, then the table modifier, at once, so the random calls keep vanilla's order.
+//
+// Not supported: the `slots` entry (it gives no items).
+namespace loot
+
+/// One expanded pool entry (LootPoolEntry): the leaf entry, the one tag item or table it stands
+/// for when the leaf was expanded, and the modifiers in the order they apply.
+pub struct Choice {
+    pub leaf: nbt.Tag
+    pub member: str = ""
+    pub mods: Vec<nbt.Tag> = []
+}
+
+/// UniformContainerBase.EntryBase.getWeight.
+pub fn choice_weight(ch: Choice, luck: f32) -> i32 {
+    let .Some(c) = ch.leaf.as_compound() else { return 0 }
+    let weight = (c.get_i64("weight") ?? 1).to_f32()
+    let quality = (c.get_i64("quality") ?? 0).to_f32()
+    std.num.max(mth_floor((weight + quality * luck).to_f64()), 0)
+}
+
+priv fn children_of(c: nbt.Compound) -> Vec<nbt.Tag> {
+    let .Some(l) = c.get_list("children") else { return [] }
+    l.to_owned()
+}
+
+/// LootPoolEntryContainer.expand: adds the choices of an entry; answers whether it expanded.
+pub fn expand_entry(sch: component.Schemas, entry: nbt.Tag, mut ctx: Context, mut out: Vec<Choice>) -> bool {
+    let .Some(c) = entry.as_compound() else { return false }
+    if c.get("condition") is .Some(cond) {
+        if !condition(sch, cond, mut ctx) { return false }
+    }
+    let kind = type_of(c)
+    let modifier: Option<nbt.Tag> = if c.get("modifier") is .Some(m) { .Some(m.to_owned()) } else { .None }
+    let local: Vec<Choice> = []
+    let result = if kind == "alternatives" || kind == "sequence" || kind == "group" {
+        let children = children_of(c)
+        if kind == "alternatives" {
+            loop (i: u64 = 0) {
+                if i >= children.len() { break false }
+                if expand_entry(sch, children[i], mut ctx, mut local) { break true }
+                continue(i + 1)
+            }
+        } else if kind == "sequence" {
+            loop (i: u64 = 0) {
+                if i >= children.len() { break true }
+                if !expand_entry(sch, children[i], mut ctx, mut local) { break false }
+                continue(i + 1)
+            }
+        } else {
+            for ch in children { let _ = expand_entry(sch, ch, mut ctx, mut local) }
+            true
+        }
+    } else if kind == "tag" || kind == "loot_table" {
+        let expand = (c.get_i64("expand") ?? 0) != 0
+        if expand {
+            let names = if kind == "tag" {
+                if c.get("items") is .Some(set) { holder_set_names("minecraft:item", set) } else { [] }
+            } else { table_refs(c) }
+            for n in names { local.push(Choice { leaf: entry.clone(), member: n.clone() }) }
+        } else {
+            local.push(Choice { leaf: entry.clone() })
+        }
+        true
+    } else {
+        local.push(Choice { leaf: entry.clone() })
+        true
+    }
+    for ch in move local {
+        let x = ch
+        if modifier is .Some(m) { x.mods.push(m.clone()) }
+        out.push(x)
+    }
+    result
+}
+
+/// The table names of a `loot_table` entry value when it names tables (not inline tables).
+priv fn table_refs(c: nbt.Compound) -> Vec<str> {
+    let .Some(v) = c.get("value") else { return [] }
+    if v.as_compound().is_some() { return ["#inline"] }
+    holder_set_names("minecraft:loot_table", v)
+}
+
+/// Applies a chain of modifiers to one item and outputs it.
+priv fn emit(sch: component.Schemas, move st: component.Stack, chain: [nbt.Tag], mut ctx: Context, mut out: Vec<component.Stack>) {
+    let cur = st
+    for f in chain { cur = apply_modifier(sch, f, cur, mut ctx) }
+    out.push(cur)
+}
+
+priv fn concat(a: [nbt.Tag], b: [nbt.Tag]) -> Vec<nbt.Tag> {
+    let out: Vec<nbt.Tag> = []
+    for x in a { out.push(x.clone()) }
+    for x in b { out.push(x.clone()) }
+    out
+}
+
+/// LootPoolEntry.createItemStack.
+priv fn create_items(sch: component.Schemas, ch: Choice, outer: [nbt.Tag], mut ctx: Context, mut out: Vec<component.Stack>) {
+    let .Some(c) = ch.leaf.as_compound() else { return }
+    let chain = concat(ch.mods, outer)
+    let kind = type_of(c)
+    if kind == "item" {
+        let id = item_id(c.get_str("name") ?? "")
+        emit(sch, component.Stack.of(id, 1), chain, mut ctx, mut out)
+        return
+    }
+    if kind == "dynamic" {
+        let drops = ctx.dynamic_drops(with_ns(c.get_str("name") ?? ""))
+        for st in move drops { emit(sch, st, chain, mut ctx, mut out) }
+        return
+    }
+    if kind == "tag" {
+        if !ch.member.is_empty() {
+            emit(sch, component.Stack.of(item_id(ch.member), 1), chain, mut ctx, mut out)
+            return
+        }
+        let .Some(set) = c.get("items") else { return }
+        for n in holder_set_names("minecraft:item", set) { emit(sch, component.Stack.of(item_id(n), 1), chain, mut ctx, mut out) }
+        return
+    }
+    if kind == "loot_table" {
+        let .Some(v) = c.get("value") else { return }
+        if v.as_compound().is_some() {
+            run_table(sch, v, "", chain, mut ctx, mut out)
+            return
+        }
+        let names: Vec<str> = if !ch.member.is_empty() { [ch.member.clone()] } else { holder_set_names("minecraft:loot_table", v) }
+        for n in names {
+            let .Some(t) = data_tag("loot_table", n) else { continue }
+            run_table(sch, t, n, chain, mut ctx, mut out)
+        }
+        return
+    }
+}
+
+/// LootPool.addRandomItems.
+priv fn run_pool(sch: component.Schemas, pool: nbt.Compound, outer: [nbt.Tag], mut ctx: Context, mut out: Vec<component.Stack>) {
+    if pool.get("condition") is .Some(cond) {
+        if !condition(sch, cond, mut ctx) { return }
+    }
+    let chain: Vec<nbt.Tag> = []
+    if pool.get("modifier") is .Some(m) { chain.push(m.to_owned()) }
+    for x in outer { chain.push(x.clone()) }
+    let rolls = if pool.get("rolls") is .Some(t) { int_value(sch, t, mut ctx) } else { 0 }
+    let bonus = if pool.get("bonus_rolls") is .Some(t) { float_value(sch, t, mut ctx) } else { 0.0 }
+    let count = rolls + mth_floor((bonus * ctx.luck).to_f64())
+    let entries: Vec<nbt.Tag> = if pool.get_list("entries") is .Some(l) { l.to_owned() } else { [] }
+    for _ in 0..std.num.max(count, 0).to_u64() {
+        let valid: Vec<Choice> = []
+        let total: i32 = 0
+        for e in entries {
+            let found: Vec<Choice> = []
+            let _ = expand_entry(sch, e, mut ctx, mut found)
+            for ch in move found {
+                let w = choice_weight(ch, ctx.luck)
+                if w > 0 {
+                    total += w
+                    valid.push(ch)
+                }
+            }
+        }
+        if total == 0 || valid.is_empty() { continue }
+        if valid.len() == 1 {
+            create_items(sch, valid[0], chain, mut ctx, mut out)
+            continue
+        }
+        let index = ctx.random.next_int(total)
+        for ch in valid {
+            index -= choice_weight(ch, ctx.luck)
+            if index < 0 {
+                create_items(sch, ch, chain, mut ctx, mut out)
+                break
+            }
+        }
+    }
+}
+
+/// LootTable.getRandomItemsRaw: no stack splitter. `id` guards against loops ("" for inline
+/// tables, which a depth limit guards).
+pub fn run_table(sch: component.Schemas, table: nbt.Tag, id: str, outer: [nbt.Tag], mut ctx: Context, mut out: Vec<component.Stack>) {
+    let .Some(c) = table.as_compound() else { return }
+    if !id.is_empty() && ctx.visited.contains(id) { return }
+    if ctx.depth >= 64 { return }
+    ctx.depth += 1
+    if !id.is_empty() { ctx.visited.push(id.clone()) }
+    let chain: Vec<nbt.Tag> = []
+    if c.get("modifier") is .Some(m) { chain.push(m.to_owned()) }
+    for x in outer { chain.push(x.clone()) }
+    if c.get_list("pools") is .Some(pools) {
+        for p in pools {
+            if p.as_compound() is .Some(pc) { run_pool(sch, pc, chain, mut ctx, mut out) }
+        }
+    }
+    if !id.is_empty() { ctx.visited.retain { v => v != id } }
+    ctx.depth -= 1
+}
+
+/// LootTable.createStackSplitter: a stack at or above its maximum size splits into full stacks.
+pub fn split_stacks(sch: component.Schemas, move raw: Vec<component.Stack>) -> Vec<component.Stack> {
+    let out: Vec<component.Stack> = []
+    for st in move raw {
+        let max = item.max_stack_size(sch, st)
+        if st.count < max {
+            out.push(st)
+            continue
+        }
+        let count = st.count
+        while count > 0 && max > 0 {
+            let n = std.num.min(max, count)
+            out.push(st.with_count(n))
+            count -= n
+        }
+    }
+    out
+}
+
+/// LootTable.getRandomItems of a table given as codec-form NBT, with the stack splitter.
+pub fn table_items(sch: component.Schemas, table: nbt.Tag, id: str, mut ctx: Context) -> Vec<component.Stack> {
+    let raw: Vec<component.Stack> = []
+    run_table(sch, table, id, [], mut ctx, mut raw)
+    split_stacks(sch, raw)
+}
+
+/// LootTable.getRandomItems of a data pack table by id, with the stack splitter. An unknown table
+/// is LootTable.EMPTY.
+pub fn get_table_items(sch: component.Schemas, table: str, mut ctx: Context) -> Vec<component.Stack> {
+    let id = with_ns(table)
+    let .Some(t) = data_tag("loot_table", id) else { return [] }
+    table_items(sch, t, id, mut ctx)
+}
+
+/// The `random_sequence` of a data pack table.
+pub fn table_random_sequence(table: str) -> Option<str> {
+    let t = data_tag("loot_table", with_ns(table))?
+    .Some(t.as_compound()?.get_str("random_sequence")?.to_owned())
+}
+
+/// The loot table of a block: `blocks/<name>`, or the table of the standing block for wall
+/// blocks (Properties.dropsLike), else none (Properties.noLootTable).
+pub fn block_loot_table(block: u32) -> Option<str> {
+    let name = strip_ns(vanilla.block.name(block)?)
+    let own = "minecraft:blocks/$name"
+    if vanilla.data.get("loot_table", own).is_some() { return .Some(own) }
+    if name.contains("wall_") || name.contains("_wall") {
+        let standing = name.replace("_wall_", "_").replace("wall_", "")
+        let other = "minecraft:blocks/$standing"
+        if vanilla.data.get("loot_table", other).is_some() { return .Some(other) }
+    }
+    .None
+}
+
+/// Runs the value effects of one enchantment effect component (such as
+/// `minecraft:block_experience`) of the enchantments on a stack, as
+/// EnchantmentHelper.runIterationOnItem with EnchantmentValueEffect.process. `ctx` is the
+/// enchantment context: its enchantment_level is set for each enchantment.
+pub fn enchantment_value(sch: component.Schemas, st: component.Stack, component: str, value: f32, mut ctx: Context) -> f32 {
+    let .Some(t) = get_component(sch, st, "minecraft:enchantments") else { return value }
+    let .Some(levels) = enchantment_levels(t) else { return value }
+    let v = value
+    for e in levels.entries() {
+        let level = (e.value.as_i64() ?? 0).to_i32()
+        if level <= 0 { continue }
+        let .Some(data) = enchantment_data(e.key) else { continue }
+        let .Some(dc) = data.as_compound() else { continue }
+        let .Some(effects) = dc.get_compound("effects") else { continue }
+        let .Some(list) = effects.get_list(with_ns(component)) else { continue }
+        for x in list {
+            let .Some(xc) = x.as_compound() else { continue }
+            if xc.get("requirements") is .Some(req) {
+                let saved = ctx.enchantment_level
+                ctx.enchantment_level = .Some(level)
+                let ok = condition(sch, req, mut ctx)
+                ctx.enchantment_level = saved
+                if !ok { continue }
+            }
+            let .Some(effect) = xc.get("effect") else { continue }
+            v = value_effect(effect, level, v, mut ctx.random)
+        }
+    }
+    v
+}
+
+/// EnchantmentValueEffect.process: add, multiply, set, remove_binomial, all_of.
+pub fn value_effect(effect: nbt.Tag, level: i32, value: f32, mut r: Random) -> f32 {
+    let .Some(c) = effect.as_compound() else { return value }
+    let kind = type_of(c)
+    let amount = if c.get("value") is .Some(t) { level_value(t, level) } else { 0.0 }
+    if kind == "add" { return value + amount }
+    if kind == "multiply" { return value * (if c.get("factor") is .Some(t) { level_value(t, level) } else { 1.0 }) }
+    if kind == "set" { return amount }
+    if kind == "remove_binomial" {
+        let p = if c.get("chance") is .Some(t) { level_value(t, level) } else { 0.0 }
+        let n = value
+        let drop: i32 = 0
+        if !(n <= 128.0) && !(n * p < 20.0) && !(n * (1.0 - p) < 20.0) {
+            let miu = (n * p).to_f64().floor()
+            let sigma = (n * p * (1.0 - p)).to_f64().sqrt()
+            let d = java_d2l((miu + r.next_gaussian() * sigma + 0.5).floor())
+            drop = std.num.clamp(d, 0, java_d2i(n.to_f64()).to_i64()).to_i32()
+        } else {
+            let y: i32 = 0
+            while y.to_f32() < n {
+                if r.next_float() < p { drop += 1 }
+                y += 1
+            }
+        }
+        return n - drop.to_f32()
+    }
+    if kind == "all_of" {
+        let v = value
+        if c.get_list("effects") is .Some(list) {
+            for e in list { v = value_effect(e, level, v, mut r) }
+        }
+        return v
+    }
+    value
+}

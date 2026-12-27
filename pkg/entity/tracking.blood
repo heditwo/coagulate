@@ -1,0 +1,340 @@
+// Entity tracking: which players see which entity (ChunkMap.TrackedEntity) and the update
+// packets (ServerEntity.sendChanges), with vanilla's ranges, intervals and tolerances.
+namespace entity
+
+/// What the server tells entity tracking about one player.
+pub struct PlayerView {
+    pub id: i32
+    pub pos: core.Vec3
+    pub view_distance: i32
+    /// Chunks that the player's client has (ChunkMap.isChunkTracked), as world.chunk_key.
+    pub chunks: Set<i64> = Set.new()
+}
+
+/// `ServerEntity` and `TrackedEntity` state for one entity.
+pub struct Tracker {
+    pub range: i32
+    /// Ticks between forced updates; 0 when the type has none.
+    pub interval: i32
+    pub track_delta: bool
+    pub seen_by: Vec<i32> = []
+    pub last_section: i64 = 0
+    pub base: core.Vec3 = ZERO
+    pub last_sent_movement: core.Vec3 = ZERO
+    pub last_y_rot: u8 = 0
+    pub last_x_rot: u8 = 0
+    pub last_head_rot: u8 = 0
+    pub tick_count: i32 = 0
+    pub teleport_delay: i32 = 0
+    pub was_riding: bool = false
+    pub was_on_ground: bool = false
+    pub tracked_values: Option<Vec<DataEntry>> = .None
+    pub last_passengers: Vec<i32> = []
+    /// `SteppedInterpolationTracker` (living entities): the positions where the entity asked
+    /// for a position sync since the last update.
+    pub steps: Vec<PathStep> = []
+    pub ticks_since_step: i32 = -1
+}
+
+priv fn add_step(mut tr: Tracker, p: core.Vec3) {
+    if tr.ticks_since_step > 0 {
+        tr.steps.push(PathStep { pos: p, ticks: tr.ticks_since_step })
+        tr.ticks_since_step = 0
+    }
+}
+
+pub struct Tracking {
+    pub trackers: Map<i32, Tracker> = Map.new()
+    pub order: Vec<i32> = []
+}
+
+priv fn no_track_deltas(type_id: u32) -> bool { !vanilla.entity.flag(type_id, .TrackDeltas) }
+
+/// `ChunkMap.addEntity`: starts tracking, then pairs with the players in range.
+pub fn EntityWorld.track(mut w: EntityWorld, mut t: Tracking, e: Entity, players: Vec<PlayerView>) {
+    let range = (vanilla.entity.tracking_range(e.type_id) ?? 0).to_i32() * 16
+    if range == 0 || t.trackers.contains(e.id) { return }
+    let iv = vanilla.entity.update_interval(e.type_id) ?? 0
+    let tr = Tracker {
+        range,
+        interval: if vanilla.entity.flag(e.type_id, .HasUpdateInterval) { iv.to_i32() } else { 0 },
+        track_delta: !no_track_deltas(e.type_id),
+        last_section: section_of(e.pos),
+        base: e.pos,
+        last_sent_movement: e.delta,
+        last_y_rot: pack_degrees(e.y_rot),
+        last_x_rot: pack_degrees(e.x_rot),
+        last_head_rot: pack_degrees(e.y_head_rot),
+        was_on_ground: e.on_ground,
+        tracked_values: e.data.non_default(),
+    }
+    t.trackers.insert(e.id, tr)
+    t.order.push(e.id)
+    for p in players {
+        w.update_player(mut t, e, p)
+    }
+}
+
+/// `TrackedEntity.updatePlayer`.
+pub fn EntityWorld.update_player(mut w: EntityWorld, mut t: Tracking, e: Entity, p: PlayerView) {
+    if p.id == e.id { return }
+    let .Some(trv) = t.trackers.get_view(e.id) else { return }
+    let tr = trv.to_owned()
+    let d = p.pos.subtract(e.pos)
+    let visible_range = jmin(tr.range.to_f64(), (p.view_distance * 16).to_f64())
+    let dist = d.x * d.x + d.z * d.z
+    let visible = dist <= visible_range * visible_range && p.chunks.contains(world.chunk_key(floor(e.pos.x) >> 4, floor(e.pos.z) >> 4))
+    if visible {
+        if !tr.seen_by.contains(p.id) {
+            tr.seen_by.push(p.id)
+            w.pairing(tr, e, p.id)
+        }
+    } else if tr.seen_by.contains(p.id) {
+        tr.seen_by.retain { v => v != p.id }
+        w.out.push(.ToPlayer { player: p.id, event: .RemoveEntity { id: e.id } })
+    }
+    t.trackers.insert(e.id, tr)
+}
+
+/// `ServerEntity.sendPairingData` as one bundle.
+priv fn EntityWorld.pairing(mut w: EntityWorld, tr: Tracker, e: Entity, player: i32) {
+    w.out.push(.ToPlayer { player, event: .BundleDelimiter })
+    let add = Event.AddEntity {
+        id: e.id, uuid: e.uuid, type_id: e.type_id, pos: tr.base, velocity: tr.last_sent_movement,
+        pitch: tr.last_x_rot, yaw: tr.last_y_rot, head_yaw: tr.last_head_rot, data: add_entity_data(e),
+    }
+    w.out.push(.ToPlayer { player, event: add })
+    if tr.tracked_values is .Some(values) {
+        w.out.push(.ToPlayer { player, event: .EntityData { id: e.id, entries: values.clone() } })
+    }
+    if e.is_living() {
+        let attributes = e.living.attributes.snapshot(e.living.attributes.syncable())
+        if !attributes.is_empty() { w.out.push(.ToPlayer { player, event: .Attributes { id: e.id, attributes } }) }
+        let equipment = equipment_pairing(e)
+        if !equipment.is_empty() { w.out.push(.ToPlayer { player, event: .Equipment { id: e.id, slots: equipment } }) }
+    }
+    w.out.push(.ToPlayer { player, event: .BundleDelimiter })
+}
+
+/// The data field of Add Entity (falling block state, projectile owner, and so on).
+pub fn add_entity_data(e: Entity) -> i32 {
+    if e.kind is .FallingBlock(s) { return s.state.to_i32() }
+    match projectile_base(e) {
+        .Some(b) => b.owner_id,
+        .None => 0,
+    }
+}
+
+/// `TrackedEntity.broadcastRemoved` and the tracker removal of `ChunkMap.removeEntity`.
+pub fn EntityWorld.untrack(mut w: EntityWorld, mut t: Tracking, id: i32) {
+    let .Some(tr) = t.trackers.remove(id) else { return }
+    t.order.retain { v => v != id }
+    for p in tr.seen_by {
+        w.out.push(.ToPlayer { player: p, event: .RemoveEntity { id } })
+    }
+}
+
+/// The section part of `ChunkMap.tick`: trackers whose entity changed section re-check players.
+pub fn EntityWorld.update_tracked_sections(mut w: EntityWorld, mut t: Tracking, players: Vec<PlayerView>) {
+    for id in t.order.clone() {
+        let .Some(ev) = w.get(id) else { continue }
+        let e = ev.to_owned()
+        let .Some(trv) = t.trackers.get_view(id) else { continue }
+        let last = trv.last_section
+        let now = section_of(e.pos)
+        if last != now {
+            for p in players {
+                w.update_player(mut t, e, p)
+            }
+            if t.trackers.get_view(id) is .Some(x) {
+                let tr = x.to_owned()
+                tr.last_section = now
+                t.trackers.insert(id, tr)
+            }
+        }
+    }
+}
+
+priv fn EntityWorld.to_trackers(mut w: EntityWorld, id: i32, move event: Event) {
+    w.out.push(.ToTrackers { entity: id, and_self: false, event })
+}
+
+/// `ChunkMap.sendEntityChanges`: `ServerEntity.sendChanges` for every tracked entity.
+pub fn EntityWorld.send_changes(mut w: EntityWorld, mut t: Tracking) {
+    for id in t.order.clone() {
+        let .Some(trv) = t.trackers.get_view(id) else { continue }
+        let tr = trv.to_owned()
+        let .Some(e) = w.take(id) else { continue }
+        w.send_entity_changes(mut tr, mut e)
+        w.put(e)
+        t.trackers.insert(id, tr)
+    }
+}
+
+priv fn EntityWorld.send_entity_changes(mut w: EntityWorld, mut tr: Tracker, mut e: Entity) {
+    if e.passengers != tr.last_passengers {
+        tr.last_passengers = e.passengers.clone()
+    }
+    let current = e.pos
+    if e.is_living() {
+        // The stepped tracker takes the sync request, so the interval below does not move.
+        tr.ticks_since_step += 1
+        if e.sync_position {
+            e.sync_position = false
+            add_step(mut tr, current)
+        }
+    }
+    if e.sync_position {
+        if tr.interval > 0 { tr.tick_count = tr.tick_count / tr.interval * tr.interval + tr.interval }
+        e.sync_position = false
+    }
+    let interval_hit = tr.interval > 0 && tr.tick_count % tr.interval == 0
+    if e.needs_sync || interval_hit || e.data.dirty {
+        let y = pack_degrees(e.y_rot)
+        let x = pack_degrees(e.x_rot)
+        let send_rot = y != tr.last_y_rot || x != tr.last_x_rot
+        if e.vehicle.is_some() {
+            if send_rot {
+                w.to_trackers(e.id, .MoveRot { id: e.id, yaw: y, pitch: x, on_ground: e.on_ground })
+                tr.last_y_rot = y
+                tr.last_x_rot = x
+            }
+            tr.steps.clear()
+            tr.ticks_since_step = 0
+            tr.base = current
+            w.send_dirty_data(mut tr, mut e)
+            tr.was_riding = true
+        } else {
+            tr.teleport_delay += 1
+            let changed = current.subtract(tr.base).length_sqr() >= 0.0000076293945f32.to_f64()
+            let send_pos = changed || tr.tick_count % 60 == 0
+            if e.is_living() { add_step(mut tr, current) }
+            let steps = std.mem.take(mut tr.steps)
+            tr.ticks_since_step = 0
+            let packet = w.move_packet(mut tr, e, current, steps, y, x, send_pos, send_rot)
+            if e.needs_sync || tr.track_delta {
+                let m = e.delta
+                let diff = m.distance_to_sqr(tr.last_sent_movement)
+                if diff > 0.0000001 || diff > 0.0 && m.length_sqr() == 0.0 {
+                    tr.last_sent_movement = m
+                    w.to_trackers(e.id, .Motion { id: e.id, velocity: m })
+                }
+            }
+            match packet {
+                .Some(p) => {
+                    let has_pos = !(p is .MoveRot { .. })
+                    let has_rot = p is .MoveRot { .. } | .MovePosRot { .. } | .PositionSync { .. }
+                    let is_sync = p is .PositionSync { .. }
+                    w.to_trackers(e.id, p)
+                    w.send_dirty_data(mut tr, mut e)
+                    if has_pos { tr.base = current }
+                    if has_rot {
+                        tr.last_y_rot = y
+                        tr.last_x_rot = x
+                    }
+                    if is_sync { tr.last_head_rot = pack_degrees(e.y_head_rot) }
+                },
+                .None => w.send_dirty_data(mut tr, mut e),
+            }
+            tr.was_riding = false
+        }
+        let head = pack_degrees(e.y_head_rot)
+        if head != tr.last_head_rot {
+            w.to_trackers(e.id, .HeadRotation { id: e.id, head_yaw: head })
+            tr.last_head_rot = head
+        }
+        e.needs_sync = false
+    }
+    tr.tick_count += 1
+    if e.sync_velocity {
+        e.sync_velocity = false
+        w.out.push(.ToTrackers { entity: e.id, and_self: true, event: .Motion { id: e.id, velocity: e.delta } })
+    }
+}
+
+priv fn encode_axis(v: f64) -> i64 { java_round_long(v * 4096.0) }
+
+priv fn precision_loss(v: f64) -> f64 { encode_axis(v).to_f64() / 4096.0 - v }
+
+/// `ServerEntity.createMovePacket`: a linear path, or a stepped one when `steps` is not empty.
+priv fn EntityWorld.move_packet(mut w: EntityWorld, mut tr: Tracker, e: Entity, pos: core.Vec3, move steps: Vec<PathStep>, y: u8, x: u8, send_pos: bool, send_rot: bool) -> Option<Event> {
+    let stepped_delta = stepped_delta_of(tr.base, steps, e.needs_sync)
+    let path: MovePath = if steps.is_empty() { .Linear(pos) } else { .Stepped { steps, start_immediately: e.needs_sync } }
+    let sync = Event.PositionSync { id: e.id, path, yaw: e.y_rot, pitch: e.x_rot, head_yaw: e.y_head_rot, on_ground: e.on_ground }
+    if e.requires_precise_position || tr.teleport_delay > 400 || tr.was_riding || tr.was_on_ground != e.on_ground {
+        tr.was_on_ground = e.on_ground
+        tr.teleport_delay = 0
+        return .Some(sync)
+    }
+    if send_pos {
+        let dx = encode_axis(pos.x) - encode_axis(tr.base.x)
+        let dy = encode_axis(pos.y) - encode_axis(tr.base.y)
+        let dz = encode_axis(pos.z) - encode_axis(tr.base.z)
+        let too_big = dx < -32768 || dx > 32767 || dy < -32768 || dy > 32767 || dz < -32768 || dz > 32767
+        let delta: Delta = Delta.Linear { dx: dx.to_i16(), dy: dy.to_i16(), dz: dz.to_i16() }
+        match stepped_delta {
+            .Some(sd) => {
+                let (sx, sz) = match sd {
+                    .Stepped { steps: ds, .. } => (ds.find_index { s => s.dx != 0 }.is_some(), ds.find_index { s => s.dz != 0 }.is_some()),
+                    _ => (false, false),
+                }
+                if delta_step_count(sd) == 0 || full_precision_required(e, pos, sx, sz) { return .Some(sync) }
+                delta = sd
+            },
+            .None => {
+                if too_big || full_precision_required(e, pos, dx != 0, dz != 0) { return .Some(sync) }
+            },
+        }
+        if send_rot {
+            return .Some(.MovePosRot { id: e.id, delta, yaw: y, pitch: x, on_ground: e.on_ground })
+        }
+        return .Some(.MovePos { id: e.id, delta, on_ground: e.on_ground })
+    }
+    if send_rot { return .Some(.MoveRot { id: e.id, yaw: y, pitch: x, on_ground: e.on_ground }) }
+    .None
+}
+
+/// `VecDelta.Stepped.tryEncode`: `None` without steps; a zero-step delta when a step is too far.
+priv fn stepped_delta_of(base0: core.Vec3, steps: Vec<PathStep>, start: bool) -> Option<Delta> {
+    if steps.is_empty() { return .None }
+    let out: Vec<DeltaStep> = []
+    let base = base0
+    for s in steps {
+        let xa = encode_axis(s.pos.x) - encode_axis(base.x)
+        let ya = encode_axis(s.pos.y) - encode_axis(base.y)
+        let za = encode_axis(s.pos.z) - encode_axis(base.z)
+        if xa < -32768 || xa > 32767 || ya < -32768 || ya > 32767 || za < -32768 || za > 32767 { return .Some(Delta.Stepped { start_immediately: start, steps: [] }) }
+        out.push(DeltaStep { ticks: s.ticks, dx: xa.to_i16(), dy: ya.to_i16(), dz: za.to_i16() })
+        base = s.pos
+    }
+    .Some(Delta.Stepped { start_immediately: start, steps: out })
+}
+
+priv fn full_precision_required(e: Entity, pos: core.Vec3, has_dx: bool, has_dz: bool) -> bool {
+    if !(e.kind is .Item(_)) { return false }
+    if e.vertical_collision && (has_dx && precision_loss(pos.x) != 0.0 || has_dz && precision_loss(pos.z) != 0.0) { return true }
+    if e.horizontal_collision && (has_dx && precision_loss(pos.z) != 0.0 || has_dz && precision_loss(pos.x) != 0.0) { return true }
+    false
+}
+
+/// `ServerEntity.sendDirtyEntityData`.
+priv fn EntityWorld.send_dirty_data(mut w: EntityWorld, mut tr: Tracker, mut e: Entity) {
+    if e.data.pack_dirty() is .Some(values) {
+        tr.tracked_values = e.data.non_default()
+        w.out.push(.ToTrackers { entity: e.id, and_self: true, event: .EntityData { id: e.id, entries: values } })
+    }
+    if e.is_living() {
+        let ids = e.living.attributes.take_sync()
+        if !ids.is_empty() {
+            let attributes = e.living.attributes.snapshot(ids)
+            w.out.push(.ToTrackers { entity: e.id, and_self: true, event: .Attributes { id: e.id, attributes } })
+        }
+    }
+}
+/// The number of steps of a delta (0 for a linear one).
+pub fn delta_step_count(d: Delta) -> u64 {
+    match d {
+        .Linear { .. } => 0,
+        .Stepped { steps, .. } => steps.len(),
+    }
+}

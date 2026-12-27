@@ -1,0 +1,794 @@
+// SNBT values inside commands: vanilla's SnbtGrammar on its packrat parser, as
+// TagParser.parseAsArgument, parseCompoundAsArgument and parseFully use it.
+//
+// Each rule below is one grammar rule, and tries its alternatives in the grammar's order. The
+// packrat parser keeps only the errors at the furthest cursor (ErrorCollector.LongestOnly), and
+// parseForCommands throws the first of them, so `snbt_store` keeps the first error that is
+// stored at the largest cursor. Memoization does not change that error, so the rules do not
+// memoize. A cut stops the other alternatives of the nearest alternative group. Terminal
+// characters, number runs and unquoted strings skip whitespace before they read, as in vanilla.
+namespace commands
+
+priv const SNBT_BYTE: u8 = 1
+priv const SNBT_SHORT: u8 = 2
+priv const SNBT_INT: u8 = 3
+priv const SNBT_LONG: u8 = 4
+priv const SNBT_SIGNED: u8 = 1
+priv const SNBT_UNSIGNED: u8 = 2
+// A guard for the parser's stack; vanilla has no limit of its own.
+priv const SNBT_MAX_DEPTH: u64 = 512
+
+priv struct SnbtState {
+    s: str
+    pos: u64
+    err_at: u64 = 0
+    has_err: bool = false
+    err_key: str = ""
+    err_arg: str = ""
+    depth: u64 = 0
+}
+
+/// IntegerLiteral: `signed` and `ty` are 0 when the literal has no such suffix.
+priv struct SnbtInt {
+    minus: bool
+    radix: u64
+    digits: str
+    signed: u8
+    ty: u8
+}
+
+/// One chunk of a quoted string. `unit` is a lone surrogate from a `\u` or `\U` escape, which
+/// joins with the next chunk when the two make a pair.
+priv struct SnbtPiece {
+    text: str
+    unit: u32 = 0
+}
+
+/// TagParser.parseAsArgument: one SNBT value at the cursor. The cursor stops after the value.
+pub fn Reader.read_tag_argument(mut r: Reader) -> Result<nbt.Tag, Fail> {
+    let p = SnbtState { s: r.s.clone(), pos: r.cursor }
+    match move snbt_literal(mut p) {
+        .Some(t) => {
+            r.cursor = p.pos
+            .Ok(t)
+        },
+        .None => .Err(snbt_failure(p, r.cursor)),
+    }
+}
+
+/// TagParser.parseCompoundAsArgument.
+pub fn Reader.read_compound_argument(mut r: Reader) -> Result<nbt.Compound, Fail> {
+    let t = r.read_tag_argument()?
+    match move t {
+        .Compound { value } => .Ok(value),
+        _ => .Err(r.fail("argument.nbt.expected.compound", [])),
+    }
+}
+
+/// TagParser.parseFully: one SNBT value that fills all of `text`, with whitespace after it.
+pub fn parse_snbt_fully(text: str) -> Result<nbt.Tag, Fail> {
+    let r = reader(text)
+    let t = r.read_tag_argument()?
+    let p = SnbtState { s: text.clone(), pos: r.cursor }
+    snbt_skip_ws(mut p)
+    if p.pos < text.len() {
+        return .Err(r.fail_at(p.pos, "argument.nbt.trailing", []))
+    }
+    .Ok(t)
+}
+
+priv fn snbt_failure(p: SnbtState, start: u64) -> Fail {
+    if !p.has_err {
+        return Fail { message: translatable("argument.nbt.expected.value", []), context: .Some((p.s.clone(), start)) }
+    }
+    let args: Vec<Arg> = if p.err_arg.is_empty() { [] } else { [.Str(p.err_arg.clone())] }
+    Fail { message: translatable(p.err_key, args), context: .Some((p.s.clone(), p.err_at)) }
+}
+
+/// ErrorCollector.LongestOnly.store, keeping only the first entry at the furthest cursor.
+priv fn snbt_store(mut p: SnbtState, at: u64, key: str, arg: str) {
+    if p.has_err && at <= p.err_at { return }
+    p.has_err = true
+    p.err_at = at
+    p.err_key = key.clone()
+    p.err_arg = arg.clone()
+}
+
+priv fn snbt_space_len(s: str, at: u64) -> u64 {
+    let c = s.byte(at)
+    if c < 0x80 {
+        return if is_java_whitespace(c) { 1 } else { 0 }
+    }
+    let d = std.text.decode_char(s, at)
+    let cp: u32 = d.c
+    let space = cp == 0x1680 || (cp >= 0x2000 && cp <= 0x2006) || (cp >= 0x2008 && cp <= 0x200A) || cp == 0x2028
+        || cp == 0x2029 || cp == 0x205F || cp == 0x3000
+    if space { d.len } else { 0 }
+}
+
+/// StringReader.skipWhitespace with Java's Character.isWhitespace.
+priv fn snbt_skip_ws(mut p: SnbtState) {
+    while p.pos < p.s.len() {
+        let n = snbt_space_len(p.s, p.pos)
+        if n == 0 { break }
+        p.pos += n
+    }
+}
+
+/// The character that a lookahead sees: the first one after whitespace, or 0 at the end.
+priv fn snbt_peek_start(p: SnbtState) -> u8 {
+    let at = loop (i: u64 = p.pos) {
+        if i >= p.s.len() { break i }
+        let n = snbt_space_len(p.s, i)
+        if n == 0 { break i }
+        continue(i + n)
+    }
+    if at < p.s.len() { p.s.byte(at) } else { 0 }
+}
+
+/// StringReaderTerms.character and characters.
+priv fn snbt_char(mut p: SnbtState, a: u8, b: u8, label: str) -> bool {
+    let start = p.pos
+    snbt_skip_ws(mut p)
+    let at = p.pos
+    if at < p.s.len() {
+        let c = p.s.byte(at)
+        if c == a || c == b {
+            p.pos = at + 1
+            return true
+        }
+    }
+    snbt_store(mut p, at, "argument.literal.incorrect", label)
+    p.pos = start
+    false
+}
+
+priv fn snbt_can_start_number(c: u8) -> bool {
+    c == '+' || c == '-' || c == '.' || (c >= '0' && c <= '9')
+}
+
+priv fn snbt_hex_value(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    16
+}
+
+priv fn snbt_numeral_accepts(c: u8, radix: u64) -> bool {
+    c == '_' || snbt_hex_value(c) < radix
+}
+
+/// NumberRunParseRule for binary_numeral, decimal_numeral and hex_numeral.
+priv fn snbt_numeral(mut p: SnbtState, radix: u64) -> Option<str> {
+    let start = p.pos
+    snbt_skip_ws(mut p)
+    let from = p.pos
+    let end = loop (i: u64 = from) {
+        if i >= p.s.len() { break i }
+        if !snbt_numeral_accepts(p.s.byte(i), radix) { break i }
+        continue(i + 1)
+    }
+    if end == from {
+        let key = if radix == 2 {
+            "snbt.parser.expected_binary_numeral"
+        } else if radix == 16 {
+            "snbt.parser.expected_hex_numeral"
+        } else {
+            "snbt.parser.expected_decimal_numeral"
+        }
+        snbt_store(mut p, from, key, "")
+        p.pos = start
+        return .None
+    }
+    if p.s.byte(from) == '_' || p.s.byte(end - 1) == '_' {
+        snbt_store(mut p, from, "snbt.parser.underscore_not_allowed", "")
+        p.pos = start
+        return .None
+    }
+    p.pos = end
+    .Some(p.s[from..end].clone())
+}
+
+/// The rule `sign`: true for a minus.
+priv fn snbt_sign(mut p: SnbtState) -> Option<bool> {
+    if snbt_char(mut p, '+', '+', "+") { return .Some(false) }
+    if snbt_char(mut p, '-', '-', "-") { return .Some(true) }
+    .None
+}
+
+priv fn snbt_type_letter(mut p: SnbtState) -> u8 {
+    if snbt_char(mut p, 'b', 'B', "b|B") { return SNBT_BYTE }
+    if snbt_char(mut p, 's', 'S', "s|S") { return SNBT_SHORT }
+    if snbt_char(mut p, 'i', 'I', "i|I") { return SNBT_INT }
+    if snbt_char(mut p, 'l', 'L', "l|L") { return SNBT_LONG }
+    0
+}
+
+/// The rule `integer_suffix`: (signedness, type).
+priv fn snbt_int_suffix(mut p: SnbtState) -> Option<(u8, u8)> {
+    let start = p.pos
+    if snbt_char(mut p, 'u', 'U', "u|U") {
+        let t = snbt_type_letter(mut p)
+        if t != 0 { return .Some((SNBT_UNSIGNED, t)) }
+        p.pos = start
+    }
+    if snbt_char(mut p, 's', 'S', "s|S") {
+        let t = snbt_type_letter(mut p)
+        if t != 0 { return .Some((SNBT_SIGNED, t)) }
+        p.pos = start
+    }
+    let t = snbt_type_letter(mut p)
+    if t != 0 { return .Some((0, t)) }
+    .None
+}
+
+/// The rule `integer_literal`.
+priv fn snbt_integer(mut p: SnbtState) -> Option<SnbtInt> {
+    let start = p.pos
+    let minus = snbt_sign(mut p) ?? false
+    let alt = p.pos
+    let radix: u64 = 10
+    let digits: str = ""
+    if snbt_char(mut p, '0', '0', "0") {
+        // A cut follows the '0': the plain decimal alternative is not tried after it.
+        let inner = p.pos
+        let found = false
+        if snbt_char(mut p, 'x', 'X', "x|X") {
+            if snbt_numeral(mut p, 16) is .Some(d) {
+                radix = 16
+                digits = d
+                found = true
+            }
+        } else {
+            if snbt_char(mut p, 'b', 'B', "b|B") {
+                if snbt_numeral(mut p, 2) is .Some(d) {
+                    radix = 2
+                    digits = d
+                    found = true
+                }
+            }
+            if !found {
+                p.pos = inner
+                if snbt_numeral(mut p, 10).is_some() {
+                    snbt_store(mut p, p.pos, "snbt.parser.leading_zero_not_allowed", "")
+                } else {
+                    p.pos = inner
+                    digits = "0"
+                    found = true
+                }
+            }
+        }
+        if !found {
+            p.pos = start
+            return .None
+        }
+    } else {
+        p.pos = alt
+        let .Some(d) = snbt_numeral(mut p, 10) else {
+            p.pos = start
+            return .None
+        }
+        digits = d
+    }
+    let before = p.pos
+    let suffix: (u8, u8) = match snbt_int_suffix(mut p) {
+        .Some(x) => x,
+        .None => {
+            p.pos = before
+            (0, 0)
+        },
+    }
+    .Some(SnbtInt { minus, radix, digits, signed: suffix.0, ty: suffix.1 })
+}
+
+/// IntegerLiteral.create: the value as type `ty`, sign-extended to i64. A failure is stored at
+/// the cursor.
+priv fn snbt_int_value(mut p: SnbtState, lit: SnbtInt, ty: u8) -> Option<i64> {
+    let signed = if lit.signed != 0 { lit.signed == SNBT_SIGNED } else { lit.radix == 10 }
+    if !signed && lit.minus {
+        snbt_store(mut p, p.pos, "snbt.parser.expected_non_negative_number", "")
+        return .None
+    }
+    let text: str = if lit.minus { "-" } else { "" }
+    text.push(lit.digits.replace("_", ""))
+    match snbt_java_integer(text, lit.radix, ty, signed) {
+        .Ok(v) => .Some(v),
+        .Err(message) => {
+            snbt_store(mut p, p.pos, "snbt.parser.number_parse_failure", message)
+            .None
+        },
+    }
+}
+
+priv fn snbt_int_tag(mut p: SnbtState, lit: SnbtInt, ty: u8) -> Option<nbt.Tag> {
+    let .Some(v) = snbt_int_value(mut p, lit, ty) else { return .None }
+    .Some(snbt_typed(v, ty))
+}
+
+priv fn snbt_typed(v: i64, ty: u8) -> nbt.Tag {
+    if ty == SNBT_BYTE { return .Byte { value: v.to_i8() } }
+    if ty == SNBT_SHORT { return .Short { value: v.to_i16() } }
+    if ty == SNBT_INT { return .Int { value: v.to_i32() } }
+    .Long { value: v }
+}
+
+/// Java's Byte/Short/Integer/Long.parseX, Guava's UnsignedBytes.parseUnsignedByte, vanilla's
+/// parseUnsignedShort and Java's Integer/Long.parseUnsignedX, for an optional minus and digits
+/// of `radix`. The error is the NumberFormatException message.
+priv fn snbt_java_integer(text: str, radix: u64, ty: u8, signed: bool) -> Result<i64, str> {
+    let negative = text.starts_with("-")
+    let from: u64 = if negative { 1 } else { 0 }
+    let n = text.len()
+    let over = false
+    let mag: u64 = 0
+    for i in from..n {
+        let d = snbt_hex_value(text.byte(i))
+        if over { continue }
+        if mag > (std.u64.MAX - d) / radix {
+            over = true
+        } else {
+            mag = mag * radix + d
+        }
+    }
+    let note: str = if radix == 10 { "" } else { " under radix $radix" }
+    let input_error = "For input string: \"$text\"$note"
+    let int_limit: u64 = if negative { 0x8000_0000 } else { 0x7FFF_FFFF }
+    if signed {
+        if ty == SNBT_LONG {
+            let limit: u64 = if negative { 0x8000_0000_0000_0000 } else { 0x7FFF_FFFF_FFFF_FFFF }
+            if over || mag > limit { return .Err(input_error) }
+            if negative {
+                return .Ok(std.u64.wrapping_neg(mag).cast_signed())
+            }
+            return .Ok(mag.to_i64())
+        }
+        if over || mag > int_limit { return .Err(input_error) }
+        let v: i64 = if negative { -(mag.to_i64()) } else { mag.to_i64() }
+        let range: i64 = if ty == SNBT_BYTE { 128 } else if ty == SNBT_SHORT { 32768 } else { 0x8000_0000 }
+        if v < -range || v >= range {
+            return .Err("Value out of range. Value:\"$text\" Radix:$radix")
+        }
+        return .Ok(v)
+    }
+    if ty == SNBT_BYTE || ty == SNBT_SHORT {
+        if over || mag > int_limit { return .Err(input_error) }
+        let width: u64 = if ty == SNBT_BYTE { 256 } else { 65536 }
+        if mag >= width { return .Err("out of range: $mag") }
+        let v = mag.to_i64()
+        return .Ok(if v >= (width / 2).to_i64() { v - width.to_i64() } else { v })
+    }
+    if ty == SNBT_INT {
+        if over || mag > 0xFFFF_FFFF { return .Err("String value $text exceeds range of unsigned int.") }
+        let v = mag.to_i64()
+        return .Ok(if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v })
+    }
+    if over { return .Err("String value $text exceeds range of unsigned long.") }
+    .Ok(mag.cast_signed())
+}
+
+priv fn snbt_float_suffix(mut p: SnbtState) -> u8 {
+    if snbt_char(mut p, 'f', 'F', "f|F") { return 'f' }
+    if snbt_char(mut p, 'd', 'D', "d|D") { return 'd' }
+    0
+}
+
+/// The rule `float_exponent_part`: (minus, digits).
+priv fn snbt_exponent(mut p: SnbtState) -> Option<(bool, str)> {
+    let start = p.pos
+    if !snbt_char(mut p, 'e', 'E', "e|E") { return .None }
+    let minus = snbt_sign(mut p) ?? false
+    let .Some(d) = snbt_numeral(mut p, 10) else {
+        p.pos = start
+        return .None
+    }
+    .Some((minus, d))
+}
+
+priv fn snbt_opt_numeral(mut p: SnbtState) -> Option<str> {
+    let before = p.pos
+    let out = snbt_numeral(mut p, 10)
+    if out.is_none() { p.pos = before }
+    out
+}
+
+priv fn snbt_opt_exponent(mut p: SnbtState) -> Option<(bool, str)> {
+    let before = p.pos
+    let out = snbt_exponent(mut p)
+    if out.is_none() { p.pos = before }
+    out
+}
+
+/// The rule `float_literal`.
+priv fn snbt_float(mut p: SnbtState) -> Option<nbt.Tag> {
+    let start = p.pos
+    let minus = snbt_sign(mut p) ?? false
+    let alt = p.pos
+    // whole digits.digits exponent suffix, with a cut after the point
+    if snbt_numeral(mut p, 10) is .Some(whole) {
+        if snbt_char(mut p, '.', '.', ".") {
+            let fraction = snbt_opt_numeral(mut p)
+            let exponent = snbt_opt_exponent(mut p)
+            let suffix = snbt_float_suffix(mut p)
+            return snbt_make_float(mut p, minus, whole, fraction, exponent, suffix)
+        }
+    }
+    p.pos = alt
+    // .digits exponent suffix, with a cut after the point
+    if snbt_char(mut p, '.', '.', ".") {
+        let .Some(fraction) = snbt_numeral(mut p, 10) else {
+            p.pos = start
+            return .None
+        }
+        let exponent = snbt_opt_exponent(mut p)
+        let suffix = snbt_float_suffix(mut p)
+        return snbt_make_float(mut p, minus, "", .Some(fraction), exponent, suffix)
+    }
+    p.pos = alt
+    // whole exponent suffix, with a cut after the exponent
+    if snbt_numeral(mut p, 10) is .Some(whole) {
+        if snbt_exponent(mut p) is .Some(exponent) {
+            let suffix = snbt_float_suffix(mut p)
+            return snbt_make_float(mut p, minus, whole, .None, .Some(exponent), suffix)
+        }
+    }
+    p.pos = alt
+    // whole exponent? suffix
+    if snbt_numeral(mut p, 10) is .Some(whole) {
+        let exponent = snbt_opt_exponent(mut p)
+        let suffix = snbt_float_suffix(mut p)
+        if suffix != 0 {
+            return snbt_make_float(mut p, minus, whole, .None, exponent, suffix)
+        }
+    }
+    p.pos = start
+    .None
+}
+
+/// SnbtGrammar.createFloat. A non-finite value is stored as an error at the cursor.
+priv fn snbt_make_float(mut p: SnbtState, minus: bool, whole: str, fraction: Option<str>, exponent: Option<(bool, str)>,
+    suffix: u8) -> Option<nbt.Tag> {
+    let digits: str = whole.replace("_", "")
+    let point = digits.len()
+    if fraction is .Some(f) {
+        digits.push(f.replace("_", ""))
+    }
+    let exp_minus = false
+    let exp_digits: str = ""
+    if exponent is .Some(e) {
+        exp_minus = e.0
+        exp_digits = e.1.replace("_", "")
+    }
+    let value = snbt_java_double(minus, digits, point, exp_minus, exp_digits, suffix == 'f')
+    let finite = value == value && value != std.f64.INFINITY && value != std.f64.NEG_INFINITY
+    if !finite {
+        snbt_store(mut p, p.pos, "snbt.parser.infinity_not_allowed", "")
+        return .None
+    }
+    // FloatTag.valueOf and DoubleTag.valueOf give the shared positive ZERO for -0.0.
+    if value == 0.0 {
+        return .Some(if suffix == 'f' { .Float { value: 0.0 } } else { .Double { value: 0.0 } })
+    }
+    if suffix == 'f' {
+        return .Some(.Float { value: value.to_f32() })
+    }
+    .Some(.Double { value })
+}
+
+/// Java's Double.parseDouble (or Float.parseFloat when `single`, widened to f64) for the decimal
+/// `digits` with the point after `point` digits and a decimal exponent. Both round correctly.
+priv fn snbt_java_double(minus: bool, digits: str, point: u64, exp_minus: bool, exp_digits: str, single: bool) -> f64 {
+    let first = loop (i: u64 = 0) {
+        if i >= digits.len() { break i }
+        if digits.byte(i) != '0' { break i }
+        continue(i + 1)
+    }
+    let zero: f64 = if minus { -0.0 } else { 0.0 }
+    if first >= digits.len() { return zero }
+    let exp_start = loop (i: u64 = 0) {
+        if i >= exp_digits.len() { break i }
+        if exp_digits.byte(i) != '0' { break i }
+        continue(i + 1)
+    }
+    if exp_digits.len() - exp_start > 6 {
+        if exp_minus { return zero }
+        return if minus { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    let exp: i64 = 0
+    for i in exp_start..exp_digits.len() {
+        exp = exp * 10 + (exp_digits.byte(i) - '0').to_i64()
+    }
+    if exp_minus { exp = -exp }
+    // The exponent of the first significant digit, in d.ddd form.
+    let scale = exp + point.to_i64() - first.to_i64() - 1
+    if scale > 400 {
+        return if minus { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    if scale < -400 { return zero }
+    let text: str = if minus { "-" } else { "" }
+    text.push(digits[first..first + 1])
+    if first + 1 < digits.len() {
+        text.push(".")
+        text.push(digits[first + 1..])
+    }
+    text.push("e")
+    std.text.push_i64(mut text, scale)
+    if single {
+        let f = std.num.parse_f32(text) ?? 0.0
+        return f.to_f64()
+    }
+    std.num.parse_f64(text) ?? 0.0
+}
+
+/// Term.repeatedWithTrailingSeparator over `literal` with ',': the rules `arguments` and
+/// `list_entries`.
+priv fn snbt_literal_list(mut p: SnbtState) -> Vec<nbt.Tag> {
+    let items: Vec<nbt.Tag> = []
+    loop {
+        let before = p.pos
+        if !items.is_empty() && !snbt_char(mut p, ',', ',', ",") {
+            p.pos = before
+            break
+        }
+        let after = p.pos
+        match move snbt_literal(mut p) {
+            .Some(t) => items.push(t),
+            .None => {
+                p.pos = after
+                break
+            },
+        }
+    }
+    items
+}
+
+priv fn snbt_ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx: u8 = if x >= 'A' && x <= 'Z' { x + 32 } else { x }
+        let ly: u8 = if y >= 'A' && y <= 'Z' { y + 32 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+/// The rule `unquoted_string_or_builtin`.
+priv fn snbt_builtin(mut p: SnbtState) -> Option<nbt.Tag> {
+    let start = p.pos
+    let .Some(contents) = snbt_unquoted(mut p) else { return .None }
+    let after = p.pos
+    // A failed `(arguments)` still leaves the argument list in the rule's scope, so the
+    // operation runs even without the closing parenthesis, at the cursor before '('.
+    let has_args = false
+    let args: Vec<nbt.Tag> = []
+    if snbt_char(mut p, '(', '(', "(") {
+        args = snbt_literal_list(mut p)
+        has_args = true
+        if !snbt_char(mut p, ')', ')', ")") {
+            p.pos = after
+        }
+    }
+    if snbt_can_start_number(contents.byte(0)) {
+        snbt_store(mut p, p.pos, "snbt.parser.invalid_unquoted_start", "")
+        p.pos = start
+        return .None
+    }
+    if has_args {
+        let out = snbt_operation(mut p, contents, args)
+        if out.is_none() { p.pos = start }
+        return out
+    }
+    if snbt_ascii_eq_ignore_case(contents, "true") { return .Some(nbt.Tag.bool(true)) }
+    if snbt_ascii_eq_ignore_case(contents, "false") { return .Some(nbt.Tag.bool(false)) }
+    .Some(nbt.Tag.string(contents))
+}
+
+/// SnbtOperations.BUILTIN_OPERATIONS: bool/1 and uuid/1.
+priv fn snbt_operation(mut p: SnbtState, name: str, args: Vec<nbt.Tag>) -> Option<nbt.Tag> {
+    if args.len() == 1 && name == "bool" {
+        let .Some(v) = args[0].as_f64() else {
+            snbt_store(mut p, p.pos, "snbt.parser.expected_number_or_boolean", "")
+            return .None
+        }
+        return .Some(nbt.Tag.bool(v != 0.0))
+    }
+    if args.len() == 1 && name == "uuid" {
+        let parsed: Option<(u64, u64)> = if args[0].as_str() is .Some(text) { snbt_uuid(text) } else { .None }
+        let .Some(bits) = parsed else {
+            snbt_store(mut p, p.pos, "snbt.parser.expected_string_uuid", "")
+            return .None
+        }
+        let ints: Vec<i32> = [snbt_i32_bits(bits.0 >> 32), snbt_i32_bits(bits.0), snbt_i32_bits(bits.1 >> 32), snbt_i32_bits(bits.1)]
+        return .Some(.IntArray { value: ints })
+    }
+    snbt_store(mut p, p.pos, "snbt.parser.no_such_operation", "$name/${args.len()}")
+    .None
+}
+
+/// The rule `map_entry`.
+priv fn snbt_map_entry(mut p: SnbtState) -> Option<(str, nbt.Tag)> {
+    let start = p.pos
+    let key: str = match snbt_quoted(mut p) {
+        .Some(k) => k,
+        .None => {
+            p.pos = start
+            let .Some(k) = snbt_unquoted(mut p) else { return .None }
+            k
+        },
+    }
+    if !snbt_char(mut p, ':', ':', ":") {
+        p.pos = start
+        return .None
+    }
+    let .Some(value) = snbt_literal(mut p) else {
+        p.pos = start
+        return .None
+    }
+    if key.is_empty() {
+        snbt_store(mut p, p.pos, "snbt.parser.empty_key", "")
+        p.pos = start
+        return .None
+    }
+    .Some((key, value))
+}
+
+/// The rule `map_literal`.
+priv fn snbt_map(mut p: SnbtState) -> Option<nbt.Tag> {
+    let start = p.pos
+    if !snbt_char(mut p, '{', '{', "{") { return .None }
+    let out = nbt.Compound.new()
+    let count: u64 = 0
+    loop {
+        let before = p.pos
+        if count > 0 && !snbt_char(mut p, ',', ',', ",") {
+            p.pos = before
+            break
+        }
+        let after = p.pos
+        match move snbt_map_entry(mut p) {
+            .Some(entry) => {
+                out.put(entry.0, entry.1)
+                count += 1
+            },
+            .None => {
+                p.pos = after
+                break
+            },
+        }
+    }
+    if !snbt_char(mut p, '}', '}', "}") {
+        p.pos = start
+        return .None
+    }
+    .Some(nbt.Tag.compound(move out))
+}
+
+/// Term.repeatedWithTrailingSeparator over `integer_literal`: the rule `int_array_entries`.
+priv fn snbt_int_list(mut p: SnbtState) -> Vec<SnbtInt> {
+    let items: Vec<SnbtInt> = []
+    loop {
+        let before = p.pos
+        if !items.is_empty() && !snbt_char(mut p, ',', ',', ",") {
+            p.pos = before
+            break
+        }
+        let after = p.pos
+        match move snbt_integer(mut p) {
+            .Some(lit) => items.push(lit),
+            .None => {
+                p.pos = after
+                break
+            },
+        }
+    }
+    items
+}
+
+/// The rule `list_literal`.
+priv fn snbt_list(mut p: SnbtState) -> Option<nbt.Tag> {
+    let start = p.pos
+    if !snbt_char(mut p, '[', '[', "[") { return .None }
+    let after = p.pos
+    let prefix: u8 = if snbt_char(mut p, 'B', 'B', "B") {
+        SNBT_BYTE
+    } else if snbt_char(mut p, 'L', 'L', "L") {
+        SNBT_LONG
+    } else if snbt_char(mut p, 'I', 'I', "I") {
+        SNBT_INT
+    } else {
+        0
+    }
+    if prefix != 0 && snbt_char(mut p, ';', ';', ";") {
+        let entries = snbt_int_list(mut p)
+        if !snbt_char(mut p, ']', ']', "]") {
+            p.pos = start
+            return .None
+        }
+        let out = snbt_array(mut p, prefix, entries)
+        if out.is_none() { p.pos = start }
+        return out
+    }
+    p.pos = after
+    let items = snbt_literal_list(mut p)
+    if !snbt_char(mut p, ']', ']', "]") {
+        p.pos = start
+        return .None
+    }
+    .Some(mixed_list(move items))
+}
+
+/// ArrayPrefix.create: each entry gets the array's type unless its suffix names one that the
+/// array allows.
+priv fn snbt_array(mut p: SnbtState, prefix: u8, entries: Vec<SnbtInt>) -> Option<nbt.Tag> {
+    let values: Vec<i64> = []
+    for lit in entries {
+        let ty: u8 = if lit.ty == 0 { prefix } else { lit.ty }
+        let allowed = ty == prefix || (prefix == SNBT_INT && ty < SNBT_INT) || (prefix == SNBT_LONG && ty < SNBT_LONG)
+        if !allowed {
+            snbt_store(mut p, p.pos, "snbt.parser.invalid_array_element_type", "")
+            return .None
+        }
+        let .Some(v) = snbt_int_value(mut p, lit, ty) else { return .None }
+        values.push(v)
+    }
+    if prefix == SNBT_BYTE {
+        let bytes: Vec<u8> = []
+        for v in values {
+            bytes.push((if v < 0 { v + 256 } else { v }).to_u64().to_u8())
+        }
+        return .Some(.ByteArray { value: bytes })
+    }
+    if prefix == SNBT_INT {
+        let ints: Vec<i32> = []
+        for v in values {
+            ints.push(v.to_i32())
+        }
+        return .Some(.IntArray { value: ints })
+    }
+    .Some(.LongArray { value: values })
+}
+
+/// The rule `literal`.
+priv fn snbt_literal(mut p: SnbtState) -> Option<nbt.Tag> {
+    if p.depth >= SNBT_MAX_DEPTH {
+        snbt_store(mut p, p.pos, "argument.nbt.expected.value", "")
+        return .None
+    }
+    p.depth += 1
+    let out = snbt_literal_body(mut p)
+    p.depth -= 1
+    out
+}
+
+priv fn snbt_literal_body(mut p: SnbtState) -> Option<nbt.Tag> {
+    let start = p.pos
+    let first = snbt_peek_start(p)
+    if snbt_can_start_number(first) {
+        match move snbt_float(mut p) {
+            .Some(t) => return .Some(t),
+            .None => p.pos = start,
+        }
+        match move snbt_integer(mut p) {
+            .Some(lit) => {
+                let ty = if lit.ty == 0 { SNBT_INT } else { lit.ty }
+                let out = snbt_int_tag(mut p, lit, ty)
+                if out.is_none() { p.pos = start }
+                return out
+            },
+            .None => p.pos = start,
+        }
+    }
+    // The lookaheads below are silent, and a cut follows each of them.
+    if first == '"' || first == '\'' {
+        let .Some(text) = snbt_quoted(mut p) else { return .None }
+        return .Some(nbt.Tag.string(text))
+    }
+    if first == '{' {
+        return snbt_map(mut p)
+    }
+    if first == '[' {
+        return snbt_list(mut p)
+    }
+    snbt_builtin(mut p)
+}

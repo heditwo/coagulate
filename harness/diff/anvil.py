@@ -1,0 +1,265 @@
+"""Reader for saved worlds: Anvil region files, chunk NBT and level.dat. Standard library only.
+
+It reads; it does not write. Raw region bytes are never compared: the region header has timestamps
+and the chunk payloads are compressed and padded.
+"""
+
+import gzip
+import os
+import re
+import struct
+import sys
+import zlib
+
+
+from harness.joinkit.wire import DecodeError, Reader, _nbt_payload
+
+REGION_NAME = re.compile(r"^r\.(-?\d+)\.(-?\d+)\.mca$")
+
+
+class AnvilError(Exception):
+    pass
+
+
+def unwrap_lists(value):
+    """NBT lists are homogeneous; since 25w09a a mixed list is saved as a list of compounds where a
+    non-compound element is wrapped as {"": element}. This undoes the wrapping."""
+    if isinstance(value, dict):
+        return {k: unwrap_lists(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [unwrap_lists(v[""]) if isinstance(v, dict) and list(v) == [""] else unwrap_lists(v) for v in value]
+    return value
+
+
+def read_named_nbt(data: bytes):
+    r = Reader(data)
+    kind = r.ubyte()
+    if kind != 10:
+        raise AnvilError(f"root tag is type {kind}, not a compound")
+    r.take(r.ushort())
+    value = _nbt_payload(r, kind, 0)
+    if r.remaining():
+        raise AnvilError(f"{r.remaining()} bytes after the root tag")
+    return unwrap_lists(value)
+
+
+def read_nbt_file(path: str):
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    return read_named_nbt(data)
+
+
+def lz4_block(data: bytes, size: int) -> bytes:
+    """Decompresses one raw LZ4 block (no frame)."""
+    out = bytearray()
+    i = 0
+    while i < len(data):
+        token = data[i]
+        i += 1
+        literal = token >> 4
+        if literal == 15:
+            while True:
+                extra = data[i]
+                i += 1
+                literal += extra
+                if extra != 255:
+                    break
+        out += data[i:i + literal]
+        i += literal
+        if i >= len(data):
+            break
+        offset = data[i] | (data[i + 1] << 8)
+        i += 2
+        if offset == 0 or offset > len(out):
+            raise AnvilError("bad LZ4 match offset")
+        length = token & 15
+        if length == 15:
+            while True:
+                extra = data[i]
+                i += 1
+                length += extra
+                if extra != 255:
+                    break
+        length += 4
+        start = len(out) - offset
+        for k in range(length):
+            out.append(out[start + k])
+    if len(out) != size:
+        raise AnvilError(f"LZ4 block gave {len(out)} bytes, expected {size}")
+    return bytes(out)
+
+
+def xxh32(data: bytes, seed: int) -> int:
+    p1, p2, p3, p4, p5 = 2654435761, 2246822519, 3266489917, 668265263, 374761393
+    mask = 0xFFFFFFFF
+
+    def rotl(x, r):
+        return ((x << r) | (x >> (32 - r))) & mask
+
+    i, n = 0, len(data)
+    if n >= 16:
+        v = [(seed + p1 + p2) & mask, (seed + p2) & mask, seed & mask, (seed - p1) & mask]
+        while i + 16 <= n:
+            for k in range(4):
+                lane = int.from_bytes(data[i:i + 4], "little")
+                v[k] = (rotl((v[k] + lane * p2) & mask, 13) * p1) & mask
+                i += 4
+        h = (rotl(v[0], 1) + rotl(v[1], 7) + rotl(v[2], 12) + rotl(v[3], 18)) & mask
+    else:
+        h = (seed + p5) & mask
+    h = (h + n) & mask
+    while i + 4 <= n:
+        h = (rotl((h + int.from_bytes(data[i:i + 4], "little") * p3) & mask, 17) * p4) & mask
+        i += 4
+    while i < n:
+        h = (rotl((h + data[i] * p5) & mask, 11) * p1) & mask
+        i += 1
+    h ^= h >> 15
+    h = (h * p2) & mask
+    h ^= h >> 13
+    h = (h * p3) & mask
+    h ^= h >> 16
+    return h
+
+
+def lz4_java_stream(data: bytes) -> bytes:
+    """Region compression type 4: the lz4-java LZ4BlockOutputStream format that vanilla writes.
+    Each block: 'LZ4Block', a method byte, compressed and decompressed length and an XXH32 checksum
+    (seed 0x9747B28C, low 28 bits); an empty block ends the stream."""
+    out = bytearray()
+    i = 0
+    while True:
+        if data[i:i + 8] != b"LZ4Block" or i + 21 > len(data):
+            raise AnvilError("bad LZ4Block header")
+        method = data[i + 8] & 0xF0
+        compressed, size, checksum = struct.unpack("<iii", data[i + 9:i + 21])
+        i += 21
+        if size == 0:
+            return bytes(out)
+        chunk = data[i:i + compressed]
+        i += compressed
+        if method == 0x10:
+            block = chunk
+        elif method == 0x20:
+            block = lz4_block(chunk, size)
+        else:
+            raise AnvilError(f"bad LZ4Block method {method:#x}")
+        if xxh32(block, 0x9747B28C) & 0x0FFFFFFF != checksum & 0x0FFFFFFF:
+            raise AnvilError("LZ4Block checksum does not match")
+        out += block
+
+
+def decompress(kind: int, data: bytes) -> bytes:
+    if kind == 1:
+        return gzip.decompress(data)
+    if kind == 2:
+        return zlib.decompress(data)
+    if kind == 3:
+        return data
+    if kind == 4:
+        return lz4_java_stream(data)
+    raise AnvilError(f"chunk compression type {kind} is not supported")
+
+
+def read_region(path: str) -> dict:
+    """Returns {(chunk x, chunk z): chunk NBT} for one region file."""
+    match = REGION_NAME.match(os.path.basename(path))
+    if not match:
+        raise AnvilError(f"bad region file name {path}")
+    rx, rz = int(match.group(1)), int(match.group(2))
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if not data:
+        return {}
+    if len(data) < 8192:
+        raise AnvilError(f"{path}: region header is {len(data)} bytes, need 8192")
+    chunks = {}
+    for index in range(1024):
+        entry = struct.unpack(">I", data[index * 4:index * 4 + 4])[0]
+        offset, sectors = entry >> 8, entry & 0xFF
+        if offset == 0 and sectors == 0:
+            continue
+        start = offset * 4096
+        # The last sector of a file can be shorter than 4096 bytes, so only the chunk itself must fit.
+        if offset < 2 or start + 5 > len(data):
+            raise AnvilError(f"{path}: chunk {index} has a bad location {offset}/{sectors}")
+        length = struct.unpack(">i", data[start:start + 4])[0]
+        if length < 1 or length > sectors * 4096 - 4 or start + 4 + length > len(data):
+            raise AnvilError(f"{path}: chunk {index} has a bad length {length}")
+        kind = data[start + 4]
+        cx, cz = rx * 32 + index % 32, rz * 32 + index // 32
+        if kind & 0x80:
+            external = os.path.join(os.path.dirname(path), f"c.{cx}.{cz}.mcc")
+            with open(external, "rb") as handle:
+                payload = decompress(kind & 0x7F, handle.read())
+        else:
+            payload = decompress(kind, data[start + 5:start + 4 + length])
+        try:
+            chunks[(cx, cz)] = read_named_nbt(payload)
+        except DecodeError as error:
+            raise AnvilError(f"{path}: chunk {cx},{cz}: {error}") from None
+    return chunks
+
+
+def region_folder(world: str, dimension: str = "minecraft:overworld", kind: str = "region") -> str:
+    namespace, path = dimension.split(":")
+    return os.path.join(world, "dimensions", namespace, path, kind)
+
+
+def read_chunks(world: str, dimension: str = "minecraft:overworld", kind: str = "region") -> dict:
+    folder = region_folder(world, dimension, kind)
+    chunks = {}
+    if not os.path.isdir(folder):
+        return chunks
+    for name in sorted(os.listdir(folder)):
+        if REGION_NAME.match(name):
+            chunks.update(read_region(os.path.join(folder, name)))
+    return chunks
+
+
+def unpack_palette(container: dict, entries: int, minimum_bits: int) -> list:
+    """Palette indices to palette values for a saved paletted container (no values across longs)."""
+    palette = container.get("palette", [])
+    if not palette:
+        raise AnvilError("empty palette")
+    data = container.get("data")
+    if not data:
+        if len(palette) != 1:
+            raise AnvilError(f"palette has {len(palette)} entries but no data")
+        return [palette[0]] * entries
+    bits = max(minimum_bits, (len(palette) - 1).bit_length())
+    per_long = 64 // bits
+    if len(data) != -(-entries // per_long):
+        raise AnvilError(f"{len(data)} longs for {entries} entries at {bits} bits")
+    mask = (1 << bits) - 1
+    out = []
+    for index in range(entries):
+        value = ((data[index // per_long] & 0xFFFFFFFFFFFFFFFF) >> (bits * (index % per_long))) & mask
+        if value >= len(palette):
+            raise AnvilError(f"palette index {value} is outside a palette of {len(palette)}")
+        out.append(palette[value])
+    return out
+
+
+def biome_entries(container: dict) -> int:
+    """26.4 stores biomes per block (4096); older worlds per 4x4x4 cell (64)."""
+    palette, data = container.get("palette", []), container.get("data")
+    if not data:
+        return 4096
+    bits = max(1, (len(palette) - 1).bit_length())
+    per_long = 64 // bits
+    for entries in (4096, 64):
+        if len(data) == -(-entries // per_long):
+            return entries
+    raise AnvilError(f"biome data has {len(data)} longs, which fits neither 64 nor 4096 entries")
+
+
+def state_text(entry) -> str:
+    """26.3 and later save a state as a plain name or as {id, properties}; older worlds use Name/Properties."""
+    if isinstance(entry, str):
+        return entry
+    props = entry.get("properties", entry.get("Properties", {}))
+    name = entry.get("id", entry.get("Name", "?"))
+    return name + ("[" + ",".join(f"{k}={v}" for k, v in sorted(props.items())) + "]" if props else "")

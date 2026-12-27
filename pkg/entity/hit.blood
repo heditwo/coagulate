@@ -1,0 +1,294 @@
+// Ray clips against blocks (BlockGetter.clip with a ClipContext) and the projectile hit tests of
+// ProjectileUtil.
+namespace entity
+
+/// `ClipContext.Block`.
+@derive(Copy, Eq, Show)
+pub enum ClipBlock { Collider, Outline }
+
+/// `ClipContext.Fluid`.
+@derive(Copy, Eq, Show)
+pub enum ClipFluid { None, SourceOnly, Any, Water }
+
+/// `BlockHitResult`. A miss has `miss` set.
+@derive(Copy, Eq, Show)
+pub struct BlockHit {
+    pub location: core.Vec3
+    pub direction: core.Direction
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub miss: bool = false
+    pub inside: bool = false
+}
+
+/// The `HitResult` of a projectile move.
+@derive(Copy, Eq, Show)
+pub enum Hit {
+    Block(BlockHit)
+    Entity { id: i32, location: core.Vec3 }
+}
+
+pub fn Hit.location(h: Hit) -> core.Vec3 {
+    match h {
+        .Block(b) => b.location,
+        .Entity { location, .. } => location,
+    }
+}
+
+pub fn Hit.is_miss(h: Hit) -> bool { h is .Block(b) && b.miss }
+
+
+priv const DIRECTIONS: [core.Direction; 6] = [core.Direction.Down, core.Direction.Up, core.Direction.North, core.Direction.South, core.Direction.West, core.Direction.East]
+
+/// `core.Direction.getApproximateNearest(double, double, double)`: the dot products are floats.
+pub fn approximate_nearest(dx: f64, dy: f64, dz: f64) -> core.Direction {
+    let x = dx.to_f32()
+    let y = dy.to_f32()
+    let z = dz.to_f32()
+    let result = core.Direction.North
+    let highest = std.f32.NEG_INFINITY
+    for d in DIRECTIONS {
+        let n = d.normal()
+        let dot = x * n.0.to_f32() + y * n.1.to_f32() + z * n.2.to_f32()
+        if dot > highest {
+            highest = dot
+            result = d
+        }
+    }
+    result
+}
+
+/// `Math.signum(double)`.
+pub fn signum(v: f64) -> f64 {
+    if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { v }
+}
+
+priv fn mth_sign(v: f64) -> i32 { if v == 0.0 { 0 } else if v > 0.0 { 1 } else { -1 } }
+
+priv fn mth_frac(v: f64) -> f64 { v - lfloor(v).to_f64() }
+
+/// The angle in degrees as projectiles compute it: `(float)(Mth.atan2(y, x) * 180.0F / (float)Math.PI)`.
+pub fn atan2_degrees(y: f64, x: f64) -> f32 {
+    (mth_atan2(y, x) * 180.0f32.to_f64() / 3.1415927f32.to_f64()).to_f32()
+}
+
+priv const SHAPE_OUTLINE: u64 = 1
+priv const SHAPE_INTERACTION: u64 = 2
+
+/// A block shape other than the collision shape (outline, interaction) at the origin.
+pub fn EntityWorld.state_shape(mut w: EntityWorld, state: u32, kind: vanilla.block.ShapeKind) -> Shape {
+    if kind == .Collision { return w.collision_shape(state) }
+    let tag: u64 = if kind == .Outline { SHAPE_OUTLINE } else { SHAPE_INTERACTION }
+    let key = (tag << 32) | state.to_u64()
+    if w.clip_shapes.get_view(key) is .Some(s) { return s.to_owned() }
+    let id = vanilla.block.shape(state, kind) ?? vanilla.block.EMPTY_SHAPE
+    let boxes: Vec<core.Aabb> = []
+    for b in vanilla.block.shape_boxes(id) {
+        boxes.push(core.Aabb { min_x: b.min_x, min_y: b.min_y, min_z: b.min_z, max_x: b.max_x, max_y: b.max_y, max_z: b.max_z })
+    }
+    let s = if id == vanilla.block.FULL_CUBE_SHAPE { BLOCK } else { w.shapes.or_boxes(boxes) }
+    w.clip_shapes.insert(key, s)
+    s
+}
+
+/// `AABB.clip(Iterable<AABB>, from, to, pos)`.
+priv fn boxes_clip(boxes: Vec<core.Aabb>, from: core.Vec3, to: core.Vec3, x: i32, y: i32, z: i32) -> Option<BlockHit> {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let dz = to.z - from.z
+    let c = core.Clip { scale: 1.0, direction: .None }
+    for b in boxes {
+        c = b.offset(x.to_f64(), y.to_f64(), z.to_f64()).clip_step(c, from, dx, dy, dz)
+    }
+    let .Some(d) = c.direction else { return .None }
+    .Some(BlockHit { location: from.add3(c.scale * dx, c.scale * dy, c.scale * dz), direction: d, x, y, z })
+}
+
+/// `VoxelShape.clip(from, to, pos)` for a shape at the origin.
+pub fn EntityWorld.shape_clip(w: EntityWorld, shape: Shape, from: core.Vec3, to: core.Vec3, x: i32, y: i32, z: i32) -> Option<BlockHit> {
+    if w.shapes.is_empty(shape) { return .None }
+    let diff = to.subtract(from)
+    if diff.length_sqr() < EPSILON { return .None }
+    let probe = from.add(diff.scale(0.001))
+    let ix = w.shapes.find_index(shape, .X, probe.x - x.to_f64())
+    let iy = w.shapes.find_index(shape, .Y, probe.y - y.to_f64())
+    let iz = w.shapes.find_index(shape, .Z, probe.z - z.to_f64())
+    if w.shapes.is_full_wide(shape, ix, iy, iz) {
+        return .Some(BlockHit { location: probe, direction: approximate_nearest(diff.x, diff.y, diff.z).opposite(), x, y, z, inside: true })
+    }
+    boxes_clip(w.shapes.boxes(shape), from, to, x, y, z)
+}
+
+priv fn fluid_pickable(kind: ClipFluid, state: u32) -> bool {
+    let f = fluid_of(state)
+    match kind {
+        .None => false,
+        .SourceOnly => f != 0 && fluid_is_source(state),
+        .Any => f != 0,
+        .Water => f == vanilla.id.fluid.WATER,
+    }
+}
+
+/// `FlowingFluid.getShape`.
+priv fn EntityWorld.fluid_shape(mut w: EntityWorld, mut lvl: world.Level, state: u32, x: i32, y: i32, z: i32) -> Shape {
+    let f = fluid_of(state)
+    if fluid_amount_of(state) == 9 && fluid_of(block(mut lvl, x, y + 1, z)) == f { return BLOCK }
+    box_shape(0.0, 0.0, 0.0, 1.0, fluid_height(mut lvl, state, x, y, z).to_f64(), 1.0)
+}
+
+/// The block part of `BlockGetter.clip` for one position.
+priv fn EntityWorld.clip_at(mut w: EntityWorld, mut lvl: world.Level, from: core.Vec3, to: core.Vec3, block_kind: ClipBlock, fluid_kind: ClipFluid, x: i32, y: i32, z: i32) -> Option<BlockHit> {
+    let state = block(mut lvl, x, y, z)
+    let shape = match block_kind {
+        .Collider => w.collision_shape(state),
+        .Outline => w.state_shape(state, .Outline),
+    }
+    let block_result = w.shape_clip(shape, from, to, x, y, z)
+    if block_result is .Some(r) {
+        let over = w.state_shape(state, .Interaction)
+        if w.shape_clip(over, from, to, x, y, z) is .Some(o) {
+            if o.location.subtract(from).length_sqr() < r.location.subtract(from).length_sqr() {
+                block_result = .Some(BlockHit { location: r.location, direction: o.direction, x: r.x, y: r.y, z: r.z, miss: r.miss, inside: r.inside })
+            }
+        }
+    }
+    let liquid_result: Option<BlockHit> = .None
+    if fluid_pickable(fluid_kind, state) {
+        let fs = w.fluid_shape(mut lvl, state, x, y, z)
+        liquid_result = w.shape_clip(fs, from, to, x, y, z)
+    }
+    let bd = match block_result {
+        .Some(r) => from.distance_to_sqr(r.location),
+        .None => std.f64.MAX,
+    }
+    let ld = match liquid_result {
+        .Some(r) => from.distance_to_sqr(r.location),
+        .None => std.f64.MAX,
+    }
+    if bd <= ld { block_result } else { liquid_result }
+}
+
+priv fn clip_miss(from: core.Vec3, to: core.Vec3) -> BlockHit {
+    let d = from.subtract(to)
+    BlockHit { location: to, direction: approximate_nearest(d.x, d.y, d.z), x: floor(to.x), y: floor(to.y), z: floor(to.z), miss: true }
+}
+
+/// `BlockGetter.clip` (as `traverseBlocks`). The world border part of `clipIncludingBorder`
+/// is not done: the border is far away with the default world.
+pub fn EntityWorld.clip(mut w: EntityWorld, mut lvl: world.Level, from: core.Vec3, to: core.Vec3, block_kind: ClipBlock, fluid_kind: ClipFluid) -> BlockHit {
+    if from.same(to) { return clip_miss(from, to) }
+    let to_x = lerp(-0.0000001, to.x, from.x)
+    let to_y = lerp(-0.0000001, to.y, from.y)
+    let to_z = lerp(-0.0000001, to.z, from.z)
+    let from_x = lerp(-0.0000001, from.x, to.x)
+    let from_y = lerp(-0.0000001, from.y, to.y)
+    let from_z = lerp(-0.0000001, from.z, to.z)
+    let cx = floor(from_x)
+    let cy = floor(from_y)
+    let cz = floor(from_z)
+    if w.clip_at(mut lvl, from, to, block_kind, fluid_kind, cx, cy, cz) is .Some(h) { return h }
+    let dx = to_x - from_x
+    let dy = to_y - from_y
+    let dz = to_z - from_z
+    let sx = mth_sign(dx)
+    let sy = mth_sign(dy)
+    let sz = mth_sign(dz)
+    let tdx = if sx == 0 { std.f64.MAX } else { sx.to_f64() / dx }
+    let tdy = if sy == 0 { std.f64.MAX } else { sy.to_f64() / dy }
+    let tdz = if sz == 0 { std.f64.MAX } else { sz.to_f64() / dz }
+    let tx = tdx * (if sx > 0 { 1.0 - mth_frac(from_x) } else { mth_frac(from_x) })
+    let ty = tdy * (if sy > 0 { 1.0 - mth_frac(from_y) } else { mth_frac(from_y) })
+    let tz = tdz * (if sz > 0 { 1.0 - mth_frac(from_z) } else { mth_frac(from_z) })
+    while tx <= 1.0 || ty <= 1.0 || tz <= 1.0 {
+        if tx < ty {
+            if tx < tz {
+                cx += sx
+                tx += tdx
+            } else {
+                cz += sz
+                tz += tdz
+            }
+        } else if ty < tz {
+            cy += sy
+            ty += tdy
+        } else {
+            cz += sz
+            tz += tdz
+        }
+        if w.clip_at(mut lvl, from, to, block_kind, fluid_kind, cx, cy, cz) is .Some(h) { return h }
+    }
+    clip_miss(from, to)
+}
+
+/// `ProjectileUtil.computeMargin`.
+pub fn compute_margin(e: Entity) -> f32 {
+    let m = (e.tick_count - 2).to_f32() / 20.0f32
+    let lo = if m < 0.3f32 { m } else { 0.3f32 }
+    if lo > 0.0f32 { lo } else { 0.0f32 }
+}
+
+/// `ProjectileUtil.getEntityHitResult(level, source, from, to, area, predicate, margin)`.
+pub fn EntityWorld.entity_hit(w: EntityWorld, source: Entity, from: core.Vec3, to: core.Vec3, area: core.Aabb, margin: f32) -> Option<Hit> {
+    let nearest = std.f64.MAX
+    let result: Option<Hit> = .None
+    for id in w.entities_in(area, source.id) {
+        let .Some(ov) = w.get(id) else { continue }
+        if !w.projectile_can_hit(source, ov) { continue }
+        let bb = ov.bb.inflate_all(margin.to_f64())
+        if bb.clip(from, to) is .Some(loc) {
+            let dd = from.distance_to_sqr(loc)
+            if dd < nearest {
+                nearest = dd
+                result = .Some(.Entity { id, location: loc })
+            }
+        }
+    }
+    result
+}
+
+/// `ProjectileUtil.getHitResultOnMoveVector` with `ClipContext.Block.COLLIDER`.
+pub fn EntityWorld.hit_on_move_vector(mut w: EntityWorld, mut lvl: world.Level, source: Entity) -> Hit {
+    let delta = source.delta
+    let from = source.pos
+    let to = from.add(delta)
+    let block_hit = w.clip(mut lvl, from, to, .Collider, .None)
+    if !block_hit.miss { to = block_hit.location }
+    let area = source.bb.expand_towards_v(delta).inflate_all(1.0)
+    match w.entity_hit(source, from, to, area, compute_margin(source)) {
+        .Some(h) => h,
+        .None => .Block(block_hit),
+    }
+}
+
+/// One result of `ProjectileUtil.getManyEntityHitResult`.
+@derive(Copy, Eq, Show)
+pub struct EntityHit {
+    pub id: i32
+    pub location: core.Vec3
+}
+
+/// `ProjectileUtil.getManyEntityHitResult(..., includeFromEntity = false, projectSurfaceHitLocation = false)`.
+pub fn EntityWorld.many_entity_hits(mut w: EntityWorld, mut lvl: world.Level, source: Entity, from: core.Vec3, to: core.Vec3, area: core.Aabb, margin: f32) -> Vec<EntityHit> {
+    let out: Vec<EntityHit> = []
+    let candidates: Vec<(i32, core.Aabb)> = []
+    for id in w.entities_in(area, source.id) {
+        let .Some(ov) = w.get(id) else { continue }
+        if w.projectile_can_hit(source, ov) { candidates.push((id, ov.bb)) }
+    }
+    for c in candidates {
+        let id = c.0
+        let bb = c.1
+        if bb.clip(from, to) is .Some(exact) {
+            out.push(EntityHit { id, location: exact })
+        } else if !(margin <= 0.0f32) {
+            if bb.inflate_all(margin.to_f64()).clip(from, to) is .Some(outside) {
+                let towards = bb.center()
+                let h = w.clip(mut lvl, outside, towards, .Collider, .None)
+                if !h.miss { towards = h.location }
+                if bb.clip(outside, towards).is_some() { out.push(EntityHit { id, location: outside }) }
+            }
+        }
+    }
+    out
+}

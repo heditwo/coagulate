@@ -1,0 +1,375 @@
+// The byte reader and writer of the item network codec. pkg/item does not depend on pkg/protocol,
+// so that pkg/protocol can carry item stacks in its packets: these are the few wire primitives
+// that item stacks use, with the same rules as pkg/protocol (big-endian, Netty VarInts, strings
+// of at most 32767 UTF-16 units).
+namespace component
+
+pub const MAX_STRING_UNITS: u64 = 32767
+pub const MAX_FRAME_LENGTH: u64 = 2097151
+priv const MAX_VAR_INT_BYTES: u64 = 5
+priv const MAX_VAR_LONG_BYTES: u64 = 10
+priv const MAX_I32_U64: u64 = 2147483647
+
+/// Why bytes from the network were refused.
+@derive(Copy, Eq, Show)
+pub enum DecodeError {
+    Truncated
+    VarIntTooLong
+    VarLongTooLong
+    NegativeLength
+    LengthOutOfRange
+    StringTooLong
+    InvalidUtf8
+    InvalidIdentifier
+    InvalidEnum
+    TrailingBytes
+    InvalidNbt
+    InvalidValue
+}
+
+/// Why a value could not be written.
+@derive(Copy, Eq, Show)
+pub enum EncodeError {
+    StringTooLong
+    ValueOutOfRange
+    InvalidNbt
+}
+
+/// A bounded read cursor; nothing here traps on untrusted input.
+@derive(Copy)
+pub struct Reader {
+    priv inner: std.bytes.Reader,
+}
+
+pub fn Reader.new(bytes: [u8]) -> Reader { Reader { inner: std.bytes.Reader.new(bytes) } }
+
+pub fn Reader.pos(r: Reader) -> u64 { r.inner.pos() }
+
+pub fn Reader.remaining(r: Reader) -> u64 { r.inner.remaining() }
+
+pub fn Reader.is_empty(r: Reader) -> bool { r.inner.is_empty() }
+
+pub fn Reader.finish(r: Reader) fails { DecodeError } {
+    if !r.inner.is_empty() { fail .TrailingBytes }
+}
+
+pub fn Reader.take(mut r: Reader, n: u64) -> [u8] fails { DecodeError } {
+    let .Some(d) = r.inner.take(n) else { fail .Truncated }
+    d
+}
+
+pub fn Reader.u8(mut r: Reader) -> u8 fails { DecodeError } {
+    let .Some(v) = r.inner.u8() else { fail .Truncated }
+    v
+}
+
+pub fn Reader.i8(mut r: Reader) -> i8 fails { DecodeError } {
+    let .Some(v) = r.inner.i8() else { fail .Truncated }
+    v
+}
+
+pub fn Reader.bool(mut r: Reader) -> bool fails { DecodeError } { r.u8()? != 0 }
+
+pub fn Reader.i16(mut r: Reader) -> i16 fails { DecodeError } {
+    let .Some(v) = r.inner.i16_be() else { fail .Truncated }
+    v
+}
+
+pub fn Reader.i32(mut r: Reader) -> i32 fails { DecodeError } {
+    let .Some(v) = r.inner.i32_be() else { fail .Truncated }
+    v
+}
+
+pub fn Reader.i64(mut r: Reader) -> i64 fails { DecodeError } {
+    let .Some(v) = r.inner.i64_be() else { fail .Truncated }
+    v
+}
+
+pub fn Reader.f32(mut r: Reader) -> f32 fails { DecodeError } {
+    let .Some(v) = r.inner.u32_be() else { fail .Truncated }
+    std.f32.from_bits(v)
+}
+
+pub fn Reader.f64(mut r: Reader) -> f64 fails { DecodeError } {
+    let .Some(v) = r.inner.u64_be() else { fail .Truncated }
+    std.f64.from_bits(v)
+}
+
+pub fn Reader.var_int(mut r: Reader) -> i32 fails { DecodeError } {
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i == MAX_VAR_INT_BYTES { fail .VarIntTooLong }
+        let b = r.u8()?
+        let acc2 = acc | ((b & 0x7F).to_u64() << (7 * i))
+        if b & 0x80 == 0 { break (acc2 & 0xFFFFFFFF).to_u32().to_i32() }
+        continue(i + 1, acc2)
+    }
+}
+
+pub fn Reader.var_long(mut r: Reader) -> i64 fails { DecodeError } {
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i == MAX_VAR_LONG_BYTES { fail .VarLongTooLong }
+        let b = r.u8()?
+        let group = (b & 0x7F).to_u64()
+        let fitted = if i == MAX_VAR_LONG_BYTES - 1 { group & 1 } else { group }
+        let acc2 = acc | (fitted << (7 * i))
+        if b & 0x80 == 0 { break acc2.to_i64() }
+        continue(i + 1, acc2)
+    }
+}
+
+pub fn Reader.var_u32(mut r: Reader) -> u32 fails { DecodeError } {
+    let v = r.var_int()?
+    if v < 0 { fail .InvalidValue }
+    v.to_u32()
+}
+
+pub fn Reader.length(mut r: Reader, max: u64) -> u64 fails { DecodeError } {
+    let n = r.var_int()?
+    if n < 0 { fail .NegativeLength }
+    let len = n.to_u64()
+    if len > max { fail .LengthOutOfRange }
+    len
+}
+
+pub fn Reader.array_len(mut r: Reader, max: u64) -> u64 fails { DecodeError } { r.length(max)? }
+
+pub fn Reader.string(mut r: Reader, max_units: u64) -> str fails { DecodeError } {
+    let units = std.num.min(max_units, MAX_STRING_UNITS)
+    let n = r.var_int()?
+    if n < 0 { fail .NegativeLength }
+    let len = n.to_u64()
+    if len > units * 3 { fail .StringTooLong }
+    let d = r.take(len)?
+    if utf16_len(d) > units { fail .StringTooLong }
+    try { std.text.from_utf8_slice(d)? } catch { std.Malformed { .. } => fail .InvalidUtf8 }
+}
+
+/// An identifier, as the full `namespace:path` text.
+pub fn Reader.identifier(mut r: Reader) -> str fails { DecodeError } {
+    let text = r.string(MAX_STRING_UNITS)?
+    let .Some(full) = parse_identifier(text) else { fail .InvalidIdentifier }
+    full
+}
+
+pub fn Reader.nbt(mut r: Reader, options: nbt.Options) -> nbt.Tag fails { DecodeError } {
+    let all = r.inner.view_of()
+    let pos = r.inner.pos()
+    let decoded = try { nbt.read_network(all[pos..all.len()], options)? } catch { nbt.Error { .. } => fail .InvalidNbt }
+    let .Some(_) = r.inner.skip(decoded.consumed) else { fail .Truncated }
+    decoded.tag
+}
+
+priv fn utf16_len(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in d {
+        if b & 0xC0 != 0x80 { n += 1 }
+        if b >= 0xF0 { n += 1 }
+    }
+    n
+}
+
+pub struct Writer {
+    priv buf: std.bytes.Bytes,
+}
+
+pub fn Writer.new() -> Writer { Writer { buf: std.bytes.Bytes.new() } }
+
+pub fn Writer.len(w: Writer) -> u64 { w.buf.len() }
+
+pub fn Writer.view_of(w: Writer) -> [u8] { w.buf.view_of() }
+
+pub fn Writer.into_vec(move w: Writer) -> Vec<u8> { std.bytes.Bytes.into_vec(move w.buf) }
+
+pub fn Writer.bytes(mut w: Writer, d: [u8]) { w.buf.push_bytes(d) }
+
+pub fn Writer.i8(mut w: Writer, v: i8) { w.buf.push_byte(v.to_u8()) }
+
+pub fn Writer.bool(mut w: Writer, v: bool) { w.buf.push_byte(if v { 1 } else { 0 }) }
+
+pub fn Writer.i16(mut w: Writer, v: i16) { w.buf.push_u16_be(v.to_u16()) }
+
+pub fn Writer.i32(mut w: Writer, v: i32) { w.buf.push_u32_be(v.to_u32()) }
+
+pub fn Writer.i64(mut w: Writer, v: i64) { w.buf.push_u64_be(v.to_u64()) }
+
+pub fn Writer.f32(mut w: Writer, v: f32) { w.buf.push_u32_be(std.f32.to_bits(v)) }
+
+pub fn Writer.f64(mut w: Writer, v: f64) { w.buf.push_u64_be(std.f64.to_bits(v)) }
+
+pub fn Writer.var_int(mut w: Writer, v: i32) { push_var(mut w.buf, v.to_u32().to_u64()) }
+
+pub fn Writer.var_long(mut w: Writer, v: i64) { push_var(mut w.buf, v.to_u64()) }
+
+pub fn Writer.array_len(mut w: Writer, n: u64) fails { EncodeError } {
+    if n > MAX_I32_U64 { fail .ValueOutOfRange }
+    push_var(mut w.buf, n)
+}
+
+pub fn Writer.string(mut w: Writer, s: str, max_units: u64) fails { EncodeError } {
+    let units = std.num.min(max_units, MAX_STRING_UNITS)
+    if s.len() > units * 3 || utf16_len(s) > units { fail .StringTooLong }
+    push_var(mut w.buf, s.len())
+    w.buf.push_str(s)
+}
+
+pub fn Writer.nbt(mut w: Writer, tag: nbt.Tag) fails { EncodeError } {
+    let out: Vec<u8> = []
+    try { nbt.write_network(mut out, tag)? } catch { nbt.EncodeError { .. } => fail .InvalidNbt }
+    w.buf.push_bytes(out)
+}
+
+priv fn push_var(mut out: std.bytes.Bytes, v: u64) {
+    loop (x: u64 = v) {
+        if x < 0x80 {
+            out.push_byte(x.to_u8())
+            break
+        }
+        out.push_byte(((x & 0x7F) | 0x80).to_u8())
+        continue(x >> 7)
+    }
+}
+
+priv fn identifier_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+/// Identifier.parse: `namespace:path` with vanilla's character rules; a missing or empty
+/// namespace is `minecraft`. Answers the full text.
+pub fn parse_identifier(text: str) -> Option<str> {
+    let d: [u8] = text
+    let colon = std.bytes.find_byte(d, 0, d.len(), ':')
+    let (ns, path) = if colon == d.len() {
+        ("minecraft", text.clone())
+    } else {
+        let a = text[0..colon].clone()
+        let b = text[colon + 1..].clone()
+        (if a.is_empty() { "minecraft" } else { a }, b)
+    }
+    for i in 0..ns.len() {
+        if !identifier_byte(ns.byte(i)) { return .None }
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if !identifier_byte(b) && b != '/' { return .None }
+    }
+    .Some("${ns}:${path}")
+}
+
+// ---- Whole values, for packets of other packages ----
+// Each reader takes the bytes from the value's first byte and answers the value and the number of
+// bytes it used; each writer gives the bytes. This lets pkg/protocol embed them in its packets.
+
+/// ItemStack.OPTIONAL_STREAM_CODEC.
+pub fn Schemas.stack_bytes(s: Schemas, st: Stack) -> Vec<u8> fails { Invalid } {
+    let w = Writer.new()
+    s.write_stack(st, mut w)?
+    w.into_vec()
+}
+
+pub fn Schemas.read_stack_at(s: Schemas, bytes: [u8]) -> (Stack, u64) fails { DecodeError } {
+    let r = Reader.new(bytes)
+    let st = s.read_stack(mut r, 0)?
+    (st, r.pos())
+}
+
+/// ItemStack.STREAM_CODEC: the stack must not be empty.
+pub fn Schemas.stack_required_bytes(s: Schemas, st: Stack) -> Vec<u8> fails { Invalid } {
+    if st.is_empty() { fail invalid("Empty ItemStack not allowed") }
+    s.stack_bytes(st)?
+}
+
+pub fn Schemas.read_stack_required_at(s: Schemas, bytes: [u8]) -> (Stack, u64) fails { DecodeError } {
+    let (st, n) = s.read_stack_at(bytes)?
+    if st.is_empty() { fail .InvalidValue }
+    (st, n)
+}
+
+/// ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC (Set Creative Mode Slot).
+pub fn Schemas.stack_untrusted_bytes(s: Schemas, st: Stack) -> Vec<u8> fails { Invalid } {
+    let w = Writer.new()
+    s.write_stack_untrusted(st, mut w)?
+    w.into_vec()
+}
+
+pub fn Schemas.read_stack_untrusted_at(s: Schemas, bytes: [u8]) -> (Stack, u64) fails { DecodeError } {
+    let r = Reader.new(bytes)
+    let st = s.read_stack_untrusted(mut r)?
+    (st, r.pos())
+}
+
+/// ItemStackTemplate.STREAM_CODEC: item id, count, component patch (never empty).
+pub fn Schemas.template_bytes(s: Schemas, st: Stack) -> Vec<u8> fails { Invalid } {
+    let w = Writer.new()
+    w.var_int(st.item.to_i32())
+    w.var_int(st.count)
+    s.write_patch(st.patch, mut w)?
+    w.into_vec()
+}
+
+pub fn Schemas.read_template_at(s: Schemas, bytes: [u8]) -> (Stack, u64) fails { DecodeError } {
+    let r = Reader.new(bytes)
+    let item = r.var_u32()?
+    if !vanilla.Registry.ITEM.contains(item) { fail .InvalidValue }
+    let count = r.var_int()?
+    let patch = s.read_patch(mut r, 1)?
+    (Stack { item, count, patch }, r.pos())
+}
+
+/// HashedStack.STREAM_CODEC with its leading present boolean (Container Click); an empty
+/// HashedStack is the absent form.
+pub fn Schemas.hashed_bytes(s: Schemas, h: HashedStack) -> Vec<u8> {
+    let w = Writer.new()
+    h.encode(mut w)
+    w.into_vec()
+}
+
+pub fn Schemas.read_hashed_at(s: Schemas, bytes: [u8]) -> (HashedStack, u64) fails { DecodeError } {
+    let r = Reader.new(bytes)
+    let h = HashedStack.decode(mut r)?
+    (h, r.pos())
+}
+
+/// ResolvableProfile.STREAM_CODEC (the profile component; entity data uses the same codec).
+pub fn Schemas.profile_bytes(s: Schemas, profile: nbt.Tag) -> Vec<u8> fails { Invalid } {
+    s.component_bytes(vanilla.id.data_component_type.PROFILE, profile)?
+}
+
+pub fn Schemas.read_profile_at(s: Schemas, bytes: [u8]) -> (nbt.Tag, u64) fails { DecodeError } {
+    s.read_component_at(vanilla.id.data_component_type.PROFILE, bytes)?
+}
+
+/// DataComponentExactPredicate.STREAM_CODEC: a list of typed component values (merchant costs).
+pub fn Schemas.exact_predicate_bytes(s: Schemas, values: [(u32, nbt.Tag)]) -> Vec<u8> fails { Invalid } {
+    let w = Writer.new()
+    w.var_int(values.len().to_i32())
+    for (kind, v) in values {
+        w.var_int(kind.to_i32())
+        s.write_component(kind, v, mut w)?
+    }
+    w.into_vec()
+}
+
+pub fn Schemas.read_exact_predicate_at(s: Schemas, bytes: [u8]) -> (Vec<(u32, nbt.Tag)>, u64) fails { DecodeError } {
+    let r = Reader.new(bytes)
+    let n = r.array_len(256)?
+    let out: Vec<(u32, nbt.Tag)> = []
+    for _ in 0..n {
+        let kind = r.var_u32()?
+        if kind.to_u64() >= vanilla.Registry.DATA_COMPONENT_TYPE.len().to_u64() { fail .InvalidValue }
+        out.push((kind, s.read_component(kind, mut r, 1)?))
+    }
+    (out, r.pos())
+}
+
+/// One component value of type `kind` (for example minecraft:profile in entity data).
+pub fn Schemas.component_bytes(s: Schemas, kind: u32, v: nbt.Tag) -> Vec<u8> fails { Invalid } {
+    let w = Writer.new()
+    s.write_component(kind, v, mut w)?
+    w.into_vec()
+}
+
+pub fn Schemas.read_component_at(s: Schemas, kind: u32, bytes: [u8]) -> (nbt.Tag, u64) fails { DecodeError } {
+    let r = Reader.new(bytes)
+    let v = s.read_component(kind, mut r, 1)?
+    (v, r.pos())
+}

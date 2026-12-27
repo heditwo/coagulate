@@ -1,0 +1,877 @@
+// Tab completion: Brigadier's CommandDispatcher.getCompletionSuggestions over the parse, as the
+// server answers a ServerboundCommandSuggestionPacket (ServerCommandSuggestionsProvider) with the
+// suggestions of every argument type and the server-only custom suggestion providers.
+namespace commands
+
+/// One suggestion: the text and an optional tooltip.
+pub struct SuggestionEntry {
+    pub text: str
+    pub tooltip: Option<Component> = .None
+}
+
+/// Brigadier's Suggestions: the range of the command text to replace and the sorted entries.
+/// `start` and `length` count UTF-16 code units, as the packet sends them.
+pub struct Suggestions {
+    pub start: u64 = 0
+    pub length: u64 = 0
+    pub items: Vec<SuggestionEntry> = []
+}
+
+/// ServerCommandSuggestionsProvider.MAX_COMMAND_SUGGESTIONS.
+pub const MAX_SUGGESTIONS: u64 = 1000
+
+@derive(Eq)
+priv struct SugItem {
+    start: u64
+    end: u64
+    text: str
+    tooltip: Option<Component>
+}
+
+/// SuggestionsBuilder. Offsets are byte offsets in `input`.
+priv struct SugBuilder {
+    input: str
+    start: u64
+    remaining: str
+    lower: str
+    out: Vec<SugItem> = []
+}
+
+priv fn sug_builder(input: str, start: u64) -> SugBuilder {
+    let at = std.num.min(start, input.len())
+    let rest: str = input[at..].clone()
+    SugBuilder { input: input.clone(), start: at, remaining: rest.clone(), lower: ascii_lower(rest) }
+}
+
+priv fn SugBuilder.offset(b: SugBuilder, start: u64) -> SugBuilder {
+    sug_builder(b.input, start)
+}
+
+priv fn SugBuilder.add(mut b: SugBuilder, text: str) {
+    if text == b.remaining { return }
+    b.out.push(SugItem { start: b.start, end: b.input.len(), text: text.clone(), tooltip: .None })
+}
+
+priv fn SugBuilder.add_tip(mut b: SugBuilder, text: str, move tip: Component) {
+    if text == b.remaining { return }
+    b.out.push(SugItem { start: b.start, end: b.input.len(), text: text.clone(), tooltip: .Some(tip) })
+}
+
+priv fn SugBuilder.take_from(mut b: SugBuilder, move other: SugBuilder) {
+    for item in move other.out { b.out.push(item) }
+}
+
+/// Answers a command suggestion request of a player as the vanilla server does: `command` is the
+/// text of the packet (with or without the leading `/`) and the suggestions are for its end.
+/// None means that vanilla sends no reply (a provider failed with an unchecked exception).
+pub fn suggest<H: Host>(h: H, mut st: State, tree: Tree, src: Source, command: str) -> Option<Suggestions> {
+    let skip: u64 = if command.len() > 0 && command.byte(0) == '/' { 1 } else { 0 }
+    let r = Reader { s: command.clone(), cursor: skip }
+    let root = Context { root: 0, range_start: skip, range_end: skip }
+    let parsed = parse_nodes(tree, 0, mut r, root, src.env())
+    let cursor = command.len()
+    let (ctx, parent, at) = suggestion_context(parsed.context, cursor)
+    let start = std.num.min(at, cursor)
+    let items: Vec<SugItem> = []
+    for child in vanilla.command.children(parent) {
+        if !vanilla.command.is_sent(child) { continue }
+        let b = sug_builder(command, start)
+        if !list_child(h, mut st, tree, src, ctx, child, mut b) { return .None }
+        for item in move b.out { items.push(item) }
+    }
+    .Some(create_suggestions(command, items))
+}
+
+/// CommandContextBuilder.findSuggestionContext: the context, the parent node and the start.
+priv fn suggestion_context(c: Context, cursor: u64) -> (Context, u32, u64) {
+    if c.range_end < cursor {
+        if c.child.get_cloned(0) is .Some(child) { return suggestion_context(child, cursor) }
+        if c.nodes.len() > 0 {
+            let last = c.nodes[c.nodes.len() - 1]
+            return (c.clone(), last.node, last.end + 1)
+        }
+        return (c.clone(), c.root, c.range_start)
+    }
+    let prev = c.root
+    for n in c.nodes {
+        if n.start <= cursor && cursor <= n.end { return (c.clone(), prev, n.start) }
+        prev = n.node
+    }
+    (c.clone(), prev, c.range_start)
+}
+
+/// Suggestions.create: one range for all, each text expanded to it, no duplicates, sorted
+/// with String.compareToIgnoreCase, then the first MAX_SUGGESTIONS.
+priv fn create_suggestions(command: str, items: Vec<SugItem>) -> Suggestions {
+    if items.is_empty() { return Suggestions {} }
+    let start = std.u64.MAX
+    let end: u64 = 0
+    for it in items {
+        start = std.num.min(start, it.start)
+        end = std.num.max(end, it.end)
+    }
+    let unique: Vec<SugItem> = []
+    for it in items {
+        let text: str = command[start..it.start].clone()
+        text.push(it.text)
+        text.push(command[it.end..end])
+        let expanded = SugItem { start, end, text, tooltip: it.tooltip.clone() }
+        if !unique.contains(expanded) { unique.push(expanded) }
+    }
+    unique.sort_by { a, b => compare_ignore_case(a.text, b.text) }
+    let out: Vec<SuggestionEntry> = []
+    for it in move unique {
+        if out.len() >= MAX_SUGGESTIONS { break }
+        out.push(SuggestionEntry { text: it.text, tooltip: it.tooltip })
+    }
+    Suggestions { start: utf16_count(command[0..start].clone()), length: utf16_count(command[start..end].clone()), items: out }
+}
+
+priv fn compare_ignore_case(a: str, b: str) -> Ordering {
+    let la = ascii_lower(a)
+    let lb = ascii_lower(b)
+    let n = std.num.min(la.len(), lb.len())
+    for i in 0..n {
+        let x = la.byte(i)
+        let y = lb.byte(i)
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    if la.len() < lb.len() { .Less } else if la.len() > lb.len() { .Greater } else { .Equal }
+}
+
+/// CommandNode.listSuggestions of one child. False when vanilla sends no reply.
+priv fn list_child<H: Host>(h: H, mut st: State, tree: Tree, src: Source, ctx: Context, node: u32, mut b: SugBuilder) -> bool {
+    if is_literal(node) {
+        let name = node_name(node)
+        if ascii_lower(name).starts_with(b.lower) { b.add(name) }
+        return true
+    }
+    let custom = vanilla.command.suggestion(node)
+    if custom.is_empty() {
+        suggest_argument(h, st, src, tree.arg[node.to_u64()], mut b)
+        return true
+    }
+    if custom.contains("minecraft:available_sounds") {
+        suggest_resource(registry_entries(vanilla.Registry.SOUND_EVENT), mut b)
+    } else if custom.contains("minecraft:summonable_entities") {
+        suggest_summonable(mut b)
+    } else if custom.contains("minecraft:literal") {
+        suggest_names(literal_values(custom), mut b)
+    } else if custom.contains("minecraft:ask_server") {
+        return suggest_server_only(h, mut st, tree, src, ctx, node, mut b)
+    }
+    true
+}
+
+// ---- Shared suggestion helpers (SuggestionContext) ----
+
+/// SuggestionContext.matchesSubStr: the pattern starts the input or a part after `.`, `_` or `/`.
+priv fn matches_sub_str(pattern: str, input: str) -> bool {
+    loop (index: u64 = 0) {
+        if starts_at(input, pattern, index) { break true }
+        let next = loop (i: u64 = index) {
+            if i >= input.len() { break std.u64.MAX }
+            let c = input.byte(i)
+            if c == '.' || c == '_' || c == '/' { break i }
+            continue(i + 1)
+        }
+        if next == std.u64.MAX { break false }
+        continue(next + 1)
+    }
+}
+
+priv fn starts_at(input: str, pattern: str, index: u64) -> bool {
+    if index > input.len() || input.len() - index < pattern.len() { return false }
+    for i in 0..pattern.len() {
+        if input.byte(index + i) != pattern.byte(i) { return false }
+    }
+    true
+}
+
+/// SuggestionContext.suggest over plain strings.
+priv fn suggest_names(names: [str], mut b: SugBuilder) {
+    let prefix = b.lower.clone()
+    for n in names {
+        if matches_sub_str(prefix, ascii_lower(n)) { b.add(n) }
+    }
+}
+
+priv fn id_matches(contents: str, id: str) -> bool {
+    if contents.contains(":") { return matches_sub_str(contents, id) }
+    let colon = id.find(":") ?? return matches_sub_str(contents, id)
+    matches_sub_str(contents, id[0..colon].clone()) || matches_sub_str(contents, id[colon + 1..].clone())
+}
+
+/// SuggestionContext.suggestResource.
+priv fn suggest_resource(ids: [str], mut b: SugBuilder) {
+    let contents = b.lower.clone()
+    for id in ids {
+        if id_matches(contents, id) { b.add(id) }
+    }
+}
+
+/// SuggestionContext.suggestResource with a prefix such as `#`.
+priv fn suggest_resource_prefixed(ids: [str], mut b: SugBuilder, prefix: str) {
+    let contents = b.lower.clone()
+    let common = loop (i: u64 = 0) {
+        if i >= contents.len() || i >= prefix.len() || contents.byte(i) != prefix.byte(i) { break i }
+        continue(i + 1)
+    }
+    if !contents.is_empty() && common == 0 { return }
+    let stripped: str = contents[common..].clone()
+    for id in ids {
+        if contents.is_empty() || id_matches(stripped, id) {
+            let text: str = prefix.clone()
+            text.push(id)
+            b.add(text)
+        }
+    }
+}
+
+priv fn registry_entries(reg: vanilla.Registry) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..reg.len() {
+        if reg.entry_name(i) is .Some(n) { out.push(n) }
+    }
+    out
+}
+
+/// The entries of a static, synced or data pack registry.
+priv fn registry_elements<H: Host>(h: H, registry: str) -> Vec<str> {
+    if registry == "minecraft:advancement" { return h.all_advancements() }
+    if vanilla.Registry.by_name(registry) is .Some(reg) { return registry_entries(reg) }
+    vanilla.data.ids(short_identifier(registry))
+}
+
+priv fn registry_tag_names(registry: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if vanilla.Registry.by_name(registry) is .Some(reg) {
+        for t in 0..vanilla.config.tag_count(reg) {
+            if vanilla.config.tag_name(reg, t) is .Some(n) { out.push(n) }
+        }
+    }
+    if out.is_empty() { return vanilla.data.tag_names(short_identifier(registry)) }
+    out
+}
+
+/// suggestRegistryElements with ELEMENTS, or ALL (tags with `#` first).
+priv fn suggest_registry<H: Host>(h: H, registry: str, with_tags: bool, mut b: SugBuilder) {
+    if with_tags { suggest_resource_prefixed(registry_tag_names(registry), mut b, "#") }
+    suggest_resource(registry_elements(h, registry), mut b)
+}
+
+priv fn suggest_summonable(mut b: SugBuilder) {
+    let contents = b.lower.clone()
+    let reg = vanilla.Registry.ENTITY_TYPE
+    for i in 0..reg.len() {
+        if !vanilla.entity.flag(i, .CanSummon) { continue }
+        let .Some(id) = reg.entry_name(i) else { continue }
+        if !id_matches(contents, id) { continue }
+        let key: str = "entity."
+        key.push(id.replace(":", ".").replace("/", "."))
+        b.add_tip(id, tr(key))
+    }
+}
+
+/// The values of a `minecraft:literal` suggestion: `{"type":"minecraft:literal","values":[...]}`.
+priv fn literal_values(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = json.find("\"values\":[") ?? return out
+    let open = false
+    let cur = std.bytes.Bytes.new()
+    for i in at + 10..json.len() {
+        let c = json.byte(i)
+        if open {
+            if c == '"' {
+                out.push(std.bytes.Bytes.into_str_lossy(move cur))
+                cur = std.bytes.Bytes.new()
+                open = false
+            } else {
+                cur.push_byte(c)
+            }
+        } else if c == '"' {
+            open = true
+        } else if c == ']' {
+            break
+        }
+    }
+    out
+}
+
+/// Brigadier's StringArgumentType.escapeIfRequired.
+priv fn escape_if_required(s: str) -> str {
+    let plain = loop (i: u64 = 0) {
+        if i >= s.len() { break true }
+        if !is_unquoted_char(s.byte(i)) { break false }
+        continue(i + 1)
+    }
+    if plain { return s.clone() }
+    let out: str = "\""
+    loop (i: u64 = 0) {
+        if i >= s.len() { break }
+        let c = s.byte(i)
+        if c == '\\' || c == '"' { out.push("\\") }
+        let next = char_end(s, i)
+        out.push(s[i..next])
+        continue(next)
+    }
+    out.push("\"")
+    out
+}
+
+// ---- Argument types (listSuggestions) ----
+
+priv fn online_player_names<H: Host>(h: H) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in h.players() {
+        if h.entity(p) is .Some(info) { out.push(info.name) }
+    }
+    out
+}
+
+priv fn suggest_argument<H: Host>(h: H, st: State, src: Source, t: ArgType, mut b: SugBuilder) {
+    match t {
+        .Bool => {
+            if "true".starts_with(b.lower) { b.add("true") }
+            if "false".starts_with(b.lower) { b.add("false") }
+        },
+        .Entity { .. } | .GameProfile => suggest_selector(src.env().allows_selectors(), online_player_names(h), mut b),
+        .BlockPos => suggest_coords(.Block, mut b),
+        .Vec3 { center } => suggest_coords(.Vec3 { center }, mut b),
+        .ColumnPos => suggest_coords(.Column, mut b),
+        .Vec2 { center } => suggest_coords(.Vec2 { center }, mut b),
+        .Objective => {
+            let names: Vec<str> = []
+            for o in st.objectives { names.push(o.name.clone()) }
+            suggest_names(names, mut b)
+        },
+        .Team => {
+            let names: Vec<str> = []
+            for team in st.teams { names.push(team.name.clone()) }
+            suggest_names(names, mut b)
+        },
+        .Criteria => suggest_names(criteria_names(), mut b),
+        .Operation => suggest_names(OPERATIONS, mut b),
+        .ScoreboardSlot => suggest_names(DISPLAY_SLOTS, mut b),
+        .TeamColor => suggest_names(TEAM_COLOR_NAMES, mut b),
+        .ItemSlot => suggest_names(slot_names(true), mut b),
+        .ItemSlots => suggest_names(slot_names(false), mut b),
+        .Anchor => suggest_names(["feet", "eyes"], mut b),
+        .Gamemode => suggest_names(["survival", "creative", "adventure", "spectator"], mut b),
+        .HexColor => suggest_names(["F00", "FF0000"], mut b),
+        .Heightmap => suggest_names(["world_surface", "ocean_floor", "motion_blocking", "motion_blocking_no_leaves"], mut b),
+        .TemplateMirror => suggest_names(["none", "left_right", "front_back"], mut b),
+        .TemplateRotation => suggest_names(["none", "clockwise_90", "180", "counterclockwise_90"], mut b),
+        .SwingAnimation => suggest_names(["none", "whack", "stab"], mut b),
+        .Dimension => suggest_resource(h.dimensions(), mut b),
+        .Time { .. } => {
+            let r = reader(b.remaining)
+            if r.read_float().is_ok() {
+                let units = b.offset(b.start + r.cursor)
+                suggest_names(["d", "s", "t", ""], mut units)
+                b.take_from(move units)
+            }
+        },
+        .Resource { registry } | .ResourceSelector { registry } => suggest_registry(h, REGISTRY_NAMES[registry.to_u64()], false, mut b),
+        .ResourceOrTag { registry } => suggest_registry(h, REGISTRY_NAMES[registry.to_u64()], true, mut b),
+        .Particle => suggest_registry(h, "minecraft:particle_type", false, mut b),
+        .LootTable => suggest_registry(h, "minecraft:loot_table", false, mut b),
+        .LootPredicate => suggest_registry(h, "minecraft:predicate", false, mut b),
+        .LootModifier => suggest_registry(h, "minecraft:item_modifier", false, mut b),
+        .Dialog => suggest_registry(h, "minecraft:dialog", false, mut b),
+        .Feature => suggest_registry(h, "minecraft:worldgen/feature", false, mut b),
+        .ContextFloat { .. } => suggest_registry(h, "minecraft:context_float_provider", false, mut b),
+        .ContextInt { .. } => suggest_registry(h, "minecraft:context_int_provider", false, mut b),
+        .SlotSource => {
+            let slots = b.offset(b.start)
+            suggest_names(slot_names(false), mut slots)
+            b.take_from(move slots)
+            suggest_registry(h, "minecraft:slot_source", false, mut b)
+        },
+        _ => {},
+    }
+}
+
+/// ObjectiveCriteria.getCustomCriteriaNames, then the name of every statistic.
+priv fn criteria_names() -> Vec<str> {
+    let out: Vec<str> = ["dummy", "trigger", "deathCount", "playerKillCount", "totalKillCount", "health", "food", "air", "armor", "xp", "level"]
+    for c in TEAM_COLOR_NAMES {
+        out.push("teamkill.$c")
+        out.push("killedByTeam.$c")
+    }
+    let types = vanilla.Registry.STAT_TYPE
+    for i in 0..types.len() {
+        let .Some(stat) = types.entry_name(i) else { continue }
+        let values: str = match stat {
+            "minecraft:mined" => "minecraft:block",
+            "minecraft:killed" | "minecraft:killed_by" => "minecraft:entity_type",
+            "minecraft:custom" => "minecraft:custom_stat",
+            _ => "minecraft:item",
+        }
+        let .Some(reg) = vanilla.Registry.by_name(values) else { continue }
+        let head = stat.replace(":", ".")
+        for v in registry_entries(reg) {
+            let name: str = head.clone()
+            name.push(":")
+            name.push(v.replace(":", "."))
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// SlotRanges.singleSlotNames (single) or allNames, in vanilla's order.
+priv fn slot_names(single: bool) -> Vec<str> {
+    let out: Vec<str> = ["contents"]
+    let ranges: Vec<(str, i32)> = [("container.", 54), ("hotbar.", 9), ("inventory.", 27), ("enderchest.", 27), ("mob.inventory.", 8), ("horse.", 15)]
+    for (prefix, size) in ranges {
+        for i in 0..size { out.push("$prefix$i") }
+        if !single { out.push("$prefix*") }
+    }
+    out.push("weapon")
+    out.push("weapon.mainhand")
+    out.push("weapon.offhand")
+    if !single { out.push("weapon.*") }
+    for part in ["head", "chest", "legs", "feet", "body"] { out.push("armor.$part") }
+    if !single { out.push("armor.*") }
+    out.push("saddle")
+    out.push("horse.chest")
+    out.push("player.cursor")
+    for i in 0..4 { out.push("player.crafting.$i") }
+    if !single { out.push("player.crafting.*") }
+    out
+}
+
+// ---- Coordinates ----
+
+@derive(Copy)
+priv enum CoordKind {
+    Block
+    Vec3 { center: bool }
+    Column
+    Vec2 { center: bool }
+}
+
+priv fn coords_valid(kind: CoordKind, text: str) -> bool {
+    let r = reader(text)
+    match kind {
+        .Block => r.read_xyz(0, 0).is_ok(),
+        .Vec3 { center } => r.read_xyz(if center { 1 } else { 2 }, 2).is_ok(),
+        .Column => r.read_xz(0).is_ok(),
+        .Vec2 { center } => r.read_xz(if center { 1 } else { 2 }).is_ok(),
+    }
+}
+
+/// Java's String.split(" "): trailing empty parts are dropped.
+priv fn java_split_space(s: str) -> Vec<str> {
+    let parts = s.split(" ")
+    let keep = loop (n: u64 = parts.len()) {
+        if n == 0 || !parts[n - 1].is_empty() { break n }
+        continue(n - 1)
+    }
+    parts.truncate(keep)
+    parts
+}
+
+/// suggestCoordinates and suggestXZCoordinates with the server's text coordinates: `~ ~ ~`, or
+/// `^ ^ ^` after a `^`.
+priv fn suggest_coords(kind: CoordKind, mut b: SugBuilder) {
+    let three = match kind {
+        .Block | .Vec3 { .. } => true,
+        _ => false,
+    }
+    let input = b.remaining.clone()
+    let c: str = if !input.is_empty() && input.byte(0) == '^' { "^" } else { "~" }
+    let result: Vec<str> = []
+    if input.is_empty() {
+        let full: str = if three { "$c $c $c" } else { "$c $c" }
+        if coords_valid(kind, full) {
+            result.push(c.clone())
+            if three { result.push("$c $c") }
+            result.push(full)
+        }
+    } else {
+        let fields = java_split_space(input)
+        if fields.len() == 1 {
+            let f0 = fields[0].clone()
+            let full: str = if three { "$f0 $c $c" } else { "$f0 $c" }
+            if coords_valid(kind, full) {
+                if three { result.push("$f0 $c") }
+                result.push(full)
+            }
+        } else if fields.len() == 2 && three {
+            let full: str = "${fields[0]} ${fields[1]} $c"
+            if coords_valid(kind, full) { result.push(full) }
+        }
+    }
+    suggest_names(result, mut b)
+}
+
+// ---- Entity selectors (EntitySelectorParser.fillSuggestions) ----
+
+priv enum SelHint {
+    NameOrSelector
+    Name
+    Selector
+    OpenOptions
+    Key
+    NextOrClose
+    Nothing
+    Sort
+    Gamemode { positive: bool, negative: bool }
+    Type { positive: bool, negative: bool, used_tags: Vec<str> }
+}
+
+priv struct SelScan {
+    hint: SelHint
+    cursor: u64
+    start: u64
+    parser: SelParser
+}
+
+/// The option names in EntitySelectorOptions' registration order.
+priv const SELECTOR_OPTIONS: [str; 21] = [
+    "name", "distance", "level", "x", "y", "z", "dx", "dy", "dz", "x_rotation", "y_rotation", "limit", "sort",
+    "gamemode", "team", "type", "tag", "nbt", "scores", "advancements", "predicate",
+]
+
+/// Runs EntitySelectorParser.parse and keeps the suggestion state where it stopped.
+priv fn scan_selector(input: str, start: u64, allow: bool) -> SelScan {
+    let r = Reader { s: input.clone(), cursor: start }
+    let p = SelParser {}
+    if r.can_read() && r.peek() == '@' {
+        if !allow { return SelScan { hint: .NameOrSelector, cursor: r.cursor, start, parser: p } }
+        r.skip()
+        p.sel.uses_selector = true
+        if !r.can_read() { return SelScan { hint: .Selector, cursor: r.cursor, start, parser: p } }
+        let kind_at = r.cursor
+        let kind = r.read()
+        if !(kind == 'a' || kind == 'e' || kind == 'n' || kind == 'p' || kind == 'r' || kind == 's') {
+            r.cursor = kind_at
+            return SelScan { hint: .Selector, cursor: r.cursor, start, parser: p }
+        }
+        if kind == 's' { p.sel.current_entity = true }
+        let hint: SelHint = .OpenOptions
+        if r.can_read() && r.peek() == '[' {
+            r.skip()
+            hint = scan_options(mut r, mut p)
+        }
+        return SelScan { hint, cursor: r.cursor, start, parser: p }
+    }
+    let hint: SelHint = if r.can_read() { .Name } else { .NameOrSelector }
+    let _ = parse_name_or_uuid(mut r, mut p)
+    SelScan { hint, cursor: r.cursor, start, parser: p }
+}
+
+priv fn scan_options(mut r: Reader, mut p: SelParser) -> SelHint {
+    let hint: SelHint = .Key
+    r.skip_whitespace()
+    while r.can_read() && r.peek() != ']' {
+        r.skip_whitespace()
+        let key_at = r.cursor
+        let .Ok(key) = r.read_string() else { return hint }
+        if option_available(p, key) != .Some(true) {
+            r.cursor = key_at
+            return hint
+        }
+        r.skip_whitespace()
+        if !r.can_read() || r.peek() != '=' {
+            r.cursor = key_at
+            return hint
+        }
+        r.skip()
+        r.skip_whitespace()
+        hint = match key {
+            "gamemode" => .Gamemode { positive: p.gamemode_opt.state == .None, negative: p.gamemode_opt.state != .Single },
+            "type" => .Type { positive: p.type_opt.state == .None, negative: p.type_opt.state != .Single, used_tags: p.type_opt.tags.clone() },
+            "sort" => .Sort,
+            _ => .Nothing,
+        }
+        if apply_option(mut r, mut p, key).is_err() { return hint }
+        r.skip_whitespace()
+        hint = .NextOrClose
+        if r.can_read() {
+            if r.peek() != ',' {
+                if r.peek() != ']' { return hint }
+                break
+            }
+            r.skip()
+            hint = .Key
+        }
+    }
+    if r.can_read() {
+        r.skip()
+        return .Nothing
+    }
+    hint
+}
+
+priv fn selector_kinds(mut b: SugBuilder) {
+    b.add_tip("@p", tr("argument.entity.selector.nearestPlayer"))
+    b.add_tip("@a", tr("argument.entity.selector.allPlayers"))
+    b.add_tip("@r", tr("argument.entity.selector.randomPlayer"))
+    b.add_tip("@s", tr("argument.entity.selector.self"))
+    b.add_tip("@e", tr("argument.entity.selector.allEntities"))
+    b.add_tip("@n", tr("argument.entity.selector.nearestEntity"))
+}
+
+/// EntityArgument, GameProfileArgument and SUGGEST_SCORE_HOLDERS: a selector parse from the
+/// builder's start, then the suggestions of the state where it stopped.
+priv fn suggest_selector(allow: bool, names: Vec<str>, mut b: SugBuilder) {
+    let scan = scan_selector(b.input, b.start, allow)
+    let ob = b.offset(scan.cursor)
+    match scan.hint {
+        .NameOrSelector => {
+            suggest_names(names, mut ob)
+            if allow { selector_kinds(mut ob) }
+        },
+        .Name => {
+            let sub = ob.offset(scan.start)
+            suggest_names(names, mut sub)
+            ob.take_from(move sub)
+        },
+        .Selector => {
+            let sub = ob.offset(ob.start - 1)
+            selector_kinds(mut sub)
+            ob.take_from(move sub)
+        },
+        .OpenOptions => ob.add("["),
+        .Key => {
+            let prefix = ob.lower.clone()
+            for key in SELECTOR_OPTIONS {
+                if option_available(scan.parser, key) == .Some(true) && key.starts_with(prefix) {
+                    ob.add_tip("$key=", tr("argument.entity.options.$key.description"))
+                }
+            }
+        },
+        .NextOrClose => {
+            ob.add(",")
+            ob.add("]")
+        },
+        .Nothing => {},
+        .Sort => suggest_names(["nearest", "furthest", "random", "arbitrary"], mut ob),
+        .Gamemode { positive, negative } => {
+            let prefix = ob.lower.clone()
+            let normal = positive
+            let inverted = negative
+            if !prefix.is_empty() {
+                if prefix.byte(0) == '!' {
+                    normal = false
+                    prefix = prefix[1..].clone()
+                } else {
+                    inverted = false
+                }
+            }
+            for mode in ["survival", "creative", "adventure", "spectator"] {
+                if mode.starts_with(prefix) {
+                    if inverted { ob.add("!$mode") }
+                    if normal { ob.add(mode) }
+                }
+            }
+        },
+        .Type { positive, negative, used_tags } => {
+            let types = registry_entries(vanilla.Registry.ENTITY_TYPE)
+            if negative { suggest_resource_prefixed(types, mut ob, "!") }
+            if positive { suggest_resource(types, mut ob) }
+            if negative {
+                let allowed: Vec<str> = []
+                for t in registry_tag_names("minecraft:entity_type") {
+                    if !used_tags.contains(t) { allowed.push(t.clone()) }
+                }
+                if !allowed.is_empty() {
+                    suggest_resource_prefixed(allowed, mut ob, "#")
+                    suggest_resource_prefixed(allowed, mut ob, "!#")
+                }
+            }
+        },
+    }
+    b.take_from(move ob)
+}
+
+// ---- Server-only custom suggestion providers ----
+
+priv fn context_selector(ctx: Context, name: str) -> Option<Selector> {
+    if ctx.arg(name) is .Some(v) {
+        if v is .Entity(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// EntityArgument.getSuggestedEntities; empty when the argument or the lookup fails.
+priv fn suggested_entities<H: Host>(h: H, mut st: State, src: Source, ctx: Context, name: str) -> Vec<u64> {
+    let .Some(sel) = context_selector(ctx, name) else { return [] }
+    find_entities(h, mut st, sel, src).ok() ?? []
+}
+
+priv fn context_id(ctx: Context, name: str) -> Option<str> {
+    if ctx.arg(name) is .Some(v) {
+        match v {
+            .Id(id) => return .Some(id.clone()),
+            .IdOrTag { id, .. } => return .Some(id.clone()),
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn is_trigger(o: Objective) -> bool {
+    o.criteria == "trigger"
+}
+
+/// The server-only provider of an ask_server node. False when vanilla's provider throws an
+/// unchecked exception, so that no reply goes out.
+priv fn suggest_server_only<H: Host>(h: H, mut st: State, tree: Tree, src: Source, ctx: Context, node: u32, mut b: SugBuilder) -> bool {
+    let path = tree.path(node)
+    let name = node_name(node)
+    let first = path[0].clone()
+    let parent: str = if path.len() >= 2 { path[path.len() - 2].clone() } else { "" }
+    let t = tree.arg[node.to_u64()]
+    if t is .ScoreHolder { .. } {
+        suggest_selector(src.env().allows_selectors(), online_player_names(h), mut b)
+        return true
+    }
+    if t is .Function {
+        let tags: Vec<str> = []
+        for k in st.functions.tags.keys_view() { tags.push(k.clone()) }
+        suggest_resource_prefixed(tags, mut b, "#")
+        let names: Vec<str> = []
+        for k in st.functions.functions.keys_view() { names.push(k.clone()) }
+        suggest_resource(names, mut b)
+        return true
+    }
+    if parent == "storage" {
+        let ids: Vec<str> = []
+        for k in st.storage.keys_view() { ids.push(k.clone()) }
+        suggest_resource(ids, mut b)
+        return true
+    }
+    if parent == "bossbar" || first == "bossbar" {
+        let ids: Vec<str> = []
+        for bar in st.bossbars.bars { ids.push(bar.id.clone()) }
+        suggest_resource(ids, mut b)
+        return true
+    }
+    if parent == "stopwatch" || first == "stopwatch" {
+        let ids: Vec<str> = []
+        for k in st.stopwatches.keys_view() { ids.push(k.clone()) }
+        suggest_resource(ids, mut b)
+        return true
+    }
+    match first {
+        "advancement" => {
+            if context_id(ctx, "advancement") is .Some(id) { suggest_names(h.advancement_criteria(id), mut b) }
+        },
+        "attribute" => {
+            let .Some(attribute) = context_id(ctx, "attribute") else { return true }
+            let ids: Vec<str> = []
+            for e in suggested_entities(h, mut st, src, ctx, "target") {
+                if !h.is_living(e) { continue }
+                for id in h.attribute_modifier_ids(e, attribute) {
+                    if !ids.contains(id) { ids.push(id.clone()) }
+                }
+            }
+            suggest_resource(ids, mut b)
+        },
+        "datapack" => {
+            let selected = path.len() > 3 || (path.len() >= 2 && path[1] == "disable")
+            let ids = if selected { h.selected_packs() } else { h.unselected_packs() }
+            let quoted: Vec<str> = []
+            for id in ids { quoted.push(escape_if_required(id)) }
+            suggest_names(quoted, mut b)
+        },
+        "deop" => suggest_names(h.op_names(), mut b),
+        "op" => {
+            let names: Vec<str> = []
+            for p in h.players() {
+                if h.is_op(p) { continue }
+                if h.entity(p) is .Some(info) { names.push(info.name) }
+            }
+            suggest_names(names, mut b)
+        },
+        "pardon" | "pardon-ip" => {
+            let names: Vec<str> = []
+            for entry in h.bans(first == "pardon-ip") { names.push(entry.name.clone()) }
+            suggest_names(names, mut b)
+        },
+        "whitelist" => {
+            if path.len() >= 2 && path[1] == "add" {
+                let names: Vec<str> = []
+                for p in h.players() {
+                    let .Some(info) = h.entity(p) else { continue }
+                    if !h.is_whitelisted(info.uuid) { names.push(info.name) }
+                }
+                suggest_names(names, mut b)
+            } else {
+                suggest_names(h.whitelist_names(), mut b)
+            }
+        },
+        "place" => suggest_resource(h.structure_templates(), mut b),
+        "random" => suggest_names(h.random_sequences(), mut b),
+        "recipe" => suggest_resource(h.learnable_recipes(), mut b),
+        "schedule" => {
+            let ids: Vec<str> = []
+            for ev in st.timers.events {
+                // Identifier.parse of a `#tag` id throws: vanilla logs the error and sends nothing.
+                if parse_identifier(ev.id).is_none() { return false }
+                if !ids.contains(ev.id) { ids.push(ev.id.clone()) }
+            }
+            suggest_resource(ids, mut b)
+        },
+        "scoreboard" => {
+            let targets = holder_names(h, mut st, ctx, src, "targets", true).ok() ?? []
+            let result: Vec<str> = []
+            for o in st.objectives {
+                if !is_trigger(o) { continue }
+                let available = targets.find_index { holder => trigger_unlocked(st, holder, o.name) != .Some(true) }.is_some()
+                if available { result.push(o.name.clone()) }
+            }
+            suggest_names(result, mut b)
+        },
+        "tag" => {
+            let tags: Vec<str> = []
+            for e in suggested_entities(h, mut st, src, ctx, "targets") {
+                let .Some(info) = h.entity(e) else { continue }
+                for tag in info.tags {
+                    if !tags.contains(tag) { tags.push(tag.clone()) }
+                }
+            }
+            suggest_names(tags, mut b)
+        },
+        "time" => {
+            let clock: Option<str> = if path.len() >= 2 && path[1] == "of" { context_id(ctx, "clock") } else { h.default_clock(src.dimension) }
+            let .Some(c) = clock else { return true }
+            if name == "timemarker" {
+                suggest_resource(h.time_markers(c), mut b)
+            } else {
+                let ids: Vec<str> = []
+                for id in registry_entries(vanilla.Registry.TIMELINE) {
+                    if h.timeline(id) is .Some(info) {
+                        if info.0 == c { ids.push(id.clone()) }
+                    }
+                }
+                suggest_resource(ids, mut b)
+            }
+        },
+        "trigger" => {
+            let .Some(e) = src.entity else { return true }
+            let .Some(info) = h.entity(e) else { return true }
+            let holder = holder_name(info)
+            let result: Vec<str> = []
+            for o in st.objectives {
+                if is_trigger(o) && trigger_unlocked(st, holder, o.name) == .Some(true) { result.push(o.name.clone()) }
+            }
+            suggest_names(result, mut b)
+        },
+        _ => {},
+    }
+    true
+}
+
+/// Whether the holder's score of the objective is unlocked; None when it has no score.
+priv fn trigger_unlocked(st: State, holder: str, objective: str) -> Option<bool> {
+    let .Some(scores) = st.scores.get_view(holder) else { return .None }
+    for s in scores {
+        if s.objective == objective { return .Some(!s.locked) }
+    }
+    .None
+}

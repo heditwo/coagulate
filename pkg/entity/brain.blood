@@ -1,0 +1,232 @@
+// The Brain of brain-based mobs: memories, sensors, activities with their requirements and
+// erased memories, the schedule from the villager timeline, and the four tick phases (forget
+// outdated memories, tick sensors, start stopped behaviors, tick running behaviors).
+namespace entity
+
+priv fn activity_registry() -> vanilla.Registry { vanilla.Registry.by_name("minecraft:activity") ?? vanilla.Registry.BLOCK }
+
+/// The registry id of an activity, by its path (such as `idle`).
+pub fn activity(name: str) -> u32 { activity_registry().entry_id("minecraft:$name") ?? 0 }
+
+pub fn activity_name(id: u32) -> str { activity_registry().entry_name(id) ?? "minecraft:idle" }
+
+/// The behaviors of one activity at one priority, in the order they were added.
+pub struct BehaviorGroup {
+    pub priority: i32
+    pub activity: u32
+    pub behaviors: Vec<BehaviorNode> = []
+}
+
+pub struct ActivityRules {
+    pub activity: u32
+    pub requirements: Vec<(u32, MemoryStatus)> = []
+    pub erase_when_stopped: Vec<u32> = []
+}
+
+pub struct Brain {
+    pub memories: Memories = Memories {}
+    pub sensors: Vec<SensorState> = []
+    /// Sorted by priority (vanilla's TreeMap); within a priority, by activity registration order.
+    pub groups: Vec<BehaviorGroup> = []
+    pub rules: Vec<ActivityRules> = []
+    pub core_activities: Vec<u32> = []
+    pub active: Vec<u32> = []
+    pub default_activity: u32 = 0
+    /// The timeline track of the schedule (such as `minecraft:gameplay/villager_activity`).
+    pub schedule: str = ""
+    pub last_schedule_update: i64 = -9999
+}
+
+/// `Brain.Provider.makeBrain`: sensors with a random start delay (entity random), then
+/// activities, then the saved memories, then the core and default activities.
+pub fn Entity.make_brain(mut e: Entity, sensors: Vec<SensorKind>, memory_names: Vec<str>) -> Brain {
+    let b = Brain { default_activity: activity("idle") }
+    for n in memory_names { b.memories.register(mem(n)) }
+    for k in sensors {
+        let rate = sensor_scan_rate(k)
+        let delay = e.random.next_int_bound(rate)
+        b.sensors.push(SensorState { kind: k, scan_rate: rate, time_to_tick: delay.to_i64() })
+        for n in sensor_requires(k) { b.memories.register(mem(n)) }
+    }
+    b.core_activities = [activity("core")]
+    b
+}
+
+/// `Brain.addActivityAndRemoveMemoriesWhenStopped` / `addActivityWithConditions`.
+pub fn Brain.add_activity(mut b: Brain, act: u32, move behaviors: Vec<(i32, BehaviorNode)>, move requirements: Vec<(u32, MemoryStatus)>, move erase: Vec<u32>) {
+    b.rules.push(ActivityRules { activity: act, requirements, erase_when_stopped: erase })
+    for pb in behaviors {
+        for m in behavior_required_memories(pb.1) { b.memories.register(m) }
+        let at = b.groups.len()
+        let found: Option<u64> = .None
+        for i in 0..b.groups.len() {
+            if b.groups[i].priority == pb.0 && b.groups[i].activity == act { found = .Some(i) }
+        }
+        match found {
+            .Some(i) => b.groups[i].behaviors.push(pb.1.clone()),
+            .None => {
+                // Keep groups sorted by priority, after the groups of the same priority.
+                let pos: u64 = 0
+                while pos < b.groups.len() && b.groups[pos].priority <= pb.0 { pos += 1 }
+                let g = BehaviorGroup { priority: pb.0, activity: act, behaviors: [pb.1.clone()] }
+                let _ = try b.groups.insert(pos, g)
+                let _ = at
+            },
+        }
+    }
+}
+
+pub fn Brain.is_active(b: Brain, act: u32) -> bool { b.active.contains(act) }
+
+/// `Brain.activityRequirementsAreMet`.
+pub fn Brain.requirements_met(b: Brain, act: u32) -> bool {
+    for r in b.rules {
+        if r.activity != act { continue }
+        for q in r.requirements {
+            if !b.memories.check(q.0, q.1) { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// `Brain.setActiveActivity`.
+pub fn Brain.set_active(mut b: Brain, act: u32) {
+    if b.is_active(act) { return }
+    for old in b.active.clone() {
+        if old == act { continue }
+        for r in b.rules.clone() {
+            if r.activity == old {
+                for m in r.erase_when_stopped { b.memories.erase(m) }
+            }
+        }
+    }
+    b.active = b.core_activities.clone()
+    b.active.push(act)
+}
+
+pub fn Brain.use_default_activity(mut b: Brain) {
+    let d = b.default_activity
+    b.set_active(d)
+}
+
+/// `Brain.setActiveActivityIfPossible`.
+pub fn Brain.set_active_if_possible(mut b: Brain, act: u32) {
+    if b.requirements_met(act) { b.set_active(act) } else { b.use_default_activity() }
+}
+
+/// `Brain.setActiveActivityToFirstValid`.
+pub fn Brain.set_first_valid(mut b: Brain, acts: Vec<u32>) {
+    for a in acts {
+        if b.requirements_met(a) {
+            b.set_active(a)
+            return
+        }
+    }
+}
+
+/// `Brain.getActiveNonCoreActivity`.
+pub fn Brain.active_non_core(b: Brain) -> Option<u32> {
+    for a in b.active {
+        if !b.core_activities.contains(a) { return .Some(a) }
+    }
+    .None
+}
+
+/// The value of a timeline track at a day time (the keyframe at or before it, wrapping).
+pub fn timeline_value(timeline: str, track: str, day_time: i64) -> Option<str> {
+    let .Some(text) = vanilla.data.get("timeline", timeline) else { return .None }
+    let .Some(root) = (try std.json.Value.parse(text)).ok() else { return .None }
+    let period = match root.get_view("period_ticks") {
+        .Some(p) => (p.as_f64() ?? 24000.0).to_i64(),
+        .None => 24000,
+    }
+    let .Some(tracks) = root.get_view("tracks") else { return .None }
+    let .Some(t) = tracks.get_view(track) else { return .None }
+    let .Some(keys) = t.get_view("keyframes") else { return .None }
+    let time = ((day_time % period) + period) % period
+    let best: Option<str> = .None
+    let last: Option<str> = .None
+    for i in 0..keys.len() {
+        let .Some(k) = keys.at_view(i) else { continue }
+        let at = match k.get_view("ticks") {
+            .Some(x) => (x.as_f64() ?? 0.0).to_i64(),
+            .None => 0,
+        }
+        let v = match k.get_view("value") {
+            .Some(x) => (x.as_str() ?? "").clone(),
+            .None => "",
+        }
+        if at <= time { best = .Some(v.clone()) }
+        last = .Some(v)
+    }
+    // Before the first keyframe the value of the last keyframe of the previous day holds.
+    match best {
+        .Some(v) => .Some(v),
+        .None => last,
+    }
+}
+
+/// `Brain.updateActivityFromSchedule`: at most once every 20 ticks.
+pub fn Brain.update_from_schedule(mut b: Brain, game_time: i64, day_time: i64) {
+    if game_time - b.last_schedule_update <= 20 { return }
+    b.last_schedule_update = game_time
+    let scheduled = if b.schedule.is_empty() { activity("idle") } else {
+        let v = timeline_value("minecraft:villager_schedule", b.schedule, day_time) ?? "minecraft:idle"
+        activity_registry().entry_id(v) ?? activity("idle")
+    }
+    if !b.active.contains(scheduled) { b.set_active_if_possible(scheduled) }
+}
+
+/// `Brain.tick`: the four phases.
+pub fn EntityWorld.brain_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let .Some(br) = std.mem.take(mut e.brain) else { return }
+    let b = br
+    b.memories.tick()
+    for i in 0..b.sensors.len() {
+        b.sensors[i].time_to_tick -= 1
+        if b.sensors[i].time_to_tick <= 0 {
+            b.sensors[i].time_to_tick = b.sensors[i].scan_rate.to_i64()
+            let k = b.sensors[i].kind
+            w.sensor_tick(mut lvl, mut e, mut b, k)
+        }
+    }
+    let time = w.game_time
+    for gi in 0..b.groups.len() {
+        if !b.active.contains(b.groups[gi].activity) { continue }
+        for bi in 0..b.groups[gi].behaviors.len() {
+            if !b.groups[gi].behaviors[bi].running {
+                let node = std.mem.replace(mut b.groups[gi].behaviors[bi], BehaviorNode {})
+                w.behavior_try_start(mut lvl, mut e, mut b, mut node, time)
+                b.groups[gi].behaviors[bi] = node
+            }
+        }
+    }
+    for gi in 0..b.groups.len() {
+        for bi in 0..b.groups[gi].behaviors.len() {
+            if b.groups[gi].behaviors[bi].running {
+                let node = std.mem.replace(mut b.groups[gi].behaviors[bi], BehaviorNode {})
+                w.behavior_tick_or_stop(mut lvl, mut e, mut b, mut node, time)
+                b.groups[gi].behaviors[bi] = node
+            }
+        }
+    }
+    e.brain = .Some(b)
+}
+
+/// `Brain.stopAll`.
+pub fn EntityWorld.brain_stop_all(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let .Some(br) = std.mem.take(mut e.brain) else { return }
+    let b = br
+    let time = w.game_time
+    for gi in 0..b.groups.len() {
+        for bi in 0..b.groups[gi].behaviors.len() {
+            if b.groups[gi].behaviors[bi].running {
+                let node = std.mem.replace(mut b.groups[gi].behaviors[bi], BehaviorNode {})
+                w.behavior_stop(mut lvl, mut e, mut b, mut node, time)
+                b.groups[gi].behaviors[bi] = node
+            }
+        }
+    }
+    e.brain = .Some(b)
+}

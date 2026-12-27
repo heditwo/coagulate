@@ -1,0 +1,444 @@
+// Connection state machine for the game port, independent of sockets: handshake, status,
+// login (offline mode), configuration, and the hand-over to the game thread for play.
+namespace coagulate.session
+
+pub const MINECRAFT_VERSION: str = protocol.MINECRAFT_VERSION
+pub const PROTOCOL_VERSION: i32 = protocol.PROTOCOL_VERSION
+/// Pre-login packets are small; a larger frame is hostile.
+pub const MAX_PRE_LOGIN_PACKET: u64 = 32767
+pub const ONLINE_MODE_TEXT: str = "This server has online-mode=true, but Coagulate supports offline mode only for now. Set online-mode=false in server.properties."
+pub const DEFAULT_VIEW_DISTANCE: u8 = 2
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Handshaking
+    Status
+    Login
+    /// Login Finished is sent; waiting for Login Acknowledged.
+    LoginAck
+    /// Select Known Packs is sent; waiting for the client's list.
+    KnownPacks
+    /// Finish Configuration is sent; waiting for the acknowledgement.
+    FinishAck
+    Play
+}
+
+/// What the status answer shows. The reactor keeps it current from the game thread.
+pub struct StatusInfo {
+    motd: str
+    max_players: u64
+    online_players: u64
+    enable_status: bool = true
+}
+
+/// Login settings from server.properties.
+pub struct JoinPolicy {
+    online_mode: bool = false
+    /// `network-compression-threshold`; a negative value turns compression off.
+    compression_threshold: i32 = 256
+    /// Vanilla sends "vanilla"; a server that sends anything else is a modified server to the client.
+    brand: str = "vanilla"
+    /// Mixed into the Login Finished session id, so that ids differ between server runs.
+    session_salt: u64 = 0
+    /// The white-list property; then only `allowed` players (white list and operators) join.
+    white_list: bool = false
+    allowed: Vec<core.Uuid> = []
+}
+
+/// The Configuration packets that are the same for every client, framed once at start-up with
+/// the server's compression: names-only registries for a client that knows `minecraft:core`,
+/// and full NBT for the others. Each ends with Update Tags and Finish Configuration.
+pub struct Assets {
+    known: std.bytes.Bytes
+    full: std.bytes.Bytes
+}
+
+pub fn Assets.empty() -> Assets {
+    Assets { known: std.bytes.Bytes.new(), full: std.bytes.Bytes.new() }
+}
+
+/// What the game thread needs about a new player.
+pub struct Joined {
+    name: str
+    uuid: core.Uuid
+    view_distance: u8
+    skin_parts: u8 = 0x7F
+    /// The client's address as vanilla logs it ("/127.0.0.1:54321").
+    address: str = ""
+}
+
+pub enum Event {
+    Join(Joined)
+    Play(coagulate.inbound.PlayIn)
+}
+
+pub struct Session {
+    state: State = .Handshaking
+    protocol: i32 = 0
+    status_sent: bool = false
+    compression: protocol.Compression = protocol.Compression.disabled()
+    name: str = ""
+    uuid: core.Uuid = core.Uuid.nil()
+    view_distance: u8 = DEFAULT_VIEW_DISTANCE
+    skin_parts: u8 = 0x7F
+    known_core: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    /// Keep the connection open.
+    Open
+    /// Send what is queued, then close.
+    Finish
+    /// The peer sent bad input: close now.
+    Drop
+}
+
+pub fn json_string(mut out: str, text: str) {
+    out.push_byte('"')
+    let n = text.len()
+    let run: u64 = 0
+    for i in 0..n {
+        let b = text.byte(i)
+        if b >= 0x80 || b >= 0x20 && b != '"' && b != '\\' && b != 0x7F {
+            continue
+        }
+        out.push(text[run..i])
+        run = i + 1
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20 || b == 0x7F {
+            out.push("\\u00")
+            out.push(hex_lower(b >> 4))
+            out.push(hex_lower(b & 0x0F))
+        }
+    }
+    out.push(text[run..n])
+    out.push_byte('"')
+}
+
+pub fn status_json(info: StatusInfo) -> str {
+    let out = "{\"description\":"
+    json_string(mut out, info.motd)
+    out.push(",\"players\":{\"max\":${info.max_players},\"online\":${info.online_players}}")
+    out.push(",\"version\":{\"name\":\"${MINECRAFT_VERSION}\",\"protocol\":${PROTOCOL_VERSION}}}")
+    out
+}
+
+/// `{"text": text}` as JSON.
+pub fn json_text(text: str) -> str {
+    let out = "{\"text\":"
+    json_string(mut out, text)
+    out.push("}")
+    out
+}
+
+/// `{"translate": key, "with": [args...]}` as JSON.
+pub fn json_translate(key: str, args: Vec<str>) -> str {
+    let out = "{\"translate\":"
+    json_string(mut out, key)
+    if !args.is_empty() {
+        out.push(",\"with\":[")
+        for i in 0..args.len() {
+            if i > 0 {
+                out.push(",")
+            }
+            json_string(mut out, args[i])
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+/// Frames `payload` with the compression the connection uses now.
+pub fn push_payload(mut out: std.bytes.Bytes, payload: [u8], compression: protocol.Compression) -> bool {
+    (try protocol.encode_frame(payload, compression, mut out)).is_ok()
+}
+
+priv fn push_status_response(mut out: std.bytes.Bytes, info: StatusInfo) -> bool {
+    let encoded = try protocol.StatusResponse { json: status_json(info) }.payload()
+    let .Some(payload) = encoded.ok() else { return false }
+    push_payload(mut out, payload, protocol.Compression.disabled())
+}
+
+priv fn outcome_of(sent: bool, then: Outcome) -> Outcome {
+    if sent { then } else { .Drop }
+}
+
+priv fn refuse_login(s: Session, mut out: std.bytes.Bytes, json: str) -> Outcome {
+    outcome_of(push_payload(mut out, coagulate.packets.login_disconnect(json), s.compression), .Finish)
+}
+
+/// The Configuration packets before Select Known Packs, in vanilla order.
+pub fn push_configuration_start(s: Session, policy: JoinPolicy, mut out: std.bytes.Bytes) -> bool {
+    let flags: Vec<str> = [vanilla.config.FEATURE_VANILLA]
+    let packs: Vec<coagulate.packets.KnownPack> = [coagulate.packets.vanilla_core_pack()]
+    push_payload(mut out, coagulate.packets.brand(.Configuration, policy.brand), s.compression)
+        && push_payload(mut out, coagulate.packets.update_enabled_features(flags), s.compression)
+        && push_payload(mut out, coagulate.packets.select_known_packs(packs), s.compression)
+}
+
+priv fn handle_handshake(mut s: Session, body: [u8], info: StatusInfo, mut out: std.bytes.Bytes) -> Outcome {
+    let decoded = try protocol.Handshake.from_payload(body)
+    let .Some(h) = decoded.ok() else { return .Drop }
+    s.protocol = h.protocol_version
+    match h.intent {
+        .Status => {
+            if !info.enable_status {
+                return .Drop
+            }
+            s.state = .Status
+            .Open
+        },
+        .Login | .Transfer => {
+            s.state = .Login
+            if h.protocol_version != PROTOCOL_VERSION {
+                let args: Vec<str> = [MINECRAFT_VERSION]
+                return refuse_login(s, mut out, json_translate("multiplayer.disconnect.incompatible", args))
+            }
+            .Open
+        },
+    }
+}
+
+priv fn handle_status(mut s: Session, body: [u8], info: StatusInfo, mut out: std.bytes.Bytes) -> Outcome {
+    let decoded = try protocol.decode_status_serverbound(body)
+    let .Some(packet) = decoded.ok() else { return .Drop }
+    match packet {
+        .Request => {
+            // Vanilla answers one status request per connection.
+            if s.status_sent {
+                return .Drop
+            }
+            s.status_sent = true
+            outcome_of(push_status_response(mut out, info), .Open)
+        },
+        .Ping(ping) => {
+            let pong = protocol.PongResponse { payload: ping.payload }.payload()
+            outcome_of(push_payload(mut out, pong, protocol.Compression.disabled()), .Finish)
+        },
+    }
+}
+
+priv fn handle_login(mut s: Session, body: [u8], info: StatusInfo, policy: JoinPolicy, mut out: std.bytes.Bytes) -> Outcome {
+    let decoded = try protocol.decode_login_serverbound(body)
+    let .Some(.Start(start)) = decoded.ok() else { return .Drop }
+    let name = start.name
+    if !coagulate.offline.valid_name(name) {
+        let none: Vec<str> = []
+        return refuse_login(s, mut out, json_translate("multiplayer.disconnect.invalid_player_data", none))
+    }
+    if policy.online_mode {
+        return refuse_login(s, mut out, json_text(ONLINE_MODE_TEXT))
+    }
+    if info.online_players >= info.max_players {
+        let none: Vec<str> = []
+        return refuse_login(s, mut out, json_translate("multiplayer.disconnect.server_full", none))
+    }
+    let uuid = core.offline_uuid(name)
+    if policy.white_list && !policy.allowed.contains(uuid) {
+        let none: Vec<str> = []
+        return refuse_login(s, mut out, json_translate("multiplayer.disconnect.not_whitelisted", none))
+    }
+    s.name = name.clone()
+    s.uuid = uuid
+    // 26.4: Setup Compression and Login Finished go out uncompressed; compression starts in both
+    // directions after Login Acknowledged.
+    let options: u8 = 0
+    if policy.compression_threshold >= 0 {
+        if !push_payload(mut out, coagulate.packets.setup_compression(policy.compression_threshold), s.compression) {
+            return .Drop
+        }
+        options |= coagulate.packets.LOGIN_OPTION_COMPRESSION
+    }
+    s.state = .LoginAck
+    let session_id = core.Uuid { hi: s.uuid.hi ^ policy.session_salt, lo: s.uuid.lo.rotate_left(29) ^ policy.session_salt }
+    outcome_of(push_payload(mut out, coagulate.packets.login_finished(s.uuid, s.name, session_id, options), s.compression), .Open)
+}
+
+priv fn packet_name(state: vanilla.packet.State, body: [u8]) -> Option<str> {
+    let r = protocol.Reader.new(body)
+    let id = (try r.packet_id()).ok() ?? -1
+    coagulate.packets.in_name(state, id)
+}
+
+priv fn rest_after_id(body: [u8]) -> protocol.Reader {
+    let r = protocol.Reader.new(body)
+    let _ = r.packet_id() ?? 0
+    r
+}
+
+/// Serverbound Configuration packets that may come at any time in that state.
+priv fn handle_common_config(mut s: Session, name: str, body: [u8]) -> Outcome {
+    if name == "minecraft:client_information" {
+        let r = rest_after_id(body)
+        let read = try protocol.ClientInformation.decode(mut r)
+        let .Some(info) = read.ok() else { return .Drop }
+        s.view_distance = coagulate.inbound.clamp_view(info.view_distance)
+        s.skin_parts = info.skin_parts
+    }
+    // Brand, mod_list, keep alive, pong, resource pack and cookie answers need no action.
+    .Open
+}
+
+priv fn handle_configuration(mut s: Session, body: [u8], assets: Assets, mut out: std.bytes.Bytes, mut events: Vec<Event>) -> Outcome {
+    let .Some(name) = packet_name(.Configuration, body) else { return .Drop }
+    if name == "minecraft:select_known_packs" {
+        if s.state != .KnownPacks {
+            return .Drop
+        }
+        let r = rest_after_id(body)
+        let read = try coagulate.packets.read_known_packs(mut r)
+        let .Some(packs) = read.ok() else { return .Drop }
+        // Vanilla asks for an exact match before it leaves the NBT out.
+        s.known_core = packs.len() == 1 && packs[0] == coagulate.packets.vanilla_core_pack()
+        out.push_bytes(if s.known_core { assets.known.view_of() } else { assets.full.view_of() })
+        s.state = .FinishAck
+        return .Open
+    }
+    if name == "minecraft:finish_configuration" {
+        if s.state != .FinishAck {
+            return .Drop
+        }
+        s.state = .Play
+        events.push(.Join(Joined { name: s.name.clone(), uuid: s.uuid, view_distance: s.view_distance, skin_parts: s.skin_parts }))
+        return .Open
+    }
+    handle_common_config(mut s, name, body)
+}
+
+/// Handles one packet payload (packet id first). Replies go to `out`, news for the game thread
+/// to `events`.
+pub fn handle_packet(mut s: Session, body: [u8], info: StatusInfo, policy: JoinPolicy, assets: Assets, mut out: std.bytes.Bytes, mut events: Vec<Event>) -> Outcome {
+    match s.state {
+        .Handshaking => handle_handshake(mut s, body, info, mut out),
+        .Status => handle_status(mut s, body, info, mut out),
+        .Login => handle_login(mut s, body, info, policy, mut out),
+        .LoginAck => {
+            if packet_name(.Login, body) != .Some("minecraft:login_acknowledged") {
+                return .Drop
+            }
+            if policy.compression_threshold >= 0 {
+                s.compression = protocol.Compression.with_threshold(policy.compression_threshold)
+            }
+            s.state = .KnownPacks
+            outcome_of(push_configuration_start(s, policy, mut out), .Open)
+        },
+        .KnownPacks | .FinishAck => handle_configuration(mut s, body, assets, mut out, mut events),
+        .Play => {
+            let .Some(packet) = coagulate.inbound.decode_play(body) else { return .Drop }
+            if packet != .Ignored {
+                events.push(.Play(packet))
+            }
+            .Open
+        },
+    }
+}
+
+/// The largest frame body accepted in the session's state.
+pub fn Session.max_frame(s: Session) -> u64 {
+    match s.state {
+        .Handshaking | .Status | .Login => MAX_PRE_LOGIN_PACKET,
+        _ => protocol.MAX_FRAME_LENGTH,
+    }
+}
+
+/// Handles every complete frame in `inbox` and removes it. Bytes of an incomplete frame stay.
+pub fn feed(mut s: Session, mut inbox: std.bytes.Bytes, info: StatusInfo, policy: JoinPolicy, assets: Assets, mut out: std.bytes.Bytes, mut events: Vec<Event>) -> Outcome {
+    if s.state == .Handshaking && inbox.len() > 0 && inbox.view_of()[0] == protocol.LEGACY_PING_BYTE {
+        return legacy_ping(inbox, info, mut out)
+    }
+    loop {
+        let split = try protocol.split_frame_bounded(inbox, s.max_frame())
+        let .Some(found) = split.ok() else { break .Drop }
+        match found {
+            .NeedMore => break .Open,
+            .Frame { start, end } => {
+                let decoded = try protocol.decode_frame_body(inbox.view_of()[start..end], s.compression)
+                inbox.consume(end)
+                let .Some(payload) = decoded.ok() else { break .Drop }
+                let outcome = handle_packet(mut s, payload, info, policy, assets, mut out, mut events)
+                if outcome != .Open {
+                    break outcome
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Answers the pre-1.7 ping (first byte 0xFE). A lone 0xFE gets the pre-1.4 form; 0xFE 0x01
+/// gets the 1.4+ form with protocol 127, as vanilla answers it.
+pub fn legacy_ping(inbox: std.bytes.Bytes, info: StatusInfo, mut out: std.bytes.Bytes) -> Outcome {
+    if !info.enable_status {
+        return .Drop
+    }
+    let data = inbox.view_of()
+    let online = clamp_i32(info.online_players)
+    let max = clamp_i32(info.max_players)
+    if data.len() >= 2 && data[1] == 0x01 {
+        let status = protocol.LegacyStatus { motd: info.motd.clone(), online_players: online, max_players: max }
+        let encoded = try status.encode()
+        let .Some(bytes) = encoded.ok() else { return .Drop }
+        out.push_bytes(bytes)
+        return .Finish
+    }
+    let text = info.motd.clone()
+    text.push("§${online}§${max}")
+    let units = protocol.utf16_units(std.bytes.of_str(text))
+    if units > 0xFFFF {
+        return .Drop
+    }
+    out.push_byte(protocol.LEGACY_KICK_BYTE)
+    out.push_u16_be(units.to_u16())
+    for c in text.chars() {
+        if c >= 0x10000 {
+            let v = c - 0x10000
+            out.push_u16_be((0xD800 + (v >> 10)).to_u16())
+            out.push_u16_be((0xDC00 + (v & 0x3FF)).to_u16())
+        } else {
+            out.push_u16_be(c.to_u16())
+        }
+    }
+    .Finish
+}
+
+priv fn clamp_i32(n: u64) -> i32 {
+    if n > 2147483647 { 2147483647 } else { n.to_i32() }
+}
+
+priv fn hex_lower(nibble: u8) -> str {
+    let digits = "0123456789abcdef"
+    let i = (nibble & 0x0F).to_u64()
+    digits[i..i + 1].clone()
+}
+
+/// Frames the shared Configuration packets once. `false` if the vanilla data is incomplete.
+pub fn build_assets(compression: protocol.Compression, mut assets: Assets) -> bool {
+    for with_nbt in [false, true] {
+        let out = std.bytes.Bytes.new()
+        for r in vanilla.config.synced_registries() {
+            let .Some(payload) = coagulate.packets.registry_data(r, with_nbt) else { return false }
+            if !push_payload(mut out, payload, compression) {
+                return false
+            }
+        }
+        if !push_payload(mut out, coagulate.packets.update_tags(.Configuration), compression) {
+            return false
+        }
+        if !push_payload(mut out, coagulate.packets.finish_configuration(), compression) {
+            return false
+        }
+        if with_nbt { assets.full = out } else { assets.known = out }
+    }
+    true
+}

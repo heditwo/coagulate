@@ -1,0 +1,301 @@
+namespace protocol
+
+/// A data component patch against the default components of an item: values that are set and
+/// types that are removed. Vanilla keeps a patch in a map, so a type is at most once in it, and
+/// it sends the set values first, then the removed types.
+@derive(Eq, Show)
+pub struct CompPatch {
+    pub added: Vec<CompValue>,
+    pub removed: Vec<u32>,
+}
+
+pub fn CompPatch.empty() -> CompPatch { CompPatch { added: [], removed: [] } }
+
+pub fn CompPatch.is_empty(p: CompPatch) -> bool { p.added.is_empty() && p.removed.is_empty() }
+
+/// The value set for `kind`, if the patch sets one.
+pub fn CompPatch.find(p: CompPatch, kind: u32) -> Option<view CompValue> {
+    for v in p.added {
+        if v.kind() == kind { return .Some(v) }
+    }
+    .None
+}
+
+priv struct CompPatchSlot {
+    kind: u32,
+    value: Option<CompValue>,
+}
+
+priv fn comp_patch_put(mut slots: Vec<CompPatchSlot>, kind: u32, move value: Option<CompValue>) {
+    for i in 0..slots.len() {
+        if slots[i].kind == kind {
+            slots.items.set(i, CompPatchSlot { kind, value })
+            return
+        }
+    }
+    slots.push(CompPatchSlot { kind, value })
+}
+
+/// Java adds the two counts as 32-bit integers; vanilla refuses a negative sum and reads a
+/// negative count as no entries.
+priv fn comp_patch_counts(mut r: Reader) -> (u64, u64) fails { DecodeError } {
+    let added = r.var_int()?
+    let removed = r.var_int()?
+    let sum = added.to_i64() + removed.to_i64()
+    let wrapped = if sum > 2147483647 { sum - 4294967296 } else if sum < -2147483648 { sum + 4294967296 } else { sum }
+    if wrapped < 0 { fail .NegativeLength }
+    let a: u64 = if added > 0 { added.to_u64() } else { 0 }
+    let b: u64 = if removed > 0 { removed.to_u64() } else { 0 }
+    (a, b)
+}
+
+/// `delimited` is the creative-slot form, where each value has a VarInt byte length. As in
+/// vanilla, bytes in that length after the value are ignored.
+priv fn comp_read_patch(mut r: Reader, depth: u64, delimited: bool) -> CompPatch fails { DecodeError } {
+    let (na, nr) = comp_patch_counts(mut r)?
+    let slots: Vec<CompPatchSlot> = []
+    for _ in 0..na {
+        let kind = comp_component_type(mut r)?
+        let value = if delimited {
+            let len = r.var_int()?
+            if len < 0 { fail .NegativeLength }
+            let inner = Reader.new(r.take(len.to_u64())?)
+            CompValue.decode(mut inner, kind, depth + 1)?
+        } else {
+            CompValue.decode(mut r, kind, depth + 1)?
+        }
+        comp_patch_put(mut slots, kind, .Some(value))
+    }
+    for _ in 0..nr {
+        let kind = comp_component_type(mut r)?
+        comp_patch_put(mut slots, kind, .None)
+    }
+    let added: Vec<CompValue> = []
+    let removed: Vec<u32> = []
+    for s in slots {
+        match s.value {
+            .Some(v) => added.push(v.clone()),
+            .None => removed.push(s.kind),
+        }
+    }
+    CompPatch { added, removed }
+}
+
+/// Refuses a patch that names one type twice: a vanilla map cannot hold it.
+priv fn comp_check_patch(p: CompPatch) fails { EncodeError } {
+    let seen: Vec<u64> = [0, 0]
+    for v in p.added {
+        let k = v.kind().to_u64()
+        let bit: u64 = 1 << (k % 64)
+        if seen[k / 64] & bit != 0 { fail .ValueOutOfRange }
+        seen.items.set(k / 64, seen[k / 64] | bit)
+    }
+    for kind in p.removed {
+        if kind >= COMP_TYPE_COUNT { fail .ValueOutOfRange }
+        let k = kind.to_u64()
+        let bit: u64 = 1 << (k % 64)
+        if seen[k / 64] & bit != 0 { fail .ValueOutOfRange }
+        seen.items.set(k / 64, seen[k / 64] | bit)
+    }
+}
+
+priv fn comp_write_patch(p: CompPatch, mut w: Writer, delimited: bool) fails { EncodeError } {
+    comp_check_patch(p)?
+    w.length(p.added.len())?
+    w.length(p.removed.len())?
+    for v in p.added {
+        comp_write_component_type(mut w, v.kind())?
+        if delimited {
+            let inner = Writer.new()
+            v.encode(mut inner)?
+            w.byte_array(inner.view_of())?
+        } else {
+            v.encode(mut w)?
+        }
+    }
+    for kind in p.removed { comp_write_component_type(mut w, kind)? }
+}
+
+/// `DataComponentPatch.STREAM_CODEC`.
+pub fn CompPatch.decode(mut r: Reader, depth: u64) -> CompPatch fails { DecodeError } {
+    comp_read_patch(mut r, depth, false)?
+}
+
+pub fn CompPatch.encode(p: CompPatch, mut w: Writer) fails { EncodeError } {
+    comp_write_patch(p, mut w, false)?
+}
+
+/// `DataComponentPatch.DELIMITED_STREAM_CODEC`: each value has a VarInt byte length.
+pub fn CompPatch.decode_delimited(mut r: Reader, depth: u64) -> CompPatch fails { DecodeError } {
+    comp_read_patch(mut r, depth, true)?
+}
+
+pub fn CompPatch.encode_delimited(p: CompPatch, mut w: Writer) fails { EncodeError } {
+    comp_write_patch(p, mut w, true)?
+}
+
+/// `ItemStackTemplate`: a non-empty item stack inside a component (containers, bundles, charged
+/// projectiles, pot decorations, use remainders). Vanilla refuses count 0 and air; it accepts a
+/// negative count.
+@derive(Eq, Show)
+pub struct CompTemplate {
+    pub item: u32,
+    pub count: i32,
+    pub patch: CompPatch,
+}
+
+pub fn CompTemplate.decode(mut r: Reader, depth: u64) -> CompTemplate fails { DecodeError } {
+    if depth > COMP_MAX_DEPTH { fail .LengthOutOfRange }
+    let item = comp_item_id(mut r)?
+    let count = r.var_int()?
+    let patch = CompPatch.decode(mut r, depth + 1)?
+    if count == 0 || item == vanilla.id.item.AIR { fail .InvalidValue }
+    CompTemplate { item, count, patch }
+}
+
+pub fn CompTemplate.encode(t: CompTemplate, mut w: Writer) fails { EncodeError } {
+    if t.count == 0 || t.item == vanilla.id.item.AIR { fail .ValueOutOfRange }
+    comp_write_item_id(mut w, t.item)?
+    w.var_int(t.count)
+    t.patch.encode(mut w)?
+}
+
+/// An item stack in a packet (`ItemStack`). A count of 0 or less, or the air item, is the empty
+/// stack; it is sent as a single VarInt 0.
+@derive(Eq, Show)
+pub struct CompSlot {
+    pub count: i32,
+    pub item: u32,
+    pub patch: CompPatch,
+}
+
+pub fn CompSlot.empty() -> CompSlot { CompSlot { count: 0, item: vanilla.id.item.AIR, patch: CompPatch.empty() } }
+
+pub fn CompSlot.of(item: u32, count: i32) -> CompSlot { CompSlot { count, item, patch: CompPatch.empty() } }
+
+pub fn CompSlot.is_empty(s: CompSlot) -> bool { s.count <= 0 || s.item == vanilla.id.item.AIR }
+
+priv fn comp_read_slot(mut r: Reader, delimited: bool) -> CompSlot fails { DecodeError } {
+    let count = r.var_int()?
+    if count <= 0 { return CompSlot.empty() }
+    let item = comp_item_id(mut r)?
+    let patch = comp_read_patch(mut r, 1, delimited)?
+    // Vanilla builds a stack of air as the empty stack and sends it again as 0.
+    if item == vanilla.id.item.AIR { return CompSlot.empty() }
+    CompSlot { count, item, patch }
+}
+
+priv fn comp_write_slot(s: CompSlot, mut w: Writer, delimited: bool) fails { EncodeError } {
+    if s.is_empty() {
+        w.var_int(0)
+        return
+    }
+    w.var_int(s.count)
+    comp_write_item_id(mut w, s.item)?
+    comp_write_patch(s.patch, mut w, delimited)?
+}
+
+/// `ItemStack.OPTIONAL_STREAM_CODEC`: the normal form, where the stack can be empty.
+pub fn CompSlot.decode(mut r: Reader) -> CompSlot fails { DecodeError } {
+    comp_read_slot(mut r, false)?
+}
+
+pub fn CompSlot.encode(s: CompSlot, mut w: Writer) fails { EncodeError } {
+    comp_write_slot(s, mut w, false)?
+}
+
+/// `ItemStack.STREAM_CODEC`: the form that refuses the empty stack (merchant offer results).
+pub fn CompSlot.decode_required(mut r: Reader) -> CompSlot fails { DecodeError } {
+    let s = comp_read_slot(mut r, false)?
+    if s.is_empty() { fail .InvalidValue }
+    s
+}
+
+pub fn CompSlot.encode_required(s: CompSlot, mut w: Writer) fails { EncodeError } {
+    if s.is_empty() { fail .ValueOutOfRange }
+    comp_write_slot(s, mut w, false)?
+}
+
+/// `ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC`: the creative-slot form, where each component
+/// value has a VarInt byte length.
+pub fn CompSlot.decode_untrusted(mut r: Reader) -> CompSlot fails { DecodeError } {
+    comp_read_slot(mut r, true)?
+}
+
+pub fn CompSlot.encode_untrusted(s: CompSlot, mut w: Writer) fails { EncodeError } {
+    comp_write_slot(s, mut w, true)?
+}
+
+/// One set component in a hashed stack: its type and the CRC32C hash of its value.
+@derive(Copy, Eq, Show)
+pub struct CompHash {
+    pub kind: u32,
+    pub hash: i32,
+}
+
+pub const COMP_MAX_HASHED_COMPONENTS: u64 = 256
+
+/// A non-empty item stack as the client describes it in `minecraft:container_click`
+/// (`HashedStack.ActualItem`): component values are replaced by hashes. Vanilla keeps the
+/// hashes in a map and the removed types in a set, so a type is at most once in each.
+@derive(Eq, Show)
+pub struct CompHashedItem {
+    pub item: u32,
+    pub count: i32,
+    pub added: Vec<CompHash> = [],
+    pub removed: Vec<u32> = [],
+}
+
+pub fn CompHashedItem.decode(mut r: Reader) -> CompHashedItem fails { DecodeError } {
+    let item = comp_item_id(mut r)?
+    let count = r.var_int()?
+    let na = comp_count(mut r, COMP_MAX_HASHED_COMPONENTS)?
+    let added: Vec<CompHash> = []
+    for _ in 0..na {
+        let kind = comp_component_type(mut r)?
+        let hash = r.i32()?
+        let at = added.find_index { h => h.kind == kind }
+        if at is .Some(i) {
+            added.items.set(i, CompHash { kind, hash })
+        } else {
+            added.push(CompHash { kind, hash })
+        }
+    }
+    let nr = comp_count(mut r, COMP_MAX_HASHED_COMPONENTS)?
+    let removed: Vec<u32> = []
+    for _ in 0..nr {
+        let kind = comp_component_type(mut r)?
+        if !removed.contains(kind) { removed.push(kind) }
+    }
+    CompHashedItem { item, count, added, removed }
+}
+
+pub fn CompHashedItem.encode(h: CompHashedItem, mut w: Writer) fails { EncodeError } {
+    comp_write_item_id(mut w, h.item)?
+    w.var_int(h.count)
+    comp_write_count(mut w, h.added.len(), COMP_MAX_HASHED_COMPONENTS)?
+    for i in 0..h.added.len() {
+        for j in 0..i {
+            if h.added[j].kind == h.added[i].kind { fail .ValueOutOfRange }
+        }
+        comp_write_component_type(mut w, h.added[i].kind)?
+        w.i32(h.added[i].hash)
+    }
+    comp_write_count(mut w, h.removed.len(), COMP_MAX_HASHED_COMPONENTS)?
+    for i in 0..h.removed.len() {
+        for j in 0..i {
+            if h.removed[j] == h.removed[i] { fail .ValueOutOfRange }
+        }
+        comp_write_component_type(mut w, h.removed[i])?
+    }
+}
+
+/// `HashedStack.STREAM_CODEC`: a present flag, then the hashed item. `.None` is the empty stack.
+pub fn comp_hashed_stack(mut r: Reader) -> Option<CompHashedItem> fails { DecodeError } {
+    if r.present()? { .Some(CompHashedItem.decode(mut r)?) } else { .None }
+}
+
+pub fn comp_write_hashed_stack(mut w: Writer, s: Option<CompHashedItem>) fails { EncodeError } {
+    w.present(s.is_some())
+    if s is .Some(h) { h.encode(mut w)? }
+}

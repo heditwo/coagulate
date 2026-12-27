@@ -1,0 +1,100 @@
+namespace coagulate.tick
+
+test "the next tick is 50 ms later" {
+    assert next_deadline(1000, 1000, TICK_NS) == Schedule { deadline: 1000 + TICK_NS, skipped: 0 }
+    assert next_deadline(1000, 1000 + TICK_NS * 3, TICK_NS) == Schedule { deadline: 1000 + TICK_NS, skipped: 0 }
+}
+
+test "a loop more than 2 s late drops ticks" {
+    let late = TICK_NS + MAX_LAG_NS + TICK_NS * 2
+    let s = next_deadline(0, late, TICK_NS)
+    assert s.deadline == late
+    assert s.skipped == (MAX_LAG_NS + TICK_NS * 2) / TICK_NS
+}
+
+test "run answers queued commands in order and stops on stop" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null } {
+            let poll = std.sys.Poll.open()?
+            let waker = poll.waker(std.sys.Token { raw: 1 })?
+            let requests: std.sync.Channel<Request> = std.sync.Channel.new(8)
+            let replies: std.sync.Channel<Reply> = std.sync.Channel.new(8)
+            let _ = requests.try_send(.Command { conn: 4, request_id: 1, line: "seed" })
+            let _ = requests.try_send(.Command { conn: 4, request_id: 2, line: "stop" })
+            let _ = requests.try_send(.Command { conn: 4, request_id: 3, line: "list" })
+            let link = Link {
+                requests: requests.with_receiver { rx => rx.share() },
+                replies: replies.sink(),
+                waker: waker,
+                world: coagulate.game.World.new(coagulate.game.Settings { seed: 42, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings())),
+            }
+            let ticks = run(move link)
+            assert ticks == 0
+            let got = replies.into_vec()
+            assert got.len() == 4
+            assert got[0] is .Players { online: 0, max: 20 }
+            assert got[1] is .CommandOutput { conn: 4, request_id: 1, text: "Seed: [42]" }
+            assert got[2] is .CommandOutput { conn: 4, request_id: 2, text: "Stopping the server" }
+            assert got[3] is .Stopped { ticks: 0 }
+            assert requests.len() == 1
+            requests.release()
+            std.sys.Poll.close(mut poll)?
+        }
+    }
+}
+
+priv fn next_reply(ch: std.sync.Channel<Reply>) -> Option<Reply> {
+    let got = ch.recv_timeout(5000000000)
+    match move got {
+        .Ok(reply) => .Some(reply.clone()),
+        .Err(_) => .None,
+    }
+}
+
+test "run ticks at about 20 per second" {
+    provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Threads.Live, std.sys.SystemFs, std.sys.Stdio.Null } {
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(std.sys.Token { raw: 1 })?
+        let requests: std.sync.Channel<Request> = std.sync.Channel.new(8)
+        let replies: std.sync.Channel<Reply> = std.sync.Channel.new(8)
+        let link = Link {
+            requests: requests.with_receiver { rx => rx.share() },
+            replies: replies.sink(),
+            waker: waker,
+            world: coagulate.game.World.new(coagulate.game.Settings { seed: 1, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings())),
+        }
+        let started = std.sys.Clock.now()
+        let spawned = std.sys.Thread.spawn(move link, std.sys.Thread.Options {}, { move l => provide { blocks.Host.Quiet } { run(move l) } })
+        let thread = match move spawned {
+            .Ok(t) => t,
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = e
+                Link.release(move arg)
+                requests.release()
+                replies.release()
+                assert false
+                return
+            },
+        }
+        assert next_reply(replies) is .Some(.Players { online: 0, max: 20 })
+        // Ask for the game time until it reaches 10 ticks; each answer is an event, not a sleep.
+        let asked = loop (n: u64 = 0) {
+            let _ = requests.send(.Command { conn: 1, request_id: 1, line: "time query gametime" })
+            let .Some(reply) = next_reply(replies) else { break 0 }
+            if reply is .CommandOutput { conn: _, request_id: _, text } && text == "The game time is 10 tick(s)" {
+                break n + 1
+            }
+            continue(n + 1)
+        }
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1000000
+        let _ = requests.send(.Shutdown)
+        let ticks = std.sys.Thread.join(move thread)
+        assert asked >= 2
+        assert elapsed_ms >= 450 && elapsed_ms < 1500
+        assert ticks >= 10 && ticks <= 11
+        let rest = replies.into_vec()
+        assert rest.len() == 1
+        requests.release()
+        std.sys.Poll.close(mut poll)?
+    }
+}

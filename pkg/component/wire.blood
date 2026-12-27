@@ -1,0 +1,511 @@
+// The network form of codec-form values (vanilla's stream codecs).
+namespace component
+
+priv const MAX_DEPTH: u32 = 64
+
+pub fn full_id(name: str) -> str {
+    if name.contains(":") { name.clone() } else { "minecraft:${name}" }
+}
+
+pub fn registry_id(registry: str, name: str) -> Option<u32> {
+    vanilla.Registry.by_name(registry)?.entry_id(name)
+}
+
+pub fn registry_name(registry: str, id: u32) -> Option<str> {
+    vanilla.Registry.by_name(registry)?.entry_name(id)
+}
+
+priv fn write_int(mut w: Writer, wire: Wire, v: i64) {
+    match wire {
+        .VarInt => w.var_int(v.to_i32()),
+        .VarLong => w.var_long(v),
+        .I8 => w.i8(v.to_i8()),
+        .I16 => w.i16(v.to_i16()),
+        .I32 => w.i32(v.to_i32()),
+        .I64 => w.i64(v),
+        .F32 => w.f32(v.to_f32()),
+        .F64 => w.f64(v.to_f64()),
+    }
+}
+
+priv fn write_float(mut w: Writer, wire: Wire, v: f64) {
+    match wire {
+        .F32 => w.f32(v.to_f32()),
+        .F64 => w.f64(v),
+        _ => write_int(mut w, wire, v.to_i64()),
+    }
+}
+
+priv fn read_number(mut r: Reader, num: Num, wire: Wire) -> nbt.Tag fails { DecodeError } {
+    let f: f64 = 0.0
+    let i: i64 = 0
+    let is_float = wire == .F32 || wire == .F64
+    match wire {
+        .VarInt => i = r.var_int()?.to_i64(),
+        .VarLong => i = r.var_long()?,
+        .I8 => i = r.i8()?.to_i64(),
+        .I16 => i = r.i16()?.to_i64(),
+        .I32 => i = r.i32()?.to_i64(),
+        .I64 => i = r.i64()?,
+        .F32 => f = r.f32()?.to_f64(),
+        .F64 => f = r.f64()?,
+    }
+    if is_float { number_tag_f(num, f) } else { number_tag_i(num, i) }
+}
+
+pub fn number_tag_i(num: Num, v: i64) -> nbt.Tag {
+    match num {
+        .Byte => .Byte { value: v.to_i8() },
+        .Short => .Short { value: v.to_i16() },
+        .Int => .Int { value: v.to_i32() },
+        .Long => .Long { value: v },
+        .Float => .Float { value: v.to_f32() },
+        .Double => .Double { value: v.to_f64() },
+    }
+}
+
+pub fn number_tag_f(num: Num, v: f64) -> nbt.Tag {
+    match num {
+        .Float => .Float { value: v.to_f32() },
+        .Double => .Double { value: v },
+        _ => number_tag_i(num, v.to_i64()),
+    }
+}
+
+priv fn need_str(t: nbt.Tag) -> str fails { Invalid } {
+    let .Some(v) = t.as_str() else { fail invalid("expected a string") }
+    v.to_owned()
+}
+
+priv fn enc(e: EncodeError) -> Invalid { invalid("cannot encode: ${e}") }
+
+/// Writes the network form of `t`.
+pub fn Schemas.write(s: Schemas, n: u32, t: nbt.Tag, mut w: Writer) fails { Invalid } {
+    match s.node(n) {
+        .Unit => {},
+        .Bool => w.bool((t.as_i64() ?? fail invalid("expected a boolean")) != 0),
+        .Number { num, wire, .. } => {
+            if num == .Float || num == .Double {
+                write_float(mut w, wire, t.as_f64() ?? fail invalid("expected a number"))
+            } else {
+                write_int(mut w, wire, t.as_i64() ?? fail invalid("expected a number"))
+            }
+        },
+        .Str { max } => {
+            let v = need_str(t)?
+            w.string(v, max) catch { e => fail enc(e) }
+        },
+        .Id => {
+            let v = need_str(t)?
+            w.string(v, MAX_STRING_UNITS) catch { e => fail enc(e) }
+        },
+        .Ref { registry } => {
+            let name = need_str(t)?
+            let .Some(id) = registry_id(registry, name) else { fail invalid("unknown ${registry} entry ${name}") }
+            w.var_int(id.to_i32())
+        },
+        .Holder { registry, direct } => {
+            if t.as_str() is .Some(name) {
+                let .Some(id) = registry_id(registry, name) else { fail invalid("unknown ${registry} entry ${name}") }
+                w.var_int(id.to_i32() + 1)
+            } else {
+                w.var_int(0)
+                s.write(direct, t, mut w)?
+            }
+        },
+        .HolderSet { registry } => {
+            if t.as_list() is .Some(items) {
+                w.var_int(items.len().to_i32() + 1)
+                for x in items {
+                    let name = need_str(x)?
+                    let .Some(id) = registry_id(registry, name) else { fail invalid("unknown ${registry} entry ${name}") }
+                    w.var_int(id.to_i32())
+                }
+            } else {
+                let name = need_str(t)?
+                if name.starts_with("#") {
+                    w.var_int(0)
+                    w.string(name[1..].clone(), MAX_STRING_UNITS) catch { e => fail enc(e) }
+                } else {
+                    let .Some(id) = registry_id(registry, name) else { fail invalid("unknown ${registry} entry ${name}") }
+                    w.var_int(1 + 1)
+                    w.var_int(id.to_i32())
+                }
+            }
+        },
+        .Enum { names, ids, wire } => {
+            let name = need_str(t)?
+            for i in 0..names.len() {
+                if names[i] == name {
+                    write_int(mut w, wire, ids[i].to_i64())
+                    return
+                }
+            }
+            fail invalid("unknown value ${name}")
+        },
+        .List { elem, compact, .. } => {
+            if t.as_list() is .Some(items) {
+                w.var_int(items.len().to_i32())
+                for x in items { s.write(elem, x, mut w)? }
+            } else if compact {
+                w.var_int(1)
+                s.write(elem, t, mut w)?
+            } else {
+                match t {
+                    .IntArray { value } => {
+                        w.var_int(value.len().to_i32())
+                        for x in value { s.write(elem, .Int { value: x }, mut w)? }
+                    },
+                    _ => fail invalid("expected a list"),
+                }
+            }
+        },
+        .Record { fields } => {
+            let .Some(c) = t.as_compound() else { fail invalid("expected a compound") }
+            s.write_fields(fields, c, mut w)?
+        },
+        .Map { key, value, .. } => {
+            let .Some(c) = t.as_compound() else { fail invalid("expected a map") }
+            w.var_int(c.len().to_i32())
+            let entries = c.entries()
+            for i in java_key_order(c) {
+                s.write(key, nbt.Tag.string(entries[i].key), mut w)?
+                s.write(value, entries[i].value, mut w)?
+            }
+        },
+        .Either { left, right } => {
+            if s.matches(left, t) {
+                w.bool(true)
+                s.write(left, t, mut w)?
+            } else {
+                w.bool(false)
+                s.write(right, t, mut w)?
+            }
+        },
+        .Dispatch { key, registry, cases } => {
+            let .Some(c) = t.as_compound() else { fail invalid("expected a compound") }
+            let .Some(kind) = c.get_str(key) else { fail invalid("missing ${key}") }
+            if registry.is_empty() {
+                let .Some(i) = case_index(cases, kind) else { fail invalid("unknown type ${kind}") }
+                w.var_int(i.to_i32())
+            } else {
+                let .Some(id) = registry_id(registry, kind) else { fail invalid("unknown type ${kind}") }
+                w.var_int(id.to_i32())
+            }
+            let case = find_case(cases, kind)?
+            if s.node(case) is .Record { fields } {
+                s.write_fields(fields, c, mut w)?
+            } else {
+                let .Some(v) = c.get("value") else { fail invalid("missing value") }
+                s.write(case, v, mut w)?
+            }
+        },
+        .Special(k) => s.write_special(k, t, mut w)?,
+        .Alias(target) => s.write(target, t, mut w)?,
+        .Custom { name, nodes } => s.custom_write(name, nodes, t, mut w)?,
+        .Shorthand { record, .. } => s.write(record, t, mut w)?,
+    }
+}
+
+pub fn Schemas.write_fields(s: Schemas, fields: [Field], c: nbt.Compound, mut w: Writer) fails { Invalid } {
+    for f in fields {
+        match f.wire {
+            .Skip => {},
+            .Optional => {
+                if c.get(f.name) is .Some(v) {
+                    w.bool(true)
+                    s.write(f.node, v, mut w)?
+                } else {
+                    w.bool(false)
+                }
+            },
+            .Plain => {
+                if c.get(f.name) is .Some(v) {
+                    s.write(f.node, v, mut w)?
+                } else {
+                    match f.presence {
+                        .Default(d) => s.write(f.node, d, mut w)?,
+                        .Lenient(d) => s.write(f.node, d, mut w)?,
+                        .AlwaysPresent(d) => s.write(f.node, d, mut w)?,
+                        _ => fail invalid("missing ${f.name}"),
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn Schemas.write_special(s: Schemas, k: Special, t: nbt.Tag, mut w: Writer) fails { Invalid } {
+    match k {
+        // The text codec gives its keys in a fixed order, which decides the order inside a bucket.
+        .Text => {
+            let ordered = java_ordered(s.normalize_text(t)?)
+            w.nbt(ordered) catch { e => fail enc(e) }
+        },
+        .Compound | .AnyTag => w.nbt(java_ordered(t)) catch { e => fail enc(e) },
+        .Stack | .OptionalStack => {
+            let .Some(c) = t.as_compound() else { fail invalid("expected an item stack") }
+            if c.is_empty() {
+                if k == .Stack { fail invalid("empty item stack") }
+                w.var_int(0)
+                return
+            }
+            let st = Stack.from_codec(s, t)?
+            s.write_stack(st, mut w)?
+        },
+        .Patch => {
+            let .Some(c) = t.as_compound() else { fail invalid("expected components") }
+            let p = s.patch_from_codec(c)?
+            s.write_patch(p, mut w)?
+        },
+        .Uuid => {
+            let .IntArray { value } = t else { fail invalid("expected a UUID") }
+            if value.len() != 4 { fail invalid("expected a UUID") }
+            w.i64((value[0].to_u32().to_i64() << 32) | value[1].to_u32().to_i64())
+            w.i64((value[2].to_u32().to_i64() << 32) | value[3].to_u32().to_i64())
+        },
+        .BlockPos => {
+            let .IntArray { value } = t else { fail invalid("expected a block position") }
+            if value.len() != 3 { fail invalid("expected a block position") }
+            let x = value[0].to_i64() & 0x3FFFFFF
+            let y = value[1].to_i64() & 0xFFF
+            let z = value[2].to_i64() & 0x3FFFFFF
+            w.i64((x << 38) | (z << 12) | y)
+        },
+        .ComponentMap => {
+            let .Some(c) = t.as_compound() else { fail invalid("expected components") }
+            w.var_int(c.len().to_i32())
+            for e in c.entries() {
+                let .Some(def) = s.component_by_name(e.key) else { fail invalid("unknown component ${e.key}") }
+                w.var_int(def.id.to_i32())
+                if def.nbt_wire {
+                    w.nbt(java_ordered(e.value)) catch { x => fail enc(x) }
+                } else {
+                    s.write(def.node, e.value, mut w)?
+                }
+            }
+        },
+        .RgbColor => w.i32((t.as_i64() ?? fail invalid("expected a color")).to_i32()),
+        .SnbtCompound => {
+            let text = need_str(t)?
+            let c = nbt.parse_snbt_compound(text) catch { _ => fail invalid("bad SNBT ${text}") }
+            w.nbt(java_ordered(nbt.Tag.compound(c))) catch { x => fail enc(x) }
+        },
+        .ComponentPredicates => {
+            let .Some(c) = t.as_compound() else { fail invalid("expected component predicates") }
+            w.var_int(c.len().to_i32())
+            for e in c.entries() {
+                if registry_id(PREDICATE_TYPES, e.key) is .Some(id) {
+                    w.bool(true)
+                    w.var_int(id.to_i32())
+                } else {
+                    let .Some(id) = registry_id("minecraft:data_component_type", e.key) else { fail invalid("unknown predicate type ${e.key}") }
+                    w.bool(false)
+                    w.var_int(id.to_i32())
+                }
+                w.nbt(java_ordered(e.value)) catch { x => fail enc(x) }
+            }
+        },
+    }
+}
+
+pub const PREDICATE_TYPES: str = "minecraft:data_component_predicate_type"
+priv const MAX_EXACT_COMPONENTS: u64 = 65536
+priv const MAX_COMPONENT_PREDICATES: u64 = 64
+
+priv fn bad() -> DecodeError { .InvalidValue }
+
+/// Reads the network form and gives the codec form.
+pub fn Schemas.read(s: Schemas, n: u32, mut r: Reader, depth: u32) -> nbt.Tag fails { DecodeError } {
+    if depth > MAX_DEPTH { fail bad() }
+    match s.node(n) {
+        .Unit => nbt.Tag.compound(nbt.Compound.new()),
+        .Bool => nbt.Tag.bool(r.bool()?),
+        .Number { num, wire, min, max, .. } => {
+            let t = read_number(mut r, num, wire)?
+            let v = t.as_f64() ?? 0.0
+            if v < min || v > max { fail bad() }
+            t
+        },
+        .Str { max } => nbt.Tag.string(r.string(max)?),
+        .Id => nbt.Tag.string(r.identifier()?),
+        .Ref { registry } => {
+            let id = r.var_u32()?
+            let .Some(name) = registry_name(registry, id) else { fail bad() }
+            nbt.Tag.string(name)
+        },
+        .Holder { registry, direct } => {
+            let id = r.var_u32()?
+            if id == 0 {
+                s.read(direct, mut r, depth + 1)?
+            } else {
+                let .Some(name) = registry_name(registry, id - 1) else { fail bad() }
+                nbt.Tag.string(name)
+            }
+        },
+        .HolderSet { registry } => {
+            let n_plus = r.var_u32()?
+            if n_plus == 0 {
+                let id = r.identifier()?
+                nbt.Tag.string("#${id}")
+            } else {
+                let count = n_plus.to_u64() - 1
+                if count > r.remaining() { fail .LengthOutOfRange }
+                let items: Vec<nbt.Tag> = []
+                for _ in 0..count {
+                    let .Some(name) = registry_name(registry, r.var_u32()?) else { fail bad() }
+                    items.push(nbt.Tag.string(name))
+                }
+                if items.len() == 1 { items[0].clone() } else { nbt.Tag.list(items) }
+            }
+        },
+        .Enum { names, ids, wire } => {
+            let v = (read_number(mut r, .Long, wire)?).as_i64() ?? 0
+            for i in 0..ids.len() {
+                if ids[i].to_i64() == v { return nbt.Tag.string(names[i]) }
+            }
+            // ByIdMap with OutOfBoundsStrategy.ZERO: an unknown id reads as the first value.
+            if names.is_empty() { fail .InvalidEnum }
+            nbt.Tag.string(names[0])
+        },
+        .List { elem, min, max, compact } => {
+            let count = r.array_len(max)?
+            if count < min { fail bad() }
+            let items: Vec<nbt.Tag> = []
+            for _ in 0..count { items.push(s.read(elem, mut r, depth + 1)?) }
+            if compact && items.len() == 1 { items[0].clone() } else { list_tag(items) }
+        },
+        .Record { fields } => nbt.Tag.compound(s.read_fields(fields, mut r, depth)?),
+        .Map { key, value, max } => {
+            let count = r.array_len(max)?
+            let c = nbt.Compound.new()
+            for _ in 0..count {
+                let k = s.read(key, mut r, depth + 1)?
+                let .Some(ks) = k.as_str() else { fail bad() }
+                let v = s.read(value, mut r, depth + 1)?
+                c.put(ks.to_owned(), v)
+            }
+            nbt.Tag.compound(c)
+        },
+        .Either { left, right } => {
+            if r.bool()? { s.read(left, mut r, depth + 1)? } else { s.read(right, mut r, depth + 1)? }
+        },
+        .Dispatch { key, registry, cases } => {
+            let id = r.var_u32()?
+            let kind = if registry.is_empty() {
+                if cases.is_empty() { fail bad() }
+                // ByIdMap with OutOfBoundsStrategy.ZERO: an unknown id is the first entry.
+                let i = if id.to_u64() < cases.len() { id.to_u64() } else { 0 }
+                cases[i].name.clone()
+            } else {
+                let .Some(name) = registry_name(registry, id) else { fail bad() }
+                name
+            }
+            let case = find_case(cases, kind) catch { _ => fail bad() }
+            let c = nbt.Compound.new()
+            c.put_string(key.clone(), kind)
+            if s.node(case) is .Record { fields } {
+                let inner = s.read_fields(fields, mut r, depth)?
+                for e in move inner.into_entries() { c.put(e.key, e.value) }
+            } else {
+                c.put("value", s.read(case, mut r, depth + 1)?)
+            }
+            nbt.Tag.compound(c)
+        },
+        .Special(k) => s.read_special(k, mut r, depth)?,
+        .Alias(target) => s.read(target, mut r, depth)?,
+        .Custom { name, nodes } => s.custom_read(name, nodes, mut r, depth)?,
+        .Shorthand { record, .. } => s.read(record, mut r, depth)?,
+    }
+}
+
+/// A list tag; vanilla's NbtOps keeps lists of numbers as lists.
+pub fn list_tag(move items: Vec<nbt.Tag>) -> nbt.Tag { nbt.Tag.list(items) }
+
+pub fn Schemas.read_fields(s: Schemas, fields: [Field], mut r: Reader, depth: u32) -> nbt.Compound fails { DecodeError } {
+    let c = nbt.Compound.new()
+    for f in fields {
+        match f.wire {
+            .Skip => {},
+            .Optional => if r.bool()? { c.put(f.name, s.read(f.node, mut r, depth + 1)?) },
+            .Plain => {
+                let v = s.read(f.node, mut r, depth + 1)?
+                let keep = if f.presence.omitted() is .Some(d) { !d.equivalent(v) } else { true }
+                if keep { c.put(f.name, v) }
+            },
+        }
+    }
+    c
+}
+
+priv fn Schemas.read_special(s: Schemas, k: Special, mut r: Reader, depth: u32) -> nbt.Tag fails { DecodeError } {
+    match k {
+        .Text => {
+            let t = r.nbt(nbt.Options.network())?
+            s.normalize_text(t) catch { _ => fail .InvalidNbt }
+        },
+        .Compound => {
+            let t = r.nbt(nbt.Options.network())?
+            if t.kind() != .Compound { fail .InvalidNbt }
+            t
+        },
+        .AnyTag => r.nbt(nbt.Options.network())?,
+        .Stack | .OptionalStack => {
+            let st = s.read_stack(mut r, depth + 1)?
+            if st.is_empty() && k == .Stack { fail bad() }
+            st.to_codec(s)
+        },
+        .Patch => {
+            let p = s.read_patch(mut r, depth + 1)?
+            nbt.Tag.compound(s.patch_to_codec(p))
+        },
+        .Uuid => {
+            let hi = r.i64()?
+            let lo = r.i64()?
+            .IntArray { value: [(hi >> 32).to_i32(), hi.to_i32(), (lo >> 32).to_i32(), lo.to_i32()] }
+        },
+        .BlockPos => {
+            let v = r.i64()?
+            let x = (v >> 38).to_i32()
+            let y = ((v << 52) >> 52).to_i32()
+            let z = ((v << 26) >> 38).to_i32()
+            .IntArray { value: [x, y, z] }
+        },
+        .ComponentMap => {
+            let count = r.array_len(MAX_EXACT_COMPONENTS)?
+            let c = nbt.Compound.new()
+            for _ in 0..count {
+                let kind = r.var_u32()?
+                let .Some(def) = s.component(kind) else { fail bad() }
+                if def.node == NONE { fail bad() }
+                let v = if def.nbt_wire {
+                    let raw = r.nbt(nbt.Options.network())?
+                    s.normalize(def.node, raw) catch { _ => fail .InvalidNbt }
+                } else {
+                    s.read(def.node, mut r, depth + 1)?
+                }
+                if def.persistent { c.put(def.name, v) }
+            }
+            nbt.Tag.compound(c)
+        },
+        .RgbColor => .Int { value: r.i32()? },
+        .SnbtCompound => {
+            let t = r.nbt(nbt.Options.network())?
+            let .Some(c) = t.as_compound() else { fail .InvalidNbt }
+            nbt.Tag.string(nbt.compound_to_snbt(sorted_compound(c)))
+        },
+        .ComponentPredicates => {
+            let count = r.array_len(MAX_COMPONENT_PREDICATES)?
+            let c = nbt.Compound.new()
+            for _ in 0..count {
+                let concrete = r.bool()?
+                let id = r.var_u32()?
+                let registry = if concrete { PREDICATE_TYPES } else { "minecraft:data_component_type" }
+                let .Some(name) = registry_name(registry, id) else { fail bad() }
+                let v = r.nbt(nbt.Options.network())?
+                c.put(name, if concrete { v } else { nbt.Tag.compound(nbt.Compound.new()) })
+            }
+            nbt.Tag.compound(c)
+        },
+    }
+}

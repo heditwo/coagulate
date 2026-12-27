@@ -1,0 +1,509 @@
+// Vanilla's context number providers (ContextIntProvider, ContextFloatProvider), ResolvableInt and
+// ResolvableFloat, LevelBasedValue and IntProvider. A provider is an inline number, an object with
+// a "type", or the id of a context_int_provider / context_float_provider registry entry.
+// `.None` from the "unsafe" functions is vanilla's ArithmeticException.
+namespace loot
+
+priv const MAX_DEPTH: u32 = 64
+
+/// The type of a typed object without the `minecraft:` namespace.
+pub fn type_of(c: nbt.Compound) -> str {
+    let .Some(t) = c.get_str("type") else { return "" }
+    strip_ns(t.to_owned())
+}
+
+pub fn strip_ns(t: str) -> str {
+    if t.starts_with("minecraft:") { let rest: str = t[10..].clone()
+        "$rest" } else { "$t" }
+}
+
+pub fn with_ns(t: str) -> str {
+    if t.contains(":") { "$t" } else { "minecraft:$t" }
+}
+
+/// Parses one data pack file of a kind (`predicate`, `loot_table`, ...) into codec-form NBT.
+pub fn data_tag(kind: str, id: str) -> Option<nbt.Tag> {
+    let text = vanilla.data.get(kind, id)?
+    (try component.parse_json_tag(text)).ok()
+}
+
+/// Java's (int) cast of a double: NaN is 0, values out of range saturate.
+pub fn java_d2i(v: f64) -> i32 {
+    if std.f64.is_nan(v) { return 0 }
+    if v >= 2147483647.0 { return 2147483647 }
+    if v <= -2147483648.0 { return -2147483648 }
+    v.to_i32()
+}
+
+/// Java's (long) cast of a double.
+pub fn java_d2l(v: f64) -> i64 {
+    if std.f64.is_nan(v) { return 0 }
+    if v >= 9223372036854775807.0 { return std.i64.MAX }
+    if v <= -9223372036854775808.0 { return std.i64.MIN }
+    v.to_i64()
+}
+
+/// Mth.floor of a double.
+pub fn mth_floor(v: f64) -> i32 { java_d2i(v.floor()) }
+
+/// Math.round(float).
+pub fn java_round(v: f32) -> i32 { java_d2i((v.to_f64() + 0.5).floor()) }
+
+priv fn sin_table(index: i64) -> f32 {
+    let i = index & 65535
+    if i == 0 || i == 32768 { return 0.0 }
+    if i == 16384 { return 1.0 }
+    if i == 49152 { return -1.0 }
+    std.f64.sin(i.to_f64() / 10430.378350470453).to_f32()
+}
+
+/// Mth.sin with vanilla's lookup table.
+pub fn mth_sin(v: f64) -> f32 {
+    if v >= 0.0 { sin_table(java_d2l(v * 10430.378350470453 + 0.5)) } else { -sin_table(java_d2l(-v * 10430.378350470453 + 0.5)) }
+}
+
+pub fn mth_cos(v: f64) -> f32 {
+    if v >= 0.0 { sin_table(java_d2l(v * 10430.378350470453 + 16384.0 + 0.5)) } else { sin_table(java_d2l(-v * 10430.378350470453 + 16384.0 + 0.5)) }
+}
+
+priv fn fits_int(v: i64) -> Option<i32> {
+    if v < -2147483648 || v > 2147483647 { return .None }
+    .Some(v.to_i32())
+}
+
+priv fn java_fmod(a: f32, b: f32) -> f32 {
+    if b == 0.0 || !std.f32.is_finite(a) || std.f32.is_nan(b) { return std.f32.NAN }
+    if std.f32.is_infinite(b) { return a }
+    let x = a.to_f64()
+    let y = b.to_f64()
+    let q = x / y
+    let t = if q > 0.0 { q.floor() } else { q.ceil() }
+    (x - t * y).to_f32()
+}
+
+/// The inputs of an aggregate provider: a list, or one value.
+priv fn inputs_of(c: nbt.Compound) -> Vec<nbt.Tag> {
+    let .Some(t) = c.get("inputs") else { return [] }
+    if t.as_list() is .Some(items) { return items.to_owned() }
+    [t.to_owned()]
+}
+
+priv fn resolve_provider(sch: component.Schemas, kind: str, id: str, mut ctx: Context) -> Option<nbt.Tag> {
+    if ctx.depth >= MAX_DEPTH { return .None }
+    data_tag(kind, id)
+}
+
+/// ContextIntProvider.getIntUnsafe.
+pub fn int_unsafe(sch: component.Schemas, v: nbt.Tag, mut ctx: Context) -> Option<i32> {
+    if v.as_str() is .Some(id) {
+        let t = resolve_provider(sch, "context_int_provider", id.to_owned(), mut ctx)?
+        ctx.depth += 1
+        let r = int_unsafe(sch, t, mut ctx)
+        ctx.depth -= 1
+        return r
+    }
+    if v.as_compound() is .Some(c) { return typed_int(sch, c, mut ctx) }
+    if v.as_i64() is .Some(n) { return fits_int(n) }
+    if v.as_f64() is .Some(f) { return .Some(java_d2i(f)) }
+    .None
+}
+
+/// ContextIntProvider.getInt: 0 for an arithmetic failure.
+pub fn int_value(sch: component.Schemas, v: nbt.Tag, mut ctx: Context) -> i32 { int_unsafe(sch, v, mut ctx) ?? 0 }
+
+priv fn int_field(sch: component.Schemas, c: nbt.Compound, key: str, mut ctx: Context) -> Option<i32> {
+    let .Some(t) = c.get(key) else { return .Some(0) }
+    int_unsafe(sch, t, mut ctx)
+}
+
+@overflow(wrap)
+priv fn typed_int(sch: component.Schemas, c: nbt.Compound, mut ctx: Context) -> Option<i32> {
+    let kind = type_of(c)
+    if kind == "constant" { return fits_int(c.get_i64("value") ?? 0) }
+    if kind == "uniform" {
+        let min = int_field(sch, c, "min", mut ctx)?
+        let max = int_field(sch, c, "max", mut ctx)?
+        return .Some(ctx.random.between(min, max))
+    }
+    if kind == "binomial" {
+        let n = int_field(sch, c, "n", mut ctx)?
+        let .Some(pt) = c.get("p") else { return .None }
+        let p = float_or_throw(sch, pt, mut ctx)?
+        let result: i32 = 0
+        for _ in 0..std.num.max(n, 0).to_u64() {
+            if ctx.random.next_float() < p { result += 1 }
+        }
+        return .Some(result)
+    }
+    if kind == "abs" {
+        let x = int_field(sch, c, "input", mut ctx)?
+        if x == -2147483648 { return .None }
+        return .Some(if x < 0 { -x } else { x })
+    }
+    if kind == "negate" {
+        let x = int_field(sch, c, "input", mut ctx)?
+        if x == -2147483648 { return .None }
+        return .Some(-x)
+    }
+    if kind == "from_float" {
+        let .Some(t) = c.get("input") else { return .None }
+        let f = float_unsafe(sch, t, mut ctx)?
+        if !std.f32.is_finite(f) { return .None }
+        return fits_int(java_d2l(f.to_f64()))
+    }
+    if kind == "avg" || kind == "add" || kind == "mul" || kind == "max" || kind == "min" {
+        let acc: i64 = if kind == "mul" { 1 } else if kind == "max" { -2147483648 } else if kind == "min" { 2147483647 } else { 0 }
+        let count: i64 = 0
+        for t in inputs_of(c) {
+            let x = int_unsafe(sch, t, mut ctx)?.to_i64()
+            if kind == "mul" { acc = acc * x }
+            else if kind == "max" { acc = std.num.max(acc, x) }
+            else if kind == "min" { acc = std.num.min(acc, x) }
+            else { acc = acc + x }
+            count += 1
+        }
+        if kind == "avg" {
+            if count == 0 { return .None }
+            return fits_int(acc / count)
+        }
+        return fits_int(acc)
+    }
+    if kind == "sub" || kind == "div" || kind == "mod" || kind == "floor_div" || kind == "floor_mod" {
+        let l = int_field(sch, c, "left", mut ctx)?.to_i64()
+        let r = int_field(sch, c, "right", mut ctx)?.to_i64()
+        if kind == "sub" { return fits_int(l - r) }
+        if r == 0 { return .None }
+        if kind == "div" { return fits_int(l / r) }
+        if kind == "mod" { return .Some((l % r).to_i32()) }
+        let q = l / r
+        let floor_q = if (l % r != 0) && ((l < 0) != (r < 0)) { q - 1 } else { q }
+        if kind == "floor_div" { return fits_int(floor_q) }
+        return .Some((l - floor_q * r).to_i32())
+    }
+    if kind == "pow" {
+        let base = int_field(sch, c, "base", mut ctx)?.to_i64()
+        let exponent = int_field(sch, c, "exponent", mut ctx)?
+        if base == 0 && exponent == 0 { return .None }
+        if exponent < 0 { return .None }
+        let acc: i64 = 1
+        for _ in 0..exponent.to_u64() {
+            acc = acc * base
+            if acc < -2147483648 || acc > 2147483647 { return .None }
+        }
+        return .Some(acc.to_i32())
+    }
+    if kind == "conditional" {
+        let .Some(cond) = c.get("condition") else { return .None }
+        let key = if condition(sch, cond, mut ctx) { "on_true" } else { "on_false" }
+        return int_field(sch, c, key, mut ctx)
+    }
+    if kind == "number_dispatcher" {
+        if c.get_list("cases") is .Some(cases) {
+            for case in cases {
+                let .Some(cc) = case.as_compound() else { continue }
+                let .Some(cond) = cc.get("condition") else { continue }
+                if condition(sch, cond, mut ctx) { return int_field(sch, cc, "value", mut ctx) }
+            }
+        }
+        return int_field(sch, c, "default", mut ctx)
+    }
+    if kind == "weighted_list" {
+        let .Some(v) = pick_weighted(sch, c, mut ctx) else { return .None }
+        return int_unsafe(sch, v, mut ctx)
+    }
+    if kind == "score" {
+        if score_of(sch, c, ctx) is .Some(s) { return .Some(s) }
+        return int_field(sch, c, "fallback", mut ctx)
+    }
+    if kind == "storage" {
+        if storage_number(c, ctx) is .Some(n) { return .Some(java_d2i(n)) }
+        return int_field(sch, c, "fallback", mut ctx)
+    }
+    .None
+}
+
+/// WeightedList.getRandomOrThrow over a `distribution` of {data, weight}.
+priv fn pick_weighted(sch: component.Schemas, c: nbt.Compound, mut ctx: Context) -> Option<nbt.Tag> {
+    let .Some(list) = c.get_list("distribution") else { return .None }
+    let total: i64 = 0
+    for e in list {
+        if e.as_compound() is .Some(ec) { total += std.num.max(ec.get_i64("weight") ?? 0, 0) }
+    }
+    if total <= 0 || total > 2147483647 { return .None }
+    let pick = ctx.random.next_int(total.to_i32()).to_i64()
+    for e in list {
+        let .Some(ec) = e.as_compound() else { continue }
+        pick -= std.num.max(ec.get_i64("weight") ?? 0, 0)
+        if pick < 0 { return .Some(ec.get("data")?.to_owned()) }
+    }
+    .None
+}
+
+/// ScoreboardValue: the score of the target (a fixed name or a context entity).
+priv fn score_of(sch: component.Schemas, c: nbt.Compound, ctx: Context) -> Option<i32> {
+    let objective = c.get_str("score")?
+    let .Some(target) = c.get("target") else { return .None }
+    let holder: str = if target.as_str() is .Some(t) {
+        ctx.entity(t.to_owned())?.score_holder.clone()
+    } else {
+        let tc = target.as_compound()?
+        let tk = type_of(tc)
+        if tk == "fixed" { tc.get_str("name")?.to_owned() } else { ctx.entity(tc.get_str("target")?.to_owned())?.score_holder.clone() }
+    }
+    for s in ctx.scores {
+        if s.holder == holder && s.objective == objective { return .Some(s.value) }
+    }
+    .None
+}
+
+/// StoredNumberAccess: one numeric tag at a path of a command storage.
+priv fn storage_number(c: nbt.Compound, ctx: Context) -> Option<f64> {
+    let id = with_ns(c.get_str("storage")?)
+    let path = c.get_str("path")?
+    for s in ctx.storage {
+        if s.id == id {
+            let found = nbt_path_get(nbt.Tag.compound(s.data.clone()), path)?
+            if found.as_i64() is .Some(n) { return .Some(n.to_f64()) }
+            return found.as_f64()
+        }
+    }
+    .None
+}
+
+/// A simple NBT path: names separated by dots, with `[index]` on lists.
+pub fn nbt_path_get(root: nbt.Tag, path: str) -> Option<nbt.Tag> {
+    let cur: nbt.Tag = root.clone()
+    for part in path.split(".") {
+        if part.is_empty() { continue }
+        let name: str = part.clone()
+        let index: Option<i64> = .None
+        if part.ends_with("]") && part.contains("[") {
+            let at = part.find("[") ?? 0
+            name = part[0..at].clone()
+            index = .Some((try std.num.parse_i64(part[at + 1..part.len() - 1].clone())).ok()?)
+        }
+        if !name.is_empty() {
+            let next: nbt.Tag = cur.as_compound()?.get(name)?.to_owned()
+            cur = next
+        }
+        if index is .Some(i) {
+            let list = cur.as_list()?
+            let n = list.len().to_i64()
+            let at = if i < 0 { n + i } else { i }
+            if at < 0 || at >= n { return .None }
+            let next: nbt.Tag = list[at.to_u64()].clone()
+            cur = next
+        }
+    }
+    .Some(cur)
+}
+
+/// ContextFloatProvider.getFloatUnsafe (non-finite values pass).
+pub fn float_unsafe(sch: component.Schemas, v: nbt.Tag, mut ctx: Context) -> Option<f32> {
+    if v.as_str() is .Some(id) {
+        let t = resolve_provider(sch, "context_float_provider", id.to_owned(), mut ctx)?
+        ctx.depth += 1
+        let r = float_unsafe(sch, t, mut ctx)
+        ctx.depth -= 1
+        return r
+    }
+    if v.as_compound() is .Some(c) { return typed_float(sch, c, mut ctx) }
+    if v.as_f64() is .Some(f) { return .Some(f.to_f32()) }
+    .None
+}
+
+/// ContextFloatProvider.getFloat: 0 for a failure or a value that is not finite.
+pub fn float_value(sch: component.Schemas, v: nbt.Tag, mut ctx: Context) -> f32 {
+    let .Some(f) = float_unsafe(sch, v, mut ctx) else { return 0.0 }
+    if std.f32.is_finite(f) { f } else { 0.0 }
+}
+
+pub fn float_or_throw(sch: component.Schemas, v: nbt.Tag, mut ctx: Context) -> Option<f32> {
+    let f = float_unsafe(sch, v, mut ctx)?
+    if std.f32.is_finite(f) { .Some(f) } else { .None }
+}
+
+priv fn float_field(sch: component.Schemas, c: nbt.Compound, key: str, mut ctx: Context) -> Option<f32> {
+    let .Some(t) = c.get(key) else { return .Some(0.0) }
+    float_unsafe(sch, t, mut ctx)
+}
+
+priv fn typed_float(sch: component.Schemas, c: nbt.Compound, mut ctx: Context) -> Option<f32> {
+    let kind = type_of(c)
+    if kind == "constant" { return .Some((if c.get("value") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }).to_f32()) }
+    if kind == "uniform" {
+        let min = float_field(sch, c, "min", mut ctx)?
+        let max = float_field(sch, c, "max", mut ctx)?
+        return .Some(ctx.random.between_float(min, max))
+    }
+    if kind == "abs" { return .Some(std.f32.copysign(float_field(sch, c, "input", mut ctx)?, 1.0)) }
+    if kind == "negate" { return .Some(-float_field(sch, c, "input", mut ctx)?) }
+    if kind == "ceil" {
+        let x = float_field(sch, c, "input", mut ctx)?
+        let i = java_d2i(x.to_f64())
+        return .Some((if x > i.to_f32() { i + 1 } else { i }).to_f32())
+    }
+    if kind == "floor" { return .Some(float_field(sch, c, "input", mut ctx)?.to_f64().floor().to_f32()) }
+    if kind == "truncate" {
+        let x = float_field(sch, c, "input", mut ctx)?.to_f64()
+        return .Some((if x > 0.0 { x.floor() } else { x.ceil() }).to_f32())
+    }
+    if kind == "round" { return .Some(java_round(float_field(sch, c, "input", mut ctx)?).to_f32()) }
+    if kind == "sin" { return .Some(mth_sin(float_field(sch, c, "input", mut ctx)?.to_f64())) }
+    if kind == "cos" { return .Some(mth_cos(float_field(sch, c, "input", mut ctx)?.to_f64())) }
+    if kind == "sqrt" { return .Some(float_field(sch, c, "input", mut ctx)?.to_f64().sqrt().to_f32()) }
+    if kind == "from_int" {
+        let .Some(t) = c.get("input") else { return .None }
+        return .Some(int_unsafe(sch, t, mut ctx)?.to_f32())
+    }
+    if kind == "enchantment_level" {
+        let .Some(amount) = c.get("amount") else { return .None }
+        return .Some(level_value(amount, ctx.enchantment_level ?? 0))
+    }
+    if kind == "avg" || kind == "add" || kind == "mul" || kind == "max" || kind == "min" || kind == "length" {
+        let acc: f32 = if kind == "mul" { 1.0 } else if kind == "max" { -std.f32.MAX } else if kind == "min" { std.f32.MAX } else { 0.0 }
+        let count: i32 = 0
+        for t in inputs_of(c) {
+            let x = float_unsafe(sch, t, mut ctx)?
+            if kind == "mul" { acc = acc * x }
+            else if kind == "max" { acc = java_fmax(acc, x) }
+            else if kind == "min" { acc = java_fmin(acc, x) }
+            else if kind == "length" { acc = acc + x * x }
+            else { acc = acc + x }
+            count += 1
+        }
+        if kind == "avg" { return .Some(acc / count.to_f32()) }
+        if kind == "length" { return .Some(acc.to_f64().sqrt().to_f32()) }
+        return .Some(acc)
+    }
+    if kind == "sub" || kind == "div" || kind == "mod" {
+        if kind == "mod" {
+            let r = float_field(sch, c, "right", mut ctx)?
+            if r == 0.0 { return .Some(std.f32.NAN) }
+            return .Some(java_fmod(float_field(sch, c, "left", mut ctx)?, r))
+        }
+        let l = float_field(sch, c, "left", mut ctx)?
+        let r = float_field(sch, c, "right", mut ctx)?
+        return .Some(if kind == "sub" { l - r } else { l / r })
+    }
+    if kind == "pow" {
+        let base = float_field(sch, c, "base", mut ctx)?
+        let exponent = float_field(sch, c, "exponent", mut ctx)?
+        if base == 0.0 && exponent == 0.0 { return .Some(std.f32.NAN) }
+        return .Some(std.f64.pow(base.to_f64(), exponent.to_f64()).to_f32())
+    }
+    if kind == "conditional" {
+        let .Some(cond) = c.get("condition") else { return .None }
+        let key = if condition(sch, cond, mut ctx) { "on_true" } else { "on_false" }
+        return float_field(sch, c, key, mut ctx)
+    }
+    if kind == "number_dispatcher" {
+        if c.get_list("cases") is .Some(cases) {
+            for case in cases {
+                let .Some(cc) = case.as_compound() else { continue }
+                let .Some(cond) = cc.get("condition") else { continue }
+                if condition(sch, cond, mut ctx) { return float_field(sch, cc, "value", mut ctx) }
+            }
+        }
+        return float_field(sch, c, "default", mut ctx)
+    }
+    if kind == "weighted_list" {
+        let .Some(v) = pick_weighted(sch, c, mut ctx) else { return .None }
+        return float_unsafe(sch, v, mut ctx)
+    }
+    if kind == "storage" {
+        if storage_number(c, ctx) is .Some(n) { return .Some(n.to_f32()) }
+        return float_field(sch, c, "fallback", mut ctx)
+    }
+    .None
+}
+
+/// Math.max for floats: NaN wins.
+priv fn java_fmax(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) { return std.f32.NAN }
+    if a >= b { a } else { b }
+}
+
+priv fn java_fmin(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) { return std.f32.NAN }
+    if a <= b { a } else { b }
+}
+
+/// ResolvableInt.get: a constant, or the registry provider (its getInt), else the default.
+pub fn context_int(sch: component.Schemas, provider: nbt.Tag, default: i32, mut ctx: Context) -> i32 {
+    if provider.as_str() is .Some(id) {
+        let .Some(t) = data_tag("context_int_provider", id.to_owned()) else { return default }
+        return int_value(sch, t, mut ctx)
+    }
+    if provider.as_i64() is .Some(n) { return fits_int(n) ?? default }
+    default
+}
+
+/// ResolvableFloat.get.
+pub fn context_float(sch: component.Schemas, provider: nbt.Tag, default: f32, mut ctx: Context) -> f32 {
+    if provider.as_str() is .Some(id) {
+        let .Some(t) = data_tag("context_float_provider", id.to_owned()) else { return default }
+        return float_value(sch, t, mut ctx)
+    }
+    if provider.as_f64() is .Some(f) { return f.to_f32() }
+    default
+}
+
+/// LevelBasedValue.calculate.
+pub fn level_value(v: nbt.Tag, level: i32) -> f32 {
+    if v.as_f64() is .Some(f) { return f.to_f32() }
+    let .Some(c) = v.as_compound() else { return 0.0 }
+    let kind = type_of(c)
+    if kind == "constant" { return num_field(c, "value") }
+    if kind == "linear" { return num_field(c, "base") + num_field(c, "per_level_above_first") * (level - 1).to_f32() }
+    if kind == "levels_squared" { return (level * level).to_f32() + num_field(c, "added") }
+    if kind == "clamped" {
+        let x = if c.get("value") is .Some(t) { level_value(t, level) } else { 0.0 }
+        let lo = num_field(c, "min")
+        let hi = num_field(c, "max")
+        if x < lo { return lo }
+        if x > hi { return hi }
+        return x
+    }
+    if kind == "fraction" {
+        let d = if c.get("denominator") is .Some(t) { level_value(t, level) } else { 0.0 }
+        if d == 0.0 { return 0.0 }
+        return (if c.get("numerator") is .Some(t) { level_value(t, level) } else { 0.0 }) / d
+    }
+    if kind == "exponent" {
+        let b = if c.get("base") is .Some(t) { level_value(t, level) } else { 0.0 }
+        let p = if c.get("power") is .Some(t) { level_value(t, level) } else { 0.0 }
+        return std.f64.pow(b.to_f64(), p.to_f64()).to_f32()
+    }
+    if kind == "lookup" {
+        if c.get_list("values") is .Some(values) {
+            if level >= 1 && level.to_u64() <= values.len() {
+                return (values[(level - 1).to_u64()].as_f64() ?? 0.0).to_f32()
+            }
+        }
+        return if c.get("fallback") is .Some(t) { level_value(t, level) } else { 0.0 }
+    }
+    0.0
+}
+
+pub fn num_field(c: nbt.Compound, key: str) -> f32 {
+    (if c.get(key) is .Some(t) { t.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
+}
+
+/// IntProvider.sample (constant, uniform, biased_to_bottom, clamped, clamped_normal is not
+/// supported, weighted_list), as in block experience ranges.
+pub fn sample_int_provider(v: nbt.Tag, mut r: Random) -> i32 {
+    if v.as_i64() is .Some(n) { return fits_int(n) ?? 0 }
+    let .Some(c) = v.as_compound() else { return 0 }
+    let kind = type_of(c)
+    let min = (c.get_i64("min_inclusive") ?? 0).to_i32()
+    let max = (c.get_i64("max_inclusive") ?? 0).to_i32()
+    if kind == "constant" { return (c.get_i64("value") ?? 0).to_i32() }
+    if kind == "uniform" { return r.next_int(max - min + 1) + min }
+    if kind == "biased_to_bottom" { return min + r.next_int(r.next_int(max - min + 1) + 1) }
+    if kind == "clamped" {
+        let x = if c.get("source") is .Some(s) { sample_int_provider(s, mut r) } else { 0 }
+        return std.num.clamp(x, min, max)
+    }
+    0
+}

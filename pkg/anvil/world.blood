@@ -1,0 +1,300 @@
+/// A world folder (26.1 and later layout) with file IO through `std.sys.Fs`.
+///
+/// The package has no capabilities: the caller provides `std.sys.Fs`. Region files are read
+/// on first use and kept in memory; writes change the memory image, and [[World.flush]] writes
+/// the changed files.
+namespace anvil
+
+/// A region folder of a dimension.
+@derive(Copy, Eq, Show)
+pub enum Folder {
+    Region
+    Entities
+    Poi
+}
+
+pub fn Folder.name(f: Folder) -> str {
+    match f {
+        .Region => "region",
+        .Entities => "entities",
+        .Poi => "poi",
+    }
+}
+
+/// Why a world operation failed.
+@derive(Eq, Show)
+pub enum WorldError {
+    Io { error: std.sys.IoError }
+    BadRegion { path: str, fault: RegionFault }
+    Chunk { path: str, x: i32, z: i32, fault: ChunkFault }
+    Model { path: str, error: ModelError }
+    Level { path: str, error: LevelError }
+    Encode { error: nbt.EncodeError }
+    /// `World.open` found no `level.dat`.
+    NotAWorld { dir: str }
+}
+
+priv struct OpenRegion {
+    folder: Folder
+    rx: i32
+    rz: i32
+    image: Region
+    dirty: bool
+    // External chunk files to write or remove at the next flush: (chunk x, chunk z, bytes).
+    externals: Vec<(i32, i32, Option<Vec<u8>>)>
+}
+
+pub struct World {
+    pub dir: str
+    /// The dimension that chunk calls use, for example `minecraft:overworld`.
+    pub dimension: str
+    priv open: Vec<OpenRegion>
+}
+
+/// The folder of a dimension: `<dir>/dimensions/<namespace>/<path>`.
+pub fn dimension_dir(dir: str, dimension: str) -> str {
+    let id: str = if dimension.contains(":") { dimension.clone() } else { "minecraft:$dimension" }
+    let parts: Vec<str> = id.split(":")
+    "$dir/dimensions/${parts[0]}/${parts[1]}"
+}
+
+priv fn io(move e: std.sys.IoError) -> WorldError {
+    WorldError.Io { error: e }
+}
+
+/// Opens an existing world folder for the overworld.
+pub fn World.open(dir: str) -> World needs { std.sys.Fs } fails { WorldError } {
+    let present: bool = std.sys.Fs.exists("$dir/level.dat") catch { e => fail io(move e) }
+    if !present { fail .NotAWorld { dir: dir.clone() } }
+    World { dir: dir.clone(), dimension: "minecraft:overworld", open: [] }
+}
+
+/// Creates a world folder: `level.dat`, `data/minecraft/world_gen_settings.dat`,
+/// `session.lock` and the empty overworld region folders. Existing files are replaced.
+pub fn World.create(dir: str, level: LevelData, generation: WorldGenSettings) -> World needs { std.sys.Fs } fails { WorldError } {
+    let w: World = World { dir: dir.clone(), dimension: "minecraft:overworld", open: [] }
+    let dim: str = dimension_dir(dir, "minecraft:overworld")
+    try {
+        std.sys.Fs.make_dir_all("$dir/data/minecraft")?
+        for f in [Folder.Region, Folder.Entities, Folder.Poi] {
+            std.sys.Fs.make_dir_all("$dim/${f.name()}")?
+        }
+        std.sys.Fs.make_dir_all("$dim/data/minecraft")?
+        std.sys.Fs.write("$dir/session.lock", std.bytes.of_str("\u{2603}"))?
+    } catch {
+        e => fail io(move e)
+    }
+    w.write_level(level)?
+    w.write_saved("world_gen_settings", SavedData.new(generation.to_data()))?
+    w
+}
+
+/// The same world folder for another dimension, with its own region cache.
+pub fn World.with_dimension(w: World, dimension: str) -> World {
+    World { dir: w.dir.clone(), dimension: dimension.clone(), open: [] }
+}
+
+pub fn World.level_path(w: World) -> str { "${w.dir}/level.dat" }
+
+/// Reads `level.dat`.
+pub fn World.read_level(w: World) -> LevelData needs { std.sys.Fs } fails { WorldError } {
+    let path: str = w.level_path()
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch { e => fail io(move e) }
+    read_level_dat(bytes) catch { e => fail .Level { path, error: e } }
+}
+
+/// Writes `level.dat` as vanilla does: the new file goes to `level.dat_new`, the old file
+/// becomes `level.dat_old`, then `level.dat_new` becomes `level.dat`.
+pub fn World.write_level(w: World, level: LevelData) needs { std.sys.Fs } fails { WorldError } {
+    let path: str = w.level_path()
+    let bytes: Vec<u8> = write_level_dat(level) catch { e => fail .Encode { error: e } }
+    try {
+        std.sys.Fs.write("${path}_new", bytes)?
+        if std.sys.Fs.exists(path)? { std.sys.Fs.rename(path, "${path}_old")? }
+        std.sys.Fs.rename("${path}_new", path)?
+    } catch {
+        e => fail io(move e)
+    }
+}
+
+/// The path of a world-wide saved data file, for example `weather` gives
+/// `<dir>/data/minecraft/weather.dat`.
+pub fn World.saved_path(w: World, name: str) -> str { "${w.dir}/data/minecraft/$name.dat" }
+
+/// The path of a saved data file of the current dimension, for example `chunk_tickets`.
+pub fn World.dimension_saved_path(w: World, name: str) -> str {
+    "${dimension_dir(w.dir, w.dimension)}/data/minecraft/$name.dat"
+}
+
+priv fn read_saved_at(path: str) -> Option<SavedData> needs { std.sys.Fs } fails { WorldError } {
+    let present: bool = std.sys.Fs.exists(path) catch { e => fail io(move e) }
+    if !present { return .None }
+    let bytes: Vec<u8> = std.sys.Fs.read(path) catch { e => fail io(move e) }
+    .Some(read_saved_data(bytes) catch { e => fail .Level { path: path.clone(), error: e } })
+}
+
+priv fn write_saved_at(path: str, s: SavedData) needs { std.sys.Fs } fails { WorldError } {
+    let bytes: Vec<u8> = write_saved_data(s) catch { e => fail .Encode { error: e } }
+    let dir: str = std.path.parent(path) ?? "."
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        e => fail io(move e)
+    }
+}
+
+/// Reads `data/minecraft/<name>.dat`, or `.None` if it does not exist.
+pub fn World.read_saved(w: World, name: str) -> Option<SavedData> needs { std.sys.Fs } fails { WorldError } {
+    read_saved_at(w.saved_path(name))?
+}
+
+pub fn World.write_saved(w: World, name: str, s: SavedData) needs { std.sys.Fs } fails { WorldError } {
+    write_saved_at(w.saved_path(name), s)?
+}
+
+/// Reads `<dimension>/data/minecraft/<name>.dat`, or `.None` if it does not exist.
+pub fn World.read_dimension_saved(w: World, name: str) -> Option<SavedData> needs { std.sys.Fs } fails { WorldError } {
+    read_saved_at(w.dimension_saved_path(name))?
+}
+
+pub fn World.write_dimension_saved(w: World, name: str, s: SavedData) needs { std.sys.Fs } fails { WorldError } {
+    write_saved_at(w.dimension_saved_path(name), s)?
+}
+
+/// The forced chunks of the current dimension (`chunk_tickets.dat`).
+pub fn World.forced_chunks(w: World) -> Vec<(i32, i32)> needs { std.sys.Fs } fails { WorldError } {
+    let .Some(s) = w.read_dimension_saved("chunk_tickets")? else { return [] }
+    forced_chunks(s.data)
+}
+
+/// Replaces the forced chunks of the current dimension. Other tickets stay.
+pub fn World.set_forced_chunks(w: World, chunks: [(i32, i32)]) needs { std.sys.Fs } fails { WorldError } {
+    let old: SavedData = w.read_dimension_saved("chunk_tickets")? ?? SavedData.new(nbt.Compound.new())
+    let data: nbt.Compound = with_forced_chunks(old.data, chunks)
+    w.write_dimension_saved("chunk_tickets", SavedData { data_version: DATA_VERSION, data, rest: old.rest.clone() })?
+}
+
+pub fn World.region_path(w: World, folder: Folder, rx: i32, rz: i32) -> str {
+    "${dimension_dir(w.dir, w.dimension)}/${folder.name()}/${region_file_name(rx, rz)}"
+}
+
+/// The position in the cache of a region, loading it from disk on first use. A missing file
+/// gives an empty region.
+priv fn World.slot(mut w: World, folder: Folder, rx: i32, rz: i32) -> u64 needs { std.sys.Fs } fails { WorldError } {
+    for i in 0..w.open.len() {
+        if w.open[i].folder == folder && w.open[i].rx == rx && w.open[i].rz == rz { return i }
+    }
+    let path: str = w.region_path(folder, rx, rz)
+    let present: bool = std.sys.Fs.exists(path) catch { e => fail io(move e) }
+    let loaded: Region = if present {
+        let bytes: Vec<u8> = std.sys.Fs.read(path) catch { e => fail io(move e) }
+        Region.parse(bytes) catch { f => fail .BadRegion { path, fault: f } }
+    } else {
+        Region.new()
+    }
+    w.open.push(OpenRegion { folder, rx, rz, image: loaded, dirty: false, externals: [] })
+    w.open.len() - 1
+}
+
+/// The NBT root of a chunk in `folder`, or `.None`. An external chunk is read from its
+/// `.mcc` file.
+pub fn World.read_root(mut w: World, folder: Folder, cx: i32, cz: i32) -> Option<nbt.Compound> needs { std.sys.Fs } fails { WorldError } {
+    let (rx, rz) = region_of(cx, cz)
+    let i: u64 = w.slot(folder, rx, rz)?
+    let path: str = w.region_path(folder, rx, rz)
+    let res = try w.open[i].image.read(chunk_index(cx, cz), ReadOptions {})
+    if res is .Err(f) {
+        if f is .External { compression } {
+            let dir: str = std.path.parent(path) ?? "."
+            let ext: str = "$dir/${external_file_name(cx, cz)}"
+            let bytes: Vec<u8> = std.sys.Fs.read(ext) catch { e => fail io(move e) }
+            return .Some(decode_external(bytes, compression, ReadOptions {}) catch { g => fail .Chunk { path: ext.clone(), x: cx, z: cz, fault: g } })
+        }
+        fail .Chunk { path: path.clone(), x: cx, z: cz, fault: f }
+    }
+    let found: Option<Option<nbt.Compound>> = res.ok()
+    found ?? .None
+}
+
+/// Stores the NBT root of a chunk in `folder` (zlib) in memory. [[World.flush]] writes it.
+pub fn World.write_root(mut w: World, folder: Folder, cx: i32, cz: i32, root: nbt.Compound, timestamp: u32) needs { std.sys.Fs } fails { WorldError } {
+    let (rx, rz) = region_of(cx, cz)
+    let i: u64 = w.slot(folder, rx, rz)?
+    let res = try w.open[i].image.write(chunk_index(cx, cz), root, .Zlib, timestamp)
+    let written: Write = match move res {
+        .Ok(x) => x,
+        .Err(f) => fail .Chunk { path: w.region_path(folder, rx, rz), x: cx, z: cz, fault: f },
+    }
+    w.open[i].dirty = true
+    if written.external is .Some(bytes) {
+        w.open[i].externals.push((cx, cz, .Some(bytes.clone())))
+    } else if written.remove_external {
+        w.open[i].externals.push((cx, cz, .None))
+    }
+}
+
+/// The chunk at (`cx`, `cz`) of the current dimension, or `.None`.
+pub fn World.read_chunk(mut w: World, cx: i32, cz: i32) -> Option<Chunk> needs { std.sys.Fs } fails { WorldError } {
+    let .Some(root) = w.read_root(.Region, cx, cz)? else { return .None }
+    .Some(Chunk.from_nbt(root) catch { e => fail .Model { path: w.region_path(.Region, cx >> 5, cz >> 5), error: e } })
+}
+
+/// Stores a chunk. Its `x` and `z` give the position.
+pub fn World.write_chunk(mut w: World, chunk: Chunk, timestamp: u32) needs { std.sys.Fs } fails { WorldError } {
+    w.write_root(.Region, chunk.x, chunk.z, chunk.to_nbt(), timestamp)?
+}
+
+/// The entities of a chunk, or `.None`.
+pub fn World.read_entities(mut w: World, cx: i32, cz: i32) -> Option<EntityChunk> needs { std.sys.Fs } fails { WorldError } {
+    let .Some(root) = w.read_root(.Entities, cx, cz)? else { return .None }
+    .Some(EntityChunk.from_nbt(root) catch { e => fail .Model { path: w.region_path(.Entities, cx >> 5, cz >> 5), error: e } })
+}
+
+pub fn World.write_entities(mut w: World, e: EntityChunk, timestamp: u32) needs { std.sys.Fs } fails { WorldError } {
+    w.write_root(.Entities, e.x, e.z, e.to_nbt(), timestamp)?
+}
+
+/// Removes a chunk from `folder`.
+pub fn World.remove_root(mut w: World, folder: Folder, cx: i32, cz: i32) needs { std.sys.Fs } fails { WorldError } {
+    let (rx, rz) = region_of(cx, cz)
+    let i: u64 = w.slot(folder, rx, rz)?
+    let res = try w.open[i].image.remove(chunk_index(cx, cz))
+    let written: Write = match move res {
+        .Ok(x) => x,
+        .Err(f) => fail .Chunk { path: w.region_path(folder, rx, rz), x: cx, z: cz, fault: f },
+    }
+    w.open[i].dirty = true
+    if written.remove_external { w.open[i].externals.push((cx, cz, .None)) }
+}
+
+/// Writes every changed region file (and external chunk files) to disk. Each region file is
+/// written whole and atomically (a temporary file, then a rename).
+pub fn World.flush(mut w: World) needs { std.sys.Fs } fails { WorldError } {
+    for i in 0..w.open.len() {
+        if !w.open[i].dirty { continue }
+        let path: str = w.region_path(w.open[i].folder, w.open[i].rx, w.open[i].rz)
+        let dir: str = std.path.parent(path) ?? "."
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            for e in w.open[i].externals {
+                let ext: str = "$dir/${external_file_name(e.0, e.1)}"
+                if e.2 is .Some(bytes) {
+                    std.sys.Fs.write_atomic(ext, bytes)?
+                } else if std.sys.Fs.exists(ext)? {
+                    std.sys.Fs.remove(ext)?
+                }
+            }
+            std.sys.Fs.write_atomic(path, w.open[i].image.bytes())?
+        } catch {
+            e => fail io(move e)
+        }
+        w.open[i].dirty = false
+        w.open[i].externals.clear()
+    }
+}
+
+/// Removes clean regions from the memory cache.
+pub fn World.release_clean(mut w: World) {
+    w.open.retain { o => o.dirty }
+}

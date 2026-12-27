@@ -1,0 +1,488 @@
+// Item stacks: an item, a count and a component patch against the item's default components.
+namespace component
+
+/// One entry of a component patch: a value that replaces the default, or a removal (`.None`).
+@derive(Eq, Show)
+pub struct PatchEntry {
+    pub kind: u32
+    pub value: Option<nbt.Tag>
+}
+
+/// An item stack. It is empty when the item is air or the count is 0 or less. The patch keeps
+/// vanilla's insertion order, which is the order on the wire.
+@derive(Eq, Show)
+pub struct Stack {
+    pub item: u32
+    pub count: i32
+    pub patch: Vec<PatchEntry> = []
+}
+
+/// What the schema table knows about one data component type.
+pub struct ComponentDef {
+    pub id: u32
+    pub name: str
+    pub node: u32 = NONE
+    /// Saved to disk and accepted in commands.
+    pub persistent: bool = true
+    /// Vanilla has no stream codec for it, so the network form is the NBT of the codec form.
+    pub nbt_wire: bool = false
+}
+
+pub fn Stack.empty() -> Stack { Stack { item: 0, count: 0 } }
+
+pub fn Stack.of(item: u32, count: i32) -> Stack { Stack { item, count } }
+
+pub fn Stack.is_empty(st: Stack) -> bool { st.item == 0 || st.count <= 0 }
+
+/// A copy with another count.
+pub fn Stack.with_count(st: Stack, count: i32) -> Stack {
+    Stack { item: st.item, count, patch: st.patch.clone() }
+}
+
+pub fn Schemas.component(s: Schemas, kind: u32) -> Option<view ComponentDef> {
+    s.components.get_view(kind.to_u64())
+}
+
+pub fn Schemas.component_by_name(s: Schemas, name: str) -> Option<view ComponentDef> {
+    let full = full_id(name)
+    let .Some(id) = registry_id("minecraft:data_component_type", full) else { return .None }
+    let .Some(def) = s.components.get_view(id.to_u64()) else { return .None }
+    if def.node == NONE { return .None }
+    .Some(def)
+}
+
+/// The default value of a component for an item.
+pub fn Schemas.default_of(s: Schemas, item: u32, kind: u32) -> Option<view nbt.Tag> {
+    let .Some(list) = s.defaults.get_view(item.to_u64()) else { return .None }
+    for i in 0..list.len() {
+        if list[i].0 == kind { return .Some(list[i].1) }
+    }
+    .None
+}
+
+/// The value of a component on a stack: the patch, else the item default.
+pub fn Schemas.get(s: Schemas, st: Stack, kind: u32) -> Option<view nbt.Tag> {
+    for e in st.patch {
+        if e.kind == kind {
+            return match e.value {
+                .Some(v) => .Some(v),
+                .None => .None,
+            }
+        }
+    }
+    s.default_of(st.item, kind)
+}
+
+pub fn Schemas.has(s: Schemas, st: Stack, kind: u32) -> bool { s.get(st, kind).is_some() }
+
+priv fn patch_index(st: Stack, kind: u32) -> Option<u64> {
+    for i in 0..st.patch.len() {
+        if st.patch[i].kind == kind { return .Some(i) }
+    }
+    .None
+}
+
+priv fn put_patch(mut st: Stack, kind: u32, move value: Option<nbt.Tag>) {
+    if patch_index(st, kind) is .Some(i) {
+        st.patch[i].value = value
+    } else {
+        st.patch.push(PatchEntry { kind, value })
+    }
+}
+
+priv fn drop_patch(mut st: Stack, kind: u32) {
+    if patch_index(st, kind) is .Some(i) {
+        let rest: Vec<PatchEntry> = []
+        for j in 0..st.patch.len() {
+            if j != i { rest.push(st.patch[j].clone()) }
+        }
+        st.patch = rest
+    }
+}
+
+/// Sets a component. A value equal to the item default leaves no patch entry, as vanilla's
+/// PatchedDataComponentMap does.
+pub fn Schemas.set(s: Schemas, mut st: Stack, kind: u32, move value: nbt.Tag) {
+    let is_default = if s.default_of(st.item, kind) is .Some(d) { d.equivalent(value) } else { false }
+    if is_default { drop_patch(mut st, kind) } else { put_patch(mut st, kind, .Some(value)) }
+}
+
+/// Removes a component: a removal entry when the item has a default, else no entry.
+pub fn Schemas.remove(s: Schemas, mut st: Stack, kind: u32) {
+    if s.default_of(st.item, kind).is_some() { put_patch(mut st, kind, .None) } else { drop_patch(mut st, kind) }
+}
+
+pub fn Schemas.get_int(s: Schemas, st: Stack, kind: u32) -> Option<i64> {
+    s.get(st, kind)?.as_i64()
+}
+
+priv fn patch_equal(a: [PatchEntry], b: [PatchEntry]) -> bool {
+    if a.len() != b.len() { return false }
+    for e in a {
+        let found = loop (i: u64 = 0) {
+            if i >= b.len() { break false }
+            if b[i].kind == e.kind {
+                break match (e.value, b[i].value) {
+                    (.None, .None) => true,
+                    (.Some(x), .Some(y)) => x.equivalent(y),
+                    _ => false,
+                }
+            }
+            continue(i + 1)
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// Vanilla's isSameItemSameComponents.
+pub fn same_item_same_components(a: Stack, b: Stack) -> bool {
+    a.item == b.item && patch_equal(a.patch, b.patch)
+}
+
+/// Vanilla's ItemStack.matches: both empty, or same count, item and components.
+pub fn stacks_match(a: Stack, b: Stack) -> bool {
+    if a.is_empty() || b.is_empty() { return a.is_empty() && b.is_empty() }
+    a.count == b.count && same_item_same_components(a, b)
+}
+
+pub fn Schemas.item_name(s: Schemas, item: u32) -> str {
+    registry_name("minecraft:item", item) ?? "minecraft:air"
+}
+
+pub fn Schemas.item_id(s: Schemas, name: str) -> Option<u32> {
+    registry_id("minecraft:item", name)
+}
+
+// ---- Network form ----
+
+pub fn Schemas.write_component(s: Schemas, kind: u32, v: nbt.Tag, mut w: Writer) fails { Invalid } {
+    let .Some(def) = s.component(kind) else { fail invalid("unknown component ${kind}") }
+    if def.node == NONE { fail invalid("component ${def.name} has no schema") }
+    if def.nbt_wire {
+        w.nbt(java_ordered(v)) catch { e => fail invalid("cannot encode: ${e}") }
+    } else {
+        s.write(def.node, v, mut w)?
+    }
+}
+
+pub fn Schemas.write_patch(s: Schemas, p: [PatchEntry], mut w: Writer) fails { Invalid } {
+    let added: u64 = 0
+    for e in p {
+        if e.value.is_some() { added += 1 }
+    }
+    w.var_int(added.to_i32())
+    w.var_int((p.len() - added).to_i32())
+    for e in p {
+        if e.value is .Some(v) {
+            w.var_int(e.kind.to_i32())
+            s.write_component(e.kind, v, mut w)?
+        }
+    }
+    for e in p {
+        if e.value.is_none() { w.var_int(e.kind.to_i32()) }
+    }
+}
+
+/// ItemStack.OPTIONAL_STREAM_CODEC.
+pub fn Schemas.write_stack(s: Schemas, st: Stack, mut w: Writer) fails { Invalid } {
+    if st.is_empty() {
+        w.var_int(0)
+        return
+    }
+    w.var_int(st.count)
+    w.var_int(st.item.to_i32())
+    s.write_patch(st.patch, mut w)?
+}
+
+/// ItemStack.OPTIONAL_UNTRUSTED_STREAM_CODEC: each component value has a length prefix.
+pub fn Schemas.write_stack_untrusted(s: Schemas, st: Stack, mut w: Writer) fails { Invalid } {
+    if st.is_empty() {
+        w.var_int(0)
+        return
+    }
+    w.var_int(st.count)
+    w.var_int(st.item.to_i32())
+    let added: u64 = 0
+    for e in st.patch {
+        if e.value.is_some() { added += 1 }
+    }
+    w.var_int(added.to_i32())
+    w.var_int((st.patch.len() - added).to_i32())
+    for e in st.patch {
+        if e.value is .Some(v) {
+            w.var_int(e.kind.to_i32())
+            let inner = Writer.new()
+            s.write_component(e.kind, v, mut inner)?
+            w.var_int(inner.len().to_i32())
+            w.bytes(inner.view_of())
+        }
+    }
+    for e in st.patch {
+        if e.value.is_none() { w.var_int(e.kind.to_i32()) }
+    }
+}
+
+priv const MAX_PATCH: u64 = 65536
+
+pub fn Schemas.read_component(s: Schemas, kind: u32, mut r: Reader, depth: u32) -> nbt.Tag fails { DecodeError } {
+    let .Some(def) = s.component(kind) else { fail .InvalidValue }
+    if def.node == NONE { fail .InvalidValue }
+    if def.nbt_wire {
+        let t = r.nbt(nbt.Options.network())?
+        s.normalize(def.node, t) catch { _ => fail .InvalidNbt }
+    } else {
+        s.read(def.node, mut r, depth)?
+    }
+}
+
+priv fn read_kind(mut r: Reader) -> u32 fails { DecodeError } {
+    let k = r.var_u32()?
+    if k.to_u64() >= vanilla.Registry.DATA_COMPONENT_TYPE.len().to_u64() { fail .InvalidValue }
+    k
+}
+
+/// DataComponentPatch.STREAM_CODEC. A negative count reads no entries (vanilla loops from 0);
+/// a negative sum fails, as vanilla's map capacity does.
+pub fn Schemas.read_patch(s: Schemas, mut r: Reader, depth: u32) -> Vec<PatchEntry> fails { DecodeError } {
+    let (added, removed) = patch_counts(mut r)?
+    let out: Vec<PatchEntry> = []
+    for _ in 0..added {
+        let kind = read_kind(mut r)?
+        let v = s.read_component(kind, mut r, depth + 1)?
+        put_entry(mut out, kind, .Some(v))
+    }
+    for _ in 0..removed {
+        put_entry(mut out, read_kind(mut r)?, .None)
+    }
+    out
+}
+
+priv fn patch_counts(mut r: Reader) -> (u64, u64) fails { DecodeError } {
+    let added = r.var_int()?
+    let removed = r.var_int()?
+    if added.to_i64() + removed.to_i64() < 0 { fail .NegativeLength }
+    let a = if added < 0 { 0u64 } else { added.to_u64() }
+    let b = if removed < 0 { 0u64 } else { removed.to_u64() }
+    if a + b > MAX_PATCH || a + b > r.remaining() { fail .LengthOutOfRange }
+    (a, b)
+}
+
+priv fn put_entry(mut out: Vec<PatchEntry>, kind: u32, move value: Option<nbt.Tag>) {
+    for i in 0..out.len() {
+        if out[i].kind == kind {
+            out[i].value = value
+            return
+        }
+    }
+    out.push(PatchEntry { kind, value })
+}
+
+priv fn read_item(mut r: Reader) -> u32 fails { DecodeError } {
+    let item = r.var_u32()?
+    if !vanilla.Registry.ITEM.contains(item) { fail .InvalidValue }
+    item
+}
+
+pub fn Schemas.read_stack(s: Schemas, mut r: Reader, depth: u32) -> Stack fails { DecodeError } {
+    let count = r.var_int()?
+    if count <= 0 { return Stack.empty() }
+    let item = read_item(mut r)?
+    Stack { item, count, patch: s.read_patch(mut r, depth)? }
+}
+
+pub fn Schemas.read_stack_untrusted(s: Schemas, mut r: Reader) -> Stack fails { DecodeError } {
+    let count = r.var_int()?
+    if count <= 0 { return Stack.empty() }
+    let item = read_item(mut r)?
+    let (added, removed) = patch_counts(mut r)?
+    let out: Vec<PatchEntry> = []
+    for _ in 0..added {
+        let kind = read_kind(mut r)?
+        let len = r.length(MAX_FRAME_LENGTH)?
+        // registryFriendlyLengthPrefixed reads the value from the slice; bytes left in it are
+        // ignored.
+        let inner = Reader.new(r.take(len)?)
+        let v = s.read_component(kind, mut inner, 1)?
+        put_entry(mut out, kind, .Some(v))
+    }
+    for _ in 0..removed {
+        put_entry(mut out, read_kind(mut r)?, .None)
+    }
+    Stack { item, count, patch: out }
+}
+
+// ---- Codec form (NBT) ----
+
+pub fn Schemas.patch_to_codec(s: Schemas, p: [PatchEntry]) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    for e in p {
+        let .Some(def) = s.component(e.kind) else { continue }
+        if !def.persistent { continue }
+        match e.value {
+            .Some(v) => c.put(def.name, v.clone()),
+            .None => c.put("!${def.name}", nbt.Tag.compound(nbt.Compound.new())),
+        }
+    }
+    c
+}
+
+pub fn Schemas.patch_from_codec(s: Schemas, c: nbt.Compound) -> Vec<PatchEntry> fails { Invalid } {
+    let out: Vec<PatchEntry> = []
+    let entries = c.entries()
+    for i in java_key_order(c) {
+        let e = entries[i]
+        let removed = e.key.starts_with("!")
+        let name = if removed { e.key[1..].clone() } else { e.key.clone() }
+        let .Some(def) = s.component_by_name(name) else { fail invalid("No component with type: '${full_id(name)}'") }
+        if !def.persistent { fail invalid("'${def.name}' is not a persistent component") }
+        if removed {
+            put_entry(mut out, def.id, .None)
+        } else {
+            let v = s.normalize(def.node, e.value) catch { x => fail invalid("Failed to parse component '${def.name}': ${x.message}") }
+            put_entry(mut out, def.id, .Some(v))
+        }
+    }
+    out
+}
+
+/// The codec form that vanilla saves: `{id, count, components}`; an empty stack is `{}`.
+pub fn Stack.to_codec(st: Stack, s: Schemas) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    if st.is_empty() { return nbt.Tag.compound(c) }
+    c.put_string("id", s.item_name(st.item))
+    c.put_int("count", st.count)
+    let p = s.patch_to_codec(st.patch)
+    if !p.is_empty() { c.put("components", nbt.Tag.compound(p)) }
+    nbt.Tag.compound(c)
+}
+
+pub fn Stack.from_codec(s: Schemas, t: nbt.Tag) -> Stack fails { Invalid } {
+    let .Some(c) = t.as_compound() else { fail invalid("Not a map: ${t}") }
+    if c.is_empty() { return Stack.empty() }
+    let name = (c.get_str("id") ?? fail invalid("No key id in MapLike")).to_owned()
+    let id = normalize_id(name)?
+    let .Some(item) = s.item_id(id) else { fail invalid("Unknown registry key in minecraft:item: ${id}") }
+    if item == 0 { fail invalid("Item must not be minecraft:air") }
+    let count: i32 = if c.get("count") is .Some(n) {
+        let .Some(v) = n.as_i64() else { fail not_a_number() }
+        v.to_i32()
+    } else { 1 }
+    if count < 1 || count > 99 { fail invalid("Value must be within range [1;99]: ${count}") }
+    let patch: Vec<PatchEntry> = if c.get_compound("components") is .Some(p) { s.patch_from_codec(p)? } else { [] }
+    let st = Stack { item, count, patch }
+    s.clean_patch(mut st)
+    st
+}
+
+/// Drops patch entries that equal the item default, as vanilla does when it builds a stack.
+pub fn Schemas.clean_patch(s: Schemas, mut st: Stack) {
+    let kept: Vec<PatchEntry> = []
+    for e in st.patch {
+        let keep = match e.value {
+            .Some(v) => if s.default_of(st.item, e.kind) is .Some(d) { !d.equivalent(v) } else { true },
+            .None => s.default_of(st.item, e.kind).is_some(),
+        }
+        if keep { kept.push(e.clone()) }
+    }
+    st.patch = kept
+}
+
+// ---- Hashed stacks (container clicks) ----
+
+/// HashedStack: what the client sends for a stack in a container click.
+@derive(Eq, Show)
+pub struct HashedStack {
+    pub item: u32
+    pub count: i32
+    pub added: Vec<(u32, i32)> = []
+    pub removed: Vec<u32> = []
+}
+
+pub fn HashedStack.empty() -> HashedStack { HashedStack { item: 0, count: 0 } }
+
+pub fn HashedStack.is_empty(h: HashedStack) -> bool { h.count <= 0 }
+
+priv const MAX_HASHED: u64 = 256
+
+pub fn HashedStack.decode(mut r: Reader) -> HashedStack fails { DecodeError } {
+    if !r.bool()? { return HashedStack.empty() }
+    let item = read_item(mut r)?
+    let count = r.var_int()?
+    let na = r.array_len(MAX_HASHED)?
+    let added: Vec<(u32, i32)> = []
+    for _ in 0..na {
+        let k = read_kind(mut r)?
+        added.push((k, r.i32()?))
+    }
+    let nr = r.array_len(MAX_HASHED)?
+    let removed: Vec<u32> = []
+    for _ in 0..nr { removed.push(read_kind(mut r)?) }
+    // An empty item in a present stack is never created by the client; treat it as an item.
+    HashedStack { item, count, added, removed }
+}
+
+pub fn HashedStack.encode(h: HashedStack, mut w: Writer) {
+    if h.is_empty() {
+        w.bool(false)
+        return
+    }
+    w.bool(true)
+    w.var_int(h.item.to_i32())
+    w.var_int(h.count)
+    w.var_int(h.added.len().to_i32())
+    for (k, v) in h.added {
+        w.var_int(k.to_i32())
+        w.i32(v)
+    }
+    w.var_int(h.removed.len().to_i32())
+    for k in h.removed { w.var_int(k.to_i32()) }
+}
+
+/// The hash of one component value, as the client computes it.
+pub fn Schemas.component_hash(s: Schemas, kind: u32, v: nbt.Tag) -> Option<i32> {
+    let .Some(def) = s.component(kind) else { return .None }
+    if def.node == NONE { return .None }
+    let h = s.hash(def.node, v) catch { _ => return .None }
+    .Some(h.to_i32())
+}
+
+pub fn Schemas.hashed(s: Schemas, st: Stack) -> HashedStack {
+    if st.is_empty() { return HashedStack.empty() }
+    let added: Vec<(u32, i32)> = []
+    let removed: Vec<u32> = []
+    for e in st.patch {
+        match e.value {
+            .Some(v) => added.push((e.kind, s.component_hash(e.kind, v) ?? 0)),
+            .None => removed.push(e.kind),
+        }
+    }
+    HashedStack { item: st.item, count: st.count, added, removed }
+}
+
+/// HashedStack.matches.
+pub fn Schemas.hash_matches(s: Schemas, h: HashedStack, st: Stack) -> bool {
+    if h.is_empty() { return st.is_empty() }
+    if st.is_empty() || h.count != st.count || h.item != st.item { return false }
+    let removed: Vec<u32> = []
+    let added_count: u64 = 0
+    for e in st.patch {
+        if e.value.is_none() { removed.push(e.kind) } else { added_count += 1 }
+    }
+    if removed.len() != h.removed.len() { return false }
+    for k in removed {
+        if !h.removed.contains(k) { return false }
+    }
+    if added_count != h.added.len() { return false }
+    for e in st.patch {
+        let .Some(v) = e.value else { continue }
+        let expected = loop (i: u64 = 0) {
+            if i >= h.added.len() { break Option<i32>.None }
+            if h.added[i].0 == e.kind { break .Some(h.added[i].1) }
+            continue(i + 1)
+        }
+        let .Some(want) = expected else { return false }
+        if s.component_hash(e.kind, v) != .Some(want) { return false }
+    }
+    true
+}

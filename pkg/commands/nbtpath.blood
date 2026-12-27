@@ -1,0 +1,683 @@
+// NBT paths (vanilla's NbtPathArgument): parsing, reading and changing the tags they select.
+// Selected tags are kept as pointers (keys and list indices from the root), so that a change
+// reaches the tree as Java's shared references do.
+namespace commands
+
+pub enum PathNode {
+    All
+    Child(str)
+    MatchObject { name: str, pattern: nbt.Compound }
+    MatchRoot(nbt.Compound)
+    Index(i32)
+    MatchElement(nbt.Compound)
+}
+
+pub struct NbtPath {
+    pub original: str
+    pub nodes: Vec<PathNode>
+    /// The position after each node in the original text.
+    pub positions: Vec<u64>
+}
+
+@derive(Eq)
+pub enum PStep {
+    Key(str)
+    Idx(u64)
+}
+
+priv fn name_char(c: u8) -> bool {
+    c != ' ' && c != '"' && c != '\'' && c != '[' && c != ']' && c != '.' && c != '{' && c != '}'
+}
+
+pub fn Reader.read_nbt_path(mut r: Reader) -> Result<NbtPath, Fail> {
+    let nodes: Vec<PathNode> = []
+    let positions: Vec<u64> = []
+    let start = r.cursor
+    let first = true
+    while r.can_read() && r.peek() != ' ' {
+        let node = parse_path_node(mut r, first)?
+        nodes.push(node)
+        positions.push(r.cursor - start)
+        first = false
+        if r.can_read() {
+            let next = r.peek()
+            if next != ' ' && next != '[' && next != '{' {
+                r.expect('.')?
+            }
+        }
+    }
+    // Vanilla maps nodes to positions by identity; the [] node is one shared object, so every
+    // [] gets the position of the last one.
+    let last_all: Option<u64> = loop (i: u64 = nodes.len(), found: Option<u64> = .None) {
+        if i == 0 { break found }
+        if found.is_none() && nodes[i - 1] is .All { continue(i - 1, .Some(positions[i - 1])) }
+        continue(i - 1, found)
+    }
+    if last_all is .Some(p) {
+        for i in 0..nodes.len() {
+            if nodes[i] is .All { positions[i] = p }
+        }
+    }
+    .Ok(NbtPath { original: r.s[start..r.cursor].clone(), nodes, positions })
+}
+
+priv fn parse_path_node(mut r: Reader, first: bool) -> Result<PathNode, Fail> {
+    let c = r.peek()
+    if c == '"' || c == '\'' {
+        let name = r.read_string()?
+        return object_node(mut r, name)
+    }
+    if c == '[' {
+        r.skip()
+        let next = r.peek()
+        if next == '{' {
+            let pattern = r.read_compound_argument()?
+            r.expect(']')?
+            return .Ok(.MatchElement(pattern))
+        }
+        if next == ']' {
+            r.skip()
+            return .Ok(.All)
+        }
+        let index = r.read_int()?
+        r.expect(']')?
+        return .Ok(.Index(index))
+    }
+    if c == '{' {
+        if !first { return .Err(r.fail("arguments.nbtpath.node.invalid", [])) }
+        return .Ok(.MatchRoot(r.read_compound_argument()?))
+    }
+    let start = r.cursor
+    while r.can_read() && name_char(r.peek()) {
+        r.skip()
+    }
+    if r.cursor == start { return .Err(r.fail("arguments.nbtpath.node.invalid", [])) }
+    let name: str = r.s[start..r.cursor].clone()
+    object_node(mut r, name)
+}
+
+priv fn object_node(mut r: Reader, move name: str) -> Result<PathNode, Fail> {
+    if name.is_empty() { return .Err(r.fail("arguments.nbtpath.node.invalid", [])) }
+    if r.can_read() && r.peek() == '{' {
+        return .Ok(.MatchObject { name, pattern: r.read_compound_argument()? })
+    }
+    .Ok(.Child(name))
+}
+
+// ---- Tree access ----
+
+/// The items of a list as values (heterogeneous items unwrapped).
+pub fn list_values(t: nbt.Tag) -> Vec<nbt.Tag> {
+    let out: Vec<nbt.Tag> = []
+    if t is .List { items, .. } {
+        for it in items { out.push(unwrap_list_item(it)) }
+    }
+    out
+}
+
+priv fn collection_len(t: nbt.Tag) -> Option<u64> {
+    match t {
+        .List { items, .. } => .Some(items.len()),
+        .ByteArray { value } => .Some(value.len()),
+        .IntArray { value } => .Some(value.len()),
+        .LongArray { value } => .Some(value.len()),
+        _ => .None,
+    }
+}
+
+priv fn collection_get(t: nbt.Tag, i: u64) -> nbt.Tag {
+    match t {
+        .List { items, .. } => unwrap_list_item(items[i]),
+        .ByteArray { value } => .Byte { value: signed8(value[i]) },
+        .IntArray { value } => .Int { value: value[i] },
+        .LongArray { value } => .Long { value: value[i] },
+        _ => .End,
+    }
+}
+
+pub fn signed8(b: u8) -> i8 {
+    if b >= 128 { (b.to_i32() - 256).to_i8() } else { b.to_i8() }
+}
+
+pub fn byte_bits(v: i64) -> u8 {
+    (bits(v) & 0xFF).to_u8()
+}
+
+/// CollectionTag.setTag / addTag. None when the array refuses the value.
+priv fn collection_put(t: nbt.Tag, i: u64, value: nbt.Tag, insert: bool) -> Option<nbt.Tag> {
+    match t {
+        .List { items, .. } => {
+            let vals = list_values(t)
+            if insert {
+                let out: Vec<nbt.Tag> = []
+                for k in 0..vals.len() {
+                    if k == i { out.push(value.clone()) }
+                    out.push(vals[k].clone())
+                }
+                if i == vals.len() { out.push(value.clone()) }
+                let _ = items
+                return .Some(mixed_list(out))
+            }
+            vals[i] = value.clone()
+            .Some(mixed_list(vals))
+        },
+        .ByteArray { value: arr } => {
+            let n = value.as_i64()?
+            if !is_numeric(value) { return .None }
+            let out: Vec<u8> = arr.clone()
+            if insert { out.insert(i, byte_bits(n)) ?? return .None } else { out[i] = byte_bits(n) }
+            .Some(.ByteArray { value: out })
+        },
+        .IntArray { value: arr } => {
+            if !is_numeric(value) { return .None }
+            let n = numeric_value(value).to_i64()
+            let out: Vec<i32> = arr.clone()
+            let v = signed32(bits(n))
+            if insert { out.insert(i, v) ?? return .None } else { out[i] = v }
+            .Some(.IntArray { value: out })
+        },
+        .LongArray { value: arr } => {
+            if !is_numeric(value) { return .None }
+            let n = value.as_i64() ?? 0
+            let out: Vec<i64> = arr.clone()
+            if insert { out.insert(i, n) ?? return .None } else { out[i] = n }
+            .Some(.LongArray { value: out })
+        },
+        _ => .None,
+    }
+}
+
+priv fn collection_remove(t: nbt.Tag, i: u64) -> nbt.Tag {
+    match t {
+        .List { .. } => {
+            let vals = list_values(t)
+            let out: Vec<nbt.Tag> = []
+            for k in 0..vals.len() {
+                if k != i { out.push(vals[k].clone()) }
+            }
+            mixed_list(out)
+        },
+        .ByteArray { value } => {
+            let out = value.clone()
+            let _ = try out.remove(i)
+            .ByteArray { value: out }
+        },
+        .IntArray { value } => {
+            let out = value.clone()
+            let _ = try out.remove(i)
+            .IntArray { value: out }
+        },
+        .LongArray { value } => {
+            let out = value.clone()
+            let _ = try out.remove(i)
+            .LongArray { value: out }
+        },
+        _ => t.clone(),
+    }
+}
+
+priv fn collection_clear(t: nbt.Tag) -> nbt.Tag {
+    match t {
+        .List { kind, .. } => .List { kind, items: [] },
+        .ByteArray { .. } => .ByteArray { value: [] },
+        .IntArray { .. } => .IntArray { value: [] },
+        .LongArray { .. } => .LongArray { value: [] },
+        _ => t.clone(),
+    }
+}
+
+pub fn is_numeric(t: nbt.Tag) -> bool {
+    t is .Byte { .. } | .Short { .. } | .Int { .. } | .Long { .. } | .Float { .. } | .Double { .. }
+}
+
+pub fn numeric_value(t: nbt.Tag) -> f64 {
+    match t {
+        .Byte { value } => value.to_f64(),
+        .Short { value } => value.to_f64(),
+        .Int { value } => value.to_f64(),
+        .Long { value } => value.to_f64(),
+        .Float { value } => value.to_f64(),
+        .Double { value } => value,
+        _ => 0.0,
+    }
+}
+
+pub fn tag_at(root: nbt.Tag, ptr: [PStep]) -> nbt.Tag {
+    let cur = root.clone()
+    for s in ptr {
+        let next = match s {
+            .Key(k) => match cur.as_compound() {
+                .Some(c) => match c.get(k) { .Some(v) => v.to_owned(), .None => nbt.Tag.End },
+                .None => nbt.Tag.End,
+            },
+            .Idx(i) => match collection_len(cur) {
+                .Some(n) => if i < n { collection_get(cur, i) } else { nbt.Tag.End },
+                .None => nbt.Tag.End,
+            },
+        }
+        cur = next
+    }
+    cur
+}
+
+/// The tree with the tag at \`ptr\` replaced.
+pub fn with_tag_at(root: nbt.Tag, ptr: [PStep], value: nbt.Tag) -> nbt.Tag {
+    if ptr.is_empty() { return value.clone() }
+    let child = tag_at(root, ptr[0..1])
+    let changed = with_tag_at(child, ptr[1..], value)
+    match ptr[0] {
+        .Key(k) => {
+            let c = match root.as_compound() { .Some(c) => c.to_owned(), .None => nbt.Compound.new() }
+            c.put(k, changed)
+            nbt.Tag.compound(move c)
+        },
+        .Idx(i) => collection_put(root, i, changed, false) ?? root.clone(),
+    }
+}
+
+priv fn push_ptr(ptr: [PStep], move s: PStep) -> Vec<PStep> {
+    let out: Vec<PStep> = []
+    for x in ptr { out.push(x.clone()) }
+    out.push(s)
+    out
+}
+
+priv fn matches_pattern(pattern: nbt.Compound, t: nbt.Tag) -> bool {
+    nbt_matches(nbt.Tag.compound(pattern.clone()), t, true)
+}
+
+/// Node.getTag over one parent: pointers to the selected children.
+priv fn node_get(root: nbt.Tag, parent: [PStep], node: PathNode) -> Vec<Vec<PStep>> {
+    let t = tag_at(root, parent)
+    let out: Vec<Vec<PStep>> = []
+    match node {
+        .All => {
+            if collection_len(t) is .Some(n) {
+                for i in 0..n { out.push(push_ptr(parent, .Idx(i))) }
+            }
+        },
+        .Child(name) => {
+            if t.as_compound() is .Some(c) {
+                if c.contains(name) { out.push(push_ptr(parent, .Key(name.clone()))) }
+            }
+        },
+        .MatchObject { name, pattern } => {
+            if t.as_compound() is .Some(c) {
+                if c.get(name) is .Some(v) {
+                    if matches_pattern(pattern, v.to_owned()) { out.push(push_ptr(parent, .Key(name.clone()))) }
+                }
+            }
+        },
+        .MatchRoot(pattern) => {
+            if t.as_compound().is_some() && matches_pattern(pattern, t) { out.push(push_ptr(parent, .Key(""))) }
+        },
+        .Index(index) => {
+            if collection_len(t) is .Some(n) {
+                let actual = if index < 0 { n.to_i64() + index.to_i64() } else { index.to_i64() }
+                if actual >= 0 && actual < n.to_i64() { out.push(push_ptr(parent, .Idx(actual.to_u64()))) }
+            }
+        },
+        .MatchElement(pattern) => {
+            if t is .List { .. } {
+                let vals = list_values(t)
+                for i in 0..vals.len() {
+                    if matches_pattern(pattern, vals[i]) { out.push(push_ptr(parent, .Idx(i))) }
+                }
+            }
+        },
+    }
+    out
+}
+
+/// MatchRoot selects the parent itself: its pointer ends with an empty key that must be dropped.
+priv fn clean(ptr: Vec<PStep>) -> Vec<PStep> {
+    let out: Vec<PStep> = []
+    for s in ptr {
+        if s != PStep.Key("") { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn preferred_parent(node: PathNode) -> nbt.Tag {
+    match node {
+        .All | .Index(_) | .MatchElement(_) => nbt.Tag.empty_list(nbt.TagType.End),
+        _ => nbt.Tag.compound(nbt.Compound.new()),
+    }
+}
+
+/// Node.getOrCreateTag: may add the child to the tree.
+priv fn node_get_or_create(mut root: nbt.Tag, parent: [PStep], node: PathNode, child: nbt.Tag) -> Vec<Vec<PStep>> {
+    let t = tag_at(root, parent)
+    match node {
+        .All => {
+            let .Some(n) = collection_len(t) else { return [] }
+            if n == 0 {
+                match collection_put(t, 0, child, true) {
+                    .Some(nt) => {
+                        root = with_tag_at(root, parent, nt)
+                        return [push_ptr(parent, .Idx(0))]
+                    },
+                    .None => return [],
+                }
+            }
+            node_get(root, parent, node)
+        },
+        .Child(name) => {
+            let .Some(c) = t.as_compound() else { return [] }
+            if !c.contains(name) {
+                let nc = c.to_owned()
+                nc.put(name, child.clone())
+                root = with_tag_at(root, parent, nbt.Tag.compound(move nc))
+            }
+            [push_ptr(parent, .Key(name.clone()))]
+        },
+        .MatchObject { name, pattern } => {
+            let .Some(c) = t.as_compound() else { return [] }
+            match c.get(name) {
+                .None => {
+                    let nc = c.to_owned()
+                    nc.put(name, nbt.Tag.compound(pattern.clone()))
+                    root = with_tag_at(root, parent, nbt.Tag.compound(move nc))
+                    [push_ptr(parent, .Key(name.clone()))]
+                },
+                .Some(v) => if matches_pattern(pattern, v.to_owned()) { [push_ptr(parent, .Key(name.clone()))] } else { [] },
+            }
+        },
+        .MatchElement(pattern) => {
+            if !(t is .List { .. }) { return [] }
+            let found = node_get(root, parent, node)
+            if !found.is_empty() { return found }
+            let vals = list_values(t)
+            let n = vals.len()
+            vals.push(nbt.Tag.compound(pattern.clone()))
+            root = with_tag_at(root, parent, mixed_list(vals))
+            [push_ptr(parent, .Idx(n))]
+        },
+        _ => node_get(root, parent, node),
+    }
+}
+
+/// Node.setTag on one parent: the number of changed tags.
+priv fn node_set(mut root: nbt.Tag, parent: [PStep], node: PathNode, value: nbt.Tag) -> i32 {
+    let t = tag_at(root, parent)
+    match node {
+        .All => {
+            let .Some(n) = collection_len(t) else { return 0 }
+            if n == 0 {
+                match collection_put(t, 0, value, true) {
+                    .Some(nt) => {
+                        root = with_tag_at(root, parent, nt)
+                        return 1
+                    },
+                    .None => return 0,
+                }
+            }
+            let changed: i32 = 0
+            for i in 0..n {
+                if collection_get(t, i) != value { changed += 1 }
+            }
+            if changed == 0 { return 0 }
+            let cur = collection_clear(t)
+            for i in 0..n {
+                match collection_put(cur, i, value, true) {
+                    .Some(nt) => cur = nt,
+                    .None => {
+                        if i == 0 {
+                            root = with_tag_at(root, parent, cur)
+                            return 0
+                        }
+                    },
+                }
+            }
+            root = with_tag_at(root, parent, cur)
+            changed
+        },
+        .Child(name) => {
+            let .Some(c) = t.as_compound() else { return 0 }
+            let previous = c.get(name)
+            let same = match previous { .Some(p) => p.to_owned() == value, .None => false }
+            let nc = c.to_owned()
+            nc.put(name, value.clone())
+            root = with_tag_at(root, parent, nbt.Tag.compound(move nc))
+            if same { 0 } else { 1 }
+        },
+        .Index(index) => {
+            let .Some(n) = collection_len(t) else { return 0 }
+            let actual = if index < 0 { n.to_i64() + index.to_i64() } else { index.to_i64() }
+            if actual < 0 || actual >= n.to_i64() { return 0 }
+            let i = actual.to_u64()
+            if collection_get(t, i) == value { return 0 }
+            match collection_put(t, i, value, false) {
+                .Some(nt) => {
+                    root = with_tag_at(root, parent, nt)
+                    1
+                },
+                .None => 0,
+            }
+        },
+        .MatchElement(pattern) => {
+            if !(t is .List { .. }) { return 0 }
+            let vals = list_values(t)
+            if vals.is_empty() {
+                vals.push(value.clone())
+                root = with_tag_at(root, parent, mixed_list(vals))
+                return 1
+            }
+            let changed: i32 = 0
+            for i in 0..vals.len() {
+                if matches_pattern(pattern, vals[i]) && vals[i] != value {
+                    vals[i] = value.clone()
+                    changed += 1
+                }
+            }
+            root = with_tag_at(root, parent, mixed_list(vals))
+            changed
+        },
+        .MatchObject { name, pattern } => {
+            let .Some(c) = t.as_compound() else { return 0 }
+            let current: nbt.Tag = match c.get(name) { .Some(v) => v.to_owned(), .None => nbt.Tag.End }
+            if !matches_pattern(pattern, current) || current == value { return 0 }
+            let nc = c.to_owned()
+            nc.put(name, value.clone())
+            root = with_tag_at(root, parent, nbt.Tag.compound(move nc))
+            1
+        },
+        .MatchRoot(_) => 0,
+    }
+}
+
+priv fn node_remove(mut root: nbt.Tag, parent: [PStep], node: PathNode) -> i32 {
+    let t = tag_at(root, parent)
+    match node {
+        .All => {
+            let n = collection_len(t) ?? 0
+            if n == 0 { return 0 }
+            root = with_tag_at(root, parent, collection_clear(t))
+            n.to_i32()
+        },
+        .Child(name) => {
+            let .Some(c) = t.as_compound() else { return 0 }
+            if !c.contains(name) { return 0 }
+            let nc = c.to_owned()
+            let _ = nc.remove(name)
+            root = with_tag_at(root, parent, nbt.Tag.compound(move nc))
+            1
+        },
+        .Index(index) => {
+            let .Some(n) = collection_len(t) else { return 0 }
+            let actual = if index < 0 { n.to_i64() + index.to_i64() } else { index.to_i64() }
+            if actual < 0 || actual >= n.to_i64() { return 0 }
+            root = with_tag_at(root, parent, collection_remove(t, actual.to_u64()))
+            1
+        },
+        .MatchElement(pattern) => {
+            if !(t is .List { .. }) { return 0 }
+            let vals = list_values(t)
+            let kept: Vec<nbt.Tag> = []
+            let removed: i32 = 0
+            for v in vals {
+                if matches_pattern(pattern, v) { removed += 1 } else { kept.push(v.clone()) }
+            }
+            if removed > 0 { root = with_tag_at(root, parent, mixed_list(kept)) }
+            removed
+        },
+        .MatchObject { name, pattern } => {
+            let .Some(c) = t.as_compound() else { return 0 }
+            let current: nbt.Tag = match c.get(name) { .Some(v) => v.to_owned(), .None => nbt.Tag.End }
+            if !matches_pattern(pattern, current) { return 0 }
+            let nc = c.to_owned()
+            let _ = nc.remove(name)
+            root = with_tag_at(root, parent, nbt.Tag.compound(move nc))
+            1
+        },
+        .MatchRoot(_) => 0,
+    }
+}
+
+priv fn not_found(p: NbtPath, i: u64) -> Fail {
+    let at = std.num.min(p.positions[i], p.original.len())
+    fail_tr("arguments.nbtpath.nothing_found", [.Str(p.original[0..at].clone())])
+}
+
+/// NbtPath.get: the selected tags, or "Found no elements matching".
+pub fn NbtPath.get(p: NbtPath, root: nbt.Tag) -> Result<Vec<nbt.Tag>, Fail> {
+    let ptrs = p.select(root)?
+    let out: Vec<nbt.Tag> = []
+    for ptr in ptrs { out.push(tag_at(root, ptr)) }
+    .Ok(out)
+}
+
+pub fn NbtPath.select(p: NbtPath, root: nbt.Tag) -> Result<Vec<Vec<PStep>>, Fail> {
+    let level: Vec<Vec<PStep>> = [[]]
+    for i in 0..p.nodes.len() {
+        let next: Vec<Vec<PStep>> = []
+        for ptr in level {
+            for c in node_get(root, ptr, p.nodes[i]) { next.push(clean(c)) }
+        }
+        if next.is_empty() { return .Err(not_found(p, i)) }
+        level = next
+    }
+    .Ok(level)
+}
+
+pub fn NbtPath.count_matching(p: NbtPath, root: nbt.Tag) -> i32 {
+    match p.select(root) {
+        .Ok(l) => l.len().to_i32(),
+        .Err(_) => 0,
+    }
+}
+
+priv fn get_or_create_parents(p: NbtPath, mut root: nbt.Tag) -> Result<Vec<Vec<PStep>>, Fail> {
+    let level: Vec<Vec<PStep>> = [[]]
+    for i in 0..p.nodes.len() - 1 {
+        let next: Vec<Vec<PStep>> = []
+        let child = preferred_parent(p.nodes[i + 1])
+        for ptr in level {
+            for c in node_get_or_create(mut root, ptr, p.nodes[i], child) { next.push(clean(c)) }
+        }
+        if next.is_empty() { return .Err(not_found(p, i)) }
+        level = next
+    }
+    .Ok(level)
+}
+
+priv fn too_deep(t: nbt.Tag, depth: u64) -> bool {
+    if depth >= 512 { return true }
+    match t {
+        .Compound { value } => {
+            for e in value.entries() {
+                if too_deep(e.value, depth + 1) { return true }
+            }
+            false
+        },
+        .List { items, .. } => {
+            for it in items {
+                if too_deep(it, depth + 1) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn check_depth(t: nbt.Tag, depth: u64) -> Result<(), Fail> {
+    if too_deep(t, depth) { return .Err(fail_tr("arguments.nbtpath.too_deep", [])) }
+    .Ok(())
+}
+
+/// NbtPath.set.
+pub fn NbtPath.set(p: NbtPath, mut root: nbt.Tag, value: nbt.Tag) -> Result<i32, Fail> {
+    check_depth(value, p.nodes.len())?
+    let parents = get_or_create_parents(p, mut root)?
+    let last = p.nodes[p.nodes.len() - 1].clone()
+    let total: i32 = 0
+    for ptr in parents {
+        total += node_set(mut root, ptr, last, value)
+    }
+    .Ok(total)
+}
+
+/// NbtPath.remove.
+pub fn NbtPath.remove(p: NbtPath, mut root: nbt.Tag) -> i32 {
+    let level: Vec<Vec<PStep>> = [[]]
+    for i in 0..p.nodes.len() - 1 {
+        let next: Vec<Vec<PStep>> = []
+        for ptr in level {
+            for c in node_get(root, ptr, p.nodes[i]) { next.push(clean(c)) }
+        }
+        level = next
+    }
+    let last = p.nodes[p.nodes.len() - 1].clone()
+    // Remove from the last parent first, so that earlier pointers stay valid.
+    let total: i32 = 0
+    let i = level.len()
+    while i > 0 {
+        i -= 1
+        total += node_remove(mut root, level[i], last)
+    }
+    total
+}
+
+/// NbtPath.getOrCreate: the targets, made as lists when missing.
+pub fn NbtPath.get_or_create(p: NbtPath, mut root: nbt.Tag, value: nbt.Tag) -> Result<Vec<Vec<PStep>>, Fail> {
+    let parents = get_or_create_parents(p, mut root)?
+    let last = p.nodes[p.nodes.len() - 1].clone()
+    let out: Vec<Vec<PStep>> = []
+    for ptr in parents {
+        for c in node_get_or_create(mut root, ptr, last, value) { out.push(clean(c)) }
+    }
+    .Ok(out)
+}
+
+/// NbtPath.insert: adds the values into each target list at \`index\`.
+pub fn NbtPath.insert(p: NbtPath, mut root: nbt.Tag, index: i32, values: Vec<nbt.Tag>) -> Result<i32, Fail> {
+    for v in values { check_depth(v, p.nodes.len())? }
+    let targets = p.get_or_create(mut root, nbt.Tag.empty_list(nbt.TagType.End))?
+    let modified: i32 = 0
+    for ptr in targets {
+        let t = tag_at(root, ptr)
+        let .Some(n) = collection_len(t) else {
+            return .Err(fail_tr("commands.data.modify.expected_list", [.Str(nbt_text(t))]))
+        }
+        let actual = if index < 0 { n.to_i64() + index.to_i64() + 1 } else { index.to_i64() }
+        let changed = false
+        let cur = t
+        for v in values {
+            let len = collection_len(cur) ?? 0
+            if actual < 0 || actual > len.to_i64() {
+                return .Err(fail_tr("commands.data.modify.invalid_index", [.Int(actual)]))
+            }
+            match collection_put(cur, actual.to_u64(), v, true) {
+                .Some(nt) => {
+                    cur = nt
+                    actual += 1
+                    changed = true
+                },
+                .None => {},
+            }
+        }
+        root = with_tag_at(root, ptr, cur)
+        if changed { modified += 1 }
+    }
+    .Ok(modified)
+}

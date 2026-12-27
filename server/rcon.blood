@@ -1,0 +1,166 @@
+// Source RCON as the vanilla server speaks it: little-endian, vanilla quirks kept.
+namespace coagulate.rcon
+
+pub const TYPE_RESPONSE: i32 = 0
+pub const TYPE_COMMAND: i32 = 2
+pub const TYPE_AUTH_RESPONSE: i32 = 2
+pub const TYPE_LOGIN: i32 = 3
+pub const AUTH_FAILURE_ID: i32 = -1
+
+/// Vanilla reads one packet with one 1460-byte read, so a packet never has more.
+pub const MAX_READ: u64 = 1460
+pub const MIN_PACKET_LEN: u64 = 10
+pub const MAX_PACKET_LEN: u64 = MAX_READ - 4
+/// Vanilla splits responses into chunks of 4096 Java chars.
+pub const CHUNK_UNITS: u64 = 4096
+
+pub struct Packet {
+    id: i32
+    kind: i32
+    payload: str
+}
+
+pub enum Decoded {
+    Packet { packet: Packet, used: u64 }
+    Incomplete
+    Bad
+}
+
+priv fn i32_le_at(data: [u8], at: u64) -> i32 {
+    let bits = data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+    bits.to_i32()
+}
+
+/// Decodes the first packet in `data`. A length outside 10..=1456 is `Bad`, as in vanilla.
+pub fn decode(data: [u8]) -> Decoded {
+    decode_with_limit(data, MAX_PACKET_LEN)
+}
+
+/// Like `decode` with another upper bound, for clients that read server responses.
+pub fn decode_with_limit(data: [u8], max_len: u64) -> Decoded {
+    if data.len() < 4 {
+        return .Incomplete
+    }
+    let declared = i32_le_at(data, 0)
+    if declared < 0 {
+        return .Bad
+    }
+    let len = declared.to_u64()
+    if len < MIN_PACKET_LEN || len > max_len {
+        return .Bad
+    }
+    if data.len() - 4 < len {
+        return .Incomplete
+    }
+    let id = i32_le_at(data, 4)
+    let kind = i32_le_at(data, 8)
+    let body_end = 4 + len
+    // Vanilla reads the payload up to the first NUL.
+    let text_end = std.bytes.find_byte(data, 12, body_end, 0)
+    let payload = std.text.from_utf8_lossy(data[12..text_end])
+    .Packet { packet: Packet { id, kind, payload }, used: body_end }
+}
+
+pub fn push_packet(mut out: std.bytes.Bytes, id: i32, kind: i32, payload: [u8]) {
+    let len = payload.len() + 10
+    out.push_u32_le(len.to_u32())
+    out.push_u32_le(id.to_u32())
+    out.push_u32_le(kind.to_u32())
+    out.push_bytes(payload)
+    out.push_byte(0)
+    out.push_byte(0)
+}
+
+/// Appends `text` as type-0 packets of at most 4096 UTF-16 units each. An empty text is one
+/// empty packet. A surrogate pair is never split, so a chunk can hold 4097 units.
+pub fn push_response(mut out: std.bytes.Bytes, id: i32, text: str) {
+    let n = text.len()
+    if n == 0 {
+        push_packet(mut out, id, TYPE_RESPONSE, [])
+        return
+    }
+    let start: u64 = 0
+    while start < n {
+        let end = loop (i: u64 = start, units: u64 = 0) {
+            if i == n || units >= CHUNK_UNITS {
+                break i
+            }
+            let b = text.byte(i)
+            let (width, add) = if b < 0x80 { (1u64, 1u64) } else if b < 0xE0 { (2u64, 1u64) } else if b < 0xF0 { (3u64, 1u64) } else { (4u64, 2u64) }
+            let next = if i + width > n { n } else { i + width }
+            continue(next, units + add)
+        }
+        push_packet(mut out, id, TYPE_RESPONSE, std.bytes.of_str(text)[start..end])
+        start = end
+    }
+}
+
+/// `Integer.toHexString`: lowercase, two's complement for negative values.
+pub fn java_hex(value: i32) -> str {
+    let bits = value.to_u32()
+    if bits == 0 {
+        return "0"
+    }
+    let digits = "0123456789abcdef"
+    let rev = ""
+    loop (v: u32 = bits) {
+        if v == 0 {
+            break
+        }
+        let d = (v & 0xF).to_u64()
+        rev.push(digits[d..d + 1])
+        continue(v >> 4)
+    }
+    let out = ""
+    let k = rev.len()
+    for i in 0..k {
+        out.push(rev[k - 1 - i..k - i])
+    }
+    out
+}
+
+priv fn same_secret(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff |= a.byte(i) ^ b.byte(i)
+    }
+    diff == 0
+}
+
+@derive(Copy)
+pub struct Session {
+    authed: bool = false
+}
+
+pub enum Action {
+    /// Bytes to send now.
+    Reply
+    /// A command for the game thread; its output goes back under `id`.
+    Run { id: i32, command: str }
+}
+
+/// What the server does with `packet`. Replies are appended to `out`.
+pub fn handle(mut s: Session, packet: Packet, password: str, mut out: std.bytes.Bytes) -> Action {
+    if packet.kind == TYPE_LOGIN {
+        if same_secret(packet.payload, password) {
+            s.authed = true
+            push_packet(mut out, packet.id, TYPE_AUTH_RESPONSE, [])
+        } else {
+            s.authed = false
+            push_packet(mut out, AUTH_FAILURE_ID, TYPE_AUTH_RESPONSE, [])
+        }
+        return .Reply
+    }
+    if packet.kind == TYPE_COMMAND {
+        if !s.authed {
+            push_packet(mut out, AUTH_FAILURE_ID, TYPE_AUTH_RESPONSE, [])
+            return .Reply
+        }
+        return .Run { id: packet.id, command: packet.payload.clone() }
+    }
+    push_response(mut out, packet.id, "Unknown request ${java_hex(packet.kind)}")
+    .Reply
+}

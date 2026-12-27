@@ -1,0 +1,509 @@
+// Mobs (vanilla Mob): controls, the goal selectors, the server AI step and despawning. Every
+// Entity carries a `MobState`; `active` is true for mob types.
+namespace entity
+
+pub const DATA_MOB_FLAGS: u8 = 15
+
+pub const GOAL_MOVE: u8 = 1
+pub const GOAL_LOOK: u8 = 2
+pub const GOAL_JUMP: u8 = 4
+pub const GOAL_TARGET: u8 = 8
+
+/// The flags in `Goal.Flag` order, for EnumSet iteration.
+priv const GOAL_FLAGS: [u8; 4] = [1, 2, 4, 8]
+
+@derive(Copy, Eq, Show)
+pub enum MoveOp { Wait, MoveTo, Strafe, Jumping }
+
+/// `MoveControl`.
+@derive(Copy, Eq, Show)
+pub struct MoveControl {
+    pub wanted: core.Vec3 = ZERO
+    pub speed_modifier: f64 = 0.0
+    pub strafe_forwards: f32 = 0.0
+    pub strafe_right: f32 = 0.0
+    pub op: MoveOp = .Wait
+}
+
+/// `StandardLookControl`.
+@derive(Copy, Eq, Show)
+pub struct LookControl {
+    pub y_max_rot_speed: f32 = 0.0
+    pub x_max_rot_angle: f32 = 0.0
+    pub look_at_cooldown: i32 = 0
+    pub wanted: core.Vec3 = ZERO
+}
+
+/// `BodyRotationControl`.
+@derive(Copy, Eq, Show)
+pub struct BodyControl {
+    pub head_stable_time: i32 = 0
+    pub last_stable_y_head_rot: f32 = 0.0
+}
+
+pub struct GoalSelector {
+    /// In `addGoal` order (vanilla's linked set).
+    pub goals: Vec<WrappedGoal> = []
+    /// The goal that holds each flag (`lockedFlags`), as an index into `goals`, or -1.
+    pub locked: [i64; 4] = [-1, -1, -1, -1]
+    pub disabled: u8 = 0
+}
+
+/// The `Mob` state (with `AgeableMob` and `Animal` parts, used when `ageable` is set).
+pub struct MobState {
+    pub active: bool = false
+    pub ambient_sound_time: i32 = 0
+    pub persistence_required: bool = false
+    pub can_pick_up_loot: bool = false
+    pub override_look_control: bool = false
+    pub move_control: MoveControl = MoveControl {}
+    pub look_control: LookControl = LookControl {}
+    pub jump: bool = false
+    pub body: BodyControl = BodyControl {}
+    pub nav: Navigation = Navigation {}
+    pub goals: GoalSelector = GoalSelector {}
+    pub targets: GoalSelector = GoalSelector {}
+    pub target: Option<i32> = .None
+    pub malus: Vec<(PathType, f32)> = []
+    pub home: Option<((i32, i32, i32), i32)> = .None
+    pub ageable: bool = false
+    pub age: i32 = 0
+    pub forced_age: i32 = 0
+    pub forced_age_timer: i32 = 0
+    pub in_love: i32 = 0
+    pub love_cause: Option<core.Uuid> = .None
+    /// `Monster`: dark places are good walk targets, and light adds idle time.
+    pub monster: bool = false
+    pub xp_reward: i32 = 0
+    pub equipment: MobEquipment = MobEquipment {}
+    /// `Sensing`: line of sight results of this tick.
+    pub seen: Vec<i32> = []
+    pub unseen: Vec<i32> = []
+    pub using_item: bool = false
+    pub use_ticks: i32 = 0
+    /// The type state of the mobs that have some (creeper swell, chicken eggs, and so on).
+    pub extra: MobExtra = MobExtra {}
+    /// `MOVE_*`: which move control class the type uses (and the look control, same values).
+    pub move_kind: i32 = 0
+    pub look_kind: i32 = 0
+    pub water: WaterMobState = WaterMobState {}
+    pub flyer: FlyerState = FlyerState {}
+}
+
+/// Per-type mob state. Each type uses only its own fields.
+@derive(Copy, Eq, Show)
+pub struct MobExtra {
+    pub swell: i32 = 0
+    pub old_swell: i32 = 0
+    pub max_swell: i32 = 30
+    pub explosion_radius: i32 = 3
+    pub egg_time: i32 = 0
+    pub flap: f32 = 0.0
+    pub flap_speed: f32 = 0.0
+    pub flapping: f32 = 1.0
+    pub eat_animation_tick: i32 = 0
+    pub in_water_time: i32 = -1
+    pub conversion_time: i32 = -1
+    pub climber_target: Option<(i32, i32, i32)> = .None
+    pub can_break_doors: bool = false
+    pub cube_y_rot: f32 = 0.0
+    pub cube_aggressive: bool = false
+    pub jump_delay: i32 = 0
+    pub squish: f32 = 0.0
+    pub target_squish: f32 = 0.0
+    pub was_on_ground: bool = false
+    pub target_change_time: i32 = 0
+    pub life: i32 = 0
+}
+
+pub fn Entity.is_no_ai(e: Entity) -> bool { e.mob.active && (e.data.byte(DATA_MOB_FLAGS).to_u8() & 1) != 0 }
+
+pub fn Entity.set_no_ai(mut e: Entity, v: bool) {
+    let b = e.data.byte(DATA_MOB_FLAGS).to_u8()
+    let n = if v { b | 1 } else { b & 254 }
+    e.data.set(DATA_MOB_FLAGS, DataValue.Byte(n.to_i8()))
+}
+
+pub fn Entity.define_mob_data(mut e: Entity) { e.data.define(DATA_MOB_FLAGS, DataValue.Byte(0)) }
+
+pub fn Entity.is_aggressive(e: Entity) -> bool { (e.data.byte(DATA_MOB_FLAGS).to_u8() & 4) != 0 }
+
+pub fn Entity.set_aggressive(mut e: Entity, v: bool) {
+    let b = e.data.byte(DATA_MOB_FLAGS).to_u8()
+    let n = if v { b | 4 } else { b & 251 }
+    e.data.set(DATA_MOB_FLAGS, DataValue.Byte(n.to_i8()))
+}
+
+/// The `Mob` constructor part: controls, navigation, then `registerGoals`.
+pub fn EntityWorld.init_mob(mut w: EntityWorld, mut e: Entity) {
+    e.mob.active = true
+    nav_init(mut e)
+    w.register_goals(mut e)
+}
+
+pub fn EntityWorld.add_goal(mut w: EntityWorld, mut e: Entity, priority: i32, move g: WrappedGoal) {
+    let x = g
+    x.priority = priority
+    if x.kind == .Float { e.mob.nav.can_float = true }
+    e.mob.goals.goals.push(x)
+}
+
+pub fn Entity.set_malus(mut e: Entity, t: PathType, cost: f32) {
+    e.mob.malus.retain { m => m.0 != t }
+    e.mob.malus.push((t, cost))
+}
+
+/// `getMaxHeadYRot`, `getMaxHeadXRot`, `getHeadRotSpeed`.
+pub fn max_head_y_rot(e: Entity) -> f32 { family_max_head_y_rot(e) ?? 75.0 }
+pub fn max_head_x_rot(e: Entity) -> f32 { family_max_head_x_rot(e) ?? (if is_cube_type(e.type_id) { 0.0 } else { 40.0 }) }
+pub fn head_rot_speed(e: Entity) -> f32 { 10.0 }
+
+// ---- Controls ----
+
+pub fn move_control_set_wanted(mut e: Entity, x: f64, y: f64, z: f64, speed: f64) {
+    e.mob.move_control.wanted = v3(x, y, z)
+    e.mob.move_control.speed_modifier = speed
+    if e.mob.move_control.op != .Jumping { e.mob.move_control.op = .MoveTo }
+}
+
+priv fn move_rotlerp(a: f32, b: f32, max: f32) -> f32 {
+    let diff = wrap_degrees(b - a)
+    if diff > max { diff = max }
+    if diff < -max { diff = -max }
+    let r = a + diff
+    if r < 0.0f32 { r += 360.0f32 } else if r > 360.0f32 { r -= 360.0f32 }
+    r
+}
+
+/// `Mob.setSpeed`: the forward input follows the speed.
+pub fn mob_set_speed(mut e: Entity, s: f32) {
+    e.living.speed = s
+    e.living.zza = s
+}
+
+/// `MoveControl.tick`.
+priv fn EntityWorld.move_control_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if e.mob.move_kind != MOVE_STANDARD {
+        w.custom_move_control_tick(mut lvl, mut e)
+        return
+    }
+    let mc = e.mob.move_control
+    if mc.op == .Strafe {
+        let speed = e.attribute(gameplay.ATTR_MOVEMENT_SPEED).to_f32()
+        let modified = mc.speed_modifier.to_f32() * speed
+        let xa = mc.strafe_forwards
+        let za = mc.strafe_right
+        let dist = fsqrt_f32(xa * xa + za * za)
+        if dist < 1.0f32 { dist = 1.0 }
+        dist = modified / dist
+        xa *= dist
+        za *= dist
+        let angle = (e.y_rot * 0.017453292f32).to_f64()
+        let sin = mth_sin(angle)
+        let cos = mth_cos(angle)
+        let dx = xa * cos - za * sin
+        let dz = za * cos + xa * sin
+        if w.path_type_static(mut lvl, floor(e.pos.x + dx.to_f64()), e.block_y(), floor(e.pos.z + dz.to_f64())) != .Walkable {
+            e.mob.move_control.strafe_forwards = 1.0
+            e.mob.move_control.strafe_right = 0.0
+        }
+        mob_set_speed(mut e, modified)
+        e.living.zza = e.mob.move_control.strafe_forwards
+        e.living.xxa = e.mob.move_control.strafe_right
+        e.mob.move_control.op = .Wait
+    } else if mc.op == .MoveTo {
+        e.mob.move_control.op = .Wait
+        let xd = mc.wanted.x - e.pos.x
+        let zd = mc.wanted.z - e.pos.z
+        let yd = mc.wanted.y - e.pos.y
+        let dd = xd * xd + yd * yd + zd * zd
+        if dd < 2.5000003E-7f32.to_f64() {
+            e.living.zza = 0.0
+            return
+        }
+        if !e.mob.override_look_control {
+            let yrd = (mth_atan2(zd, xd) * 180.0f32.to_f64() / 3.1415927f32.to_f64()).to_f32() - 90.0f32
+            e.y_rot = move_rotlerp(e.y_rot, yrd, 90.0)
+        }
+        mob_set_speed(mut e, (mc.speed_modifier * e.attribute(gameplay.ATTR_MOVEMENT_SPEED)).to_f32())
+        let bx = e.block_x()
+        let by = e.block_y()
+        let bz = e.block_z()
+        let state = block(mut lvl, bx, by, bz)
+        let shape = w.collision_shape(state)
+        let b = block_of(state)
+        let high = yd > max_up_step(e).to_f64() && xd * xd + zd * zd < jmax(1.0, e.width.to_f64())
+        let inside = !w.shapes.is_empty(shape) && e.pos.y < w.shapes.max(shape, .Y) + by.to_f64() && !w.tags.has(vanilla.Registry.BLOCK, "doors", b) && !w.tags.has(vanilla.Registry.BLOCK, "fences", b)
+        if high || inside {
+            e.mob.jump = true
+            e.mob.move_control.op = .Jumping
+        }
+    } else if mc.op == .Jumping {
+        mob_set_speed(mut e, (mc.speed_modifier * e.attribute(gameplay.ATTR_MOVEMENT_SPEED)).to_f32())
+        if e.on_ground || e.is_in_liquid() && is_affected_by_fluids(e) { e.mob.move_control.op = .Wait }
+    } else {
+        e.living.zza = 0.0
+    }
+}
+
+priv fn fsqrt_f32(v: f32) -> f32 { std.f64.sqrt(v.to_f64()).to_f32() }
+
+/// `LookControl.setLookAt(x, y, z)` with the mob's default speeds.
+pub fn look_at(mut e: Entity, x: f64, y: f64, z: f64) { look_at_with(mut e, x, y, z, head_rot_speed(e), max_head_x_rot(e)) }
+
+pub fn look_at_with(mut e: Entity, x: f64, y: f64, z: f64, y_speed: f32, x_max: f32) {
+    e.mob.look_control.wanted = v3(x, y, z)
+    e.mob.look_control.y_max_rot_speed = y_speed
+    e.mob.look_control.x_max_rot_angle = x_max
+    e.mob.look_control.look_at_cooldown = 2
+}
+
+/// `StandardLookControl.tick`.
+pub fn look_control_tick(mut e: Entity) {
+    e.x_rot = 0.0
+    let lc = e.mob.look_control
+    if lc.look_at_cooldown > 0 {
+        e.mob.look_control.look_at_cooldown -= 1
+        let xd = lc.wanted.x - e.pos.x
+        let zd = lc.wanted.z - e.pos.z
+        let lim = 0.00001f32.to_f64()
+        if jabs(zd) > lim || jabs(xd) > lim {
+            let yrd = (mth_atan2(zd, xd) * 180.0f32.to_f64() / 3.1415927f32.to_f64()).to_f32() - 90.0f32
+            e.y_head_rot = rotate_towards(e.y_head_rot, yrd, lc.y_max_rot_speed)
+        }
+        let yd = lc.wanted.y - e.eye_y()
+        let sd = std.f64.sqrt(xd * xd + zd * zd)
+        if jabs(yd) > lim || jabs(sd) > lim {
+            let xrd = (-(mth_atan2(yd, sd) * 180.0f32.to_f64() / 3.1415927f32.to_f64())).to_f32()
+            e.x_rot = rotate_towards(e.x_rot, xrd, lc.x_max_rot_angle)
+        }
+    } else {
+        e.y_head_rot = rotate_towards(e.y_head_rot, e.living.y_body_rot, 10.0)
+    }
+    if !nav_is_done(e) { e.y_head_rot = rotate_if_necessary(e.y_head_rot, e.living.y_body_rot, max_head_y_rot(e)) }
+}
+
+/// `BodyRotationControl.clientTick` (vanilla runs it on the server too).
+pub fn body_control_tick(mut e: Entity) {
+    if family_body_control_tick(mut e) { return }
+    let xd = e.pos.x - e.xo
+    let zd = e.pos.z - e.zo
+    if xd * xd + zd * zd > 2.5000003E-7f32.to_f64() {
+        e.living.y_body_rot = e.y_rot
+        e.y_head_rot = rotate_if_necessary(e.y_head_rot, e.living.y_body_rot, max_head_y_rot(e))
+        e.mob.body.last_stable_y_head_rot = e.y_head_rot
+        e.mob.body.head_stable_time = 0
+        return
+    }
+    if std.f32.abs(e.y_head_rot - e.mob.body.last_stable_y_head_rot) > 15.0f32 {
+        e.mob.body.head_stable_time = 0
+        e.mob.body.last_stable_y_head_rot = e.y_head_rot
+        e.living.y_body_rot = rotate_if_necessary(e.living.y_body_rot, e.y_head_rot, max_head_y_rot(e))
+    } else {
+        e.mob.body.head_stable_time += 1
+        if e.mob.body.head_stable_time > 10 {
+            let t = e.mob.body.head_stable_time - 10
+            let frac = std.f32.clamp(t.to_f32() / 10.0f32, 0.0, 1.0)
+            let remaining = max_head_y_rot(e) * (1.0f32 - frac)
+            e.living.y_body_rot = rotate_if_necessary(e.living.y_body_rot, e.y_head_rot, remaining)
+        }
+    }
+}
+
+// ---- Goal selector ----
+
+priv fn GoalSelector.flag_index(f: u8) -> u64 {
+    if f == GOAL_MOVE { 0 } else if f == GOAL_LOOK { 1 } else if f == GOAL_JUMP { 2 } else { 3 }
+}
+
+pub fn GoalSelector.set_flag(mut s: GoalSelector, f: u8, enabled: bool) {
+    if enabled { s.disabled = s.disabled & ~f } else { s.disabled = s.disabled | f }
+}
+
+priv fn EntityWorld.goal_stop_at(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut s: GoalSelector, i: u64) {
+    if s.goals[i].running {
+        s.goals[i].running = false
+        w.goal_stop(mut lvl, mut e, mut s.goals[i])
+    }
+}
+
+/// `GoalSelector.tick`.
+pub fn EntityWorld.selector_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut s: GoalSelector) {
+    for i in 0..s.goals.len() {
+        if s.goals[i].running {
+            let disabled = (goal_flags(s.goals[i]) & s.disabled) != 0
+            if disabled || !w.goal_can_continue(mut lvl, mut e, mut s.goals[i]) { w.goal_stop_at(mut lvl, mut e, mut s, i) }
+        }
+    }
+    for f in 0..4 {
+        let l = s.locked[f]
+        if l >= 0 && !s.goals[l.to_u64()].running { s.locked[f] = -1 }
+    }
+    for i in 0..s.goals.len() {
+        if s.goals[i].running { continue }
+        let flags = goal_flags(s.goals[i])
+        if (flags & s.disabled) != 0 { continue }
+        let replaceable = true
+        for f in GOAL_FLAGS {
+            if (flags & f) == 0 { continue }
+            let l = s.locked[GoalSelector.flag_index(f)]
+            if l >= 0 && !(s.goals[i].priority < s.goals[l.to_u64()].priority) { replaceable = false }
+        }
+        if !replaceable { continue }
+        if !w.goal_can_use(mut lvl, mut e, mut s.goals[i]) { continue }
+        for f in GOAL_FLAGS {
+            if (flags & f) == 0 { continue }
+            let fi = GoalSelector.flag_index(f)
+            let l = s.locked[fi]
+            if l >= 0 { w.goal_stop_at(mut lvl, mut e, mut s, l.to_u64()) }
+            s.locked[fi] = i.to_i64()
+        }
+        if !s.goals[i].running {
+            s.goals[i].running = true
+            w.goal_start(mut lvl, mut e, mut s.goals[i])
+        }
+    }
+    w.selector_tick_running(mut lvl, mut e, mut s, true)
+}
+
+/// `GoalSelector.tickRunningGoals`.
+pub fn EntityWorld.selector_tick_running(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut s: GoalSelector, force: bool) {
+    for i in 0..s.goals.len() {
+        if s.goals[i].running && (force || goal_every_tick(s.goals[i])) { w.goal_tick(mut lvl, mut e, mut s.goals[i]) }
+    }
+}
+
+/// `PathfinderMob.isPanicking` for goal-driven mobs.
+pub fn is_panicking(e: Entity) -> bool {
+    for g in e.mob.goals.goals {
+        if g.running && g.kind == .Panic { return true }
+    }
+    false
+}
+
+// ---- AI step ----
+
+/// `Mob.updateControlFlags`.
+pub fn EntityWorld.update_control_flags(mut w: EntityWorld, mut e: Entity) {
+    let no_controller = true
+    let not_in_boat = match e.vehicle {
+        .Some(v) => match w.get(v) {
+            .Some(o) => !(o.kind is .Boat(_)),
+            .None => true,
+        },
+        .None => true,
+    }
+    e.mob.goals.set_flag(GOAL_MOVE, no_controller)
+    e.mob.goals.set_flag(GOAL_JUMP, no_controller && not_in_boat)
+    e.mob.goals.set_flag(GOAL_LOOK, no_controller)
+}
+
+/// `Mob.serverAiStep`.
+pub fn EntityWorld.server_ai_step(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if !e.mob.active { return }
+    e.living.no_action_time += 1
+    e.mob.seen.clear()
+    e.mob.unseen.clear()
+    let targets = std.mem.replace(mut e.mob.targets, GoalSelector {})
+    let goals = std.mem.replace(mut e.mob.goals, GoalSelector {})
+    let id_tick = e.tick_count + e.id
+    if id_tick % 2 != 0 && e.tick_count > 1 {
+        w.selector_tick_running(mut lvl, mut e, mut targets, false)
+        w.selector_tick_running(mut lvl, mut e, mut goals, false)
+    } else {
+        w.selector_tick(mut lvl, mut e, mut targets)
+        w.selector_tick(mut lvl, mut e, mut goals)
+    }
+    e.mob.targets = targets
+    e.mob.goals = goals
+    w.nav_tick(mut lvl, mut e)
+    w.custom_server_ai_step(mut lvl, mut e)
+    w.move_control_tick(mut lvl, mut e)
+    if !e.mob.override_look_control {
+        if e.mob.look_kind != MOVE_STANDARD { w.custom_look_control_tick(mut lvl, mut e) } else { look_control_tick(mut e) }
+    }
+    e.living.jumping = e.mob.jump
+    e.mob.jump = false
+}
+
+/// `customServerAiStep` by type.
+priv fn EntityWorld.custom_server_ai_step(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if is_villager(e) { w.villager_custom_server_ai_step(mut lvl, mut e) }
+    if e.mob.ageable && e.mob.age != 0 { e.mob.in_love = 0 }
+    w.family_custom_server_ai_step(mut lvl, mut e)
+}
+
+/// The `aiStep` additions of `Mob`, `AgeableMob` and `Animal` after `LivingEntity.aiStep`.
+pub fn EntityWorld.mob_ai_step_extra(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if !e.mob.ageable { return }
+    if e.mob.forced_age_timer > 0 {
+        if e.mob.forced_age_timer % 4 == 0 { random_box_point(mut e) }
+        e.mob.forced_age_timer -= 1
+    }
+    if e.is_alive() {
+        let age = e.mob.age
+        if age < 0 {
+            set_age(mut e, age + 1)
+        } else if age > 0 {
+            set_age(mut e, age - 1)
+        }
+    }
+    if e.mob.age != 0 { e.mob.in_love = 0 }
+    if e.mob.in_love > 0 {
+        e.mob.in_love -= 1
+        if e.mob.in_love % 10 == 0 {
+            let _ = e.random.next_gaussian()
+            let _ = e.random.next_gaussian()
+            let _ = e.random.next_gaussian()
+            random_box_point(mut e)
+        }
+    }
+}
+
+/// The draws of `getRandomX(1.0)`, `getRandomY()` and `getRandomZ(1.0)` for particles.
+priv fn random_box_point(mut e: Entity) {
+    let _ = e.random.next_double()
+    let _ = e.random.next_double()
+    let _ = e.random.next_double()
+}
+
+/// `AgeableMob.setAge`. TODO(ageable): the baby data flag changes the size.
+pub fn set_age(mut e: Entity, age: i32) {
+    let old = e.mob.age
+    e.mob.age = age
+    if old < 0 && age >= 0 || old >= 0 && age < 0 {
+        e.data.set(DATA_AGEABLE_BABY, DataValue.Boolean(age < 0))
+    }
+}
+
+pub const DATA_AGEABLE_BABY: u8 = 16
+pub const DATA_AGEABLE_AGE_LOCKED: u8 = 17
+
+pub fn Entity.define_ageable_data(mut e: Entity) {
+    e.data.define(DATA_AGEABLE_BABY, DataValue.Boolean(false))
+    e.data.define(DATA_AGEABLE_AGE_LOCKED, DataValue.Boolean(false))
+}
+
+/// `getAmbientSoundInterval`.
+pub fn ambient_sound_interval(e: Entity) -> i32 { family_ambient_sound_interval(e) ?? (if e.mob.ageable { 120 } else { 80 }) }
+
+/// `removeWhenFarAway`: animals stay.
+pub fn remove_when_far_away(e: Entity) -> bool { family_remove_when_far_away(e) ?? !e.mob.ageable }
+
+/// `Mob.checkDespawn`. TODO(server): peaceful difficulty removes the types not allowed in peaceful.
+pub fn EntityWorld.check_despawn(mut w: EntityWorld, mut e: Entity) {
+    if !e.mob.active { return }
+    let persistent = e.mob.persistence_required || e.vehicle.is_some()
+    let .Some(pi) = w.nearest_player(e.pos, -1.0) else { return }
+    let dist = w.players[pi].distance_to_sqr(e.pos)
+    let cat = vanilla.entity.category(e.type_id) ?? "misc"
+    let instant: i32 = if cat == "water_ambient" { 64 } else { 128 }
+    if !persistent && dist > (instant * instant).to_f64() && remove_when_far_away(e) { e.discard() }
+    let no_despawn: i32 = 32
+    let nd = (no_despawn * no_despawn).to_f64()
+    if !persistent && e.living.no_action_time > 600 && e.random.next_int_bound(800) == 0 && dist > nd && remove_when_far_away(e) {
+        e.discard()
+    } else if dist < nd {
+        e.living.no_action_time = 0
+    }
+}

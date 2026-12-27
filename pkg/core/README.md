@@ -1,0 +1,35 @@
+# core
+
+Shared primitives for all layers (L0). Pure code: no IO, no capabilities, no dependencies.
+
+## Contents
+
+| File | Contents |
+|---|---|
+| `errors.blood` | `InvalidIdentifier`, `OutOfRange` |
+| `uuid.blood` | `Uuid` (`nil`, `text`) and `offline_uuid` |
+| `identifier.blood` | `Identifier` (`new`, `minecraft`, `parse`, `text`), `valid_namespace`, `valid_path` |
+| `block_pos.blood` | `BlockPos` (`in_range`, `pack`, `unpack`) and the `POSITION_*` limits |
+| `section_pos.blood` | `SectionPos` (`pack`, `unpack`) |
+| `chunk_pos.blood` | `ChunkPos` (`pack`, `unpack`) |
+| `vec3.blood` | `Vec3`: x, y, z as f64 |
+| `vec3i.blood` | `Vec3i`: x, y, z as i32 |
+
+## Decisions
+
+- The packed forms (`pack`, `unpack`) are the vanilla Long forms. They are used by the network protocol and by saved worlds, so they are here and not in `protocol`.
+- `pack` fails with `OutOfRange` when a coordinate does not fit. `unpack` accepts every value.
+- The wire encoding (`Reader`, `Writer`) stays in `protocol`.
+- The name `core` is the name from `docs/architecture.md`. It is not the Blood `pkg/core` package.
+
+## Geometry and Java math (from pkg/entity)
+
+| File | Content |
+|---|---|
+| `vec3.blood` | `Vec3` operations in vanilla's arithmetic order (add, scale, normalize, distance, with) |
+| `aabb.blood` | `Aabb` (vanilla `AABB`): offset, expand, inflate, intersect, clip; `Direction` with `opposite` and `normal`; `axis_step_order` |
+| `axis.blood` | `Axis` and its cycles |
+| `mth.blood`, `mth_tables.blood` | Java `Math.min/max/clamp` (NaN and -0.0 rules), `Mth.floor/lfloor/equal/lerp`, the `Mth.sin` table, `Mth.atan2` with Java's lookup tables, `fastInvSqrt`, degree helpers |
+| `random.blood` | `LegacyRandom`: Java's LegacyRandomSource with vanilla's float/double units and gaussian |
+
+These are verified through pkg/entity's golden tests (physics traces against vanilla).

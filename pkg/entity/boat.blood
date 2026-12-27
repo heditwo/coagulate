@@ -1,0 +1,323 @@
+// Boats and rafts (vanilla VehicleEntity and AbstractBoat), without a player: the server
+// simulates them only when no player controls them.
+namespace entity
+
+@derive(Copy, Eq, Show)
+pub enum BoatStatus { InWater, UnderWater, UnderFlowingWater, OnLand, InAir }
+
+pub struct BoatState {
+    pub paddle: [f32; 2] = [0.0, 0.0]
+    pub out_of_control_ticks: f32 = 0.0
+    pub delta_rotation: f32 = 0.0
+    pub water_level: f64 = 0.0
+    pub land_friction: f32 = 0.0
+    pub status: Option<BoatStatus> = .None
+    pub old_status: Option<BoatStatus> = .None
+    pub last_yd: f64 = 0.0
+    pub above_bubble_column: bool = false
+    pub bubble_down: bool = false
+    pub raft: bool = false
+    pub chest: bool = false
+    /// The saved `leash` data, kept as vanilla wrote it.
+    pub leash: Option<nbt.Tag> = .None
+}
+
+priv fn did(type_id: u32, name: str) -> u8 { (vanilla.entity.data_id(type_id, name) ?? 255).to_u8() }
+
+pub fn is_boat_class(cls: str) -> bool { cls == "Boat" || cls == "ChestBoat" || cls == "Raft" || cls == "ChestRaft" }
+
+/// `new Boat(type, level)`.
+pub fn EntityWorld.new_boat(mut w: EntityWorld, type_id: u32) -> Entity {
+    let e = w.new_entity(type_id)
+    e.data.define(did(type_id, "DATA_ID_HURT"), DataValue.Int(0))
+    e.data.define(did(type_id, "DATA_ID_HURTDIR"), DataValue.Int(1))
+    e.data.define(did(type_id, "DATA_ID_DAMAGE"), DataValue.Float(0.0))
+    e.data.define(did(type_id, "DATA_ID_PADDLE_LEFT"), DataValue.Boolean(false))
+    e.data.define(did(type_id, "DATA_ID_PADDLE_RIGHT"), DataValue.Boolean(false))
+    e.data.define(did(type_id, "DATA_ID_BUBBLE_TIME"), DataValue.Int(0))
+    let cls = vanilla.entity.entity_class(type_id) ?? ""
+    e.kind = .Boat(BoatState { raft: cls == "Raft" || cls == "ChestRaft", chest: cls == "ChestBoat" || cls == "ChestRaft" })
+    e
+}
+
+priv fn boat_state(e: Entity) -> BoatState {
+    match e.kind {
+        .Boat(s) => s.clone(),
+        _ => BoatState {},
+    }
+}
+
+priv fn water_height_at(mut lvl: world.Level, x: i32, y: i32, z: i32) -> Option<(f32, bool)> {
+    let s = block(mut lvl, x, y, z)
+    if fluid_of(s) != vanilla.id.fluid.WATER { return .None }
+    .Some((fluid_height(mut lvl, s, x, y, z), fluid_is_source(s)))
+}
+
+/// `AbstractBoat.isUnderwater`.
+priv fn boat_underwater(mut lvl: world.Level, e: Entity) -> Option<BoatStatus> {
+    let b = e.bb
+    let max_y = b.max_y + 0.001
+    let under = false
+    for x in floor(b.min_x)..ceil(b.max_x) {
+        for y in floor(b.max_y)..ceil(max_y) {
+            for z in floor(b.min_z)..ceil(b.max_z) {
+                if water_height_at(mut lvl, x, y, z) is .Some(h) {
+                    if max_y < y.to_f64() + h.0.to_f64() {
+                        if !h.1 { return .Some(.UnderFlowingWater) }
+                        under = true
+                    }
+                }
+            }
+        }
+    }
+    if under { .Some(.UnderWater) } else { .None }
+}
+
+/// `AbstractBoat.checkInWater`; sets the water level.
+priv fn boat_check_in_water(mut lvl: world.Level, e: Entity, mut st: BoatState) -> bool {
+    let b = e.bb
+    let in_water = false
+    st.water_level = -std.f64.MAX
+    for x in floor(b.min_x)..ceil(b.max_x) {
+        for y in floor(b.min_y)..ceil(b.min_y + 0.001) {
+            for z in floor(b.min_z)..ceil(b.max_z) {
+                if water_height_at(mut lvl, x, y, z) is .Some(h) {
+                    let height = y.to_f32() + h.0
+                    st.water_level = jmax(height.to_f64(), st.water_level)
+                    in_water = in_water || b.min_y < height.to_f64()
+                }
+            }
+        }
+    }
+    in_water
+}
+
+/// `AbstractBoat.getGroundFriction`.
+priv fn EntityWorld.boat_ground_friction(mut w: EntityWorld, mut lvl: world.Level, e: Entity) -> f32 {
+    let bb = e.bb
+    let area = aabb(bb.min_x, bb.min_y - 0.001, bb.min_z, bb.max_x, bb.min_y, bb.max_z)
+    let x0 = floor(area.min_x) - 1
+    let x1 = ceil(area.max_x) + 1
+    let y0 = floor(area.min_y) - 1
+    let y1 = ceil(area.max_y) + 1
+    let z0 = floor(area.min_z) - 1
+    let z1 = ceil(area.max_z) + 1
+    let shape = box_of(area)
+    let friction: f32 = 0.0
+    let count: i32 = 0
+    for x in x0..x1 {
+        for z in z0..z1 {
+            let edges: i32 = (if x != x0 && x != x1 - 1 { 0 } else { 1 }) + (if z != z0 && z != z1 - 1 { 0 } else { 1 })
+            if edges == 2 { continue }
+            for y in y0..y1 {
+                if edges <= 0 || y != y0 && y != y1 - 1 {
+                    let s = block(mut lvl, x, y, z)
+                    if block_is(s, vanilla.id.block.LILY_PAD) { continue }
+                    let cs = w.collision_shape(s)
+                    let moved = w.shapes.moved(cs, x.to_f64(), y.to_f64(), z.to_f64())
+                    if w.shapes.intersects(moved, shape) {
+                        friction += friction_of(s)
+                        count += 1
+                    }
+                }
+            }
+        }
+    }
+    friction / count.to_f32()
+}
+
+/// `AbstractBoat.getWaterLevelAbove`.
+priv fn boat_water_level_above(mut lvl: world.Level, e: Entity, st: BoatState) -> f32 {
+    let b = e.bb
+    let min_x = floor(b.min_x)
+    let max_x = ceil(b.max_x)
+    let min_y = floor(b.max_y)
+    let max_y = ceil(b.max_y - st.last_yd)
+    let min_z = floor(b.min_z)
+    let max_z = ceil(b.max_z)
+    let y = min_y
+    while y < max_y {
+        let height: f32 = 0.0
+        let full = false
+        let last_y = y
+        for x in min_x..max_x {
+            for z in min_z..max_z {
+                if water_height_at(mut lvl, x, y, z) is .Some(h) {
+                    height = std.f32.max(height, h.0)
+                }
+                if height >= 1.0f32 {
+                    full = true
+                    break
+                }
+            }
+            if full { break }
+        }
+        if !full && height < 1.0f32 { return last_y.to_f32() + height }
+        y += 1
+    }
+    (max_y + 1).to_f32()
+}
+
+/// `AbstractBoat.getStatus`.
+priv fn EntityWorld.boat_status(mut w: EntityWorld, mut lvl: world.Level, e: Entity, mut st: BoatState) -> BoatStatus {
+    if boat_underwater(mut lvl, e) is .Some(s) {
+        st.water_level = e.bb.max_y
+        return s
+    }
+    if boat_check_in_water(mut lvl, e, mut st) { return .InWater }
+    let f = w.boat_ground_friction(mut lvl, e)
+    if f > 0.0f32 {
+        st.land_friction = f
+        return .OnLand
+    }
+    .InAir
+}
+
+/// `AbstractBoat.floatBoat`.
+priv fn EntityWorld.float_boat(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut st: BoatState) {
+    let vspeed = -gravity_of(e)
+    let buoyancy: f64 = 0.0
+    let inv: f32 = 0.05
+    let status = st.status ?? .InAir
+    if st.old_status == .Some(.InAir) && status != .InAir && status != .OnLand {
+        st.water_level = e.pos.y + e.height.to_f64()
+        let target = boat_water_level_above(mut lvl, e, st).to_f64() - e.height.to_f64() + 0.101
+        let area = e.bb.offset(0.0, target - e.pos.y, 0.0)
+        if w.no_collision(mut lvl, e, area) {
+            let x = e.pos.x
+            let z = e.pos.z
+            e.set_pos(x, target, z)
+            e.delta = e.delta.multiply3(1.0, 0.0, 1.0)
+            st.last_yd = 0.0
+        }
+        st.status = .Some(.InWater)
+        return
+    }
+    if status == .InWater {
+        buoyancy = (st.water_level - e.pos.y) / e.height.to_f64()
+        inv = 0.9
+    } else if status == .UnderFlowingWater {
+        vspeed = -0.0007
+        inv = 0.9
+    } else if status == .UnderWater {
+        buoyancy = 0.01f32.to_f64()
+        inv = 0.45
+    } else if status == .InAir {
+        inv = 0.9
+    } else if status == .OnLand {
+        inv = st.land_friction
+    }
+    let m = e.delta
+    e.delta = v3(m.x * inv.to_f64(), m.y + vspeed, m.z * inv.to_f64())
+    st.delta_rotation = st.delta_rotation * inv
+    if buoyancy > 0.0 {
+        let d = e.delta
+        e.delta = v3(d.x, (d.y + buoyancy * (default_gravity(e) / 0.65)) * 0.75, d.z)
+    }
+}
+
+/// `AbstractBoat.tick` for a boat without a controlling player.
+pub fn EntityWorld.tick_boat(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let st = boat_state(e)
+    st.old_status = st.status
+    st.status = .Some(w.boat_status(mut lvl, e, mut st))
+    let s = st.status ?? .InAir
+    if s != .UnderWater && s != .UnderFlowingWater { st.out_of_control_ticks = 0.0 } else { st.out_of_control_ticks = st.out_of_control_ticks + 1.0f32 }
+    let hurt_id = did(e.type_id, "DATA_ID_HURT")
+    let dmg_id = did(e.type_id, "DATA_ID_DAMAGE")
+    let hurt = e.data.int(hurt_id)
+    if hurt > 0 { e.data.set(hurt_id, DataValue.Int(hurt - 1)) }
+    let dmg = e.data.float(dmg_id)
+    if dmg > 0.0f32 { e.data.set(dmg_id, DataValue.Float(dmg - 1.0f32)) }
+    e.kind = .Boat(st.clone())
+    w.base_tick(mut lvl, mut e)
+    e.data.set(did(e.type_id, "DATA_ID_PADDLE_LEFT"), DataValue.Boolean(false))
+    e.data.set(did(e.type_id, "DATA_ID_PADDLE_RIGHT"), DataValue.Boolean(false))
+    w.float_boat(mut lvl, mut e, mut st)
+    e.kind = .Boat(st.clone())
+    let dm = e.delta
+    w.move_entity(mut lvl, mut e, .SelfMove, dm)
+    w.apply_effects_from_blocks(mut lvl, mut e)
+    let tail: Vec<Movement> = [Movement { from: e.old_position(), to: e.pos }]
+    w.apply_effects_from_blocks_list(mut lvl, mut e, tail, false)
+    let st2 = boat_state(e)
+    w.tick_bubble_column(mut e, mut st2)
+    st2.paddle = [0.0, 0.0]
+    e.kind = .Boat(st2)
+    let area = e.bb.inflate(0.2f32.to_f64(), -0.01f32.to_f64(), 0.2f32.to_f64())
+    for id in w.entities_in(area, e.id) {
+        let .Some(o) = w.take(id) else { continue }
+        if is_pushable(o) && !o.passengers.contains(e.id) {
+            boat_push(mut e, mut o)
+        }
+        w.put(o)
+    }
+}
+
+priv fn EntityWorld.tick_bubble_column(mut w: EntityWorld, mut e: Entity, mut st: BoatState) {
+    let id = did(e.type_id, "DATA_ID_BUBBLE_TIME")
+    if !st.above_bubble_column { e.data.set(id, DataValue.Int(0)) }
+    let t = e.data.int(id)
+    if t > 0 {
+        let t2 = t - 1
+        e.data.set(id, DataValue.Int(t2))
+        let diff = 60 - t2 - 1
+        if diff > 0 && t2 == 0 {
+            e.data.set(id, DataValue.Int(0))
+            if st.bubble_down {
+                add_delta(mut e, v3(0.0, -0.7, 0.0))
+            } else {
+                e.delta = v3(e.delta.x, 0.6, e.delta.z)
+            }
+        }
+        st.above_bubble_column = false
+    }
+}
+
+/// `Entity.isPushable` (`LivingEntity.isPushable` for living entities).
+pub fn is_pushable(e: Entity) -> bool {
+    if e.is_living() { return e.is_alive() && (!e.mob.active || family_is_pushable(e)) }
+    match e.kind {
+        .Boat(_) => !e.is_removed(),
+        .Minecart(_) => true,
+        _ => false,
+    }
+}
+
+/// `AbstractBoat.push`: boats push boats below their top, and other entities at or below their
+/// bottom.
+priv fn boat_push(mut boat: Entity, mut o: Entity) {
+    if o.kind is .Boat(_) {
+        if o.bb.min_y < boat.bb.max_y { push_entities(mut boat, mut o) }
+    } else if o.bb.min_y <= boat.bb.min_y {
+        push_entities(mut boat, mut o)
+    }
+}
+
+/// `Entity.push(Entity)`.
+pub fn push_entities(mut a: Entity, mut b: Entity) {
+    if a.vehicle.is_some() && a.vehicle == b.vehicle { return }
+    if b.no_physics || a.no_physics { return }
+    let xa = b.pos.x - a.pos.x
+    let za = b.pos.z - a.pos.z
+    let dd = jmax(jabs(xa), jabs(za))
+    if dd >= 0.01f32.to_f64() {
+        dd = std.f64.sqrt(dd)
+        xa = xa / dd
+        za = za / dd
+        let pow = 1.0 / dd
+        if pow > 1.0 { pow = 1.0 }
+        xa = xa * pow * 0.05f32.to_f64()
+        za = za * pow * 0.05f32.to_f64()
+        if a.passengers.is_empty() && is_pushable(a) { push_velocity(mut a, -xa, 0.0, -za) }
+        if b.passengers.is_empty() && is_pushable(b) { push_velocity(mut b, xa, 0.0, za) }
+    }
+}
+
+/// `Entity.push(double, double, double)`.
+pub fn push_velocity(mut e: Entity, x: f64, y: f64, z: f64) {
+    if is_finite(x) && is_finite(y) && is_finite(z) {
+        add_delta(mut e, v3(x, y, z))
+        e.needs_sync = true
+    }
+}

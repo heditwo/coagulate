@@ -1,0 +1,504 @@
+// Entity selectors (@a, @p, @r, @s, @e, @n with options), player names and UUIDs, as vanilla's
+// EntitySelectorParser reads them. Error texts and cursors follow vanilla 26.4.1.
+namespace coagulate.command
+
+@derive(Copy, Eq, Show)
+pub enum SortOrder {
+    Arbitrary
+    Nearest
+    Furthest
+    Random
+}
+
+/// A range of numbers; a missing end is open.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    min: Option<f64>
+    max: Option<f64>
+}
+
+pub fn Range.contains(r: Range, v: f64) -> bool {
+    (r.min ?? v) <= v && v <= (r.max ?? v)
+}
+
+/// A string test that an option can invert with `!`.
+pub struct TextTest {
+    negated: bool
+    value: str
+}
+
+pub struct Selector {
+    /// '@' variable (a, p, r, s, e, n), or 0 for a name or UUID.
+    var: u8 = 0
+    name: str = ""
+    uuid: Option<core.Uuid> = .None
+    /// The end of the selector in the input.
+    end: u64 = 0
+    limit: Option<i64> = .None
+    sort: Option<SortOrder> = .None
+    distance: Option<Range> = .None
+    level: Option<Range> = .None
+    x: Option<f64> = .None
+    y: Option<f64> = .None
+    z: Option<f64> = .None
+    dx: Option<f64> = .None
+    dy: Option<f64> = .None
+    dz: Option<f64> = .None
+    x_rotation: Option<Range> = .None
+    y_rotation: Option<Range> = .None
+    names: Vec<TextTest> = []
+    types: Vec<TextTest> = []
+    gamemodes: Vec<TextTest> = []
+    teams: Vec<TextTest> = []
+    tags: Vec<TextTest> = []
+    /// Options that Coagulate cannot test yet (scores with objectives, advancements, nbt other than
+    /// {}, predicates): the selector then matches nothing, as these tests fail on players
+    /// without that data.
+    impossible: bool = false
+    type_limited: bool = false
+}
+
+/// Whether the selector can select only players (names, UUIDs, @a, @p, @r, @s).
+pub fn Selector.players_only(s: Selector) -> bool {
+    s.var != 'e' && s.var != 'n'
+}
+
+/// Whether the selector selects one entity at most.
+pub fn Selector.single(s: Selector) -> bool {
+    if s.var == 0 || s.var == 'p' || s.var == 'r' || s.var == 's' || s.var == 'n' {
+        return s.limit is .None || s.limit == .Some(1)
+    }
+    s.limit == .Some(1)
+}
+
+priv fn is_unquoted_char(c: u8) -> bool {
+    c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' || c == '-' || c == '.' || c == '+'
+}
+
+/// Brigadier's readUnquotedString.
+pub fn Parser.unquoted(mut p: Parser) -> str {
+    let start = p.at
+    while p.at < p.s.len() && is_unquoted_char(p.s.byte(p.at)) {
+        p.at += 1
+    }
+    p.s[start..p.at].clone()
+}
+
+/// Brigadier's readString: quoted with " or ', or unquoted.
+pub fn Parser.string(mut p: Parser) -> Result<str, Fail> {
+    let q = p.peek()
+    if q != '"' && q != '\'' {
+        return .Ok(p.unquoted())
+    }
+    p.at += 1
+    let out = std.bytes.Bytes.new()
+    let escaped = false
+    loop {
+        if p.at_end() {
+            return .Err(syntax("Unclosed quoted string", p.s.len()))
+        }
+        let c = p.s.byte(p.at)
+        p.at += 1
+        if escaped {
+            if c != q && c != '\\' {
+                p.at -= 1
+                return .Err(syntax("Invalid escape sequence '${p.s[p.at..p.at + 1]}' in quoted string", p.at))
+            }
+            out.push_byte(c)
+            escaped = false
+        } else if c == '\\' {
+            escaped = true
+        } else if c == q {
+            break
+        } else {
+            out.push_byte(c)
+        }
+    }
+    // Only ASCII quotes and backslashes are left out, so the bytes stay UTF-8.
+    .Ok((try out.to_str()).ok() ?? "")
+}
+
+priv fn hex_part(text: str, max_len: u64) -> Option<u64> {
+    if text.is_empty() || text.len() > max_len {
+        return .None
+    }
+    let v: u64 = 0
+    for k in 0..text.len() {
+        let c = text.byte(k)
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { return .None }
+        v = (v << 4) | d
+    }
+    .Some(v)
+}
+
+/// Java's UUID.fromString: five hex groups separated by '-'.
+pub fn parse_uuid(text: str) -> Option<core.Uuid> {
+    if text.len() > 36 {
+        return .None
+    }
+    let parts = text.split("-")
+    if parts.len() != 5 {
+        return .None
+    }
+    let a = hex_part(parts[0], 8)?
+    let b = hex_part(parts[1], 4)?
+    let c = hex_part(parts[2], 4)?
+    let d = hex_part(parts[3], 4)?
+    let e = hex_part(parts[4], 12)?
+    .Some(core.Uuid { hi: (a << 32) | (b << 16) | c, lo: (d << 48) | e })
+}
+
+priv fn Parser.skip_spaces(mut p: Parser) {
+    while p.peek() == ' ' {
+        p.at += 1
+    }
+}
+
+priv fn Parser.negation(mut p: Parser) -> bool {
+    p.skip_spaces()
+    if p.peek() == '!' {
+        p.at += 1
+        p.skip_spaces()
+        return true
+    }
+    false
+}
+
+priv fn Parser.range_number(mut p: Parser, integer: bool) -> Result<Option<f64>, Fail> {
+    let start = p.at
+    while p.at < p.s.len() {
+        let c = p.s.byte(p.at)
+        let dot_dot = c == '.' && p.at + 1 < p.s.len() && p.s.byte(p.at + 1) == '.'
+        if dot_dot || !(c >= '0' && c <= '9' || c == '-' || c == '.') {
+            break
+        }
+        p.at += 1
+    }
+    let text = p.s[start..p.at].clone()
+    if text.is_empty() {
+        return .Ok(.None)
+    }
+    if integer {
+        let v: Option<i64> = try std.num.parse_i64(text)
+        match v {
+            .Some(n) => return .Ok(.Some(n.to_f64())),
+            .None => {
+                p.at = start
+                return .Err(syntax("Invalid integer '${text}'", start))
+            },
+        }
+    }
+    match (try std.num.parse_f64(text)).ok() {
+        .Some(v) => .Ok(.Some(v)),
+        .None => {
+            p.at = start
+            .Err(syntax("Invalid double '${text}'", start))
+        },
+    }
+}
+
+/// MinMaxBounds.fromReader: `a`, `a..`, `..b` or `a..b`.
+pub fn Parser.range(mut p: Parser, integer: bool) -> Result<Range, Fail> {
+    let start = p.at
+    if p.at_end() {
+        return .Err(syntax("Expected value or range of values", start))
+    }
+    let min = p.range_number(integer)?
+    let max = if p.peek() == '.' && p.at + 1 < p.s.len() && p.s.byte(p.at + 1) == '.' {
+        p.at += 2
+        p.range_number(integer)?
+    } else {
+        min
+    }
+    if min is .None && max is .None {
+        p.at = start
+        return .Err(syntax("Expected value or range of values", start))
+    }
+    if min is .Some(a) && max is .Some(b) {
+        if a > b {
+            p.at = start
+            return .Err(syntax("Min cannot be bigger than max", start))
+        }
+    }
+    .Ok(Range { min, max })
+}
+
+/// A JSON-like `{...}` value; answers its text. Strings may hold braces.
+pub fn Parser.braced(mut p: Parser) -> Result<str, Fail> {
+    let start = p.at
+    if p.peek() != '{' {
+        return .Err(syntax("Expected '{'", p.at))
+    }
+    let depth: u64 = 0
+    let quote: u8 = 0
+    loop {
+        if p.at_end() {
+            return .Err(syntax("Expected '}'", p.s.len()))
+        }
+        let c = p.s.byte(p.at)
+        p.at += 1
+        if quote != 0 {
+            if c == '\\' {
+                p.at += 1
+            } else if c == quote {
+                quote = 0
+            }
+            continue
+        }
+        if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '{' || c == '[' {
+            depth += 1
+        } else if c == '}' || c == ']' {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+        }
+    }
+    .Ok(p.s[start..p.at].clone())
+}
+
+priv fn has_positive(tests: Vec<TextTest>) -> bool {
+    for t in tests {
+        if !t.negated {
+            return true
+        }
+    }
+    false
+}
+
+priv fn inapplicable(name: str, at: u64) -> Fail {
+    syntax("Option '${name}' isn't applicable here", at)
+}
+
+priv fn Parser.option(mut p: Parser, mut s: Selector, name: str, start: u64) -> Result<(), Fail> {
+    let current = s.var == 's'
+    if name == "name" {
+        if has_positive(s.names) {
+            return .Err(inapplicable(name, start))
+        }
+        let negated = p.negation()
+        let value = p.string()?
+        s.names.push(TextTest { negated, value })
+    } else if name == "distance" {
+        if s.distance is .Some(_) {
+            return .Err(inapplicable(name, start))
+        }
+        let at = p.at
+        let r = p.range(false)?
+        if (r.min ?? 0.0) < 0.0 || (r.max ?? 0.0) < 0.0 {
+            p.at = at
+            return .Err(syntax("Distance cannot be negative", at))
+        }
+        s.distance = .Some(r)
+    } else if name == "level" {
+        if s.level is .Some(_) {
+            return .Err(inapplicable(name, start))
+        }
+        let at = p.at
+        let r = p.range(true)?
+        if (r.min ?? 0.0) < 0.0 || (r.max ?? 0.0) < 0.0 {
+            p.at = at
+            return .Err(syntax("Level cannot be negative", at))
+        }
+        s.level = .Some(r)
+    } else if name == "x" || name == "y" || name == "z" || name == "dx" || name == "dy" || name == "dz" {
+        let taken = match name {
+            "x" => s.x.is_some(),
+            "y" => s.y.is_some(),
+            "z" => s.z.is_some(),
+            "dx" => s.dx.is_some(),
+            "dy" => s.dy.is_some(),
+            _ => s.dz.is_some(),
+        }
+        if taken {
+            return .Err(inapplicable(name, start))
+        }
+        let v: Option<f64> = .Some(p.double("double")?)
+        match name {
+            "x" => s.x = v,
+            "y" => s.y = v,
+            "z" => s.z = v,
+            "dx" => s.dx = v,
+            "dy" => s.dy = v,
+            _ => s.dz = v,
+        }
+    } else if name == "x_rotation" || name == "y_rotation" {
+        let taken = if name == "x_rotation" { s.x_rotation.is_some() } else { s.y_rotation.is_some() }
+        if taken {
+            return .Err(inapplicable(name, start))
+        }
+        let r: Option<Range> = .Some(p.range(false)?)
+        if name == "x_rotation" { s.x_rotation = r } else { s.y_rotation = r }
+    } else if name == "limit" {
+        if current || s.limit is .Some(_) {
+            return .Err(inapplicable(name, start))
+        }
+        let at = p.at
+        let n = p.int()?
+        if n < 1 {
+            p.at = at
+            return .Err(syntax("Limit must be at least 1", at))
+        }
+        s.limit = .Some(n)
+    } else if name == "sort" {
+        if current || s.sort is .Some(_) {
+            return .Err(inapplicable(name, start))
+        }
+        let at = p.at
+        let word = p.unquoted()
+        let order: SortOrder = match word {
+            "nearest" => .Nearest,
+            "furthest" => .Furthest,
+            "random" => .Random,
+            "arbitrary" => .Arbitrary,
+            _ => {
+                p.at = at
+                return .Err(syntax("Invalid or unknown sort type '${word}'", at))
+            },
+        }
+        s.sort = .Some(order)
+    } else if name == "gamemode" {
+        if has_positive(s.gamemodes) {
+            return .Err(inapplicable(name, start))
+        }
+        let at = p.at
+        let negated = p.negation()
+        let word = p.unquoted()
+        if word != "survival" && word != "creative" && word != "adventure" && word != "spectator" {
+            p.at = at
+            return .Err(syntax("Invalid or unknown game mode '${word}'", at))
+        }
+        s.gamemodes.push(TextTest { negated, value: word })
+    } else if name == "team" {
+        if has_positive(s.teams) {
+            return .Err(inapplicable(name, start))
+        }
+        let negated = p.negation()
+        s.teams.push(TextTest { negated, value: p.unquoted() })
+    } else if name == "type" {
+        if s.type_limited {
+            return .Err(inapplicable(name, start))
+        }
+        let at = p.at
+        let negated = p.negation()
+        if p.peek() == '#' {
+            p.at += 1
+            let tag = p.identifier()
+            // Players are in no entity type tag.
+            if !negated {
+                s.impossible = true
+            }
+            let _ = tag
+        } else {
+            let id = p.identifier()
+            let known = match vanilla.Registry.by_name("minecraft:entity_type") {
+                .Some(r) => r.entry_id(id).is_some(),
+                .None => id == "minecraft:player",
+            }
+            if !known {
+                p.at = at
+                return .Err(syntax("Invalid or unknown entity type '${id}'", at))
+            }
+            if !negated {
+                s.type_limited = true
+            }
+            s.types.push(TextTest { negated, value: id })
+        }
+    } else if name == "tag" {
+        let negated = p.negation()
+        s.tags.push(TextTest { negated, value: p.unquoted() })
+    } else if name == "nbt" {
+        let negated = p.negation()
+        let text = p.braced()?
+        let empty = text.replace(" ", "") == "{}"
+        if empty == negated {
+            s.impossible = true
+        }
+    } else if name == "scores" || name == "advancements" {
+        let text = p.braced()?
+        if text.replace(" ", "") != "{}" {
+            s.impossible = true
+        }
+    } else if name == "predicate" {
+        let negated = p.negation()
+        let _ = p.identifier()
+        if !negated {
+            s.impossible = true
+        }
+    } else {
+        p.at = start
+        return .Err(syntax("Unknown option '${name}'", start))
+    }
+    .Ok(())
+}
+
+/// An entity argument: a selector, a player name or a UUID.
+pub fn Parser.selector(mut p: Parser) -> Result<Selector, Fail> {
+    let start = p.at
+    if p.peek() != '@' {
+        let text = p.string()?
+        if parse_uuid(text) is .Some(u) {
+            return .Ok(Selector { uuid: .Some(u), end: p.at })
+        }
+        if text.is_empty() || text.len() > 16 {
+            p.at = start
+            return .Err(syntax("Invalid name or UUID", start))
+        }
+        return .Ok(Selector { name: text, end: p.at })
+    }
+    p.at += 1
+    if p.at_end() {
+        return .Err(syntax("Missing selector type", p.at))
+    }
+    let v = p.peek()
+    if v != 'a' && v != 'p' && v != 'r' && v != 's' && v != 'e' && v != 'n' {
+        let shown = p.s[p.at..p.at + 1].clone()
+        return .Err(syntax("Unknown selector type '@${shown}'", p.at))
+    }
+    p.at += 1
+    let s = Selector { var: v }
+    if p.peek() == '[' {
+        p.at += 1
+        p.skip_spaces()
+        loop {
+            if p.at_end() || p.peek() == ']' {
+                break
+            }
+            p.skip_spaces()
+            let name_start = p.at
+            let name = p.string()?
+            if name.is_empty() {
+                return .Err(syntax("Expected end of options", name_start))
+            }
+            let known: Vec<str> = ["name", "distance", "level", "x", "y", "z", "dx", "dy", "dz", "x_rotation", "y_rotation", "limit", "sort", "gamemode", "team", "type", "tag", "nbt", "scores", "advancements", "predicate"]
+            if !known.contains(name) {
+                p.at = name_start
+                return .Err(syntax("Unknown option '${name}'", name_start))
+            }
+            p.skip_spaces()
+            if p.peek() != '=' {
+                return .Err(syntax("Expected value for option '${name}'", p.at))
+            }
+            p.at += 1
+            p.skip_spaces()
+            p.option(mut s, name, name_start)?
+            p.skip_spaces()
+            if p.peek() == ',' {
+                p.at += 1
+                p.skip_spaces()
+                continue
+            }
+            if p.peek() != ']' {
+                return .Err(syntax("Expected end of options", p.at))
+            }
+        }
+        if p.at_end() {
+            return .Err(syntax("Expected end of options", p.at))
+        }
+        p.at += 1
+    }
+    s.end = p.at
+    .Ok(s)
+}

@@ -1,0 +1,609 @@
+namespace protocol
+
+// Recipe book and recipe display codecs (26.4.1 RecipeDisplay, SlotDisplay, ItemStackTemplate).
+// Item stacks inside displays use `Slot` for the item, count and component patch. The field type
+// can change to the full component codec later without a change to the packet layouts.
+
+/// Nested slot displays deeper than this are refused, so hostile input cannot exhaust the stack.
+/// Vanilla data nests at most three levels.
+pub const INV_MAX_DISPLAY_DEPTH: u64 = 32
+priv const INV_MAX_PATCH_ENTRIES: u64 = 256
+
+/// A registry id that must be below the size of a static vanilla registry, as `byIdOrThrow`
+/// requires.
+pub fn inv_read_registry_id(mut r: Reader, reg: vanilla.Registry) -> u32 fails { DecodeError } {
+    let v = r.var_int()?
+    if v < 0 || v.to_u32() >= reg.len() { fail .InvalidValue }
+    v.to_u32()
+}
+
+/// A prefixed array count in `0..=max`. Every element takes at least one byte, so a count above
+/// the bytes left cannot be honest and is refused before any allocation.
+pub fn inv_read_count(mut r: Reader, max: u64) -> u64 fails { DecodeError } {
+    let n = r.array_len(max)?
+    if n > r.remaining() { fail .Truncated }
+    n
+}
+
+/// `OPTIONAL_VAR_INT`: 0 is absent, any other value is the number plus one (Java int wrap).
+pub fn inv_read_optional_var_int(mut r: Reader) -> Option<i32> fails { DecodeError } {
+    let raw = r.var_int()?
+    if raw == 0 { return .None }
+    if raw == std.i32.MIN { return .Some(std.i32.MAX) }
+    .Some(raw - 1)
+}
+
+pub fn inv_write_optional_var_int(mut w: Writer, v: Option<i32>) {
+    match v {
+        .None => w.var_int(0),
+        .Some(x) => w.var_int(if x == std.i32.MAX { std.i32.MIN } else { x + 1 }),
+    }
+}
+
+/// One component list without length prefixes, as in `DataComponentPatch` (added part) and
+/// `DataComponentExactPredicate`.
+pub fn inv_read_components(mut r: Reader, n: u64) -> Vec<Component> fails { DecodeError } {
+    let out: Vec<Component> = []
+    for _ in 0..n {
+        let kind = inv_read_registry_id(mut r, vanilla.Registry.DATA_COMPONENT_TYPE)?
+        out.push(Component { kind, value: read_component_value(mut r, kind)? })
+    }
+    out
+}
+
+pub fn inv_write_components(mut w: Writer, list: [Component]) fails { EncodeError } {
+    for c in list {
+        if c.value is .Raw(_) { fail .ValueOutOfRange }
+        w.var_int(c.kind.to_i32())
+        write_component_value(c.value, mut w)?
+    }
+}
+
+/// `ItemStackTemplate`: item id first, then count and the component patch. The item must not be
+/// air. The value is kept in a `Slot`.
+pub fn inv_read_template(mut r: Reader) -> Slot fails { DecodeError } {
+    let item = inv_read_registry_id(mut r, vanilla.Registry.ITEM)?
+    if item == vanilla.id.item.AIR { fail .InvalidValue }
+    let count = r.var_int()?
+    let na = r.array_len(INV_MAX_PATCH_ENTRIES)?
+    let nr = r.array_len(INV_MAX_PATCH_ENTRIES)?
+    let added = inv_read_components(mut r, na)?
+    let removed: Vec<u32> = []
+    for _ in 0..nr { removed.push(inv_read_registry_id(mut r, vanilla.Registry.DATA_COMPONENT_TYPE)?) }
+    Slot { count, item: item.to_i32(), added, removed }
+}
+
+pub fn inv_write_template(mut w: Writer, s: Slot) fails { EncodeError } {
+    if s.item <= 0 { fail .ValueOutOfRange }
+    w.var_int(s.item)
+    w.var_int(s.count)
+    w.array_len(s.added.len())?
+    w.array_len(s.removed.len())?
+    inv_write_components(mut w, s.added)?
+    for k in s.removed { w.var_int(k.to_i32()) }
+}
+
+/// A `HolderSet<Item>`: a tag, or a direct list of item ids. On the wire a VarInt 0 is followed
+/// by the tag name; any other value is the list size plus one.
+@derive(Eq, Show)
+pub enum ItemSet {
+    Tag(core.Identifier),
+    Direct(Vec<u32>),
+}
+
+pub fn ItemSet.decode(mut r: Reader) -> ItemSet fails { DecodeError } {
+    let n = r.var_int()?
+    if n == 0 { return ItemSet.Tag(r.identifier()?) }
+    if n < 0 { fail .NegativeLength }
+    let len = n.to_u64() - 1
+    if len > r.remaining() { fail .Truncated }
+    let ids: Vec<u32> = Vec.with_capacity(len)
+    for _ in 0..len { ids.push(inv_read_registry_id(mut r, vanilla.Registry.ITEM)?) }
+    ItemSet.Direct(ids)
+}
+
+pub fn ItemSet.encode(s: ItemSet, mut w: Writer) fails { EncodeError } {
+    match s {
+        .Tag(id) => {
+            w.var_int(0)
+            w.identifier(id)?
+        },
+        .Direct(ids) => {
+            if ids.len() >= MAX_I32_U64 { fail .ValueOutOfRange }
+            w.length(ids.len() + 1)?
+            for i in ids { w.var_int(i.to_i32()) }
+        },
+    }
+}
+
+/// An `Ingredient`: a non-empty item set without air, as the vanilla constructor requires.
+pub fn inv_read_ingredient(mut r: Reader) -> ItemSet fails { DecodeError } {
+    let s = ItemSet.decode(mut r)?
+    if s is .Direct(ids) {
+        if ids.is_empty() || ids.contains(vanilla.id.item.AIR) { fail .InvalidValue }
+    }
+    s
+}
+
+/// A trim pattern holder: a registry id, or an inline pattern (asset id, description, decal).
+@derive(Eq, Show)
+pub enum TrimPatternRef {
+    Registry(u32),
+    Direct { asset: core.Identifier, description: Text, decal: bool },
+}
+
+pub fn TrimPatternRef.decode(mut r: Reader) -> TrimPatternRef fails { DecodeError } {
+    let n = r.var_int()?
+    if n < 0 { fail .InvalidValue }
+    if n > 0 { return TrimPatternRef.Registry((n - 1).to_u32()) }
+    let asset = r.identifier()?
+    let description = r.text()?
+    TrimPatternRef.Direct { asset, description, decal: r.bool()? }
+}
+
+pub fn TrimPatternRef.encode(p: TrimPatternRef, mut w: Writer) fails { EncodeError } {
+    match p {
+        .Registry(id) => {
+            if id.to_u64() >= MAX_I32_U64 { fail .ValueOutOfRange }
+            w.var_int(id.to_i32() + 1)
+        },
+        .Direct { asset, description, decal } => {
+            w.var_int(0)
+            w.identifier(asset)?
+            w.text(description)?
+            w.bool(decal)
+        },
+    }
+}
+
+/// A `SlotDisplay`: how the recipe book shows one slot. The wire form is a
+/// `minecraft:slot_display` registry id, then the fields of that type.
+@derive(Eq, Show)
+pub enum SlotDisplay {
+    Empty,
+    AnyFuel,
+    WithAnyPotion(SlotDisplay),
+    OnlyWithComponent { contents: SlotDisplay, component: u32 },
+    Item(u32),
+    ItemStack(Slot),
+    Tag(ItemSet),
+    Dyed { dye: SlotDisplay, target: SlotDisplay },
+    SmithingTrim { base: SlotDisplay, material: SlotDisplay, pattern: TrimPatternRef },
+    WithRemainder { input: SlotDisplay, remainder: SlotDisplay },
+    Composite(Vec<SlotDisplay>),
+}
+
+pub fn SlotDisplay.decode(mut r: Reader) -> SlotDisplay fails { DecodeError } {
+    inv_read_slot_display(mut r, 0)?
+}
+
+priv fn inv_read_slot_display(mut r: Reader, depth: u64) -> SlotDisplay fails { DecodeError } {
+    if depth >= INV_MAX_DISPLAY_DEPTH { fail .InvalidValue }
+    let kind = inv_read_registry_id(mut r, vanilla.Registry.SLOT_DISPLAY)?
+    let d = depth + 1
+    if kind == vanilla.id.slot_display.EMPTY {
+        SlotDisplay.Empty
+    } else if kind == vanilla.id.slot_display.ANY_FUEL {
+        SlotDisplay.AnyFuel
+    } else if kind == vanilla.id.slot_display.WITH_ANY_POTION {
+        SlotDisplay.WithAnyPotion(inv_read_slot_display(mut r, d)?)
+    } else if kind == vanilla.id.slot_display.ONLY_WITH_COMPONENT {
+        let contents = inv_read_slot_display(mut r, d)?
+        SlotDisplay.OnlyWithComponent { contents, component: inv_read_registry_id(mut r, vanilla.Registry.DATA_COMPONENT_TYPE)? }
+    } else if kind == vanilla.id.slot_display.ITEM {
+        SlotDisplay.Item(inv_read_registry_id(mut r, vanilla.Registry.ITEM)?)
+    } else if kind == vanilla.id.slot_display.ITEM_STACK {
+        SlotDisplay.ItemStack(inv_read_template(mut r)?)
+    } else if kind == vanilla.id.slot_display.TAG {
+        SlotDisplay.Tag(ItemSet.decode(mut r)?)
+    } else if kind == vanilla.id.slot_display.DYED {
+        let dye = inv_read_slot_display(mut r, d)?
+        SlotDisplay.Dyed { dye, target: inv_read_slot_display(mut r, d)? }
+    } else if kind == vanilla.id.slot_display.SMITHING_TRIM {
+        let base = inv_read_slot_display(mut r, d)?
+        let material = inv_read_slot_display(mut r, d)?
+        SlotDisplay.SmithingTrim { base, material, pattern: TrimPatternRef.decode(mut r)? }
+    } else if kind == vanilla.id.slot_display.WITH_REMAINDER {
+        let input = inv_read_slot_display(mut r, d)?
+        SlotDisplay.WithRemainder { input, remainder: inv_read_slot_display(mut r, d)? }
+    } else if kind == vanilla.id.slot_display.COMPOSITE {
+        SlotDisplay.Composite(inv_read_display_list(mut r, d)?)
+    } else {
+        fail .InvalidEnum
+    }
+}
+
+priv fn inv_read_display_list(mut r: Reader, depth: u64) -> Vec<SlotDisplay> fails { DecodeError } {
+    let n = inv_read_count(mut r, MAX_I32_U64)?
+    let out: Vec<SlotDisplay> = []
+    for _ in 0..n { out.push(inv_read_slot_display(mut r, depth)?) }
+    out
+}
+
+pub fn SlotDisplay.encode(s: SlotDisplay, mut w: Writer) fails { EncodeError } {
+    match s {
+        .Empty => w.var_int(vanilla.id.slot_display.EMPTY.to_i32()),
+        .AnyFuel => w.var_int(vanilla.id.slot_display.ANY_FUEL.to_i32()),
+        .WithAnyPotion(c) => {
+            w.var_int(vanilla.id.slot_display.WITH_ANY_POTION.to_i32())
+            c.encode(mut w)?
+        },
+        .OnlyWithComponent { contents, component } => {
+            w.var_int(vanilla.id.slot_display.ONLY_WITH_COMPONENT.to_i32())
+            contents.encode(mut w)?
+            w.var_int(component.to_i32())
+        },
+        .Item(id) => {
+            w.var_int(vanilla.id.slot_display.ITEM.to_i32())
+            w.var_int(id.to_i32())
+        },
+        .ItemStack(stack) => {
+            w.var_int(vanilla.id.slot_display.ITEM_STACK.to_i32())
+            inv_write_template(mut w, stack)?
+        },
+        .Tag(set) => {
+            w.var_int(vanilla.id.slot_display.TAG.to_i32())
+            set.encode(mut w)?
+        },
+        .Dyed { dye, target } => {
+            w.var_int(vanilla.id.slot_display.DYED.to_i32())
+            dye.encode(mut w)?
+            target.encode(mut w)?
+        },
+        .SmithingTrim { base, material, pattern } => {
+            w.var_int(vanilla.id.slot_display.SMITHING_TRIM.to_i32())
+            base.encode(mut w)?
+            material.encode(mut w)?
+            pattern.encode(mut w)?
+        },
+        .WithRemainder { input, remainder } => {
+            w.var_int(vanilla.id.slot_display.WITH_REMAINDER.to_i32())
+            input.encode(mut w)?
+            remainder.encode(mut w)?
+        },
+        .Composite(list) => {
+            w.var_int(vanilla.id.slot_display.COMPOSITE.to_i32())
+            inv_write_display_list(mut w, list)?
+        },
+    }
+}
+
+priv fn inv_write_display_list(mut w: Writer, list: [SlotDisplay]) fails { EncodeError } {
+    w.array_len(list.len())?
+    for x in list { x.encode(mut w)? }
+}
+
+/// A `RecipeDisplay`: a `minecraft:recipe_display` registry id, then the fields of that type.
+@derive(Eq, Show)
+pub enum RecipeDisplay {
+    Shapeless { ingredients: Vec<SlotDisplay>, result: SlotDisplay, station: SlotDisplay },
+    Shaped { width: i32, height: i32, ingredients: Vec<SlotDisplay>, result: SlotDisplay, station: SlotDisplay },
+    Furnace { ingredient: SlotDisplay, fuel: SlotDisplay, result: SlotDisplay, station: SlotDisplay, duration: i32, experience: f32 },
+    Stonecutter { input: SlotDisplay, result: SlotDisplay, station: SlotDisplay },
+    Smithing { template: SlotDisplay, base: SlotDisplay, addition: SlotDisplay, result: SlotDisplay, station: SlotDisplay },
+}
+
+/// Java `width * height` with int overflow, as the vanilla size check computes it.
+priv fn inv_java_mul(a: i32, b: i32) -> i32 {
+    ((a.to_i64() * b.to_i64()).to_u64() & 0xFFFFFFFF).to_u32().to_i32()
+}
+
+pub fn RecipeDisplay.decode(mut r: Reader) -> RecipeDisplay fails { DecodeError } {
+    let kind = inv_read_registry_id(mut r, vanilla.Registry.RECIPE_DISPLAY)?
+    if kind == vanilla.id.recipe_display.CRAFTING_SHAPELESS {
+        let ingredients = inv_read_display_list(mut r, 0)?
+        let result = SlotDisplay.decode(mut r)?
+        RecipeDisplay.Shapeless { ingredients, result, station: SlotDisplay.decode(mut r)? }
+    } else if kind == vanilla.id.recipe_display.CRAFTING_SHAPED {
+        let width = r.var_int()?
+        let height = r.var_int()?
+        let ingredients = inv_read_display_list(mut r, 0)?
+        if ingredients.len().to_i64() != inv_java_mul(width, height).to_i64() { fail .InvalidValue }
+        let result = SlotDisplay.decode(mut r)?
+        RecipeDisplay.Shaped { width, height, ingredients, result, station: SlotDisplay.decode(mut r)? }
+    } else if kind == vanilla.id.recipe_display.FURNACE {
+        let ingredient = SlotDisplay.decode(mut r)?
+        let fuel = SlotDisplay.decode(mut r)?
+        let result = SlotDisplay.decode(mut r)?
+        let station = SlotDisplay.decode(mut r)?
+        let duration = r.var_int()?
+        RecipeDisplay.Furnace { ingredient, fuel, result, station, duration, experience: r.f32()? }
+    } else if kind == vanilla.id.recipe_display.STONECUTTER {
+        let input = SlotDisplay.decode(mut r)?
+        let result = SlotDisplay.decode(mut r)?
+        RecipeDisplay.Stonecutter { input, result, station: SlotDisplay.decode(mut r)? }
+    } else if kind == vanilla.id.recipe_display.SMITHING {
+        let template = SlotDisplay.decode(mut r)?
+        let base = SlotDisplay.decode(mut r)?
+        let addition = SlotDisplay.decode(mut r)?
+        let result = SlotDisplay.decode(mut r)?
+        RecipeDisplay.Smithing { template, base, addition, result, station: SlotDisplay.decode(mut r)? }
+    } else {
+        fail .InvalidEnum
+    }
+}
+
+pub fn RecipeDisplay.encode(d: RecipeDisplay, mut w: Writer) fails { EncodeError } {
+    match d {
+        .Shapeless { ingredients, result, station } => {
+            w.var_int(vanilla.id.recipe_display.CRAFTING_SHAPELESS.to_i32())
+            inv_write_display_list(mut w, ingredients)?
+            result.encode(mut w)?
+            station.encode(mut w)?
+        },
+        .Shaped { width, height, ingredients, result, station } => {
+            if ingredients.len().to_i64() != inv_java_mul(width, height).to_i64() { fail .ValueOutOfRange }
+            w.var_int(vanilla.id.recipe_display.CRAFTING_SHAPED.to_i32())
+            w.var_int(width)
+            w.var_int(height)
+            inv_write_display_list(mut w, ingredients)?
+            result.encode(mut w)?
+            station.encode(mut w)?
+        },
+        .Furnace { ingredient, fuel, result, station, duration, experience } => {
+            w.var_int(vanilla.id.recipe_display.FURNACE.to_i32())
+            ingredient.encode(mut w)?
+            fuel.encode(mut w)?
+            result.encode(mut w)?
+            station.encode(mut w)?
+            w.var_int(duration)
+            w.f32(experience)
+        },
+        .Stonecutter { input, result, station } => {
+            w.var_int(vanilla.id.recipe_display.STONECUTTER.to_i32())
+            input.encode(mut w)?
+            result.encode(mut w)?
+            station.encode(mut w)?
+        },
+        .Smithing { template, base, addition, result, station } => {
+            w.var_int(vanilla.id.recipe_display.SMITHING.to_i32())
+            template.encode(mut w)?
+            base.encode(mut w)?
+            addition.encode(mut w)?
+            result.encode(mut w)?
+            station.encode(mut w)?
+        },
+    }
+}
+
+/// A `RecipeDisplayEntry`: display id, display, optional group, `minecraft:recipe_book_category`
+/// id and the optional crafting requirements (ingredients).
+@derive(Eq, Show)
+pub struct RecipeDisplayEntry {
+    pub id: i32,
+    pub display: RecipeDisplay,
+    pub group: Option<i32> = .None,
+    pub category: u32,
+    pub requirements: Option<Vec<ItemSet>> = .None,
+}
+
+pub fn RecipeDisplayEntry.decode(mut r: Reader) -> RecipeDisplayEntry fails { DecodeError } {
+    let id = r.var_int()?
+    let display = RecipeDisplay.decode(mut r)?
+    let group = inv_read_optional_var_int(mut r)?
+    let category = inv_read_registry_id(mut r, vanilla.Registry.RECIPE_BOOK_CATEGORY)?
+    let requirements: Option<Vec<ItemSet>> = if r.present()? {
+        let n = inv_read_count(mut r, MAX_I32_U64)?
+        let list: Vec<ItemSet> = []
+        for _ in 0..n { list.push(inv_read_ingredient(mut r)?) }
+        .Some(list)
+    } else {
+        .None
+    }
+    RecipeDisplayEntry { id, display, group, category, requirements }
+}
+
+pub fn RecipeDisplayEntry.encode(e: RecipeDisplayEntry, mut w: Writer) fails { EncodeError } {
+    w.var_int(e.id)
+    e.display.encode(mut w)?
+    inv_write_optional_var_int(mut w, e.group)
+    w.var_int(e.category.to_i32())
+    match e.requirements {
+        .None => w.present(false),
+        .Some(list) => {
+            w.present(true)
+            w.array_len(list.len())?
+            for s in list { s.encode(mut w)? }
+        },
+    }
+}
+
+pub const RECIPE_FLAG_NOTIFICATION: u8 = 1
+pub const RECIPE_FLAG_HIGHLIGHT: u8 = 2
+
+/// One recipe in `minecraft:recipe_book_add`, with its flags (1 = show a notification,
+/// 2 = highlight as new).
+@derive(Eq, Show)
+pub struct RecipeBookEntry {
+    pub contents: RecipeDisplayEntry,
+    pub flags: u8 = 0,
+}
+
+/// Clientbound `minecraft:recipe_book_add`.
+@derive(Eq, Show)
+pub struct RecipeBookAdd {
+    pub entries: Vec<RecipeBookEntry>,
+    pub replace: bool,
+}
+
+pub fn RecipeBookAdd.decode(mut r: Reader) -> RecipeBookAdd fails { DecodeError } {
+    let n = inv_read_count(mut r, MAX_I32_U64)?
+    let entries: Vec<RecipeBookEntry> = []
+    for _ in 0..n {
+        let contents = RecipeDisplayEntry.decode(mut r)?
+        entries.push(RecipeBookEntry { contents, flags: r.u8()? })
+    }
+    RecipeBookAdd { entries, replace: r.bool()? }
+}
+
+pub fn RecipeBookAdd.encode(p: RecipeBookAdd, mut w: Writer) fails { EncodeError } {
+    w.array_len(p.entries.len())?
+    for e in p.entries {
+        e.contents.encode(mut w)?
+        w.u8(e.flags)
+    }
+    w.bool(p.replace)
+}
+
+/// Clientbound `minecraft:recipe_book_remove`: recipe display ids.
+@derive(Eq, Show)
+pub struct RecipeBookRemove {
+    pub recipes: Vec<i32>,
+}
+
+pub fn RecipeBookRemove.decode(mut r: Reader) -> RecipeBookRemove fails { DecodeError } {
+    let n = inv_read_count(mut r, MAX_I32_U64)?
+    let recipes: Vec<i32> = Vec.with_capacity(n)
+    for _ in 0..n { recipes.push(r.var_int()?) }
+    RecipeBookRemove { recipes }
+}
+
+pub fn RecipeBookRemove.encode(p: RecipeBookRemove, mut w: Writer) fails { EncodeError } {
+    w.array_len(p.recipes.len())?
+    for id in p.recipes { w.var_int(id) }
+}
+
+/// Clientbound `minecraft:place_ghost_recipe`.
+@derive(Eq, Show)
+pub struct PlaceGhostRecipe {
+    pub window_id: i32,
+    pub recipe: RecipeDisplay,
+}
+
+pub fn PlaceGhostRecipe.decode(mut r: Reader) -> PlaceGhostRecipe fails { DecodeError } {
+    let window_id = r.var_int()?
+    PlaceGhostRecipe { window_id, recipe: RecipeDisplay.decode(mut r)? }
+}
+
+pub fn PlaceGhostRecipe.encode(p: PlaceGhostRecipe, mut w: Writer) fails { EncodeError } {
+    w.var_int(p.window_id)
+    p.recipe.encode(mut w)?
+}
+
+/// One `RecipePropertySet`: a `minecraft:recipe_property_set` key and its item ids.
+@derive(Eq, Show)
+pub struct RecipePropertySet {
+    pub id: core.Identifier,
+    pub items: Vec<u32>,
+}
+
+/// One stonecutter recipe: the input ingredient and the display of the option.
+@derive(Eq, Show)
+pub struct StonecutterEntry {
+    pub input: ItemSet,
+    pub display: SlotDisplay,
+}
+
+/// Clientbound `minecraft:update_recipes`: the property sets (in wire order) and the
+/// stonecutter recipes.
+@derive(Eq, Show)
+pub struct UpdateRecipes {
+    pub property_sets: Vec<RecipePropertySet>,
+    pub stonecutter: Vec<StonecutterEntry>,
+}
+
+pub fn UpdateRecipes.decode(mut r: Reader) -> UpdateRecipes fails { DecodeError } {
+    let n = inv_read_count(mut r, MAX_I32_U64)?
+    let property_sets: Vec<RecipePropertySet> = []
+    for _ in 0..n {
+        let id = r.identifier()?
+        let m = inv_read_count(mut r, MAX_I32_U64)?
+        let items: Vec<u32> = Vec.with_capacity(m)
+        for _ in 0..m { items.push(inv_read_registry_id(mut r, vanilla.Registry.ITEM)?) }
+        property_sets.push(RecipePropertySet { id, items })
+    }
+    let k = inv_read_count(mut r, MAX_I32_U64)?
+    let stonecutter: Vec<StonecutterEntry> = []
+    for _ in 0..k {
+        let input = inv_read_ingredient(mut r)?
+        stonecutter.push(StonecutterEntry { input, display: SlotDisplay.decode(mut r)? })
+    }
+    UpdateRecipes { property_sets, stonecutter }
+}
+
+pub fn UpdateRecipes.encode(p: UpdateRecipes, mut w: Writer) fails { EncodeError } {
+    w.array_len(p.property_sets.len())?
+    for s in p.property_sets {
+        w.identifier(s.id)?
+        w.array_len(s.items.len())?
+        for i in s.items { w.var_int(i.to_i32()) }
+    }
+    w.array_len(p.stonecutter.len())?
+    for e in p.stonecutter {
+        e.input.encode(mut w)?
+        e.display.encode(mut w)?
+    }
+}
+
+/// Serverbound `minecraft:place_recipe`: fill the grid with a recipe from the book.
+@derive(Copy, Eq, Show)
+pub struct PlaceRecipe {
+    pub window_id: i32,
+    pub recipe: i32,
+    pub use_max_items: bool,
+}
+
+pub fn PlaceRecipe.decode(mut r: Reader) -> PlaceRecipe fails { DecodeError } {
+    let window_id = r.var_int()?
+    let recipe = r.var_int()?
+    PlaceRecipe { window_id, recipe, use_max_items: r.bool()? }
+}
+
+pub fn PlaceRecipe.encode(p: PlaceRecipe, mut w: Writer) {
+    w.var_int(p.window_id)
+    w.var_int(p.recipe)
+    w.bool(p.use_max_items)
+}
+
+/// The recipe book types, in vanilla `RecipeBookType` order.
+@derive(Copy, Eq, Show)
+pub enum RecipeBookType { Crafting, Furnace, BlastFurnace, Smoker }
+
+pub fn RecipeBookType.from_id(id: i32) -> RecipeBookType fails { DecodeError } {
+    match id {
+        0 => RecipeBookType.Crafting,
+        1 => RecipeBookType.Furnace,
+        2 => RecipeBookType.BlastFurnace,
+        3 => RecipeBookType.Smoker,
+        _ => fail .InvalidEnum,
+    }
+}
+
+pub fn RecipeBookType.id(t: RecipeBookType) -> i32 {
+    match t { .Crafting => 0, .Furnace => 1, .BlastFurnace => 2, .Smoker => 3 }
+}
+
+/// Serverbound `minecraft:recipe_book_change_settings`. An unknown book type is refused, as
+/// vanilla `readEnum` does.
+@derive(Copy, Eq, Show)
+pub struct RecipeBookChangeSettings {
+    pub book: RecipeBookType,
+    pub open: bool,
+    pub filtering: bool,
+}
+
+pub fn RecipeBookChangeSettings.decode(mut r: Reader) -> RecipeBookChangeSettings fails { DecodeError } {
+    let book = RecipeBookType.from_id(r.var_int()?)?
+    let open = r.bool()?
+    RecipeBookChangeSettings { book, open, filtering: r.bool()? }
+}
+
+pub fn RecipeBookChangeSettings.encode(p: RecipeBookChangeSettings, mut w: Writer) {
+    w.var_int(p.book.id())
+    w.bool(p.open)
+    w.bool(p.filtering)
+}
+
+/// Serverbound `minecraft:recipe_book_seen_recipe`: a recipe display id.
+@derive(Copy, Eq, Show)
+pub struct RecipeBookSeenRecipe {
+    pub recipe: i32,
+}
+
+pub fn RecipeBookSeenRecipe.decode(mut r: Reader) -> RecipeBookSeenRecipe fails { DecodeError } {
+    RecipeBookSeenRecipe { recipe: r.var_int()? }
+}
+
+pub fn RecipeBookSeenRecipe.encode(p: RecipeBookSeenRecipe, mut w: Writer) {
+    w.var_int(p.recipe)
+}

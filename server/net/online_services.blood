@@ -1,0 +1,139 @@
+namespace coagulate.online
+
+const DISCOVERY_URL: str = "https://discovery.minecraftservices.com/minecraft/client"
+const MAX_BODY: u64 = 1048576
+
+pub struct Services {
+    priv verify_url: str
+    priv keys_url: str
+}
+
+pub struct Profile {
+    pub uuid: core.Uuid
+    pub name: str
+    pub properties: Vec<protocol.ProfileProperty>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Unavailable {}
+
+priv fn endpoint(raw: str, allow_http: bool) -> Option<str> {
+    if raw.len() > 8192 { return .None }
+    let url = (try std.url.parse(raw)).ok()?
+    if url.scheme != "https" && !(allow_http && url.scheme == "http") { return .None }
+    if url.host == "" || url.userinfo != "" || url.fragment.is_some() { return .None }
+    .Some(url.text)
+}
+
+priv fn request(url: str) -> std.sys.Command {
+    let cmd = std.sys.command("curl")
+    let proto = if url.starts_with("http://") { "=http" } else { "=https" }
+    cmd.args = ["-q", "--silent", "--globoff", "--noproxy", "*", "--proto", proto, "--connect-timeout", "5",
+        "--max-time", "10", "--max-filesize", "$MAX_BODY", "--write-out", "\n%{http_code}", "--url", url.clone()]
+    std.sys.timeout(mut cmd, 12000000000)
+    cmd
+}
+
+priv fn response(output: str) -> Option<str> fails { Unavailable } {
+    let .Ok(parts) = try std.text.rsplit_once(output, "\n") else { fail Unavailable {} }
+    if parts.before.len() > MAX_BODY { fail Unavailable {} }
+    if parts.after == "204" || parts.after.starts_with("4") { return .None }
+    if parts.after != "200" { fail Unavailable {} }
+    .Some(parts.before)
+}
+
+priv fn get(cmd: std.sys.Command) -> Option<str> needs { std.sys.Process } fails { Unavailable } {
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = result else { fail Unavailable {} }
+    response(out.stdout)?
+}
+
+priv fn parse_services(body: str, allow_http: bool) -> Option<Services> {
+    let root = (try std.json.Value.parse(body)).ok()?
+    let doc = root.get_view("discovery")?
+    let session = doc.get_view("session")?.get_view("endpoints")?.get_view("verify")?
+    let auth = doc.get_view("authentication")?.get_view("endpoints")?.get_view("getPublicKeys")?
+    let verify_url = endpoint(session.get_view("uri")?.as_str()?, allow_http)?
+    let keys_url = endpoint(auth.get_view("uri")?.as_str()?, allow_http)?
+    .Some(Services { verify_url, keys_url })
+}
+
+pub fn discover() -> Option<Services> needs { std.sys.Process, std.sys.Env } {
+    let custom = std.sys.Env.var("COAGULATE_DISCOVERY_URL")
+    let url = endpoint(custom ?? DISCOVERY_URL, custom.is_some())?
+    let .Ok(.Some(body)) = try get(request(url)) else { return .None }
+    parse_services(body, url.starts_with("http://"))
+}
+
+priv fn parse_keys(body: str) -> Vec<crypto.RsaPublicKey> {
+    let keys: Vec<crypto.RsaPublicKey> = []
+    let .Ok(root) = try std.json.Value.parse(body) else { return keys }
+    let .Some(entries) = root.get_view("playerCertificateKeys") else { return keys }
+    if !entries.is_array() { return keys }
+    for i in 0..entries.len() {
+        let .Some(entry) = entries.at_view(i) else { continue }
+        let .Some(field) = entry.get_view("publicKey") else { continue }
+        let .Some(text) = field.as_str() else { continue }
+        let .Ok(der) = try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) else { continue }
+        if (try crypto.RsaPublicKey.from_spki(der)) is .Ok(key) { keys.push(key) }
+    }
+    keys
+}
+
+pub fn Services.keys(s: Services) -> Vec<crypto.RsaPublicKey> needs { std.sys.Process } {
+    let .Ok(.Some(body)) = try get(request(s.keys_url)) else { return [] }
+    parse_keys(body)
+}
+
+priv fn parse_id(id: str) -> Option<core.Uuid> {
+    if id.len() == 36 { return coagulate.command.parse_uuid(id) }
+    if id.len() != 32 { return .None }
+    let bytes = (try std.enc.hex_decode_vec(id)).ok()?
+    let reader = protocol.Reader.new(bytes)
+    (try reader.uuid()).ok()
+}
+
+priv fn property_text(v: std.json.Value, limit: u64) -> Option<str> {
+    let text = v.as_str()?
+    if protocol.utf16_units(std.bytes.of_str(text)) > limit { return .None }
+    .Some(text)
+}
+
+priv fn parse_profile(doc: std.json.Value, name: str) -> Option<Profile> {
+    let uuid = parse_id(doc.get_view("id")?.as_str()?)?
+    let properties: Vec<protocol.ProfileProperty> = []
+    if doc.get_view("properties") is .Some(list) && !list.is_null() {
+        if !list.is_array() || list.len() > protocol.MAX_PROFILE_PROPERTIES { return .None }
+        for i in 0..list.len() {
+            let item = list.at_view(i)?
+            let key = property_text(item.get_view("name")?, protocol.PROPERTY_NAME_MAX_UNITS)?
+            let value = property_text(item.get_view("value")?, protocol.MAX_STRING_UNITS)?
+            let signature: Option<str> = if item.get_view("signature") is .Some(sig) && !sig.is_null() {
+                .Some(property_text(sig, protocol.PROPERTY_SIGNATURE_MAX_UNITS)?)
+            } else { .None }
+            properties.push(protocol.ProfileProperty { name: key, value, signature })
+        }
+    }
+    // Authlib 13 uses the requested name, including its original case.
+    .Some(Profile { uuid, name: name.clone(), properties })
+}
+
+priv fn verification(s: Services, name: str, digest: str, ip: str) -> std.sys.Command {
+    let cmd = request(s.verify_url)
+    std.sys.arg(mut cmd, "--url-query")
+    std.sys.arg(mut cmd, "username=$name")
+    std.sys.arg(mut cmd, "--url-query")
+    std.sys.arg(mut cmd, "serverId=$digest")
+    if ip != "" {
+        std.sys.arg(mut cmd, "--url-query")
+        std.sys.arg(mut cmd, "ip=$ip")
+    }
+    cmd
+}
+
+pub fn Services.verify(s: Services, name: str, digest: str, ip: str) -> Option<Profile> needs { std.sys.Process } fails { Unavailable } {
+    let .Some(body) = get(verification(s, name, digest, ip))? else { return .None }
+    if body.trim() == "" { return .None }
+    let .Ok(doc) = try std.json.Value.parse(body) else { fail Unavailable {} }
+    parse_profile(doc, name)
+}

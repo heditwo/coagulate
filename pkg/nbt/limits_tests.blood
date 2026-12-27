@@ -1,0 +1,183 @@
+namespace nbt
+
+priv fn nested_lists(depth: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0x09]
+    for _ in 1..depth {
+        out.push(0x09)
+        out.push_u32_be(1)
+    }
+    out.push(0x00)
+    out.push_u32_be(0)
+    out
+}
+
+priv fn nested_compounds(depth: u64) -> Vec<u8> {
+    let out: Vec<u8> = [0x0A]
+    for _ in 1..depth {
+        out.push(0x0A)
+        out.push_u16_be(0)
+    }
+    for _ in 0..depth {
+        out.push(0x00)
+    }
+    out
+}
+
+priv fn decode_fault(bytes: Vec<u8>, opts: Options) -> Option<Fault> {
+    let r = try decode_network(bytes, opts)
+    if r is .Err(e) { .Some(e.fault) } else { .None }
+}
+
+priv fn nested_tag(depth: u64) -> Tag {
+    loop (i: u64 = 1, t: Tag = Tag.empty_list(.End)) {
+        if i >= depth { break t }
+        continue(i + 1, Tag.list([t]))
+    }
+}
+
+test "512 nested lists decode and 513 do not" {
+    assert (try decode_network(nested_lists(512), Options.network())).is_ok()
+    assert decode_fault(nested_lists(513), Options.network()) == .Some(.DepthLimit { max: 512 })
+}
+
+test "512 nested compounds decode and 513 do not" {
+    assert (try decode_network(nested_compounds(512), Options.network())).is_ok()
+    assert decode_fault(nested_compounds(513), Options.network()) == .Some(.DepthLimit { max: 512 })
+}
+
+test "a smaller depth limit applies" {
+    let opts = Options { max_depth: 3 }
+    assert (try decode_network(nested_lists(3), opts)).is_ok()
+    assert decode_fault(nested_lists(4), opts) == .Some(.DepthLimit { max: 3 })
+}
+
+test "the encoder refuses more than 512 levels" {
+    assert (try encode_network(nested_tag(512))).is_ok()
+    let r = try encode_network(nested_tag(513))
+    assert r == .Err(EncodeError { fault: .DepthLimit { max: 512 } })
+    let bytes = encode_network(nested_tag(512))?
+    assert bytes == nested_lists(512)
+}
+
+test "quota counts as vanilla NbtAccounter" {
+    // Compound 48, key "name" 36 + 8, string "Bananrama" 36 + 18, entry 36: 182.
+    let bytes = hex("0a 08 0004 6e616d65 0009 42616e616e72616d61 00")
+    assert (try decode_network(bytes, Options { quota: 182 })).is_ok()
+    assert decode_fault(bytes, Options { quota: 181 }) == .Some(.QuotaExceeded { quota: 181 })
+}
+
+test "a byte array at the 2 MiB quota boundary" {
+    let n: u64 = 2_097_152 - 24
+    let ok: Vec<u8> = Vec.filled(5 + n, 0)
+    ok[0] = 0x07
+    ok.put_u32_be(1, n.to_u32())
+    assert (try decode_network(ok, Options.network())).is_ok()
+    let over: Vec<u8> = [0x07]
+    over.push_u32_be((n + 1).to_u32())
+    assert decode_fault(over, Options.network()) == .Some(.QuotaExceeded { quota: 2_097_152 })
+}
+
+test "a huge list length fails before allocation" {
+    let bytes = hex("09 0a 7fffffff")
+    assert decode_fault(bytes, Options.network()) == .Some(.QuotaExceeded { quota: 2_097_152 })
+    assert decode_fault(bytes, Options.file()) == .Some(.UnexpectedEnd)
+    let longs = hex("0c 7fffffff 00")
+    assert decode_fault(longs, Options.file()) == .Some(.UnexpectedEnd)
+}
+
+test "negative lengths are refused" {
+    assert decode_fault(hex("07 ffffffff"), Options.file()) == .Some(.NegativeLength { length: -1 })
+    assert decode_fault(hex("0b 80000000"), Options.file()) == .Some(.NegativeLength { length: -2147483648 })
+    assert decode_fault(hex("0c fffffffe"), Options.file()) == .Some(.NegativeLength { length: -2 })
+    assert decode_fault(hex("09 01 ffffffff"), Options.file()) == .Some(.NegativeLength { length: -1 })
+}
+
+test "a list of End with items is refused" {
+    let r = try decode_network(hex("09 00 00000001"), Options.network())
+    assert r == .Err(Error { at: 2, fault: .MissingListType })
+}
+
+test "invalid tag ids are refused" {
+    assert decode_fault(hex("0d"), Options.network()) == .Some(.InvalidTagType { id: 13 })
+    assert decode_fault(hex("ff"), Options.network()) == .Some(.InvalidTagType { id: 255 })
+    assert decode_fault(hex("0a 0d 0000 00"), Options.network()) == .Some(.InvalidTagType { id: 13 })
+    assert decode_fault(hex("09 0d 00000000"), Options.network()) == .Some(.InvalidTagType { id: 13 })
+}
+
+test "empty input is refused" {
+    let empty: Vec<u8> = []
+    assert decode_fault(empty, Options.network()) == .Some(.UnexpectedEnd)
+}
+
+test "a bad key string is refused with its offset" {
+    let r = try decode_network(hex("0a 01 0002 41 80 01 00"), Options.network())
+    assert r == .Err(Error { at: 5, fault: .MalformedString { fault: .Malformed } })
+}
+
+test "lone surrogates follow the option" {
+    let bytes = hex("08 0003 eda0bd")
+    assert decode_network(bytes.clone(), Options.network())? == Tag.string("\u{FFFD}")
+    let r = try decode_network(bytes, Options { surrogates: .Reject })
+    assert r == .Err(Error { at: 3, fault: .MalformedString { fault: .LoneSurrogate } })
+}
+
+test "every truncation of a valid tag fails without a trap" {
+    let full = hex("""
+        0a
+        01 0001 62 ff
+        02 0001 73 1234
+        05 0001 66 3fc00000
+        07 0002 6261 00000002 01ff
+        08 0001 73 0003 eda0bd
+        09 0002 6c69 0a 00000002 03 0001 78 00000001 00 00
+        0b 0002 6961 00000002 00000001 ffffffff
+        0c 0002 6c61 00000001 ffffffffffffffff
+        00
+        """)
+    assert (try decode_network(full, Options.network())).is_ok()
+    for n in 0..full.len() {
+        let part: Vec<u8> = full.view_of()[0..n].to_vec()
+        assert decode_fault(part, Options.network()) == .Some(.UnexpectedEnd)
+    }
+}
+
+test "the encoder refuses invalid trees" {
+    let mixed = Tag.List { kind: .Int, items: [.Int { value: 1 }, .Byte { value: 2 }] }
+    let r1 = try encode_network(mixed)
+    assert r1 == .Err(EncodeError { fault: .MixedList { expected: .Int, found: .Byte } })
+    let end_items = Tag.List { kind: .End, items: [Tag.End] }
+    let r2 = try encode_network(end_items)
+    assert r2 == .Err(EncodeError { fault: .EndInContainer })
+    let c = Compound.new()
+    c.put("x", Tag.End)
+    let r3 = try encode_network(.Compound { value: c })
+    assert r3 == .Err(EncodeError { fault: .EndInContainer })
+}
+
+test "a failed write leaves the buffer as it was" {
+    let out: Vec<u8> = [1, 2, 3]
+    let bad = Tag.List { kind: .Int, items: [.Int { value: 1 }, .Byte { value: 2 }] }
+    let r = try write_network(mut out, bad)
+    assert r.is_err()
+    assert out == [1, 2, 3]
+    write_network(mut out, .Byte { value: 4 })?
+    assert out == [1, 2, 3, 1, 4]
+}
+
+test "many duplicate keys stay fast and keep the last value" {
+    let bytes: Vec<u8> = [0x0A]
+    for i in 0..20000 {
+        bytes.push(0x03)
+        bytes.push_u16_be(1)
+        bytes.push(0x6B)
+        bytes.push_u32_be(i.to_u32())
+    }
+    bytes.push(0x00)
+    let t = decode_network(bytes, Options.file())?
+    let .Some(c) = t.as_compound() else {
+        std.test.fail_msg("not a compound")
+        return
+    }
+    assert c.len() == 1
+    assert c.get_i64("k") == .Some(19999)
+}

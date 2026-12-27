@@ -1,0 +1,139 @@
+namespace coagulate.chat
+
+@derive(Copy, Eq, Show)
+pub enum Disconnect { ExpiredKey, InvalidSignature }
+
+pub fn Disconnect.key(e: Disconnect) -> str {
+    match e {
+        .ExpiredKey => "multiplayer.disconnect.expired_public_key",
+        .InvalidSignature => "multiplayer.disconnect.invalid_public_key_signature",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommandError { Mismatch, Decode(protocol.ChatDecodeError) }
+
+pub fn CommandError.key(e: CommandError) -> str {
+    match e {
+        .Mismatch => "chat.disabled.invalid_command_signature",
+        .Decode(error) => error.key(),
+    }
+}
+
+pub struct State {
+    priv verified: Option<protocol.VerifiedChatSession>,
+    priv chain: protocol.MessageChain,
+    priv unknown_argument: bool,
+    priv validator: protocol.LastSeenValidator,
+    priv cache: protocol.SignatureCache,
+    priv next_index: i32,
+}
+
+pub fn State.new() -> State {
+    State {
+        verified: .None,
+        chain: protocol.MessageChain.new(core.Uuid.nil(), core.Uuid.nil()),
+        unknown_argument: false,
+        validator: protocol.LastSeenValidator.new(),
+        cache: protocol.SignatureCache.new(),
+        next_index: 0,
+    }
+}
+
+pub fn State.session(s: State) -> Option<protocol.ChatSessionUpdate> {
+    let .Some(key) = s.verified else { return .None }
+    .Some(protocol.ChatSessionUpdate {
+        session_id: key.session_id,
+        expires_at: key.expires_at_ms,
+        public_key: key.key_der.clone(),
+        key_signature: key.key_signature.clone(),
+    })
+}
+
+pub fn State.update(mut s: State, sender: core.Uuid, packet: protocol.ChatSessionUpdate, keys: [crypto.RsaPublicKey]) -> bool fails { Disconnect } {
+    if s.verified is .Some(old) {
+        if packet.expires_at < old.expires_at_ms { fail .ExpiredKey }
+        if packet.expires_at == old.expires_at_ms && packet.public_key == old.key_der && packet.key_signature == old.key_signature { return false }
+    }
+    if keys.is_empty() { return false }
+    let .Some(key) = protocol.verify_profile_key(sender, packet, keys) else { fail .InvalidSignature }
+    s.verified = .Some(key)
+    s.chain = protocol.MessageChain.new(sender, packet.session_id)
+    s.unknown_argument = false
+    true
+}
+
+pub fn State.ack(mut s: State, offset: i32) fails { protocol.ChatViolation } {
+    s.validator.apply_offset(offset)?
+}
+
+pub fn State.seen(mut s: State, update: protocol.LastSeenUpdate) -> Vec<Vec<u8>> fails { protocol.ChatViolation } {
+    s.validator.apply_update(update)?
+}
+
+priv fn State.decode(mut s: State, sender: core.Uuid, enforce: bool, now_ms: i64, signature: Option<Vec<u8>>, content: str, timestamp: i64, salt: i64, seen: Vec<Vec<u8>>) -> protocol.SignedMessage fails { protocol.ChatDecodeError } {
+    let .Some(key) = s.verified else {
+        if enforce { fail .MissingProfileKey }
+        return protocol.SignedMessage.unsigned(sender, content, now_ms)
+    }
+    if s.unknown_argument && signature.is_some() && key.expires_at_ms >= now_ms { fail .ChainBroken }
+    s.chain.decode(key, now_ms, signature, content, timestamp, salt, seen)?
+}
+
+pub fn State.message(mut s: State, sender: core.Uuid, enforce: bool, now_ms: i64, packet: protocol.ChatMessage, seen: Vec<Vec<u8>>) -> protocol.SignedMessage fails { protocol.ChatDecodeError } {
+    s.decode(sender, enforce, now_ms, packet.signature, packet.message, packet.timestamp, packet.salt, seen)?
+}
+
+pub fn State.command(mut s: State, sender: core.Uuid, enforce: bool, now_ms: i64, packet: protocol.ChatCommandSigned, seen: Vec<Vec<u8>>, expected: [(str, str)]) -> Vec<(str, protocol.SignedMessage)> fails { CommandError } {
+    let result: Vec<(str, protocol.SignedMessage)> = []
+    if packet.arguments.is_empty() {
+        for arg in expected {
+            let msg = s.decode(sender, enforce, now_ms, .None, arg.1, packet.timestamp, packet.salt, seen) catch { e => fail .Decode(e) }
+            result.push((arg.0.clone(), msg))
+        }
+        return result
+    }
+    for entry in packet.arguments {
+        let .Some(i) = expected.find_index({ arg => arg.0 == entry.name }) else {
+            s.unknown_argument = s.verified.is_some()
+            fail .Mismatch
+        }
+        let msg = s.decode(sender, enforce, now_ms, .Some(entry.signature.clone()), expected[i].1, packet.timestamp, packet.salt, seen) catch { e => fail .Decode(e) }
+        if result.find_index({ arg => arg.0 == entry.name }) is .Some(previous) {
+            let _ = std.Vec.replace(mut result, previous, (entry.name.clone(), msg)) catch { std.NotFound { .. } => fail .Mismatch }
+        } else {
+            result.push((entry.name.clone(), msg))
+        }
+    }
+    for arg in expected {
+        if result.find_index({ pair => pair.0 == arg.0 }).is_none() { fail .Mismatch }
+    }
+    result
+}
+
+pub fn State.prepare(mut s: State, message: protocol.SignedMessage, chat_type: protocol.ChatTypeBound, unsigned_content: Option<protocol.Text>) -> protocol.PlayerChat {
+    let previous: Vec<protocol.PackedSignature> = []
+    for signature in message.last_seen { previous.push(s.cache.pack(signature)) }
+    let global_index = s.next_index
+    s.next_index = global_index.wrapping_add(1)
+    protocol.PlayerChat {
+        global_index, sender: message.sender, index: message.index,
+        signature: message.signature.clone(), content: message.content.clone(),
+        timestamp: message.timestamp_ms, salt: message.salt, previous,
+        unsigned_content: unsigned_content.clone(), filter: protocol.FilterMask.pass_through(),
+        chat_type: chat_type.clone(),
+    }
+}
+
+pub fn State.track(mut s: State, message: protocol.SignedMessage) fails { protocol.ChatViolation } {
+    if message.signature is .Some(signature) {
+        s.cache.push(message.last_seen, message.signature)
+        s.validator.add_pending(signature)?
+    }
+}
+
+pub fn State.pack(mut s: State, message: protocol.SignedMessage, chat_type: protocol.ChatTypeBound, unsigned_content: Option<protocol.Text>) -> protocol.PlayerChat fails { protocol.ChatViolation } {
+    let packet = s.prepare(message, chat_type, unsigned_content)
+    s.track(message)?
+    packet
+}

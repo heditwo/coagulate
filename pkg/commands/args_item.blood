@@ -1,0 +1,690 @@
+// Item arguments: item_stack (ItemParser, ItemInput) and item_predicate (ItemPredicateArgument
+// on the packrat grammar of ComponentPredicateParser).
+//
+// The predicate grammar keeps only the errors at the furthest cursor and gives the first of them,
+// as ErrorCollector.LongestOnly with parseForCommands does. Each function below is one grammar
+// rule and tries its alternatives in the grammar's order. Terminal characters, identifiers and
+// SNBT values skip whitespace before they read, as in vanilla.
+namespace commands
+
+/// ItemInput: an item and the component patch from `item[...]`, in insertion order.
+pub struct ItemInput {
+    pub item: u32
+    pub patch: Vec<component.PatchEntry> = []
+}
+
+/// The item of an item predicate: `*`, an item or an item tag (`#tag`).
+pub enum ItemKind {
+    Any
+    Item(u32)
+    Tag(str)
+}
+
+/// One test inside `[...]` of an item predicate.
+pub enum ItemTest {
+    /// `count`, `count=range` or `count~range`; `.None` matches every stack.
+    Count(Option<nbt.Tag>)
+    /// `component`, or `predicate~value` for a predicate id that is only a component.
+    Has(u32)
+    /// `component=value`: the value in codec form.
+    Equals { kind: u32, value: nbt.Tag }
+    /// `predicate~value` for a data component predicate type.
+    Predicate { kind: str, value: nbt.Tag }
+}
+
+pub struct ItemTerm {
+    pub check: ItemTest
+    pub negated: bool
+}
+
+/// ItemPredicateArgument.Result: the item kind, and conditions that must all match. A condition
+/// matches when one of its alternatives (`a|b`) matches.
+pub struct ItemPredicate {
+    pub kind: ItemKind
+    pub conditions: Vec<Vec<ItemTerm>> = []
+}
+
+/// The component schemas, built only when an argument has components.
+priv struct LazySchemas {
+    value: component.Schemas = component.Schemas {}
+    built: bool = false
+}
+
+priv fn LazySchemas.ensure(mut l: LazySchemas) {
+    if !l.built {
+        l.value = component.Schemas.vanilla()
+        l.built = true
+    }
+}
+
+// ---- item_stack ----
+
+pub fn ItemInput.name(i: ItemInput) -> str {
+    component.registry_name("minecraft:item", i.item) ?? "minecraft:air"
+}
+
+/// ItemParser.parse. On failure the cursor goes back to where it was.
+pub fn Reader.read_item_input(mut r: Reader) -> Result<ItemInput, Fail> {
+    let cursor = r.cursor
+    let lazy = LazySchemas {}
+    let out = read_item_inner(mut r, mut lazy)
+    if out.is_err() {
+        r.cursor = cursor
+    }
+    out
+}
+
+priv fn read_item_inner(mut r: Reader, mut lazy: LazySchemas) -> Result<ItemInput, Fail> {
+    let start = r.cursor
+    let id = r.read_identifier()?
+    let .Some(item) = component.registry_id("minecraft:item", id) else {
+        r.cursor = start
+        return .Err(r.fail("argument.item.id.invalid", [.Str(id)]))
+    }
+    let input = ItemInput { item }
+    if r.can_read() && r.peek() == '[' {
+        read_item_components(mut r, mut lazy, mut input)?
+    }
+    .Ok(input)
+}
+
+priv fn read_item_components(mut r: Reader, mut lazy: LazySchemas, mut input: ItemInput) -> Result<(), Fail> {
+    r.expect('[')?
+    lazy.ensure()
+    let seen: Vec<u32> = []
+    while r.can_read() && r.peek() != ']' {
+        r.skip_whitespace()
+        if r.can_read() && r.peek() == '!' {
+            r.skip()
+            let (kind, name) = read_component_type(mut r, lazy.value)?
+            if seen.contains(kind) {
+                return .Err(fail_tr("arguments.item.component.repeated", [.Str(name)]))
+            }
+            seen.push(kind)
+            input.patch.push(component.PatchEntry { kind, value: .None })
+            r.skip_whitespace()
+        } else {
+            let (kind, name) = read_component_type(mut r, lazy.value)?
+            if seen.contains(kind) {
+                return .Err(fail_tr("arguments.item.component.repeated", [.Str(name)]))
+            }
+            seen.push(kind)
+            r.skip_whitespace()
+            r.expect('=')?
+            r.skip_whitespace()
+            let value_start = r.cursor
+            let tag = r.read_tag_argument()?
+            let value = match component_value(lazy.value, kind, tag) {
+                .Ok(v) => v,
+                .Err(message) => {
+                    r.cursor = value_start
+                    return .Err(r.fail("arguments.item.component.malformed", [.Str(name), .Str(message)]))
+                },
+            }
+            input.patch.push(component.PatchEntry { kind, value: .Some(value) })
+            r.skip_whitespace()
+        }
+        if !(r.can_read() && r.peek() == ',') {
+            break
+        }
+        r.skip()
+        r.skip_whitespace()
+        if !r.can_read() {
+            return .Err(r.fail("arguments.item.component.expected", []))
+        }
+    }
+    r.expect(']')
+}
+
+/// ItemParser.readComponentType: a data component type that has a codec.
+priv fn read_component_type(mut r: Reader, s: component.Schemas) -> Result<(u32, str), Fail> {
+    if !r.can_read() {
+        return .Err(r.fail("arguments.item.component.expected", []))
+    }
+    let start = r.cursor
+    let id = r.read_identifier()?
+    if persistent_component(s, id) is .Some(kind) {
+        return .Ok((kind, id))
+    }
+    r.cursor = start
+    .Err(r.fail("arguments.item.component.unknown", [.Str(id)]))
+}
+
+/// The id of a data component type that is not transient.
+priv fn persistent_component(s: component.Schemas, id: str) -> Option<u32> {
+    let .Some(kind) = component.registry_id("minecraft:data_component_type", id) else { return .None }
+    let .Some(def) = s.component(kind) else { return .None }
+    if !def.persistent { return .None }
+    .Some(kind)
+}
+
+/// The component's codec applied to an SNBT value: the codec form, or the codec's error.
+priv fn component_value(s: component.Schemas, kind: u32, tag: nbt.Tag) -> Result<nbt.Tag, str> {
+    let .Some(def) = s.component(kind) else { return .Ok(tag.clone()) }
+    // pkg/component has no schema yet for this component, so it keeps the value as written.
+    if def.node == component.NONE { return .Ok(tag.clone()) }
+    match try s.normalize(def.node, tag) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(e.message.clone()),
+    }
+}
+
+/// ItemInput.createItemStack: the stack with the patch applied, checked like vanilla.
+pub fn ItemInput.create_stack(i: ItemInput, s: component.Schemas, count: i32) -> Result<component.Stack, Fail> {
+    let st = component.Stack.of(i.item, count)
+    for e in i.patch {
+        match e.value {
+            .Some(v) => s.set(mut st, e.kind, v.clone()),
+            .None => s.remove(mut st, e.kind),
+        }
+    }
+    let max = item.max_stack_size(s, st)
+    if count > max {
+        return .Err(fail_tr("arguments.item.overstacked", [.Str(i.name()), .Int(max.to_i64())]))
+    }
+    if strict_stack_error(s, st) is .Some(message) {
+        return .Err(fail_tr("arguments.item.malformed", [.Str(message)]))
+    }
+    .Ok(st)
+}
+
+/// ItemStack.validateStrict without the checks of container and bundle contents.
+priv fn strict_stack_error(s: component.Schemas, st: component.Stack) -> Option<str> {
+    if s.has(st, vanilla.id.data_component_type.MAX_DAMAGE) && item.max_stack_size(s, st) > 1 {
+        return .Some("Item cannot be both damageable and stackable")
+    }
+    let max = item.max_stack_size(s, st)
+    if st.count > max {
+        return .Some("Item stack with stack size of ${st.count} was larger than maximum: ${max}")
+    }
+    if item.is_damageable(s, st) && item.damage(s, st) >= item.max_damage(s, st) {
+        return .Some("Item stack damage ${item.damage(s, st)} was equal to or greater than maximum: ${item.max_damage(s, st)}")
+    }
+    .None
+}
+
+// ---- item_predicate ----
+
+priv struct PredicateParse {
+    r: Reader
+    lazy: LazySchemas = LazySchemas {}
+    err_at: u64 = 0
+    err: Option<Fail> = .None
+}
+
+/// What a component id names in a predicate test.
+@derive(Copy)
+priv enum ComponentRef {
+    Count
+    Kind(u32)
+}
+
+/// What a predicate id names in a `~` test.
+priv enum PredicateRef {
+    Count
+    Type(str)
+    Exists(u32)
+}
+
+/// ItemPredicateArgument.parse. The cursor stops after the predicate.
+pub fn Reader.read_item_predicate(mut r: Reader) -> Result<ItemPredicate, Fail> {
+    let p = PredicateParse { r: r.clone() }
+    let result = ip_top(mut p)
+    match move result {
+        .Some(pred) => {
+            r.cursor = p.r.cursor
+            .Ok(pred)
+        },
+        .None => match move p.err {
+            .Some(f) => .Err(f),
+            .None => .Err(r.fail("argument.id.invalid", [])),
+        },
+    }
+}
+
+/// ErrorCollector.LongestOnly.store, keeping only the first entry at the furthest cursor.
+priv fn ip_store(mut p: PredicateParse, at: u64, move f: Fail) {
+    if p.err.is_some() && at <= p.err_at { return }
+    p.err_at = at
+    p.err = .Some(f)
+}
+
+priv fn ip_store_key(mut p: PredicateParse, at: u64, key: str, move args: Vec<Arg>) {
+    let f = p.r.fail_at(at, key, args)
+    ip_store(mut p, at, f)
+}
+
+/// StringReaderTerms.character.
+priv fn ip_char(mut p: PredicateParse, c: u8) -> bool {
+    p.r.skip_whitespace()
+    let at = p.r.cursor
+    if p.r.can_read() && p.r.read() == c {
+        return true
+    }
+    let label = std.bytes.Bytes.new()
+    label.push_byte(c)
+    ip_store_key(mut p, at, "argument.literal.incorrect", [.Str(std.bytes.Bytes.into_str_lossy(move label))])
+    false
+}
+
+/// ResourceLookupRule before its validation: the start of the id and the id.
+priv fn ip_id(mut p: PredicateParse) -> Option<(u64, str)> {
+    p.r.skip_whitespace()
+    let mark = p.r.cursor
+    match p.r.read_identifier_non_empty() {
+        .Ok(id) => .Some((mark, id)),
+        .Err(_) => {
+            ip_store_key(mut p, mark, "argument.id.invalid", [])
+            .None
+        },
+    }
+}
+
+/// A validation failure of ResourceLookupRule: stored at the start of the id, with the context
+/// after the id.
+priv fn ip_lookup_failed(mut p: PredicateParse, mark: u64, key: str, id: str) {
+    let f = p.r.fail(key, [.Str(id.clone())])
+    ip_store(mut p, mark, f)
+}
+
+priv fn ip_element(mut p: PredicateParse) -> Option<ItemKind> {
+    let .Some((mark, id)) = ip_id(mut p) else { return .None }
+    if component.registry_id("minecraft:item", id) is .Some(item) {
+        return .Some(.Item(item))
+    }
+    ip_lookup_failed(mut p, mark, "argument.item.id.invalid", id)
+    .None
+}
+
+priv fn ip_tag_type(mut p: PredicateParse) -> Option<ItemKind> {
+    let .Some((mark, id)) = ip_id(mut p) else { return .None }
+    if registry_has_tag("minecraft:item", id) {
+        return .Some(.Tag(id))
+    }
+    ip_lookup_failed(mut p, mark, "arguments.item.tag.unknown", id)
+    .None
+}
+
+priv fn ip_component(mut p: PredicateParse) -> Option<ComponentRef> {
+    let .Some((mark, id)) = ip_id(mut p) else { return .None }
+    if id == "minecraft:count" {
+        return .Some(.Count)
+    }
+    p.lazy.ensure()
+    if persistent_component(p.lazy.value, id) is .Some(kind) {
+        return .Some(.Kind(kind))
+    }
+    ip_lookup_failed(mut p, mark, "arguments.item.component.unknown", id)
+    .None
+}
+
+priv fn ip_predicate_type(mut p: PredicateParse) -> Option<PredicateRef> {
+    let .Some((mark, id)) = ip_id(mut p) else { return .None }
+    if id == "minecraft:count" {
+        return .Some(.Count)
+    }
+    if component.registry_id("minecraft:data_component_predicate_type", id).is_some() {
+        return .Some(.Type(id))
+    }
+    if component.registry_id("minecraft:data_component_type", id) is .Some(kind) {
+        return .Some(.Exists(kind))
+    }
+    ip_lookup_failed(mut p, mark, "arguments.item.predicate.unknown", id)
+    .None
+}
+
+/// TagParseRule: an SNBT value. A failure is stored at the start of the value.
+priv fn ip_value(mut p: PredicateParse) -> Option<nbt.Tag> {
+    p.r.skip_whitespace()
+    let mark = p.r.cursor
+    match p.r.read_tag_argument() {
+        .Ok(t) => .Some(t),
+        .Err(f) => {
+            ip_store(mut p, mark, f)
+            .None
+        },
+    }
+}
+
+/// The rule `type`: an item, `#` and a tag, or `*`.
+priv fn ip_type(mut p: PredicateParse) -> Option<ItemKind> {
+    let mark = p.r.cursor
+    if ip_element(mut p) is .Some(kind) {
+        return .Some(kind)
+    }
+    p.r.cursor = mark
+    if ip_char(mut p, '#') {
+        let tag = ip_tag_type(mut p)
+        if tag.is_none() {
+            p.r.cursor = mark
+        }
+        return tag
+    }
+    p.r.cursor = mark
+    if ip_char(mut p, '*') {
+        return .Some(.Any)
+    }
+    p.r.cursor = mark
+    .None
+}
+
+/// The rule `top`: the type, then optional conditions in `[...]`.
+priv fn ip_top(mut p: PredicateParse) -> Option<ItemPredicate> {
+    let mark = p.r.cursor
+    if ip_type(mut p) is .Some(kind) {
+        if ip_char(mut p, '[') {
+            let before = p.r.cursor
+            let conditions: Vec<Vec<ItemTerm>> = match ip_conditions(mut p) {
+                .Some(c) => c,
+                .None => {
+                    p.r.cursor = before
+                    []
+                },
+            }
+            if ip_char(mut p, ']') {
+                return .Some(ItemPredicate { kind, conditions })
+            }
+            p.r.cursor = mark
+            return .None
+        }
+    }
+    p.r.cursor = mark
+    let .Some(kind) = ip_type(mut p) else { return .None }
+    .Some(ItemPredicate { kind })
+}
+
+/// The rule `conditions`: alternatives separated by `,`.
+priv fn ip_conditions(mut p: PredicateParse) -> Option<Vec<Vec<ItemTerm>>> {
+    let .Some(first) = ip_alternatives(mut p) else { return .None }
+    let out: Vec<Vec<ItemTerm>> = [first]
+    loop {
+        let before = p.r.cursor
+        if !ip_char(mut p, ',') {
+            p.r.cursor = before
+            break
+        }
+        let .Some(next) = ip_alternatives(mut p) else {
+            p.r.cursor = before
+            break
+        }
+        out.push(next)
+    }
+    .Some(out)
+}
+
+/// The rule `alternatives`: terms separated by `|`.
+priv fn ip_alternatives(mut p: PredicateParse) -> Option<Vec<ItemTerm>> {
+    let .Some(first) = ip_term(mut p) else { return .None }
+    let out: Vec<ItemTerm> = [first]
+    loop {
+        let before = p.r.cursor
+        if !ip_char(mut p, '|') {
+            p.r.cursor = before
+            break
+        }
+        let .Some(next) = ip_term(mut p) else {
+            p.r.cursor = before
+            break
+        }
+        out.push(next)
+    }
+    .Some(out)
+}
+
+/// The rule `term`: a test, or `!` and a test.
+priv fn ip_term(mut p: PredicateParse) -> Option<ItemTerm> {
+    let mark = p.r.cursor
+    if ip_test(mut p) is .Some(found) {
+        return .Some(ItemTerm { check: found, negated: false })
+    }
+    p.r.cursor = mark
+    if ip_char(mut p, '!') {
+        if ip_test(mut p) is .Some(found) {
+            return .Some(ItemTerm { check: found, negated: true })
+        }
+    }
+    p.r.cursor = mark
+    .None
+}
+
+/// The rule `test`: `component=value`, `predicate~value` or `component`. A failed decode is
+/// stored at the end of the value, and the test fails without other alternatives.
+priv fn ip_test(mut p: PredicateParse) -> Option<ItemTest> {
+    let mark = p.r.cursor
+    if ip_component(mut p) is .Some(c) {
+        if ip_char(mut p, '=') {
+            let .Some(value) = ip_value(mut p) else {
+                p.r.cursor = mark
+                return .None
+            }
+            return ip_component_test(mut p, c, value)
+        }
+    }
+    p.r.cursor = mark
+    if ip_predicate_type(mut p) is .Some(pr) {
+        if ip_char(mut p, '~') {
+            let .Some(value) = ip_value(mut p) else {
+                p.r.cursor = mark
+                return .None
+            }
+            return ip_predicate_test(mut p, pr, value)
+        }
+    }
+    p.r.cursor = mark
+    if ip_component(mut p) is .Some(c) {
+        return match c {
+            .Count => .Some(.Count(.None)),
+            .Kind(kind) => .Some(.Has(kind)),
+        }
+    }
+    p.r.cursor = mark
+    .None
+}
+
+priv fn ip_component_test(mut p: PredicateParse, c: ComponentRef, value: nbt.Tag) -> Option<ItemTest> {
+    match c {
+        .Count => {
+            if int_bounds_error(value) is .Some(message) {
+                ip_decode_failed(mut p, "arguments.item.component.malformed", "minecraft:count", message)
+                return .None
+            }
+            .Some(.Count(.Some(value.clone())))
+        },
+        .Kind(kind) => {
+            p.lazy.ensure()
+            match component_value(p.lazy.value, kind, value) {
+                .Ok(v) => .Some(.Equals { kind, value: v }),
+                .Err(message) => {
+                    let name = component.registry_name("minecraft:data_component_type", kind) ?? ""
+                    ip_decode_failed(mut p, "arguments.item.component.malformed", name, message)
+                    .None
+                },
+            }
+        },
+    }
+}
+
+priv fn ip_predicate_test(mut p: PredicateParse, pr: PredicateRef, value: nbt.Tag) -> Option<ItemTest> {
+    match pr {
+        .Count => {
+            if int_bounds_error(value) is .Some(message) {
+                ip_decode_failed(mut p, "arguments.item.predicate.malformed", "minecraft:count", message)
+                return .None
+            }
+            .Some(.Count(.Some(value.clone())))
+        },
+        .Type(id) => {
+            if predicate_value_error(id, value) is .Some(message) {
+                ip_decode_failed(mut p, "arguments.item.predicate.malformed", id, message)
+                return .None
+            }
+            .Some(.Predicate { kind: id.clone(), value: value.clone() })
+        },
+        .Exists(kind) => {
+            if value.as_compound().is_none() {
+                let name = component.registry_name("minecraft:data_component_type", kind) ?? ""
+                ip_decode_failed(mut p, "arguments.item.predicate.malformed", name, "Not a map: ${nbt_text(value)}")
+                return .None
+            }
+            .Some(.Has(kind))
+        },
+    }
+}
+
+/// A decode failure in the action of rule `test`: stored and shown at the cursor after the value.
+priv fn ip_decode_failed(mut p: PredicateParse, key: str, id: str, message: str) {
+    let at = p.r.cursor
+    let f = p.r.fail(key, [.Str(id.clone()), .Str(message.clone())])
+    ip_store(mut p, at, f)
+}
+
+// ---- Codec checks for predicate values ----
+
+priv fn is_number_tag(t: nbt.Tag) -> bool {
+    t.as_f64().is_some()
+}
+
+/// Codec.INT on a number: Number.intValue.
+priv fn java_int_value(t: nbt.Tag) -> i64 {
+    if t.as_i64() is .Some(v) {
+        return signed32(bits(v)).to_i64()
+    }
+    let f = t.as_f64() ?? 0.0
+    if f != f { return 0 }
+    if f >= 2147483647.0 { return 2147483647 }
+    if f <= -2147483648.0 { return -2147483648 }
+    f.to_i64()
+}
+
+/// MinMaxBounds.Ints.CODEC: the decode error, if any.
+priv fn int_bounds_error(t: nbt.Tag) -> Option<str> {
+    if is_number_tag(t) { return .None }
+    let .Some(c) = t.as_compound() else {
+        return .Some("Failed to parse either. First: Not a map: ${nbt_text(t)}; Second: Not a number")
+    }
+    let min = c.get("min")
+    let max = c.get("max")
+    if min is .Some(v) {
+        if !is_number_tag(v) { return .Some("Not a number") }
+    }
+    if max is .Some(v) {
+        if !is_number_tag(v) { return .Some("Not a number") }
+    }
+    if min is .Some(lo) {
+        if max is .Some(hi) {
+            let a = java_int_value(lo)
+            let b = java_int_value(hi)
+            if a > b {
+                return .Some("Swapped bounds in range: Optional[${a}] is higher than Optional[${b}]")
+            }
+        }
+    }
+    .None
+}
+
+/// The top-level shape that each DataComponentPredicate codec needs.
+priv fn predicate_value_error(id: str, t: nbt.Tag) -> Option<str> {
+    let kind = short_identifier(id)
+    if kind == "enchantments" || kind == "stored_enchantments" {
+        if t.as_list().is_none() { return .Some("Not a list: ${nbt_text(t)}") }
+        return .None
+    }
+    if kind == "custom_data" {
+        return custom_data_predicate_error(t)
+    }
+    if kind == "villager/variant" {
+        if t.as_str().is_some() || t.as_list().is_some() { return .None }
+        return .Some("Failed to parse either. First: Not a string; Second: Failed to parse either. First: Not a list: ${nbt_text(t)}; Second: Not a string")
+    }
+    let .Some(c) = t.as_compound() else { return .Some("Not a map: ${nbt_text(t)}") }
+    if kind == "damage" {
+        for field in ["durability", "damage"] {
+            if c.get(field) is .Some(v) {
+                if int_bounds_error(v) is .Some(message) { return .Some(message) }
+            }
+        }
+    }
+    .None
+}
+
+/// NbtPredicate.CODEC: a compound, or a string with SNBT of a compound.
+priv fn custom_data_predicate_error(t: nbt.Tag) -> Option<str> {
+    if t.as_compound().is_some() { return .None }
+    let .Some(text) = t.as_str() else {
+        return .Some("Failed to parse either. First: Not a string; Second: Not a compound tag: ${nbt_text(t)}")
+    }
+    let first: str = match parse_snbt_fully(text.to_owned()) {
+        .Ok(parsed) => {
+            if parsed.as_compound().is_some() { return .None }
+            "Expected compound tag, got ${nbt_text(parsed)}"
+        },
+        .Err(f) => f.plain(),
+    }
+    .Some("Failed to parse either. First: ${first}; Second: Not a compound tag: ${nbt_text(t)}")
+}
+
+// ---- Matching ----
+
+priv fn ItemKind.matches(k: ItemKind, st: component.Stack) -> bool {
+    match k {
+        .Any => true,
+        .Item(item) => st.item == item,
+        .Tag(name) => vanilla.config.tag(vanilla.Registry.ITEM, name).contains(st.item),
+    }
+}
+
+priv fn ItemTest.matches(t: ItemTest, s: component.Schemas, st: component.Stack) -> bool {
+    match t {
+        .Count(range) => match range {
+            .Some(r) => loot.int_bounds(r, st.count.to_i64()),
+            .None => true,
+        },
+        .Has(kind) => s.has(st, kind),
+        .Equals { kind, value } => match s.get(st, kind) {
+            .Some(actual) => value.equivalent(actual),
+            .None => false,
+        },
+        .Predicate { kind, value } => loot.component_predicate(s, short_identifier(kind), value, .Stack(st.clone())),
+    }
+}
+
+/// The predicate applied to a stack. `s` needs the item defaults (`load_defaults`).
+pub fn ItemPredicate.matches(p: ItemPredicate, s: component.Schemas, st: component.Stack) -> bool {
+    if !p.kind.matches(st) { return false }
+    for alternatives in p.conditions {
+        let any = loop (i: u64 = 0) {
+            if i >= alternatives.len() { break false }
+            let term = alternatives[i]
+            if term.check.matches(s, st) != term.negated { break true }
+            continue(i + 1)
+        }
+        if !any { return false }
+    }
+    true
+}
+
+// ---- Argument values ----
+
+pub fn parse_item_stack_value(mut r: Reader) -> Result<Value, Fail> {
+    .Ok(.Item(r.read_item_input()?))
+}
+
+pub fn parse_item_predicate_value(mut r: Reader) -> Result<Value, Fail> {
+    .Ok(.ItemPred(r.read_item_predicate()?))
+}
+
+/// ItemArgument.getItem.
+pub fn arg_item_input(ctx: Context, name: str) -> Option<ItemInput> {
+    if ctx.arg(name) is .Some(v) {
+        if v is .Item(i) { return .Some(i.clone()) }
+    }
+    .None
+}
+
+/// ItemPredicateArgument.getItemPredicate.
+pub fn arg_item_predicate(ctx: Context, name: str) -> Option<ItemPredicate> {
+    if ctx.arg(name) is .Some(v) {
+        if v is .ItemPred(p) { return .Some(p.clone()) }
+    }
+    .None
+}

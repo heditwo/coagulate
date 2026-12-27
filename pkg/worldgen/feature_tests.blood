@@ -1,0 +1,499 @@
+namespace worldgen
+
+// Feature vectors from tools/oracles/worldgen/FeatureOracle.java. Each target chunk is decorated
+// alone (mode single) over the TERRAIN chunks around it, and the 3 x 3 chunks are compared.
+
+priv fn signed_bits(v: i64, bits: i64) -> i32 {
+    let half: i64 = 1 << (bits - 1)
+    (if v >= half { v - (half << 1) } else { v }).to_i32()
+}
+
+priv fn pos_text(p: i64) -> str {
+    let x = signed_bits((p >> 38) & 0x3FFFFFF, 26)
+    let z = signed_bits((p >> 12) & 0x3FFFFFF, 26)
+    let y = signed_bits(p & 0xFFF, 12)
+    "$x,$y,$z"
+}
+
+priv fn expand_tokens(f: Vec<str>, start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in start..f.len() {
+        let t = f[i]
+        let star = t.find("*") ?? 0
+        let n = std.num.parse_u64(t[0..star].clone()) ?? 0
+        let v: str = t[star + 1..t.len()].clone()
+        for _ in 0..n { out.push(v.clone()) }
+    }
+    out
+}
+
+priv fn feature_dimension(dim: str) -> (str, str) {
+    if dim == "nether" { return ("normal", "minecraft:the_nether") }
+    if dim == "end" { return ("normal", "minecraft:the_end") }
+    if dim == "amplified" { return ("amplified", "minecraft:overworld") }
+    if dim == "large_biomes" { return ("large_biomes", "minecraft:overworld") }
+    ("normal", "minecraft:overworld")
+}
+
+/// One dimension's generator and feature data, as the oracle has them.
+priv struct FeatureSetup {
+    wg: WorldGen
+    data: FeatureData
+}
+
+priv fn feature_setup(pack: DataPack, dim: str, seed: i64) -> FeatureSetup fails { DataError } {
+    let (preset, dimension) = feature_dimension(dim)
+    let wg = WorldGen.new(pack.clone(), preset, dimension, seed)?
+    let data = FeatureData.new(pack.clone(), wg.source.possible_biomes(), seed)?
+    FeatureSetup { wg, data }
+}
+
+/// The TERRAIN chunks around a chunk, decorated with the FEATURES step of that chunk.
+priv fn decorate_single(move s: FeatureSetup, cx: i32, cz: i32, decorate: bool) -> (FeatureSetup, Region, str) {
+    let FeatureSetup { wg, data } = s
+    let chunks: Vec<ProtoChunk> = []
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 {
+            let c = try { wg.terrain(data.tags, cx + dx, cz + dz)? } catch { e => {
+                let _ = dbg("terrain error ${e.detail}")
+                ProtoChunk.new(cx + dx, cz + dz, wg.gen.level_min_y, wg.gen.level_height)
+            } }
+            chunks.push(c)
+        }
+    }
+    let level = Region { center_x: cx, center_z: cz, radius: 1, write_radius: 1, seed: wg.seed, chunks, tags: data.tags.clone(), sea_level: wg.gen.sea_level }
+    let random = wg.gen.rs.random_factory("minecraft:worldgen_region_random").at(cx * 16, 0, cz * 16)
+    let w = FeatureWorld { level, data, anchors: wg.gen.rs.anchors, random }
+    let error: str = try {
+        if decorate { decorate_chunk(mut w)? }
+        ""
+    } catch { e => "${e.fault} ${e.detail}" }
+    let FeatureWorld { level: done, data: back, .. } = w
+    (FeatureSetup { wg, data: back }, done, error)
+}
+
+priv fn heightmap_names() -> Vec<str> { ["WORLD_SURFACE_WG", "WORLD_SURFACE", "OCEAN_FLOOR_WG", "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"] }
+
+/// Compares one oracle record with the chunk; returns a description of the first difference.
+priv fn compare_record(c: ProtoChunk, f: Vec<str>) -> Option<str> {
+    let kind = f[0]
+    if kind == "blocks" {
+        let expected = expand_tokens(f, 3)
+        if expected.len() != c.blocks.len() { return .Some("block count ${c.blocks.len()} expected ${expected.len()}") }
+        let diffs: u64 = 0
+        let first: str = ""
+        for i in 0..expected.len() {
+            let s = vanilla.block.state_string(c.blocks[i]) ?? "?"
+            if s != expected[i] {
+                if diffs == 0 {
+                    let y = c.min_y + (i / 256).to_i32()
+                    let z = c.z * 16 + ((i / 16) % 16).to_i32()
+                    let x = c.x * 16 + (i % 16).to_i32()
+                    first = "at $x,$y,$z got $s expected ${expected[i]}"
+                }
+                diffs += 1
+            }
+        }
+        if diffs > 0 { return .Some("$diffs blocks differ, first $first") }
+        return .None
+    }
+    if kind == "heightmap" {
+        let .Some(k) = heightmap_type(f[3]) else { return .Some("unknown heightmap ${f[3]}") }
+        let expected = expand_tokens(f, 4)
+        let got = c.heightmaps[k]
+        if got.len() != expected.len() { return .Some("heightmap ${f[3]} missing") }
+        for i in 0..expected.len() {
+            if "${got[i]}" != expected[i] { return .Some("heightmap ${f[3]} at x ${i % 16} z ${i / 16}: got ${got[i]} expected ${expected[i]}") }
+        }
+        return .None
+    }
+    let got: Vec<str> = []
+    if kind == "post" {
+        let sections = c.height / 16
+        for sy in 0..sections {
+            for p in c.post_processing {
+                let y = signed_bits(p & 0xFFF, 12)
+                if (y - c.min_y) >> 4 == sy { got.push(pos_text(p)) }
+            }
+        }
+    } else if kind == "ticks" {
+        for t in c.block_ticks {
+            let (p, b) = t
+            got.push("${pos_text(p)},${vanilla.block.name(b) ?? "?"}")
+        }
+    } else if kind == "fluidticks" {
+        for t in c.fluid_ticks {
+            let (p, fl) = t
+            got.push("${pos_text(p)},${vanilla.Registry.FLUID.entry_name(fl) ?? "?"}")
+        }
+    } else if kind == "blockentities" {
+        let sorted = c.block_entities.clone()
+        sorted.sort_by { a, b => {
+            let ka = (signed_bits(a & 0xFFF, 12), signed_bits((a >> 12) & 0x3FFFFFF, 26), signed_bits((a >> 38) & 0x3FFFFFF, 26))
+            let kb = (signed_bits(b & 0xFFF, 12), signed_bits((b >> 12) & 0x3FFFFFF, 26), signed_bits((b >> 38) & 0x3FFFFFF, 26))
+            if ka < kb { .Less } else if ka > kb { .Greater } else { .Equal }
+        } }
+        for p in sorted { got.push(pos_text(p)) }
+    } else {
+        return .None
+    }
+    let expected: Vec<str> = []
+    for i in 4..f.len() {
+        let e = f[i]
+        if kind == "ticks" || kind == "fluidticks" {
+            let parts = e.split(",")
+            expected.push("${parts[0]},${parts[1]},${parts[2]},${parts[3]}")
+        } else {
+            expected.push(e.clone())
+        }
+    }
+    if got.len() != expected.len() {
+        let missing: Vec<str> = []
+        for e in expected { if !got.contains(e) && missing.len() < 6 { missing.push(e.clone()) } }
+        let extra: Vec<str> = []
+        for g in got { if !expected.contains(g) && extra.len() < 6 { extra.push(g.clone()) } }
+        return .Some("$kind count ${got.len()} expected ${expected.len()}; missing ${std.text.join(missing, " ")}; extra ${std.text.join(extra, " ")}")
+    }
+    for i in 0..got.len() {
+        if got[i] != expected[i] { return .Some("$kind entry $i got ${got[i]} expected ${expected[i]}") }
+    }
+    .None
+}
+
+/// Decorates each target of a `single` vector file and compares the 3 x 3 chunks. Returns
+/// (targets checked, targets that differ).
+priv fn check_feature_file(name: str, decorate: bool) -> (u64, u64) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = vector_text(name) else { return (0, 0) }
+    // DataPack.vanilla() does not resolve the worldgen tags yet; the datagen folder has them.
+    let home = std.sys.Env.var("HOME") ?? ""
+    let read: Option<DataPack> = try { .Some(DataPack.read_dir("$home/.cache/coagulate/datagen/26.4.1/generated")?) } catch { _ => .None }
+    let .Some(pack) = read else { return (0, 0) }
+    let lines = text.lines()
+    let meta = fields(lines[0])
+    let made: Option<FeatureSetup> = try { .Some(feature_setup(pack, meta[2], int_field(meta, 3))?) } catch { e => {
+        let _ = dbg("$name: setup failed ${e.fault} ${e.detail}")
+        .None
+    } }
+    let .Some(setup) = made else { return (1, 1) }
+    let checked: u64 = 0
+    let bad: u64 = 0
+    let decorated: Option<Region> = .None
+    let target_bad = false
+    let tx: i32 = 0
+    let tz: i32 = 0
+    for line in lines {
+        let f = fields(line)
+        if f[0] == "target" {
+            if decorated.is_some() {
+                checked += 1
+                if target_bad { bad += 1 }
+            }
+            tx = int_field(f, 1).to_i32()
+            tz = int_field(f, 2).to_i32()
+            let (next, r, error) = decorate_single(move setup, tx, tz, decorate)
+            setup = next
+            target_bad = false
+            if error != "" {
+                target_bad = true
+                let _ = dbg("$name target $tx $tz: $error")
+            }
+            decorated = .Some(r)
+            continue
+        }
+        let .Some(r) = decorated else { continue }
+        if f.len() < 3 { continue }
+        let .Some(i) = r.chunk_index(int_field(f, 1).to_i32(), int_field(f, 2).to_i32()) else { continue }
+        if compare_record(r.chunks[i], f) is .Some(d) {
+            target_bad = true
+            let _ = dbg("$name target $tx $tz chunk ${f[1]} ${f[2]}: $d")
+        }
+    }
+    if decorated.is_some() {
+        checked += 1
+        if target_bad { bad += 1 }
+    }
+    (checked, bad)
+}
+
+test "features of single chunks match vanilla (overworld)" {
+    provide { std.sys.Host } {
+        let (c, b) = check_feature_file("feature-single-overworld-12345-nostructures.txt", true)
+        let _ = dbg("overworld: $c targets, $b differ")
+        assert b == 0
+    }
+}
+
+test "features of single chunks match vanilla (nether)" {
+    provide { std.sys.Host } {
+        let (c, b) = check_feature_file("feature-single-nether-12345-nostructures.txt", true)
+        let _ = dbg("nether: $c targets, $b differ")
+        assert b == 0
+    }
+}
+
+test "features of single chunks match vanilla (end)" {
+    provide { std.sys.Host } {
+        let (c, b) = check_feature_file("feature-single-end-12345-nostructures.txt", true)
+        let _ = dbg("end: $c targets, $b differ")
+        assert b == 0
+    }
+}
+
+test "terrain chunks of the feature vectors match vanilla" {
+    provide { std.sys.Host } {
+        let total: u64 = 0
+        let bad: u64 = 0
+        for dim in ["overworld", "nether", "end"] {
+            let (c, b) = check_feature_file("feature-terrain-$dim-12345-nostructures.txt", false)
+            total += c
+            bad += b
+        }
+        let _ = dbg("terrain: $total targets, $bad differ")
+        assert bad == 0
+    }
+}
+
+test "Math.sin, Math.cos and Math.pow match the Java values that features use" {
+    provide { std.sys.Host } {
+        let .Some(text) = vector_text("feature-trig.txt") else { return }
+        let bad_sin: u64 = 0
+        let bad_cos: u64 = 0
+        let bad_pow: u64 = 0
+        let first: str = ""
+        for line in text.lines() {
+            let f = fields(line)
+            if f.len() < 4 { continue }
+            if f[0] == "pow" {
+                if java_pow(f64_field(f, 1), f64_field(f, 2)).to_bits() != int_field(f, 3).to_u64() { bad_pow += 1 }
+                continue
+            }
+            let x = f64_field(f, 1)
+            if java_sin(x).to_bits() != int_field(f, 2).to_u64() {
+                if bad_sin == 0 { first = "sin(${f[1]})" }
+                bad_sin += 1
+            }
+            if java_cos(x).to_bits() != int_field(f, 3).to_u64() { bad_cos += 1 }
+        }
+        let _ = dbg("sin differs $bad_sin, cos differs $bad_cos, pow differs $bad_pow, first $first")
+        assert bad_sin == 0 && bad_cos == 0 && bad_pow == 0
+    }
+}
+
+/// `decorate_chunk` with one record per placed feature: "STEP INDEX ID SETS", as the counts mode
+/// of the oracle writes them.
+priv fn decorate_counted(mut w: FeatureWorld) -> Vec<str> fails { DataError } {
+    let out: Vec<str> = []
+    let random = Random.worldgen(Random.xoroshiro(0))
+    let seed = random.set_decoration_seed(w.data.seed, w.level.center_x * 16, w.level.center_z * 16)
+    let possible = decoration_biomes(w)
+    let steps = w.data.steps.clone()
+    for step in 0..steps.len() {
+        let indices: Vec<u64> = []
+        for b in possible {
+            let bs = w.data.biome_steps[b.to_u64()]
+            if step >= bs.len() { continue }
+            for f in bs[step] {
+                for k in 0..steps[step].len() {
+                    if steps[step][k] == f && !indices.contains(k) { indices.push(k) }
+                }
+            }
+        }
+        indices.sort()
+        for k in indices {
+            let id = steps[step][k].clone()
+            random.set_feature_seed(seed, k.to_i32(), step.to_i32())
+            let before = w.level.sets
+            let placed = w.data.placed_json(id)?
+            let _ = place_placed(mut w, placed, mut random, w.level.center_x * 16, w.level.min_y(), w.level.center_z * 16, .Some(id.clone()))?
+            out.push("$step $k ${full_id(id)} ${w.level.sets - before}")
+        }
+    }
+    out
+}
+
+/// Compares the set counts of each placed feature with a counts vector file; prints the first
+/// feature that differs for each target. Returns (targets, targets that differ).
+priv fn check_feature_counts(name: str) -> (u64, u64) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = vector_text(name) else { return (0, 0) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let read: Option<DataPack> = try { .Some(DataPack.read_dir("$home/.cache/coagulate/datagen/26.4.1/generated")?) } catch { _ => .None }
+    let .Some(pack) = read else { return (0, 0) }
+    let lines = text.lines()
+    let meta = fields(lines[0])
+    let made: Option<FeatureSetup> = try { .Some(feature_setup(pack, meta[2], int_field(meta, 3))?) } catch { _ => .None }
+    let .Some(setup) = made else { return (1, 1) }
+    let checked: u64 = 0
+    let bad: u64 = 0
+    let expected: Vec<str> = []
+    let tx: i32 = 0
+    let tz: i32 = 0
+    let have = false
+    for i in 0..=lines.len() {
+        let f: Vec<str> = if i < lines.len() { fields(lines[i]) } else { ["target"] }
+        if f[0] == "feature" && f.len() >= 6 { expected.push("${f[1]} ${f[2]} ${f[3]} ${f[5]}") }
+        if f[0] != "target" { continue }
+        if have {
+            let (next, got, error) = counted_single(move setup, tx, tz)
+            setup = next
+            checked += 1
+            let first: str = error
+            if first == "" {
+                for j in 0..std.num.max(got.len(), expected.len()) {
+                    let g = got.get_cloned(j) ?? "-"
+                    let e = expected.get_cloned(j) ?? "-"
+                    if g != e {
+                        first = "got $g expected $e"
+                        break
+                    }
+                }
+            }
+            if first != "" {
+                bad += 1
+                let _ = dbg("$name target $tx $tz: $first")
+            }
+        }
+        if f.len() >= 3 {
+            tx = int_field(f, 1).to_i32()
+            tz = int_field(f, 2).to_i32()
+            have = true
+        }
+        expected = []
+    }
+    (checked, bad)
+}
+
+priv fn counted_single(move s: FeatureSetup, cx: i32, cz: i32) -> (FeatureSetup, Vec<str>, str) {
+    let FeatureSetup { wg, data } = s
+    let chunks: Vec<ProtoChunk> = []
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 {
+            let c = try { wg.terrain(data.tags, cx + dx, cz + dz)? } catch { _ => ProtoChunk.new(cx + dx, cz + dz, wg.gen.level_min_y, wg.gen.level_height) }
+            chunks.push(c)
+        }
+    }
+    let level = Region { center_x: cx, center_z: cz, radius: 1, write_radius: 1, seed: wg.seed, chunks, tags: data.tags.clone(), sea_level: wg.gen.sea_level }
+    let random = wg.gen.rs.random_factory("minecraft:worldgen_region_random").at(cx * 16, 0, cz * 16)
+    let w = FeatureWorld { level, data, anchors: wg.gen.rs.anchors, random }
+    let got: Vec<str> = []
+    let error: str = try {
+        got = decorate_counted(mut w)?
+        ""
+    } catch { e => "${e.fault} ${e.detail}" }
+    let FeatureWorld { data: back, .. } = w
+    (FeatureSetup { wg, data: back }, got, error)
+}
+
+test "feature set counts match vanilla per placed feature" {
+    provide { std.sys.Host } {
+        let total: u64 = 0
+        let bad: u64 = 0
+        for dim in ["overworld", "nether", "end"] {
+            let (c, b) = check_feature_counts("feature-counts-$dim-12345-nostructures.txt")
+            total += c
+            bad += b
+        }
+        let _ = dbg("counts: $total targets, $bad differ")
+        assert bad == 0
+    }
+}
+
+/// Mode `full` of the oracle: the 3 x 3 chunks around the target are decorated in x-major order,
+/// each over its own region, and the target chunk is compared.
+priv fn decorate_full(move s: FeatureSetup, cx: i32, cz: i32) -> (FeatureSetup, ProtoChunk, str) {
+    let FeatureSetup { wg, data } = s
+    let grid: Vec<ProtoChunk> = []
+    for dx in -2i32..=2 {
+        for dz in -2i32..=2 {
+            let c = try { wg.terrain(data.tags, cx + dx, cz + dz)? } catch { _ => ProtoChunk.new(cx + dx, cz + dz, wg.gen.level_min_y, wg.gen.level_height) }
+            grid.push(c)
+        }
+    }
+    let error: str = ""
+    let d = data
+    for ndx in -1i32..=1 {
+        for ndz in -1i32..=1 {
+            let chunks: Vec<ProtoChunk> = []
+            for dx in -1i32..=1 {
+                for dz in -1i32..=1 {
+                    let slot = ((ndx + dx + 2) * 5 + ndz + dz + 2).to_u64()
+                    chunks.push(grid[slot].clone())
+                }
+            }
+            let level = Region { center_x: cx + ndx, center_z: cz + ndz, radius: 1, write_radius: 1, seed: wg.seed, chunks, tags: d.tags.clone(), sea_level: wg.gen.sea_level }
+            let random = wg.gen.rs.random_factory("minecraft:worldgen_region_random").at((cx + ndx) * 16, 0, (cz + ndz) * 16)
+            let w = FeatureWorld { level, data: d, anchors: wg.gen.rs.anchors, random }
+            if error == "" {
+                error = try {
+                    decorate_chunk(mut w)?
+                    ""
+                } catch { e => "${e.fault} ${e.detail}" }
+            }
+            let FeatureWorld { level: done, data: back, .. } = w
+            d = back
+            let i: u64 = 0
+            for c in move done.chunks {
+                let dx = (i / 3).to_i32() - 1
+                let dz = (i % 3).to_i32() - 1
+                grid[((ndx + dx + 2) * 5 + ndz + dz + 2).to_u64()] = c
+                i += 1
+            }
+        }
+    }
+    let target = grid[12].clone()
+    (FeatureSetup { wg, data: d }, target, error)
+}
+
+priv fn check_feature_full(name: str) -> (u64, u64) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = vector_text(name) else { return (0, 0) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let read: Option<DataPack> = try { .Some(DataPack.read_dir("$home/.cache/coagulate/datagen/26.4.1/generated")?) } catch { _ => .None }
+    let .Some(pack) = read else { return (0, 0) }
+    let lines = text.lines()
+    let meta = fields(lines[0])
+    let made: Option<FeatureSetup> = try { .Some(feature_setup(pack, meta[2], int_field(meta, 3))?) } catch { _ => .None }
+    let .Some(setup) = made else { return (1, 1) }
+    let checked: u64 = 0
+    let bad: u64 = 0
+    let chunk: Option<ProtoChunk> = .None
+    let target_bad = false
+    for line in lines {
+        let f = fields(line)
+        if f[0] == "target" {
+            if chunk.is_some() {
+                checked += 1
+                if target_bad { bad += 1 }
+            }
+            let (next, c, error) = decorate_full(move setup, int_field(f, 1).to_i32(), int_field(f, 2).to_i32())
+            setup = next
+            target_bad = error != ""
+            if target_bad { let _ = dbg("$name target ${f[1]} ${f[2]}: $error") }
+            chunk = .Some(c)
+            continue
+        }
+        let .Some(c) = chunk else { continue }
+        if f.len() < 3 { continue }
+        if compare_record(c, f) is .Some(diff) {
+            target_bad = true
+            let _ = dbg("$name chunk ${f[1]} ${f[2]}: $diff")
+        }
+    }
+    if chunk.is_some() {
+        checked += 1
+        if target_bad { bad += 1 }
+    }
+    (checked, bad)
+}
+
+test "features of 3 x 3 decorated chunks match vanilla" {
+    provide { std.sys.Host } {
+        let total: u64 = 0
+        let bad: u64 = 0
+        for dim in ["overworld", "nether", "end"] {
+            let (c, b) = check_feature_full("feature-full-$dim-12345-nostructures.txt")
+            total += c
+            bad += b
+        }
+        let _ = dbg("full: $total targets, $bad differ")
+        assert bad == 0
+    }
+}

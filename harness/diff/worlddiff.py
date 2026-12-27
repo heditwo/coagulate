@@ -1,0 +1,190 @@
+"""Comparison of two saved worlds (reference and candidate) by NBT, never by raw region bytes.
+Standard library only.
+
+Every chunk (any status), every key and every palette entry is compared exactly, because vanilla
+writes them the same in each run (prove_rules.py). Only these normalisations exist (canon.RULES):
+  world_volatile    chunk LastUpdate and InhabitedTime (run time) are left out
+  world_level       level.dat LastPlayed (wall clock) and Time (game time at save) are left out
+Differences are grouped per field, with up to 3 examples.
+"""
+
+import collections
+import json
+import os
+
+from harness.diff import anvil
+from harness.diff.canon import on
+from harness.diff.records import cell, diff
+
+CHUNK_VOLATILE = {"LastUpdate", "InhabitedTime"}
+DEFAULTS: dict | None = None   # block name -> default properties; loaded from the blocks report
+
+
+def defaults() -> dict:
+    global DEFAULTS
+    if DEFAULTS is None:
+        from harness.joinkit import decoders
+        DEFAULTS = decoders.blocks_report().get("defaults", {})
+    return DEFAULTS
+
+
+def full_state(entry) -> str:
+    """A saved palette entry as name[all properties], with default values for missing properties."""
+    if isinstance(entry, str):
+        name, props = entry, {}
+    else:
+        name = entry.get("id", entry.get("Name", "?"))
+        props = dict(entry.get("properties", entry.get("Properties", {})))
+    if on("world_default_properties"):
+        for key, value in defaults().get(name, {}).items():
+            props.setdefault(key, value)
+    return name + ("[" + ",".join(f"{k}={v}" for k, v in sorted(props.items())) + "]" if props else "")
+# LastPlayed is wall-clock time; Time is the game time at save, which depends on start-up time.
+LEVEL_VOLATILE = {"LastPlayed", "Time"}
+FULL = "minecraft:full"
+
+
+def _status(chunk: dict) -> str:
+    return chunk.get("status", chunk.get("Status", ""))
+
+
+def canonical_chunk(chunk: dict) -> dict:
+    """A flat {field: value} form of a chunk; values are comparable with ==."""
+    out = {}
+    for key, value in chunk.items():
+        if key in CHUNK_VOLATILE and on("world_volatile"):
+            continue
+        if key == "sections":
+            for section in value:
+                y = section.get("Y")
+                for skey, svalue in section.items():
+                    if skey == "Y":
+                        continue
+                    if skey == "block_states" and not on("world_blocks"):
+                        out[f"blocks/{y}"] = svalue
+                    elif skey == "block_states":
+                        states = anvil.unpack_palette(svalue, 4096, 4)
+                        out[f"blocks/{y}"] = [full_state(s) for s in states]
+                    elif skey == "biomes":
+                        out[f"biomes/{y}"] = anvil.unpack_palette(svalue, anvil.biome_entries(svalue), 1)
+                    elif skey in ("SkyLight", "BlockLight"):
+                        out[f"light/{y}/{skey}"] = svalue
+                    else:
+                        out[f"sections/{y}/{skey}"] = svalue
+        elif key in ("block_entities", "block_ticks", "fluid_ticks"):
+            out[key] = sorted(json.dumps(v, sort_keys=True) for v in value)
+        elif key == "Heightmaps":
+            for name, data in value.items():
+                out[f"Heightmaps/{name}"] = data
+        else:
+            out[key] = value
+    return out
+
+
+def _block_example(field: str, a, b, chunk: tuple) -> str:
+    if field.startswith("blocks/") and isinstance(a, dict) and isinstance(b, dict):
+        try:
+            a, b = ([full_state(s) for s in anvil.unpack_palette(v, 4096, 4)] for v in (a, b))
+        except anvil.AnvilError:
+            pass
+        if a == b:
+            return f"chunk {chunk[0]},{chunk[1]} section {field.split('/')[1]}: same blocks, different palette or packing"
+    if field.startswith("blocks/") and isinstance(a, list) and isinstance(b, list):
+        y0 = int(field.split("/")[1]) * 16
+        for index, (sa, sb) in enumerate(zip(a, b)):
+            if sa != sb:
+                x, z, y = chunk[0] * 16 + (index & 15), chunk[1] * 16 + ((index >> 4) & 15), y0 + (index >> 8)
+                return f"{x},{y},{z}: {sa} vs {sb}"
+    text_a, text_b = json.dumps(a, default=str), json.dumps(b, default=str)
+    return f"chunk {chunk[0]},{chunk[1]}: {text_a[:150]} vs {text_b[:150]}"
+
+
+def _cells(field: str, a, b, chunk: tuple) -> list:
+    """Exact places of one chunk field difference: each changed block position for block states, else the
+    field of the chunk."""
+    if field.startswith("blocks/") and isinstance(a, dict) and isinstance(b, dict):
+        try:
+            sa, sb = ([full_state(s) for s in anvil.unpack_palette(v, 4096, 4)] for v in (a, b))
+        except anvil.AnvilError:
+            sa = sb = None
+        if sa is not None and sa != sb:
+            y0 = int(field.split("/")[1]) * 16
+            return [cell([chunk[0] * 16 + (i & 15), y0 + (i >> 8), chunk[1] * 16 + ((i >> 4) & 15)], x, y)
+                    for i, (x, y) in enumerate(zip(sa, sb)) if x != y]
+    return [cell([chunk[0], chunk[1], field], a, b)]
+
+
+def compare_worlds(scenario: str, reference: str, candidate: str, dimension: str = "minecraft:overworld") -> list:
+    diffs = []
+    try:
+        ref_chunks = anvil.read_chunks(reference, dimension)
+    except anvil.AnvilError as error:
+        return [diff(scenario, "world", "read", field="java-ref", detail=str(error))]
+    try:
+        cand_chunks = anvil.read_chunks(candidate, dimension)
+    except anvil.AnvilError as error:
+        return [diff(scenario, "world", "read", field="coagulate", detail=str(error))]
+    if not cand_chunks and not os.path.isdir(anvil.region_folder(candidate, dimension)):
+        diffs.append(diff(scenario, "world", "region folder", field="missing",
+                          detail=f"coagulate has no {os.path.relpath(anvil.region_folder(candidate, dimension), candidate)}"))
+    if on("world_chunk_set"):
+        full = {k for k, c in ref_chunks.items() if _status(c) == FULL} | {k for k, c in cand_chunks.items() if _status(c) == FULL}
+    else:
+        full = set(ref_chunks) | set(cand_chunks)
+    grouped = collections.defaultdict(list)
+    for key in sorted(full):
+        if key not in ref_chunks or key not in cand_chunks:
+            grouped[("chunks", "missing in " + ("coagulate" if key not in cand_chunks else "java-ref"))].append(
+                (key, f"{key[0]},{key[1]}", [cell(list(key), key in ref_chunks, key in cand_chunks)]))
+            continue
+        try:
+            a, b = canonical_chunk(ref_chunks[key]), canonical_chunk(cand_chunks[key])
+        except anvil.AnvilError as error:
+            grouped[("chunk", "decode")].append((key, f"{key}: {error}", []))
+            continue
+        for field_name in sorted(set(a) | set(b)):
+            if a.get(field_name) != b.get(field_name):
+                general = field_name.split("/")[0] if field_name.startswith(("blocks/", "biomes/", "sections/", "light/")) else field_name
+                if field_name not in a or field_name not in b:
+                    general += " (only in " + ("java-ref" if field_name in a else "coagulate") + ")"
+                grouped[("chunk", general)].append((key, _block_example(field_name, a.get(field_name), b.get(field_name), key),
+                                                    _cells(field_name, a.get(field_name), b.get(field_name), key)))
+    for (what, field_name), items in sorted(grouped.items()):
+        chunks = sorted({tuple(k) for k, _, _ in items})
+        diffs.append(diff(scenario, "world", what, field=field_name, count=len(chunks),
+                          examples=[e for _, e, _ in items[:3]], chunks=[list(c) for c in chunks],
+                          cells=[c for _, _, cells in items for c in cells]))
+    diffs += compare_level(scenario, reference, candidate)
+    return diffs
+
+
+def _flatten(value, prefix: str = "") -> dict:
+    out = {}
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            out.update(_flatten(inner, f"{prefix}{key}." if isinstance(inner, dict) else f"{prefix}{key}"))
+            if isinstance(inner, dict) and not inner:
+                out[f"{prefix}{key}"] = {}
+    else:
+        out[prefix.rstrip(".")] = value
+    return out
+
+
+def compare_level(scenario: str, reference: str, candidate: str) -> list:
+    paths = [os.path.join(w, "level.dat") for w in (reference, candidate)]
+    if not os.path.isfile(paths[1]):
+        return [diff(scenario, "world", "level.dat", field="missing", detail="coagulate wrote no level.dat")]
+    try:
+        a, b = (anvil.read_nbt_file(p).get("Data", {}) for p in paths)
+    except (anvil.AnvilError, OSError, ValueError) as error:
+        return [diff(scenario, "world", "level.dat", field="read", detail=str(error))]
+    volatile = LEVEL_VOLATILE if on("world_level") else set()
+    fa = {k: v for k, v in _flatten(a).items() if k.split(".")[0] not in volatile}
+    fb = {k: v for k, v in _flatten(b).items() if k.split(".")[0] not in volatile}
+    diffs = []
+    for key in sorted(set(fa) | set(fb)):
+        if fa.get(key) != fb.get(key):
+            diffs.append(diff(scenario, "world", "level.dat", field=key,
+                              java=json.dumps(fa.get(key), default=str)[:200],
+                              coagulate=json.dumps(fb.get(key), default=str)[:200], cells=[cell("", fa.get(key), fb.get(key))]))
+    return diffs

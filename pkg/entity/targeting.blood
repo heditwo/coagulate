@@ -1,0 +1,194 @@
+// Mob targeting and melee attacks: targets that are players or entities, vanilla
+// TargetingConditions, Sensing line of sight and Mob.doHurtTarget.
+namespace entity
+
+/// What targeting code reads about a target, a player or an entity of this world.
+@derive(Copy, Eq, Show)
+pub struct TargetInfo {
+    pub id: i32
+    pub is_player: bool
+    pub type_id: u32
+    pub pos: core.Vec3
+    pub eye_y: f64
+    pub bb: core.Aabb
+    pub alive: bool
+    pub dead_or_dying: bool
+    pub creative: bool
+    pub spectator: bool
+    pub invisible: bool
+    pub sneaking: bool
+    pub head_item: u32
+}
+
+pub fn EntityWorld.target_info(w: EntityWorld, id: i32) -> Option<TargetInfo> {
+    if w.player_by_id(id) is .Some(p) {
+        return .Some(TargetInfo {
+            id, is_player: true, type_id: vanilla.id.entity_type.PLAYER, pos: p.pos, eye_y: p.pos.y + p.eye_height.to_f64(), bb: p.bb,
+            alive: !p.dead, dead_or_dying: p.dead, creative: p.creative, spectator: p.spectator, invisible: p.invisible,
+            sneaking: p.sneaking, head_item: p.armor[3],
+        })
+    }
+    let .Some(o) = w.get(id) else { return .None }
+    .Some(TargetInfo {
+        id, is_player: false, type_id: o.type_id, pos: o.pos, eye_y: o.eye_y(), bb: o.bb, alive: o.is_alive(),
+        dead_or_dying: o.is_living() && o.is_dead_or_dying(), creative: false, spectator: false,
+        invisible: o.shared_flag(FLAG_INVISIBLE), sneaking: false, head_item: o.item_id_in_slot(SLOT_HEAD),
+    })
+}
+
+/// `Mob.getTarget`: the target unless it became invalid (creative players, the dead).
+pub fn EntityWorld.mob_target(w: EntityWorld, e: Entity) -> Option<TargetInfo> {
+    let .Some(id) = e.mob.target else { return .None }
+    let .Some(t) = w.target_info(id) else { return .None }
+    if t.is_player && (t.creative || t.spectator) { return .None }
+    if !w.can_attack(e, t) { return .None }
+    .Some(t)
+}
+
+/// `Mob.setTarget` (`asValidTarget`).
+pub fn EntityWorld.set_target(w: EntityWorld, mut e: Entity, id: Option<i32>) {
+    if e.type_id == vanilla.id.entity_type.CREEPER && id is .Some(i) {
+        if w.target_info(i) is .Some(t) {
+            if t.type_id == vanilla.id.entity_type.GOAT { return }
+        }
+    }
+    e.mob.target = match id {
+        .Some(i) => match w.target_info(i) {
+            .Some(t) => if t.is_player && (t.creative || t.spectator) || !w.can_attack(e, t) { .None } else { .Some(i) },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if e.type_id == vanilla.id.entity_type.ENDERMAN { enderman_target_changed(mut e) }
+}
+
+/// `LivingEntity.canAttack` with `Mob.canAttack` (no ghasts) and `canBeSeenAsEnemy`.
+pub fn EntityWorld.can_attack(w: EntityWorld, e: Entity, t: TargetInfo) -> bool {
+    if t.type_id == vanilla.id.entity_type.GHAST { return false }
+    if t.is_player {
+        if w.env.difficulty == DIFFICULTY_PEACEFUL { return false }
+        return !t.creative && !t.spectator
+    }
+    true
+}
+
+/// `LivingEntity.getVisibilityPercent`. TODO(gameplay): invisible targets use their armor cover.
+priv fn visibility_percent(e: Entity, t: TargetInfo) -> f64 {
+    let v: f64 = 1.0
+    if t.sneaking { v *= 0.8 }
+    if t.invisible { v *= 0.7 * 0.1 }
+    let h = t.head_item
+    if h != 0 {
+        let name = vanilla.Registry.ITEM.entry_name(h) ?? ""
+        let own = (e.type_id == vanilla.id.entity_type.SKELETON && name == "minecraft:skeleton_skull") || (e.type_id == vanilla.id.entity_type.ZOMBIE && name == "minecraft:zombie_head") || (e.type_id == vanilla.id.entity_type.CREEPER && name == "minecraft:creeper_head") || (e.type_id == vanilla.id.entity_type.PIGLIN && name == "minecraft:piglin_head")
+        if own { v *= 0.5 }
+    }
+    v
+}
+
+/// `TargetingConditions`.
+@derive(Copy, Eq, Show)
+pub struct Targeting {
+    pub combat: bool
+    pub range: f64 = -1.0
+    pub line_of_sight: bool = true
+    pub test_invisible: bool = true
+    /// A selector of some goals: the target must be within this height difference (-1: any).
+    pub max_dy: f64 = -1.0
+}
+
+/// `TargetingConditions.test` with a mob as the targeter.
+pub fn EntityWorld.targeting_test(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, c: Targeting, t: TargetInfo) -> bool {
+    if t.id == e.id || t.spectator || !t.alive { return false }
+    if c.max_dy >= 0.0 && jabs(t.pos.y - e.pos.y) > c.max_dy { return false }
+    if c.combat && !w.can_attack(e, t) { return false }
+    if c.range > 0.0 {
+        let modifier = if c.test_invisible { visibility_percent(e, t) } else { 1.0 }
+        let vis = jmax(c.range * modifier, 2.0)
+        if e.pos.distance_to_sqr(t.pos) > vis * vis { return false }
+    }
+    if c.line_of_sight && !w.has_line_of_sight(mut lvl, mut e, t) { return false }
+    true
+}
+
+/// `Sensing.hasLineOfSight` with `LivingEntity.hasLineOfSight`, cached for one tick.
+pub fn EntityWorld.has_line_of_sight(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, t: TargetInfo) -> bool {
+    if e.mob.seen.contains(t.id) { return true }
+    if e.mob.unseen.contains(t.id) { return false }
+    let from = v3(e.pos.x, e.eye_y(), e.pos.z)
+    let to = v3(t.pos.x, t.eye_y, t.pos.z)
+    let sees = !(to.distance_to(from) > 128.0) && w.clip(mut lvl, from, to, .Collider, .None).miss
+    if sees { e.mob.seen.push(t.id) } else { e.mob.unseen.push(t.id) }
+    sees
+}
+
+/// `getNearestPlayer(conditions, mob, x, y, z)`: the nearest player that passes the test.
+pub fn EntityWorld.nearest_player_for(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, c: Targeting, at: core.Vec3) -> Option<TargetInfo> {
+    let best: f64 = -1.0
+    let out: Option<TargetInfo> = .None
+    for i in 0..w.players.len() {
+        let id = w.players[i].id
+        let .Some(t) = w.target_info(id) else { continue }
+        if !w.targeting_test(mut lvl, mut e, c, t) { continue }
+        let d = t.pos.distance_to_sqr(at)
+        if best == -1.0 || d < best {
+            best = d
+            out = .Some(t)
+        }
+    }
+    out
+}
+
+/// `getNearestEntity(entities in area, conditions, mob, x, y, z)` over entities of some types.
+pub fn EntityWorld.nearest_entity_for(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, c: Targeting, area: core.Aabb, types: Vec<u32>, at: core.Vec3) -> Option<TargetInfo> {
+    let best: f64 = -1.0
+    let out: Option<TargetInfo> = .None
+    for id in w.entities_in(area, e.id) {
+        let .Some(t) = w.target_info(id) else { continue }
+        if !types.contains(t.type_id) { continue }
+        if !w.targeting_test(mut lvl, mut e, c, t) { continue }
+        let d = t.pos.distance_to_sqr(at)
+        if best == -1.0 || d < best {
+            best = d
+            out = .Some(t)
+        }
+    }
+    out
+}
+
+/// `DEFAULT_ATTACK_REACH`: `sqrt(2.04F) - 0.6F`.
+pub fn default_attack_reach() -> f64 { std.f64.sqrt(2.04f32.to_f64()) - 0.6f32.to_f64() }
+
+/// `Mob.isWithinMeleeAttackRange`. TODO(gameplay): the attack range component of the held item.
+pub fn is_within_melee_range(e: Entity, t: TargetInfo) -> bool { e.bb.inflate(default_attack_reach(), 0.0, default_attack_reach()).intersects(t.bb) }
+
+/// `Mob.doHurtTarget`: the attack damage, then the extra knockback when it hurt.
+/// TODO(gameplay): weapon damage sources, enchantments and the weapon's post-attack effects.
+pub fn EntityWorld.do_hurt_target(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, t: TargetInfo) -> bool {
+    let dmg = e.attribute(gameplay.ATTR_ATTACK_DAMAGE).to_f32()
+    let knock = e.attribute(gameplay.ATTR_ATTACK_KNOCKBACK).to_f32()
+    let angle = (e.y_rot * 0.017453292f32).to_f64()
+    let kx = mth_sin(angle).to_f64()
+    let kz = -mth_cos(angle).to_f64()
+    let kind: DamageKind = .MobAttack
+    let hurt = if t.is_player {
+        // The server decides; vanilla only knows the result after hurtServer, so the event
+        // carries the knockback and the mob takes the knockback slowdown as if it hurt.
+        w.out.push(.PlayerAttacked { player: t.id, attacker: e.id, kind, amount: dmg, knockback: knock, kx, kz })
+        true
+    } else {
+        let .Some(o) = w.take(t.id) else { return false }
+        let other = o
+        let ok = w.hurt_living(mut other, DamageSource { kind, entity: .Some(e.id), direct: .Some(e.id) }, dmg)
+        if ok && knock > 0.0f32 && other.is_living() { knockback(mut other, knock.to_f64(), kx, kz) }
+        w.put(other)
+        ok
+    }
+    if hurt {
+        if knock > 0.0f32 { e.delta = e.delta.multiply3(0.6, 1.0, 0.6) }
+        e.living.last_hurt_mob = .Some(t.id)
+        e.living.last_hurt_mob_timestamp = e.tick_count
+        w.after_hurt_target(mut lvl, mut e, t)
+    }
+    hurt
+}

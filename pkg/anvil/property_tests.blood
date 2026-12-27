@@ -1,0 +1,185 @@
+namespace anvil
+
+priv fn root_with(n: u64, size: u64) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.put_long("n", n.to_i64())
+    c.put("pad", .ByteArray { value: Vec.filled(size, (n % 251).to_u8()) })
+    c
+}
+
+/// Each read gives a value or a typed fault.
+priv fn check_reads(r: Region) -> bool {
+    for i in 0..REGION_CHUNKS {
+        let res = try r.read(i, ReadOptions { max_bytes: 1_000_000 })
+        let ok = match res {
+            .Ok(_) => true,
+            .Err(_) => true,
+        }
+        if !ok { return false }
+    }
+    r.bytes().len() % SECTOR_BYTES == 0
+}
+
+test "random region images never trap" (seed: u64, mut t: std.Tape) {
+    let sectors: u64 = t.uint_span(2, 5)
+    let cut: u64 = if sectors > 2 { t.uint_span(0, 100) } else { 0 }
+    let img: Vec<u8> = Vec.filled(sectors * SECTOR_BYTES - cut, 0)
+    let entries: u64 = t.uint_span(0, 6)
+    for _ in 0..entries {
+        let i: u64 = t.uint_span(0, 1023)
+        let offset: u32 = t.uint_span(0, 6).to_u32()
+        let count: u32 = t.uint_span(0, 3).to_u32()
+        img.put_u32_be(i * 4, (offset << 8) | count)
+    }
+    let pokes: u64 = t.uint_span(0, 24)
+    for _ in 0..pokes {
+        if img.len() <= HEADER_BYTES { break }
+        let at: u64 = t.uint_span(HEADER_BYTES, img.len() - 1)
+        img[at] = t.draw<u8>()
+    }
+    let r = try Region.parse(img)
+    let ok = match r {
+        .Ok(region_image) => check_reads(region_image),
+        .Err(_) => false,
+    }
+    assert ok
+}
+
+test "mutated valid regions never trap" (seed: u64, mut t: std.Tape) {
+    let r = Region.new()
+    let kinds: Vec<Compression> = [.Gzip, .Zlib, .None, .Lz4]
+    for i in 0..3 {
+        let _ = r.write(i * 7, root_with(i, t.uint_span(0, 5000)), kinds[t.uint_span(0, 3)], 0)?
+    }
+    let img = r.into_bytes()
+    let edits: u64 = t.uint_span(1, 8)
+    for _ in 0..edits {
+        let at: u64 = if t.bool() { t.uint_span(0, 100) } else { t.uint_span(0, img.len() - 1) }
+        img[at] = t.draw<u8>()
+    }
+    let parsed = try Region.parse(img)
+    let ok = match parsed {
+        .Ok(p) => check_reads(p),
+        .Err(_) => false,
+    }
+    assert ok
+}
+
+test "random writes and removes keep every chunk readable" (seed: u64, mut t: std.Tape) {
+    let r = Region.new()
+    let model: Vec<u64> = Vec.filled(REGION_CHUNKS, std.u64.MAX)
+    let steps: u64 = t.uint_span(1, 30)
+    for step in 0..steps {
+        let i: u64 = t.uint_span(0, 15)
+        if t.pick(5) == 0 {
+            let _ = r.remove(i)?
+            model[i] = std.u64.MAX
+        } else {
+            let size: u64 = t.pick(4) * 3000 + t.uint_span(0, 100)
+            let _ = r.write(i, root_with(step, size), .None, step.to_u32())?
+            model[i] = step
+        }
+    }
+    let again = Region.parse(r.bytes().to_vec())?
+    assert again.faults().is_empty()
+    for i in 0..16 {
+        let got = again.read(i, ReadOptions {})?
+        if model[i] == std.u64.MAX {
+            assert got.is_none()
+        } else {
+            let n: i64 = if got is .Some(c) { c.get_i64("n") ?? -1 } else { -1 }
+            assert n == model[i].to_i64()
+        }
+    }
+    let compacted = again.compact()
+    assert compacted.chunks() == again.chunks()
+}
+
+test "lz4 round-trips random data" (seed: u64, mut t: std.Tape) {
+    let data: Vec<u8> = []
+    let parts: u64 = t.uint_span(0, 8)
+    for _ in 0..parts {
+        if t.bool() {
+            let b = t.draw<u8>()
+            let n = t.uint_span(0, 300)
+            for _ in 0..n {
+                data.push(b)
+            }
+        } else {
+            data.push_bytes(t.bytes(64).view_of())
+        }
+        if t.pick(4) == 0 && data.len() > 8 {
+            let from = t.uint_span(0, data.len() - 4)
+            let copy: Vec<u8> = data.view_of()[from..data.len()].to_vec()
+            data.push_bytes(copy.view_of())
+        }
+    }
+    let block: Vec<u8> = []
+    lz4_compress_block(data, mut block)
+    let out: Vec<u8> = []
+    lz4_decompress_block(block, data.len(), mut out)?
+    assert out == data
+    assert decompress(compress(data, .Lz4), .Lz4, DEFAULT_MAX_CHUNK_BYTES)? == data
+}
+
+test "random compressed data never traps" (seed: u64, mut t: std.Tape) {
+    let data = t.bytes(80)
+    let kinds: Vec<Compression> = [.Gzip, .Zlib, .None, .Lz4, .Custom]
+    let k = kinds[t.uint_span(0, 4)]
+    let res = try decompress(data, k, 4096)
+    let bounded = match res {
+        .Ok(out) => out.len() <= 4096,
+        .Err(_) => true,
+    }
+    assert bounded
+    let out: Vec<u8> = []
+    let block = try lz4_decompress_block(data, t.uint_span(0, 200), mut out)
+    assert block.is_ok() || out.len() <= 200
+}
+
+test "paletted sets match a plain array" (seed: u64, mut t: std.Tape) {
+    let names: Vec<str> = ["a", "b", "c", "d", "e"]
+    let p = Paletted.uniform(names[0].clone())
+    let plain: Vec<u64> = Vec.filled(SECTION_ENTRIES, 0)
+    let steps = t.uint_span(0, 40)
+    for _ in 0..steps {
+        let i = t.uint_span(0, 4095)
+        let v = t.uint_span(0, 4)
+        p.set(i, names[v].clone())
+        plain[i] = v
+    }
+    let rule: BitsRule = if t.bool() { .Blocks } else { .Biomes }
+    let back = Paletted.from_packed(p.palette.clone(), p.packed(rule), rule)?
+    let c = back.compacted()
+    for i in 0..SECTION_ENTRIES {
+        assert back.get(i) == names[plain[i]]
+        assert c.get(i) == names[plain[i]]
+    }
+}
+
+test "mutated chunk NBT never traps the model" (seed: u64, mut t: std.Tape) {
+    let ch = Chunk.new(0, 0, -4, 2, "minecraft:plains")
+    ch.set_block(1, -64, 1, BlockState.new("minecraft:stone"))
+    ch.set_block(2, -60, 1, BlockState.new("minecraft:oak_log").with("axis", "y"))
+    let root = ch.to_nbt()
+    let text = nbt.to_snbt(nbt.Tag.compound(root))
+    let bytes = std.bytes.of_str(text)
+    let edits = t.uint_span(1, 4)
+    for _ in 0..edits {
+        let at = t.uint_span(0, bytes.len() - 1)
+        let alphabet: str = "{}[],:;\"0123456789bLI-"
+        bytes[at] = alphabet.byte(t.uint_span(0, alphabet.len() - 1))
+    }
+    let parsed = try nbt.parse_snbt_compound(std.text.from_utf8_lossy(bytes))
+    let ok = match parsed {
+        .Ok(c) => {
+            let m = try Chunk.from_nbt(c)
+            match m {
+                .Ok(chunk) => chunk.sections.len() <= 64,
+                .Err(_) => true,
+            }
+        },
+        .Err(_) => true,
+    }
+    assert ok
+}
