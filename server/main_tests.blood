@@ -62,3 +62,117 @@ test "writes default properties when the file is missing" {
         assert p2.lookup("management-server-secret") == p.lookup("management-server-secret")
     }
 }
+
+@timeout(ms: 15000)
+test "a noise world with a missing neighbour refuses restart before recovery or generation" {
+    provide { std.sys.Host, std.sys.Threads.Live, coagulate.peer.PeerSys } {
+        let air = vanilla.block_state.AIR
+        let chunk = world.Chunk { x: 0, z: 0, sections: [world.Section.uniform(air, 0, air)] }
+        let dir = "build/noise-restart-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.create_dir(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        assert coagulate.persist.save_chunks(dir, [(chunk, 0i64)], air, 0)? == 1
+        let path = std.path.join(coagulate.persist.region_dir(dir), anvil.region_file_name(0, 0))
+        let before = std.sys.Fs.read(path)?
+        let parsed = anvil.Region.parse(before.clone())?
+        assert parsed.has(anvil.chunk_index(0, 0)) && !parsed.has(anvil.chunk_index(1, 0))
+        let c = coagulate.config.Config { level_name: dir.clone(), level_type: "minecraft:flat", level_seed: "99", online_mode: false }
+        let w = coagulate.game.World.new(coagulate.game.Settings { seed: 7, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        for kind in ["minecraft:normal", "minecraft:amplified", "minecraft:large_biomes"] {
+            let info = w.info()
+            info.level_type = kind.clone()
+            coagulate.persist.save_info(dir, info, 1000)?
+            let level = std.sys.Fs.read("${dir}/level.dat")?
+            let generator = std.sys.Fs.read("${dir}/data/minecraft/world_gen_settings.dat")?
+            let .Some(loaded) = coagulate.persist.load_info(dir, w.info(), "test")? else { assert false; return }
+            assert loaded.level_type == kind && loaded.seed == 7
+            assert coagulate.game.generator_problem("minecraft:flat", loaded.generator).is_some()
+            assert serve(c) == 1
+            assert std.sys.Fs.read(path)? == before
+            assert std.sys.Fs.read("${dir}/level.dat")? == level
+            assert std.sys.Fs.read("${dir}/data/minecraft/world_gen_settings.dat")? == generator
+        }
+        std.sys.Fs.write_atomic("${dir}/level.dat", [1u8, 2u8])?
+        let backup = std.sys.Fs.read("${dir}/level.dat_old")?
+        assert serve(c) == 1
+        assert std.sys.Fs.read(path)? == before
+        assert std.sys.Fs.read("${dir}/level.dat")? == [1u8, 2u8]
+        assert std.sys.Fs.read("${dir}/level.dat_old")? == backup
+    }
+}
+
+@timeout(ms: 15000)
+test "invalid saved seeds and flat layers refuse startup before restoring the backup" {
+    provide { std.sys.Host, std.sys.Threads.Live, coagulate.peer.PeerSys } {
+        let dir = "build/invalid-generator-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.create_dir(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let c = coagulate.config.Config { level_name: dir.clone(), level_type: "minecraft:flat", level_seed: "99", online_mode: false }
+        let w = coagulate.game.World.new(coagulate.game.Settings { seed: 7, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        let info = w.info()
+        info.flat_layers = [("minecraft:stone", 1)]
+        coagulate.persist.save_info(dir, info, 1000)?
+        let level = std.sys.Fs.read("${dir}/level.dat")?
+        for fault in ["missing seed", "bad seed", "missing layers", "bad layers", "unknown block", "excess height"] {
+            let saved = info.clone()
+            if fault == "unknown block" { saved.flat_layers = [("minecraft:unknown_block", 1)] }
+            if fault == "excess height" {
+                saved.flat_layers = []
+                for _ in 0..11 { saved.flat_layers.push(("minecraft:stone", 384)) }
+            }
+            let gen = coagulate.persist.new_generator(saved)
+            if fault == "missing seed" { let _ = gen.remove("seed") }
+            if fault == "bad seed" { gen.put_string("seed", "invalid") }
+            if fault == "missing layers" || fault == "bad layers" {
+                let dims = (gen.get_compound("dimensions") ?? nbt.Compound.new()).to_owned()
+                let ow = (dims.get_compound("minecraft:overworld") ?? nbt.Compound.new()).to_owned()
+                let g = (ow.get_compound("generator") ?? nbt.Compound.new()).to_owned()
+                let settings = (g.get_compound("settings") ?? nbt.Compound.new()).to_owned()
+                let _ = settings.remove("layers")
+                if fault == "bad layers" { settings.put_string("layers", "invalid") }
+                g.put("settings", nbt.Tag.compound(settings))
+                ow.put("generator", nbt.Tag.compound(g))
+                dims.put("minecraft:overworld", nbt.Tag.compound(ow))
+                gen.put("dimensions", nbt.Tag.compound(dims))
+            }
+            saved.generator = .Some(gen)
+            std.sys.Fs.write_atomic("${dir}/level.dat", level)?
+            coagulate.persist.save_info(dir, saved, 2000)?
+            std.sys.Fs.write_atomic("${dir}/level.dat", [1u8])?
+            let generator = std.sys.Fs.read("${dir}/data/minecraft/world_gen_settings.dat")?
+            assert serve(c) == 1
+            assert std.sys.Fs.read("${dir}/level.dat")? == [1u8]
+            assert std.sys.Fs.read("${dir}/level.dat_old")? == level
+            assert std.sys.Fs.read("${dir}/data/minecraft/world_gen_settings.dat")? == generator
+        }
+    }
+}
+
+test "a new world with default properties is refused before any world file exists, on every start" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live } {
+        let p = load_properties("server.properties")?
+        let c = coagulate.config.from_properties(p)
+        assert c.level_type == "minecraft:normal"
+        let flat = coagulate.flat.default_settings()
+        // The first start, then the second start of the same folder.
+        for _ in 0..2 {
+            assert read_world_start(c, 42, flat) is .None
+            assert !(std.sys.Fs.exists("world") ?? true)
+        }
+        let log = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert log.contains("Cannot start the world: world generation for minecraft:normal is not wired yet; the server stops so that it does not change the world")
+        // A flat world starts, and its second start reads the saved world.
+        let flat_c = c.clone()
+        flat_c.level_type = "minecraft:flat"
+        let .Some((existing, defaults, _)) = read_world_start(flat_c, 42, flat) else {
+            assert false
+            return
+        }
+        assert !existing && defaults.level_type == "minecraft:flat"
+        coagulate.persist.save_info(flat_c.level_name, defaults, 1000)?
+        let .Some((restored, saved, _)) = read_world_start(flat_c, 123, flat) else { assert false; return }
+        assert restored && saved.seed == 42 && saved.level_type == "minecraft:flat"
+    }
+}

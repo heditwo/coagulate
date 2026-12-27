@@ -1,5 +1,6 @@
 """Check saved container positions and stacks against the last live queries."""
 
+from dataclasses import dataclass
 from datetime import datetime
 import json
 import re
@@ -94,6 +95,17 @@ def stacks(items):
     return slots
 
 
+@dataclass
+class InitialInventory:
+    slots: dict
+    complete: bool
+
+    def matches(self, contents):
+        if self.complete:
+            return self.slots == contents
+        return all(contents.get(slot) == stack for slot, stack in self.slots.items())
+
+
 def initial_stacks(steps):
     placed = {}
     for step in steps:
@@ -106,14 +118,15 @@ def initial_stacks(steps):
             if block[2] and "Items" in block[2]:
                 data = snbt.parse(block[2])
                 if "Items" in data:
-                    placed[query] = stacks(data["Items"])
+                    placed[query] = InitialInventory(stacks(data["Items"]), complete=True)
             continue
         match = PLACED_STACK.fullmatch(command)
         if not match:
             continue
         position, slot, item, custom, count = match.groups()
         components = component_value({"minecraft:custom_data": snbt.parse(custom)}) if custom else None
-        placed.setdefault("data get block " + position, {})[int(slot)] = (
+        inventory = placed.setdefault("data get block " + position, InitialInventory({}, complete=False))
+        inventory.slots[int(slot)] = (
             Tag("string", "minecraft:" + item), Tag("int", int(count)), components)
     return placed
 

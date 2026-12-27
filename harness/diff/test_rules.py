@@ -707,6 +707,35 @@ class RuleTest(unittest.TestCase):
             self.assertIsInstance(canon.rcon_entity_data(command, text), str)
             self.assertIsInstance(canon.rcon_entity_data("data get entity Alice", text), str)
 
+    def test_step_boundary_shift(self):
+        self.enable_held("step_boundary_shift")
+        epoch = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc).timestamp()
+        starts = [epoch + 10 * i for i in range(5)]
+
+        def steps(times=(5, 5, 5, 5, 5), commands=("tick freeze", "data get entity Alice Pos", "data get entity Alice Inventory",
+                                                   "data get entity Alice Pos", "list")):
+            return [{"step": i, "kind": "rcon", "input": c, "start": starts[i], "end_game_time": f"The game time is {t} tick(s)"}
+                    for i, (c, t) in enumerate(zip(commands, times))]
+        move = frame("play", "s2c", "move_entity_pos", encode_varint(2) + struct.pack(">hhh?", 3, 2, 0, False))
+
+        def diffs(at_a, at_b, steps_a=None, steps_b=None, packet=move, packet_b=None):
+            a = canon.canonicalize(number(session() + [dict(packet, t=at_a)]), PLAYERS, starts)
+            b = canon.canonicalize(number(session() + [dict(packet_b or packet, t=at_b)]), PLAYERS, starts)
+            return compare_runs.compare_traces("selftest", "Alice", a, b, steps_a or steps(), None, steps_b or steps())
+        # Testsuite #800: the same packet just before the boundary after step 2 in one lane, after it in the other.
+        self.same(diffs(29.9, 30.1))
+        self.same(diffs(30.1, 29.9))
+        # Kept: two steps away, a changed payload, a game tick in one lane, a step that is not read-only, other packets.
+        self.differ(diffs(29.9, 40.1))
+        self.differ(diffs(29.9, 30.1, packet_b=frame("play", "s2c", "move_entity_pos", encode_varint(2) + struct.pack(">hhh?", 3, 3, 0, False))))
+        self.differ(diffs(29.9, 30.1, steps_b=steps(times=(5, 5, 5, 6, 6))))
+        self.differ(diffs(29.9, 30.1, steps_a=steps(commands=("tick freeze", "data get entity Alice Pos", "setblock 1 -60 1 stone",
+                                                              "data get entity Alice Pos", "list"))))
+        chat = frame("play", "s2c", "game_event", bytes([3]) + struct.pack(">f", 0.0))
+        self.differ(diffs(29.9, 30.1, packet=chat))
+        canon.PROOF_ENABLED.discard("step_boundary_shift")
+        self.differ(diffs(29.9, 30.1))
+
     def test_real_client_cadence(self):
         self.enable_held("real_client_cadence")
 
@@ -1764,6 +1793,101 @@ class BarrierStepTest(unittest.TestCase):
         self.assertEqual([e.step for e in trace.events if e.name == "swing"], [0])
 
 
+class ChatBarrierTest(unittest.TestCase):
+    @staticmethod
+    def chat_body(text: str, overlay: int = 0) -> bytes:
+        raw = text.encode()
+        return b"\x08" + struct.pack(">H", len(raw)) + raw + bytes([overlay])
+
+    def steps(self, records):
+        epoch = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc).timestamp()
+        trace = canon.canonicalize(number(session() + records), PLAYERS, [epoch + 10 * i for i in range(3)])
+        return [e.step for e in trace.events if e.name == "game_event"], trace.problems
+
+    def test_chat_marker_bounds_the_step(self):
+        """Testsuite #800: the main thread's 'harness-barrier-<value>' message is the step boundary; a packet
+        of the same tick stays on its side of it whatever the clocks say. The real-client driver's
+        'suite-barrier-<value>' counts too."""
+        from harness.diff import plan
+        move = frame("play", "s2c", "game_event", bytes([3]) + struct.pack(">f", 0.0))
+        marker = lambda text: frame("play", "s2c", "system_chat", self.chat_body(text))
+        value = plan.BARRIER_PING
+        self.assertEqual(self.steps([dict(move, t=10.5), dict(marker(f"harness-barrier-{value}"), t=10.6)])[0], [0])
+        self.assertEqual(self.steps([dict(marker(f"harness-barrier-{value}"), t=9.0), dict(move, t=9.5)])[0], [1])
+        self.assertEqual(self.steps([dict(move, t=10.5), dict(marker(f"suite-barrier-{value}"), t=10.6)])[0], [0])
+
+    def test_only_exact_markers_count(self):
+        """Reviewer #833: text around the marker, the action bar (overlay), a styled component or a trailing
+        byte is not a marker."""
+        from harness.diff import plan
+        from harness.joinkit.wire import barrier_marker
+        value = plan.BARRIER_PING
+        exact = b"\x00" + self.chat_body(f"harness-barrier-{value}")
+        self.assertEqual(barrier_marker(exact), ("harness", value))
+        for body in (b"\x00" + self.chat_body(f"chat about harness-barrier-{value} later"),
+                     b"\x00" + self.chat_body(f"harness-barrier-{value}", overlay=1),
+                     b"\x00" + b"\x0a" + b"\x08\x00\x04text" + struct.pack(">H", 5) + b"other" + b"\x00\x00",
+                     exact + b"\x00", exact[:-1], b"\x00" + self.chat_body("harness-barrier-"),
+                     b"\x00" + self.chat_body(f"harness-barrier-0{value}"),
+                     b"\x00" + self.chat_body("harness-barrier-" + "".join(chr(0xFF10 + int(d)) for d in str(value))),
+                     b"\x00" + self.chat_body(f"harness-barrier-+{value}"), b"\x00" + self.chat_body(f"harness-barrier-{value} ")):
+            self.assertIsNone(barrier_marker(body), body)
+        move = frame("play", "s2c", "game_event", bytes([3]) + struct.pack(">f", 0.0))
+        fake = frame("play", "s2c", "system_chat", self.chat_body(f"chat about harness-barrier-{value} later"))
+        self.assertEqual(self.steps([dict(move, t=10.5), dict(fake, t=10.6)])[0], [1])
+
+    def test_repeated_or_late_markers_are_a_problem(self):
+        from harness.diff import plan
+        marker = lambda step: frame("play", "s2c", "system_chat", self.chat_body(f"harness-barrier-{plan.BARRIER_PING + step}"))
+        _, problems = self.steps([dict(marker(0), t=9.0), dict(marker(0), t=9.5)])
+        self.assertTrue(any("barrier markers" in p for p in problems))
+        _, problems = self.steps([dict(marker(1), t=9.0), dict(marker(0), t=9.5)])
+        self.assertTrue(any("barrier markers" in p for p in problems))
+        _, problems = self.steps([dict(marker(0), t=9.0), dict(marker(1), t=19.0)])
+        self.assertFalse(any("barrier markers" in p for p in problems))
+
+    def bot(self, deliver):
+        from harness.joinkit.bot import Bot
+        bot = Bot("localhost", 25565, "Probe")
+        bot.alive = lambda: True
+        sent = []
+
+        class Rcon:
+            def command(self, text):
+                sent.append(text)
+                for body in deliver(text):
+                    bot.last_body = body
+                    bot.on_play_system_chat(None)
+                return ""
+        bot.barrier_rcon = Rcon()
+        return bot, sent
+
+    def test_bot_sync_waits_for_its_marker(self):
+        from harness.joinkit.bot import BotError
+        exact = lambda text: [b"\x00" + self.chat_body(text.split('"')[1])]
+        bot, sent = self.bot(exact)
+        bot.sync(7, 1.0)
+        self.assertEqual(sent, ['tellraw Probe "harness-barrier-7"'])
+        bot.sync(8, 1.0)
+        # Reviewer #833: a value that arrived before the wait was armed, surrounding text, the action bar
+        # and a second copy do not count.
+        bot, _ = self.bot(lambda text: [])
+        bot.last_body = b"\x00" + self.chat_body("harness-barrier-9")
+        bot.on_play_system_chat(None)
+        with self.assertRaises(BotError):
+            bot.sync(9, 0.3)
+        for wrong in ("chat about harness-barrier-10 later",):
+            bot, _ = self.bot(lambda text, wrong=wrong: [b"\x00" + self.chat_body(wrong)])
+            with self.assertRaises(BotError):
+                bot.sync(10, 0.3)
+        bot, _ = self.bot(lambda text: [b"\x00" + self.chat_body(text.split('"')[1], overlay=1)])
+        with self.assertRaises(BotError):
+            bot.sync(11, 0.3)
+        bot, _ = self.bot(lambda text: [b"\x00" + self.chat_body(text.split('"')[1])] * 2)
+        with self.assertRaises(BotError):
+            bot.sync(12, 1.0)
+
+
 class ProofVerdictTest(unittest.TestCase):
     def test_clean_and_dirty_exits(self):
         from harness.diff import prove_rules
@@ -1784,6 +1908,36 @@ class ProofVerdictTest(unittest.TestCase):
         changed = dict(before, where=["rotation[2]: 80 vs -11"])
         self.assertEqual(prove_rules.held_evidence([before], [changed]), [])
         self.assertEqual(prove_rules.held_evidence([before], []), [before])
+
+
+class ProofWorkersTest(unittest.TestCase):
+    def test_workers_get_the_rule_state(self):
+        """diffs_for gives the same result with worker processes as in one process, and each job compares
+        with the rule state of the call (DISABLED and PROOF_ENABLED)."""
+        from harness.diff import prove_rules
+
+        def fake(folder):
+            return {"negative_control": False, "diffs": [{"scenario": os.path.basename(folder), "kind": "k", "key": "x",
+                                                          "field": ",".join(sorted(canon.DISABLED | canon.PROOF_ENABLED))}]}
+        with tempfile.TemporaryDirectory() as run:
+            for name in ("a", "b", "c"):
+                os.makedirs(os.path.join(run, name))
+                with open(os.path.join(run, name, "scenario.json"), "w") as handle:
+                    json.dump({"capture_only": name == "c"}, handle)
+            results = {}
+            for jobs in ("1", "2"):
+                with mock.patch.dict(os.environ, {"PROVE_JOBS": jobs}), mock.patch.object(prove_rules, "_POOL", None), \
+                        mock.patch.object(prove_rules.compare_runs, "compare_scenario", fake):
+                    canon.DISABLED.add("chunk_order")
+                    try:
+                        results[jobs] = prove_rules.diffs_for([run])
+                        self.assertEqual(canon.DISABLED, {"chunk_order"})
+                    finally:
+                        canon.DISABLED.clear()
+                        if prove_rules._POOL:
+                            prove_rules._POOL.shutdown()
+            self.assertEqual(results["1"], results["2"])
+            self.assertEqual([(d["scenario"], d["field"]) for d in results["2"]], [("a", "chunk_order"), ("b", "chunk_order")])
 
 
 class RunnerBarrierTest(unittest.TestCase):
@@ -1950,6 +2104,24 @@ class RconTest(unittest.TestCase):
         with self.assertRaises(ConnectionError):
             rcon.command("list")
         self.assertEqual(len(rcon.sock.sent), sent)
+
+    def test_connect_waits_for_the_listener(self):
+        from harness.diff import runner
+        attempts = []
+
+        def connect(address, timeout):
+            attempts.append(address)
+            if len(attempts) < 3:
+                raise ConnectionRefusedError(111, "Connection refused")
+            return self.Socket([self.reply(1, "")])
+        with mock.patch("socket.create_connection", connect), mock.patch.object(runner.time, "sleep", lambda s: None):
+            rcon = runner.Rcon("java-ref", 25575, "secret")
+        self.assertEqual(len(attempts), 3)
+        self.assertFalse(rcon.broken)
+        with mock.patch("socket.create_connection", lambda *a, **k: (_ for _ in ()).throw(ConnectionRefusedError(111, "x"))), \
+                mock.patch.object(runner, "RCON_CONNECT_WAIT", 0), mock.patch.object(runner.time, "sleep", lambda s: None):
+            with self.assertRaises(ConnectionRefusedError):
+                runner.Rcon("java-ref", 25575, "secret")
 
     def test_matching_reply(self):
         self.assertEqual(self.rcon([self.reply(5, "There are 0 of a max of 20 players online")]).command("list"),

@@ -1,11 +1,13 @@
-"""Record one default-profile join. This is a diagnostic capture, outside the parity tiers."""
+"""Record one join. This is a diagnostic capture, outside the parity tiers."""
 
+import argparse
 import datetime
 import json
 import re
 import subprocess
 import sys
 
+from .client_profile import online
 from .lab import lab, run_folder
 from .trace import complete_trace
 
@@ -50,7 +52,15 @@ def export_trace(source, dest, end):
     return count
 
 
+def join_plan(profile):
+    return {"name": "seed-join", "profile": profile, "capture_only": True,
+            "prelude": [], "steps": [{"join": "Probe"}]}
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=("default", "flat", "flat-online"), default="default")
+    profile = parser.parse_args().profile
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("seed-join-%Y%m%dT%H%M%S.%fZ")
     with run_folder(stamp) as out:
         with lab(out, False, True) as env:
@@ -59,8 +69,7 @@ def main():
             env["COAGULATE_SUITE_EVIDENCE"] = str(evidence)
             env["COAGULATE_JAVA_EXTRA_OPTS"] += " -Xbootclasspath/a:/suite/agent.jar -Dcoagulate.traceSeeds=true"
             scenario = out / "cases/seed-join.json"
-            scenario.write_text(json.dumps({"name": "seed-join", "profile": "default", "capture_only": True,
-                                            "prelude": [], "steps": [{"join": "Probe"}]}))
+            scenario.write_text(json.dumps(join_plan(profile)))
             subprocess.run([sys.executable, "-m", "harness.diff.orchestrate", scenario,
                             "--servers", "java-ref", "--out", out / "capture"], env=env, check=True)
             lane = out / "capture/seed-join/java-ref"
@@ -68,7 +77,7 @@ def main():
             join, = result["steps"]
             if (result.get("error") or result["bots"]["Probe"]["errors"] or join.get("error")
                     or not join["output"]["spawned"]
-                    or not complete_trace(lane / "traces/Probe.jsonl", authenticated=True)):
+                    or not complete_trace(lane / "traces/Probe.jsonl", authenticated=online(profile))):
                 raise RuntimeError("Player did not join")
             trace, = evidence.glob("seeds-*.tsv")
             with trace.open() as source, (out / "seed-join.tsv").open("w") as dest:

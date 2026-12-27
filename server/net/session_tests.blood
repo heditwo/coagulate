@@ -381,8 +381,10 @@ priv fn refused(protocol_version: i32, name: str, policy: JoinPolicy, i: StatusI
 test "logins that vanilla refuses are refused" {
     let none: Vec<str> = []
     let version: Vec<str> = [MINECRAFT_VERSION]
+    assert refused(753, "Steve", JoinPolicy {}, info(), json_translate("multiplayer.disconnect.outdated_client", version))
+    assert refused(754, "Steve", JoinPolicy {}, info(), json_translate("multiplayer.disconnect.incompatible", version))
     assert refused(778, "Steve", JoinPolicy {}, info(), json_translate("multiplayer.disconnect.incompatible", version))
-    assert refused(PROTOCOL_VERSION, "bad name", JoinPolicy {}, info(), json_translate("multiplayer.disconnect.invalid_player_data", none))
+    assert refused(PROTOCOL_VERSION, "bad name", JoinPolicy {}, info(), r#"{"translate":"disconnect.genericReason","with":["Internal Exception: java.lang.IllegalStateException: Invalid characters in username"]}"#)
     let full = StatusInfo { motd: "x", max_players: 1, online_players: 1 }
     assert refused(PROTOCOL_VERSION, "Steve", JoinPolicy {}, full, json_translate("multiplayer.disconnect.server_full", none))
 }
@@ -436,4 +438,83 @@ test "feed never traps after login" (seed: u64, mut t: std.Tape) {
     let events: Vec<Event> = []
     let outcome = step(mut s, mut inbox, JoinPolicy {}, mut out, mut events)
     assert outcome == .Open || outcome == .Finish || outcome == .Drop
+}
+
+test "the whitelist takes precedence over capacity and only the operator bypass admits a full login" {
+    let full = StatusInfo { motd: "", max_players: 1, online_players: 1 }
+    let policy = JoinPolicy { access: LoginAccess { white_list: true }, compression_threshold: -1 }
+    let uuid = core.offline_uuid("Steve")
+    assert refused(PROTOCOL_VERSION, "Steve", policy, full, json_translate("multiplayer.disconnect.not_whitelisted", []))
+    policy.access.allowed.push(uuid)
+    assert refused(PROTOCOL_VERSION, "Steve", policy, full, json_translate("multiplayer.disconnect.server_full", []))
+    policy.access.bypass.push(uuid)
+    let inbox = login_handshake(PROTOCOL_VERSION)
+    c2s(mut inbox, .Login, "hello", hello_body("Steve"), protocol.Compression.disabled())
+    let s = Session {}
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    assert feed(mut s, mut inbox, full, policy, test_assets(), mut out, mut events) == .Open
+    assert s.state == .LoginAck && s.uuid == uuid
+    let .Frame { start, end } = protocol.split_frame(out.view_of())? else { assert false; return }
+    assert end == out.len()
+    assert protocol.decode_login_clientbound(out.view_of()[start..end])? is .Success(profile) && profile.uuid == uuid
+}
+
+test "unsolicited query answers and cookies disconnect in the current protocol before any following packet" {
+    let reason = "multiplayer.disconnect.unexpected_query_response"
+    for state in [State.Login, State.LoginAck] {
+        for name in ["custom_query_answer", "cookie_response"] {
+            let s = Session { state }
+            let inbox = std.bytes.Bytes.new()
+            let out = std.bytes.Bytes.new()
+            let events: Vec<Event> = []
+            let body: Vec<u8> = if name == "custom_query_answer" { [7u8, 0] } else { [1u8, 'x', 0] }
+            c2s(mut inbox, .Login, name, body, s.compression)
+            c2s(mut inbox, .Login, "login_acknowledged", [], s.compression)
+            assert step(mut s, mut inbox, JoinPolicy {}, mut out, mut events) == .Finish
+            assert s.state == state && events.is_empty() && !inbox.is_empty()
+            let .Frame { start, end } = protocol.split_frame(out.view_of())? else { assert false; return }
+            assert end == out.len()
+            let .Disconnect(d) = protocol.decode_login_clientbound(out.view_of()[start..end])? else { assert false; return }
+            assert d.reason_json == json_translate(reason, [])
+        }
+    }
+    for state in [State.KnownPacks, State.FinishAck, State.Play] {
+        let phase = if state == .Play { vanilla.packet.State.Play } else { vanilla.packet.State.Configuration }
+        let s = Session { state, compression: protocol.Compression.with_threshold(1) }
+        let inbox = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let events: Vec<Event> = []
+        c2s(mut inbox, phase, "cookie_response", [1u8, 'x', 1, 2, 7, 8], s.compression)
+        assert step(mut s, mut inbox, JoinPolicy {}, mut out, mut events) == .Finish
+        assert events.is_empty()
+        let want = coagulate.packets.disconnect(phase, coagulate.game.translated(reason))?
+        assert out.view_of().eq(protocol.frame(want, s.compression)?)
+    }
+}
+
+test "transfer admission precedes version checks and authentication" {
+    for online in [false, true] {
+        for enabled in [false, true] {
+            for version in [753i32, PROTOCOL_VERSION] {
+                let h = protocol.Handshake { protocol_version: version, server_address: "localhost", server_port: 25565, intent: .Transfer }
+                let policy = JoinPolicy { online_mode: online, accepts_transfers: enabled }
+                let s = Session {}
+                let events: Vec<Event> = []
+                let out = std.bytes.Bytes.new()
+                let outcome = handle_packet(mut s, h.payload()?, info(), policy, Assets.empty(), mut out, mut events)
+                assert s.state == .Login && events.is_empty()
+                if enabled && version == PROTOCOL_VERSION {
+                    assert outcome == .Open && out.is_empty()
+                } else {
+                    assert outcome == .Finish
+                    let .Frame { start, end } = protocol.split_frame(out.view_of())? else { assert false; return }
+                    assert end == out.len()
+                    let .Disconnect(d) = protocol.decode_login_clientbound(out.view_of()[start..end])? else { assert false; return }
+                    let expected = if enabled { json_translate("multiplayer.disconnect.outdated_client", [MINECRAFT_VERSION]) } else { json_translate("multiplayer.disconnect.transfers_disabled", []) }
+                    assert d.reason_json == expected
+                }
+            }
+        }
+    }
 }

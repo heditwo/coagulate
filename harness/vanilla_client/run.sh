@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Real-client smoke test: an unmodified vanilla 26.4.1 client joins java-ref and coagulate in a
 # private lab project, does a scripted session with X11 input, and the view screenshots of both
-# servers are compared. Output: ~/.cache/coagulate/client-runs/<UTC time>/ (latest is a link).
+# servers are compared. Output: ~/.cache/coagulate/scratch/harness/client-runs/<UTC time>/ (latest is a link),
+# outside the folders that x570-run syncs: a sync during a run replaced half-written traces (run
+# 20261227T210606Z lost the end of both traces).
 #
 # Environment:
 #   CLIENT_SERVERS="java-ref coagulate"   servers to test, one at a time
@@ -62,9 +64,10 @@ if grep -qx 'online-mode=true' "$COAGULATE_LAB_CONFIG/server.properties"; then
   client_auth=(--discovery-url "http://mocksession:8080/minecraft/client")
 fi
 
-run_dir="$cache/client-runs/$(date -u +%Y%m%dT%H%M%SZ)"
+runs="$cache/scratch/harness/client-runs"
+run_dir="$runs/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$run_dir"
-ln -sfn "$run_dir" "$cache/client-runs/latest"
+ln -sfn "$run_dir" "$runs/latest"
 
 compose() { docker compose -p "$project" -f "$harness/compose.yaml" "$@"; }
 cleanup() {

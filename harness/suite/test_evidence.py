@@ -44,6 +44,7 @@ class EvidenceControls(unittest.TestCase):
         self.evidence = Path(kwargs["env"]["COAGULATE_SUITE_EVIDENCE"])
         self.assertTrue(self.evidence.is_dir())
         scenario = json.loads(Path(cmd[3]).read_text())
+        self.assertEqual(kwargs["env"]["COAGULATE_SUITE_LANE_SECONDS"], str(lab.lane_seconds(scenario)))
         self.case.mkdir()
         (self.case / "scenario.json").write_text(json.dumps(scenario))
         entry = {"scenario": scenario["name"], "ok": True, "unknown": []}
@@ -102,11 +103,19 @@ class EvidenceControls(unittest.TestCase):
                     services = json.loads((run / "lab.json").read_text())["services"]
                     self.assertEqual(services["java-ref"]["mem_limit"], "2g")
                     self.assertEqual(services["diff-runner"]["mem_limit"], "2g" if real_client else "512m")
+                    driver = "harness.suite.real_client" if real_client else "harness.diff.runner"
+                    self.assertEqual(services["diff-runner"]["entrypoint"], [
+                        "timeout", "--kill-after=10s", "${COAGULATE_SUITE_LANE_SECONDS:-600}", "python3", "-m", driver])
                     mount = f"{harness}/config:/lab/harness/config:ro"
                     self.assertEqual(mount in services["diff-runner"]["volumes"], real_client)
                     self.assertNotIn("MINECRAFT_API_DISCOVERY_HOST", services["coagulate"]["environment"])
                     for name in ("diff-proxy-java-ref", "diff-proxy-coagulate", "mocksession"):
                         self.assertTrue(services[name]["mem_limit"])
+
+    def test_lane_timeout_includes_planned_delays(self):
+        scenario = {"steps": [{"sleep": 10}, {"rcon": "list", "settle": 0.5}, {"wait_ticks": 40}]}
+        self.assertEqual(lab.lane_seconds(scenario), 319)
+        self.assertEqual(lab.lane_seconds(scenario | {"client": "vanilla"}), 619)
 
     def test_complete(self):
         self.assertEqual(self.run_case(), 0)
@@ -142,6 +151,37 @@ class EvidenceControls(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "counts by area"):
                 proof.check_run(self.out)
             path.write_text(original)
+
+    def test_case_separator_cannot_change_the_reporting_area(self):
+        for area in ("_run", "review-", "review--other"):
+            with self.assertRaises(ValueError):
+                suite.compile_case(area, "extra", self.spec)
+        self.assertEqual(self.run_case(extra=[("review", "other--extra", self.spec)]), 0)
+        path = self.out / "results.jsonl"
+        rows = list(map(json.loads, path.read_text().splitlines()))
+        rows[1].update(area="review--other", case="extra")
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        with self.assertRaisesRegex(ValueError, "Invalid case result"):
+            proof.check_run(self.out)
+
+    def test_replay_rejects_relabelled_selection(self):
+        self.assertEqual(self.run_case(), 0)
+        selection = self.out / "selection.json"
+        original = json.loads(selection.read_text())
+        for change in ({"tier": "exhaustive"}, {"match": "other"}, {"area": "entities"},
+                       {"shards": 3, "shard": 2}):
+            selection.write_text(json.dumps(original | change, indent=2))
+            for verify, path in ((proof.check_run, self.out), (proof.check, self.folder)):
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Run selection"):
+                    verify(path)
+
+    def test_old_completion_lists_still_replay(self):
+        self.assertEqual(self.run_case(), 0)
+        completed = self.out / "completed.json"
+        completed.write_text(json.dumps(json.loads(completed.read_text())["plans"]))
+        for path in (self.out / "selection.json", self.folder / "report.json"):
+            path.write_text(json.dumps(json.loads(path.read_text()) | {"evidence_version": 8}))
+        self.assertEqual(proof.check_run(self.out)["review"]["observations"], 2)
 
     def test_interrupted_run_with_consistent_partial_totals(self):
         self.assertEqual(self.run_case(extra=[("blocks", "second", self.spec)]), 0)
@@ -446,6 +486,16 @@ class EvidenceControls(unittest.TestCase):
             selection.write_text(json.dumps(json.loads(selection.read_text()) | {"evidence_version": version}))
             with self.assertRaisesRegex(ValueError, "Unsupported evidence version"):
                 proof.check(self.folder)
+
+    def test_chat_barrier_driver_must_be_recorded(self):
+        with patch.object(suite, "EVIDENCE_VERSION", 10), patch.object(lab, "EVIDENCE_VERSION", 10), \
+                patch.object(proof, "EVIDENCE_VERSION", 10):
+            self.assertEqual(self.run_case(), 0)
+            self.assertEqual(proof.check_run(self.out)["review"]["observations"], 2)
+            for driver in ({"exit_code": 0}, {"exit_code": 0, "barrier": "suite"}):
+                (self.folder / "driver.json").write_text(json.dumps(driver))
+                with self.assertRaisesRegex(ValueError, "barrier driver"):
+                    proof.check_run(self.out)
 
     def test_invalid_driver_exit_types(self):
         self.assertEqual(self.run_case(), 0)

@@ -109,16 +109,54 @@ def verdict(baseline: list, unproven: list) -> bool:
     return not baseline and not unproven
 
 
+def _compare(job: tuple) -> list:
+    """One scenario folder with the given rule state (runs in a worker process)."""
+    folder, run, disabled, proof_enabled = job
+    canon.DISABLED.clear()
+    canon.DISABLED.update(disabled)
+    canon.PROOF_ENABLED.clear()
+    canon.PROOF_ENABLED.update(proof_enabled)
+    result = compare_runs.compare_scenario(folder)
+    if result["negative_control"]:
+        return []
+    return [dict(d, run=run) for d in result["diffs"]]
+
+
+_POOL = None
+
+
+def _pool():
+    """Worker processes for the scenario comparisons (PROVE_JOBS, default 4; 1 compares in this process).
+    Each job carries the rule state, so the result is the same as in one process."""
+    global _POOL
+    jobs = int(os.environ.get("PROVE_JOBS", "4"))
+    if jobs <= 1:
+        return None
+    if _POOL is None:
+        import concurrent.futures
+        import multiprocessing
+        _POOL = concurrent.futures.ProcessPoolExecutor(jobs, mp_context=multiprocessing.get_context("fork"))
+    return _POOL
+
+
 def diffs_for(folders: list) -> list:
-    out = []
+    jobs = []
     for run in folders:
         for folder in sorted(glob.glob(os.path.join(run, "*", "scenario.json"))):
             with open(folder) as handle:
                 if json.load(handle).get("capture_only"):
                     continue
-            result = compare_runs.compare_scenario(os.path.dirname(folder))
-            if not result["negative_control"]:
-                out += [dict(d, run=os.path.basename(run)) for d in result["diffs"]]
+            jobs.append((os.path.dirname(folder), os.path.basename(run), set(canon.DISABLED), set(canon.PROOF_ENABLED)))
+    pool = _pool()
+    results = pool.map(_compare, jobs) if pool else map(_compare, jobs)
+    out = []
+    for diffs in results:
+        out += diffs
+    if pool is None:
+        canon.DISABLED.clear()
+        canon.DISABLED.update(jobs[0][2] if jobs else set())
+        canon.PROOF_ENABLED.clear()
+        canon.PROOF_ENABLED.update(jobs[0][3] if jobs else set())
     return out
 
 

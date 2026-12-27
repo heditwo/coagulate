@@ -1,0 +1,229 @@
+// Heightmaps (vanilla Heightmap): for each column of a chunk, the first free y above the highest
+// block that counts for the heightmap type.
+namespace world
+
+/// Heightmap.Types ids (vanilla.heightmap).
+pub const HM_WORLD_SURFACE_WG: u32 = 0
+pub const HM_WORLD_SURFACE: u32 = 1
+pub const HM_OCEAN_FLOOR_WG: u32 = 2
+pub const HM_OCEAN_FLOOR: u32 = 3
+pub const HM_MOTION_BLOCKING: u32 = 4
+pub const HM_MOTION_BLOCKING_NO_LEAVES: u32 = 5
+
+/// ChunkStatus.FULL.heightmapsAfter, in the order LevelChunk.setBlockState updates them.
+pub const LIVE_HEIGHTMAPS: [u32; 4] = [4, 5, 3, 1]
+
+/// The types sent in chunk packets, in the order Coagulate writes them. Vanilla collects them in
+/// a HashMap with enum keys, so its order changes between runs.
+pub const CLIENT_HEIGHTMAPS: [u32; 3] = [5, 1, 4]
+
+/// One heightmap of a chunk: the first free y of each column (index x + z * 16).
+pub struct Heightmap {
+    kind: u32
+    first_free: Vec<i32>
+}
+
+/// Heightmap.Types.isOpaque.
+pub fn heightmap_counts(kind: u32, state: u32) -> bool {
+    vanilla.block.is_heightmap_opaque(state, kind)
+}
+
+/// Mth.ceillog2(height + 1): the bits per column in the saved and sent form.
+pub fn heightmap_bits(height: i32) -> u64 {
+    let bits: u64 = 0
+    while (1u64 << bits) < (height + 1).to_u64() {
+        bits += 1
+    }
+    bits
+}
+
+priv fn Chunk.find_heightmap(c: Chunk, kind: u32) -> Option<u64> {
+    for i in 0..c.heightmaps.len() {
+        if c.heightmaps[i].kind == kind { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Chunk.has_heightmap(c: Chunk, kind: u32) -> bool {
+    c.find_heightmap(kind) is .Some(_)
+}
+
+/// ChunkAccess.getOrCreateHeightmapUnprimed: a new heightmap is all `min_y`.
+priv fn Chunk.heightmap_slot(mut c: Chunk, kind: u32, min_y: i32) -> u64 {
+    if c.find_heightmap(kind) is .Some(i) { return i }
+    c.heightmaps.push(Heightmap { kind, first_free: Vec.filled(256, min_y) })
+    c.heightmaps.len() - 1
+}
+
+/// The block state at a chunk-local column and a world y.
+priv fn Chunk.state_at(c: Chunk, min_y: i32, x: i32, y: i32, z: i32) -> u32 {
+    let s: u64 = ((y - min_y) >> 4).to_u64()
+    c.sections[s].blocks.get(index_of(x.to_u32(), y.to_u32(), z.to_u32()))
+}
+
+/// ChunkAccess.getHighestSectionPosition: the bottom y of the highest section with a block that
+/// is not air, or `min_y`.
+priv fn Chunk.highest_section_y(c: Chunk, min_y: i32) -> i32 {
+    let s: u64 = c.sections.len()
+    while s > 0 {
+        s -= 1
+        if c.sections[s].non_air > 0 { return min_y + (s * 16).to_i32() }
+    }
+    min_y
+}
+
+/// Heightmap.primeHeightmaps for `kinds`: each column from the top of the highest section down;
+/// minecraft:air (only that block) is skipped, other states set every heightmap that they count
+/// for and that has no height yet.
+pub fn Chunk.prime_heightmaps(mut c: Chunk, kinds: [u32], min_y: i32, air: u32) {
+    if kinds.is_empty() { return }
+    let slots: Vec<u64> = [c.heightmap_slot(k, min_y) for k in kinds]
+    let top: i32 = c.highest_section_y(min_y) + 16
+    for x in 0i32..16 {
+        for z in 0i32..16 {
+            let column: u64 = (x + z * 16).to_u64()
+            let remaining: Vec<u64> = slots.clone()
+            let y: i32 = top - 1
+            while y >= min_y && !remaining.is_empty() {
+                let state: u32 = c.state_at(min_y, x, y, z)
+                if state != air {
+                    let kept: Vec<u64> = []
+                    for slot in remaining {
+                        if heightmap_counts(c.heightmaps[slot].kind, state) {
+                            c.heightmaps[slot].first_free[column] = y + 1
+                        } else {
+                            kept.push(slot)
+                        }
+                    }
+                    remaining = kept
+                }
+                y -= 1
+            }
+        }
+    }
+}
+
+/// Heightmap.update after the block at chunk-local (x, z) and world y became `state`.
+priv fn Chunk.update_heightmap(mut c: Chunk, slot: u64, min_y: i32, x: i32, y: i32, z: i32, state: u32) {
+    let column: u64 = (x + z * 16).to_u64()
+    let first: i32 = c.heightmaps[slot].first_free[column]
+    if y <= first - 2 { return }
+    let kind: u32 = c.heightmaps[slot].kind
+    if heightmap_counts(kind, state) {
+        if y >= first { c.heightmaps[slot].first_free[column] = y + 1 }
+        return
+    }
+    if first - 1 != y { return }
+    let below: i32 = y - 1
+    while below >= min_y {
+        if heightmap_counts(kind, c.state_at(min_y, x, below, z)) {
+            c.heightmaps[slot].first_free[column] = below + 1
+            return
+        }
+        below -= 1
+    }
+    c.heightmaps[slot].first_free[column] = min_y
+}
+
+/// The heightmap part of LevelChunk.setBlockState, after the section holds `state`: the four
+/// live heightmaps in vanilla's order. A chunk without them gets them primed first.
+pub fn Chunk.update_heightmaps(mut c: Chunk, min_y: i32, air: u32, x: i32, y: i32, z: i32, state: u32) {
+    let lx: i32 = x & 15
+    let lz: i32 = z & 15
+    for kind in LIVE_HEIGHTMAPS {
+        let slot: u64 = match c.find_heightmap(kind) {
+            .Some(i) => i,
+            .None => {
+                c.prime_heightmaps([kind], min_y, air)
+                continue
+            },
+        }
+        c.update_heightmap(slot, min_y, lx, y, lz, state)
+    }
+}
+
+/// ChunkAccess.setHeightmap with saved values (first free y per column). A wrong count primes
+/// the heightmap instead, as Heightmap.setRawData does.
+pub fn Chunk.set_heightmap(mut c: Chunk, kind: u32, first_free: [i32], min_y: i32, air: u32) {
+    if first_free.len() != 256 {
+        c.prime_heightmaps([kind], min_y, air)
+        return
+    }
+    let slot: u64 = c.heightmap_slot(kind, min_y)
+    c.heightmaps[slot].first_free = first_free.to_vec()
+}
+
+/// The first free y of every column of a heightmap, priming it when the chunk does not have it
+/// (ChunkAccess.getHeightmap).
+pub fn Chunk.heightmap_values(mut c: Chunk, kind: u32, min_y: i32, air: u32) -> Vec<i32> {
+    if !c.has_heightmap(kind) { c.prime_heightmaps([kind], min_y, air) }
+    let slot: u64 = c.heightmap_slot(kind, min_y)
+    c.heightmaps[slot].first_free.clone()
+}
+
+/// The first free y values of a heightmap without changing the chunk: a heightmap that the
+/// chunk does not have is primed on a copy.
+pub fn Chunk.heightmap_view(c: Chunk, kind: u32, min_y: i32, air: u32) -> Vec<i32> {
+    if c.find_heightmap(kind) is .Some(i) { return c.heightmaps[i].first_free.clone() }
+    let copy = c.clone()
+    copy.heightmap_values(kind, min_y, air)
+}
+
+/// A heightmap in the saved and sent form (SimpleBitStorage.getRaw): values y - min_y, as many
+/// as fit in a long without crossing it, lowest bits first.
+pub fn Chunk.packed_heightmap(c: Chunk, kind: u32, min_y: i32, height: i32, air: u32) -> Vec<i64> {
+    let values: Vec<i32> = c.heightmap_view(kind, min_y, air)
+    let bits: u64 = heightmap_bits(height)
+    let per_long: u64 = 64 / bits
+    let longs: u64 = (256 + per_long - 1) / per_long
+    let out: Vec<i64> = Vec.filled(longs, 0)
+    for i in 0u64..256 {
+        let v: u64 = (values[i] - min_y).to_u64() & ((1u64 << bits) - 1)
+        out[i / per_long] = (out[i / per_long].to_u64() | (v << ((i % per_long) * bits))).to_i64()
+    }
+    out
+}
+
+/// The first free y values of a saved or sent heightmap (the reverse of packed_heightmap), or
+/// none when the long count does not fit the height.
+pub fn unpack_heightmap(data: [i64], min_y: i32, height: i32) -> Option<Vec<i32>> {
+    let bits: u64 = heightmap_bits(height)
+    let per_long: u64 = 64 / bits
+    if data.len() != (256 + per_long - 1) / per_long { return .None }
+    let out: Vec<i32> = Vec.with_capacity(256)
+    for i in 0u64..256 {
+        let v: u64 = (data[i / per_long].to_u64() >> ((i % per_long) * bits)) & ((1u64 << bits) - 1)
+        out.push(v.to_i32() + min_y)
+    }
+    .Some(out)
+}
+
+/// Level.getHeight: the first free y of a heightmap at a block column, the minimum y for a
+/// chunk that is not in memory, and `sea_level` + 1 outside the world border limits.
+pub fn Level.height(mut l: Level, kind: u32, x: i32, z: i32, sea_level: i32) -> i32 {
+    if x < -30000000 || z < -30000000 || x >= 30000000 || z >= 30000000 { return sea_level + 1 }
+    let key: i64 = chunk_key(chunk_coord(x), chunk_coord(z))
+    let .Some(c) = l.chunks.remove(key) else { return l.dimension.min_y }
+    let values: Vec<i32> = c.heightmap_values(kind, l.dimension.min_y, l.air)
+    l.chunks.insert(key, c)
+    values[((x & 15) + (z & 15) * 16).to_u64()]
+}
+
+/// `execute positioned over <heightmap>`: the Level.getHeight value of a heightmap named as
+/// HeightmapTypeArgument names it (world_surface, ocean_floor, motion_blocking,
+/// motion_blocking_no_leaves) at a block column, or none when no full chunk holds the column
+/// (Level.hasChunk is false) or the name is not one of these four.
+pub fn Level.heightmap_height(mut l: Level, heightmap: str, x: i32, z: i32) -> Option<i32> {
+    for i in 0..heightmap.len() {
+        if std.text.is_ascii_upper(heightmap.byte(i)) { return .None }
+    }
+    let .Some(kind) = vanilla.heightmap.id(std.text.ascii_upper_str(heightmap)) else { return .None }
+    let .Some(t) = vanilla.heightmap.by_id(kind) else { return .None }
+    if !t.keep_after_worldgen { return .None }
+    let full: bool = match l.chunks.get_view(chunk_key(chunk_coord(x), chunk_coord(z))) {
+        .Some(c) => c.status == STATUS_FULL,
+        .None => false,
+    }
+    if !full { return .None }
+    .Some(l.height(kind, x, z, 63))
+}

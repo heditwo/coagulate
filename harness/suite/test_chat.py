@@ -1,5 +1,8 @@
+from argparse import Namespace
 import json
+import os
 from pathlib import Path
+import shlex
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -8,11 +11,26 @@ from harness.diff.test_rules import frame, number
 from harness.joinkit.wire import encode_string
 from harness.suite.chat import chat_inputs
 from harness.suite.client_profile import online
-from harness.suite.real_client import ClientRunner
+from harness.suite.real_client import Client, ClientRunner, configure_client_hosts
 from harness.suite.trace import complete_trace
 
 
 class SignedInput(unittest.TestCase):
+    def test_real_client_uses_one_handshake_address_for_both_proxies(self):
+        addresses = {"diff-proxy-java-ref": "10.0.0.2", "diff-proxy-coagulate": "10.0.0.3",
+                     "mocksession": "10.0.0.4"}
+        for name in ("java-ref", "coagulate"):
+            with tempfile.TemporaryDirectory() as out, patch.dict(os.environ, CLIENT_JVM_ARGS="-ea"), \
+                    patch("harness.suite.real_client.socket.gethostbyname", side_effect=addresses.__getitem__):
+                args = Namespace(via=f"diff-proxy-{name}", port=25565, server=name, out=out,
+                                 discovery_url="http://mocksession:8080/minecraft/client")
+                configure_client_hosts(args)
+                hosts = Path(out).resolve() / "client.hosts"
+                self.assertEqual(shlex.split(os.environ["CLIENT_JVM_ARGS"]), ["-ea", f"-Djdk.net.hosts.file={hosts}"])
+                self.assertEqual(hosts.read_text().splitlines()[-2:],
+                                 [f"{addresses[args.via]} suite-server", "10.0.0.4 mocksession"])
+                self.assertEqual(Client(args, "probe", None).args.server, "suite-server:25565")
+
     def test_profile_online_mode(self):
         for profile in ("default", "village", "flat-online"):
             self.assertTrue(online(profile))

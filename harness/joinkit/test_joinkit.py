@@ -140,6 +140,25 @@ class DecoderTest(unittest.TestCase):
             decoders.registry_data(Reader(packet), world)
 
 
+class BotSendTest(unittest.TestCase):
+    def test_send_takes_the_lock_once(self):
+        """A named send and a raw send both reach the socket (an earlier version locked twice and hung)."""
+        from harness.joinkit.bot import Bot
+        bot = Bot("localhost", 25565, "Probe")
+        sent = []
+        bot.sock = type("Sock", (), {"sendall": lambda self, data: sent.append(data)})()
+        bot.state = "play"
+        done = threading.Event()
+
+        def work():
+            bot.send("client_tick_end")
+            bot.send_raw(0x0D, "client_tick_end")
+            done.set()
+        threading.Thread(target=work, daemon=True).start()
+        self.assertTrue(done.wait(5), "send deadlocked")
+        self.assertEqual(len(sent), 2)
+
+
 class CheckTraceTest(unittest.TestCase):
     def test_first_bad_frame(self):
         path = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"joinkit-bad-{os.getpid()}.jsonl")

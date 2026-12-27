@@ -6,6 +6,7 @@ becomes a test failure with a clear message.
 
 import json
 import os
+import re
 import socket
 import struct
 import typing
@@ -279,6 +280,32 @@ def _nbt_string(r: Reader) -> str:
         return raw.decode("utf-8", errors="surrogatepass")
     except UnicodeDecodeError as error:
         raise DecodeError(f"bad NBT string: {error}") from None
+
+
+BARRIER_TEXT = re.compile(r"(harness|suite)-barrier-(0|[1-9][0-9]{0,18})", re.ASCII)
+
+
+def barrier_marker(body: bytes) -> tuple[str, int] | None:
+    """(driver, value) when a System Chat packet (body with its packet id) is exactly a step barrier
+    marker: the text component is one String tag that is the whole marker text, and overlay is false.
+    Anything else (text around it, a styled component, the action bar) is not a marker."""
+    r = Reader(body)
+    try:
+        r.varint()
+        if r.ubyte() != 8:
+            return None
+        text = _nbt_string(r)
+        overlay = r.ubyte()
+    except DecodeError:
+        return None
+    if overlay != 0 or r.remaining():
+        return None
+    match = BARRIER_TEXT.fullmatch(text)
+    if not match or str(int(match.group(2))) != match.group(2):
+        # Only the canonical ASCII decimal spelling that the harness sends (no leading zeros, no other
+        # digit forms that Python's int() would read).
+        return None
+    return match.group(1), int(match.group(2))
 
 
 def text_of(component) -> str:

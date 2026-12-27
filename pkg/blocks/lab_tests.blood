@@ -221,6 +221,97 @@ test "golden: saved block entity order follows the fastutil map and the HashSet 
     }
 }
 
+/// The four saved live heightmaps (first free y per column, in LIVE_HEIGHTMAPS order) and the
+/// blocks of every section of chunk index `index` of the region in `dir`, or why they cannot be
+/// read.
+priv fn saved_chunk(dir: str, index: u64) -> Result<(Vec<Vec<i32>>, world.Chunk), str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read("$dir/r.0.0.mca")? } catch { std.sys.IoError { .. } => return .Err("no region file r.0.0.mca") }
+    let r = try { anvil.Region.parse(bytes)? } catch { anvil.RegionFault.HeaderTruncated { .. } => return .Err("truncated region header") }
+    let root = try { r.read(index, anvil.ReadOptions {})? } catch { f => {
+        let _ = dbg("$f")
+        return .Err("chunk $index does not decode")
+    } }
+    let .Some(c) = root else { return .Err("no chunk $index in the region") }
+    let chunk = try { anvil.Chunk.from_nbt(c)? } catch { e => {
+        let _ = dbg("$e")
+        return .Err("chunk $index does not fit the chunk model")
+    } }
+    if chunk.status != "minecraft:full" { return .Err("no chunk $index that is full (status ${chunk.status})") }
+    let maps: Vec<Vec<i32>> = []
+    for kind in world.LIVE_HEIGHTMAPS {
+        let name = (vanilla.heightmap.by_id(kind) ?? vanilla.heightmap.Type { id: kind, name: "", send_to_client: false, keep_after_worldgen: false }).name
+        let found: Option<Vec<i32>> = .None
+        for h in chunk.heightmaps {
+            if h.name == name { found = world.unpack_heightmap(h.data, -64, 384) }
+        }
+        let .Some(values) = found else { return .Err("chunk $index has no heightmap $name") }
+        maps.push(values)
+    }
+    let air = vanilla.block.default_state(vanilla.block.by_name("minecraft:air") ?? 0) ?? 0
+    let plains = (vanilla.Registry.by_name("worldgen/biome") ?? vanilla.Registry.BLOCK).entry_id("minecraft:plains") ?? 0
+    let sections: Vec<world.Section> = []
+    for sy in -4i32..20 {
+        let section = world.Section.uniform(air, plains, air)
+        if chunk.section_at(sy * 16) is .Some(i) {
+            if chunk.sections[i].block_states is .Some(states) {
+                let ids: Vec<u32> = []
+                for p in states.palette {
+                    let .Some(id) = vanilla.block.parse_state("$p") else { return .Err("unknown palette state $p") }
+                    ids.push(id)
+                }
+                let values: Vec<u32> = [ids[states.index_at(k)] for k in 0u64..4096]
+                let non_air: u32 = 0
+                for v in values {
+                    if v != air { non_air += 1 }
+                }
+                section = world.Section { blocks: world.Container.from_values(values, world.Format.blocks()), biomes: world.Container.single(plains), non_air }
+            }
+        }
+        sections.push(section)
+    }
+    .Ok((maps, world.Chunk { x: chunk.x, z: chunk.z, sections }))
+}
+
+test "golden: heightmaps primed from vanilla chunks equal the heightmaps vanilla saved" {
+    provide { std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let traces = "$home/.cache/coagulate/blocks-traces"
+        let scenarios: Vec<(str, str)> = [(n.clone(), read_scenario(n)) for n in scenario_names()]
+        let run: str = if select_run(traces, scenarios.view_of()) is .Some(r) { r } else {
+            assert !any_run(traces)
+            return
+        }
+        // The last observation: the default world's terrain (trees, water, snow) around the
+        // scenario floor, after every scenario.
+        let dir = "$run/zzz_block_entity_order/1"
+        let air = vanilla.block.default_state(vanilla.block.by_name("minecraft:air") ?? 0) ?? 0
+        let chunks: u64 = 0
+        let bad: u64 = 0
+        for index in 0u64..1024 {
+            let (maps, chunk) = match saved_chunk(dir, index) {
+                .Ok(v) => v,
+                .Err(why) => {
+                    if !why.starts_with("no chunk") {
+                        if bad < 5 { let _ = dbg(why) }
+                        bad += 1
+                    }
+                    continue
+                },
+            }
+            chunks += 1
+            chunk.prime_heightmaps(world.LIVE_HEIGHTMAPS, -64, air)
+            for k in 0u64..4 {
+                let ours = chunk.heightmap_view(world.LIVE_HEIGHTMAPS[k], -64, air)
+                if ours != maps[k] {
+                    if bad < 5 { let _ = dbg("chunk $index heightmap ${world.LIVE_HEIGHTMAPS[k]} differs") }
+                    bad += 1
+                }
+            }
+        }
+        assert chunks >= 25
+        assert bad == 0
+    }
+}
 priv fn describe(state: u32) -> str {
     vanilla.block.state_string(state) ?? "?"
 }
@@ -234,6 +325,7 @@ test "golden: scenarios match the vanilla traces" {
         let level = air_level()
         let bad: Vec<str> = []
         let compared: u64 = 0
+        let heightmaps_compared: u64 = 0
         let observations: u64 = 0
         let scenarios: Vec<(str, str)> = []
         for name in scenario_names() {
@@ -283,6 +375,22 @@ test "golden: scenarios match the vanilla traces" {
                             continue
                         },
                     }
+                    for cc in [(0u64, 0i32, 0i32), (33u64, 1i32, 1i32)] {
+                        let vanilla_maps: Vec<Vec<i32>> = match saved_chunk("$dir/$index", cc.0) {
+                            .Ok(v) => v.0,
+                            .Err(why) => {
+                                bad.push("$name obs $index: heightmaps: $why")
+                                []
+                            },
+                        }
+                        let .Some(live) = level.chunks.get_view(world.chunk_key(cc.1, cc.2)) else { continue }
+                        for k in 0..vanilla_maps.len() {
+                            heightmaps_compared += 1
+                            if live.heightmap_view(world.LIVE_HEIGHTMAPS[k], -64, level.air) != vanilla_maps[k] && bad.len() < 20 {
+                                bad.push("$name obs $index chunk ${cc.1} ${cc.2}: heightmap ${world.LIVE_HEIGHTMAPS[k]} differs")
+                            }
+                        }
+                    }
                     for i in 0..want.len() {
                         let y: i32 = (i / 256).to_i32() + 192
                         if y < 199 || y > 215 { continue }
@@ -302,5 +410,6 @@ test "golden: scenarios match the vanilla traces" {
         assert bad.is_empty()
         assert observations > 0
         assert compared == observations * 17 * 256
+        assert heightmaps_compared >= observations * 4
     }
 }

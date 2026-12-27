@@ -71,7 +71,8 @@ def main():
 
 
 def run(args, selected, out):
-    (out / "selection.json").write_text(json.dumps(dict(vars(args), evidence_version=EVIDENCE_VERSION), indent=2))
+    selection = json.dumps(dict(vars(args), evidence_version=EVIDENCE_VERSION), indent=2).encode()
+    (out / "selection.json").write_bytes(selection)
     totals = collections.defaultdict(collections.Counter)
     observations = {}
     plans = {}
@@ -106,7 +107,8 @@ def run(args, selected, out):
                     mark_failed(out / scenario["name"], result)
         if not totals:
             raise ValueError("No cases executed")
-        (out / "completed.json").write_text(json.dumps(list(plans.items()), indent=2))
+        completed = {"selection_sha256": hashlib.sha256(selection).hexdigest(), "plans": list(plans.items())}
+        (out / "completed.json").write_text(json.dumps(completed, indent=2))
     except failures as error:
         record("_run", "lab", {"status": "fail", "field": "run.lab", "detail": str(error), "tick": None})
     print(json.dumps(totals, indent=2))

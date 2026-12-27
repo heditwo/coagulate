@@ -4,6 +4,7 @@ import json
 import re
 
 from harness.diff import canon, plan
+from harness.joinkit import wire
 from harness.joinkit.client import SB
 from harness.joinkit.decoders import CLIENTBOUND
 from harness.joinkit.wire import encode_varint
@@ -13,7 +14,7 @@ PONG = encode_varint(CLIENTBOUND["play"].index("pong_response"))
 SYSTEM_CHAT = encode_varint(CLIENTBOUND["play"].index("system_chat"))
 
 
-def client_barrier_failure(path, steps, player, joined):
+def client_barrier_failure(path, steps, player, joined, prefix="suite"):
     end = next((i for i in range(joined, len(steps)) if steps[i].get("leave") == player), len(steps))
     index = joined
     with path.open() as stream:
@@ -21,19 +22,26 @@ def client_barrier_failure(path, steps, player, joined):
             if frame.get("state") != "play" or frame.get("name") != "system_chat":
                 continue
             raw = bytes.fromhex(frame["hex"])
-            if b"suite-barrier-" not in raw:
+            if b"suite-barrier-" not in raw and b"harness-barrier-" not in raw:
                 continue
             if index >= end:
                 return end - 1
-            text = f"suite-barrier-{plan.BARRIER_PING + index}".encode()
+            value = plan.BARRIER_PING + index
+            text = f"{prefix}-barrier-{value}".encode("ascii")
             expected = SYSTEM_CHAT + b"\x08" + len(text).to_bytes(2, "big") + text + b"\x00"
             if frame["dir"] != "s2c" or raw != expected:
+                return index
+            if hasattr(wire, "barrier_marker") and wire.barrier_marker(raw) != (prefix, value):
                 return index
             index += 1
     return index if index < end else None
 
 
-def barrier_failure(path, steps, player, joined):
+def barrier_failure(path, steps, player, joined, *, chat=False):
+    if chat:
+        failed = client_barrier_failure(path, steps, player, joined, "harness")
+        if failed is not None:
+            return failed
     expected = []
     for index in range(joined, len(steps)):
         step = steps[index]
@@ -41,7 +49,8 @@ def barrier_failure(path, steps, player, joined):
             break
         if "ping_request" in step and step["ping_request"][0] == player:
             expected.append((index, step["ping_request"][1], False))
-        expected.append((index, plan.BARRIER_PING + index, True))
+        if not chat:
+            expected.append((index, plan.BARRIER_PING + index, True))
     sent = received = 0
     with path.open() as stream:
         for frame in map(json.loads, stream):
@@ -50,7 +59,7 @@ def barrier_failure(path, steps, player, joined):
             request = frame["name"] == "ping_request"
             cursor = sent if request else received
             if cursor == len(expected):
-                return expected[-1][0]
+                return expected[-1][0] if expected else joined
             index, value, _ = expected[cursor]
             if request and sent > received and expected[sent - 1][2]:
                 return expected[sent - 1][0]
@@ -96,7 +105,7 @@ def complete_trace(path, *, authenticated=False):
 
 def step_frames(path, records, direction, names, *, authenticated=False):
     starts = [row["start"] for row in records]
-    marker = "ping_request" if direction == "c2s" else "pong_response"
+    markers = {"ping_request"} if direction == "c2s" else {"pong_response", "system_chat"}
     frames = []
     with path.open() as stream:
         header = json.loads(next(stream, "{}"))
@@ -108,7 +117,7 @@ def step_frames(path, records, direction, names, *, authenticated=False):
                     return
                 break
             if (frame.get("dir") == direction and frame.get("state") == "play"
-                    and (frame["name"] in names or frame["name"] == marker)):
+                    and (frame["name"] in names or frame["name"] in markers)):
                 frames.append(frame)
         else:
             raise ValueError("Missing trace end")

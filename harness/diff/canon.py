@@ -9,6 +9,7 @@ trace pairs for each rule: one that differs only in the ignored field (must comp
 one that differs in a kept field (must compare different).
 """
 
+import array
 import bisect
 import datetime
 import hashlib
@@ -25,7 +26,7 @@ from harness.joinkit import commands
 from harness.diff import plan
 from harness.diff import snbt
 from harness.joinkit import decoders
-from harness.joinkit.wire import DecodeError, Reader, Unsupported, offline_uuid
+from harness.joinkit.wire import DecodeError, Reader, Unsupported, barrier_marker, offline_uuid
 
 RULES = {
     "keep_alive_id": "Keep Alive IDs are random. Keep Alive is not compared between servers; in each trace every "
@@ -108,6 +109,12 @@ RULES = {
     "unordered_chunk_lists": "Saved chunks: the block_entities, block_ticks and fluid_ticks lists compared as "
                              "multisets. Before, they were always sorted without proof; now the saved order is "
                              "compared unless a vanilla-vs-vanilla run shows that it changes.",
+    "step_boundary_shift": "Entity tracker packets (move, rotate, position sync, motion) while the game is frozen: "
+                           "the server keeps ticking and the tracker sends updates on its own cadence by the wall "
+                           "clock, so between two read-only RCON steps with no game tick an update falls on either "
+                           "side of the step barrier (testsuite #800). Such a packet with the same payload, one copy "
+                           "more in step k in one lane and in step k + 1 in the other, counts in step k. Only at that "
+                           "boundary, only these packets, only when the move makes both steps equal.",
     "saved_attribute_order": "Saved players/data/*.dat (and .dat_old) and saved entities: the 'attributes' list "
                              "is written in the order of an attribute map that changes between vanilla runs "
                              "(testsuite run 20261227T180126.636281Z); it is compared as a multiset. Every attribute, "
@@ -167,7 +174,7 @@ SCENARIO_DISABLED: set = set()
 HELD = {"unordered_game_rule_values", "respawn_head_yaw", "unordered_rcon_attributes", "real_client_cadence",
         "unordered_stat_types", "weather_timers", "world_clock_ticks", "level_dat_old", "unordered_chunk_tickets",
         "unordered_chunk_lists", "saved_attribute_order", "advancement_file_times", "player_tick_counters",
-        "saved_recipe_book_order"}
+        "saved_recipe_book_order", "step_boundary_shift"}
 PROOF_ENABLED: set = set()
 
 
@@ -807,8 +814,8 @@ def chunk_parts(body: bytes, world) -> dict:
         counts = (buffer.short(), buffer.short())
         states = decoders.paletted_container(buffer, 4096, world.block_state_count(), block_states=True)
         biomes = decoders.paletted_container(buffer, 4096, biome_count, block_states=False)
-        resolved.append(json.dumps([counts, states, biomes]))
-    sections = "|".join(resolved).encode() if on("chunk_palette") else raw_sections
+        resolved.append(struct.pack(">hh", *counts) + array.array("I", states).tobytes() + array.array("I", biomes).tobytes())
+    sections = b"".join(resolved) if on("chunk_palette") else raw_sections
     start = r.pos
     for _ in range(r.count(1 << 16)):
         r.byte(), r.short(), r.varint()
@@ -918,21 +925,34 @@ _BARRIER_MARKERS = {"s2c": "pong_response", "c2s": "ping_request"}
 
 
 def barrier_markers(records: list, step_count: int) -> dict:
-    """For each direction, the (record index, step) of the step barrier's Ping Request (c2s) and Pong
-    Response (s2c) in this trace. Everything that one side sent before its marker of step k was sent in step
-    k or earlier, and everything after it in step k + 1 or later, whatever the clocks say."""
+    """For each direction, the (record index, step) of the step barrier's markers in this trace: the
+    'harness-barrier-<value>' (or the real-client driver's 'suite-barrier-<value>') chat message that the
+    main thread sends (s2c), and in older traces the Ping Request (c2s) and Pong Response (s2c). Everything
+    that one side sent before its marker of step k was sent in step k or earlier, and everything after it
+    in step k + 1 or later, whatever the clocks say."""
     out = {"s2c": [], "c2s": []}
     for index, record in enumerate(records):
         if record.get("type") != "frame" or record.get("state") != "play" or "hex" not in record:
             continue
-        if _BARRIER_MARKERS.get(record["dir"]) != record["name"]:
+        chat = record["dir"] == "s2c" and record["name"] == "system_chat"
+        if not chat and _BARRIER_MARKERS.get(record["dir"]) != record["name"]:
             continue
-        body = bytes.fromhex(record["hex"])
-        r = Reader(body)
         try:
-            r.varint()
-            value = r.long()
-        except DecodeError:
+            body = bytes.fromhex(record["hex"])
+        except ValueError:
+            continue
+        value = None
+        if chat:
+            marker = barrier_marker(body)
+            value = marker[1] if marker else None
+        else:
+            r = Reader(body)
+            try:
+                r.varint()
+                value = r.long()
+            except DecodeError:
+                continue
+        if value is None:
             continue
         step = value - plan.BARRIER_PING
         if 0 <= step < step_count:
@@ -967,6 +987,11 @@ def canonicalize(path_or_records, players, starts: list | None = None, commands:
     ctx.real_client = real_client
     out = Canonical()
     markers = barrier_markers(records, len(starts)) if starts else {"s2c": [], "c2s": []}
+    for direction, found in markers.items():
+        steps = [step for _, step in found]
+        if steps != sorted(set(steps)):
+            # A repeated or late marker makes the step boundaries of this trace unknown.
+            out.problems.append(f"{direction} barrier markers out of order or repeated: steps {steps}")
     for position, record in enumerate(records):
         if record.get("type") != "frame":
             continue

@@ -35,7 +35,12 @@ x570-run python3 -m harness.suite fast --real-client
 Use Java 25 and Docker Compose. Run one suite at a time. The private project
 is `coagulate-testsuite`. The lab uses an internal network and a 1 GiB vanilla
 heap. Each lane starts with a new world. The suite uses the harness profiles,
-prelude, proxy, trace checks and comparison rules. It uses the flat profile
+prelude, proxy, trace checks and comparison rules. The runner has a time
+limit of five minutes for joinkit or ten minutes for a real client, plus
+two seconds per step and all explicit sleep and settle times. If the
+runner times out, the lane fails. The container stops the runner by
+force if it does not exit within ten more seconds.
+The suite uses the flat profile
 unless the case specifies another profile.
 Use `default` for online mode with mock services or `default-offline` for
 the same world settings offline. An explicit `prelude` list replaces all
@@ -80,10 +85,18 @@ Select the lowest tier that must run this case. Example:
   For a full `data get entity @e[tag=sample,limit=1]` query, the tagged
   entity must exist at tick 0. Its tag, position and motion must be present.
   A later disappearance can then be compared with vanilla.
+- Use each command or client block reading once per tick in `observe`.
+  The suite checks game time automatically. A second field name for the
+  same reading fails validation.
 - Use `"require_change":["pos"]` for a movement case where `pos` names a
   `data get entity` query. Each lane must return at least two distinct SNBT
   values on ticks verified in both lanes. An absent entity or a change in key order does
-  not count as a change. Vanilla still supplies the expected values.
+  not count as a change. Each position or motion vector must have three
+  finite double values. Vanilla supplies the expected values.
+- For a player inventory, use `data get entity PLAYER Inventory`. Each
+  reply must name that player. Each stack must have an item ID, a positive
+  integer count and a unique byte slot. A different order of the same
+  slots does not count as a change.
 - For an item merge, require a change in both the stack and the count from
   `execute if entity @e[type=item]`. Each lane needs two distinct positive
   counts. Disappearance alone cannot establish that two stacks merged.
@@ -106,6 +119,13 @@ Select the lowest tier that must run this case. Example:
   time and each named observation. A stalled or skipped tick fails even if
   both servers do it. Use `finish` for final steps such as `{"save":true}`.
   Do not change the tick rate or unfreeze the world during a case.
+- The two fast entity portal cases must show one tagged pig in the
+  overworld, then one in the destination. The suite checks both counts
+  and the destination position on every tick. Vanilla sets the transfer
+  time. The Nether case also checks the cooldown query. The End case
+  checks 25 platform blocks, 75 air blocks and a changed corner that
+  must fail the block comparison. A failed transfer excludes the case
+  from the observation counts.
 - Use `"ticks": 0` to capture a frozen world. The game time must stay
   constant from before the arena loads until after the last observation.
   Run `nightly --area worldgen --match 'village-entities*'` for chunks
@@ -130,7 +150,10 @@ Select the lowest tier that must run this case. Example:
   Freeze does not stop players, networking or async chunk work.
 - Set `"client":"vanilla"` and select `--real-client` for cases that need
   real input. This selects only real-client cases. Use the existing client
-  image. The vanilla driver writes `"client":"vanilla"` in each lane's
+  image. Both clients connect to `suite-server:25565`. Each lane writes
+  `client.hosts` for its JVM to resolve this name to the correct proxy.
+  Online lanes also resolve `mocksession`. The handshake stays in the
+  packet comparison. The vanilla driver writes `"client":"vanilla"` in each lane's
   `result.json`. Evidence version 3 requires both markers for a real-client
   case. The proxy header alone does not identify the client. Use cached
   assets and one lower-case player name. After each step with a player,
@@ -185,12 +208,13 @@ update. Joinkit sends no predicted slots or cursor item. Use plain stacks
 that the joinkit menu decoder can read. See `gameplay/chest-quick-move.json`.
 
 For a frozen setup that uses `setblock` with an explicit `Items` list,
-each stack must be present in the first full block query at tick 0.
+include a full block query in `observe`. At tick 0, its stacks must
+match the complete list. Extra stacks fail the check, even for `Items:[]`.
 Use a full item ID, a byte slot and an integer count. The suite checks
 these types in live, saved and reloaded stacks. A later `item replace block` overrides
 the specified slot. For a setup that uses `item replace block` with a container slot,
-an item and an explicit count, the first full block query at tick 0 must
-show that stack. The suite also checks the type and value of each field
+an item and an explicit count, include a full block query in `observe`.
+The tick 0 reply must show that stack. The suite also checks the type and value of each field
 in a single `minecraft:custom_data` component. A missing or changed stack
 invalidates all observations for the case.
 
@@ -307,6 +331,18 @@ Each case lists the number of planned, compared and equal named observations.
 One observation is one named query at one tick. Both lanes must verify the
 tick before the query counts as compared or equal. If either tick-0 clock
 is invalid, no observations count. A later invalid clock excludes that tick.
+Version 10 uses the joinkit main-thread barrier. Each player must receive
+one ordered System Chat packet with the exact `harness-barrier-` step ID
+from join until leave. Reserve this prefix for the driver. A Pong cannot
+replace a chat marker. Explicit Ping Requests still need matching replies.
+The suite and harness use the same marker decoder. Version 10 requires
+the marker prefix in `driver.json`. Early trial runs without this field
+cannot pass replay. Runs with the older Ping driver write version 9.
+
+From evidence version 9, the completion record also contains the SHA-256
+of `selection.json`. Replay rejects a changed tier, area, filter, shard
+or driver option. Keep the original file with the recording.
+
 From evidence version 8, each real client trace must contain one System
 Chat packet for each step from join until leave. The suite checks the
 ordered `suite-barrier-` messages, including the step ID and overlay flag.
@@ -319,7 +355,7 @@ The file records completion even if a case failed. Check the case results
 for failures. The suite checks the exact freeze, force load and single
 step replies. A wrong reply excludes all readings that follow it.
 
-From evidence version 6, each joinkit player needs a Ping Request and
+In evidence versions 6 to 9, each joinkit player needs a Ping Request and
 matching Pong Response for every step from join until leave. Each response
 must arrive before the next step's request. A missing or incorrect pair
 excludes readings from that step onwards.
@@ -331,7 +367,7 @@ digest and detects exchanged file names. It also checks the counters and
 the list of uncovered methods against the XML report.
 From evidence version 4, each step from the first join must include the game
 time at the step barrier. Each clock and observation must end on its planned
-tick in both lanes. The suite uses the same Ping and Pong step boundaries
+tick in both lanes. The suite uses the same step boundaries
 as the packet comparator when it checks inventory, chat and sound packets.
 Both lanes use their original tick-0 readings to check subsequent ticks.
 Setup, actions, clocks and packets are separate checks. A pair of error

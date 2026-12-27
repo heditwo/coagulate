@@ -11,7 +11,7 @@ import time
 from types import SimpleNamespace
 
 from harness.joinkit.client import Client, Failure
-from harness.joinkit.wire import DecodeError, encode_string, encode_varint, read_raw_frame
+from harness.joinkit.wire import DecodeError, barrier_marker, encode_string, encode_varint, read_raw_frame
 
 
 def pack_position(x: int, y: int, z: int) -> bytes:
@@ -38,13 +38,14 @@ class Bot(Client):
         self.thread: threading.Thread | None = None
         self.local_port: int | None = None
         self.pongs: set = set()
+        self.markers: set = set()
+        self.awaited: int | None = None
+        self.stray_markers: list = []
+        self.barrier_rcon = None
         self.pong_arrived = threading.Condition()
 
-    def send(self, name: str, payload: bytes = b"") -> None:
-        with self.send_lock:
-            super().send(name, payload)
-
     def send_raw(self, packet_id: int, name: str, payload: bytes = b"") -> None:
+        # Client.send goes through here too, so every packet takes the lock exactly once.
         with self.send_lock:
             super().send_raw(packet_id, name, payload)
 
@@ -191,17 +192,47 @@ class Bot(Client):
             self.pongs.add(value)
             self.pong_arrived.notify_all()
 
+    def on_play_system_chat(self, _) -> None:
+        marker = barrier_marker(self.last_body)
+        if marker is None or marker[0] != "harness":
+            return
+        with self.pong_arrived:
+            if marker[1] == self.awaited and marker[1] not in self.markers:
+                self.markers.add(marker[1])
+            else:
+                self.stray_markers.append(marker[1])
+            self.pong_arrived.notify_all()
+
     def sync(self, value: int, timeout: float) -> None:
-        """Ping Request, then waits for its Pong Response. The server answers on the same connection after
-        the packets that it sent before, so everything sent to this player before the answer has arrived."""
-        self.ping_request(value)
+        """Step barrier for this player. With a marker command (barrier_rcon), the server's main thread
+        sends 'harness-barrier-<value>' to the player as a chat message in the order of its own work, and
+        the bot waits for exactly that message: what the main thread sent to the player before the marker
+        has arrived, and a packet of the same tick is on the same side of it in every run (a Pong Response
+        comes from the network thread and can pass packets of a tick that ends meanwhile: testsuite #800).
+        Only the awaited value counts, once; any other marker (stale, repeated, unasked) fails the step.
+        Without a marker command, a Ping Request and its Pong Response."""
+        if self.barrier_rcon is not None:
+            with self.pong_arrived:
+                self.awaited = value
+                self.markers.discard(value)
+            self.barrier_rcon.command(f'tellraw {self.args.username} "harness-barrier-{value}"')
+            arrived, what = self.markers, "barrier message"
+        else:
+            self.ping_request(value)
+            arrived, what = self.pongs, "Pong Response"
         deadline = time.monotonic() + timeout
         with self.pong_arrived:
-            while value not in self.pongs:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not self.alive():
-                    raise BotError(f"no Pong Response {value} within {timeout} s")
-                self.pong_arrived.wait(min(remaining, 0.2))
+            try:
+                while value not in arrived:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not self.alive():
+                        raise BotError(f"no {what} {value} within {timeout} s")
+                    self.pong_arrived.wait(min(remaining, 0.2))
+                if self.stray_markers:
+                    raise BotError(f"unexpected barrier messages {self.stray_markers} while waiting for {value}")
+            finally:
+                self.awaited = None
+                arrived.discard(value)
 
     def click(self, window: int, slot: int, button: int, mode: int) -> None:
         """Container Click with the state ID the server sent last. The client sends no predicted slots and no

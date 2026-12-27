@@ -43,7 +43,8 @@ def run_rows(folder, version):
             if key in rows:
                 raise ValueError(f"Duplicate case result: {key}")
             if (not all(re.fullmatch(r"[a-z0-9_-]+", row[k]) for k in ("area", "case"))
-                    or row["area"] == "_run" or row["status"] not in ("pass", "fail", "unsupported")):
+                    or row["area"] == "_run" or key.partition("--")[0] != row["area"]
+                    or row["status"] not in ("pass", "fail", "unsupported")):
                 raise ValueError(f"Invalid case result: {key}")
             rows[key] = row
             if version >= 2:
@@ -63,6 +64,11 @@ def run_rows(folder, version):
             raise ValueError("Observation counts by area differ from the case results")
         if version >= 7:
             completed = json.loads((folder / "completed.json").read_text())
+            if version >= 9:
+                digest = hashlib.sha256((folder / "selection.json").read_bytes()).hexdigest()
+                if not isinstance(completed, dict) or completed.get("selection_sha256") != digest:
+                    raise ValueError("Run selection differs from the completed run")
+                completed = completed.get("plans")
             plans = [[name, hashlib.sha256((folder / "cases" / f"{name}.json").read_bytes()).hexdigest()]
                      for name in rows]
             if completed != plans:
@@ -103,7 +109,8 @@ def _check(folder, rows):
     if report.get("ok") is not True:
         raise ValueError(f"Failed comparison: {folder}")
     entry, = report["scenarios"]
-    if rows is not None and entry["scenario"] != folder.name:
+    if ((rows is not None or "evidence_version" in report) and entry["scenario"] != folder.name
+            or not re.fullmatch(r"[a-z0-9_-]+", entry["scenario"])):
         raise ValueError(f"Wrong scenario in {folder.name}")
     case = folder / entry["scenario"]
     scenario = json.loads((case / "scenario.json").read_text())
@@ -123,13 +130,17 @@ def _check(folder, rows):
         exit_code = driver_record["exit_code"]
         if type(exit_code) is not int or exit_code != 0:
             raise ValueError("The scenario driver failed")
+        if version >= 10:
+            expected = "suite" if scenario.get("client") == "vanilla" else "harness"
+            if driver_record.get("barrier") != expected:
+                raise ValueError("Missing or incorrect barrier driver")
     if current or selection.exists():
         if options.get("self") is not True:
             raise ValueError("Not a vanilla comparison")
         written = folder.parent / "cases" / (scenario["name"] + ".json")
         if not same_input(json.loads(written.read_text()), scenario):
             raise ValueError("The saved scenario differs from the requested case")
-        if options.get("restart", False) != scenario.get("restart", False):
+        if options.get("restart", False) is not scenario.get("restart", False):
             raise ValueError("The restart option differs from the requested case")
         if version >= 3 and options["real_client"] is not (scenario.get("client") == "vanilla"):
             raise ValueError("The client option differs from the requested case")
@@ -160,7 +171,7 @@ def _check(folder, rows):
         raise ValueError("The saved counts or status differ from the replay")
     if current and version >= 4:
         for key in ("sound_pitches", "sound_seeds", "tree_blocks"):
-            if saved.get(key) != json.loads(json.dumps(result.get(key))):
+            if not same_input(saved.get(key), json.loads(json.dumps(result.get(key)))):
                 raise ValueError(f"The saved {key} differ from the replay")
     left, right = (observations(case, scenario, lane) for lane in ("java-ref", candidate_lane(case)))
     digests = []

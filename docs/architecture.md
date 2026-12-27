@@ -39,6 +39,8 @@ flowchart BT
         gameplay[gameplay: inventory, menus, crafting, combat, survival]
         entity[entity: physics, mobs, AI, spawning]
         portal[portal: portals, dimension travel, End fight state]
+        combat[combat: damage, effects, enchantment effects, death]
+        datapack[datapack: pack loading, functions, /reload]
         commands[commands: dispatcher and all commands]
     end
     subgraph L5["L5 Application"]
@@ -60,7 +62,7 @@ flowchart BT
 | L1 Vanilla data | `vanilla` (generated, gitignored) | L0 | L2 and up |
 | L2 Formats | `component`, `protocol`, `anvil` | L0, L1, and `component` (for `protocol` and `anvil`) | L3 and up |
 | L3 Game model | `world`, `item` | L0, L1, L2 `component` | `protocol`, `anvil`, L4, L5 |
-| L4 Game systems | `chat`, `light`, `loot`, `blocks`, `worldgen`, `gameplay`, `entity`, `commands` | L0, L1, L2 `component`, L3, and earlier L4 packages in this order: `chat` < `light` < `loot` < `blocks` < `worldgen` < `combat` < `gameplay` < `entity` < `portal` < `commands` | `protocol`, `anvil`, later L4 packages, L5 |
+| L4 Game systems | `chat`, `light`, `loot`, `blocks`, `worldgen`, `combat`, `gameplay`, `entity`, `portal`, `commands`, `datapack` | L0, L1, L2 `component`, L3, and earlier L4 packages in this order: `chat` < `light` < `loot` < `blocks` < `worldgen` < `combat` < `gameplay` < `entity` < `portal` < `commands` < `datapack` | `protocol`, `anvil`, later L4 packages, L5 |
 | L5 Application | `server` (package `coagulate`) | everything | nothing depends on it |
 
 `chat` depends only on `core` and `crypto`. The server converts chat packets to domain inputs and maps the results to packets in `server/net/`.

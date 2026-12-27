@@ -1,9 +1,26 @@
 import unittest
 
-from harness.suite.coverage.publish import area_counts
+from harness.suite.coverage.publish import area_counts, owner
 
 
 class AreaCounts(unittest.TestCase):
+    def test_specialized_packages_before_parent_areas(self):
+        packages = {
+            "light": ["world.level.lighting"],
+            "combat": ["world.entity.ai.attributes", "world.item.enchantment.effects",
+                       "world.damagesource", "world.food", "world.effect"],
+            "datapack": ["commands.functions", "server.packs.resources"],
+            "gameplay": ["world.item", "world.level.storage.loot.functions"],
+            "blocks": ["world.level.material"],
+            "entities": ["world.entity.ai"],
+            "commands": ["commands.arguments"],
+            "server": ["server.players"],
+        }
+        for area, names in packages.items():
+            for name in names:
+                with self.subTest(package=name):
+                    self.assertEqual(owner("net.minecraft." + name), area)
+
     def test_packages_count_once(self):
         values = {"line": {"covered": 3, "missed": 5}, "branch": {"covered": 1, "missed": 9}}
         packages = {f"net.minecraft.{name}": values for name in (

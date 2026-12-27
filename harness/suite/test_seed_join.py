@@ -1,7 +1,7 @@
 import io
 import unittest
 
-from harness.suite.seed_join import export_trace
+from harness.suite.seed_join import export_trace, join_plan, online
 
 
 class SeedExport(unittest.TestCase):
@@ -13,6 +13,12 @@ class SeedExport(unittest.TestCase):
             "3\t1200\tmain\tcreateThreadLocalInstance.gameplay\t1\t9e3779b97f4a7c15\td\te\tf\n",
             "4\t1300\tmain\tgenerateUniqueSeed\t2\td72bcc3aedda868c\tg\th\ti\n",
         ]
+
+    def test_seed_profiles_keep_the_same_join(self):
+        for profile in ("default", "flat", "flat-online"):
+            self.assertEqual(join_plan(profile), {"name": "seed-join", "profile": profile,
+                             "capture_only": True, "prelude": [], "steps": [{"join": "Probe"}]})
+            self.assertEqual(online(profile), profile != "flat")
 
     def test_join_boundary(self):
         out = io.StringIO()

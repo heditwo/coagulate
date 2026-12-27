@@ -354,6 +354,17 @@ class ComparatorControls(unittest.TestCase):
             with patch("harness.suite.results.blocks_report", return_value=report), self.assertRaises(ValueError):
                 block_states()
 
+    def test_duplicate_client_reading_does_not_add_coverage(self):
+        index = self.indices[2, "neighbor"]
+        block = self.scenario["steps"][self.indices[2, "pulse"]]["client_block"]
+        self.scenario["steps"][index]["client_block"] = block
+        for rows in (self.reference, self.candidate):
+            rows[index]["input"] = block
+            rows[index]["output"] = rows[self.indices[2, "pulse"]]["output"]
+        failed = self.compare()
+        self.assertIn("Duplicate observation", failed["detail"])
+        self.assertEqual(failed["observations_compared"], 0)
+
     def test_identical_unknown_client_blocks(self):
         for bad in ("42", "minecraft:unknown", "minecraft:redstone_lamp", "minecraft:redstone_lamp[lit=1]"):
             for rows in (self.reference, self.candidate):

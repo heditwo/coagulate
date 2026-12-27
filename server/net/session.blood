@@ -33,17 +33,26 @@ pub struct StatusInfo {
 /// Login settings from server.properties.
 pub struct JoinPolicy {
     online_mode: bool = false
+    accepts_transfers: bool = false
     /// `network-compression-threshold`; a negative value turns compression off.
     compression_threshold: i32 = 256
     /// Vanilla sends "vanilla"; a server that sends anything else is a modified server to the client.
     brand: str = "vanilla"
     /// Mixed into the Login Finished session id, so that ids differ between server runs.
     session_salt: u64 = 0
-    /// The white-list property; then only `allowed` players (white list and operators) join.
+    access: LoginAccess = LoginAccess {}
+}
+
+pub struct LoginAccess {
     white_list: bool = false
     allowed: Vec<core.Uuid> = []
-    /// server.properties: whitelist on/off changes the white-list property there.
-    properties_path: str = ""
+    bypass: Vec<core.Uuid> = []
+}
+
+pub fn LoginAccess.refusal(access: LoginAccess, uuid: core.Uuid, info: StatusInfo) -> Option<str> {
+    if access.white_list && !access.allowed.contains(uuid) { return .Some("multiplayer.disconnect.not_whitelisted") }
+    if info.online_players >= info.max_players && !access.bypass.contains(uuid) { return .Some("multiplayer.disconnect.server_full") }
+    .None
 }
 
 /// The Configuration packets that are the same for every client, framed once at start-up with
@@ -79,6 +88,7 @@ pub enum Event {
 pub struct Session {
     state: State = .Handshaking
     protocol: i32 = 0
+    failed_packet: str = ""
     status_sent: bool = false
     compression: protocol.Compression = protocol.Compression.disabled()
     name: str = ""
@@ -167,7 +177,24 @@ pub fn json_translate(key: str, args: Vec<str>) -> str {
 
 /// Frames `payload` with the compression the connection uses now.
 pub fn push_payload(mut out: std.bytes.Bytes, payload: [u8], compression: protocol.Compression) -> bool {
+    if payload.is_empty() || coagulate.packets.failed_packet(payload).is_some() { return false }
     (try protocol.encode_frame(payload, compression, mut out)).is_ok()
+}
+
+pub fn push_disconnect(mut out: std.bytes.Bytes, state: vanilla.packet.State, reason: protocol.Text, compression: protocol.Compression) -> bool {
+    let .Ok(payload) = try coagulate.packets.disconnect(state, reason) else { return false }
+    push_payload(mut out, payload, compression)
+}
+
+pub fn encoding_failure(mut s: Session, mut out: std.bytes.Bytes, state: vanilla.packet.State, name: str) -> Outcome {
+    let compression = s.compression
+    s.failed_packet = name.clone()
+    let message = coagulate.packets.packet_error(name)
+    if state == .Login {
+        let json = json_translate("disconnect.genericReason", [message])
+        return outcome_of(push_payload(mut out, coagulate.packets.login_disconnect(json), compression), .Finish)
+    }
+    outcome_of(push_disconnect(mut out, state, coagulate.packets.failure_text(message), compression), .Finish)
 }
 
 priv fn push_status_response(mut out: std.bytes.Bytes, info: StatusInfo) -> bool {
@@ -193,7 +220,7 @@ pub fn push_configuration_start(s: Session, policy: JoinPolicy, mut out: std.byt
         && push_payload(mut out, coagulate.packets.select_known_packs(packs), s.compression)
 }
 
-priv fn handle_handshake(mut s: Session, body: [u8], info: StatusInfo, mut out: std.bytes.Bytes) -> Outcome {
+priv fn handle_handshake(mut s: Session, body: [u8], info: StatusInfo, policy: JoinPolicy, mut out: std.bytes.Bytes) -> Outcome {
     let decoded = try protocol.Handshake.from_payload(body)
     let .Some(h) = decoded.ok() else { return .Drop }
     s.protocol = h.protocol_version
@@ -207,9 +234,13 @@ priv fn handle_handshake(mut s: Session, body: [u8], info: StatusInfo, mut out: 
         },
         .Login | .Transfer => {
             s.state = .Login
+            if h.intent == .Transfer && !policy.accepts_transfers {
+                return refuse_login(s, mut out, json_translate("multiplayer.disconnect.transfers_disabled", []))
+            }
             if h.protocol_version != PROTOCOL_VERSION {
                 let args: Vec<str> = [MINECRAFT_VERSION]
-                return refuse_login(s, mut out, json_translate("multiplayer.disconnect.incompatible", args))
+                let key = if h.protocol_version < 754 { "multiplayer.disconnect.outdated_client" } else { "multiplayer.disconnect.incompatible" }
+                return refuse_login(s, mut out, json_translate(key, args))
             }
             .Open
         },
@@ -235,25 +266,34 @@ priv fn handle_status(mut s: Session, body: [u8], info: StatusInfo, mut out: std
     }
 }
 
+pub const UNEXPECTED_QUERY: str = "multiplayer.disconnect.unexpected_query_response"
+
+priv fn unexpected_cookie(s: Session, state: vanilla.packet.State, body: [u8], mut out: std.bytes.Bytes) -> Outcome {
+    let r = rest_after_id(body)
+    if (try protocol.CookieResponse.decode(mut r)).is_err() || r.remaining() != 0 { return .Drop }
+    outcome_of(push_disconnect(mut out, state, coagulate.game.translated(UNEXPECTED_QUERY), s.compression), .Finish)
+}
+
+pub fn invalid_username(s: Session, mut out: std.bytes.Bytes) -> Outcome {
+    let reason = json_translate("disconnect.genericReason", ["Internal Exception: java.lang.IllegalStateException: Invalid characters in username"])
+    refuse_login(s, mut out, reason)
+}
+
 priv fn handle_login(mut s: Session, body: [u8], info: StatusInfo, policy: JoinPolicy, mut out: std.bytes.Bytes) -> Outcome {
     let decoded = try protocol.decode_login_serverbound(body)
-    let .Some(.Start(start)) = decoded.ok() else { return .Drop }
+    let .Ok(packet) = decoded else { return .Drop }
+    if packet is .PluginResponse(_) | .CookieResponse(_) { return refuse_login(s, mut out, json_translate(UNEXPECTED_QUERY, [])) }
+    let .Start(start) = packet else { return .Drop }
     let name = start.name
     if !coagulate.offline.valid_name(name) {
-        let none: Vec<str> = []
-        return refuse_login(s, mut out, json_translate("multiplayer.disconnect.invalid_player_data", none))
+        return invalid_username(s, mut out)
     }
     if policy.online_mode {
         return .Drop
     }
-    if info.online_players >= info.max_players {
-        let none: Vec<str> = []
-        return refuse_login(s, mut out, json_translate("multiplayer.disconnect.server_full", none))
-    }
     let uuid = core.offline_uuid(name)
-    if policy.white_list && !policy.allowed.contains(uuid) {
-        let none: Vec<str> = []
-        return refuse_login(s, mut out, json_translate("multiplayer.disconnect.not_whitelisted", none))
+    if policy.access.refusal(uuid, info) is .Some(key) {
+        return refuse_login(s, mut out, json_translate(key, []))
     }
     s.name = name.clone()
     s.uuid = uuid
@@ -262,13 +302,16 @@ priv fn handle_login(mut s: Session, body: [u8], info: StatusInfo, policy: JoinP
     let options: u8 = 0
     if policy.compression_threshold >= 0 {
         if !push_payload(mut out, coagulate.packets.setup_compression(policy.compression_threshold), s.compression) {
-            return .Drop
+            return encoding_failure(mut s, mut out, .Login, "minecraft:setup_compression")
         }
         options |= coagulate.packets.LOGIN_OPTION_COMPRESSION
     }
     s.state = .LoginAck
     let session_id = core.Uuid { hi: s.uuid.hi ^ policy.session_salt, lo: s.uuid.lo.rotate_left(29) ^ policy.session_salt }
-    outcome_of(push_payload(mut out, coagulate.packets.login_finished(s.uuid, s.name, session_id, options), s.compression), .Open)
+    if !push_payload(mut out, coagulate.packets.login_finished(s.uuid, s.name, session_id, options), s.compression) {
+        return encoding_failure(mut s, mut out, .Login, "minecraft:login_finished")
+    }
+    .Open
 }
 
 priv fn packet_name(state: vanilla.packet.State, body: [u8]) -> Option<str> {
@@ -300,6 +343,7 @@ priv fn handle_common_config(mut s: Session, name: str, body: [u8]) -> Outcome {
 
 priv fn handle_configuration(mut s: Session, body: [u8], assets: Assets, mut out: std.bytes.Bytes, mut events: Vec<Event>) -> Outcome {
     let .Some(name) = packet_name(.Configuration, body) else { return .Drop }
+    if name == "minecraft:cookie_response" { return unexpected_cookie(s, .Configuration, body, mut out) }
     if name == "minecraft:select_known_packs" {
         if s.state != .KnownPacks {
             return .Drop
@@ -328,26 +372,31 @@ priv fn handle_configuration(mut s: Session, body: [u8], assets: Assets, mut out
 /// to `events`.
 pub fn handle_packet(mut s: Session, body: [u8], info: StatusInfo, policy: JoinPolicy, assets: Assets, mut out: std.bytes.Bytes, mut events: Vec<Event>) -> Outcome {
     match s.state {
-        .Handshaking => handle_handshake(mut s, body, info, mut out),
+        .Handshaking => handle_handshake(mut s, body, info, policy, mut out),
         .Status => handle_status(mut s, body, info, mut out),
         .Login => handle_login(mut s, body, info, policy, mut out),
         .LoginAck => {
-            if packet_name(.Login, body) != .Some("minecraft:login_acknowledged") {
-                return .Drop
-            }
+            let .Ok(packet) = try protocol.decode_login_serverbound(body) else { return .Drop }
+            if packet is .PluginResponse(_) | .CookieResponse(_) { return refuse_login(s, mut out, json_translate(UNEXPECTED_QUERY, [])) }
+            if packet != .Acknowledged { return .Drop }
             if policy.compression_threshold >= 0 {
                 s.compression = protocol.Compression.with_threshold(policy.compression_threshold)
             }
             s.state = .KnownPacks
-            outcome_of(push_configuration_start(s, policy, mut out), .Open)
+            if !push_configuration_start(s, policy, mut out) {
+                return encoding_failure(mut s, mut out, .Configuration, "minecraft:custom_payload")
+            }
+            .Open
         },
         .KnownPacks | .FinishAck => handle_configuration(mut s, body, assets, mut out, mut events),
         .Play => {
-            if packet_name(.Play, body) == .Some("minecraft:ping_request") {
+            let name = packet_name(.Play, body)
+            if name == .Some("minecraft:cookie_response") { return unexpected_cookie(s, .Play, body, mut out) }
+            if name == .Some("minecraft:ping_request") {
                 let .Ok(.PingRequest(ping)) = try protocol.decode_play_serverbound(body) else { return .Drop }
                 let pong = protocol.PlayClientbound.PongResponse(protocol.PlayPongResponse { time: ping.time })
-                let payload = pong.payload() ?? { return .Drop }
-                return outcome_of(push_payload(mut out, payload, s.compression), .Open)
+                if (try pong.payload()) is .Ok(payload) && push_payload(mut out, payload, s.compression) { return .Open }
+                return encoding_failure(mut s, mut out, .Play, "minecraft:pong_response")
             }
             let .Some(packet) = coagulate.inbound.decode_play(body) else { return .Drop }
             if packet != .Ignored {

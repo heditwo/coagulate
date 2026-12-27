@@ -15,7 +15,7 @@ from harness.suite.lab import check_coverage, check_recordings
 class CoverageTests(unittest.TestCase):
     def test_class_delta(self):
         def run(count):
-            metric = {"line": {"covered": count}}
+            metric = {"line": {"covered": count, "missed": 6 - count}}
             return {"version": "v", "classes": {"world.A": metric, "other.B": metric}}
         self.assertEqual(list(changes.changes(run(1), run(5), "world.")), [(4, "world.A")])
         self.assertEqual(list(changes.changes(run(1), run(1), "world.")), [])
@@ -23,6 +23,25 @@ class CoverageTests(unittest.TestCase):
             list(changes.changes(run(1), run(1), "missing."))
         with self.assertRaises(ValueError):
             list(changes.changes(run(1), run(1) | {"version": "other"}, ""))
+
+    def test_class_changes_do_not_double_count_shared_lines(self):
+        def report_with(count):
+            entry = {"line": {"covered": count, "missed": 2 - count}}
+            return {"version": "v", "classes": {"world.A": entry, "world.A$Nested": entry,
+                                                 "world.B": {"line": {"covered": 0, "missed": 0}}},
+                    "packages": {"world": entry}}
+
+        before, after = report_with(0), report_with(1)
+        self.assertEqual(sum(n for n, _ in changes.changes(before, after, "world.")), 2)
+        self.assertEqual(changes.package_delta(before, after, "world."), 1)
+        self.assertEqual(changes.package_delta(after, before, ""), -1)
+        self.assertIsNone(changes.package_delta(before, after, "world.A"))
+        with self.assertRaisesRegex(ValueError, "packages"):
+            changes.package_delta(before, after | {"packages": {}}, "world.")
+        for bad in (True, -1, 0.0, 2):
+            after["packages"]["world"]["line"]["missed"] = bad
+            with self.assertRaises(ValueError):
+                changes.package_delta(before, after, "world.")
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

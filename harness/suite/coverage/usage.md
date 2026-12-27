@@ -66,7 +66,9 @@ Compare class line counts before and after you add scenarios:
 python3 -m harness.suite.coverage.changes BASE/record RUN/record --prefix net.minecraft.world.entity.
 ```
 
-Positive numbers show a net gain in covered lines. Check the line numbers in
+Positive numbers show a net gain in covered lines. The total uses package
+counts because two classes can share a source line. If the prefix selects
+only part of a package, the command omits the total. Check the line numbers in
 the XML files to identify the exact paths. Use the same profile for both runs.
 The command fails if the prefix selects no classes. A zero change can mean
 that the same number of lines ran in each capture.

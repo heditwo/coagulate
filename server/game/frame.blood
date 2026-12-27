@@ -1,0 +1,90 @@
+namespace coagulate.game
+
+pub struct QueueFailure {
+    index: u64
+    name: str
+    error: protocol.EncodeError
+}
+
+fn Player.queue_payload(mut p: Player, name: str, move result: Result<Vec<u8>, protocol.EncodeError>) {
+    if p.failure.is_some() { return }
+    match move result {
+        .Ok(bytes) => p.outbox.push(bytes),
+        .Err(error) => p.failure = .Some(QueueFailure { index: p.outbox.len(), name: name.clone(), error }),
+    }
+}
+
+priv fn Outgoing.fail_packet(mut o: Outgoing, name: str, error: protocol.EncodeError) {
+    o.packet_errors.push("Error sending packet clientbound/${name}")
+    o.reason = coagulate.packets.packet_error(name)
+    o.encode_error = .Some(error)
+    o.close = true
+}
+
+// The length prefix follows compression. Netty reports the frame body size in its exception.
+priv fn frame_body_size(payload: [u8], compression: protocol.Compression) -> u64 {
+    if !compression.enabled() { return payload.len() }
+    if payload.len() < compression.threshold.to_u64() { return payload.len() + 1 }
+    let z: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_zlib_level_into(payload, compression.level, mut z)
+    protocol.var_u64_len(payload.len()) + z.len()
+}
+
+fn frame_all(w: Core, conn: u64, payloads: Vec<Vec<u8>>, pending: Option<QueueFailure>) -> Outgoing {
+    let out = std.bytes.Bytes.new()
+    let result = Outgoing { conn, bytes: [], close: false }
+    for i in 0..payloads.len() {
+        if pending is .Some(f) && i >= f.index { break }
+        let p = payloads[i]
+        if coagulate.packets.failed_packet(p) is .Some(id) {
+            let key = vanilla.packet.name(.Play, .Clientbound, id) ?? "minecraft:unknown"
+            if coagulate.packets.skippable(id) {
+                result.packet_errors.push("Error sending packet clientbound/${key}")
+                continue
+            }
+            result.fail_packet(key, .ValueOutOfRange)
+            break
+        }
+        if p.is_empty() {
+            result.fail_packet("minecraft:unknown", .ValueOutOfRange)
+            break
+        }
+        if (try protocol.encode_frame(p, w.settings.compression, mut out)) is .Err(error) {
+            result.encode_error = .Some(error)
+            result.close = true
+            let size = frame_body_size(p, w.settings.compression)
+            result.reason = coagulate.packets.encoder_message("Packet too large: size ${size} is over 8")
+            break
+        }
+    }
+    if result.encode_error.is_none() && pending is .Some(f) {
+        result.fail_packet(f.name, f.error)
+    }
+    if result.close {
+        let reason = coagulate.packets.failure_text(result.reason)
+        if !coagulate.session.push_disconnect(mut out, .Play, reason, w.settings.compression) {
+            result.packet_errors.push("Error sending packet clientbound/minecraft:disconnect")
+        }
+    }
+    result.bytes = std.bytes.Bytes.into_vec(move out)
+    result
+}
+
+fn send(w: Core, mut out: Vec<Outgoing>, conn: u64, payloads: Vec<Vec<u8>>) {
+    out.push(frame_all(w, conn, payloads, .None))
+}
+
+fn broadcast(w: World, mut out: Vec<Outgoing>, move payload: Vec<u8>) {
+    let result = frame_all(w.core, 0, [payload], .None)
+    for p in w.players {
+        let copy = result.clone()
+        copy.conn = p.conn
+        out.push(move copy)
+    }
+}
+
+fn disconnect_packet(w: Core, conn: u64, reason: protocol.Text) -> Outgoing {
+    let packet = frame_all(w, conn, [coagulate.packets.play_out(.Disconnect(protocol.Disconnect { reason: reason.clone() }))], .None)
+    packet.close = true
+    packet
+}

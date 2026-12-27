@@ -3,7 +3,7 @@ import json
 import math
 import re
 
-from .saved import BLOCK_QUERY, RELEASE_ARENA, RESTORE_REPLY
+from .saved import BLOCK_QUERY, RELEASE_ARENA, RESTORE_REPLY, initial_stacks
 from .trees import VARIANTS, tree_case
 
 HERE = Path(__file__).resolve().parent
@@ -43,8 +43,41 @@ def structure(value):
                     yield f"setblock {x + dx} {y + dy} {z + dz} {palette[symbol]}"
 
 
+def initial_inventories(steps):
+    placed = initial_stacks(steps)
+    if placed:
+        queries = {step.get("rcon") for step in steps if step["note"][0] == 0 and step["note"][1] not in CONTROL_FIELDS}
+        for query in placed:
+            if query not in queries:
+                raise ValueError(f"Missing tick 0 inventory query: {query}")
+    return placed
+
+
+def check_observations(steps):
+    commands = set()
+    for step in steps:
+        tick, field = step["note"]
+        if field in CONTROL_FIELDS:
+            continue
+        if "rcon" in step:
+            command = step["rcon"].strip()
+            if command == "time query gametime":
+                raise ValueError("Use the automatic game clock control")
+        else:
+            block = step.get("client_block")
+            if (not isinstance(block, list) or len(block) != 4 or not isinstance(block[0], str)
+                    or not re.fullmatch("[a-zA-Z0-9_]{1,16}", block[0])
+                    or any(type(value) is not int for value in block[1:])):
+                raise ValueError("client_block needs a player and three integer coordinates")
+            command = tuple(block)
+        if (tick, command) in commands:
+            raise ValueError(f"Duplicate observation: {command}")
+        commands.add((tick, command))
+
+
 def compile_case(area, name, case):
-    if any(not re.fullmatch("[a-z0-9_-]+", key) for key in (area, name)):
+    if (area == "_run" or "--" in area or area.endswith("-")
+            or any(not re.fullmatch("[a-z0-9_-]+", key) for key in (area, name))):
         raise ValueError((area, name))
     extra = case.keys() - {"profile", "prelude", "setup", "ticks", "at", "observe", "finish", "client",
                            "require_change", "change_from", "saved_containers", "tree"}
@@ -130,12 +163,16 @@ def compile_case(area, name, case):
         if tick:
             emit(tick, "advance", {"rcon": "tick step 1", "settle": 0.15})
         emit(tick, "clock", "time query gametime")
+        start = len(steps)
         for field, action in case["observe"].items():
             emit(tick, field, action)
+        if tick == 0:
+            check_observations(steps[start:])
     if ticks == 0:
         emit(0, "clock", "time query gametime")
     for action in case.get("finish", []):
         emit(ticks, "finish", action)
+    initial_inventories(steps)
     profile = case.get("profile", "flat")
     if not re.fullmatch("[a-z0-9-]+", profile):
         raise ValueError("invalid lab profile")

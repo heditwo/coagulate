@@ -45,6 +45,8 @@ pub struct Outgoing {
     bytes: Vec<u8>
     close: bool
     encode_error: Option<protocol.EncodeError> = .None
+    packet_errors: Vec<str> = []
+    reason: str = ""
 }
 
 pub struct Player {
@@ -77,7 +79,7 @@ pub struct Player {
     dead: bool = false
     /// Packets that commands made for this player, sent on the next tick.
     outbox: Vec<Vec<u8>> = []
-    encode_error: Option<protocol.EncodeError> = .None
+    failure: Option<QueueFailure> = .None
     loaded: bool = false
     /// The packets vanilla sends on the tick after the join are still due.
     fresh: bool = true
@@ -120,6 +122,8 @@ pub struct Core {
     sprint_remaining: i64 = 0
     /// Players that a command disconnected: connection, reason, and the reason as plain text.
     pending_disconnects: Vec<(u64, protocol.Text, str)> = []
+    /// /version's build time as java.util.Date.toString in the server's zone, made at start.
+    build_time_text: str = ""
     /// enforce-whitelist: white list changes disconnect players who are not on it.
     enforce_whitelist: bool = false
     /// Ticks since the level last had players or forced chunks (ServerLevel.emptyTime).
@@ -144,6 +148,7 @@ pub struct Core {
     admin: Vec<str> = []
     /// Lines for the server log (Server thread, INFO) that the tick thread writes.
     logs: Vec<str> = []
+    packet_errors: Vec<str> = []
     /// Player files to write (path, bytes); the tick thread writes them.
     files: Vec<(str, Vec<u8>)> = []
     ops: Vec<Operator> = []
@@ -152,6 +157,7 @@ pub struct Core {
     /// The white-list property, and whether a command changed it since server.properties was
     /// written.
     white_list: bool = false
+    whitelist_entries_changed: bool = false
     white_list_changed: bool = false
     /// whitelist reload: read whitelist.json again in the tick loop.
     whitelist_reload: bool = false
@@ -229,52 +235,9 @@ pub fn World.index_of(w: World, conn: u64) -> Option<u64> {
     .None
 }
 
-priv fn frame_all(w: Core, payloads: Vec<Vec<u8>>) -> Vec<u8> fails { protocol.EncodeError } {
-    let out = std.bytes.Bytes.new()
-    for p in payloads {
-        if p.is_empty() { fail .ValueOutOfRange }
-        protocol.encode_frame(p, w.settings.compression, mut out)?
-    }
-    std.bytes.Bytes.into_vec(move out)
-}
-
-priv fn failed_send(conn: u64, error: protocol.EncodeError) -> Outgoing {
-    Outgoing { conn, bytes: [], close: true, encode_error: .Some(error) }
-}
-
-priv fn framed(conn: u64, move result: Result<Vec<u8>, protocol.EncodeError>, close: bool) -> Outgoing {
-    match move result {
-        .Ok(bytes) => Outgoing { conn, bytes, close },
-        .Err(error) => failed_send(conn, error),
-    }
-}
-
-priv fn send(w: Core, mut out: Vec<Outgoing>, conn: u64, payloads: Vec<Vec<u8>>) {
-    out.push(framed(conn, try frame_all(w, payloads), false))
-}
-
-priv fn broadcast(w: World, mut out: Vec<Outgoing>, move payload: Vec<u8>) {
-    let result = try frame_all(w.core, [payload])
-    for p in w.players {
-        out.push(framed(p.conn, result.clone(), false))
-    }
-}
-
-priv fn disconnect_bytes(w: Core, reason: protocol.Text) -> Vec<u8> fails { protocol.EncodeError } {
-    frame_all(w, [coagulate.packets.disconnect(.Play, reason)?])?
-}
-
-fn Player.queue_payload(mut p: Player, move result: Result<Vec<u8>, protocol.EncodeError>) {
-    if p.encode_error.is_some() { return }
-    match move result {
-        .Ok(bytes) => p.outbox.push(bytes),
-        .Err(error) => p.encode_error = .Some(error),
-    }
-}
-
 /// A disconnect packet, then the connection closes.
 pub fn World.kick(mut w: World, conn: u64, reason: protocol.Text, mut out: Vec<Outgoing>) {
-    out.push(framed(conn, try disconnect_bytes(w.core, reason), true))
+    out.push(disconnect_packet(w.core, conn, reason))
     w.leave(conn, mut out)
 }
 
@@ -444,17 +407,7 @@ pub fn World.join_saved(mut w: World, conn: u64, joined: coagulate.session.Joine
         }
     }
     payloads.push(me_payload)
-    payloads.push(coagulate.packets.initialize_border())
-    payloads.push(coagulate.packets.set_time(w.core.game_time.to_i64(), w.clock_states()))
-    payloads.push(coagulate.packets.set_default_spawn_position(w.core.spawn_x, w.core.spawn_y, w.core.spawn_z))
-    if w.core.rain_level > 0.2 {
-        payloads.push(coagulate.packets.game_event(1, 0.0))
-        payloads.push(coagulate.packets.game_event(7, w.core.rain_level))
-        payloads.push(coagulate.packets.game_event(8, w.core.thunder_level))
-    }
-    payloads.push(coagulate.packets.game_event(coagulate.packets.GAME_EVENT_WAIT_FOR_CHUNKS, 0.0))
-    payloads.push(coagulate.packets.ticking_state(w.core.tick_rate.to_f32(), w.core.frozen))
-    payloads.push(coagulate.packets.ticking_step(w.core.step_remaining.to_i32()))
+    w.level_info_payloads(mut payloads)
     let last = w.players.len() - 1
     payloads.push(coagulate.packets.set_chunk_cache_center(w.players[last].center_x, w.players[last].center_z))
     for wp in w.waypoints_for(last) {
@@ -560,10 +513,19 @@ priv fn batch_received(mut p: Player, rate: f32) {
 /// Applies one serverbound Play packet.
 /// The weather and players that block code reads from the level.
 pub fn World.sync_level_view(mut w: World) {
+    w.level.sea_level = coagulate.flat.MIN_Y + 1
     w.level.weather = world.Weather { rain_level: w.core.rain_level, thunder_level: w.core.thunder_level }
     let spots: Vec<world.PlayerSpot> = []
     for p in w.players {
-        spots.push(world.PlayerSpot { entity_id: p.entity_id, x: p.x, y: p.y, z: p.z, spectator: p.game_mode == 3 })
+        let id = p.entity_id.to_u64()
+        let eye_height = match w.gameplay.players.get_view(id) {
+            .Some(s) => s.eye_height(),
+            .None => 1.62,
+        }
+        spots.push(world.PlayerSpot {
+            entity_id: p.entity_id, x: p.x, y: p.y, z: p.z, spectator: p.game_mode == 3, uuid_hi: p.uuid.hi, uuid_lo: p.uuid.lo,
+            eye_height, block_range: w.gameplay.attribute_value(id, "minecraft:block_interaction_range"),
+        })
     }
     w.level.players = spots
 }

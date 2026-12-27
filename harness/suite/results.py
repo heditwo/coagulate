@@ -1,26 +1,29 @@
 from functools import cache
 import json
-import math
 import re
 
 from harness.diff import anvil, compare_runs, snbt
 from harness.diff.plan import PRELUDE
+from harness.joinkit import wire
 from harness.joinkit.decoders import blocks_report
 from .chat import chat_inputs
 from .client_profile import online
+from .entity_data import entity_vector, structure_data, tagged_entity_data
 from .inventory import missing_actions
-from .saved import (BLOCK_QUERY, PLACED_STACK, RELEASE_ARENA, RELEASE_REPLY, block_data, initial_stacks,
+from .portals import transfer_failure, transfer_steps
+from .saved import (BLOCK_QUERY, PLACED_STACK, RELEASE_ARENA, RELEASE_REPLY, block_data,
                     reloaded, stacks, world_problem)
-from .scenario import BLOCK_TEST, CONTROL_FIELDS, CONTROL_REPLIES, ENTITY_COUNT
+from .scenario import BLOCK_TEST, CONTROL_FIELDS, CONTROL_REPLIES, ENTITY_COUNT, check_observations, initial_inventories
 from .sound import pitches
 from .trace import barrier_failure, client_barrier_failure, complete_trace
 from .trees import check_tree, compare_trees, setup_reply, tree_box
 
-EVIDENCE_VERSION = 8
+EVIDENCE_VERSION = 10 if hasattr(wire, "barrier_marker") else 9
 TIME = re.compile(r"The game time is (-?\d+) tick\(s\)")
 POSITIVE_COUNT = re.compile(r"Test passed\. Count: [1-9][0-9]*")
 SETUP_ENTITY = re.compile(r"execute if entity @e\[type=(?:minecraft:)?[a-z0-9_]+,tag=[a-zA-Z0-9_-]+\]")
 TAGGED_ENTITY = re.compile(r"data get entity @e\[tag=([a-zA-Z0-9_-]+),limit=1\]")
+PLAYER_INVENTORY = re.compile(r"data get entity ([a-zA-Z0-9_]{1,16}) Inventory")
 COMMAND_ERROR = re.compile(r"unknown (?:or incomplete )?command|not implemented|unsupported command", re.I)
 EXECUTION_ERROR = "An unexpected error occurred while trying to execute that command"
 
@@ -57,23 +60,33 @@ def observation_output(record):
     return output
 
 
+def player_inventory(player, output):
+    prefix = f"{player} has the following entity data: "
+    if not isinstance(output, str) or not output.startswith(prefix):
+        return None
+    try:
+        inventory = stacks(snbt.parse(output[len(prefix):]))
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None
+    for slot, (item, count, _) in inventory.items():
+        if (not -128 <= slot <= 127 or count.value <= 0
+                or not re.fullmatch(r"[a-z0-9_.-]+:[a-z0-9_./-]+", item.value)):
+            return None
+    return inventory
+
+
 def hand_matches(action, output):
     if "hold" in action:
         player, item, slot = action["hold"][:3]
     else:
         player, slot = action["slot"]
         item = None
-    prefix = f"{player} has the following entity data: "
-    if not isinstance(output, str) or not output.startswith(prefix):
+    inventory = player_inventory(player, output)
+    if inventory is None:
         return False
-    inventory = snbt.parse(output[len(prefix):])
-    if not isinstance(inventory, list) or any(
-            not isinstance(stack, dict) or not re.fullmatch(r"-?\d+b", str(stack.get("Slot"))) for stack in inventory):
-        return False
-    matches = [stack for stack in inventory if stack["Slot"] == f"{slot}b"]
     if item is None:
-        return not matches
-    return len(matches) == 1 and matches[0].get("id") == json.dumps(item) and matches[0].get("count") == "1"
+        return slot not in inventory
+    return slot in inventory and inventory[slot][0].value == item and inventory[slot][1].value == 1
 
 
 def has_change(records, indices):
@@ -83,6 +96,10 @@ def has_change(records, indices):
         output = observation_output(row)
         if BLOCK_QUERY.fullmatch(row["input"]):
             value = stacks(block_data(row)["Items"])
+        elif player := PLAYER_INVENTORY.fullmatch(row["input"]):
+            value = player_inventory(player[1], output)
+            if value is None:
+                continue
         elif ENTITY_COUNT.fullmatch(row["input"]):
             if not POSITIVE_COUNT.fullmatch(output):
                 continue
@@ -101,46 +118,6 @@ def has_change(records, indices):
         elif value != initial:
             return True
     return False
-
-
-def finite_double(value):
-    return isinstance(value, str) and value.endswith(("d", "D")) and math.isfinite(float(value[:-1]))
-
-
-def tagged_entity_data(tag, output):
-    _, found, payload = output.partition(" has the following entity data: ")
-    if not found:
-        return False
-    data = snbt.parse(payload)
-    if not isinstance(data, dict) or not isinstance(data.get("Tags"), list) or f'"{tag}"' not in data["Tags"]:
-        return False
-    for key in ("Pos", "Motion"):
-        vector = data.get(key)
-        if not isinstance(vector, list) or len(vector) != 3 or not all(map(finite_double, vector)):
-            return False
-    return True
-
-
-def structure_data(command, output):
-    path = command.rsplit(" ", 1)[-1]
-    _, found, payload = output.partition(" has the following entity data: ")
-    if not found:
-        return False
-    value = snbt.parse(payload)
-    if path == "LeftHanded":
-        return value in ("0b", "1b")
-    if path in ("variant", "sound_variant"):
-        return isinstance(value, str) and re.fullmatch(r'"minecraft:[a-z0-9_./-]+"', value) is not None
-    if path != "attributes" or not isinstance(value, list):
-        return False
-    ranges = [entry for entry in value if isinstance(entry, dict) and entry.get("id") == '"minecraft:follow_range"']
-    if len(ranges) != 1 or not isinstance(ranges[0].get("modifiers"), list):
-        return False
-    bonuses = [mod for mod in ranges[0]["modifiers"]
-               if isinstance(mod, dict) and mod.get("id") == '"minecraft:random_spawn_bonus"']
-    if len(bonuses) != 1:
-        return False
-    return finite_double(bonuses[0].get("amount"))
 
 
 def candidate_lane(folder):
@@ -239,7 +216,8 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
     offset = len(prelude)
     plan = [{"rcon": command, "note": (None, "prelude")} for command in prelude] + scenario["steps"]
     observations = observation_indices(scenario)
-    placed = initial_stacks(scenario["steps"])
+    check_observations(scenario["steps"])
+    placed = initial_inventories(scenario["steps"])
     if scenario.get("reference_runs", 1) != 1 or any(folder.glob("java-ref-*")):
         raise ValueError("Suite cases require exactly one reference lane")
     if not observations:
@@ -349,6 +327,10 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
             if field == "check_hand" and not hand_matches(plan[index - 1], record["output"]):
                 issues.append((index, lane + ".initial_hand"))
                 checked.clear()
+            if (i in observations and kind == "rcon" and (player := PLAYER_INVENTORY.fullmatch(record["input"]))
+                    and player_inventory(player[1], record["output"]) is None):
+                issues.append((index, lane + ".invalid_inventory"))
+                checked.discard(i)
             if (i in observations and kind == "rcon" and ENTITY_COUNT.fullmatch(record["input"])
                     and record["output"] != "Test failed" and not POSITIVE_COUNT.fullmatch(record["output"])):
                 issues.append((index, lane + ".invalid_entity_count"))
@@ -356,6 +338,11 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
             if (i in observations and kind == "rcon" and BLOCK_TEST.fullmatch(record["input"])
                     and record["output"] not in ("Test passed", "Test failed")):
                 issues.append((index, lane + ".invalid_block_test"))
+                checked.discard(i)
+            if (i in observations and kind == "rcon" and record["input"].startswith("data get entity ")
+                    and record["input"].endswith((" Pos", " Motion"))
+                    and record["output"] != "No entity was found" and not entity_vector(record["output"])):
+                issues.append((index, lane + ".invalid_vector"))
                 checked.discard(i)
             if (i in observations and kind == "rcon" and (target := TAGGED_ENTITY.fullmatch(record["input"]))
                     and (tick == 0 or record["output"] != "No entity was found")
@@ -378,8 +365,10 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                         checked.difference_update(range(failed - offset, len(scenario["steps"])))
                     real = scenario.get("client") == "vanilla"
                     if evidence_version >= (8 if real else 6):
-                        check_barrier = client_barrier_failure if real else barrier_failure
-                        failed = check_barrier(trace, plan, step["join"], index)
+                        if real:
+                            failed = client_barrier_failure(trace, plan, step["join"], index)
+                        else:
+                            failed = barrier_failure(trace, plan, step["join"], index, chat=evidence_version >= 10)
                         if failed is not None:
                             issues.append((failed, lane + ".barrier"))
                             checked.difference_update(range(failed - offset, len(scenario["steps"])))
@@ -397,7 +386,7 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                 containers[field] = record
             if tick == 0 and i in observations and kind == "rcon" and record["input"] in placed:
                 contents = stacks(block_data(record)["Items"])
-                if any(contents.get(slot) != stack for slot, stack in placed[record["input"]].items()):
+                if not placed[record["input"]].matches(contents):
                     issues.append((index, lane + ".initial_stack"))
                     checked.clear()
             if ("tree" in scenario and field == "setup" and kind == "rcon"
@@ -476,6 +465,19 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
             if field in CONTROL_REPLIES and record["output"] != CONTROL_REPLIES[field]:
                 issues.append((index, lane + ".control_reply"))
                 checked.difference_update(range(i, len(scenario["steps"])))
+    if placed and any(i not in checked and step["note"][0] == 0 and step.get("rcon") in placed
+                      for i, step in enumerate(scenario["steps"]) if i in observations):
+        checked.clear()
+    transfer = transfer_steps(scenario, observations)
+    if transfer:
+        failures = []
+        for lane, records in lane_records.items():
+            failed = transfer_failure(transfer, records, offset, checked)
+            if failed is not None:
+                failures.append((offset + failed, lane + ".portal_transfer"))
+        if failures:
+            issues.extend(failures)
+            checked.clear()
     absent = {step["note"][1] for i, step in enumerate(scenario["steps"])
               if i in observations and i not in checked and step["note"][0] == 0
               and TAGGED_ENTITY.fullmatch(step.get("rcon", ""))}

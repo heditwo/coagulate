@@ -42,9 +42,11 @@ class SavedContainers(unittest.TestCase):
         steps = [{"rcon": command + " 1", "note": [0, "setup"]},
                  {"rcon": command + " 3", "note": [1, "action"]}]
         actual = stacks(block_data(self.row)["Items"])
-        self.assertEqual(initial_stacks(steps), {self.row["input"]: actual})
+        inventory = initial_stacks(steps)[self.row["input"]]
+        self.assertEqual(inventory.slots, actual)
+        self.assertTrue(inventory.matches(actual | {1: actual[0]}))
         steps[0]["rcon"] = command + "[minecraft:custom_data={flag:1b}] 1"
-        expected = initial_stacks(steps)[self.row["input"]]
+        expected = initial_stacks(steps)[self.row["input"]].slots
         self.assertNotEqual(expected, actual)
         self.assertEqual(expected[0][2].value["minecraft:custom_data"].value["flag"], Tag("byte", 1))
 
@@ -54,15 +56,23 @@ class SavedContainers(unittest.TestCase):
                    '{Slot:4b,id:"minecraft:stone",count:3,components:{"minecraft:custom_data":{flag:1b}}}]}')
         steps = [{"rcon": command, "note": [0, "setup"]}]
         query = self.row["input"]
-        initial = initial_stacks(steps)[query]
+        initial = initial_stacks(steps)[query].slots
         self.assertEqual(initial[0], stacks(block_data(self.row)["Items"])[0])
         self.assertEqual(initial[4][2].value["minecraft:custom_data"].value["flag"], Tag("byte", 1))
         steps.append({"rcon": "item replace block -1 64 5 container.0 with apple 5", "note": [0, "setup"]})
-        modified = initial_stacks(steps)[query]
+        inventory = initial_stacks(steps)[query]
+        modified = inventory.slots
+        self.assertFalse(inventory.matches(modified | {2: initial[0]}))
         self.assertEqual(modified[4], initial[4])
         self.assertEqual(modified[0][1], Tag("int", 5))
         steps.append({"rcon": "setblock -1 64 5 air", "note": [0, "setup"]})
         self.assertEqual(initial_stacks(steps), {})
+
+    def test_explicit_empty_list_rejects_unrequested_stacks(self):
+        steps = [{"rcon": "setblock -1 64 5 chest{Items:[]}", "note": [0, "setup"]}]
+        inventory = initial_stacks(steps)[self.row["input"]]
+        self.assertTrue(inventory.matches({}))
+        self.assertFalse(inventory.matches(stacks(block_data(self.row)["Items"])))
 
     def test_saved_and_live_inventory(self):
         self.assertIsNone(self.check(self.chunk))

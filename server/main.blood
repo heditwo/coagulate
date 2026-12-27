@@ -158,6 +158,41 @@ priv fn watch(mut poll: std.sys.Poller, fd: i32, token: u64) needs { std.sys.Pol
     std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
 }
 
+/// Read and validate the world before recovery or any other write.
+pub fn read_world_start(c: coagulate.config.Config, seed: i64, flat_settings: coagulate.flat.Settings) -> Option<(bool, coagulate.persist.WorldInfo, coagulate.flat.Settings)> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let world_dir = c.level_name.clone()
+    let defaults = coagulate.persist.WorldInfo {
+        level_name: c.level_name.clone(), seed, flat_layers: flat_settings.layer_names(),
+        flat_biome: coagulate.persist.biome_name(flat_settings.biome), game_time: 0, clock: 0,
+        spawn_x: 0, spawn_y: coagulate.flat.World.new(flat_settings).surface_y(), spawn_z: 0,
+        difficulty: coagulate.game.difficulty_name(c.difficulty), hardcore: c.hardcore, game_type: c.game_mode.to_i32(),
+        rules: coagulate.rules.Rules {}, raining: false, thundering: false, rain_time: 0, thunder_time: 0, clear_time: 0, forced: [],
+        level_type: coagulate.persist.preset_id(c.level_type), generate_structures: c.generate_structures, bonus_chest: c.generate_bonus_chest,
+    }
+    let loaded = match try coagulate.persist.read_info(world_dir, defaults.clone()) {
+        .Ok(found) => found,
+        .Err(e) => {
+            coagulate.log.error("main", "Failed to load world data. World files may be corrupted. Shutting down.")
+            log("${e.message}")
+            return .None
+        },
+    }
+    let existing = loaded.is_some()
+    let info = loaded ?? defaults
+    if coagulate.game.generator_problem(info.level_type, info.generator) is .Some(problem) {
+        log("Cannot start the world: ${problem}; the server stops so that it does not change the world")
+        return .None
+    }
+    let saved_flat = match coagulate.flat.settings_from(info.flat_layers, info.flat_biome) {
+        .Ok(s) => s,
+        .Err(e) => {
+            log("The saved world has a flat generator that Coagulate cannot read: ${e}")
+            return .None
+        },
+    }
+    .Some((existing, info, saved_flat))
+}
+
 /// Runs the server with `c` until it stops. Answers the process exit status.
 pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.sys.Random, std.sys.Fs, coagulate.peer.PeerSys } {
     let .Some(ip) = coagulate.client.parse_ipv4(if c.server_ip.is_empty() { "0.0.0.0" } else { c.server_ip }) else {
@@ -177,39 +212,17 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
     }
     // An existing world keeps its own seed, generator, time, rules and weather, as in vanilla.
     let world_dir = c.level_name.clone()
-    let defaults = coagulate.persist.WorldInfo {
-        level_name: c.level_name.clone(), seed, flat_layers: flat_settings.layer_names(),
-        flat_biome: coagulate.persist.biome_name(flat_settings.biome), game_time: 0, clock: 0,
-        spawn_x: 0, spawn_y: coagulate.flat.World.new(flat_settings).surface_y(), spawn_z: 0,
-        difficulty: coagulate.game.difficulty_name(c.difficulty), hardcore: c.hardcore, game_type: c.game_mode.to_i32(),
-        rules: coagulate.rules.Rules {}, raining: false, thundering: false, rain_time: 0, thunder_time: 0, clear_time: 0, forced: [],
-        level_type: coagulate.persist.preset_id(c.level_type), generate_structures: c.generate_structures, bonus_chest: c.generate_bonus_chest,
-    }
     let started = std.sys.Clock.now()
     let now_local = coagulate.timefmt.local(coagulate.timefmt.now())
     let stamp = coagulate.timefmt.file_stamp(now_local)
-    let loaded = match try coagulate.persist.load_info(world_dir, defaults.clone(), stamp) {
-        .Ok(found) => found,
-        .Err(e) => {
-            coagulate.log.error("main", "Failed to load world data. World files may be corrupted. Shutting down.")
-            log("${e.message}")
-            return 1
-        },
+    let .Some((existing, info, saved_flat)) = read_world_start(c, seed, flat_settings) else { return 1 }
+    if info.recovered {
+        coagulate.log.warn("main", "Failed to load world data from ${std.path.join(world_dir, "level.dat")}")
+        coagulate.log.info("main", "Attempting to use fallback ${std.path.join(world_dir, "level.dat_old")}")
     }
-    if loaded is .Some(found) {
-        if found.recovered {
-            coagulate.log.warn("main", "Failed to load world data from ${std.path.join(world_dir, "level.dat")}")
-            coagulate.log.info("main", "Attempting to use fallback ${std.path.join(world_dir, "level.dat_old")}")
-        }
-        if found.restore_failed {
-            coagulate.log.warn("main", "Failed to restore ${std.path.join(world_dir, "level.dat")} from ${std.path.join(world_dir, "level.dat_old")}")
-        }
-    }
-    let existing = loaded.is_some()
-    let info = loaded ?? defaults
-    if coagulate.game.generator_problem(info.level_type, info.generator) is .Some(problem) {
-        log("Cannot start the world: ${problem}")
-        return 1
+    info.restore_backup(world_dir, stamp)
+    if info.restore_failed {
+        coagulate.log.warn("main", "Failed to restore ${std.path.join(world_dir, "level.dat")} from ${std.path.join(world_dir, "level.dat_old")}")
     }
     if !existing {
         coagulate.log.info("Worker-Main-1", "No existing world data, creating new world")
@@ -221,13 +234,6 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
     let files = try coagulate.serverfiles.ensure_files()
     if files is .Err(e) {
         log("Cannot write the player list files: ${e}")
-    }
-    let saved_flat = match coagulate.flat.settings_from(info.flat_layers, info.flat_biome) {
-        .Ok(s) => s,
-        .Err(e) => {
-            log("The saved world has a flat generator that Coagulate cannot read: ${e}")
-            return 1
-        },
     }
     let flat = coagulate.flat.World.new(saved_flat)
     // Signals are blocked before the tick thread starts, so that thread inherits the mask.
@@ -323,6 +329,7 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
     world.core.whitelist = coagulate.game.parse_whitelist(std.bytes.to_str(std.sys.Fs.read(coagulate.serverfiles.WHITELIST) ?? []) ?? "")
     world.core.white_list = c.white_list
     world.core.enforce_whitelist = c.enforce_whitelist
+    world.core.build_time_text = local_date_text(vanilla.BUILD_TIME_EPOCH_SECONDS)
     world.core.properties_path = c.properties_path.clone()
     log_info("Starting Minecraft server on ${if c.server_ip.is_empty() { "*" } else { c.server_ip }}:${c.server_port}")
     if !c.online_mode {
@@ -341,6 +348,9 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
             log("Cannot read the saved chunks (${path}: ${kind}); the server stops so that it does not overwrite them")
             waker.release()
             return 1
+        }
+        for line in move std.mem.take(mut world.chunks.load_errors) {
+            coagulate.log.error("Server thread", line)
         }
         world.sync_forced_tickets()
     } else {
@@ -363,6 +373,7 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
     defer std.sync.Channel.release(move requests)
     let replies: std.sync.Channel<coagulate.tick.Reply> = std.sync.Channel.new(REPLY_QUEUE)
     defer std.sync.Channel.release(move replies)
+    let access = world.core.login_access()
     let link = coagulate.tick.Link {
         requests: requests.with_receiver { rx => rx.share() },
         replies: replies.sink(),
@@ -396,8 +407,8 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
         },
         status: coagulate.session.StatusInfo { motd: c.motd.clone(), max_players: c.max_players, online_players: 0, enable_status: c.enable_status },
         policy: coagulate.session.JoinPolicy {
-            online_mode: c.online_mode, compression_threshold: c.compression_threshold, session_salt: seed.to_u64() ^ random_seed().to_u64(),
-            white_list: c.white_list, allowed: coagulate.serverfiles.allowed_players(), properties_path: c.properties_path.clone(),
+            online_mode: c.online_mode, accepts_transfers: c.accepts_transfers, compression_threshold: c.compression_threshold, session_salt: seed.to_u64() ^ random_seed().to_u64(),
+            access,
         },
         assets,
     }
@@ -406,6 +417,14 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
         log_info("Thread RCON Listener stopped")
     }
     0
+}
+
+/// java.util.Date.toString of a Unix time in the machine's zone, with the zone's offset at that
+/// time (summer time included).
+pub fn local_date_text(epoch_seconds: i64) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let t = std.time.Timestamp { ns: epoch_seconds * 1000000000 }
+    let offset = coagulate.timefmt.offset(t)
+    coagulate.timefmt.java_date(std.time.at_offset(t, offset), coagulate.timefmt.zone_name(offset))
 }
 
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.sys.Random } {

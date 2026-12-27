@@ -42,7 +42,7 @@ saves to disk. Booleans are bytes (0 or 1). One schema node gives all other form
 
 ## Schemas
 
-Each component has one `ComponentDef` with a node. A node of `NONE` means that the schema is not
+Each component has one `Def` with a node. A node of `NONE` means that the schema is not
 written yet.
 
 - List record fields in the order of the stream codec. A field that the codec has but the stream

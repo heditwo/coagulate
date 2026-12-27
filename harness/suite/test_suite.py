@@ -55,6 +55,14 @@ class Scenarios(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             json.loads('{"at":{"1":["list"],"1":["say hi"]}}', object_pairs_hook=scenario.unique_fields)
 
+    def test_same_reading_cannot_count_twice(self):
+        block = {"client_block": ["Probe", 1, 64, 5]}
+        for observe in ({"a": "list", "b": {"rcon": " list ", "settle": 1}},
+                        {"a": block, "b": block}, {"a": "time query gametime"},
+                        {"a": {"client_block": ["Probe", 1, True, 5]}}, {"a": {"client_block": []}}):
+            with self.subTest(observe=observe), self.assertRaises(ValueError):
+                scenario.compile_case("a", "b", {"ticks": 1, "observe": observe})
+
     def test_order(self):
         case = scenario.compile_case("a", "b", {"ticks": 1, "at": {"1": ["say hi"]},
                                                  "observe": {"x": "list"}})
@@ -340,6 +348,45 @@ class Comparison(unittest.TestCase):
         second["output"] = prefix + "{A:1,B:3}"
         self.rows[6]["output"] = "The game time is 42 tick(s)"
         self.assertEqual(self.check()["observations_compared"], 0)
+
+    def test_inventory_changes_need_distinct_valid_slots(self):
+        query = "data get entity Probe Inventory"
+        self.case = scenario.compile_case("gameplay", "test", {
+            "prelude": ["list"], "ticks": 1, "observe": {"items": query}, "require_change": ["items"]})
+        first, second = self.rows[4], self.rows[7]
+        first["input"] = second["input"] = query
+        prefix = "Probe has the following entity data: "
+        apple = '{Slot:0b,count:1,id:"minecraft:apple"}'
+        stone = '{Slot:1b,count:2,id:"minecraft:stone"}'
+        first["output"] = prefix + f"[{apple},{stone}]"
+        second["output"] = prefix + f"[{stone}]"
+        self.assertEqual(self.check()["status"], "pass")
+        for bad in (f"[{stone},{apple}]", f"[{stone},{stone}]", "[{}]", "{}",
+                    f"[{stone}]".replace("1b", "1"), f"[{stone}]".replace("2", "2b"),
+                    f"[{stone}]".replace("2", "0"), f"[{stone}]".replace("1b", "256b")):
+            second["output"] = prefix + bad
+            with self.subTest(bad=bad):
+                result = self.check()
+                self.assertEqual((result["status"], result["observations_compared"]), ("fail", 0))
+        second["output"] = "Other has the following entity data: []"
+        self.assertEqual(self.check()["observations_compared"], 0)
+
+    def test_invalid_vectors_cannot_prove_motion(self):
+        prefix = "Pig has the following entity data: "
+        for path in ("Pos", "Motion"):
+            query = f"data get entity @e[type=pig,limit=1] {path}"
+            self.case = scenario.compile_case("entities", "test", {
+                "prelude": ["list"], "ticks": 1, "observe": {"mob": query}, "require_change": ["mob"]})
+            first, second = self.rows[4], self.rows[7]
+            first["input"] = second["input"] = query
+            first["output"] = prefix + "[1d,2d,3d]"
+            second["output"] = prefix + "[2d,2d,3d]"
+            self.assertEqual(self.check()["status"], "pass")
+            for bad in ("[]", "[1d,2d]", "[2d,2d,3f]", "[NaNd,2d,3d]", "[1e999d,2d,3d]", "1d"):
+                second["output"] = prefix + bad
+                with self.subTest(path=path, bad=bad):
+                    result = self.check()
+                    self.assertEqual((result["status"], result["observations_compared"]), ("fail", 0))
 
     def test_replay_and_change_detection_use_the_same_entity_rule(self):
         query = "data get entity @e[type=pig,limit=1] attributes"

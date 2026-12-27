@@ -1,6 +1,7 @@
 import fcntl
 import hashlib
 import json
+import math
 import os
 import secrets
 import subprocess
@@ -73,13 +74,17 @@ def project(out, coverage, self_test, image, real_client):
     cases.mkdir()
     target = os.path.normpath("/scenarios/" + os.path.relpath(cases, HARNESS / "scenarios"))
     runner = {"volumes": [f"{cases}:{target}:ro"], "mem_limit": "512m"}
+    driver = "harness.diff.runner"
     if real_client:
+        driver = "harness.suite.real_client"
         runner.update(image="coagulate-lab/vanilla-client:local", mem_limit="2g", cpus=4,
-                      shm_size="256m", entrypoint=["python3", "-m", "harness.suite.real_client"],
+                      shm_size="256m",
                       tmpfs=["/tmp:exec,mode=1777", "/var/lib/xkb:mode=1777"])
         runner["volumes"] += [f"{HERE}:/lab/harness/suite:ro", f"{CACHE}/client/26.4.1:/mc:ro",
                               f"{HARNESS}/config:/lab/harness/config:ro",
                               f"{HARNESS}/vanilla_client:/lab/harness/vanilla_client:ro"]
+    runner["entrypoint"] = ["timeout", "--kill-after=10s", "${COAGULATE_SUITE_LANE_SECONDS:-600}",
+                            "python3", "-m", driver]
     override = out / "lab.json"
     override.write_text(json.dumps({"services": {
         "java-ref": {"volumes": mounts, "mem_limit": "2g"},
@@ -160,6 +165,13 @@ def agent_sites(folder, self_test, verify_agent, restart=False, *, joined=False)
     return sites
 
 
+def lane_seconds(scenario):
+    steps = scenario["steps"]
+    base = 600 if scenario.get("client") == "vanilla" else 300
+    delays = sum(step.get("settle", 0) + step.get("sleep", 0) + step.get("wait_ticks", 0) / 20 for step in steps)
+    return base + 2 * len(steps) + math.ceil(delays)
+
+
 def execute(out, scenario, env, self_test, verify_agent=False, coverage=False):
     path = out / "cases" / (scenario["name"] + ".json")
     path.write_text(json.dumps(scenario))
@@ -173,11 +185,13 @@ def execute(out, scenario, env, self_test, verify_agent=False, coverage=False):
     folder.mkdir()
     evidence = out / (".evidence-" + scenario["name"])
     evidence.mkdir()
-    env = dict(env, COAGULATE_SUITE_EVIDENCE=str(evidence))
+    env = dict(env, COAGULATE_SUITE_EVIDENCE=str(evidence), COAGULATE_SUITE_LANE_SECONDS=str(lane_seconds(scenario)))
     with (out / "lab.log").open("a") as log:
         result = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
         evidence.rename(folder / "evidence")
         driver_record = {"exit_code": result.returncode}
+        if EVIDENCE_VERSION >= 10:
+            driver_record["barrier"] = "suite" if scenario.get("client") == "vanilla" else "harness"
         (folder / "driver.json").write_text(json.dumps(driver_record))
         sites = agent_sites(folder, self_test, verify_agent, scenario.get("restart", False),
                             joined=any("join" in step for step in scenario["steps"]))

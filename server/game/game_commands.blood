@@ -141,6 +141,8 @@ pub fn World.advance(mut w: World, mut out: Vec<Outgoing>) -> bool needs { block
         if w.core.rules.flag("advance_time") {
             w.core.clock += 1
         }
+        // ServerLevel.tick: the world border, then the weather.
+        w.level.border.tick()
         w.advance_weather()
         w.sync_level_view()
         // ServerLevel.tick: scheduled block and fluid ticks, the chunk source, then block events;
@@ -238,11 +240,9 @@ pub fn World.send_state_changes(mut w: World, mut out: Vec<Outgoing>) {
         broadcast(w, mut out, p)
     }
     for i in 0..w.players.len() {
-        if w.players[i].encode_error is .Some(error) {
-            out.push(failed_send(w.players[i].conn, error))
-        } else if !w.players[i].outbox.is_empty() {
+        if w.players[i].failure.is_some() || !w.players[i].outbox.is_empty() {
             let own = std.mem.take(mut w.players[i].outbox)
-            send(w.core, mut out, w.players[i].conn, own)
+            out.push(frame_all(w.core, w.players[i].conn, own, w.players[i].failure))
         }
     }
 }
@@ -257,28 +257,40 @@ pub fn World.dispatch_events(mut w: World, mut out: Vec<Outgoing>) {
 }
 
 /// Sends one level event, sound, block destruction or block event now, as vanilla's
-/// PlayerList.broadcast does inside the action that causes it: players within the range of the
-/// position, except the player who caused it; global level events go to everyone. Use it for
-/// events that must keep their place among the other packets of an action. An entity event goes
-/// at once to the players that track the entity, then to the entity itself if it is a player
-/// (Level.broadcastEntityEvent, ServerChunkCache.broadcastAndSend).
+/// PlayerList.broadcast does inside the action that causes it. Use it for events that must keep
+/// their place among the other packets of an action.
 pub fn World.send_world_event(mut w: World, move e: world.Event, mut out: Vec<Outgoing>) {
+    for (conn, payload) in w.world_event_deliveries(e) {
+        send(w.core, mut out, conn, [payload.clone()])
+    }
+}
+
+/// The connections that get a world event and its payload: players within the range of the
+/// position, except the player who caused it; global level events go to everyone. An entity
+/// event goes to the players that track the entity, then to the entity itself if it is a player
+/// (Level.broadcastEntityEvent, ServerChunkCache.broadcastAndSend).
+pub fn World.world_event_deliveries(w: World, e: world.Event) -> Vec<(u64, Vec<u8>)> {
+    let deliveries: Vec<(u64, Vec<u8>)> = []
     let (payload, x, y, z, range, except, everyone): (Vec<u8>, f64, f64, f64, f64, u64, bool) = match e {
         .Level { event, x, y, z, data, global, except } => (coagulate.packets.level_event(event, x, y, z, data, global), x.to_f64(), y.to_f64(), z.to_f64(), 64.0, except, global),
         .Sound { sound, category, x, y, z, volume, pitch, seed, except } => (coagulate.packets.sound(sound, protocol.SoundSource.from_id(category.to_i32()) ?? .Master, x, y, z, volume, pitch, seed), x, y, z, sound_range(sound, volume), except, false),
         .BlockDestruction { breaker, x, y, z, stage, except } => {
             // ServerLevel.destroyBlockProgress: within 32 blocks, never to the breaker.
             let _ = except
-            (coagulate.packets.block_destruction(breaker, x, y, z, stage), x.to_f64(), y.to_f64(), z.to_f64(), 32.0, breaker.to_u64(), false)
+            let .Ok(payload) = try block_destruction_payload(breaker, x, y, z, stage) else { return deliveries }
+            (payload, x.to_f64(), y.to_f64(), z.to_f64(), 32.0, breaker.to_u64(), false)
         },
         .BlockEvent { x, y, z, block, a, b } => (coagulate.packets.block_event(x, y, z, a, b, block), x.to_f64(), y.to_f64(), z.to_f64(), 64.0, 0u64, false),
         .EntityEvent { entity, event, except } => {
-            w.send_entity_event(entity, event, except, mut out)
-            return
+            w.entity_event_deliveries(mut deliveries, entity, event, except)
+            return deliveries
+        },
+        .Particles { kind, force, x, y, z, dx, dy, dz, speed, count } => {
+            w.particle_deliveries(mut deliveries, kind, force, x, y, z, dx, dy, dz, speed, count)
+            return deliveries
         },
     }
-    for i in 0..w.players.len() {
-        let q = w.players[i]
+    for q in w.players {
         if except != 0 && q.entity_id.to_u64() == except {
             continue
         }
@@ -286,12 +298,31 @@ pub fn World.send_world_event(mut w: World, move e: world.Event, mut out: Vec<Ou
         let dy = q.y - y
         let dz = q.z - z
         if everyone || dx * dx + dy * dy + dz * dz < range * range {
-            send(w.core, mut out, q.conn, [payload.clone()])
+            deliveries.push((q.conn, payload.clone()))
+        }
+    }
+    deliveries
+}
+
+/// ServerLevel.sendParticles: every player whose block position's centre is within 32 blocks
+/// (512 with `force`), in the level's player order.
+priv fn World.particle_deliveries(w: World, mut deliveries: Vec<(u64, Vec<u8>)>, kind: u32, force: bool, x: f64, y: f64, z: f64, dx: f32, dy: f32, dz: f32, speed: f32, count: i32) {
+    let payload = coagulate.packets.play_out(.LevelParticles(protocol.LevelParticles {
+        particle: protocol.Particle.simple(kind), override_limiter: force, always_show: false, pos: core.Vec3 { x, y, z },
+        x_dist: dx, y_dist: dy, z_dist: dz, x_max_speed: speed, y_max_speed: speed, z_max_speed: speed, count,
+    }))
+    let range = if force { 512.0 } else { 32.0 }
+    for q in w.players {
+        let cx = q.x.floor() + 0.5 - x
+        let cy = q.y.floor() + 0.5 - y
+        let cz = q.z.floor() + 0.5 - z
+        if cx * cx + cy * cy + cz * cz < range * range {
+            deliveries.push((q.conn, payload.clone()))
         }
     }
 }
 
-priv fn World.send_entity_event(mut w: World, entity: i32, event: u8, except: u64, mut out: Vec<Outgoing>) {
+priv fn World.entity_event_deliveries(w: World, mut deliveries: Vec<(u64, Vec<u8>)>, entity: i32, event: u8, except: u64) {
     let payload = coagulate.packets.entity_event(entity, event)
     let receivers: Vec<u64> = []
     match w.players.find_index({ p => p.entity_id == entity }) {
@@ -314,7 +345,7 @@ priv fn World.send_entity_event(mut w: World, entity: i32, event: u8, except: u6
     for c in receivers {
         let skip = except != 0 && w.players.find_index({ p => p.conn == c && p.entity_id.to_u64() == except }).is_some()
         if !skip {
-            send(w.core, mut out, c, [payload.clone()])
+            deliveries.push((c, payload.clone()))
         }
     }
 }

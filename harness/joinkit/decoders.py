@@ -524,17 +524,17 @@ def paletted_container(r: Reader, entries: int, global_size: int, block_states: 
     per_long = 64 // storage_bits
     longs = [r.long() & 0xFFFFFFFFFFFFFFFF for _ in range(-(-entries // per_long))]
     mask = (1 << storage_bits) - 1
-    values = []
-    for index in range(entries):
-        value = (longs[index // per_long] >> (storage_bits * (index % per_long))) & mask
-        if palette is not None:
-            if value >= len(palette):
-                raise DecodeError(f"palette index {value} at entry {index} is outside a palette of {len(palette)}")
-            value = palette[value]
-        elif value >= global_size:
-            raise DecodeError(f"global ID {value} at entry {index} is outside the global palette")
-        values.append(value)
-    return values
+    shifts = [storage_bits * i for i in range(per_long)]
+    indices = [(long >> shift) & mask for long in longs for shift in shifts][:entries]
+    if palette is not None:
+        if max(indices) >= len(palette):
+            index = next(i for i, v in enumerate(indices) if v >= len(palette))
+            raise DecodeError(f"palette index {indices[index]} at entry {index} is outside a palette of {len(palette)}")
+        return [palette[v] for v in indices]
+    if max(indices) >= global_size:
+        index = next(i for i, v in enumerate(indices) if v >= global_size)
+        raise DecodeError(f"global ID {indices[index]} at entry {index} is outside the global palette")
+    return indices
 
 
 def light_data(r: Reader, sections: int) -> None:

@@ -212,6 +212,7 @@ class Client:
             self.decoded.add(key)
         handler = getattr(self, f"on_{self.state}_{name}", None)
         if handler:
+            self.last_body = body
             handler(value)
 
     # Login -------------------------------------------------------------------------------------

@@ -67,6 +67,7 @@ BARRIER_PING = plan.BARRIER_PING
 # on the lab machine; run 20261227T150453Z default-join: no Pong within 15 s in all four vanilla lanes), and
 # the Pong comes after them on the same connection.
 BARRIER_TIMEOUT = 120.0
+RCON_CONNECT_WAIT = 60.0
 BARRIER_GAME_TIME = re.compile(r"The game time is -?\d+ tick\(s\)")
 
 
@@ -75,7 +76,18 @@ class Rcon:
         import socket
         import struct
         self.struct = struct
-        self.sock = socket.create_connection((host, port), timeout=15)
+        # The server's health check can pass before its RCON listener is up (run 20261227 self run,
+        # default-join: connection refused right after the default world loaded), so a refused connection
+        # is tried again for a while.
+        deadline = time.monotonic() + RCON_CONNECT_WAIT
+        while True:
+            try:
+                self.sock = socket.create_connection((host, port), timeout=15)
+                break
+            except ConnectionRefusedError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(1)
         self.next_id = 1
         self.broken = ""
         self._send(3, password)
@@ -245,9 +257,9 @@ class Runner:
     def barrier(self, step: int) -> str:
         """Ends a step only after the server has run what the step sent and the players have received
         the answers: an RCON 'time query gametime' (its reply comes after the main-thread tasks queued before
-        it; it sends nothing to players, not even to operators), then a Ping Request from each player, whose
-        Pong Response comes on the same connection after the packets sent before it. Returns the game time
-        reply, which tells in which tick the step ended. Any failure raises: the step boundary is then
+        it; it sends nothing to players, not even to operators), then each player's sync (Bot.sync: a
+        'harness-barrier-<value>' chat message that the main thread sends to the player). Returns the game
+        time reply, which tells in which tick the step ended. Any failure raises: the step boundary is then
         unknown."""
         reply = self.rcon.command("time query gametime")
         if not BARRIER_GAME_TIME.fullmatch(reply):
@@ -272,6 +284,7 @@ class Runner:
             register_player(value)
             whitelist = self.rcon.command(f"whitelist add {value}")
             bot = Bot(self.args.via, self.args.port, value, label=self.args.server, address="localhost")
+            bot.barrier_rcon = self.rcon
             self.bots[value] = bot
             bot.join()
             return {"whitelist": whitelist, "spawned": True, "position": list(bot.position[:3]) if bot.position else None}

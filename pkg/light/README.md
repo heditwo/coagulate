@@ -12,6 +12,7 @@ The vanilla 26.4.1 light engine: a port of `LightEngine`, `BlockLightEngine`, `S
 ## Decisions
 
 - Keys use vanilla's packed `BlockPos` and `SectionPos` layout, so the order of queues and maps is the same as in vanilla.
+- Horizontal coordinates wrap at the int limits, as Java int arithmetic does. A chunk past `±2^31 / 16` still lights.
 - Golden tests light the saved vanilla worlds from nothing and compare with vanilla's saved light. They skip when `~/.cache/coagulate` does not have the worlds.
 
 ## Known gaps

@@ -230,7 +230,7 @@ class InventoryInputs(unittest.TestCase):
                 output = {"spawned": True}
             if field == "inventory":
                 count = 3 if tick < 3 else 2
-                output = f"probe has the following entity data: [{{count: {count}}}]"
+                output = f'probe has the following entity data: [{{Slot:0b,id:"minecraft:apple",count:{count}}}]'
             rows.append(dict(step=i, phase="steps", kind=kind, start=i, input=step[kind], output=output,
                              end_game_time=f"The game time is {42 + tick - (field == 'action')} tick(s)"))
         close = next(r["step"] for r in rows if r["kind"] == "close")

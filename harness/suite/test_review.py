@@ -6,10 +6,17 @@ from unittest.mock import patch
 
 from harness.diff.test_rules import number, sound
 from harness.diff.plan import BARRIER_PING
-from harness.suite.results import verify
+from harness.suite.results import EVIDENCE_VERSION, verify
 from harness.suite.scenario import CONTROL_REPLIES, authored, compile_case
 from harness.suite.sound import pitches
-from harness.suite.trace import barrier_failure
+from harness.suite.trace import barrier_failure, client_barrier_failure
+
+
+def chat_marker(index, driver="harness", *, template="{}", overlay=False):
+    text = template.format(f"{driver}-barrier-{BARRIER_PING + index}").encode()
+    raw = b"\x7d\x08" + len(text).to_bytes(2, "big") + text + bytes([overlay])
+    return dict(type="frame", state="play", dir="s2c", name="system_chat", t=index + 0.8,
+                hex=raw.hex(), len=len(raw))
 
 
 class ReviewCases(unittest.TestCase):
@@ -36,7 +43,8 @@ class ReviewCases(unittest.TestCase):
             self.rows.append(dict(step=i, start=i, phase="steps", kind=kind, input=step[kind], output=output,
                                   end_game_time=f"The game time is {tick + 23 - (field == 'action')} tick(s)"))
 
-    def lane(self, name, pitches, event="minecraft:entity.experience_orb.pickup", seed=123, server=None):
+    def lane(self, name, pitches, event="minecraft:entity.experience_orb.pickup", seed=123, server=None,
+             chat=EVIDENCE_VERSION >= 10):
         directory = self.root / name
         (directory / "traces").mkdir(parents=True, exist_ok=True)
         result = dict(scenario=self.case["name"], server=server or name, bots={"Probe": {"errors": []}}, steps=self.rows)
@@ -49,6 +57,9 @@ class ReviewCases(unittest.TestCase):
             frame["len"] = len(frame["hex"]) // 2
         joined = next(row["step"] for row in self.rows if row["kind"] == "join")
         for index in range(joined, len(self.rows)):
+            if chat:
+                frames.append(chat_marker(index))
+                continue
             for direction, name, prefix in (("c2s", "ping_request", "26"), ("s2c", "pong_response", "40")):
                 frames.append(dict(type="frame", state="play", dir=direction, name=name, t=index + 0.8,
                                    hex=prefix + f"{BARRIER_PING + index:016x}", len=9))
@@ -118,14 +129,73 @@ class ReviewCases(unittest.TestCase):
         self.assertEqual(check([0, 1, 2, 3, 4, 5, 5]), 1)
         self.assertEqual(check(range(5)), 1)
 
+    def test_chat_barriers_require_exact_order_and_driver(self):
+        for lane in ("java-ref", "coagulate"):
+            self.lane(lane, [1.0, 0.5], chat=True)
+
+        def replay():
+            return verify(self.root, self.case, [], 0, False, evidence_version=10)
+
+        self.assertEqual(replay()["status"], "pass")
+        path = self.root / "coagulate/traces/Probe.jsonl"
+        original = path.read_text()
+        step = self.starts[2, "action"]
+        text = f"harness-barrier-{BARRIER_PING + step}".encode()
+        for replacement in (text[:-1] + b"x", text.replace(b"harness", b"invalid"),
+                            f"harness-barrier-{BARRIER_PING + step - 1}".encode()):
+            path.write_text(original.replace(text.hex(), replacement.hex()))
+            result = replay()
+            self.assertEqual((result["status"], result["step"], result["observations_compared"]), ("fail", step, 2))
+        self.lane("coagulate", [1.0, 0.5], chat=False)
+        self.assertEqual(replay()["observations_compared"], 0)
+
+    def test_chat_marker_content_and_sequence(self):
+        steps = [{"join": "Probe"}, {"rcon": "list"}, {"leave": "Probe"}]
+        path = self.root / "trace.jsonl"
+        for driver in ("harness", "suite"):
+            first, second = (chat_marker(i, driver) for i in range(2))
+            digits = str(BARRIER_PING)
+            full_width = digits.translate(str.maketrans("0123456789", "０１２３４５６７８９"))
+            cases = {
+                "complete": ([first, second], None),
+                "leading zero": ([chat_marker(0, driver, template=f"{driver}-barrier-0{digits}"), second], 0),
+                "full-width digits": ([chat_marker(0, driver, template=f"{driver}-barrier-{full_width}"), second], 0),
+                "wrapped": ([chat_marker(0, driver, template="chat about {} later"), second], 0),
+                "overlay": ([chat_marker(0, driver, overlay=True), second], 0),
+                "previous": ([chat_marker(-1, driver), first, second], 0),
+                "reversed": ([second, first], 0),
+                "duplicate": ([first, first, second], 1),
+                "after leave": ([first, second, second], 1),
+                "missing": ([first], 1),
+                "wrong driver": ([chat_marker(0, "suite" if driver == "harness" else "harness"), second], 0),
+            }
+            for case, (frames, failure) in cases.items():
+                with self.subTest(driver=driver, case=case):
+                    path.write_text("".join(json.dumps(frame) + "\n" for frame in frames))
+                    if driver == "harness":
+                        actual = barrier_failure(path, steps, "Probe", 0, chat=True)
+                    else:
+                        actual = client_barrier_failure(path, steps, "Probe", 0)
+                    self.assertEqual(actual, failure)
+
+    def test_explicit_ping_still_needs_a_pong_with_chat_markers(self):
+        steps = [{"join": "Probe"}, {"ping_request": ["Probe", -1]}, {"leave": "Probe"}]
+        path = self.root / "trace.jsonl"
+        ping = {"state": "play", "dir": "c2s", "name": "ping_request", "hex": "26ffffffffffffffff"}
+        pong = {"state": "play", "dir": "s2c", "name": "pong_response", "hex": "40ffffffffffffffff"}
+        for exchange, failure in (([ping, pong], None), ([ping], 1), ([pong, ping], 1), ([], 1)):
+            frames = [chat_marker(0), *exchange, chat_marker(1)]
+            path.write_text("".join(json.dumps(frame) + "\n" for frame in frames))
+            self.assertEqual(barrier_failure(path, steps, "Probe", 0, chat=True), failure)
+
     def test_same_bad_pong_in_both_lanes(self):
         step = self.starts[2, "action"]
         for lane in ("java-ref", "coagulate"):
-            self.lane(lane, [1.0, 0.5])
+            self.lane(lane, [1.0, 0.5], chat=False)
             path = self.root / lane / "traces/Probe.jsonl"
             raw = "40" + f"{BARRIER_PING + step:016x}"
             path.write_text(path.read_text().replace(raw, "400000000000000000"))
-        result = self.compare()
+        result = verify(self.root, self.case, [], 0, False, evidence_version=9)
         self.assertEqual((result["status"], result["step"], result["observations_compared"]), ("fail", step, 2))
         self.assertTrue(result["field"].endswith(".barrier"))
 

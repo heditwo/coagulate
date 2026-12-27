@@ -215,14 +215,10 @@ pub fn to_anvil(chunk: world.Chunk, air: u32, game_time: i64) -> anvil.Chunk {
             return out
         }
     }
-    let heights = coagulate.chunk.column_heights(chunk, air)
-    let values: Vec<u16> = []
-    for h in heights {
-        values.push(h.to_u16())
-    }
-    let bits = anvil.heightmap_bits(coagulate.flat.HEIGHT.to_u64())
-    for name in ["MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES", "OCEAN_FLOOR", "WORLD_SURFACE"] {
-        out.heightmaps.push(anvil.Heightmap.from_values(name, values, bits))
+    // SerializableChunkData.copyOf keeps the heightmaps of ChunkStatus.FULL.heightmapsAfter.
+    for kind in [world.HM_MOTION_BLOCKING, world.HM_MOTION_BLOCKING_NO_LEAVES, world.HM_OCEAN_FLOOR, world.HM_WORLD_SURFACE] {
+        let name = (vanilla.heightmap.by_id(kind) ?? vanilla.heightmap.Type { id: kind, name: "", send_to_client: false, keep_after_worldgen: false }).name
+        out.heightmaps.push(anvil.Heightmap { name, data: chunk.packed_heightmap(kind, coagulate.flat.MIN_Y, coagulate.flat.HEIGHT.to_i32(), air) })
     }
     let keys: Vec<i64> = chunk.block_entities.keys()
     keys.sort()
@@ -347,7 +343,23 @@ pub fn from_anvil(c: anvil.Chunk, air: u32, default_biome: u32) -> world.Chunk {
         .Some(saved) => .Some(saved.to_owned()),
         .None => .None,
     }
-    world.Chunk { x: c.x, z: c.z, sections, block_entities, status, light_on: c.is_light_on, light, inhabited_time: c.inhabited_time, structures, saved_block_entity_order: saved_order }
+    let chunk = world.Chunk { x: c.x, z: c.z, sections, block_entities, status, light_on: c.is_light_on, light, inhabited_time: c.inhabited_time, structures, saved_block_entity_order: saved_order }
+    // SerializableChunkData: every saved heightmap type is set (a wrong length is primed again),
+    // then the missing types of ChunkStatus.FULL.heightmapsAfter are primed.
+    let missing: Vec<u32> = world.LIVE_HEIGHTMAPS.to_vec()
+    for kind in 0u32..vanilla.heightmap.type_count() {
+        let name = (vanilla.heightmap.by_id(kind) ?? vanilla.heightmap.Type { id: kind, name: "", send_to_client: false, keep_after_worldgen: false }).name
+        for h in c.heightmaps {
+            if h.name != name { continue }
+            match world.unpack_heightmap(h.data, coagulate.flat.MIN_Y, coagulate.flat.HEIGHT.to_i32()) {
+                .Some(values) => chunk.set_heightmap(kind, values, coagulate.flat.MIN_Y, air),
+                .None => chunk.prime_heightmaps([kind], coagulate.flat.MIN_Y, air),
+            }
+            missing.retain { k => k != kind }
+        }
+    }
+    chunk.prime_heightmaps(missing, coagulate.flat.MIN_Y, air)
+    chunk
 }
 
 // ---- Region files ----
@@ -420,6 +432,33 @@ pub fn save_chunks(dir: str, all: [(world.Chunk, i64)], air: u32, now_s: u32) ->
     save_roots(region_dir(dir), roots, now_s)?
 }
 
+/// The smallest and largest region coordinates whose chunk coordinates fit a Java int.
+pub const REGION_MIN: i64 = -67108864
+pub const REGION_MAX: i64 = 67108863
+
+/// The region coordinates of a region file name, only when it is exactly the name that
+/// RegionFileStorage makes for them ("r." + regionX + "." + regionZ + ".mca"): vanilla never
+/// opens any other file, so "r.+1.0.mca" or "r.01.0.mca" are not region files.
+pub fn region_of_file_name(name: str) -> Option<(i64, i64)> {
+    if !name.starts_with("r.") || !name.ends_with(".mca") || name.len() < 8 {
+        return .None
+    }
+    let inner = name[2..name.len() - 4].clone()
+    let parts = inner.split(".")
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(rx) = (try std.num.parse_i64(parts[0])).ok() else { return .None }
+    let .Some(rz) = (try std.num.parse_i64(parts[1])).ok() else { return .None }
+    if rx < REGION_MIN || rx > REGION_MAX || rz < REGION_MIN || rz > REGION_MAX {
+        return .None
+    }
+    if anvil.region_file_name(rx.to_i32(), rz.to_i32()) != name {
+        return .None
+    }
+    .Some((rx, rz))
+}
+
 /// Every chunk root in the region files of `folder`, by chunk key. A file that cannot be read
 /// fails; a region file or chunk with bad content is skipped and kept on disk.
 pub fn load_roots(folder: str) -> Map<i64, nbt.Compound> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -429,16 +468,7 @@ pub fn load_roots(folder: str) -> Map<i64, nbt.Compound> needs { std.sys.Fs } fa
     }
     for e in std.sys.Fs.list(folder)? {
         let name = e.name.clone()
-        if !name.starts_with("r.") || !name.ends_with(".mca") {
-            continue
-        }
-        let inner = name[2..name.len() - 4].clone()
-        let parts = inner.split(".")
-        if parts.len() != 2 {
-            continue
-        }
-        let .Some(rx) = (try std.num.parse_i64(parts[0])).ok() else { continue }
-        let .Some(rz) = (try std.num.parse_i64(parts[1])).ok() else { continue }
+        let .Some((rx, rz)) = region_of_file_name(name) else { continue }
         let bytes = std.sys.Fs.read(std.path.join(folder, name))?
         let .Some(r) = (try anvil.Region.parse(bytes)).ok() else { continue }
         for index in r.chunks() {
@@ -484,10 +514,17 @@ pub fn save_roots(folder: str, all: [StoredChunk], now_s: u32) -> u64 needs { st
         let exists = io(try std.sys.Fs.exists(path), path)?
         let rf = if exists {
             let bytes = io(try std.sys.Fs.read(path), path)?
-            match try anvil.Region.parse(bytes) {
+            let parsed = match try anvil.Region.parse(bytes) {
                 .Ok(r) => r,
                 .Err(e) => fail ChunkSaveError { message: "${path} cannot be read (${e}); it is kept as it is" },
             }
+            // pkg/anvil does not reserve the sectors of entries it cannot read, so a write could
+            // reuse them; the whole file stays as it is until that is fixed.
+            let faults = parsed.faults()
+            if !faults.is_empty() {
+                fail ChunkSaveError { message: "${path} has ${faults.len()} chunk entries that cannot be read; it is kept as it is" }
+            }
+            parsed
         } else {
             anvil.Region.new()
         }
@@ -605,6 +642,8 @@ pub struct WorldInfo {
     generator: Option<nbt.Compound> = .None
     /// level.dat could not be read and level.dat_old took its place.
     recovered: bool = false
+    /// The overworld's world border (world_border.dat).
+    border: world.Border = world.Border {}
     /// Moving level.dat_old into place failed; the data of the backup is used all the same.
     restore_failed: bool = false
 }
@@ -849,17 +888,52 @@ priv fn empty_compound() -> nbt.Compound {
     nbt.Compound.new()
 }
 
-priv fn world_border() -> nbt.Compound {
-    let b = nbt.Compound.new()
-    b.put_double("center_x", 0.0)
-    b.put_double("center_z", 0.0)
-    b.put_double("damage_per_block", 0.2)
-    b.put_double("lerp_target", 59999968.0)
-    b.put_long("lerp_time", 0)
-    b.put_double("safe_zone", 5.0)
-    b.put_double("size", 59999968.0)
-    b.put_int("warning_blocks", 5)
-    b.put_int("warning_time", 300)
+/// WorldBorder.Settings as world_border.dat stores it.
+priv fn world_border(b: world.Border) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.put_double("center_x", b.center_x)
+    c.put_double("center_z", b.center_z)
+    c.put_double("damage_per_block", b.damage_per_block)
+    c.put_double("lerp_target", b.lerp_target())
+    c.put_long("lerp_time", b.lerp_time())
+    c.put_double("safe_zone", b.safe_zone)
+    c.put_double("size", b.size)
+    c.put_int("warning_blocks", b.warning_blocks)
+    c.put_int("warning_time", b.warning_time)
+    c
+}
+
+priv fn border_number(c: nbt.Compound, key: str, fallback: f64) -> f64 fails { WorldDataError } {
+    let .Some(tag) = c.get(key) else { return fallback }
+    if tag.as_f64() is .Some(n) && n >= -1.7976931348623157e308 && n <= 1.7976931348623157e308 { return n }
+    fail WorldDataError { message: "Invalid world_border.dat field: ${key}" }
+}
+
+priv fn border_integer(c: nbt.Compound, key: str, fallback: i64, low: i64, high: i64) -> i64 fails { WorldDataError } {
+    let .Some(tag) = c.get(key) else { return fallback }
+    if tag.as_i64() is .Some(n) && n >= low && n <= high { return n }
+    fail WorldDataError { message: "Invalid world_border.dat field: ${key}" }
+}
+
+/// WorldBorder.applyInitialSettings: a saved size change goes on from the load's game time.
+priv fn border_of(c: nbt.Compound, game_time: i64) -> world.Border fails { WorldDataError } {
+    let d = world.Border {}
+    let b = world.Border {
+        center_x: std.num.clamp(border_number(c, "center_x", 0.0)?, -world.BORDER_MAX, world.BORDER_MAX),
+        center_z: std.num.clamp(border_number(c, "center_z", 0.0)?, -world.BORDER_MAX, world.BORDER_MAX),
+        damage_per_block: border_number(c, "damage_per_block", d.damage_per_block)?,
+        safe_zone: border_number(c, "safe_zone", d.safe_zone)?,
+        warning_blocks: border_integer(c, "warning_blocks", d.warning_blocks.to_i64(), -2147483648, 2147483647)?.to_i32(),
+        warning_time: border_integer(c, "warning_time", d.warning_time.to_i64(), -2147483648, 2147483647)?.to_i32(),
+    }
+    let size = border_number(c, "size", d.size)?
+    let target = border_number(c, "lerp_target", size)?
+    let lerp_time = border_integer(c, "lerp_time", 0, 0, 9223372036854775807)?
+    if lerp_time > 0 {
+        b.lerp_size_between(size, target, lerp_time, game_time)
+    } else {
+        b.set_size(size)
+    }
     b
 }
 
@@ -900,7 +974,11 @@ priv fn save_layout(dir: str, info: WorldInfo) needs { std.sys.Fs } fails { std.
         raids.put_int("next_id", 1)
         raids.put_int("tick", info.game_time.to_i32())
         std.sys.Fs.write_atomic(std.path.join(d, "raids.dat"), saved_data(raids)?)?
-        write_new(std.path.join(d, "world_border.dat"), world_border())?
+        if name == "overworld" {
+            std.sys.Fs.write_atomic(std.path.join(d, "world_border.dat"), saved_data(world_border(info.border))?)?
+        } else {
+            write_new(std.path.join(d, "world_border.dat"), world_border(world.Border {}))?
+        }
     }
 }
 
@@ -926,11 +1004,25 @@ priv fn read_level(path: str) -> Option<anvil.LevelData> needs { std.sys.Fs } {
     (try anvil.read_level_dat(bytes)).ok()
 }
 
-/// The world's saved data, or `.None` when the folder has neither level.dat nor level.dat_old
-/// (a new world). As vanilla's LevelStorageAccess.getUnfixedDataTagWithFallback: a level.dat
-/// that cannot be read gives way to level.dat_old, which then replaces it, and the bad file is
-/// kept as level.dat_corrupted_<stamp>. When neither can be read the load fails.
-pub fn load_info(dir: str, move defaults: WorldInfo, stamp: str) -> Option<WorldInfo> needs { std.sys.Fs } fails { WorldDataError } {
+pub fn WorldInfo.restore_backup(mut info: WorldInfo, dir: str, stamp: str) needs { std.sys.Fs } {
+    if !info.recovered { return }
+    let path = std.path.join(dir, "level.dat")
+    let old_path = std.path.join(dir, "level.dat_old")
+    let corrupted = std.path.join(dir, "level.dat_corrupted_${stamp}")
+    // Vanilla goes on with the backup's data when these moves fail (no rollback); the
+    // next save writes level.dat again.
+    try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.rename(path, corrupted)?
+        }
+        std.sys.Fs.rename(old_path, path)?
+    } catch {
+        std.sys.IoError { .. } => info.restore_failed = true,
+    }
+}
+
+/// Startup must validate the generator before it moves either level file.
+pub fn read_info(dir: str, move defaults: WorldInfo) -> Option<WorldInfo> needs { std.sys.Fs } fails { WorldDataError } {
     let path = std.path.join(dir, "level.dat")
     let old_path = std.path.join(dir, "level.dat_old")
     let has_data = try { std.sys.Fs.exists(path)? || std.sys.Fs.exists(old_path)? } catch {
@@ -947,17 +1039,6 @@ pub fn load_info(dir: str, move defaults: WorldInfo, stamp: str) -> Option<World
                 fail WorldDataError { message: "neither ${path} nor ${old_path} can be read" }
             }
             info.recovered = true
-            let corrupted = std.path.join(dir, "level.dat_corrupted_${stamp}")
-            // Vanilla goes on with the backup's data when these moves fail (no rollback); the
-            // next save writes level.dat again.
-            try {
-                if std.sys.Fs.exists(path)? {
-                    std.sys.Fs.rename(path, corrupted)?
-                }
-                std.sys.Fs.rename(old_path, path)?
-            } catch {
-                std.sys.IoError { .. } => info.restore_failed = true,
-            }
             l
         },
     }
@@ -1003,6 +1084,8 @@ pub fn load_info(dir: str, move defaults: WorldInfo, stamp: str) -> Option<World
             let .Some(list) = s.get_list("layers") else {
                 fail WorldDataError { message: "${gen_path} has a flat generator without layers" }
             }
+            // FlatLevelGeneratorSettings.validateHeight uses DimensionType.Y_SIZE, not the overworld height.
+            let remaining = 4064i32
             let out: Vec<(str, u32)> = []
             for t in list {
                 let .Some(l) = t.as_compound() else {
@@ -1014,9 +1097,10 @@ pub fn load_info(dir: str, move defaults: WorldInfo, stamp: str) -> Option<World
                 let .Some(.Int { value: height }) = l.get("height") else {
                     fail WorldDataError { message: "${gen_path} has a flat layer without a height" }
                 }
-                if height < 0 {
-                    fail WorldDataError { message: "${gen_path} has a flat layer with a negative height" }
+                if height < 0 || height > remaining {
+                    fail WorldDataError { message: "${gen_path} has invalid flat layer heights" }
                 }
+                remaining -= height
                 out.push((block.to_owned(), height.to_u32()))
             }
             info.flat_biome = biome.to_owned()
@@ -1042,6 +1126,9 @@ pub fn load_info(dir: str, move defaults: WorldInfo, stamp: str) -> Option<World
         if c.get_compound("minecraft:overworld") is .Some(ow) {
             info.clock = ow.get_i64("total_ticks") ?? info.clock
         }
+    }
+    if existing_saved_data(std.path.join(overworld_data_dir(dir), "world_border.dat"))? is .Some(b) {
+        info.border = border_of(b, info.game_time)?
     }
     if existing_saved_data(std.path.join(overworld_data_dir(dir), "chunk_tickets.dat"))? is .Some(t) {
         let forced: Vec<i64> = []

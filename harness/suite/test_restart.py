@@ -93,21 +93,49 @@ class RestartControls(unittest.TestCase):
         self.assertEqual(result["field"], "sink.java-ref.initial_stack")
         self.assertEqual(result["observations_compared"], 0)
 
-    def test_prefilled_stack_lost_in_both_lanes_and_saves(self):
+    def test_prefilled_stack_lost_or_duplicated_in_both_lanes_and_saves(self):
         command = 'setblock -1 64 5 chest{Items:[{Slot:0b,id:"minecraft:apple",count:1}]}'
         self.scenario["steps"].insert(2, {"rcon": command, "note": [0, "setup"]})
-        for contents in (self.block["Items"], []):
+        apple, = self.block["Items"]
+        for contents in ([apple], [], [apple, apple | {"Slot": 1}]):
             self.block["Items"] = contents
             for lane in ("java-ref", "coagulate"):
                 root = self.folder / lane
                 (root / "result.json").write_text(json.dumps(self.result(self.scenario)))
                 (root / "reload/result.json").write_text(json.dumps(self.result(self.probe)))
             result = self.check()
-            if contents:
+            if len(contents) == 1:
                 self.assertEqual(result["status"], "pass")
             else:
                 self.assertEqual(result["field"], "sink.java-ref.initial_stack")
                 self.assertEqual(result["observations_compared"], 0)
+
+    def test_missing_initial_reply_excludes_later_inventory_readings(self):
+        command = "item replace block -1 64 5 container.0 with apple 1"
+        self.scenario["steps"].insert(2, {"rcon": command, "note": [0, "setup"]})
+        result = self.result(self.scenario)
+        first = next(row for row in result["steps"] if row["input"] == "data get block -1 64 5")
+        first["output"] = None
+        for lane in ("java-ref", "coagulate"):
+            (self.folder / lane / "result.json").write_text(json.dumps(result))
+        failed = self.check()
+        self.assertEqual((failed["status"], failed["observations_compared"]), ("fail", 0))
+
+    def test_unobserved_replaced_slot(self):
+        self.check_unobserved_container("item replace block 7 64 5 container.1 with apple 1")
+
+    def test_unobserved_prefilled_container(self):
+        self.check_unobserved_container('setblock 7 64 5 chest{Items:[{Slot:0b,id:"minecraft:apple",count:1}]}')
+
+    def check_unobserved_container(self, command):
+        with self.assertRaisesRegex(ValueError, "Missing tick 0 inventory query"):
+            compile_case("test", "missing", {"ticks": 1, "setup": [command], "observe": {"players": "list"}})
+        self.scenario["steps"].insert(2, {"rcon": command, "note": [0, "setup"]})
+        for lane in ("java-ref", "coagulate"):
+            (self.folder / lane / "result.json").write_text(json.dumps(self.result(self.scenario)))
+        failed = self.check()
+        self.assertIn("Missing tick 0 inventory query", failed["detail"])
+        self.assertEqual(failed["observations_compared"], 0)
 
     def test_failed_flush_does_not_accept_an_old_world(self):
         for lane in ("java-ref", "coagulate"):

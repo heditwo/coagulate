@@ -2,13 +2,30 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
+import shlex
+import socket
 import subprocess
 import time
 
 from harness.diff.runner import Runner, load_scenario, register_player
 from harness.vanilla_client.session import Session
 from .client_profile import online
+
+
+CLIENT_HOST = "suite-server"
+
+
+def configure_client_hosts(args):
+    hosts = Path(args.out).resolve() / "client.hosts"
+    entries = Path("/etc/hosts").read_text().splitlines()
+    entries.append(f"{socket.gethostbyname(args.via)} {CLIENT_HOST}")
+    if args.discovery_url:
+        entries.append(f"{socket.gethostbyname('mocksession')} mocksession")
+    hosts.write_text("\n".join(entries) + "\n")
+    options = shlex.split(os.environ.get("CLIENT_JVM_ARGS", ""))
+    os.environ["CLIENT_JVM_ARGS"] = shlex.join([*options, f"-Djdk.net.hosts.file={hosts}"])
 
 
 def client_port(port):
@@ -32,7 +49,7 @@ class Client(Session):
 
     def __init__(self, args, name, rcon):
         super().__init__(argparse.Namespace(
-            username=name, server=f"{args.via}:{args.port}", label=args.server,
+            username=name, server=f"{CLIENT_HOST}:{args.port}", label=args.server,
             discovery_url=args.discovery_url, width=854, height=480, heap="1G", cpus=4,
             jvm_arg=[], join_timeout=90, out=args.out))
         self.rcon = rcon
@@ -125,6 +142,7 @@ def main():
     scenario = load_scenario(args.scenario)
     args.discovery_url = "http://mocksession:8080/minecraft/client" if online(scenario["profile"]) else ""
     Path(args.out).mkdir(parents=True, exist_ok=True)
+    configure_client_hosts(args)
     result = ClientRunner(args).run(scenario)
     (Path(args.out) / "result.json").write_text(json.dumps(result, default=str))
 

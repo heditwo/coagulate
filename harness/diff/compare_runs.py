@@ -149,10 +149,65 @@ def paths(a, b, prefix: str = "", limit: int = 3) -> list:
     return [(prefix or "value", a, b)]
 
 
+READ_ONLY_COMMANDS = ("data get ", "time query ", "execute if ", "execute unless ", "list", "seed", "tick query",
+                      "scoreboard players get ")
+TRACKER_PACKETS = {"move_entity_pos", "move_entity_pos_rot", "move_entity_rot", "rotate_head", "entity_position_sync",
+                   "set_entity_motion"}
+
+
+def _quiet_boundary(steps: list, k: int) -> bool:
+    """The boundary after step k is between two read-only RCON steps and no game tick passed from the end
+    of step k - 1 to the end of step k + 1 (the game is frozen or no time passed)."""
+    if k < 1 or k + 1 >= len(steps):
+        return False
+    pair = steps[k:k + 2]
+    if any(s.get("kind") != "rcon" or not str(s.get("input", "")).startswith(READ_ONLY_COMMANDS) for s in pair):
+        return False
+    times = [s.get("end_game_time") for s in steps[k - 1:k + 2]]
+    return None not in times and len(set(times)) == 1
+
+
+def shift_tracker_events(ref: canon.Canonical, cand: canon.Canonical, ref_steps: list, cand_steps: list) -> None:
+    """Rule step_boundary_shift: while the game is frozen the server still ticks, and the entity tracker
+    sends position updates on its own tick cadence by the wall clock, so between two read-only steps an
+    update falls on either side of the barrier (testsuite #800: the same move_entity_pos 1.2 ms before the
+    marker in one vanilla run and 18.8 ms after it in the other). An entity tracker packet that one lane has
+    one more time in step k and the other lane one more time in step k + 1, with the same payload, is moved
+    into step k on the candidate side, only at a quiet boundary in both lanes (_quiet_boundary)."""
+    if not canon.on("step_boundary_shift"):
+        return
+    def counts(canonical, step):
+        out = collections.Counter()
+        for event in canonical.events:
+            if event.step == step and event.name in TRACKER_PACKETS and event.dir == "s2c":
+                out[(event.key(), event.text())] += 1
+        return out
+    last = max([e.step for e in ref.events + cand.events], default=0)
+    for k in range(last):
+        if not (_quiet_boundary(ref_steps, k) and _quiet_boundary(cand_steps, k)):
+            continue
+        ra, rb, ca, cb = counts(ref, k), counts(ref, k + 1), counts(cand, k), counts(cand, k + 1)
+        for packet in set(ra) | set(rb) | set(ca) | set(cb):
+            # Moving one copy in either direction must make both steps equal.
+            if ra[packet] == ca[packet] + 1 and rb[packet] + 1 == cb[packet]:
+                move, source, target = 1, k + 1, k
+            elif ca[packet] == ra[packet] + 1 and cb[packet] + 1 == rb[packet]:
+                move, source, target = 1, k, k + 1
+            else:
+                continue
+            for event in cand.events:
+                if move and event.step == source and (event.key(), event.text()) == packet:
+                    event.step = target
+                    move = 0
+
+
 def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon.Canonical, steps: list,
-                   labels: dict | None = None) -> list:
-    """labels: the lane folder of each side (the candidate side is java-ref-N for the vanilla mask)."""
+                   labels: dict | None = None, cand_steps: list | None = None) -> list:
+    """labels: the lane folder of each side (the candidate side is java-ref-N for the vanilla mask).
+    cand_steps: the candidate lane's step records (for the rules that need both lanes' step data)."""
     diffs = []
+    if cand_steps is not None:
+        shift_tracker_events(ref, cand, steps, cand_steps)
     labels = labels or {REFERENCE: REFERENCE, CANDIDATE: CANDIDATE}
     for server, canonical in ((REFERENCE, ref), (CANDIDATE, cand)):
         for problem in canonical.problems:
@@ -364,7 +419,7 @@ def _compare_scenario(folder: str, candidate_dir: str) -> dict:
     for player in players if pair_traces else []:
         if (REFERENCE, player) in canonicals and (CANDIDATE, player) in canonicals:
             diffs += compare_traces(scenario, player, canonicals[(REFERENCE, player)], canonicals[(CANDIDATE, player)],
-                                    results[REFERENCE]["steps"], dirs)
+                                    results[REFERENCE]["steps"], dirs, results[CANDIDATE]["steps"])
         else:
             lanes = [dirs[s] for s in (REFERENCE, CANDIDATE) if (s, player) not in canonicals]
             diffs.append(diff(scenario, "run", f"traces/{player}", detail=f"no trace in {', '.join(lanes)}"))

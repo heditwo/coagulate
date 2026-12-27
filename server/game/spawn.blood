@@ -2,8 +2,6 @@
 namespace coagulate.game
 
 priv const ABSOLUTE_MAX_ATTEMPTS: u64 = 1024
-/// Half the default world border (WorldBorder: centre 0, 0; size 59 999 968).
-priv const BORDER_HALF: f64 = 29999984.0
 
 /// A Java int result: the low 32 bits, as two's complement.
 priv fn java_int(v: i64) -> i32 {
@@ -11,43 +9,11 @@ priv fn java_int(v: i64) -> i32 {
     (if low >= 0x80000000 { low - 0x100000000 } else { low }).to_i32()
 }
 
-/// WorldBorder.getDistanceToBorder for the default border.
-priv fn distance_to_border(x: i32, z: i32) -> f64 {
-    let (fx, fz) = (x.to_f64(), z.to_f64())
-    std.num.min(std.num.min(fx + BORDER_HALF, BORDER_HALF - fx), std.num.min(fz + BORDER_HALF, BORDER_HALF - fz))
-}
-
-/// BlockBehaviour.blocksMotion: a solid block other than cobweb and bamboo sapling.
-priv fn World.blocks_motion(w: World, state: u32) -> bool {
-    if !w.blocks.data.has(state, blocks.F_SOLID) {
-        return false
-    }
-    let id = vanilla.block.block_of(state) ?? 0
-    id != (vanilla.block.by_name("minecraft:cobweb") ?? 0) && id != (vanilla.block.by_name("minecraft:bamboo_sapling") ?? 0)
-}
-
-priv fn World.has_fluid(w: World, state: u32) -> bool {
-    !(w.blocks.data.fluid(state).kind is .Empty)
-}
-
-/// Heightmap.getHeight of a column: one above the highest block that the heightmap counts.
-priv fn World.column_height(mut w: World, x: i32, z: i32, counts: (World, u32) -> bool) -> i32 {
-    let min_y = w.level.dimension.min_y
-    let top = min_y + w.level.dimension.height.to_i32()
-    let y = top - 1
-    while y >= min_y {
-        let state = w.level.block_at(x, y, z)
-        if counts(w, state) {
-            return y + 1
-        }
-        y -= 1
-    }
-    min_y
-}
-
 /// PlayerSpawnFinder.getLevelRespawnPos: the block above the highest solid top face of the
 /// column, unless the column has water above its floor.
 priv fn World.level_respawn_pos(mut w: World, x: i32, z: i32) -> Option<(i32, i32, i32)> {
+    // PlayerSpawnFinder waits for the chunk of the column to load.
+    let _ = w.level.ensure(world.chunk_coord(x), world.chunk_coord(z))
     let min_y = w.level.dimension.min_y
     let top = w.column_height(x, z, { ww, s => ww.blocks_motion(s) || ww.has_fluid(s) })
     if top < min_y {
@@ -116,6 +82,38 @@ priv fn World.load_for_spawn_search(mut w: World, x: i32, z: i32) {
     }
 }
 
+/// PlayerSpawnFinder.findSpawn's radius: the respawn_radius rule (at least 0), no further than
+/// the world border (Mth.floor of the distance), and 1 when the border is 1 block away or less.
+pub fn spawn_search_radius(rule: i64, to_border: i64) -> i64 {
+    let radius = std.num.max(0i64, rule)
+    if to_border <= 1 {
+        return 1
+    }
+    std.num.min(radius, to_border)
+}
+
+/// min(1024, (2r + 1)²), computed in a long as vanilla does.
+pub fn spawn_candidate_count(radius: i64) -> i64 {
+    let side = radius * 2 + 1
+    std.num.min(ABSOLUTE_MAX_ATTEMPTS.to_i64(), side * side)
+}
+
+/// The columns that PlayerSpawnFinder.scheduleNext visits, in order. The step is 17 for more than
+/// 16 candidates even when it divides the count (289 at radius 8), so vanilla then visits fewer
+/// distinct columns; this is vanilla's order, kept as it is. The radius is at most the distance to
+/// the border (below 30 000 000), so every value fits a Java int; java_int keeps vanilla's wrap.
+pub fn spawn_candidates(sx: i32, sz: i32, radius: i64, offset: i64) -> Vec<(i32, i32)> {
+    let count = spawn_candidate_count(radius)
+    let coprime = if count <= 16 { count - 1 } else { 17 }
+    let side = radius * 2 + 1
+    let out: Vec<(i32, i32)> = []
+    for i in 0..count {
+        let value = (offset + coprime * i) % count
+        out.push((java_int(sx.to_i64() + value % side - radius), java_int(sz.to_i64() + value / side - radius)))
+    }
+    out
+}
+
 /// PlayerSpawnFinder.findSpawn around the world spawn.
 pub fn World.find_player_spawn(mut w: World) -> (f64, f64, f64) {
     let (sx, sy, sz) = (w.core.spawn_x, w.core.spawn_y, w.core.spawn_z)
@@ -126,22 +124,13 @@ pub fn World.find_player_spawn(mut w: World) -> (f64, f64, f64) {
         w.load_for_spawn_search(sx, sz)
         return w.fixup_spawn_height(sx, sy, sz)
     }
-    // PlayerSpawnFinder.findSpawn: the radius stays inside the world border.
-    let wanted = std.num.max(0i64, w.core.rules.int("respawn_radius"))
-    let to_border = distance_to_border(sx, sz).floor().to_i64()
-    let clamped = if to_border < wanted { to_border } else { wanted }
-    let radius = (if to_border <= 1 { 1i64 } else { std.num.max(0i64, clamped) }).to_u64()
-    let side = radius * 2 + 1
-    let count = std.num.min(ABSOLUTE_MAX_ATTEMPTS, side * side)
-    let coprime = if count <= 16 { count - 1 } else { 17 }
+    let to_border = w.level.border.distance_to(sx.to_f64(), sz.to_f64()).floor().to_i64()
+    let radius = spawn_search_radius(w.core.rules.int("respawn_radius"), to_border)
+    let count = spawn_candidate_count(radius)
     // RandomSource.createThreadLocalInstance().nextInt(candidateCount).
     let pick = core.LegacyRandom.new(w.core.seeds.thread_local())
-    let offset = pick.next_int_bound(count.to_i32()).to_u64()
-    for i in 0..count {
-        let value = (offset + coprime * i) % count
-        // Java int arithmetic: a saved spawn at the edge of the int range wraps as in vanilla.
-        let tx = java_int(sx.to_i64() + (value % side).to_i64() - radius.to_i64())
-        let tz = java_int(sz.to_i64() + (value / side).to_i64() - radius.to_i64())
+    let offset = pick.next_int_bound(count.to_i32()).to_i64()
+    for (tx, tz) in spawn_candidates(sx, sz, radius, offset) {
         w.load_for_spawn_search(tx, tz)
         if w.level_respawn_pos(tx, tz) is .Some((x, y, z)) {
             if w.free_for_player(x, y, z) {

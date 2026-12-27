@@ -21,6 +21,10 @@ path to another lab with `versions/26.4.1/server-26.4.1.jar` and `libraries/`.
 Run `x570-run python3 -m harness.suite.seed_join` with Java 25 on the lab
 path. The command uses the default profile, world seed 123456789, one
 background worker and one online player named Probe. It runs no prelude.
+Use `--profile flat` for the offline interaction world or `--profile flat-online`
+for the same terrain with authentication. Compare factory sequence numbers
+within each profile. World generation can consume seeds before the other
+dimensions start.
 Open `seed-join.tsv` in the printed folder. The last row is at or before
 the end of the join step, including its settle time. The original JVM trace
 is in `evidence/seeds-*.tsv`. The capture is separate from parity tests.
