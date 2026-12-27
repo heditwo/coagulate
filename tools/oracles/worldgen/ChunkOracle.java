@@ -158,6 +158,11 @@ public final class ChunkOracle {
         System.exit(0);
     }
 
+    /// The generator settings of the "flat_features" dimension.
+    static final String FLAT_FEATURES = "{\"layers\":[{\"block\":\"minecraft:bedrock\",\"height\":1},{\"block\":\"minecraft:stone\",\"height\":3},"
+        + "{\"block\":\"minecraft:dirt\",\"height\":2},{\"block\":\"minecraft:grass_block\",\"height\":1}],\"biome\":\"minecraft:plains\","
+        + "\"features\":true,\"lakes\":true,\"structure_overrides\":[\"minecraft:villages\"]}";
+
     static final class World {
         final RegistryAccess.Frozen access;
         final ChunkGenerator generator;
@@ -175,10 +180,11 @@ public final class ChunkOracle {
             ResourceKey<WorldPreset> presetKey = switch (dimension) {
                 case "large_biomes" -> WorldPresets.LARGE_BIOMES;
                 case "amplified" -> WorldPresets.AMPLIFIED;
+                case "flat", "flat_features" -> WorldPresets.FLAT;
                 default -> WorldPresets.NORMAL;
             };
             ResourceKey<LevelStem> stemKey = switch (dimension) {
-                case "overworld", "large_biomes", "amplified" -> LevelStem.OVERWORLD;
+                case "overworld", "large_biomes", "amplified", "flat", "flat_features" -> LevelStem.OVERWORLD;
                 case "nether" -> LevelStem.NETHER;
                 case "end" -> LevelStem.END;
                 default -> throw new IllegalArgumentException("unknown dimension " + dimension);
@@ -207,7 +213,15 @@ public final class ChunkOracle {
 
             LevelStem stem = this.access.lookupOrThrow(Registries.LEVEL_STEM).getValueOrThrow(stemKey);
             DimensionType type = stem.type().value();
-            this.generator = stem.generator();
+            if (dimension.equals("flat_features")) {
+                // A flat world with features and lakes; pkg/worldgen tests use the same settings.
+                var ops = net.minecraft.resources.RegistryOps.create(com.mojang.serialization.JsonOps.INSTANCE, this.access);
+                var settings = net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings.CODEC
+                    .parse(ops, com.google.gson.JsonParser.parseString(FLAT_FEATURES)).getOrThrow();
+                this.generator = new net.minecraft.world.level.levelgen.FlatLevelSource(settings);
+            } else {
+                this.generator = stem.generator();
+            }
             this.height = LevelHeightAccessor.create(type.minY(), type.height());
             this.containers = PalettedContainerFactory.create(this.access);
             // As ChunkMap and ServerLevel do.

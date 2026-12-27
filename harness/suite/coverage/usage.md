@@ -32,6 +32,9 @@ python3 -m unittest discover -s "$coverage" -t . -v
 
 Each file must contain one JaCoCo session and at least one executed probe
 in a Minecraft class. Duplicate session IDs fail the report.
+The XML report must list each recorded session exactly once. During replay
+the suite also compares the saved summary with the XML counters for the
+server, packages and classes.
 The report combines all top-level `*.exec` files in the directory. Use a fresh
 directory for each suite. The script checks the SHA-256 of the inner server JAR
 from `datagen/26.4.1/versions/26.4.1/server-26.4.1.jar` in the cache. If that
@@ -40,7 +43,9 @@ Run `python3 tools/vanilla/fetch-jar.py` if both files are absent.
 
 Only classes under `net/minecraft/` count. The script prints totals and writes:
 
-- `index.html`: package and class tables. The page also lists the largest
+- `index.html`: area, package and class tables. Each package contributes to one
+  suggested area. The package counts must add up to the server totals. Shared
+  packages can contain code for several teams. The page also lists the largest
   untested methods for each suggested area. Open it locally.
 - `summary.json`: covered and missed classes, methods, lines, branches and
   instructions for the server, each package and each class.

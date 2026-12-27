@@ -27,8 +27,21 @@ pub enum RecipeKind {
     Stonecutting { ingredient: Ingredient }
     SmithingTransform { template: Option<Ingredient>, base: Ingredient, addition: Option<Ingredient> }
     SmithingTrim { template: Ingredient, base: Ingredient, addition: Ingredient, pattern: str }
-    /// The special crafting recipes: their logic is in code (`kind` is the recipe type).
-    Special
+    /// The recipes below have their logic in code (special_recipes.blood). The fields are the
+    /// recipe's data fields; the result template is Recipe.result.
+    Dye { target: Ingredient, dye: Ingredient }
+    Imbue { source: Ingredient, material: Ingredient }
+    DecoratedPot { back: Ingredient, left: Ingredient, right: Ingredient, front: Ingredient }
+    /// allowed_generations: MinMaxBounds.Ints, an absent bound is open.
+    BookCloning { source: Ingredient, material: Ingredient, min_generation: Option<i32>, max_generation: Option<i32> }
+    /// The result is a TransmuteResult: a result item of 0 keeps the map's item.
+    MapExtending { map: Ingredient, material: Ingredient }
+    FireworkRocket { shell: Ingredient, fuel: Ingredient, star: Ingredient }
+    FireworkStar { shapes: Vec<FireworkShape>, trail: Ingredient, twinkle: Ingredient, fuel: Ingredient, dye: Ingredient }
+    FireworkStarFade { target: Ingredient, dye: Ingredient }
+    BannerDuplicate { banner: Ingredient }
+    ShieldDecoration { banner: Ingredient, target: Ingredient }
+    RepairItem
     Brewing { input_item: u32, input_potion: str, reagent: u32 }
 }
 
@@ -47,7 +60,9 @@ pub struct Recipes {
     pub all: Vec<Recipe> = []
 }
 
-pub fn Recipe.is_special(r: Recipe) -> bool { r.kind is .Special }
+/// Recipe.isSpecial: the CustomRecipe subclasses and BrewingRecipe. DyeRecipe and ImbueRecipe are
+/// NormalCraftingRecipes and are not special.
+pub fn Recipe.is_special(r: Recipe) -> bool { is_custom_kind(r.kind) || r.kind is .Brewing { .. } }
 
 pub fn Recipe.is_crafting(r: Recipe) -> bool { r.kind_name.starts_with("minecraft:crafting_") }
 
@@ -132,7 +147,9 @@ priv fn parse_recipe(s: component.Schemas, id: str, t: nbt.Tag) -> Option<Recipe
     let group = (c.get_str("group") ?? "").to_owned()
     let category = (c.get_str("category") ?? "").to_owned()
     let show = (c.get_i64("show_notification") ?? 1) != 0
-    let result = if c.get("result") is .Some(r) { template_of(s, r) ?? Template {} } else if c.get("output") is .Some(r) { template_of(s, r) ?? Template {} } else { Template {} }
+    let result = if kind_name == "minecraft:crafting_special_mapextending" {
+        transmute_template_of(s, c.get("result")?)?
+    } else if c.get("result") is .Some(r) { template_of(s, r) ?? Template {} } else if c.get("output") is .Some(r) { template_of(s, r) ?? Template {} } else { Template {} }
     let kind: RecipeKind = if kind_name == "minecraft:crafting_shaped" {
         let pattern = c.get_list("pattern")?
         let key = c.get_compound("key")?
@@ -155,7 +172,7 @@ priv fn parse_recipe(s: component.Schemas, id: str, t: nbt.Tag) -> Option<Recipe
         .Shaped { width, height, cells, symmetrical }
     } else if kind_name == "minecraft:crafting_shapeless" {
         let ingredients: Vec<Ingredient> = []
-        for x in c.get_list("ingredients")? { ingredients.push(ingredient_of(x.clone())?) }
+        for x in c.get_list("ingredients")? { ingredients.push(ingredient_of(x)?) }
         .Shapeless { ingredients }
     } else if kind_name == "minecraft:crafting_transmute" {
         let input = ingredient_of(c.get("input")?.clone())?
@@ -198,9 +215,27 @@ priv fn parse_recipe(s: component.Schemas, id: str, t: nbt.Tag) -> Option<Recipe
             reagent: component.registry_id("minecraft:item", reagent.get_str("item")?.to_owned())?,
         }
     } else {
-        .Special
+        special_kind_of(kind_name, c)?
+    }
+    // CustomRecipe and BrewingRecipe answer fixed book information.
+    let custom = is_custom_kind(kind)
+    if custom || kind is .Brewing { .. } {
+        let fixed_category = if custom { "misc" } else { category }
+        return .Some(Recipe { id: id.clone(), kind_name, kind, result, group: "", category: fixed_category, show_notification: false })
     }
     .Some(Recipe { id: id.clone(), kind_name, kind, result, group, category, show_notification: show })
+}
+
+/// TransmuteResult: an optional item (0 when absent), a count and a component patch.
+priv fn transmute_template_of(s: component.Schemas, t: nbt.Tag) -> Option<Template> {
+    if t.as_str() is .Some(name) {
+        return .Some(Template { item: component.registry_id("minecraft:item", name.to_owned())? })
+    }
+    let c = t.as_compound()?
+    let item: u32 = if c.get_str("id") is .Some(name) { component.registry_id("minecraft:item", name.to_owned())? } else { 0 }
+    let count = (c.get_i64("count") ?? 1).to_i32()
+    let patch: Vec<component.PatchEntry> = if c.get_compound("components") is .Some(p) { (try s.patch_from_codec(p)).ok() ?? [] } else { [] }
+    .Some(Template { item, count, patch })
 }
 
 priv fn bounds_of(t: Option<view nbt.Tag>) -> (i32, i32) {
@@ -347,7 +382,7 @@ pub fn Game.recipe_matches(g: Game, r: Recipe, c: CraftingInput) -> bool {
             let res = g.transmute_result(r, result_item, base, 0)
             !res.is_empty() && !component.same_item_same_components(base, res)
         },
-        _ => false,
+        _ => g.special_matches(r, c) ?? false,
     }
 }
 
@@ -368,8 +403,26 @@ pub fn Game.assemble(g: Game, r: Recipe, c: CraftingInput) -> component.Stack {
             }
             g.transmute_result(r, result_item, base, if add_material_count { materials } else { 0 })
         },
-        _ => r.result.create(g.items),
+        _ => g.special_assemble(r, c) ?? r.result.create(g.items),
     }
+}
+
+/// CraftingRecipe.getRemainingItems: one stack for each cell of the input.
+pub fn Game.recipe_remaining_items(g: Game, r: Recipe, c: CraftingInput) -> Vec<component.Stack> {
+    special_remaining_items(g.items, r, c) ?? default_remaining_items(c)
+}
+
+/// CraftingRecipe.defaultCraftingReminder.
+pub fn default_remaining_items(c: CraftingInput) -> Vec<component.Stack> {
+    let out: Vec<component.Stack> = []
+    for st in c.items { out.push(cell_remainder(st)) }
+    out
+}
+
+/// Item.getCraftingRemainder of a grid cell's item, created; empty when it has none.
+pub fn cell_remainder(st: component.Stack) -> component.Stack {
+    if st.is_empty() { return component.Stack.empty() }
+    remainder_of(st.item) ?? component.Stack.empty()
 }
 
 /// RecipeManager.getRecipeFor(CRAFTING): the index of the first crafting recipe that matches.

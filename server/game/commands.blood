@@ -280,6 +280,60 @@ priv fn World.sync_player_death(mut w: World, e: u64) {
     }
 }
 
+/// The slots that pkg/loot's slot sources read and write: player slots through gameplay, block
+/// container slots through the blocks host. Coagulate gap: other entities have no slots yet.
+impl loot.SlotHost for World {
+    fn slot_get(h: World, owner: loot.SlotOwner, slot: i32) -> Option<component.Stack> {
+        match owner {
+            .Entity(e) => if h.player_index(e).is_some() { h.gameplay.player_slot(e, slot) } else { .None },
+            .Block { x, y, z } => {
+                if slot < 0 || slot >= gameplay.block_container_size(h.level, x, y, z) { return .None }
+                let item = provide { coagulate.game.EntityHost } { blocks.GameplayHost.container_item(h.level, x, y, z, slot) }
+                .Some(gameplay.compound_stack(h.gameplay.items, item))
+            },
+        }
+    }
+    fn slot_set(mut h: World, owner: loot.SlotOwner, slot: i32, move stack: component.Stack) -> bool {
+        match owner {
+            .Entity(e) => if h.player_index(e).is_some() { h.gameplay.set_player_slot(e, slot, stack) } else { false },
+            .Block { x, y, z } => {
+                if slot < 0 || slot >= gameplay.block_container_size(h.level, x, y, z) { return false }
+                let item = gameplay.stack_compound(h.gameplay.items, stack)
+                provide { coagulate.game.EntityHost } { blocks.GameplayHost.container_set_item(mut h.level, x, y, z, slot, item) }
+                true
+            },
+        }
+    }
+    fn slot_put(mut h: World, owner: loot.SlotOwner, slot: i32, move stack: component.Stack) {
+        match owner {
+            .Entity(e) => if h.player_index(e).is_some() { h.gameplay.put_player_slot(e, slot, stack) },
+            .Block { x, y, z } => {
+                let item = gameplay.stack_compound(h.gameplay.items, stack)
+                provide { coagulate.game.EntityHost } { blocks.GameplayHost.container_set_item(mut h.level, x, y, z, slot, item) }
+            },
+        }
+    }
+}
+
+/// EntityItemAccessor.setItems: a player whose slots changed gets its menu broadcast.
+priv fn World.after_slot_write(mut w: World, container: loot.SlotOwner, c: loot.SlotChanges) {
+    if c.changed <= 0 { return }
+    if container is .Entity(e) {
+        if w.player_index(e).is_some() { w.gameplay.broadcast_player_menu(e) }
+    }
+    w.gameplay_flush_to_outboxes()
+}
+
+/// ItemCommands.getSlotsFromProvider's loot context: origin, the container and this_entity.
+priv fn slot_context(dimension: str, container: loot.SlotOwner, this_entity: Option<u64>, origin: commands.Vec3) -> loot.Context {
+    let this: Option<loot.SlotOwner> = match this_entity { .Some(e) => .Some(.Entity(e)), .None => .None }
+    loot.Context {
+        origin: .Some(loot.Pos3 { x: origin.x, y: origin.y, z: origin.z }),
+        dimension: dimension.clone(),
+        slot_providers: loot.SlotProviders { container: .Some(container), this_entity: this },
+    }
+}
+
 impl commands.Host for World {
     // ---- Messages ----
     fn deliver(mut h: World, to: commands.Origin, msg: commands.Component) {
@@ -479,6 +533,56 @@ impl commands.Host for World {
     }
     fn xp_progress(h: World, player: u64) -> f32 { h.gameplay.xp_progress(player) }
     fn xp_needed_for_next_level(h: World, player: u64) -> i32 { h.gameplay.xp_needed_for_next_level(player) }
+    fn take_level_random(mut h: World, dimension: str) -> core.LegacyRandom { h.level_random(dimension) }
+    fn weather(h: World, dimension: str) -> (bool, bool) {
+        if !is_overworld(dimension) { return (false, false) }
+        // Level.isRaining: rain level above 0.2; isThundering: thunder level (times rain) above 0.9.
+        (h.core.rain_level > 0.2, h.core.thunder_level * h.core.rain_level > 0.9)
+    }
+    fn give_level_random(mut h: World, dimension: str, r: core.LegacyRandom) { h.put_level_random(dimension, r) }
+
+    // ---- Item slots (ItemCommands) ----
+    fn container_size(h: World, dimension: str, pos: commands.BlockPos) -> i32 {
+        if !is_overworld(dimension) { return -1 }
+        gameplay.block_container_size(h.level, pos.x, pos.y, pos.z)
+    }
+    fn read_slots(mut h: World, dimension: str, source: nbt.Tag, container: loot.SlotOwner, this_entity: Option<u64>, origin: commands.Vec3) -> Result<Vec<component.Stack>, loot.SlotSourceError> {
+        let ctx = slot_context(dimension, container, this_entity, origin)
+        let sch = h.gameplay.items.clone()
+        match try loot.provide_slots(sch, source, ctx, h) {
+            .Ok(found) => {
+                let out: Vec<component.Stack> = []
+                for it in found { out.push(it.stack.clone()) }
+                .Ok(out)
+            },
+            .Err(e) => .Err(e),
+        }
+    }
+    fn replace_slots(mut h: World, dimension: str, source: nbt.Tag, container: loot.SlotOwner, this_entity: Option<u64>, origin: commands.Vec3, items: loot.ItemProvider) -> Result<loot.SlotChanges, loot.SlotSourceError> {
+        let ctx = slot_context(dimension, container, this_entity, origin)
+        let sch = h.gameplay.items.clone()
+        let provider = items.clone()
+        let out = try loot.replace_slots(sch, source, mut provider, ctx, mut h)
+        if out is .Ok(c) { h.after_slot_write(container, c) }
+        out
+    }
+    fn modify_slots(mut h: World, dimension: str, source: nbt.Tag, container: loot.SlotOwner, this_entity: Option<u64>, origin: commands.Vec3, modifier: nbt.Tag) -> Result<loot.SlotChanges, loot.SlotSourceError> {
+        let ctx = slot_context(dimension, container, this_entity, origin)
+        // Coagulate gap: the COMMAND_MODIFIER context has no this_entity loot data and no level random yet.
+        let mctx = loot.Context { origin: .Some(loot.Pos3 { x: origin.x, y: origin.y, z: origin.z }), dimension: dimension.clone() }
+        let sch = h.gameplay.items.clone()
+        let out = try loot.modify_slots(sch, source, modifier, ctx, mut mctx, mut h)
+        if out is .Ok(c) { h.after_slot_write(container, c) }
+        out
+    }
+    fn apply_item_modifier(mut h: World, dimension: str, origin: commands.Vec3, this_entity: Option<u64>, modifier: nbt.Tag, move stack: component.Stack) -> component.Stack {
+        let mctx = loot.Context { origin: .Some(loot.Pos3 { x: origin.x, y: origin.y, z: origin.z }), dimension: dimension.clone() }
+        let sch = h.gameplay.items.clone()
+        let out = loot.apply_modifier(sch, modifier, stack, mut mctx)
+        // ItemStack.limitSize(getMaxStackSize).
+        let max = item.max_stack_size(sch, out)
+        if out.count > max { out.with_count(max) } else { out }
+    }
     fn set_player_spawn(mut h: World, player: u64, dimension: str, pos: commands.BlockPos, yaw: f32, pitch: f32) {
         h.gameplay.set_player_spawn(player, dimension, pos.x, pos.y, pos.z, yaw, pitch)
         h.gameplay_flush_to_outboxes()

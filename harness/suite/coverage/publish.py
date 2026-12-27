@@ -10,6 +10,8 @@ from pathlib import Path
 def owner(name):
     prefix = name.removeprefix("net.minecraft.")
     routes = (
+        ("world.level.redstone", "redstone"), ("world.level.block.piston", "redstone"),
+        ("world.level.portal", "codegen"),
         ("world.level.levelgen", "worldgen"), ("world.level.biome", "worldgen"),
         ("world.level.block.entity", "blocks"), ("world.level.block", "blocks"),
         ("world.level.lighting", "blocks"), ("world.level.material", "blocks"),
@@ -27,6 +29,24 @@ def owner(name):
     return "review"
 
 
+def area_counts(packages, totals):
+    areas = {}
+    for package, metrics in packages.items():
+        area = areas.setdefault(owner(package), {})
+        for metric, values in metrics.items():
+            counter = area.setdefault(metric, {"covered": 0, "missed": 0})
+            for key in counter:
+                value = values[key]
+                if type(value) is not int or value < 0:
+                    raise ValueError(f"Invalid {metric} count for {package}")
+                counter[key] += value
+    for metric, values in totals.items():
+        for key, total in values.items():
+            if sum(area[metric][key] for area in areas.values()) != total:
+                raise ValueError(f"Package counts differ from the server total for {metric}.{key}")
+    return areas
+
+
 def table_row(name, metrics):
     cells = []
     for key in ("method", "line", "branch"):
@@ -39,6 +59,7 @@ def table_row(name, metrics):
 
 def publish(folder):
     summary = json.loads((folder / "summary.json").read_text())
+    areas = area_counts(summary["packages"], summary["totals"])
     classes = collections.defaultdict(list)
     for name, metrics in sorted(summary["classes"].items()):
         package, _, simple = name.rpartition(".")
@@ -63,6 +84,13 @@ a{color:#005995} details table{font-size:.9rem}
 <p><a href="summary.json">Counters</a> · <a href="coverage.xml">Line and method detail</a>
  · <a href="gaps.csv">All gaps</a> · <a href="#packages">Packages</a></p>""")
         out.write(headings + table_row("net.minecraft", summary["totals"]) + "</table>")
+        out.write("<h2>Execution by suggested area</h2>"
+                  "<p>Each package counts once. A package can contain code for other areas. "
+                  "Review contains packages with no assigned area.</p>")
+        out.write(headings)
+        for area, metrics in sorted(areas.items()):
+            out.write(table_row(area, metrics))
+        out.write("</table>")
         out.write("<h2>Methods with no executed instructions</h2>"
                   "<p>Up to 20 per suggested area, in order of missed lines. Check ownership before assigning work.</p>")
         for area, rows in sorted(gaps.items()):

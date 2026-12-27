@@ -6,6 +6,7 @@ from argparse import Namespace
 from unittest.mock import patch
 
 from harness.suite import entity_inputs, matrix, proof, results, scenario
+from harness.suite.scenario import CONTROL_REPLIES
 from harness.suite.__main__ import cases
 from harness.suite.lab import run_folder
 
@@ -42,6 +43,17 @@ class Scenarios(unittest.TestCase):
                 scenario.compile_case("a", "b", base | change)
         with self.assertRaises(ValueError):
             scenario.compile_case("a", "../b", base)
+
+    def test_malformed_sequences_do_not_create_observations(self):
+        base = {"ticks": 1, "observe": {"output": "list"}}
+        for change in ({"setup": "list"}, {"finish": {}}, {"at": {"1": "say hi"}}, {"at": []},
+                       {"observe": {"": "list"}}, {"observe": {"x": {"sleep": 1}}},
+                       {"observe": {"x": {"structure": "a"}}}, {"observe": {"x": "  "}},
+                       *({"setup": [{"rcon": "list", "settle": n}]} for n in (-1, True, float("nan"), "1"))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                scenario.compile_case("a", "b", base | change)
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            json.loads('{"at":{"1":["list"],"1":["say hi"]}}', object_pairs_hook=scenario.unique_fields)
 
     def test_order(self):
         case = scenario.compile_case("a", "b", {"ticks": 1, "at": {"1": ["say hi"]},
@@ -92,6 +104,10 @@ class Scenarios(unittest.TestCase):
         for medium in (*matrix.ENVIRONMENTS, "effect-speed"):
             case = matrix.interaction("pig", medium, "drop")
             self.assertIn("summon pig", " ".join(case["setup"]))
+            if medium in ("oak_boat", "minecart"):
+                self.assertIn(f"execute if entity @e[type={medium},tag=vehicle]", case["setup"])
+            elif not medium.startswith("effect-"):
+                self.assertTrue(any(cmd.startswith("execute if block ") for cmd in case["setup"]))
             scenario.compile_case("entities", "pig", case)
 
     def test_shape_roles_and_face_direction(self):
@@ -137,6 +153,7 @@ class Scenarios(unittest.TestCase):
         _, _, paths = matrix.representatives(data, report)
         self.assertEqual(list(paths), ["OPEN", "DOOR_OPEN"])
         case = matrix.pathing("zombie", paths["DOOR_OPEN"], raw=True)
+        self.assertIn("execute if entity @e[type=villager,tag=target]", case["setup"])
         self.assertIn("setblock 8 65 5 test_door[half=lower,open=true] strict", case["setup"])
         self.assertIn("setblock 8 66 5 test_door[half=upper,open=true] strict", case["setup"])
         self.assertEqual(case["observe"]["terrain"], "execute if block 8 65 5 test_door[half=lower,open=true]")
@@ -222,7 +239,7 @@ class Comparison(unittest.TestCase):
         self.rows = [{"phase": "prelude", "kind": "rcon", "input": "list", "output": "ok"}]
         for step in self.case["steps"]:
             tick, field = step["note"]
-            output = f"The game time is {tick + 42} tick(s)" if field == "clock" else "ok"
+            output = f"The game time is {tick + 42} tick(s)" if field == "clock" else CONTROL_REPLIES.get(field, "ok")
             self.rows.append({"kind": "rcon", "phase": "steps", "input": step["rcon"], "output": output})
         for index, row in enumerate(self.rows):
             row["step"] = index
@@ -254,7 +271,7 @@ class Comparison(unittest.TestCase):
             field = step["note"][1]
             output = {"clock": "The game time is 42 tick(s)", "freeze": "The game is frozen",
                       "cat_variant": 'Cat has the following entity data: "minecraft:tabby"',
-                      "cat_sound_variant": 'Cat has the following entity data: "minecraft:royal"'}.get(field, "ok")
+                      "cat_sound_variant": 'Cat has the following entity data: "minecraft:royal"'}.get(field, CONTROL_REPLIES.get(field, "ok"))
             if field.endswith("_attributes"):
                 output = "Mob has the following entity data: " + attributes
             if field.endswith("_left_handed"):
@@ -400,9 +417,15 @@ class Comparison(unittest.TestCase):
 
     def test_trace_framing(self):
         path = self.folder / "sample.jsonl"
-        first = '{"type":"header"}\n{"type":"frame","hex":"00"}\n'
+        first = '{"type":"header"}\n{"type":"frame","seq":0,"len":1,"hex":"00"}\n'
         for end in ("", '{"type":"end","frames":2}', '{"type":"end","frames":1,"errors":["bad"]}'):
             path.write_text(first + end)
             self.assertFalse(results.complete_trace(path))
         path.write_text(first + '{"type":"end","frames":1,"errors":[]}\n')
         self.assertTrue(results.complete_trace(path))
+        valid = path.read_text()
+        for old, new in [('"seq":0', '"seq":1'), ('"seq":0', '"seq":false'),
+                         ('"len":1', '"len":2'), ('"00"', '"zz"'), ('"00"', '"0"'),
+                         ('"frames":1', '"frames":true'), (',"errors":[]', '')]:
+            path.write_text(valid.replace(old, new))
+            self.assertFalse(results.complete_trace(path))

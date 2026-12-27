@@ -1,0 +1,120 @@
+// Which X.509 public keys Java's KeyFactory accepts, as vanilla decodes them inside packets
+// (ByteBufCodecs.x590PublicKeyCodec): the login key with "XDH" and the chat session key with "RSA".
+// A key that Java refuses fails the packet. The rules come from probes of Java 25 (Temurin
+// 25.0.5.1) KeyFactory.generatePublic on the x570; java_keys_tests.blood repeats those probes:
+// - DER lengths may use the long form, also when the short form would do; no indefinite length.
+// - AlgorithmIdentifier: the OID, then at most one parameter of any type.
+// - RSA: BIT STRING unused-bits byte 0..7; exactly SEQUENCE { INTEGER n, INTEGER e }; both read
+//   as unsigned; n has 64..2048 significant bytes; 3 <= e < n; e has at most 64 bits when n has
+//   more than 384 significant bytes.
+// - XDH: X25519 (1.3.101.110, 32-byte key) or X448 (1.3.101.111, 56-byte key); unused bits 0.
+namespace crypto
+
+priv const OID_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+priv const OID_X25519: [u8; 3] = [0x2b, 0x65, 0x6e]
+priv const OID_X448: [u8; 3] = [0x2b, 0x65, 0x6f]
+
+/// One DER element: tag, where its content starts and how long it is.
+@derive(Copy)
+priv struct Tlv {
+    tag: u8,
+    start: u64,
+    len: u64,
+}
+
+priv fn Tlv.end(t: Tlv) -> u64 { t.start + t.len }
+
+priv fn read_tlv(d: [u8], at: u64, limit: u64) -> Option<Tlv> {
+    if at + 2 > limit { return .None }
+    let tag = d[at]
+    let first = d[at + 1]
+    let (len, start): (u64, u64) = if first < 0x80 {
+        (first.to_u64(), at + 2)
+    } else {
+        let n = (first & 0x7F).to_u64()
+        if n == 0 || n > 4 || at + 2 + n > limit { return .None }
+        let v: u64 = 0
+        for i in 0..n { v = (v << 8) | d[at + 2 + i].to_u64() }
+        (v, at + 2 + n)
+    }
+    if len > limit - start { return .None }
+    .Some(Tlv { tag, start, len })
+}
+
+priv fn same_bytes(d: [u8], at: u64, want: [u8]) -> bool {
+    if at + want.len() > d.len() { return false }
+    for i in 0..want.len() {
+        if d[at + i] != want[i] { return false }
+    }
+    true
+}
+
+/// The outer SEQUENCE, the OID content of the AlgorithmIdentifier and the BIT STRING, or .None.
+priv fn spki_parts(der: [u8]) -> Option<(Tlv, Tlv)> {
+    let .Some(outer) = read_tlv(der, 0, der.len()) else { return .None }
+    if outer.tag != 0x30 || outer.end() != der.len() { return .None }
+    let .Some(alg) = read_tlv(der, outer.start, outer.end()) else { return .None }
+    if alg.tag != 0x30 { return .None }
+    let .Some(oid) = read_tlv(der, alg.start, alg.end()) else { return .None }
+    if oid.tag != 0x06 { return .None }
+    if oid.end() != alg.end() {
+        let .Some(param) = read_tlv(der, oid.end(), alg.end()) else { return .None }
+        if param.end() != alg.end() { return .None }
+    }
+    let .Some(bits) = read_tlv(der, alg.end(), outer.end()) else { return .None }
+    if bits.tag != 0x03 || bits.end() != outer.end() || bits.len == 0 { return .None }
+    .Some((oid, bits))
+}
+
+/// Significant bytes of an unsigned big-endian integer: (first index, count).
+priv fn significant(d: [u8], t: Tlv) -> (u64, u64) {
+    let i = t.start
+    while i < t.end() && d[i] == 0 { i += 1 }
+    (i, t.end() - i)
+}
+
+/// Unsigned comparison of two significant byte ranges: a < b.
+priv fn less_than(d: [u8], a: (u64, u64), b: (u64, u64)) -> bool {
+    if a.1 != b.1 { return a.1 < b.1 }
+    for k in 0..a.1 {
+        if d[a.0 + k] != d[b.0 + k] { return d[a.0 + k] < d[b.0 + k] }
+    }
+    false
+}
+
+/// Bit length of a significant byte range.
+priv fn bit_len(d: [u8], a: (u64, u64)) -> u64 {
+    if a.1 == 0 { return 0 }
+    let top = d[a.0]
+    let b: u64 = 8
+    while b > 0 && (top >> (b - 1).to_u8()) & 1 == 0 { b -= 1 }
+    (a.1 - 1) * 8 + b
+}
+
+/// Whether Java's "RSA" KeyFactory accepts this SubjectPublicKeyInfo.
+pub fn java_accepts_rsa_spki(der: [u8]) -> bool {
+    let .Some((oid, bits)) = spki_parts(der) else { return false }
+    if oid.len != OID_RSA.len() || !same_bytes(der, oid.start, OID_RSA) { return false }
+    if der[bits.start] > 7 { return false }
+    let .Some(key) = read_tlv(der, bits.start + 1, bits.end()) else { return false }
+    if key.tag != 0x30 || key.end() != bits.end() { return false }
+    let .Some(n) = read_tlv(der, key.start, key.end()) else { return false }
+    if n.tag != 0x02 || n.len == 0 { return false }
+    let .Some(e) = read_tlv(der, n.end(), key.end()) else { return false }
+    if e.tag != 0x02 || e.len == 0 || e.end() != key.end() { return false }
+    let nn = significant(der, n)
+    let ee = significant(der, e)
+    if nn.1 < 64 || nn.1 > 2048 { return false }
+    if ee.1 == 0 || (ee.1 == 1 && der[ee.0] < 3) { return false }
+    if !less_than(der, ee, nn) { return false }
+    if nn.1 > 384 && bit_len(der, ee) > 64 { return false }
+    true
+}
+
+/// Whether Java's "XDH" KeyFactory accepts this SubjectPublicKeyInfo.
+pub fn java_accepts_xdh_spki(der: [u8]) -> bool {
+    let .Some((oid, bits)) = spki_parts(der) else { return false }
+    if oid.len != 3 { return false }
+    let key_len: u64 = if same_bytes(der, oid.start, OID_X25519) { 32 } else if same_bytes(der, oid.start, OID_X448) { 56 } else { return false }
+    der[bits.start] == 0 && bits.len == key_len + 1
+}

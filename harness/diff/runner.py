@@ -26,6 +26,11 @@ Step kinds (one key per step, plus optional "expect", "settle" and "note"):
   {"close": ["Alice", container id]}                 Container Close
   {"interact": ["Alice", "minecraft:villager"]}       interact with the nearest entity of that type
   {"attack": ["Alice", "minecraft:pig"]}              attack the nearest entity of that type
+  {"send": ["Alice", "entity_tag_query", [["varint", 7], ["varint", "$entity:minecraft:horse"]]]}
+                                                      any serverbound packet of the current state, field by
+                                                      field: varint bool byte ubyte short int long float double
+                                                      string position ([x, y, z]) uuid hex; "$self" is the
+                                                      player's entity id, "$entity:<type>" the nearest entity
   {"sign": ["Alice", x, y, z, ["line 1", ...]]}       Sign Update (front text)
   {"respawn": "Alice"}                                Client Command perform respawn
   {"client_command": ["Alice", 1]}                    Client Command (1 statistics, 2 game rule values)
@@ -58,7 +63,10 @@ DEFAULT_SETTLE = 0.3
 JOIN_SETTLE = 2.0
 # Ping Request values of the step barrier (one per step, the same on every server) and the wait for the Pong.
 BARRIER_PING = plan.BARRIER_PING
-BARRIER_TIMEOUT = 15.0
+# A default-world join sends hundreds of chunks through the recording proxy first (about 5 s per batch of 25
+# on the lab machine; run 20261227T150453Z default-join: no Pong within 15 s in all four vanilla lanes), and
+# the Pong comes after them on the same connection.
+BARRIER_TIMEOUT = 120.0
 BARRIER_GAME_TIME = re.compile(r"The game time is -?\d+ tick\(s\)")
 
 
@@ -123,6 +131,42 @@ def registry_id(registry: str, name: str) -> int:
         with open(os.environ.get("COAGULATE_REGISTRIES_JSON", "/reports/registries.json")) as handle:
             _REGISTRIES = json.load(handle)
     return _REGISTRIES[registry]["entries"][name]["protocol_id"]
+
+
+_PACKETS: dict | None = None
+
+
+def serverbound_id(state: str, name: str) -> int:
+    """Packet id of a serverbound packet from vanilla's packets report (the reports folder of the lab)."""
+    global _PACKETS
+    if _PACKETS is None:
+        folder = os.path.dirname(os.environ.get("COAGULATE_REGISTRIES_JSON", "/reports/registries.json"))
+        with open(os.path.join(folder, "packets.json")) as handle:
+            _PACKETS = json.load(handle)
+    return _PACKETS[state]["serverbound"][f"minecraft:{name}"]["protocol_id"]
+
+
+def encode_field(kind: str, value) -> bytes:
+    """One field of a 'send' step (see the module docstring)."""
+    import struct
+    from harness.joinkit.bot import pack_position
+    from harness.joinkit.wire import encode_string, encode_varint
+    simple = {"bool": ">?", "byte": ">b", "ubyte": ">B", "short": ">h", "int": ">i", "long": ">q", "float": ">f",
+              "double": ">d"}
+    if kind in simple:
+        return struct.pack(simple[kind], value)
+    if kind == "varint":
+        return encode_varint(value)
+    if kind == "string":
+        return encode_string(value)
+    if kind == "position":
+        return pack_position(*value)
+    if kind == "uuid":
+        import uuid
+        return uuid.UUID(value).bytes
+    if kind == "hex":
+        return bytes.fromhex(value)
+    raise ValueError(f"unknown field type {kind}")
 
 
 def item_id(name: str) -> int:
@@ -280,6 +324,21 @@ class Runner:
         if kind == "close":
             self.bot(value[0]).close_container(value[1])
             return "closed"
+        if kind == "send":
+            name, packet, fields = value
+            bot = self.bot(name)
+            payload = b""
+            for field_kind, field_value in fields:
+                if field_value == "$self":
+                    field_value = bot.world.login["entity_id"]
+                elif isinstance(field_value, str) and field_value.startswith("$entity:"):
+                    entity_type = field_value[len("$entity:"):]
+                    field_value = bot.nearest_entity(registry_id("minecraft:entity_type", entity_type))
+                    if field_value is None:
+                        raise ValueError(f"no {entity_type} seen")
+                payload += encode_field(field_kind, field_value)
+            bot.send_raw(serverbound_id(bot.state, packet), packet, payload)
+            return "sent"
         if kind in ("interact", "attack"):
             bot = self.bot(value[0])
             target = bot.nearest_entity(registry_id("minecraft:entity_type", value[1]))

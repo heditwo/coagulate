@@ -32,8 +32,13 @@ priv fn feature_dimension(dim: str) -> (str, str) {
     if dim == "end" { return ("normal", "minecraft:the_end") }
     if dim == "amplified" { return ("amplified", "minecraft:overworld") }
     if dim == "large_biomes" { return ("large_biomes", "minecraft:overworld") }
+    if dim == "flat" || dim == "flat_features" { return ("flat", "minecraft:overworld") }
     ("normal", "minecraft:overworld")
 }
+
+/// The "flat_features" dimension of the oracle (ChunkOracle.FLAT_FEATURES): a flat world with
+/// features and lakes.
+pub const FLAT_FEATURES_STEM: str = "{\"type\":\"minecraft:overworld\",\"generator\":{\"type\":\"minecraft:flat\",\"settings\":{\"layers\":[{\"block\":\"minecraft:bedrock\",\"height\":1},{\"block\":\"minecraft:stone\",\"height\":3},{\"block\":\"minecraft:dirt\",\"height\":2},{\"block\":\"minecraft:grass_block\",\"height\":1}],\"biome\":\"minecraft:plains\",\"features\":true,\"lakes\":true,\"structure_overrides\":[\"minecraft:villages\"]}}}"
 
 /// One dimension's generator and feature data, as the oracle has them.
 priv struct FeatureSetup {
@@ -43,8 +48,11 @@ priv struct FeatureSetup {
 
 priv fn feature_setup(pack: DataPack, dim: str, seed: i64) -> FeatureSetup fails { DataError } {
     let (preset, dimension) = feature_dimension(dim)
-    let wg = WorldGen.new(pack.clone(), preset, dimension, seed)?
-    let data = FeatureData.new(pack.clone(), wg.source.possible_biomes(), seed)?
+    let wg = if dim == "flat_features" {
+        let stem = try { std.json.Value.parse(FLAT_FEATURES_STEM)? } catch { std.json.Bad { .. } => fail DataError { fault: .BadJson, detail: "flat_features stem" } }
+        WorldGen.from_stem(pack.clone(), dimension, stem, seed)?
+    } else { WorldGen.new(pack.clone(), preset, dimension, seed)? }
+    let data = FeatureData.for_world(pack.clone(), wg, seed)?
     FeatureSetup { wg, data }
 }
 
@@ -346,8 +354,35 @@ priv fn finalize_spawn_keys() -> Vec<str> { ["LeftHanded", "attributes", "varian
 
 /// Every key that placement wrote must have the vanilla value. With `loaded`, keys that vanilla
 /// does not save are skipped: loading an entity drops the keys it does not know (old template data).
-priv fn nbt_subset_difference(got: nbt.Compound, want: nbt.Compound, what: str, loaded: bool) -> Option<str> {
+/// Attribute lists as multisets: vanilla saves them in AttributeMap order, which changes between
+/// two vanilla runs of the same world (testsuite lab capture, board #183).
+priv fn attributes_equal(got: nbt.Tag, want: nbt.Tag) -> bool {
+    let .List { items: gi, .. } = got else { return false }
+    let .List { items: wi, .. } = want else { return false }
+    if gi.len() != wi.len() { return false }
+    let used: Vec<bool> = wi.map({ _ => false })
+    for g in gi {
+        let found: Option<u64> = for j in 0..wi.len() {
+            if !used[j] && g.equivalent(wi[j]) { break .Some(j) }
+        } else { .None }
+        let .Some(j) = found else { return false }
+        used[j] = true
+    }
+    true
+}
+
+/// With `finalize_spawn`, the keys of finalize_spawn_keys are compared too, in both directions.
+priv fn nbt_subset_difference(got: nbt.Compound, want: nbt.Compound, what: str, loaded: bool, finalize_spawn: bool) -> Option<str> {
+    if finalize_spawn {
+        for k in finalize_spawn_keys() {
+            let .Some(w) = want.get(k) else { continue }
+            let .Some(g) = got.get(k) else { return .Some("$what: no $k (finalizeSpawn), vanilla has ${nbt.to_snbt(w.to_owned())}") }
+            let same = if k == "attributes" { attributes_equal(g.to_owned(), w.to_owned()) } else { g.equivalent(w.to_owned()) }
+            if !same { return .Some("$what: $k (finalizeSpawn) got ${nbt.to_snbt(g.to_owned())} expected ${nbt.to_snbt(w.to_owned())}") }
+        }
+    }
     for e in got.entries() {
+        // With finalize_spawn these keys were compared above.
         if loaded && finalize_spawn_keys().contains(e.key) { continue }
         let .Some(w) = want.get(e.key) else {
             if loaded { continue }
@@ -367,7 +402,7 @@ priv fn nbt_subset_difference(got: nbt.Compound, want: nbt.Compound, what: str, 
 /// vanilla saves (vanilla saves the entity after loading and `finalizeSpawn`, with random UUIDs and
 /// attributes that placement does not set, and without the template keys it does not know). Block entities: every key that we write, and LootTable, LootTableSeed and SpawnData must
 /// be there when vanilla has them.
-priv fn compare_nbt_record(c: ProtoChunk, f: Vec<str>, line: str) -> Option<str> {
+priv fn compare_nbt_record(c: ProtoChunk, f: Vec<str>, line: str, finalize_spawn: bool) -> Option<str> {
     if f[0] == "entities" {
         let n = int_field(f, 3).to_u64()
         if c.entities.len() != n {
@@ -389,7 +424,7 @@ priv fn compare_nbt_record(c: ProtoChunk, f: Vec<str>, line: str) -> Option<str>
             let .Some(w) = want.get(k) else { return .Some("vanilla entity $i has no $k") }
             if !g.equivalent(w.to_owned()) { return .Some("entity $i $k got ${nbt.to_snbt(g.to_owned())} expected ${nbt.to_snbt(w.to_owned())}") }
         }
-        return nbt_subset_difference(got.to_owned(), want, "entity $i", true)
+        return nbt_subset_difference(got.to_owned(), want, "entity $i", true, finalize_spawn)
     }
     let p = f[3].split(",")
     let key = pack_block_pos((std.num.parse_i64(p[0]) ?? 0).to_i32(), (std.num.parse_i64(p[1]) ?? 0).to_i32(), (std.num.parse_i64(p[2]) ?? 0).to_i32())
@@ -405,18 +440,24 @@ priv fn compare_nbt_record(c: ProtoChunk, f: Vec<str>, line: str) -> Option<str>
     for k in ["LootTable", "LootTableSeed", "SpawnData"] {
         if want.get(k).is_some() && got.get(k).is_none() { return .Some("block entity ${f[3]} has no $k: expected ${nbt.compound_to_snbt(want)}") }
     }
-    nbt_subset_difference(got, want, "block entity ${f[3]}", false)
+    nbt_subset_difference(got, want, "block entity ${f[3]}", false, false)
 }
 
 /// Only the targets with `index % parts == part` run, so that a large vector file can be split
 /// into tests that each stay inside the test time limit.
 priv fn check_feature_file(name: str, decorate: bool, part: u64, parts: u64) -> Option<(u64, u64)> needs { std.sys.Env, std.sys.Fs } {
     let .Some(text) = vector_text(name) else { return .None }
-    check_feature_text(name, text, decorate, part, parts)
+    check_feature_text(name, text, decorate, part, parts, false)
+}
+
+/// `check_feature_file` that also compares the entity keys that finalizeSpawn sets.
+priv fn check_feature_file_with_finalize_spawn(name: str, part: u64, parts: u64) -> Option<(u64, u64)> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = vector_text(name) else { return .None }
+    check_feature_text(name, text, true, part, parts, true)
 }
 
 /// `check_feature_file` on the text of a capture.
-priv fn check_feature_text(name: str, text: str, decorate: bool, part: u64, parts: u64) -> Option<(u64, u64)> {
+priv fn check_feature_text(name: str, text: str, decorate: bool, part: u64, parts: u64, finalize_spawn: bool) -> Option<(u64, u64)> {
     let pack = DataPack.vanilla()
     let lines = text.lines()
     let meta = meta_fields(name, lines, 4)
@@ -485,7 +526,7 @@ priv fn check_feature_text(name: str, text: str, decorate: bool, part: u64, part
             let _ = dbg("$name target $tx $tz: record for chunk ${f[1]} ${f[2]} outside the region")
             continue
         }
-        let difference = if f[0] == "benbt" || f[0] == "entity" || f[0] == "entities" { compare_nbt_record(r.chunks[i], f, line) } else { compare_record(r.chunks[i], f) }
+        let difference = if f[0] == "benbt" || f[0] == "entity" || f[0] == "entities" { compare_nbt_record(r.chunks[i], f, line, finalize_spawn) } else { compare_record(r.chunks[i], f) }
         if difference is .Some(d) {
             target_bad = true
             let _ = dbg("$name target $tx $tz chunk ${f[1]} ${f[2]}: $d")

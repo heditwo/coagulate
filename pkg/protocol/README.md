@@ -86,3 +86,7 @@ while true {
 blood test pkg/protocol
 blood test pkg/protocol -k fuzz --fuzz 120s
 ```
+
+## Strings
+
+`Reader.string` decodes malformed UTF-8 to U+FFFD as vanilla does, with `core.java_utf8`. See `pkg/core/README.md` for how that decoder was made and how it is verified.

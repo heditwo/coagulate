@@ -1,0 +1,27 @@
+import unittest
+
+from harness.suite.coverage.publish import area_counts
+
+
+class AreaCounts(unittest.TestCase):
+    def test_packages_count_once(self):
+        values = {"line": {"covered": 3, "missed": 5}, "branch": {"covered": 1, "missed": 9}}
+        packages = {f"net.minecraft.{name}": values for name in (
+            "world.level.block", "world.level.block.piston", "world.level.redstone",
+            "world.level.portal", "network.chat", "network", "networking")}
+        totals = {"line": {"covered": 21, "missed": 35}, "branch": {"covered": 7, "missed": 63}}
+        result = area_counts(packages, totals)
+        self.assertEqual(set(result), {"blocks", "redstone", "codegen", "online", "protocol", "review"})
+        self.assertEqual(result["redstone"]["line"], {"covered": 6, "missed": 10})
+        self.assertEqual(result["blocks"]["line"]["covered"], 3)
+        for metric, counts in values.items():
+            for key, value in counts.items():
+                self.assertEqual(sum(area[metric][key] for area in result.values()), len(packages) * value)
+        totals["line"]["covered"] += 1
+        with self.assertRaisesRegex(ValueError, "line.covered"):
+            area_counts(packages, totals)
+
+    def test_invalid_counts(self):
+        for value in (True, -1, 0.5):
+            with self.assertRaises(ValueError):
+                area_counts({"net.minecraft.server": {"method": {"covered": value, "missed": 1}}}, {})

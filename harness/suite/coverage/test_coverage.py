@@ -9,7 +9,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from harness.suite.coverage import changes, prepare, recording, report
-from harness.suite.lab import check_recordings
+from harness.suite.lab import check_coverage, check_recordings
 
 
 class CoverageTests(unittest.TestCase):
@@ -91,8 +91,8 @@ class CoverageTests(unittest.TestCase):
         valid = header + cls + b"\x03\x04"
         a, b = self.root / "one.exec", self.root / "two.exec"
         a.write_bytes(valid)
-        self.assertEqual(recording.session(a), b"a")
-        b.write_bytes(valid)
+        self.assertEqual(recording.session(a), (b"a", 1, 2))
+        b.write_bytes(valid.replace(header, header[:-1] + b"\x03"))
         with self.assertRaisesRegex(ValueError, "Duplicate"):
             recording.check_sessions([a, b])
         b.write_bytes(header.replace(b"a", b"b") + cls + b"\x81\x01" + bytes(16) + b"\x01")
@@ -108,6 +108,42 @@ class CoverageTests(unittest.TestCase):
             with self.subTest(size=size), self.assertRaises(ValueError):
                 recording.session(b)
 
+    def test_report_must_cover_the_recorded_sessions(self):
+        cases = self.root / "cases"
+        cases.mkdir()
+        (cases / "one.json").touch()
+        directory = self.root / "record"
+        directory.mkdir()
+        header = bytes.fromhex("01c0c0100710 0001 61 0000000000000001 0000000000000002")
+        cls = bytes.fromhex("11 123456789abcdef0 000f") + b"net/minecraft/A"
+        (directory / "one.exec").write_bytes(header + cls + b"\x03\x04")
+        xml = directory / "coverage.xml"
+        session = '<sessioninfo id="a" start="1" dump="2"/>'
+        method = '<counter type="METHOD" covered="1" missed="0"/><counter type="INSTRUCTION" covered="1" missed="0"/>'
+        totals = method + '<counter type="CLASS" covered="1" missed="0"/>'
+        document = (f'<report>{session}<package name="net/minecraft"><class name="net/minecraft/A">'
+                    f'<method name="run" desc="()V">{method}</method>{totals}</class>'
+                    f'{totals}</package>{totals}</report>')
+        xml.write_text(document)
+        report.summarize(directory, {b"a": (1, 2)})
+        report.publish(directory)
+        check_coverage(directory)
+        for replacement in ("", session * 2, session.replace('"a"', '"b"'),
+                            session.replace('"1"', '"0"'), session.replace('"2"', '"3"')):
+            xml.write_text(document.replace(session, replacement))
+            with self.assertRaisesRegex(ValueError, "sessions"):
+                check_coverage(directory)
+        xml.write_text(document + "trailing")
+        with self.assertRaisesRegex(ValueError, "Invalid JaCoCo"):
+            check_coverage(directory)
+        xml.write_text(document.replace("</package>" + totals, "</package>" + totals.replace('covered="1"', 'covered="2"')))
+        with self.assertRaisesRegex(ValueError, "server total"):
+            check_coverage(directory)
+        xml.write_text(document)
+        (directory / "summary.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "summary"):
+            check_coverage(directory)
+
     def test_totals_without_classes(self):
         (self.root / "coverage.xml").write_text('<report><counter type="CLASS" covered="1" missed="0"/></report>')
         with self.assertRaisesRegex(ValueError, "No net.minecraft"):
@@ -117,17 +153,29 @@ class CoverageTests(unittest.TestCase):
         xml = self.root / "coverage.xml"
         xml.write_text("""<report><package name="net/minecraft"><class name="net/minecraft/A">
           <method name="run" desc="()V" line="5">
+            <counter type="METHOD" covered="1" missed="0"/>
             <counter type="INSTRUCTION" covered="2" missed="1"/>
             <counter type="LINE" covered="1" missed="0"/>
           </method>
           <method name="run" desc="(I)V">
+            <counter type="METHOD" covered="0" missed="1"/>
             <counter type="INSTRUCTION" covered="0" missed="4"/>
             <counter type="LINE" covered="0" missed="1"/>
           </method>
           <method name="done" desc="()V">
+            <counter type="METHOD" covered="1" missed="0"/>
             <counter type="INSTRUCTION" covered="2" missed="0"/>
-          </method></class>
+          </method>
+          <counter type="CLASS" covered="1" missed="0"/>
+          <counter type="METHOD" covered="2" missed="1"/>
+          <counter type="INSTRUCTION" covered="4" missed="5"/></class>
+          <counter type="METHOD" covered="2" missed="1"/>
+          <counter type="INSTRUCTION" covered="4" missed="5"/>
+          <counter type="CLASS" covered="1" missed="0"/>
           <counter type="LINE" covered="2" missed="1"/></package>
+          <counter type="METHOD" covered="2" missed="1"/>
+          <counter type="INSTRUCTION" covered="4" missed="5"/>
+          <counter type="LINE" covered="2" missed="1"/>
           <counter type="CLASS" covered="1" missed="0"/></report>""")
         report.summarize(self.root)
         summary = json.loads((self.root / "summary.json").read_text())
@@ -137,11 +185,34 @@ class CoverageTests(unittest.TestCase):
         html = (self.root / "index.html").read_text()
         self.assertIn("net.minecraft.A.run(I)V", html)
         self.assertNotIn("net.minecraft.A.run()V", html)
+        _, gaps = report.report_data(self.root)
+        report.check_gaps(self.root, gaps)
+        path = self.root / "gaps.csv"
+        lines = path.read_text().splitlines(keepends=True)
+        for altered in (lines[:-1], lines + lines[-1:], [lines[0], *reversed(lines[1:])],
+                        [lines[0], lines[1].replace("run", "other"), *lines[2:]]):
+            path.write_text("".join(altered))
+            with self.assertRaisesRegex(ValueError, "coverage gaps|Coverage gaps"):
+                report.check_gaps(self.root, gaps)
         self.assertIn("<th>A</th>", html)
         with (self.root / "gaps.csv").open() as stream:
             rows = list(csv.DictReader(stream))
         self.assertEqual([row["descriptor"] for row in rows], ["(I)V", "()V"])
         self.assertEqual(rows[1]["first_line"], "5")
+        original = xml.read_text()
+        counter = '<counter type="INSTRUCTION" covered="4" missed="5"/>'
+        for altered in (original.replace(counter, counter * 2, 1),
+                        original.replace('type="METHOD" covered="1"', 'type="METHOD" covered="0"'),
+                        original.replace('type="CLASS" covered="1"', 'type="CLASS" covered="2"'),
+                        original.replace(counter, "", 1),
+                        original.replace('missed="1"', 'missed="-1"', 1),
+                        original.replace('desc="(I)V"', 'desc="()V"'),
+                        original.replace("net/minecraft/A", "net/other/A"),
+                        original.replace("</class>", '</class><class name="net/minecraft/A"/>'),
+                        original.replace("</package>", '</package><package name="net/minecraft"/>')):
+            xml.write_text(altered)
+            with self.assertRaisesRegex(ValueError, "JaCoCo"):
+                report.report_data(self.root)
         xml.write_text("<report/>")
         with self.assertRaisesRegex(ValueError, "No net.minecraft"):
             report.summarize(self.root)

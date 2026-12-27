@@ -1,5 +1,6 @@
 from argparse import Namespace
 import json
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,11 +9,16 @@ from unittest.mock import patch
 from harness.diff import plan
 from harness.joinkit.wire import Tag
 from harness.suite import __main__ as suite
-from harness.suite.lab import agent_sites
+from harness.suite.lab import REQUIRED_SEED_SITES, agent_sites
 from harness.suite.results import EXECUTION_ERROR, verify
 from harness.suite.saved import reload_plan
-from harness.suite.scenario import compile_case
+from harness.suite.scenario import CONTROL_REPLIES, compile_case
 from harness.suite.test_saved import saved_tag
+
+
+def block_reply(block):
+    payload = re.sub(r'("Slot": \d+)', r'\1b', json.dumps(block))
+    return "-1, 64, 5 has the following block data: " + payload
 
 
 class RestartControls(unittest.TestCase):
@@ -40,12 +46,18 @@ class RestartControls(unittest.TestCase):
         rows = plan.expected(scenario)
         for step, row in zip(scenario["steps"], rows, strict=True):
             row["output"] = "ok"
+            if row["kind"] == "save":
+                row["output"] = "Saving the game (this may take a moment!)Saved the game"
             if row["input"] == "tick freeze":
                 row["output"] = "The game is frozen"
+            if row["kind"] == "rcon" and row["input"].startswith("item replace block"):
+                row["output"] = "Replaced 1 slot(s) at -1, 64, 5 with [Apple]"
             if row["input"] == "forceload add -16 -16 15 15":
                 row["output"] = "No chunks were marked for force loading"
+            if "note" in step and step["note"][1] in CONTROL_REPLIES:
+                row["output"] = CONTROL_REPLIES[step["note"][1]]
             if row["kind"] == "rcon" and row["input"].startswith("data get"):
-                row["output"] = "-1, 64, 5 has the following block data: " + json.dumps(self.block)
+                row["output"] = block_reply(self.block)
             if row["input"] == "time query gametime":
                 row["output"] = f"The game time is {step['note'][0]} tick(s)"
         return {"scenario": scenario["name"], "steps": rows, "server": "java-ref"}
@@ -65,6 +77,50 @@ class RestartControls(unittest.TestCase):
         path.write_text(json.dumps(result))
         failed = self.check(diff)
         self.assertEqual((failed["field"], failed["observations_compared"]), ("arena.coagulate.command_error", 0))
+
+    def test_identical_initial_stack_loss(self):
+        command = "item replace block -1 64 5 container.0 with apple 1"
+        self.scenario["steps"].insert(2, {"rcon": command, "note": [0, "setup"]})
+        for lane in ("java-ref", "coagulate"):
+            (self.folder / lane / "result.json").write_text(json.dumps(self.result(self.scenario)))
+        self.assertEqual(self.check()["status"], "pass")
+        self.block["Items"] = []
+        for lane in ("java-ref", "coagulate"):
+            root = self.folder / lane
+            (root / "result.json").write_text(json.dumps(self.result(self.scenario)))
+            (root / "reload/result.json").write_text(json.dumps(self.result(self.probe)))
+        result = self.check()
+        self.assertEqual(result["field"], "sink.java-ref.initial_stack")
+        self.assertEqual(result["observations_compared"], 0)
+
+    def test_prefilled_stack_lost_in_both_lanes_and_saves(self):
+        command = 'setblock -1 64 5 chest{Items:[{Slot:0b,id:"minecraft:apple",count:1}]}'
+        self.scenario["steps"].insert(2, {"rcon": command, "note": [0, "setup"]})
+        for contents in (self.block["Items"], []):
+            self.block["Items"] = contents
+            for lane in ("java-ref", "coagulate"):
+                root = self.folder / lane
+                (root / "result.json").write_text(json.dumps(self.result(self.scenario)))
+                (root / "reload/result.json").write_text(json.dumps(self.result(self.probe)))
+            result = self.check()
+            if contents:
+                self.assertEqual(result["status"], "pass")
+            else:
+                self.assertEqual(result["field"], "sink.java-ref.initial_stack")
+                self.assertEqual(result["observations_compared"], 0)
+
+    def test_failed_flush_does_not_accept_an_old_world(self):
+        for lane in ("java-ref", "coagulate"):
+            path = self.folder / lane / "result.json"
+            result = json.loads(path.read_text())
+            result["steps"][-1]["output"] = "Saving failed"
+            path.write_text(json.dumps(result))
+        self.assertEqual(self.check()["field"], "finish.save.java-ref.save_failed")
+
+    def test_missing_world_report_points_to_save(self):
+        diff = {"kind": "run", "key": "java-ref/world", "field": ""}
+        with patch("harness.suite.results.world_problem", return_value="missing_world"):
+            self.assertEqual(self.check(diff)["field"], "finish.save.java-ref.missing_world")
 
     def test_restart_does_not_inflate_counts(self):
         self.assertEqual(self.check(), dict(status="pass", observations_planned=2,
@@ -90,7 +146,7 @@ class RestartControls(unittest.TestCase):
                 row = next(r for r in result["steps"] if r["input"] == "data get block -1 64 5")
                 earlier = self.block | {"lit_time_remaining": 8, "Items": [
                     self.block["Items"][1] | {"count": count}, self.block["Items"][0]]}
-                row["output"] = "-1, 64, 5 has the following block data: " + json.dumps(earlier)
+                row["output"] = block_reply(earlier)
                 root = self.folder / lane
                 (root / "result.json").write_text(json.dumps(result))
                 (root / "reload/result.json").write_text(json.dumps(self.result(self.probe)))
@@ -153,7 +209,7 @@ class RestartControls(unittest.TestCase):
         evidence = self.folder / "evidence"
         evidence.mkdir()
         for count in range(1, 6):
-            (evidence / f"sites-{count}.txt").write_text("test/RandomSupport\n")
+            (evidence / f"sites-{count}.txt").write_text("\n".join(sorted(REQUIRED_SEED_SITES)))
             for self_test, expected in ((False, 2), (True, 4)):
                 with self.subTest(count=count, self_test=self_test):
                     if count == expected:
@@ -182,6 +238,32 @@ class RestartControls(unittest.TestCase):
                     result = self.check()
                     self.assertEqual((result["status"], result["observations_compared"]), ("fail", 0))
                     self.assertIn(self.probe["steps"][index]["rcon"], result["detail"])
+
+    def test_release_requires_restore_and_unchanged_timers(self):
+        self.scenario = compile_case("test", "chest", {
+            "ticks": 1, "prelude": [], "observe": {"sink": "data get block -1 64 5"},
+            "saved_containers": ["sink"], "finish": ["forceload remove -16 -16 15 15", {"save": True}]
+        }) | {"restart": True}
+        self.block["lit_time_remaining"] = 1578
+        live = self.result(self.scenario)
+        reload = self.result(reload_plan(self.scenario))
+
+        def compare():
+            for lane in ("java-ref", "coagulate"):
+                (self.folder / lane / "result.json").write_text(json.dumps(live))
+                (self.folder / lane / "reload/result.json").write_text(json.dumps(reload))
+            return self.check()
+
+        self.assertEqual(compare()["status"], "fail")
+        reload["steps"][1]["output"] = (
+            "Marked 4 chunks in minecraft:overworld from [-1, -1] to [0, 0] to be force loaded")
+        self.assertIn("arena_release", compare()["field"])
+        live["steps"][-2]["output"] = (
+            "Unmarked 4 chunks in minecraft:overworld from [-1, -1] to [0, 0] for force loading")
+        self.assertEqual(compare()["status"], "pass")
+        row = reload["steps"][-1]
+        row["output"] = row["output"].replace("1578", "1493")
+        self.assertIn("reload.block_data.sink", compare()["field"])
 
     def test_reload_setup_replies(self):
         for reply, status in (("No chunks were marked for force loading", "pass"),

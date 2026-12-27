@@ -7,6 +7,7 @@ import re
 
 from .scenario import CACHE, HARNESS
 from .entity_inputs import scenarios as entity_scenarios
+from .trees import tree_cases
 
 EXTRACT_SOURCE = "016b1a3d5fbf8a02"
 EXTRACT_ROOT = CACHE / "extract/26.4.1/by-source"
@@ -50,39 +51,55 @@ def actor(kind, action):
 
 def interaction(kind, medium, action):
     setup = ["difficulty normal", "fill 1 64 1 14 64 14 stone"]
+    contact = f"5 65 5 {medium}"
     after = []
     if medium in ("oak_boat", "minecart"):
         setup.append(f'summon {medium} 5.5 65 5.5 {{Tags:["vehicle"],UUID:[I;5,6,7,8]}}')
+        setup.append(f"execute if entity @e[type={medium},tag=vehicle]")
+        contact = None
         after.append(f"ride {TARGET} mount @e[tag=vehicle,limit=1]")
     elif medium.startswith("effect-"):
+        contact = None
         after.append(f"effect give {TARGET} {medium[7:]} 10 1")
     elif medium == "bubble_column":
+        contact = "5 65 5 bubble_column[drag=false]"
         setup += ["setblock 5 64 5 soul_sand", "fill 5 65 5 5 68 5 bubble_column[drag=false]"]
     elif medium == "ladder":
+        contact = "5 65 5 ladder[facing=south]"
         setup += ["fill 5 65 4 5 68 4 stone", "fill 5 65 5 5 68 5 ladder[facing=south]"]
     elif medium == "piston":
+        contact = "4 65 5 piston[facing=east,extended=false]"
         setup.append("setblock 4 65 5 piston[facing=east]")
     elif medium == "water_stream":
+        contact = "5 65 5 water[level=0]"
         setup += ["fill 4 65 4 14 65 6 stone", "fill 5 65 5 14 65 5 air", "setblock 5 65 5 water"]
     elif medium in ("ice", "soul_sand", "honey_block", "slime_block"):
+        contact = f"5 64 5 {medium}"
         setup.append(f"fill 1 64 1 14 64 14 {medium}")
     else:
         setup.append(f"fill 4 65 4 8 66 6 {medium}")
+    if contact:
+        setup.append(f"execute if block {contact}")
     setup += [actor(kind, action), *after]
     at = {"1": ["setblock 3 65 5 redstone_block"]} if medium == "piston" else {}
     return {"setup": setup, "at": at, "ticks": 16 if medium == "water_stream" else 6,
             "observe": {"entity": f"data get entity {TARGET}"}}
 
 
-def neighbour(block, pos):
-    return {"setup": [*PLAYER, "setblock 5 63 5 stone", f"setblock 5 64 5 {block}"],
+def target_setup(block, *, strict=False):
+    placement = f"setblock 5 64 5 {block}" + (" strict" if strict else "")
+    return [*PLAYER, "setblock 5 63 5 stone", placement, f"execute if block 5 64 5 {block}"]
+
+
+def neighbour(block, pos, *, strict=False):
+    return {"setup": target_setup(block, strict=strict),
             "at": {"1": [f"setblock {pos} redstone_block"], "4": [f"setblock {pos} air"]},
             "ticks": 7, "observe": STATE}
 
 
 def use(item, target):
-    return {"setup": [*PLAYER, "setblock 5 63 5 stone", f"setblock 5 64 5 {target}",
-                      {"hold": ["Probe", f"minecraft:{item}", 0]}],
+    hand = {"slot": ["Probe", 0]} if item == "air" else {"hold": ["Probe", f"minecraft:{item}", 0]}
+    return {"setup": [*target_setup(target), hand, {"check_hand": True}],
             "at": {"1": [{"use_on": ["Probe", 5, 64, 5]}]}, "ticks": 2,
             "observe": {**STATE, "above": {"client_block": ["Probe", 5, 65, 5]},
                         "inventory": "data get entity Probe Inventory"}}
@@ -92,14 +109,19 @@ def pathing(mob, block, *, raw=False):
     terrain = [f"fill 8 65 3 8 66 8 {block}"]
     observe = {"mob": f"data get entity {TARGET}"}
     if raw:
-        terrain = [f"setblock 8 65 {z} {block} strict" for z in range(3, 9)]
+        strip = [f"8 65 {z} {block}" for z in range(3, 9)]
         if "_door[" in block:
             upper = block.replace("half=lower", "half=upper")
-            terrain.extend(f"setblock 8 66 {z} {upper} strict" for z in range(3, 9))
+            strip.extend(f"8 66 {z} {upper}" for z in range(3, 9))
         observe["terrain"] = f"execute if block 8 65 5 {block}"
+        terrain = [f"setblock {target} strict" for target in strip]
+        terrain.extend(f"execute if block {target}" for target in strip)
+    else:
+        terrain.append(f"execute if block 8 65 5 {block}")
     return {"setup": ["difficulty normal", "fill 1 64 1 14 64 14 stone",
                       "fill 1 69 1 14 69 14 stone", *terrain,
-                      "summon villager 12 65 5 {NoAI:1b,UUID:[I;5,6,7,8]}", actor(mob, "idle")],
+                      'summon villager 12 65 5 {NoAI:1b,Tags:["target"],UUID:[I;5,6,7,8]}',
+                      "execute if entity @e[type=villager,tag=target]", actor(mob, "idle")],
             "ticks": 60, "observe": observe}
 
 
@@ -180,6 +202,8 @@ def block_examples():
 
 
 def generated(tier, area=None):
+    if tier != "fast" and area in (None, "worldgen"):
+        yield from tree_cases(tier)
     if area not in (None, "entities", "blocks", "gameplay"):
         return
     if tier == "fast":
@@ -217,7 +241,7 @@ def generated(tier, area=None):
     if area in (None, "blocks"):
         if tier == "exhaustive":
             for shape, (state, pos) in examples.items():
-                yield "blocks", f"shape-update-{shape}", neighbour(state, pos)
+                yield "blocks", f"shape-update-{shape}", neighbour(state, pos, strict=True)
         for block, pos in itertools.product(blocks, FACES[-1:] if tier == "nightly" else FACES):
             yield "blocks", f"update-{block}-{pos.replace(' ', '-')}", neighbour(block, pos)
     if area in (None, "gameplay"):

@@ -1,0 +1,182 @@
+// The client command packet (ServerGamePacketListenerImpl.handleClientCommand) and the respawn of
+// PlayerList.respawn: gameplay finds the respawn position and restores the player, and this file
+// sends the packets in vanilla's order.
+namespace coagulate.game
+
+/// ServerboundClientCommandPacket.Action.PERFORM_RESPAWN and REQUEST_STATS.
+priv const CLIENT_COMMAND_PERFORM_RESPAWN: i32 = 0
+priv const CLIENT_COMMAND_REQUEST_STATS: i32 = 1
+
+/// ClientboundGameEventPacket.NO_RESPAWN_BLOCK_AVAILABLE.
+priv const GAME_EVENT_NO_RESPAWN_BLOCK: u8 = 0
+
+/// ServerGamePacketListenerImpl.handleClientCommand. Coagulate gap: the server has no End, so no
+/// player has won the game (wonGame) and a respawn never keeps all player data;
+/// REQUEST_GAMERULE_VALUES is not answered.
+pub fn World.gameplay_client_command(mut w: World, i: u64, body: [u8], mut out: Vec<Outgoing>) needs { blocks.Host } {
+    let r = protocol.Reader.new(body)
+    let .Some(c) = (try protocol.ClientCommand.decode(mut r)).ok() else { return }
+    match c.action {
+        .PerformRespawn => w.gameplay_respawn(i, false, mut out),
+        .RequestStats => {
+            w.gameplay.request_stats(gp_id(w, i))
+            w.gameplay_flush(mut out)
+            w.gameplay_end_failed(mut out)
+        },
+        .RequestGameRuleValues => {},
+    }
+}
+
+/// The game rules that gameplay reads (GameRules in the level).
+pub fn World.gameplay_sync_rules(mut w: World) {
+    let r = w.core.rules
+    w.gameplay.rules.keep_inventory = r.flag("keep_inventory")
+    w.gameplay.rules.show_death_messages = r.flag("show_death_messages")
+    w.gameplay.rules.natural_regeneration = r.flag("natural_health_regeneration")
+    w.gameplay.rules.show_advancement_messages = r.flag("show_advancement_messages")
+    w.gameplay.rules.drowning_damage = r.flag("drowning_damage")
+    w.gameplay.rules.fall_damage = r.flag("fall_damage")
+    w.gameplay.rules.fire_damage = r.flag("fire_damage")
+    w.gameplay.rules.freeze_damage = r.flag("freeze_damage")
+    w.gameplay.rules.hardcore = w.core.settings.hardcore
+}
+
+/// ServerPlayer.createCommonSpawnInfo with the values of the join's Login packet. Coagulate gap:
+/// the server does not keep the previous game mode, so it is always none (-1).
+priv fn World.respawn_spawn_info(w: World, i: u64) -> protocol.SpawnInfo {
+    let death: Option<protocol.GlobalPos> = match w.gameplay.players.get_view(gp_id(w, i)) {
+        .Some(p) => match p.combat.last_death {
+            .Some((dimension, x, y, z)) => .Some(protocol.GlobalPos { dimension: coagulate.packets.ident(dimension.clone()), pos: core.BlockPos { x, y, z } }),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    protocol.SpawnInfo {
+        dimension_type: vanilla.id.dimension_type.OVERWORLD.to_i32(), dimension: coagulate.packets.ident(w.level.dimension.name),
+        game_mode: w.players[i].game_mode.to_i32(), previous_game_mode: -1, is_flat: true, death_location: death, portal_cooldown: 0,
+        sea_level: coagulate.flat.MIN_Y + 1,
+    }
+}
+
+/// PlayerList.sendLevelInfo: the border, the clocks, the spawn position, the weather, the chunk
+/// wait and the tick rate (TickRateManager.updateJoiningPlayer).
+priv fn World.level_info_payloads(w: World, mut payloads: Vec<Vec<u8>>) {
+    payloads.push(coagulate.packets.initialize_border())
+    let rate: f32 = if w.core.rules.flag("advance_time") { 1.0 } else { 0.0 }
+    // Clock 1 is minecraft:the_end, which follows the game time; clock 0 is the overworld day.
+    let clocks: Vec<coagulate.packets.Clock> = [coagulate.packets.Clock { id: 1, ticks: w.core.game_time.to_i64(), rate }, coagulate.packets.Clock { id: 0, ticks: w.core.clock, rate }]
+    payloads.push(coagulate.packets.set_time(w.core.game_time.to_i64(), clocks))
+    payloads.push(coagulate.packets.set_default_spawn_position(w.core.spawn_x, w.core.spawn_y, w.core.spawn_z))
+    if w.core.rain_level > 0.2 {
+        payloads.push(coagulate.packets.game_event(1, 0.0))
+        payloads.push(coagulate.packets.game_event(7, w.core.rain_level))
+        payloads.push(coagulate.packets.game_event(8, w.core.thunder_level))
+    }
+    payloads.push(coagulate.packets.game_event(coagulate.packets.GAME_EVENT_WAIT_FOR_CHUNKS, 0.0))
+    payloads.push(coagulate.packets.ticking_state(w.core.tick_rate.to_f32(), w.core.frozen))
+    payloads.push(coagulate.packets.ticking_step(w.core.step_remaining.to_i32()))
+}
+
+/// ServerGamePacketListenerImpl.teleport: the next teleport id, the server position and the
+/// Player Position packet.
+priv fn World.respawn_teleport(mut w: World, i: u64, t: gameplay.RespawnTarget, mut payloads: Vec<Vec<u8>>) {
+    let next = w.players[i].teleport_seq + 1
+    let id = if next == std.i32.MAX { 0 } else { next }
+    w.players[i].teleport_seq = id
+    w.players[i].pending_teleport = id
+    w.players[i].x = t.x
+    w.players[i].y = t.y
+    w.players[i].z = t.z
+    w.players[i].yaw = t.yaw
+    w.players[i].pitch = std.f32.clamp(t.pitch % 360.0f32, -90.0, 90.0)
+    payloads.push(coagulate.packets.player_position(coagulate.packets.Teleport { id, x: t.x, y: t.y, z: t.z, yaw: w.players[i].yaw, pitch: w.players[i].pitch }))
+}
+
+/// The part of ServerLevel.addRespawnedPlayer that is the chunk view (ChunkMap.updatePlayerStatus):
+/// the client forgot its chunks with the Respawn packet, so the view starts empty, the centre goes
+/// out and every chunk in view is sent again.
+priv fn World.respawn_chunk_view(mut w: World, i: u64, mut payloads: Vec<Vec<u8>>) {
+    w.players[i].sent = Set.new()
+    w.players[i].queue = []
+    let cx = chunk_of(w.players[i].x)
+    let cz = chunk_of(w.players[i].z)
+    w.players[i].center_x = cx
+    w.players[i].center_z = cz
+    payloads.push(coagulate.packets.set_chunk_cache_center(cx, cz))
+    update_view(w.core, mut w.players[i], mut payloads)
+}
+
+/// The respawn anchor deplete sound of PlayerList.respawn, to the player only, when the respawn
+/// point that the player kept is a respawn anchor.
+priv fn World.respawn_anchor_sound(mut w: World, i: u64, keep_all: bool, mut payloads: Vec<Vec<u8>>) {
+    if keep_all { return }
+    let .Some(c) = w.gameplay.respawn_config_of(gp_id(w, i)) else { return }
+    if c.dimension != w.level.dimension.name { return }
+    let state = w.level.block_at(c.x, c.y, c.z)
+    if vanilla.block.block_of(state) != .Some(vanilla.id.block.RESPAWN_ANCHOR) { return }
+    let sound = vanilla.Registry.SOUND_EVENT.entry_id("minecraft:block.respawn_anchor.deplete") ?? 0
+    let seed = w.level.rng.next_long()
+    payloads.push(coagulate.packets.sound(sound, .Blocks, c.x.to_f64(), c.y.to_f64(), c.z.to_f64(), 1.0, 1.0, seed))
+}
+
+/// ServerPlayer.setGameMode(SPECTATOR) of a hardcore respawn, sent at once.
+priv fn World.respawn_hardcore_spectator(mut w: World, i: u64, mut payloads: Vec<Vec<u8>>, mut out: Vec<Outgoing>) {
+    if !w.core.settings.hardcore || w.players[i].game_mode == gameplay.SPECTATOR { return }
+    w.players[i].game_mode = gameplay.SPECTATOR
+    let flags = abilities_flags(gameplay.SPECTATOR)
+    payloads.push(coagulate.packets.player_abilities(flags, 0.05, 0.1))
+    let info = coagulate.packets.player_info_game_mode(w.players[i].uuid, gameplay.SPECTATOR.to_i32())
+    for k in 0..w.players.len() {
+        if k == i { payloads.push(info.clone()) } else { send(w.core, mut out, w.players[k].conn, [info.clone()]) }
+    }
+    payloads.push(coagulate.packets.game_event(protocol.GAME_EVENT_CHANGE_GAME_MODE, gameplay.SPECTATOR.to_f32()))
+    payloads.push(coagulate.packets.player_abilities(flags, 0.05, 0.1))
+    w.gameplay_sync(i)
+}
+
+/// The permission level of PlayerList.sendPlayerPermissionLevel (the operator level, else 0).
+priv fn World.respawn_op_level(w: World, i: u64) -> i32 {
+    for o in w.core.ops {
+        if o.uuid == w.players[i].uuid { return o.level }
+    }
+    0
+}
+
+/// PlayerList.respawn(player, keep_all) for player `i`, then the hardcore game mode of
+/// handleClientCommand. Without `keep_all`, only a dead player respawns.
+pub fn World.gameplay_respawn(mut w: World, i: u64, keep_all: bool, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    let id = gp_id(w, i)
+    let .Some(p) = w.gameplay.players.get_view(id) else { return }
+    if !keep_all && p.health > 0.0 { return }
+    w.gameplay_sync_rules()
+    w.gameplay.refresh_block_caches(mut w.level)
+    let mark = w.level_event_mark()
+    let (sx, sy, sz) = w.find_player_spawn()
+    let target = w.gameplay.find_respawn_position(mut w.blocks, mut w.level, id, !keep_all, gameplay.WorldSpawn { x: sx, y: sy, z: sz })
+    w.gameplay_level_events(mark, mut out)
+    let _ = w.gameplay.respawn(id, keep_all, target, w.unique_seed())
+    w.players[i].dead = false
+    w.players[i].loaded = false
+    let payloads: Vec<Vec<u8>> = []
+    w.gameplay_events(mut payloads, i, mut out)
+    if target.missing_block { payloads.push(coagulate.packets.game_event(GAME_EVENT_NO_RESPAWN_BLOCK, 0.0)) }
+    payloads.push(coagulate.packets.play_out(.Respawn(protocol.Respawn { spawn: w.respawn_spawn_info(i), data_kept: if keep_all { 1 } else { 0 } })))
+    w.respawn_teleport(i, target, mut payloads)
+    payloads.push(coagulate.packets.set_default_spawn_position(w.core.spawn_x, w.core.spawn_y, w.core.spawn_z))
+    payloads.push(coagulate.packets.change_difficulty(w.core.settings.difficulty, false))
+    w.gameplay.respawn_sync(id)
+    w.gameplay_events(mut payloads, i, mut out)
+    payloads.push(coagulate.packets.post_effects_none())
+    w.level_info_payloads(mut payloads)
+    let level = std.num.clamp(w.respawn_op_level(i), 0, 4).to_u8()
+    payloads.push(coagulate.packets.entity_event(w.players[i].entity_id, 24 + level))
+    payloads.push(coagulate.packets.commands(level))
+    w.respawn_chunk_view(i, mut payloads)
+    w.gameplay_sync(i)
+    w.gameplay.join_sync(id)
+    w.gameplay_events(mut payloads, i, mut out)
+    w.respawn_anchor_sound(i, keep_all, mut payloads)
+    w.respawn_hardcore_spectator(i, mut payloads, mut out)
+    send(w.core, mut out, w.players[i].conn, payloads)
+    w.gameplay_end_failed(mut out)
+}

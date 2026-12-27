@@ -1,0 +1,372 @@
+/// Proto chunks that leave the pipeline and come back: the generation keys of vanilla's saved proto
+/// chunk (`SerializableChunkData.copyOf` and `write` for a `ProtoChunk`), and the proto chunk
+/// rebuilt from a saved chunk, so that later steps go on as if it had stayed in memory.
+namespace worldgen
+
+/// `SimpleBitStorage` bits of a heightmap (`Mth.ceillog2(height + 1)`).
+priv fn heightmap_bits(height: i32) -> u64 {
+    let bits: u64 = 0
+    while (1i64 << bits.to_i64()) < (height + 1).to_i64() { bits += 1 }
+    bits
+}
+
+/// `Heightmap.getRawData`: the first free y of each column (x inner, z outer) minus the minimum y,
+/// packed into longs without spanning, low bits first.
+@overflow(wrap)
+pub fn pack_heightmap(first_free: Vec<i32>, min_y: i32, height: i32) -> Vec<i64> {
+    let bits = heightmap_bits(height)
+    let per_long = 64 / bits
+    let longs = (256 + per_long - 1) / per_long
+    let out: Vec<i64> = Vec.filled(longs, 0i64)
+    for i in 0..256u64 {
+        let v = (first_free[i] - min_y).to_u64() & ((1u64 << bits) - 1)
+        let at = i / per_long
+        out[at] = (out[at].to_u64() | (v << ((i % per_long) * bits))).to_i64()
+    }
+    out
+}
+
+/// The inverse of `pack_heightmap`; `None` when the array has the wrong length.
+pub fn unpack_heightmap(raw: Vec<i64>, min_y: i32, height: i32) -> Option<Vec<i32>> {
+    let bits = heightmap_bits(height)
+    let per_long = 64 / bits
+    if raw.len() != (256 + per_long - 1) / per_long { return .None }
+    let out: Vec<i32> = []
+    for i in 0..256u64 {
+        let v = (raw[i / per_long].to_u64() >> ((i % per_long) * bits)) & ((1u64 << bits) - 1)
+        out.push(v.to_i32() + min_y)
+    }
+    .Some(out)
+}
+
+/// The order in which vanilla writes the heightmaps (the `HashMap` order of their keys in the
+/// saved `CompoundTag`), as `HM_*` indexes.
+priv const HEIGHTMAP_WRITE_ORDER: [u64; 6] = [HM_OCEAN_FLOOR, HM_MOTION_BLOCKING_NO_LEAVES, HM_MOTION_BLOCKING, HM_WORLD_SURFACE, HM_OCEAN_FLOOR_WG, HM_WORLD_SURFACE_WG]
+
+/// `ProtoChunk.packOffsetCoordinates`.
+priv fn pack_offset(x: i32, y: i32, z: i32) -> i16 { ((x & 15) | ((y & 15) << 4) | ((z & 15) << 8)).to_i16() }
+
+priv fn saved_tick(name: str, x: i32, y: i32, z: i32) -> nbt.Tag {
+    let t = nbt.Compound.new()
+    t.put("i", nbt.Tag.string(name))
+    t.put("x", nbt.Tag.Int { value: x })
+    t.put("y", nbt.Tag.Int { value: y })
+    t.put("z", nbt.Tag.Int { value: z })
+    // Proto chunks keep no delay (ProtoChunkTicks), and generation schedules every tick with the normal priority.
+    t.put("t", nbt.Tag.Int { value: 0 })
+    t.put("p", nbt.Tag.Int { value: 0 })
+    nbt.Tag.compound(move t)
+}
+
+/// The generation keys that vanilla 26.4.1 saves for a proto chunk (`SerializableChunkData.write`):
+/// `Heightmaps` (the heightmaps the chunk has, packed for the dimension's height), `PostProcessing`
+/// (one list of packed offsets per section), `block_ticks` and `fluid_ticks` (`i`, `x`, `y`, `z`,
+/// `t` 0, `p` 0), `entities` (the entities that structure templates placed) and, in
+/// `block_entities`, the pending `{x,y,z,id:"DUMMY"}` NBT of each block entity that nothing has
+/// read yet (`ProtoChunk.getBlockEntityNbtForSaving`). The server adds the block entities of the
+/// other positions from its chunk, as for a full chunk. A chunk that the
+/// pipeline does not hold (before `TERRAIN`, or never seen) gets the empty form, as vanilla saves
+/// such chunks. The other keys are the server's: `status`, `sections` (blocks, biomes,
+/// `noise_biomes` before `FEATURES`, light), `structures` (`structures_nbt`),
+/// `isLightOn`, `xPos`/`yPos`/`zPos`, `LastUpdate`, `InhabitedTime` and `DataVersion`. A new
+/// world has no `blending_data`, `retrogen` or `UpgradeData`, and 26.4.1 saves no carving mask.
+/// The mobs of the `SPAWN` step are the entity package's: it adds their NBT to `entities`.
+pub fn ChunkPipeline.generation_nbt(p: ChunkPipeline, cx: i32, cz: i32) -> nbt.Compound {
+    let min_y = p.wg.gen.level_min_y
+    let height = p.wg.gen.level_height
+    let sections = (height / 16).to_u64()
+    let out = nbt.Compound.new()
+    let heightmaps = nbt.Compound.new()
+    let post_lists: Vec<Vec<nbt.Tag>> = []
+    for _ in 0..sections { post_lists.push([]) }
+    let block_ticks: Vec<nbt.Tag> = []
+    let fluid_ticks: Vec<nbt.Tag> = []
+    let entities: Vec<nbt.Tag> = []
+    let pending: Vec<nbt.Tag> = []
+    if p.protos.get_view(chunk_key(cx, cz)) is .Some(c) {
+        for k in HEIGHTMAP_WRITE_ORDER {
+            if k < c.heightmaps.len() && !c.heightmaps[k].is_empty() {
+                heightmaps.put(HEIGHTMAP_NAMES[k], nbt.Tag.LongArray { value: pack_heightmap(c.heightmaps[k], min_y, height) })
+            }
+        }
+        for pp in c.post_processing {
+            let (x, y, z) = (unpack_x(pp), unpack_y(pp), unpack_z(pp))
+            let s = ((y - min_y) >> 4).to_u64()
+            if s < sections { post_lists[s].push(nbt.Tag.Short { value: pack_offset(x, y, z) }) }
+        }
+        for t in c.block_ticks {
+            let (pp, b) = t
+            block_ticks.push(saved_tick(vanilla.block.name(b) ?? "minecraft:air", unpack_x(pp), unpack_y(pp), unpack_z(pp)))
+        }
+        for t in c.fluid_ticks {
+            let (pp, f) = t
+            fluid_ticks.push(saved_tick(vanilla.Registry.FLUID.entry_name(f) ?? "minecraft:empty", unpack_x(pp), unpack_y(pp), unpack_z(pp)))
+        }
+        for e in c.entities { entities.push(e.clone()) }
+        for e in c.block_entity_data {
+            let (pp, tag) = e
+            let .Some(fields) = tag.as_compound() else { continue }
+            if fields.get_str("id") != .Some("DUMMY") { continue }
+            // Filling a hive reads its block entity (`BeehiveDecorator`), so it is not pending.
+            if c.hive_bees.any({ h => h.0 == pp }) { continue }
+            let d = nbt.Compound.new()
+            d.put("x", nbt.Tag.Int { value: unpack_x(pp) })
+            d.put("y", nbt.Tag.Int { value: unpack_y(pp) })
+            d.put("z", nbt.Tag.Int { value: unpack_z(pp) })
+            d.put("id", nbt.Tag.string("DUMMY"))
+            pending.push(nbt.Tag.compound(move d))
+        }
+    }
+    out.put("Heightmaps", nbt.Tag.compound(move heightmaps))
+    let post: Vec<nbt.Tag> = []
+    for l in post_lists { post.push(nbt.Tag.list(l.clone())) }
+    out.put("PostProcessing", nbt.Tag.list(post))
+    out.put("block_ticks", nbt.Tag.list(block_ticks))
+    out.put("fluid_ticks", nbt.Tag.list(fluid_ticks))
+    out.put("entities", nbt.Tag.list(entities))
+    out.put("block_entities", nbt.Tag.list(pending))
+    out
+}
+
+/// The `bees` value of a beehive that generation filled (`BeehiveBlockEntity.Occupant.create`):
+/// each bee with empty entity data, its `ticks_in_hive` and `min_ticks_in_hive` 600. The server
+/// writes it into the hive's block entity data from `GeneratedChunk.hive_bees`.
+pub fn hive_occupants_nbt(ticks: Vec<i32>) -> nbt.Tag {
+    let list: Vec<nbt.Tag> = []
+    for t in ticks {
+        let entity = nbt.Compound.new()
+        entity.put("id", nbt.Tag.string("minecraft:bee"))
+        let bee = nbt.Compound.new()
+        bee.put("entity_data", nbt.Tag.compound(move entity))
+        bee.put("ticks_in_hive", nbt.Tag.Int { value: t })
+        bee.put("min_ticks_in_hive", nbt.Tag.Int { value: 600 })
+        list.push(nbt.Tag.compound(move bee))
+    }
+    nbt.Tag.list(list)
+}
+
+/// The compounds of a saved list; other entries and a value that is not a list give nothing, as
+/// `ListTag.compoundStream` and `getListOrEmpty` do.
+priv fn saved_compounds(tag: nbt.Compound, key: str) -> Vec<nbt.Tag> {
+    let out: Vec<nbt.Tag> = []
+    let .Some(items) = tag.get_list(key) else { return out }
+    for t in items { if t.as_compound().is_some() { out.push(t.clone()) } }
+    out
+}
+
+/// `Codec.INT` on a numeric tag (`Number.intValue` of the boxed value): the low 32 bits of an
+/// integer, a float or double rounded toward zero and saturated.
+@overflow(wrap)
+priv fn saved_int(tag: nbt.Compound, key: str) -> Option<i32> {
+    let .Some(t) = tag.get(key) else { return .None }
+    if t.as_i64() is .Some(v) { return .Some(((v << 32) >> 32).to_i32()) }
+    match t {
+        .Float { value } => .Some(value.to_i32_sat()),
+        .Double { value } => .Some(value.to_i32_sat()),
+        _ => .None,
+    }
+}
+
+/// The ticks of `block_ticks` or `fluid_ticks`, as (packed position, id) in saved order. As vanilla
+/// reads them (`SavedTick.codec` with a partial result, then `filterTickListForChunk` and
+/// `ProtoChunkTicks.schedule`), an entry that does not decode is dropped, and so are ticks
+/// outside the chunk and repeated ticks. Generation saves every tick with delay 0 and the normal
+/// priority, so the delay and priority are not kept.
+priv fn saved_ticks(tag: nbt.Compound, key: str, fluid: bool, cx: i32, cz: i32) -> Vec<(i64, u32)> {
+    let out: Vec<(i64, u32)> = []
+    for t in saved_compounds(tag, key) {
+        let .Some(c) = t.as_compound() else { continue }
+        let .Some(name) = c.get_str("i") else { continue }
+        let id = if fluid { vanilla.Registry.FLUID.entry_id(name.to_owned()) } else { vanilla.block.by_name(name.to_owned()) }
+        let .Some(v) = id else { continue }
+        let .Some(x) = saved_int(c.to_owned(), "x") else { continue }
+        let .Some(y) = saved_int(c.to_owned(), "y") else { continue }
+        let .Some(z) = saved_int(c.to_owned(), "z") else { continue }
+        if saved_int(c.to_owned(), "t").is_none() || saved_int(c.to_owned(), "p").is_none() { continue }
+        if (x >> 4) != cx || (z >> 4) != cz { continue }
+        let entry = (pack_block_pos(x, y, z), v)
+        if !out.contains(entry) { out.push(entry) }
+    }
+    out
+}
+
+/// `ListTag.getShortOr(i, 0)` as 16 unsigned bits: `shortValue` of a numeric tag (the low 16 bits
+/// of an integer, the floor of a float or double saturated to a short), 0 for any other tag.
+@overflow(wrap)
+priv fn saved_offset(t: nbt.Tag) -> i32 {
+    if t.as_i64() is .Some(v) { return (v & 0xFFFF).to_i32() }
+    let f: f64 = match t {
+        .Float { value } => value.to_f64(),
+        .Double { value } => value,
+        _ => return 0,
+    }
+    // Java's (long) NaN is 0.
+    if f != f { return 0 }
+    std.num.max(-32768.0, std.num.min(32767.0, f.floor())).to_i32() & 0xFFFF
+}
+
+/// The generation keys of a saved proto chunk, as `SerializableChunkData.parse` reads them.
+priv struct SavedGeneration {
+    /// Indexed by the `HM_*` constants; `None` for a heightmap that must be primed again.
+    heightmaps: Vec<Option<Vec<i32>>>
+    post_processing: Vec<i64>
+    block_ticks: Vec<(i64, u32)>
+    fluid_ticks: Vec<(i64, u32)>
+    entities: Vec<nbt.Tag>
+    /// Saved block entity NBT by packed position: `DUMMY` for pending ones, else the read data.
+    block_entities: Vec<(i64, nbt.Tag)>
+}
+
+/// Reads the generation keys of chunk (cx, cz). A heightmap that is not a long array is ignored,
+/// and one with the wrong length must be primed again (`Heightmap.setRawData`). Like vanilla,
+/// only `PostProcessing` with more sections than the chunk makes the chunk fail.
+priv fn read_generation(g: nbt.Compound, cx: i32, cz: i32, min_y: i32, height: i32) -> SavedGeneration fails { DataError } {
+    let sections = (height / 16).to_u64()
+    let heightmaps: Vec<Option<Vec<i32>>> = []
+    for k in 0..HEIGHTMAP_NAMES.len() {
+        let present: Option<Vec<i32>> = if g.get_compound("Heightmaps") is .Some(maps) {
+            if maps.get(HEIGHTMAP_NAMES[k]) is .Some(.LongArray { value }) { .Some(unpack_heightmap(value, min_y, height) ?? []) } else { .None }
+        } else { .None }
+        heightmaps.push(present)
+    }
+    let post_processing: Vec<i64> = []
+    if g.get_list("PostProcessing") is .Some(post) {
+        // Vanilla fails to load such a chunk (`getOrCreateOffsetList` with an index past the sections).
+        if post.len() > sections { fail DataError { fault: .BadField, detail: "PostProcessing has ${post.len()} sections" } }
+        for s in 0..post.len() {
+            let .Some(offsets) = post[s].as_list() else { continue }
+            for o in offsets {
+                let packed = saved_offset(o)
+                let x = cx * 16 + (packed & 15)
+                let y = min_y + (s * 16).to_i32() + ((packed >> 4) & 15)
+                let z = cz * 16 + ((packed >> 8) & 15)
+                post_processing.push(pack_block_pos(x, y, z))
+            }
+        }
+    }
+    let block_entities: Vec<(i64, nbt.Tag)> = []
+    for t in saved_compounds(g, "block_entities") {
+        let .Some(c) = t.as_compound() else { continue }
+        let .Some(x) = saved_int(c.to_owned(), "x") else { continue }
+        let .Some(y) = saved_int(c.to_owned(), "y") else { continue }
+        let .Some(z) = saved_int(c.to_owned(), "z") else { continue }
+        if (x >> 4) != cx || (z >> 4) != cz { continue }
+        let pp = pack_block_pos(x, y, z)
+        block_entities.retain { e => e.0 != pp }
+        block_entities.push((pp, t.clone()))
+    }
+    SavedGeneration {
+        heightmaps, post_processing, block_entities,
+        block_ticks: saved_ticks(g, "block_ticks", false, cx, cz),
+        fluid_ticks: saved_ticks(g, "fluid_ticks", true, cx, cz),
+        entities: saved_compounds(g, "entities"),
+    }
+}
+
+/// Drops the proto chunk of (cx, cz): the server calls it when the chunk unloads or becomes full.
+/// From then on the pipeline does not generate the chunk again; a step that needs it fails with
+/// `MissingChunk` until `load_proto` gives it back.
+pub fn ChunkPipeline.forget(mut p: ChunkPipeline, cx: i32, cz: i32) {
+    let key = chunk_key(cx, cz)
+    let _ = p.protos.remove(key)
+    p.forgotten.insert(key, true)
+}
+
+/// Rebuilds the proto chunk of a saved chunk: blocks and biomes from its sections, its status
+/// (`world.STATUS_*`; the steps after `FEATURES` do not change what the pipeline keeps), the block
+/// entities with their saved data, and the generation keys of `generation_nbt`. Later steps (the
+/// features of a neighbour, `export`, `spawn`) then go on from it as if it had never left
+/// memory. A chunk before `TERRAIN` holds nothing that generation cannot make again, so the
+/// pipeline generates it when it is needed. A full chunk is never a proto chunk again: the
+/// pipeline only notes that it must not generate it.
+///
+/// `generation` can be the whole saved chunk compound. Its `block_entities` give the pending
+/// `DUMMY` NBT and the saved data of each block entity; a block entity of the chunk that is not
+/// in it comes back with the chunk's data. A beehive's `bees` come back as `hive_bees`.
+/// `ChunkPyramid.MAX_CHUNK_COORDINATE_VALUE`: BlockPos.MAX_HORIZONTAL_COORDINATE (33554431) >> 4,
+/// less the safety margin (32 + 12 + 1) * 2, where 12 is the size of the FULL step's accumulated
+/// dependencies (ChunkLevel.MAX_LEVEL 44 = 33 + 11). Vanilla makes no chunk holder beyond it.
+pub const MAX_CHUNK_COORDINATE: i32 = 2097061
+
+/// `ChunkPos.isValid`.
+pub fn chunk_in_bounds(cx: i32, cz: i32) -> bool {
+    cx >= -MAX_CHUNK_COORDINATE && cx <= MAX_CHUNK_COORDINATE && cz >= -MAX_CHUNK_COORDINATE && cz <= MAX_CHUNK_COORDINATE
+}
+
+pub fn ChunkPipeline.load_proto(mut p: ChunkPipeline, chunk: world.Chunk, generation: nbt.Compound) fails { DataError } {
+    let cx = chunk.x
+    let cz = chunk.z
+    // Block coordinates are cx * 16 + 15: outside the bounds they overflow an i32.
+    if !chunk_in_bounds(cx, cz) { fail DataError { fault: .BadField, detail: "chunk $cx $cz is outside the world's chunk bounds" } }
+    let key = chunk_key(cx, cz)
+    if chunk.status < world.STATUS_TERRAIN {
+        let _ = p.protos.remove(key)
+        let _ = p.forgotten.remove(key)
+        return
+    }
+    if chunk.status >= world.STATUS_FULL {
+        let _ = p.protos.remove(key)
+        p.forgotten.insert(key, true)
+        return
+    }
+    let min_y = p.wg.gen.level_min_y
+    let height = p.wg.gen.level_height
+    let sections = (height / 16).to_u64()
+    if chunk.sections.len() != sections { fail DataError { fault: .BadField, detail: "chunk $cx $cz has ${chunk.sections.len()} sections, expected $sections" } }
+    let c = ProtoChunk.new(cx, cz, min_y, height)
+    for s in 0..sections {
+        let base = s * 4096
+        for i in 0..4096u64 {
+            let x = cx * 16 + (i % 16).to_i32()
+            let z = cz * 16 + ((i / 16) % 16).to_i32()
+            let y = min_y + (s * 16).to_i32() + (i / 256).to_i32()
+            let state = chunk.sections[s].blocks.get(i)
+            if state != AIR { let _ = c.put(x, y, z, state) }
+            c.biomes[base + i] = chunk.sections[s].biomes.get(i)
+        }
+    }
+    c.status = std.num.min(chunk.status, world.STATUS_FEATURES).to_i32()
+    let saved = read_generation(generation, cx, cz, min_y, height)?
+    // As `SerializableChunkData.read`: the heightmaps of the status that the chunk does not have
+    // are primed from its blocks.
+    let to_prime: Vec<u64> = []
+    for k in 0..saved.heightmaps.len() {
+        match saved.heightmaps[k] {
+            .Some(columns) => if columns.is_empty() { to_prime.push(k) } else { c.heightmaps[k] = columns.clone() },
+            .None => if k != HM_WORLD_SURFACE_WG && k != HM_OCEAN_FLOOR_WG { to_prime.push(k) },
+        }
+    }
+    if !to_prime.is_empty() { c.prime_heightmaps(p.data.tags, to_prime) }
+    c.post_processing = saved.post_processing.clone()
+    c.block_ticks = saved.block_ticks.clone()
+    c.fluid_ticks = saved.fluid_ticks.clone()
+    c.entities = saved.entities.clone()
+    for k in chunk.block_entities.keys() {
+        let .Some(be) = chunk.block_entities.get_view(k) else { continue }
+        let pp = pack_block_pos(cx * 16 + (k & 15).to_i32(), (k >> 8).to_i32(), cz * 16 + ((k >> 4) & 15).to_i32())
+        c.block_entities.push(pp)
+        let saved_tag: Option<nbt.Tag> = loop (j: u64 = 0) {
+            if j >= saved.block_entities.len() { break .None }
+            if saved.block_entities[j].0 == pp { break .Some(saved.block_entities[j].1.clone()) }
+            continue(j + 1)
+        }
+        let data = be.data.clone()
+        data.put("id", nbt.Tag.string(be.kind.clone()))
+        if saved_tag is .Some(t) {
+            if t.as_compound() is .Some(fields) { data = fields.to_owned() }
+        }
+        if data.get_str("id") != .Some("DUMMY") && (be.kind == "minecraft:beehive" || be.kind == "minecraft:bee_nest") {
+            if data.get_list("bees") is .Some(bees) {
+                let ticks: Vec<i32> = []
+                for b in bees {
+                    if b.as_compound() is .Some(bc) { ticks.push(saved_int(bc.to_owned(), "ticks_in_hive") ?? 0) }
+                }
+                if !ticks.is_empty() { c.hive_bees.push((pp, ticks)) }
+            }
+            data.put("bees", nbt.Tag.list([]))
+        }
+        c.block_entity_data.push((pp, nbt.Tag.compound(move data)))
+    }
+    p.protos.insert(key, c)
+    let _ = p.forgotten.remove(key)
+}

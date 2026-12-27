@@ -1,0 +1,217 @@
+// item replace, fill, override and modify (ItemCommands), on blocks and entities.
+namespace commands
+
+/// ItemAccessor: the block position or the entities of the target or source arguments.
+priv enum ItemTargets {
+    Block(BlockPos)
+    Entities(Vec<u64>)
+}
+
+/// SlotSourceArgument as the slot source value that pkg/loot reads (a range name is the
+/// slot_range shorthand), and its name for the inapplicable slot errors.
+priv fn slot_source_value(ctx: Context, name: str) -> Result<(nbt.Tag, Option<str>), Fail> {
+    match arg_slot_source(ctx, name) {
+        .Some(.Range { name: n, .. }) => .Ok((nbt.Tag.string(n), .Some(n.clone()))),
+        .Some(.Source(.Inline(t))) => .Ok((t.clone(), .None)),
+        .Some(.Source(.Ref(id))) => match loot.data_tag("slot_source", id) {
+            .Some(t) => .Ok((t, .Some(id.clone()))),
+            .None => .Err(fail_tr("argument.resource.not_found", [.Str(id.clone()), .Str("minecraft:slot_source")])),
+        },
+        .None => .Err(fail_tr("command.failed", [])),
+    }
+}
+
+priv fn modifier_value(ctx: Context, name: str) -> Result<nbt.Tag, Fail> {
+    match arg_resource(ctx, name) {
+        .Some(.Inline(t)) => .Ok(t.clone()),
+        .Some(.Ref(id)) => match loot.data_tag("item_modifier", id) {
+            .Some(t) => .Ok(t),
+            .None => .Err(fail_tr("argument.resource.not_found", [.Str(id.clone()), .Str("minecraft:item_modifier")])),
+        },
+        .None => .Err(fail_tr("command.failed", [])),
+    }
+}
+
+priv fn slot_failure(e: loot.SlotSourceError) -> Fail {
+    let message: str = match e {
+        .Invalid { message } => message.clone(),
+        .ValidationFailed { message } => message.clone(),
+    }
+    fail_tr("argument.resource.validation_failed", [.Str(message)])
+}
+
+priv fn item_targets<H: Host>(h: H, mut st: State, ctx: Context, src: Source, kind: str, name: str) -> Result<ItemTargets, Fail> {
+    if kind == "block" { return .Ok(.Block(arg_loaded_pos(h, ctx, src, name)?)) }
+    .Ok(.Entities(arg_entities(h, mut st, ctx, src, name)?))
+}
+
+priv fn block_owner(p: BlockPos) -> loot.SlotOwner { .Block { x: p.x, y: p.y, z: p.z } }
+
+/// BlockItemAccessor.getContainer.
+priv fn check_container<H: Host>(h: H, src: Source, p: BlockPos, key: str) -> Result<(), Fail> {
+    if h.container_size(src.dimension, p) < 0 {
+        return .Err(fail_tr(key, [.Int(p.x.to_i64()), .Int(p.y.to_i64()), .Int(p.z.to_i64())]))
+    }
+    .Ok(())
+}
+
+/// ItemAccessor.getSlots, then the copies of the items: ItemCommands.getItems.
+priv fn source_items<H: Host>(mut h: H, src: Source, targets: ItemTargets, slots: nbt.Tag) -> Result<Vec<component.Stack>, Fail> {
+    match targets {
+        .Block(p) => {
+            check_container(h, src, p, "commands.item.source.not_a_container")?
+            match h.read_slots(src.dimension, slots, block_owner(p), src.entity, src.pos) {
+                .Ok(v) => .Ok(v),
+                .Err(e) => .Err(slot_failure(e)),
+            }
+        },
+        .Entities(list) => {
+            let out: Vec<component.Stack> = []
+            for e in list {
+                match h.read_slots(src.dimension, slots, .Entity(e), src.entity, src.pos) {
+                    .Ok(v) => { for s in v { out.push(s.clone()) } },
+                    .Err(x) => return .Err(slot_failure(x)),
+                }
+            }
+            .Ok(out)
+        },
+    }
+}
+
+priv fn inapplicable(target: bool, name: Option<str>) -> Fail {
+    let side = if target { "target" } else { "source" }
+    match name {
+        .Some(n) => fail_tr("commands.item.$side.no_such_slot", [.Str(n.clone())]),
+        .None => fail_tr("commands.item.$side.no_such_slot.unnamed", []),
+    }
+}
+
+pub fn cmd_item<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> Result<i32, Fail> {
+    st.ensure_schemas()
+    let mode = ctx.word(1)
+    let targets = item_targets(h, mut st, ctx, src, ctx.word(2), "target")?
+    let (slots, slots_name) = slot_source_value(ctx, "slots")?
+    if mode == "modify" {
+        let modifier = modifier_value(ctx, "modifier")?
+        return set_items(mut h, st, src, targets, slots, slots_name, .Modify(modifier), .None)
+    }
+    let known: Option<component.Stack> = .None
+    let items: Vec<component.Stack> = []
+    if ctx.has_literal("with") {
+        let .Some(input) = arg_item_input(ctx, "item") else { return .Err(fail_tr("command.failed", [])) }
+        let count = if ctx.arg("count").is_some() { arg_int(ctx, "count") } else { 1 }
+        let stack = input.create_stack(st.schemas, count)?
+        known = .Some(stack.clone())
+        items.push(stack)
+    } else {
+        let from = loop (i: u64 = 3) {
+            if ctx.word(i) == "from" || ctx.word(i).is_empty() { break i }
+            continue(i + 1)
+        }
+        let sources = item_targets(h, mut st, ctx, src, ctx.word(from + 1), "source")?
+        let (source_slots, source_name) = slot_source_value(ctx, "sourceSlots")?
+        let found = source_items(mut h, src, sources, source_slots)?
+        let modifier: Option<nbt.Tag> = if ctx.arg("modifier").is_some() { .Some(modifier_value(ctx, "modifier")?) } else { .None }
+        for s in found {
+            items.push(match modifier {
+                .Some(m) => h.apply_item_modifier(src.dimension, src.pos, src.entity, m, s.clone()),
+                .None => s.clone(),
+            })
+        }
+        if mode != "override" && items.is_empty() { return .Err(inapplicable(false, source_name)) }
+    }
+    let provider = match mode {
+        "fill" => loot.ItemProvider.fill(items),
+        "override" => loot.ItemProvider.override(items),
+        _ => loot.ItemProvider.replace(items),
+    }
+    set_items(mut h, st, src, targets, slots, slots_name, .Replace(provider), known)
+}
+
+priv enum ItemWrite {
+    Replace(loot.ItemProvider)
+    Modify(nbt.Tag)
+}
+
+/// ItemCommands.setItems and modifyItems over the targets, with their feedback.
+priv fn set_items<H: Host>(mut h: H, st: State, src: Source, targets: ItemTargets, slots: nbt.Tag, slots_name: Option<str>, write: ItemWrite, known: Option<component.Stack>) -> Result<i32, Fail> {
+    let selected: i32 = 0
+    let t = Tracker {}
+    let owners: Vec<(loot.SlotOwner, u64)> = []
+    match targets {
+        .Block(p) => {
+            check_container(h, src, p, "commands.item.target.not_a_container")?
+            owners.push((block_owner(p), 0))
+        },
+        .Entities(list) => { for e in list { owners.push((.Entity(e), e)) } },
+    }
+    for (owner, e) in owners {
+        let done = match write {
+            .Replace(items) => {
+                let fresh = items.clone()
+                fresh.restart()
+                h.replace_slots(src.dimension, slots, owner, src.entity, src.pos, fresh)
+            },
+            .Modify(m) => h.modify_slots(src.dimension, slots, owner, src.entity, src.pos, m),
+        }
+        let changes = match done {
+            .Ok(c) => c,
+            .Err(x) => return .Err(slot_failure(x)),
+        }
+        selected += changes.selected
+        t.track_named(e, changes.changed, display_of(h, st, e))
+    }
+    if selected == 0 { return .Err(inapplicable(true, slots_name)) }
+    let modify = write is .Modify(_)
+    let shown: Option<Component> = match known { .Some(s) => .Some(stack_display(st.schemas, s)), .None => .None }
+    if t.nonzero == 0 {
+        return match shown {
+            .Some(name) => .Err(fail_tr("commands.item.target.failed.known_item", [.Text(name)])),
+            .None => .Err(fail_tr("commands.item.target.failed", [])),
+        }
+    }
+    let msg = match targets {
+        .Block(p) => {
+            let key = if modify { "commands.item.block.modify.success" } else { "commands.item.block.replace.success" }
+            let args: Vec<Arg> = [.Int(t.total.to_i64()), .Int(p.x.to_i64()), .Int(p.y.to_i64()), .Int(p.z.to_i64())]
+            match shown {
+                .Some(name) => {
+                    args.push(.Text(name))
+                    translatable("$key.known_item", args)
+                },
+                .None => translatable(key, args),
+            }
+        },
+        .Entities(_) => {
+            let verb = if modify { "modify" } else { "replace" }
+            match t.only_nonzero {
+                .Some(_) => match shown {
+                    .Some(name) => translatable("commands.item.entity.$verb.success.single.known_item", [.Int(t.total.to_i64()), .Text(t.only_display.clone()), .Text(name)]),
+                    .None => translatable("commands.item.entity.$verb.success.single", [.Int(t.total.to_i64()), .Text(t.only_display.clone())]),
+                },
+                .None => match shown {
+                    .Some(name) => translatable("commands.item.entity.$verb.success.multiple.known_item", [.Int(t.nonzero.to_i64()), .Text(name)]),
+                    .None => translatable("commands.item.entity.$verb.success.multiple", [.Int(t.nonzero.to_i64())]),
+                },
+            }
+        },
+    }
+    src.success(mut h, msg, true)
+    .Ok(t.total)
+}
+
+/// ExecuteCommand.countItems (items) or countSlots: the slots of the source accessor from the
+/// condition's word 3 (block or entity).
+pub fn count_slot_items<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source, items: bool) -> Result<i32, Fail> {
+    st.ensure_schemas()
+    let targets = item_targets(h, mut st, ctx, src, ctx.word(3), "source")?
+    let (slots, _) = slot_source_value(ctx, "slots")?
+    let found = source_items(mut h, src, targets, slots)?
+    if !items { return .Ok(found.len().to_i32()) }
+    let .Some(p) = arg_item_predicate(ctx, "item_predicate") else { return .Ok(0) }
+    let n: i32 = 0
+    for s in found {
+        if p.matches(st.schemas, s) { n += s.count }
+    }
+    .Ok(n)
+}

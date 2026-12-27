@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 from .lab import lab, run_folder
-from .results import complete_trace
+from .trace import complete_trace
 
 HEADER = "index\tunix_ms\tthread\tfactory\tsequence\tseed_hex\tcaller1\tcaller2\tcaller3\n"
 
@@ -67,7 +67,8 @@ def main():
             result = json.loads((lane / "result.json").read_text())
             join, = result["steps"]
             if (result.get("error") or result["bots"]["Probe"]["errors"] or join.get("error")
-                    or not join["output"]["spawned"] or not complete_trace(lane / "traces/Probe.jsonl")):
+                    or not join["output"]["spawned"]
+                    or not complete_trace(lane / "traces/Probe.jsonl", authenticated=True)):
                 raise RuntimeError("Player did not join")
             trace, = evidence.glob("seeds-*.tsv")
             with trace.open() as source, (out / "seed-join.tsv").open("w") as dest:

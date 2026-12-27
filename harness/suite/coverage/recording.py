@@ -47,13 +47,14 @@ def session(path):
                 executed = True
         if not executed:
             raise ValueError(f"No executed Minecraft probes in JaCoCo recording: {path}")
-        return identifier
+        return identifier, start, end
 
 
 def check_sessions(paths):
-    seen = set()
+    seen = {}
     for path in paths:
-        identifier = session(path)
+        identifier, start, end = session(path)
         if identifier in seen:
             raise ValueError(f"Duplicate JaCoCo session: {path}")
-        seen.add(identifier)
+        seen[identifier] = (start, end)
+    return seen

@@ -910,6 +910,168 @@ class WorldRuleTest(unittest.TestCase):
         full = chunk_nbt(0, 0, [self.STONE_GRASS])
         self.assertNotEqual(self.compare({(0, 0): full, (1, 0): partial}, {(0, 0): full}), [])
 
+    def test_world_tag_types(self):
+        """A number of another width (Byte for Int) is a difference even when the value is the same, also in a
+        block entity list whose order is free in the value comparison."""
+        same = chunk_nbt(0, 0, [self.STONE_GRASS])
+        self.assertEqual(self.compare({(0, 0): dict(same, isLightOn=True)}, {(0, 0): dict(same, isLightOn=True)}), [])
+        diffs = self.compare({(0, 0): dict(same, isLightOn=1)}, {(0, 0): dict(same, isLightOn=True)})
+        self.assertEqual([(d["key"], d["field"]) for d in diffs], [("chunk typed value", "isLightOn")])
+        chest = {"id": "minecraft:chest", "x": 1, "y": -60, "z": 1, "keepPacked": False}
+        sign = {"id": "minecraft:sign", "x": 2, "y": -60, "z": 1, "keepPacked": False}
+        swapped = dict(chest, keepPacked=0)
+        diffs = self.compare({(0, 0): dict(same, block_entities=[chest, sign])}, {(0, 0): dict(same, block_entities=[sign, swapped])})
+        # The tag type check ignores the order (the order itself is rule unordered_chunk_lists).
+        self.assertIn(("chunk typed value", "block_entities/*/keepPacked"), [(d["key"], d["field"]) for d in diffs])
+
+    def test_world_tag_types_per_entry(self):
+        """Reviewer #333: mixed widths in several entries are compared entry by entry, with multiplicity."""
+        same = chunk_nbt(0, 0, [self.STONE_GRASS])
+        chests = lambda *packed: [{"id": "minecraft:chest", "x": i, "y": -60, "z": 1, "keepPacked": p} for i, p in enumerate(packed)]
+        for a, b in (((False, 0), (0, False)), ((False, False, 0), (False, 0, 0))):
+            diffs = self.compare({(0, 0): dict(same, block_entities=chests(*a))}, {(0, 0): dict(same, block_entities=chests(*b))})
+            self.assertIn("block_entities/*/keepPacked", [d["field"] for d in diffs if d["key"] == "chunk typed value"], (a, b))
+        canon.PROOF_ENABLED.add("unordered_chunk_lists")
+        self.addCleanup(canon.PROOF_ENABLED.discard, "unordered_chunk_lists")
+        diffs = self.compare({(0, 0): dict(same, block_entities=chests(False, 0))}, {(0, 0): dict(same, block_entities=chests(0, False))})
+        self.assertNotEqual(diffs, [])
+
+    def test_world_tag_types_empty_lists(self):
+        """The element tag of a list is compared also when a list is empty (an empty list is written with
+        End or with an element type, and vanilla's choice is compared like any other tag)."""
+        same = chunk_nbt(0, 0, [self.STONE_GRASS])
+        tick = {"i": "minecraft:lava", "p": 0, "t": 0, "x": 1, "y": -60, "z": 1}
+        diffs = self.compare({(0, 0): dict(same, fluid_ticks=[])}, {(0, 0): dict(same, fluid_ticks=[tick])})
+        self.assertEqual({d["key"] for d in diffs}, {"chunk", "chunk typed value"})
+        self.assertIn("fluid_ticks/element", [d["field"] for d in diffs])
+        # Reviewer #454: two empty lists that differ only in their element tag (End against Compound).
+        import zlib
+        def region_world(folder, element):
+            region = os.path.join(folder, "dimensions", "minecraft", "overworld", "region")
+            os.makedirs(region)
+            body = named_nbt({k: v for k, v in same.items() if k != "fluid_ticks"})[:-1] \
+                + b"\x09" + struct.pack(">H", 11) + b"fluid_ticks" + bytes([element]) + struct.pack(">i", 0) + b"\x00"
+            payload = zlib.compress(body)
+            data = struct.pack(">iB", len(payload) + 1, 2) + payload
+            data += b"\x00" * (-len(data) % 4096)
+            header = bytearray(8192)
+            header[0:4] = struct.pack(">I", (2 << 8) | (len(data) // 4096))
+            with open(os.path.join(region, "r.0.0.mca"), "wb") as handle:
+                handle.write(bytes(header) + data)
+            with open(os.path.join(folder, "level.dat"), "wb") as handle:
+                handle.write(gzip.compress(named_nbt({"Data": self.LEVEL})))
+        with tempfile.TemporaryDirectory() as root:
+            end, compound = os.path.join(root, "end"), os.path.join(root, "compound")
+            region_world(end, 0)
+            region_world(compound, 10)
+            diffs = worlddiff.compare_worlds("selftest", end, compound)
+        self.assertEqual([(d["key"], d["field"]) for d in diffs], [("chunk typed value", "fluid_ticks/element")])
+
+    def test_empty_list_tag_survives_value_mask(self):
+        """Reviewer #458: a full Compound list in java-ref, an empty End list in another vanilla run and an
+        empty Int list in Coagulate: the element tag difference stays after masking; an empty End list in
+        Coagulate is fully masked."""
+        import zlib
+        same = chunk_nbt(0, 0, [self.STONE_GRASS])
+        tick = {"i": "minecraft:lava", "p": 0, "t": 0, "x": 1, "y": -60, "z": 1}
+        def world(folder, element=None):
+            if element is None:
+                write_world(folder, {(0, 0): dict(same, fluid_ticks=[tick])}, self.LEVEL)
+                return
+            write_world(folder, {}, self.LEVEL)
+            body = named_nbt({k: v for k, v in same.items() if k != "fluid_ticks"})[:-1] \
+                + b"\x09" + struct.pack(">H", 11) + b"fluid_ticks" + bytes([element]) + struct.pack(">i", 0) + b"\x00"
+            payload = zlib.compress(body)
+            data = struct.pack(">iB", len(payload) + 1, 2) + payload
+            data += b"\x00" * (-len(data) % 4096)
+            header = bytearray(8192)
+            header[0:4] = struct.pack(">I", (2 << 8) | (len(data) // 4096))
+            with open(os.path.join(folder, "dimensions", "minecraft", "overworld", "region", "r.0.0.mca"), "wb") as handle:
+                handle.write(bytes(header) + data)
+        with tempfile.TemporaryDirectory() as root:
+            folders = {name: os.path.join(root, name) for name in ("ref", "vanilla2", "int", "end", "compound")}
+            world(folders["ref"])
+            world(folders["vanilla2"], 0)
+            world(folders["int"], 3)
+            world(folders["end"], 0)
+            world(folders["compound"], 10)
+            vanilla = worlddiff.compare_worlds("selftest", folders["ref"], folders["vanilla2"])
+            for d in vanilla:
+                d["lane"] = "java-ref-2"
+            kept, _ = compare_runs.mask_vanilla_unstable(worlddiff.compare_worlds("selftest", folders["ref"], folders["int"]), vanilla)
+            self.assertEqual([d["key"] for d in kept], ["chunk typed value"])
+            kept, _ = compare_runs.mask_vanilla_unstable(worlddiff.compare_worlds("selftest", folders["ref"], folders["end"]), vanilla)
+            self.assertEqual(kept, [])
+            # Reviewer #468: an empty Compound list was written by no lane (java-ref: full Compound, the
+            # other run: empty End), so it stays.
+            kept, _ = compare_runs.mask_vanilla_unstable(worlddiff.compare_worlds("selftest", folders["ref"], folders["compound"]), vanilla)
+            self.assertEqual([d["key"] for d in kept], ["chunk typed value"])
+
+    def test_new_field_type_survives_value_mask(self):
+        """Reviewer #482: java-ref has no fluid tick, the other vanilla run has one with p as Int 1, and
+        Coagulate has the same tick with p as Byte 1. The typed value of the new field stays; an Int 1
+        candidate is fully masked."""
+        same = chunk_nbt(0, 0, [self.STONE_GRASS])
+        tick = {"i": "minecraft:lava", "p": 1, "t": 0, "x": 1, "y": -60, "z": 1}
+        with tempfile.TemporaryDirectory() as root:
+            folders = {}
+            for name, ticks in (("ref", []), ("vanilla2", [tick]), ("byte", [dict(tick, p=True)]), ("int", [dict(tick)])):
+                folders[name] = os.path.join(root, name)
+                write_world(folders[name], {(0, 0): dict(same, fluid_ticks=ticks)}, self.LEVEL)
+            vanilla = worlddiff.compare_worlds("selftest", folders["ref"], folders["vanilla2"])
+            for d in vanilla:
+                d["lane"] = "java-ref-2"
+            kept, _ = compare_runs.mask_vanilla_unstable(worlddiff.compare_worlds("selftest", folders["ref"], folders["byte"]), vanilla)
+            self.assertEqual([(d["key"], d["field"]) for d in kept], [("chunk typed value", "fluid_ticks/*/p")])
+            kept, _ = compare_runs.mask_vanilla_unstable(worlddiff.compare_worlds("selftest", folders["ref"], folders["int"]), vanilla)
+            self.assertEqual(kept, [])
+
+    def test_world_tag_type_survives_value_mask(self):
+        """Reviewer #452: Byte 0 in java-ref, Byte 1 in another vanilla run and Int 1 in Coagulate. The value
+        cell is masked by the vanilla run; the tag type difference stays. A Byte 1 in Coagulate is masked."""
+        same = chunk_nbt(0, 0, [self.STONE_GRASS])
+        with tempfile.TemporaryDirectory() as root:
+            folders = {}
+            for name, value in (("ref", False), ("vanilla2", True), ("int", 1), ("byte", True)):
+                folders[name] = os.path.join(root, name)
+                write_world(folders[name], {(0, 0): dict(same, isLightOn=value)}, self.LEVEL)
+            vanilla = worlddiff.compare_worlds("selftest", folders["ref"], folders["vanilla2"])
+            for d in vanilla:
+                d["lane"] = "java-ref-2"
+            kept, _ = compare_runs.mask_vanilla_unstable(worlddiff.compare_worlds("selftest", folders["ref"], folders["int"]), vanilla)
+            self.assertEqual([d["key"] for d in kept], ["chunk typed value"])
+            kept, _ = compare_runs.mask_vanilla_unstable(worlddiff.compare_worlds("selftest", folders["ref"], folders["byte"]), vanilla)
+            self.assertEqual(kept, [])
+            # Reviewer #468: Byte 0 in java-ref, Int 1 in the other run, Byte 1 in Coagulate: type and value come
+            # from different runs, so nothing masks it.
+            write_world(os.path.join(root, "int2"), {(0, 0): dict(same, isLightOn=1)}, self.LEVEL)
+            vanilla = worlddiff.compare_worlds("selftest", folders["ref"], os.path.join(root, "int2"))
+            for d in vanilla:
+                d["lane"] = "java-ref-2"
+            kept, _ = compare_runs.mask_vanilla_unstable(worlddiff.compare_worlds("selftest", folders["ref"], folders["byte"]), vanilla)
+            self.assertEqual([d["key"] for d in kept], ["chunk typed value"])
+            kept, _ = compare_runs.mask_vanilla_unstable(worlddiff.compare_worlds("selftest", folders["ref"], folders["int"]), vanilla)
+            self.assertEqual(kept, [])
+
+    def test_world_section_list(self):
+        """Reviewer #333: section Y values, missing and repeated sections are compared."""
+        same = chunk_nbt(0, 0, [])
+        for a, b in (([{"Y": 1}], [{"Y": 2}]), ([{"Y": 1}, {"Y": 1}], [{"Y": 1}]), ([{"Y": 1}, {"Y": 2}], [{"Y": 2}, {"Y": 1}])):
+            self.assertNotEqual(self.compare({(0, 0): dict(same, sections=a)}, {(0, 0): dict(same, sections=b)}), [], (a, b))
+        self.assertEqual(self.compare({(0, 0): dict(same, sections=[{"Y": 1}])}, {(0, 0): dict(same, sections=[{"Y": 1}])}), [])
+
+    def test_unordered_chunk_lists(self):
+        same = chunk_nbt(0, 0, [self.STONE_GRASS])
+        chest = {"id": "minecraft:chest", "x": 1, "y": -60, "z": 1, "keepPacked": False}
+        sign = {"id": "minecraft:sign", "x": 2, "y": -60, "z": 1, "keepPacked": False}
+        order = lambda a, b: self.compare({(0, 0): dict(same, block_entities=a)}, {(0, 0): dict(same, block_entities=b)})
+        self.assertNotEqual(order([chest, sign], [sign, chest]), [])
+        canon.PROOF_ENABLED.add("unordered_chunk_lists")
+        self.addCleanup(canon.PROOF_ENABLED.discard, "unordered_chunk_lists")
+        self.assertEqual(order([chest, sign], [sign, chest]), [])
+        self.assertNotEqual(order([chest, sign], [sign, dict(chest, x=3)]), [])
+        self.assertNotEqual(order([chest, sign, sign], [sign, chest, chest]), [])
+
     def test_world_single_block(self):
         """Negative control: one changed block at one position is found, with its position and both states."""
         changed = [0] * 4000 + [1] * 96
@@ -991,6 +1153,121 @@ class WorldRuleTest(unittest.TestCase):
 
     def data_file(self, entries: bytes) -> bytes:
         return self.nbt_file(self.tag(10, "data", entries + b"\x00") + self.tag(3, "DataVersion", struct.pack(">i", 5141)))
+
+    def test_saved_attribute_order(self):
+        name = "players/data/u.dat"
+        def attribute(attr_id, base):
+            return self.tag(8, "id", struct.pack(">H", len(attr_id)) + attr_id.encode()) + self.tag(6, "base", struct.pack(">d", base)) + b"\x00"
+        def player(*items, file=name):
+            return {file: self.nbt_file(self.tag(9, "attributes", b"\x0a" + struct.pack(">i", len(items)) + b"".join(items)))}
+        speed, reach = attribute("minecraft:movement_speed", 0.1), attribute("minecraft:block_interaction_range", 4.5)
+        self.assertNotEqual(self.files(player(speed, reach), player(reach, speed)), [])
+        self.held("saved_attribute_order")
+        self.assertEqual(self.files(player(speed, reach), player(reach, speed)), [])
+        self.assertEqual(self.files(player(speed, reach, file="players/data/u.dat_old"), player(reach, speed, file="players/data/u.dat_old")), [])
+        self.assertNotEqual(self.files(player(speed, reach), player(reach, attribute("minecraft:movement_speed", 0.2))), [])
+        self.assertNotEqual(self.files(player(speed, reach), player(reach, reach)), [])
+        self.assertNotEqual(self.files(player(speed, reach), player(speed)), [])
+
+    def test_held_player_rules_stay_narrow(self):
+        """Reviewer #400: each held player rule touches only its own field and only well-formed data."""
+        for rule in ("saved_attribute_order", "advancement_file_times", "player_tick_counters"):
+            self.held(rule)
+        ints = lambda *v: self.tag(9, "attributes", b"\x03" + struct.pack(">i", len(v)) + b"".join(struct.pack(">i", x) for x in v))
+        storage = lambda *v: {"data/example/command_storage.dat": self.nbt_file(self.tag(10, "data", self.tag(10, "contents", ints(*v) + b"\x00") + b"\x00"))}
+        self.assertNotEqual(self.files(storage(1, 2), storage(2, 1)), [])
+        player_ints = lambda *v: {"players/data/u.dat": self.nbt_file(ints(*v))}
+        self.assertNotEqual(self.files(player_ints(1, 2), player_ints(2, 1)), [])
+        name = "players/advancements/u.json"
+        other = lambda time: {name: ('{"other": {"x": "%s"}, "minecraft:a": {"done": true}}' % time).encode()}
+        self.assertNotEqual(self.files(other("2026-12-27 18:10:59 +0000"), other("2026-12-27 18:12:31 +0000")), [])
+        stats = lambda value: {"players/stats/u.json": ('{"stats": {"minecraft:custom": {"minecraft:play_time": %s}}}' % value).encode()}
+        self.assertNotEqual(self.files(stats("218"), stats('"bad"')), [])
+        self.assertNotEqual(self.files(stats("218"), stats("21.5")), [])
+        tracker = lambda kind, payload: {"players/data/u.dat": self.nbt_file(self.tag(10, "warden_spawn_tracker",
+                                                                                     self.tag(kind, "ticks_since_last_warning", payload) + b"\x00"))}
+        self.assertNotEqual(self.files(tracker(3, struct.pack(">i", 0)), tracker(1, b"\x00")), [])
+
+    def test_saved_attribute_order_needs_valid_entries(self):
+        """Reviewer #403: a missing base or a modifiers list that is not modifier compounds stays strict."""
+        self.held("saved_attribute_order")
+        def string(name, text):
+            return self.tag(8, name, struct.pack(">H", len(text)) + text.encode())
+        def attribute(attr_id, base=None, modifiers=None):
+            body = string("id", attr_id)
+            if base is not None:
+                body += self.tag(6, "base", struct.pack(">d", base))
+            if modifiers is not None:
+                body += modifiers
+            return body + b"\x00"
+        def player(*items):
+            return {"players/data/u.dat": self.nbt_file(self.tag(9, "attributes", b"\x0a" + struct.pack(">i", len(items)) + b"".join(items)))}
+        int_mods = self.tag(9, "modifiers", b"\x03" + struct.pack(">ii", 1, 5))
+        good_mod = string("id", "minecraft:m") + self.tag(6, "amount", struct.pack(">d", 1.0)) + string("operation", "add_value") + b"\x00"
+        float_mod = string("id", "minecraft:m") + self.tag(5, "amount", struct.pack(">f", 1.0)) + string("operation", "add_value") + b"\x00"
+        good_mods = self.tag(9, "modifiers", b"\x0a" + struct.pack(">i", 1) + good_mod)
+        float_mods = self.tag(9, "modifiers", b"\x0a" + struct.pack(">i", 1) + float_mod)
+        for a, b in ((attribute("minecraft:a"), attribute("minecraft:b")),
+                     (attribute("minecraft:a", 1.0, int_mods), attribute("minecraft:b", 2.0, int_mods)),
+                     (attribute("minecraft:a", 1.0, float_mods), attribute("minecraft:b", 2.0))):
+            self.assertNotEqual(self.files(player(a, b), player(b, a)), [])
+        a, b = attribute("minecraft:a", 1.0, good_mods), attribute("minecraft:b", 2.0, self.tag(9, "modifiers", b"\x00" + struct.pack(">i", 0)))
+        self.assertEqual(self.files(player(a, b), player(b, a)), [])
+
+    def test_saved_attribute_order_in_entities(self):
+        import zlib
+        def attribute(attr_id, base):
+            return self.tag(8, "id", struct.pack(">H", len(attr_id)) + attr_id.encode()) + self.tag(6, "base", struct.pack(">d", base)) + b"\x00"
+        def region(*attributes, key="attributes"):
+            entity = self.tag(9, key, b"\x0a" + struct.pack(">i", len(attributes)) + b"".join(attributes)) + b"\x00"
+            body = b"\x0a\x00\x00" + self.tag(9, "Entities", b"\x0a" + struct.pack(">i", 1) + entity) + b"\x00"
+            payload = zlib.compress(body)
+            chunk = struct.pack(">i", len(payload) + 1) + b"\x02" + payload
+            return {"dimensions/minecraft/overworld/entities/r.0.0.mca": struct.pack(">I", (2 << 8) | 1) + bytes(8188) + chunk + bytes(4096 - len(chunk))}
+        a, b = attribute("minecraft:max_health", 10.0), attribute("minecraft:movement_speed", 0.25)
+        self.assertNotEqual(self.files(region(a, b), region(b, a)), [])
+        self.held("saved_attribute_order")
+        self.assertEqual(self.files(region(a, b), region(b, a)), [])
+        self.assertNotEqual(self.files(region(a, b, key="other"), region(b, a, key="other")), [])
+        self.assertNotEqual(self.files(region(a, a), region(a, a, a)), [])
+
+    def test_saved_recipe_book_order(self):
+        def book(*names, file="players/data/u.dat", key="recipes"):
+            items = b"".join(struct.pack(">H", len(n)) + n.encode() for n in names)
+            inner = self.tag(9, key, b"\x08" + struct.pack(">i", len(names)) + items) + b"\x00"
+            return {file: self.nbt_file(self.tag(10, "recipeBook", inner))}
+        a, b = "minecraft:crafting_table", "minecraft:white_dye"
+        self.assertNotEqual(self.files(book(a, b), book(b, a)), [])
+        self.held("saved_recipe_book_order")
+        self.assertEqual(self.files(book(a, b), book(b, a)), [])
+        self.assertEqual(self.files(book(a, b, key="toBeDisplayed"), book(b, a, key="toBeDisplayed")), [])
+        self.assertNotEqual(self.files(book(a, b), book(b, "minecraft:bone_block")), [])
+        self.assertNotEqual(self.files(book(a, b, key="other"), book(b, a, key="other")), [])
+        self.assertNotEqual(self.files(book(a, b, file="data/minecraft/x.dat"), book(b, a, file="data/minecraft/x.dat")), [])
+
+    def test_advancement_file_times(self):
+        name = "players/advancements/u.json"
+        file = lambda criterion, time, done="true": {name: ('{"minecraft:a": {"criteria": {"%s": "%s"}, "done": %s}}' % (criterion, time, done)).encode()}
+        a, b = file("x", "2026-12-27 18:10:59 +0000"), file("x", "2026-12-27 18:12:31 +0000")
+        self.assertNotEqual(self.files(a, b), [])
+        self.held("advancement_file_times")
+        self.assertEqual(self.files(a, b), [])
+        self.assertNotEqual(self.files(a, file("y", "2026-12-27 18:12:31 +0000")), [])
+        self.assertNotEqual(self.files(a, file("x", "2026-12-27 18:12:31 +0000", "false")), [])
+        self.assertNotEqual(self.files(a, file("x", "not a time")), [])
+
+    def test_player_tick_counters(self):
+        name = "players/stats/u.json"
+        stats = lambda play, jump=3, extra="": {name: ('{"stats": {"minecraft:custom": {"minecraft:play_time": %d, "minecraft:jump": %d%s}}}' % (play, jump, extra)).encode()}
+        self.assertNotEqual(self.files(stats(218), stats(217)), [])
+        self.held("player_tick_counters")
+        self.assertEqual(self.files(stats(218), stats(217)), [])
+        self.assertNotEqual(self.files(stats(218), stats(217, jump=4)), [])
+        self.assertNotEqual(self.files(stats(218, extra=', "minecraft:time_since_rest": 5'), stats(218)), [])
+        tracker = lambda ticks, level=0: {"players/data/u.dat": self.nbt_file(self.tag(10, "warden_spawn_tracker",
+            self.tag(3, "ticks_since_last_warning", struct.pack(">i", ticks)) + self.tag(3, "warning_level", struct.pack(">i", level)) + b"\x00"))}
+        self.assertEqual(self.files(tracker(219), tracker(218)), [])
+        self.assertNotEqual(self.files(tracker(219), tracker(219, level=1)), [])
 
     def test_weather_timers(self):
         name = "data/minecraft/weather.dat"
@@ -1580,6 +1857,39 @@ class RunnerBarrierTest(unittest.TestCase):
         self.assertEqual([s["end_game_time"] for s in result["steps"]], ["The game time is 120 tick(s)"] * 2)
 
 
+class SendStepTest(unittest.TestCase):
+    """The 'send' step: any serverbound packet, field by field, with the packet id from the packets report."""
+
+    def test_send_encodes_fields_and_placeholders(self):
+        from harness.diff import runner
+        with tempfile.TemporaryDirectory() as reports:
+            with open(os.path.join(reports, "packets.json"), "w") as handle:
+                json.dump({"play": {"serverbound": {"minecraft:entity_tag_query": {"protocol_id": 25}}}}, handle)
+            with open(os.path.join(reports, "registries.json"), "w") as handle:
+                json.dump({"minecraft:entity_type": {"entries": {"minecraft:horse": {"protocol_id": 60},
+                                                                 "minecraft:pig": {"protocol_id": 61}}}}, handle)
+            sent = []
+            bot = types.SimpleNamespace(state="play", world=types.SimpleNamespace(login={"entity_id": 9}),
+                                        nearest_entity=lambda type_id: 33 if type_id == 60 else None,
+                                        send_raw=lambda packet_id, name, payload: sent.append((packet_id, name, payload)))
+            fake = runner.Runner.__new__(runner.Runner)
+            fake.bots = {"Alice": bot}
+            with mock.patch.dict(os.environ, {"COAGULATE_REGISTRIES_JSON": os.path.join(reports, "registries.json")}), \
+                    mock.patch.object(runner, "_PACKETS", None), mock.patch.object(runner, "_REGISTRIES", None):
+                fields = [["varint", 7], ["varint", "$entity:minecraft:horse"], ["varint", "$self"], ["bool", True],
+                          ["double", 1.5], ["string", "a"], ["position", [1, -60, 2]], ["hex", "ff"]]
+                self.assertEqual(fake.do("send", ["Alice", "entity_tag_query", fields]), "sent")
+                from harness.joinkit.bot import pack_position
+                expected = b"\x07" + b"\x21" + b"\x09" + b"\x01" + struct.pack(">d", 1.5) + b"\x01a" + pack_position(1, -60, 2) + b"\xff"
+                self.assertEqual(sent, [(25, "entity_tag_query", expected)])
+                with self.assertRaises(ValueError):
+                    fake.do("send", ["Alice", "entity_tag_query", [["varint", "$entity:minecraft:pig"]]])
+                with self.assertRaises(ValueError):
+                    fake.do("send", ["Alice", "entity_tag_query", [["vector", 1]]])
+                with self.assertRaises(KeyError):
+                    fake.do("send", ["Alice", "no_such_packet", []])
+
+
 class RconTest(unittest.TestCase):
     class Socket:
         def __init__(self, replies):
@@ -1664,6 +1974,33 @@ class CollectTracesTest(unittest.TestCase):
                 orchestrate.collect_traces(out, "java-ref", {"scenario": "s", "bots": {"Alice": {"local_port": 5000}}},
                                            "java-ref", 0.0)
             self.assertTrue(os.path.isfile(os.path.join(out, "s", "java-ref", "traces", "Alice.jsonl")))
+
+
+class WorldCopyTest(unittest.TestCase):
+    """Testsuite #350: the world is copied only when two reads in a row are equal."""
+
+    def archive(self, replies: list):
+        from harness.diff import orchestrate
+        calls = iter(replies)
+
+        def compose(*args, **kwargs):
+            code, data = next(calls)
+            return types.SimpleNamespace(returncode=code, stdout=data, stderr=b"tar: file changed as we read it")
+        with mock.patch.object(orchestrate, "compose", compose), mock.patch.object(orchestrate.time, "sleep", lambda s: None):
+            return orchestrate.stable_world_archive("java-ref", {}, attempts=len(replies))
+
+    def test_stable_copy(self):
+        self.assertEqual(self.archive([(1, b""), (0, b"A"), (0, b"A")]), (b"A", None))
+        self.assertEqual(self.archive([(0, b"A"), (0, b"B"), (0, b"B")]), (b"B", None))
+        self.assertEqual(self.archive([(0, b"A"), (1, b""), (0, b"A"), (0, b"A")]), (b"A", None))
+
+    def test_unstable_or_failing_copy_is_an_error(self):
+        data, error = self.archive([(0, b"A"), (0, b"B"), (0, b"C")])
+        self.assertIsNone(data)
+        self.assertIn("kept changing", error)
+        data, error = self.archive([(1, b""), (0, b"A"), (1, b"")])
+        self.assertIsNone(data)
+        self.assertIn("file changed", error)
 
 
 class OutputFolderTest(unittest.TestCase):

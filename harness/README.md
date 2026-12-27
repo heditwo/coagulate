@@ -45,6 +45,7 @@ python3 -m harness.config.render default                          # render a lab
 x570-run harness/run.sh                                           # everything; SKIP_BUILD=1, SKIP_JOIN=1, SKIP_DIFF=1, CLIENT_SMOKE=1, KEEP_LAB=1
 x570-run python3 -m harness.diff.orchestrate harness/scenarios/blocks.json   # one or more scenarios
 x570-run harness/diff/self_check.sh                               # vanilla against vanilla, then the rule proof (run it regularly)
+x570-run harness/probe/spawn_candidates.sh                       # vanilla PlayerSpawnFinder candidates per respawn radius (JDWP), into scratch/harness/spawn-candidates
 x570-run harness/join.sh                                          # join test only; JOIN_SERVERS=java-ref for one server
 x570-run harness/load/run.sh                                      # load test: same swarm on both servers; LOAD_STAGES, LOAD_HOLD
 x570-run harness/vanilla_client/run.sh                            # real client: session on both servers, fixed-view screenshots compared
@@ -63,6 +64,7 @@ Both servers get the same `server.properties`. `config/vanilla-defaults.sh` star
 | `default` | The baseline: `level-seed`, `enable-rcon`, `rcon.password`. Online mode: both servers use the mock Mojang services (`mocksession` service; vanilla reads `-Dminecraft.api.discovery.host`). |
 | `default-offline` | As `default`, plus `online-mode=false` and `enforce-secure-profile=false`. For offline-only tools. |
 | `village` | As `default` with `level-seed=12345`: the worldgen oracle seed, with a village and a cat at chunk 10,55 (structure entity evidence for the test suite). |
+| `flat-online` | As `flat` with online mode on (vanilla's default): login, profile lookup and chat signing through the mock session server in a small world. |
 | `flat` | A small superflat world for fast, focused scenarios. |
 
 `run.sh` and `join.sh` use `LAB_PROFILE` (default `default`: online mode with the mock session service, harness/mocksession). The Azalea client has offline accounts only, so `join.sh` skips it in online profiles. Each differential scenario names its profile (`"profile"`). Vanilla's defaults have `white-list=true`, so the harness runs `whitelist add <name>` before each join.

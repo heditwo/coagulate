@@ -1,6 +1,7 @@
 """Entity, sound set and other tables from the extractor output."""
 
-from .common import blood_bytes, check, fit_type, float_array, header, int_array, MAX_BYTE_CONST, NONE16, sort_key, str_array
+from .common import (blood_bytes, check, const_name, fit_type, float_array, header, int_array, MAX_BYTE_CONST, NONE16,
+                     sort_key, str_array)
 from .wire import read_varint_at
 
 
@@ -60,6 +61,13 @@ def emit_entity_details(m, src):
     out.append(str_array("HEIGHTMAP_NAME", heights, 4))
     out.append(int_array("SPAWN_PLACEMENT", "u8", [places.index(t["spawn_placement"]) for t in types], 40))
     out.append(int_array("SPAWN_HEIGHTMAP", "u8", [heights.index(t["spawn_heightmap"]) for t in types], 40))
+    out.append("\nnamespace vanilla.entity.serializer\n\n// Entity data serializer ids (the type id of a Set Entity Data value), for match arms.\n\n")
+    seen = set()
+    for i, name in enumerate(d["serializers"]):
+        c = const_name(name)
+        check(c not in seen, "serializer name clash: " + name)
+        seen.add(c)
+        out.append("pub const %s: u32 = %d\n" % (c, i))
     return "".join(out)
 
 

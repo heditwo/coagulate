@@ -44,6 +44,10 @@ class Bot(Client):
         with self.send_lock:
             super().send(name, payload)
 
+    def send_raw(self, packet_id: int, name: str, payload: bytes = b"") -> None:
+        with self.send_lock:
+            super().send_raw(packet_id, name, payload)
+
     def join(self) -> None:
         """Connects and returns when the player has spawned. Raises BotError if it does not."""
         deadline = time.monotonic() + self.args.timeout

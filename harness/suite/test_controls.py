@@ -5,15 +5,19 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from harness.diff.compare_runs import compare_steps
-from harness.suite.results import verify
-from harness.suite.scenario import compile_case
+from harness.suite.results import block_states, verify
+from harness.suite.scenario import CONTROL_REPLIES, compile_case
 from harness.suite.verify_agent import start_lanes
 
 
 class ComparatorControls(unittest.TestCase):
     def setUp(self):
+        states = {"minecraft:redstone_lamp[lit=true]", "minecraft:redstone_lamp[lit=false]",
+                  "minecraft:stone", "minecraft:dirt"}
+        self.enterContext(patch("harness.suite.results.block_states", return_value=states))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -29,8 +33,8 @@ class ComparatorControls(unittest.TestCase):
             tick, field = step["note"]
             self.indices[tick, field] = i
             kind = "rcon" if "rcon" in step else "client_block"
-            value = {"pulse": f"lamp[lit={tick == 1}]", "neighbor": "stone",
-                     "clock": f"The game time is {42 + tick} tick(s)"}.get(field, "")
+            value = {"pulse": f"minecraft:redstone_lamp[lit={str(tick == 1).lower()}]", "neighbor": "minecraft:stone",
+                     "clock": f"The game time is {42 + tick} tick(s)"}.get(field, CONTROL_REPLIES.get(field, ""))
             rows.append({"kind": kind, "input": step[kind], "output": value, "phase": "steps", "step": i})
         self.reference = rows
         self.candidate = copy.deepcopy(rows)
@@ -105,6 +109,99 @@ class ComparatorControls(unittest.TestCase):
             rows.append(dict(phase="prelude", kind="rcon", input="list", output="ok"))
         self.assertEqual(self.compare()["status"], "fail")
 
+    def test_missing_output_difference_in_report(self):
+        self.candidate[self.indices[2, "neighbor"]]["output"] = "minecraft:dirt"
+        self.compare()
+        result = verify(self.root, self.scenario, [], 0, False)
+        self.assertEqual((result["status"], result["tick"], result["field"]), ("fail", 2, "neighbor.output"))
+        self.assertEqual((result["observations_compared"], result["observations_equal"]), (8, 7))
+
+    def test_missing_initial_hand_in_both_lanes(self):
+        hand = {"hold": ["Probe", "minecraft:stone", 0]}
+        self.scenario = compile_case("gameplay", "held", {
+            "prelude": [], "ticks": 3, "setup": [hand, {"check_hand": True}],
+            "observe": {"pulse": {"client_block": ["Probe", 4, 65, 5]},
+                        "neighbor": {"client_block": ["Probe", 5, 65, 5]}}
+        })
+        for rows in (self.reference, self.candidate):
+            rows[2:2] = [dict(kind="hold", input=hand["hold"], output="held", phase="steps"),
+                         dict(kind="rcon", input="data get entity Probe Inventory", phase="steps",
+                              output='Probe has the following entity data: [{Slot:0b,id:"minecraft:stone",count:1}]')]
+            for index, row in enumerate(rows):
+                row["step"] = index
+        self.assertEqual(self.compare()["observations_compared"], 8)
+        for rows in (self.reference, self.candidate):
+            rows[3]["output"] = "Probe has the following entity data: []"
+        result = self.compare()
+        self.assertTrue(result["field"].endswith(".initial_hand"))
+        self.assertEqual(result["observations_compared"], 0)
+
+    def test_setup_requires_exactly_one_tagged_target(self):
+        command = "execute if entity @e[type=villager,tag=target]"
+        index = self.indices[0, "arena"]
+        self.scenario["steps"][index] = {"rcon": command, "note": [0, "setup"]}
+        for output, count in (("Test passed. Count: 1", 8), ("Test failed", 0), ("Test passed. Count: 2", 0)):
+            for rows in (self.reference, self.candidate):
+                rows[index].update(input=command, output=output)
+            self.assertEqual(self.compare()["observations_compared"], count)
+
+    def test_failed_setup_block_check_excludes_all_ticks(self):
+        command = "execute if block 8 65 5 minecraft:oak_door[half=lower]"
+        index = self.indices[0, "arena"]
+        self.scenario["steps"][index] = {"rcon": command, "note": [0, "setup"]}
+        for rows in (self.reference, self.candidate):
+            rows[index].update(input=command, output="Test passed")
+        self.assertEqual(self.compare()["observations_compared"], 8)
+        for rows in (self.candidate, self.reference):
+            rows[index]["output"] = "Test failed"
+            result = self.compare()
+            self.assertTrue(result["field"].endswith(".missing_setup_block"))
+            self.assertEqual(result["observations_compared"], 0)
+
+    def test_invalid_inputs_exclude_dependent_readings(self):
+        for tick, field, change in (
+                (0, "freeze", {"step": False}),
+                (0, "arena", {"output": "That position is not loaded"}),
+                (1, "advance", {"input": "tick step 2"}),
+                (2, "advance", {"error": "timeout"}),
+                (3, "advance", {"output": "Unknown command <--[HERE]"})):
+            with self.subTest(field=field, tick=tick):
+                index = self.indices[tick, field]
+                original = self.reference[index]
+                self.reference[index] = self.candidate[index] = original | change
+                result = self.compare()
+                self.assertEqual(result["status"], "fail")
+                self.assertEqual(result["observations_compared"], 2 * tick)
+                self.reference[index] = self.candidate[index] = original
+
+    def test_failed_item_replace_excludes_later_readings(self):
+        index = self.indices[1, "advance"]
+        command = "item replace block 3 64 5 container.0 with apple 1"
+        self.scenario["steps"][index] = {"note": [1, "action"], "rcon": command}
+        for rows in (self.reference, self.candidate):
+            rows[index].update(input=command, output="Replaced 1 slot(s) at 3, 64, 5 with [Apple]")
+        self.assertEqual(self.compare()["status"], "pass")
+        for reply in ("No items were replaced", "Replaced 1 slot(s) at 4, 64, 5 with [Apple]"):
+            for rows in (self.reference, self.candidate):
+                rows[index]["output"] = reply
+            failed = self.compare()
+            self.assertEqual(failed["field"], "action.item.java-ref.item_replace")
+            self.assertEqual(failed["observations_compared"], 2)
+
+    def test_matching_wrong_control_replies_exclude_later_ticks(self):
+        for tick, field, output in ((0, "freeze", "The game is running"),
+                                    (0, "arena", "No chunks were marked for force loading"),
+                                    (2, "advance", "Stepping 2 tick(s)")):
+            index = self.indices[tick, field]
+            original = self.reference[index]["output"]
+            for rows in (self.reference, self.candidate):
+                rows[index]["output"] = output
+            result = self.compare()
+            self.assertTrue(result["field"].endswith(".control_reply"))
+            self.assertEqual(result["observations_compared"], tick * 2)
+            for rows in (self.reference, self.candidate):
+                rows[index]["output"] = original
+
     def test_identical_wrong_actions(self):
         for rows in (self.reference, self.candidate):
             rows[self.indices[1, "advance"]]["input"] = "tick step 2"
@@ -132,8 +229,8 @@ class ComparatorControls(unittest.TestCase):
 
     def test_invalid_middle_clock_excludes_only_that_tick(self):
         self.reference[self.indices[2, "clock"]]["output"] = "The game time is 43 tick(s)"
-        self.candidate[self.indices[2, "pulse"]]["output"] = "other"
-        self.candidate[self.indices[3, "neighbor"]]["output"] = "dirt"
+        self.candidate[self.indices[2, "pulse"]]["output"] = "minecraft:stone"
+        self.candidate[self.indices[3, "neighbor"]]["output"] = "minecraft:dirt"
         result = self.compare()
         self.assertEqual((result["status"], result["tick"]), ("fail", 2))
         self.assertEqual((result["observations_compared"], result["observations_equal"]), (6, 5))
@@ -153,6 +250,23 @@ class ComparatorControls(unittest.TestCase):
         result = self.compare()
         self.assertEqual(result["status"], "fail")
         self.assertEqual(result["observations_compared"], 2)
+
+    def test_entity_count_needs_two_positive_counts(self):
+        query = "execute if entity @e[type=item]"
+        self.scenario = compile_case("entities", "merge", {
+            "prelude": [], "ticks": 3, "require_change": ["pulse"],
+            "observe": {"pulse": query, "neighbor": {"client_block": ["Probe", 5, 65, 5]}}
+        })
+        for rows in (self.reference, self.candidate):
+            for tick in range(4):
+                rows[self.indices[tick, "pulse"]].update(kind="rcon", input=query, output="Test passed. Count: 2")
+        for reply in ("Test failed", "Test passed. Count: 0", "Test passed. Count: 02", "Test passed. Count: 1"):
+            for rows in (self.reference, self.candidate):
+                rows[self.indices[2, "pulse"]]["output"] = reply
+            result = self.compare()
+            self.assertEqual(result["observations_compared"], 8 if reply.endswith(" 1") else 4)
+        self.candidate[self.indices[2, "clock"]]["output"] = "The game time is 41 tick(s)"
+        self.assertEqual(self.compare()["observations_compared"], 3)
 
     def test_block_change_needs_both_test_outcomes(self):
         query = "execute if block -1 64 5 observer[powered=true]"
@@ -209,9 +323,16 @@ class ComparatorControls(unittest.TestCase):
     def test_one_tick_shift(self):
         self.assertEqual(self.compare()["status"], "pass")
         for tick in (1, 2):
-            self.candidate[self.indices[tick, "pulse"]]["output"] = f"lamp[lit={tick == 2}]"
+            self.candidate[self.indices[tick, "pulse"]]["output"] = f"minecraft:redstone_lamp[lit={str(tick == 2).lower()}]"
         result = self.compare()
         self.assertEqual((result["status"], result["tick"], result["field"]), ("fail", 1, "pulse.output"))
+
+    def test_coordinate_type_changed_in_both_lanes(self):
+        for rows in (self.reference, self.candidate):
+            index = self.indices[2, "pulse"]
+            rows[index]["input"] = ["Probe", 4.0, 65, 5]
+        result = self.compare()
+        self.assertEqual((result["status"], result["observations_compared"]), ("fail", 7))
 
     def test_missing_observation(self):
         del self.candidate[self.indices[2, "pulse"]]
@@ -226,8 +347,23 @@ class ComparatorControls(unittest.TestCase):
         result = self.compare()
         self.assertEqual((result["status"], result["tick"], result["observations_compared"]), ("fail", 2, 7))
 
+    def test_missing_block_report(self):
+        self.addCleanup(block_states.cache_clear)
+        for report in ({}, {"names": {0: "minecraft:air"}, "count": 2}):
+            block_states.cache_clear()
+            with patch("harness.suite.results.blocks_report", return_value=report), self.assertRaises(ValueError):
+                block_states()
+
+    def test_identical_unknown_client_blocks(self):
+        for bad in ("42", "minecraft:unknown", "minecraft:redstone_lamp", "minecraft:redstone_lamp[lit=1]"):
+            for rows in (self.reference, self.candidate):
+                rows[self.indices[1, "neighbor"]]["output"] = bad
+            result = self.compare()
+            self.assertEqual(result["field"], "neighbor.java-ref.invalid_block_state")
+            self.assertEqual(result["observations_compared"], 7)
+
     def test_wrong_stable_neighbor(self):
-        self.candidate[self.indices[1, "neighbor"]]["output"] = "dirt"
+        self.candidate[self.indices[1, "neighbor"]]["output"] = "minecraft:dirt"
         result = self.compare()
         self.assertEqual((result["status"], result["tick"], result["field"]), ("fail", 1, "neighbor.output"))
         self.assertEqual(result["observations_compared"], 8)

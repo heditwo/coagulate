@@ -13,9 +13,11 @@ pub fn compute_tag<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) 
     let (block, target) = compute_context(h, mut st, ctx, src)?
     let integer = ctx.has_literal("integer")
     let .Some(p) = arg_resource(ctx, "provider") else { return .Err(fail_tr("command.failed", [])) }
-    let v = match h.compute_provider(p, integer, false, src.dimension, src.pos, src.entity, block, target) {
+    // ContextIntProvider.getInt and ContextFloatProvider.getFloat give 0 for an ArithmeticException.
+    let v = match compute_value(mut h, mut st, p, integer, src, block, target) {
         .Ok(v) => v,
-        .Err(_) => 0.0,
+        .Err(.Arithmetic(_)) => 0.0,
+        .Err(_) => return .Err(fail_tr("command.failed", [])),
     }
     if integer { return .Ok(.Int { value: core.java_d2i(v) }) }
     .Ok(.Float { value: zero_positive_f32(v.to_f32()) })
@@ -28,9 +30,9 @@ pub fn cmd_compute<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) 
     // Vanilla builds the context first for integers and after the provider check for floats;
     // both orders give the same errors here because the provider is already checked at parse time.
     let (block, target) = compute_context(h, mut st, ctx, src)?
-    let result = h.compute_provider(p, integer, true, src.dimension, src.pos, src.entity, block, target)
+    let result = compute_value(mut h, mut st, p, integer, src, block, target)
     if integer {
-        let v = match result { .Ok(v) => core.java_d2i(v), .Err(m) => return .Err(invalid_value(named, m)) }
+        let v = match result { .Ok(v) => core.java_d2i(v), .Err(e) => return .Err(compute_failure(named, e)) }
         let msg = match named {
             .Some(id) => translatable("commands.compute.result.named.exact", [.Text(literal(id)), .Int(v.to_i64())]),
             .None => translatable("commands.compute.result.unnamed.exact", [.Int(v.to_i64())]),
@@ -38,7 +40,7 @@ pub fn cmd_compute<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) 
         src.success(mut h, msg, false)
         return .Ok(v)
     }
-    let original = match result { .Ok(v) => v.to_f32(), .Err(m) => return .Err(invalid_value(named, m)) }
+    let original = match result { .Ok(v) => v.to_f32(), .Err(e) => return .Err(compute_failure(named, e)) }
     if original.is_nan() || original.is_infinite() { return .Err(invalid_value(named, core.java_float(original))) }
     let scale = if ctx.arg("scale").is_some() { arg_float(ctx, "scale") } else { 1.0 }
     let v = core.floor((original * scale).to_f64())
@@ -62,4 +64,92 @@ priv fn invalid_value(named: Option<str>, move value: str) -> Fail {
         .Some(id) => fail_tr("commands.compute.result.named.invalid", [.Text(literal(id)), .Str(value)]),
         .None => fail_tr("commands.compute.result.unnamed.invalid", [.Str(value)]),
     }
+}
+
+/// ComputeCommand catches only ArithmeticException; any other exception is the unexpected error
+/// of Commands.performCommand.
+priv fn compute_failure(named: Option<str>, e: loot.NumberFailure) -> Fail {
+    match e {
+        .Arithmetic(m) => invalid_value(named, m.clone()),
+        _ => fail_tr("command.failed", []),
+    }
+}
+
+/// The loot data of an entity that number providers read. Coagulate gap: only the type, position,
+/// tags and score holder until the server gives the full loot data.
+priv fn loot_entity<H: Host>(h: H, e: u64) -> Option<loot.EntityInfo> {
+    let info = h.entity(e)?
+    .Some(loot.EntityInfo {
+        kind: info.kind.clone(),
+        pos: loot.Pos3 { x: info.pos.x, y: info.pos.y, z: info.pos.z },
+        score_holder: holder_name(info),
+        tags: info.tags.clone(),
+    })
+}
+
+/// LootContextSources.createContext: origin and this_entity, the block or the target entity, and
+/// the level random (LootContext.Builder.create without a sequence); scores and storage for the
+/// score and storage providers.
+priv fn compute_loot_context<H: Host>(mut h: H, st: State, src: Source, block: Option<BlockPos>, target: Option<u64>) -> loot.Context {
+    let ctx = loot.Context { origin: .Some(loot.Pos3 { x: src.pos.x, y: src.pos.y, z: src.pos.z }), dimension: src.dimension.clone() }
+    if src.entity is .Some(e) { ctx.this_entity = loot_entity(h, e) }
+    if target is .Some(e) { ctx.target_entity = loot_entity(h, e) }
+    if block is .Some(p) {
+        ctx.block_state = .Some(h.block(src.dimension, p.x, p.y, p.z))
+        if h.block_entity(src.dimension, p.x, p.y, p.z) is .Some(be) {
+            let kind: str = (be.get_str("id") ?? "").to_owned()
+            ctx.block_entity = .Some(loot.BlockEntityInfo { kind, data: be.clone() })
+        }
+    }
+    for holder in st.scores.keys_view() {
+        let .Some(list) = st.scores.get_view(holder) else { continue }
+        for sc in list {
+            ctx.scores.push(loot.ScoreEntry { holder: holder.clone(), objective: sc.objective.clone(), value: sc.value })
+        }
+    }
+    for id in st.storage.keys_view() {
+        if st.storage.get_view(id) is .Some(data) { ctx.storage.push(loot.StorageEntry { id: id.clone(), data: data.to_owned() }) }
+    }
+    let (raining, thundering) = h.weather(src.dimension)
+    ctx.raining = raining
+    ctx.thundering = thundering
+    ctx.random = loot.Random.of_legacy(h.take_level_random(src.dimension))
+    ctx
+}
+
+/// ContextIntProvider.getIntUnsafe or ContextFloatProvider.getFloatUnsafe on the command's context.
+priv fn compute_value<H: Host>(mut h: H, mut st: State, p: ResourceArg, integer: bool, src: Source, block: Option<BlockPos>, target: Option<u64>) -> Result<f64, loot.NumberFailure> {
+    st.ensure_schemas()
+    let ctx = compute_loot_context(mut h, st, src, block, target)
+    let tag = match p {
+        .Ref(id) => nbt.Tag.string(id),
+        .Inline(t) => t.clone(),
+    }
+    let out = if integer {
+        match loot.int_checked(st.schemas, tag, mut ctx) {
+            .Ok(v) => .Ok(v.to_f64()),
+            .Err(e) => .Err(e),
+        }
+    } else {
+        match loot.float_checked(st.schemas, tag, mut ctx) {
+            .Ok(v) => .Ok(v.to_f64()),
+            .Err(e) => .Err(e),
+        }
+    }
+    h.give_level_random(src.dimension, ctx.random.legacy)
+    out
+}
+
+/// ExecuteCommand.checkCustomPredicate: LootItemCondition.test with origin, this_entity and the
+/// level random.
+pub fn test_predicate<H: Host>(mut h: H, mut st: State, p: ResourceArg, src: Source) -> bool {
+    st.ensure_schemas()
+    let ctx = compute_loot_context(mut h, st, src, .None, .None)
+    let tag = match p {
+        .Ref(id) => nbt.Tag.string(id),
+        .Inline(t) => t.clone(),
+    }
+    let passed = loot.condition(st.schemas, tag, mut ctx)
+    h.give_level_random(src.dimension, ctx.random.legacy)
+    passed
 }

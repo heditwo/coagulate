@@ -4,6 +4,7 @@ import argparse
 import collections
 import datetime
 import fnmatch
+import hashlib
 import itertools
 import json
 import subprocess
@@ -73,6 +74,7 @@ def run(args, selected, out):
     (out / "selection.json").write_text(json.dumps(dict(vars(args), evidence_version=EVIDENCE_VERSION), indent=2))
     totals = collections.defaultdict(collections.Counter)
     observations = {}
+    plans = {}
 
     def record(area, name, result):
         count_observations(observations, area, result)
@@ -91,6 +93,9 @@ def run(args, selected, out):
                 scenario = compile_case(area, name, case)
                 if getattr(args, "restart", False):
                     scenario["restart"] = True
+                if scenario["name"] in plans:
+                    raise ValueError(f"Duplicate scenario: {scenario['name']}")
+                plans[scenario["name"]] = hashlib.sha256(json.dumps(scenario).encode()).hexdigest()
                 try:
                     folder, diffs, code = execute(out, scenario, env, args.self, args.verify_agent, args.coverage)
                     result = verify(folder, scenario, diffs, code, args.self, verify_agent=args.verify_agent)
@@ -101,6 +106,7 @@ def run(args, selected, out):
                     mark_failed(out / scenario["name"], result)
         if not totals:
             raise ValueError("No cases executed")
+        (out / "completed.json").write_text(json.dumps(list(plans.items()), indent=2))
     except failures as error:
         record("_run", "lab", {"status": "fail", "field": "run.lab", "detail": str(error), "tick": None})
     print(json.dumps(totals, indent=2))

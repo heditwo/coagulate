@@ -26,6 +26,8 @@ pub struct WorldGen {
     /// The `References` of chunks loaded from a save: vanilla keeps them as saved, even if the
     /// starts around would give others now (for example after `generate_structures` changed).
     priv saved_refs: Map<i64, nbt.Compound> = Map.new()
+    /// The settings of a flat generator (`minecraft:flat`); none for noise generators.
+    pub flat: Option<FlatSettings> = .None
 }
 
 priv fn chunk_key(x: i32, z: i32) -> i64 { (x.to_i64() << 32) | (z.to_i64() & 0xFFFFFFFF) }
@@ -43,12 +45,13 @@ pub fn WorldGen.new(move pack: DataPack, preset: str, dimension: str, seed: i64)
     WorldGen.from_stem(move pack, dimension, stem, seed)?
 }
 
-/// The generator of a dimension from its `LevelStem`. Only `minecraft:noise` generators with a
-/// settings id are supported; other generators fail with `UnknownType`, so that a caller refuses
-/// the world instead of generating something else.
+/// The generator of a dimension from its `LevelStem`: `minecraft:noise` generators with a settings
+/// id, and `minecraft:flat`. Other generators fail with `UnknownType`, so that a caller refuses the
+/// world instead of generating something else.
 pub fn WorldGen.from_stem(move pack: DataPack, dimension: str, stem: std.json.Value, seed: i64) -> WorldGen fails { DataError } {
     let generator = json_field(stem, "generator")?
     let kind = full_id(json_str(json_field(generator, "type")?)?)
+    if kind == "minecraft:flat" { return WorldGen.flat_from_stem(move pack, dimension, stem, seed)? }
     if kind != "minecraft:noise" { fail DataError { fault: .UnknownType, detail: "chunk generator $kind" } }
     let settings_value = json_field(generator, "settings")?
     if !settings_value.is_str() { fail DataError { fault: .UnknownType, detail: "inline noise settings" } }
@@ -62,6 +65,33 @@ pub fn WorldGen.from_stem(move pack: DataPack, dimension: str, stem: std.json.Va
     let climate = ClimateSampler.from_settings(mut gen.rs, pack, settings)?
     let structures = StructureWorld.new(pack, settings, seed, source.clone(), gen.level_min_y, gen.level_height)?
     WorldGen { pack, dimension: full_id(dimension), gen, source, climate, zoom_seed: obfuscate_seed(seed), seed, noise_cache: Map.new(), structures, starts_cache: Map.new() }
+}
+
+/// `FlatLevelSource`: a fixed biome source, terrain from the layers, and the structure state of
+/// `createForFlat`. The noise parts (random state, positional randoms) are those of a generator
+/// that is not noise based: the overworld settings with flat heights and anchors.
+priv fn WorldGen.flat_from_stem(move pack: DataPack, dimension: str, stem: std.json.Value, seed: i64) -> WorldGen fails { DataError } {
+    let generator = json_field(stem, "generator")?
+    let reg = BiomeRegistry.from_pack(pack)?
+    let settings = FlatSettings.parse(pack, reg, json_field(generator, "settings")?)?
+    let dim_type = pack.parse("dimension_type", json_str(json_field(stem, "type")?)?)?
+    let level_min_y = json_i32(json_field(dim_type, "min_y")?)?
+    let level_height = json_i32(json_field(dim_type, "height")?)?
+    let base = "minecraft:overworld"
+    let gen = NoiseGenerator.new(pack, base, seed)?
+    gen.make_flat(settings.layers, level_min_y, level_height)
+    let source = BiomeSource.fixed(settings.biome)
+    let climate = ClimateSampler.from_settings(mut gen.rs, pack, base)?
+    let structures = StructureWorld.new(pack, base, seed, source.clone(), level_min_y, level_height)?
+    structures.gen.make_flat(settings.layers, level_min_y, level_height)
+    structures.state = StructureState.flat(structures.reg, seed, settings.overrides, mut structures.src, structures.gen.rs.samplers, structures.cs, reg.names.len())
+    WorldGen { pack, dimension: full_id(dimension), gen, source, climate, zoom_seed: obfuscate_seed(seed), seed, noise_cache: Map.new(), structures, starts_cache: Map.new(), flat: .Some(settings) }
+}
+
+/// `getSpawnHeight`: the top of the flat layers, or 64 (`SPAWN_HEIGHT`) for noise generators.
+pub fn WorldGen.spawn_height(w: WorldGen) -> i32 {
+    if w.flat is .Some(s) { return s.spawn_height(w.gen.level_min_y, w.gen.level_height) }
+    SPAWN_HEIGHT
 }
 
 /// The `NOISE_BIOMES` result of a chunk, kept for its neighbours.
@@ -110,12 +140,35 @@ pub fn WorldGen.terrain_blocks(mut w: WorldGen, cx: i32, cz: i32, carvers: bool)
 
 /// The chunk after the `TERRAIN` step: biomes, blocks, carvers and primed heightmaps.
 pub fn WorldGen.terrain(mut w: WorldGen, tags: BlockTags, cx: i32, cz: i32) -> ProtoChunk fails { DataError } {
+    if w.flat is .Some(s) { return w.flat_terrain(tags, s, cx, cz) }
     let biomes = w.biomes(cx, cz)
     let beard = w.beardifier(cx, cz)
     let t = w.gen.fill_terrain(w.pack, cx, cz, biomes, true, mut w.source, w.climate, move beard)?
     let c = ProtoChunk.new(cx, cz, w.gen.level_min_y, w.gen.level_height)
     c.biomes = biomes.ids.clone()
     c.from_terrain(t)
+    c.status = STATUS_TERRAIN
+    c.prime_heightmaps(tags, [HM_OCEAN_FLOOR, HM_WORLD_SURFACE, HM_MOTION_BLOCKING, HM_MOTION_BLOCKING_NO_LEAVES])
+    c.heightmaps[HM_WORLD_SURFACE_WG] = c.heightmaps[HM_WORLD_SURFACE].clone()
+    c.heightmaps[HM_OCEAN_FLOOR_WG] = c.heightmaps[HM_OCEAN_FLOOR].clone()
+    c
+}
+/// `FlatLevelSource.buildTerrain`: each layer inside the level fills its y; no beards, carvers or
+/// surface. Layers that do not block motion are placed too (vanilla leaves them to a fill layer
+/// feature once the decoration features exist, which gives the same blocks).
+priv fn WorldGen.flat_terrain(mut w: WorldGen, tags: BlockTags, s: FlatSettings, cx: i32, cz: i32) -> ProtoChunk {
+    let biomes = w.biomes(cx, cz)
+    let c = ProtoChunk.new(cx, cz, w.gen.level_min_y, w.gen.level_height)
+    c.biomes = biomes.ids.clone()
+    let n = std.num.min(w.gen.level_height.to_u64(), s.layers.len())
+    for i in 0..n {
+        let state = s.layers[i]
+        if is_air(state) { continue }
+        let y = w.gen.level_min_y + i.to_i32()
+        for x in 0..16 {
+            for z in 0..16 { let _ = c.put(x.to_i32(), y, z.to_i32(), state) }
+        }
+    }
     c.status = STATUS_TERRAIN
     c.prime_heightmaps(tags, [HM_OCEAN_FLOOR, HM_WORLD_SURFACE, HM_MOTION_BLOCKING, HM_MOTION_BLOCKING_NO_LEAVES])
     c.heightmaps[HM_WORLD_SURFACE_WG] = c.heightmaps[HM_WORLD_SURFACE].clone()

@@ -2,15 +2,29 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from harness.diff.test_rules import frame, number
 from harness.joinkit.wire import encode_string
-from harness.suite.chat import signed_inputs
+from harness.suite.chat import chat_inputs
+from harness.suite.client_profile import online
 from harness.suite.real_client import ClientRunner
+from harness.suite.trace import complete_trace
 
 
 class SignedInput(unittest.TestCase):
+    def test_profile_online_mode(self):
+        for profile in ("default", "village", "flat-online"):
+            self.assertTrue(online(profile))
+        for profile in ("flat", "default-offline", "protocol"):
+            self.assertFalse(online(profile))
+        for profile in ("../default", "absent-profile"):
+            with self.assertRaises(ValueError):
+                online(profile)
+        with patch("harness.suite.client_profile.read_overrides", return_value={"online-mode": "typo"}):
+            with self.assertRaises(ValueError):
+                online("flat-online")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -26,12 +40,29 @@ class SignedInput(unittest.TestCase):
         for packet, prefix in [(self.message, "09"), (self.command, "08"), (self.session, "0a")]:
             packet["hex"] = prefix + packet["hex"][2:]
 
-    def failures(self, *frames, authenticated=True):
+    def failures(self, *frames, authenticated=True, signed=True):
         records = number(list(frames))
         records[0]["started"] = "1970-01-01T00:00:00+00:00"
         records.append({"type": "end", "encryption": {"authenticated": authenticated}})
         self.path.write_text("".join(json.dumps(row) + "\n" for row in records))
-        return signed_inputs(self.path, self.rows, "probe")
+        return chat_inputs(self.path, self.rows, "probe", signed=signed)
+
+    def test_unsigned_chat_and_command(self):
+        message = self.message | {"hex": "090568656c6c6f000001a2ba078ab66bd6e04d5a9106ed000000000000"}
+        command = self.command | {"name": "chat_command", "hex": "07" + encode_string("me waves").hex()}
+        self.rows[1]["input"][1] = "/me waves"
+        self.assertEqual(self.failures(message, command, authenticated=False, signed=False), [])
+        self.assertEqual(self.failures(message, signed=False), [1])
+        self.assertEqual(self.failures(command, signed=False), [0])
+        self.assertEqual(self.failures(message, command, command, signed=False), [1])
+        self.assertEqual(self.failures(message, self.command, signed=False), [1])
+        for i in range(7, 23):
+            raw = bytearray.fromhex(message["hex"])
+            raw[i] ^= 1
+            self.assertEqual(self.failures(message | {"hex": raw.hex()}, command, signed=False), [0])
+        for bad in (message["hex"][:-2], message["hex"][:-2] + "01", message["hex"] + "00",
+                    "09" + (encode_string("other") + bytes(22)).hex()):
+            self.assertEqual(self.failures(message | {"hex": bad}, command, signed=False), [0])
 
     def test_require_session_and_authentication(self):
         self.assertEqual(self.failures(self.session, self.message, self.command), [])
@@ -45,6 +76,14 @@ class SignedInput(unittest.TestCase):
                 packet["hex"] = invalid
                 self.assertTrue(self.failures(self.session, self.message, self.command))
             packet["hex"] = raw
+
+    def test_join_without_chat_still_needs_authentication(self):
+        start = '{"type":"header"}\n{"type":"frame","seq":0,"len":1,"hex":"01"}\n'
+        for flag in (None, False, "true", 1, True):
+            end = {"type": "end", "frames": 1, "errors": [], "encryption": {"authenticated": flag}}
+            self.path.write_text(start + json.dumps(end))
+            self.assertTrue(complete_trace(self.path))
+            self.assertEqual(complete_trace(self.path, authenticated=True), flag is True)
 
     def test_unsigned_or_mistimed(self):
         unsigned = frame("play", "c2s", "chat", encode_string("hello") + bytes(22))

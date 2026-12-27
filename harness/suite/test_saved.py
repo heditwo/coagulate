@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 from harness.diff import snbt
 from harness.joinkit.wire import Tag
-from harness.suite.saved import component_value, world_problem
+from harness.suite.saved import block_data, component_value, initial_stacks, stacks, world_problem
 from harness.suite.scenario import compile_case
 
 
@@ -12,7 +12,8 @@ def saved_tag(value):
     if isinstance(value, Tag):
         return value
     if isinstance(value, dict):
-        return Tag("compound", {k: saved_tag(v) for k, v in value.items()})
+        return Tag("compound", {k: Tag("byte", v) if k == "Slot" and type(v) is int else saved_tag(v)
+                                for k, v in value.items()})
     if isinstance(value, list):
         items = [saved_tag(v) for v in value]
         return Tag("list", items, items[0].type if items else "end")
@@ -36,9 +37,37 @@ class SavedContainers(unittest.TestCase):
                 patch("harness.suite.saved.anvil.read_chunks", return_value={k: saved_tag(v) for k, v in chunks.items()}):
             return world_problem(Path("world"), {"sink": self.row})
 
+    def test_frozen_setup_stacks(self):
+        command = "item replace block -1 64 5 container.0 with apple"
+        steps = [{"rcon": command + " 1", "note": [0, "setup"]},
+                 {"rcon": command + " 3", "note": [1, "action"]}]
+        actual = stacks(block_data(self.row)["Items"])
+        self.assertEqual(initial_stacks(steps), {self.row["input"]: actual})
+        steps[0]["rcon"] = command + "[minecraft:custom_data={flag:1b}] 1"
+        expected = initial_stacks(steps)[self.row["input"]]
+        self.assertNotEqual(expected, actual)
+        self.assertEqual(expected[0][2].value["minecraft:custom_data"].value["flag"], Tag("byte", 1))
+
+    def test_direct_inventory_and_later_setup_commands(self):
+        command = ('setblock -1 64 5 minecraft:dispenser[facing=west]'
+                   '{Items:[{Slot:0b,id:"minecraft:apple",count:1},'
+                   '{Slot:4b,id:"minecraft:stone",count:3,components:{"minecraft:custom_data":{flag:1b}}}]}')
+        steps = [{"rcon": command, "note": [0, "setup"]}]
+        query = self.row["input"]
+        initial = initial_stacks(steps)[query]
+        self.assertEqual(initial[0], stacks(block_data(self.row)["Items"])[0])
+        self.assertEqual(initial[4][2].value["minecraft:custom_data"].value["flag"], Tag("byte", 1))
+        steps.append({"rcon": "item replace block -1 64 5 container.0 with apple 5", "note": [0, "setup"]})
+        modified = initial_stacks(steps)[query]
+        self.assertEqual(modified[4], initial[4])
+        self.assertEqual(modified[0][1], Tag("int", 5))
+        steps.append({"rcon": "setblock -1 64 5 air", "note": [0, "setup"]})
+        self.assertEqual(initial_stacks(steps), {})
+
     def test_saved_and_live_inventory(self):
         self.assertIsNone(self.check(self.chunk))
-        for change in ({"count": 2}, {"Slot": 1}, {"id": "minecraft:stone"}):
+        for change in ({"count": 2}, {"Slot": 1}, {"id": "minecraft:stone"}, {"Slot": Tag("int", 0)},
+                       {"count": Tag("byte", 1)}, {"unknown": 1}):
             self.chest["Items"] = [self.item | change]
             self.assertEqual(self.check(self.chunk), "saved_container.sink")
         self.chest["Items"] = []

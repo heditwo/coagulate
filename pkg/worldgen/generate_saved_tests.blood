@@ -1,0 +1,501 @@
+namespace worldgen
+
+// Proto chunks that leave the pipeline and come back (generate_saved.blood).
+
+/// The world chunk that the server keeps and saves for a generated chunk: the block entity data
+/// that generation gives merged over the defaults (pending `DUMMY` data adds nothing), and the
+/// bees of filled hives.
+priv fn saved_world_chunk(g: GeneratedChunk, status: u8) -> world.Chunk {
+    let c = g.chunk.clone()
+    c.status = status
+    for e in g.block_entity_data {
+        let (x, y, z, tag) = e
+        let .Some(fields) = tag.as_compound() else { continue }
+        if fields.get_str("id") == .Some("DUMMY") { continue }
+        let k = world.block_entity_key(x, y, z)
+        let .Some(be) = c.block_entities.get_cloned(k) else { continue }
+        let data = be.data.clone()
+        for entry in fields.entries() {
+            if entry.key != "id" && entry.key != "x" && entry.key != "y" && entry.key != "z" { data.put(entry.key, entry.value.clone()) }
+        }
+        c.block_entities.insert(k, world.BlockEntity { kind: be.kind.clone(), data })
+    }
+    for h in g.hive_bees {
+        let (x, y, z, ticks) = h
+        let k = world.block_entity_key(x, y, z)
+        let .Some(be) = c.block_entities.get_cloned(k) else { continue }
+        let data = be.data.clone()
+        data.put("bees", hive_occupants_nbt(ticks))
+        c.block_entities.insert(k, world.BlockEntity { kind: be.kind.clone(), data })
+    }
+    c
+}
+
+/// The post-processing positions grouped by section, each section in insertion order (the order
+/// that vanilla saves and that the FULL step runs).
+priv fn post_by_section(g: GeneratedChunk, min_y: i32) -> Vec<(i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32)> = []
+    for s in 0i32..64 {
+        for p in g.post_processing {
+            let (_, y, _) = p
+            if ((y - min_y) >> 4) == s { out.push(p) }
+        }
+    }
+    out
+}
+
+/// The first difference between two exports of the same chunk, as the server would keep them.
+priv fn generated_difference(a: GeneratedChunk, b: GeneratedChunk, min_y: i32) -> str {
+    let wa = saved_world_chunk(a, world.STATUS_FEATURES)
+    let wb = saved_world_chunk(b, world.STATUS_FEATURES)
+    if wa.sections.len() != wb.sections.len() { return "section count" }
+    for s in 0..wa.sections.len() {
+        for i in 0..4096u64 {
+            if wa.sections[s].blocks.get(i) != wb.sections[s].blocks.get(i) { return "block in section $s index $i" }
+            if wa.sections[s].biomes.get(i) != wb.sections[s].biomes.get(i) { return "biome in section $s index $i" }
+        }
+    }
+    if wa.block_entities.len() != wb.block_entities.len() { return "block entity count ${wa.block_entities.len()} and ${wb.block_entities.len()}" }
+    for k in wa.block_entities.keys() {
+        let .Some(ea) = wa.block_entities.get_cloned(k) else { return "block entity $k" }
+        let .Some(eb) = wb.block_entities.get_cloned(k) else { return "block entity $k missing" }
+        if ea.kind != eb.kind || ea.data != eb.data { return "block entity $k: ${nbt.compound_to_snbt(ea.data)} and ${nbt.compound_to_snbt(eb.data)}" }
+    }
+    if a.heightmaps != b.heightmaps { return "heightmaps" }
+    if a.block_ticks != b.block_ticks { return "block ticks" }
+    if a.fluid_ticks != b.fluid_ticks { return "fluid ticks" }
+    if post_by_section(a, min_y) != post_by_section(b, min_y) { return "post-processing" }
+    if a.entities.len() != b.entities.len() { return "entity count" }
+    for i in 0..a.entities.len() {
+        if !a.entities[i].equivalent(b.entities[i].clone()) { return "entity $i" }
+    }
+    ""
+}
+
+test "heightmaps pack as vanilla's SimpleBitStorage and back" {
+    let columns: Vec<i32> = []
+    for i in 0i32..256 { columns.push(-64 + (i * 37) % 385) }
+    let raw = pack_heightmap(columns, -64, 384)
+    assert raw.len() == 37
+    assert unpack_heightmap(raw, -64, 384) == .Some(columns)
+    // Seven 9-bit values per long, low bits first.
+    let low: Vec<i32> = Vec.filled(256, -63i32)
+    assert pack_heightmap(low, -64, 384)[0] == 0x0040201008040201
+    assert unpack_heightmap([1i64, 2], -64, 384).is_none()
+}
+
+test "a chunk the pipeline does not hold saves the empty generation keys" {
+    let r: Option<str> = try {
+        let p = ChunkPipeline.new("minecraft:normal", "minecraft:overworld", 12345)?
+        let g = p.generation_nbt(40, 40)
+        .Some(nbt.compound_to_snbt(g))
+    } catch { DataError { fault, detail } => .Some("failed $fault $detail") }
+    let text = r ?? ""
+    assert text.contains("Heightmaps:{}")
+    assert text.contains("block_ticks:[]") && text.contains("fluid_ticks:[]") && text.contains("entities:[]")
+}
+
+test "a forgotten chunk is not generated again" {
+    let r: Option<(str, str)> = try {
+        let p = ChunkPipeline.new("minecraft:normal", "minecraft:overworld", 12345)?
+        p.raise(0, 0, world.STATUS_TERRAIN)?
+        p.forget(0, 0)
+        let after = try {
+            p.raise(1, 0, world.STATUS_FEATURES)?
+            "generated"
+        } catch { DataError { fault, .. } => "$fault" }
+        let fresh = try {
+            p.raise(30, 30, world.STATUS_TERRAIN)?
+            "generated"
+        } catch { DataError { fault, .. } => "$fault" }
+        .Some((after, fresh))
+    } catch { DataError { fault, detail } => .Some(("failed $fault $detail", "")) }
+    let (after, fresh) = r ?? ("", "")
+    assert after == "DataFault.MissingChunk"
+    assert fresh == "generated"
+}
+
+/// Saves the 3 x 3 chunks around (cx, cz) as the server would (export, generation keys and
+/// status), forgets them and loads them back.
+priv fn save_and_reload(mut p: ChunkPipeline, cx: i32, cz: i32, center_status: u8) fails { DataError } {
+    let saved: Vec<(world.Chunk, nbt.Compound)> = []
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 {
+            let g = p.export(cx + dx, cz + dz)?
+            let status = if dx == 0 && dz == 0 { center_status } else { world.STATUS_TERRAIN }
+            saved.push((saved_world_chunk(g, status), p.generation_nbt(cx + dx, cz + dz)))
+        }
+    }
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 { p.forget(cx + dx, cz + dz) }
+    }
+    // Load them back in another order than they were saved.
+    let i = saved.len()
+    while i > 0 {
+        i -= 1
+        let (chunk, generation) = saved[i]
+        p.load_proto(chunk, generation)?
+    }
+}
+
+test "a proto chunk that is saved and loaded again continues as if it had stayed in memory" {
+    // The start chunk of the village that locate finds first from 0 0 for seed 12345: its houses
+    // give block entities that were read (chests with loot tables, bells) and pending ones (beds).
+    let (cx, cz) = (10i32, 55i32)
+    let r: Option<str> = try {
+        let a = ChunkPipeline.new("minecraft:normal", "minecraft:overworld", 12345)?
+        let b = a.clone()
+        a.raise(cx, cz, world.STATUS_FEATURES)?
+        a.raise(cx + 1, cz, world.STATUS_FEATURES)?
+        b.raise(cx, cz, world.STATUS_FEATURES)?
+        save_and_reload(mut b, cx, cz, world.STATUS_LIGHT)?
+        // The neighbour's features now write into the reloaded chunks.
+        b.raise(cx + 1, cz, world.STATUS_FEATURES)?
+        let min_y = a.wg.gen.level_min_y
+        let problem: str = ""
+        let read: u64 = 0
+        let pending: u64 = 0
+        for c in [(cx, cz), (cx + 1, cz), (cx, cz + 1), (cx + 1, cz - 1), (cx + 2, cz)] {
+            let (x, z) = c
+            let ga = a.export(x, z)?
+            for e in ga.block_entity_data {
+                if e.3.as_compound() is .Some(f) { if f.get_str("id") == .Some("DUMMY") { pending += 1 } else { read += 1 } }
+            }
+            let d = generated_difference(ga, b.export(x, z)?, min_y)
+            if d != "" && problem == "" { problem = "chunk $x $z: $d" }
+            if problem == "" && nbt.compound_to_snbt(a.generation_nbt(x, z)) != nbt.compound_to_snbt(b.generation_nbt(x, z)) { problem = "chunk $x $z: generation keys differ" }
+        }
+        if problem == "" && (read == 0 || pending == 0) { problem = "the chunks have $read read and $pending pending block entities; the test needs both" }
+        .Some(problem)
+    } catch { DataError { fault, detail } => .Some("failed $fault $detail") }
+    let problem = r ?? "no result"
+    if problem != "" { let _ = dbg(problem.clone()) }
+    assert problem == ""
+}
+// proto-sample-12345.txt: the heightmaps and PostProcessing lists of the proto chunks that a
+// vanilla server saved for seed 12345 (region files in proto-sample-12345/, written as text by
+// a script). The packing here must give back vanilla's arrays exactly.
+priv fn check_proto_sample() needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = vector_text("proto-sample-12345.txt") else { return }
+    let lines = text.lines()
+    let meta = meta_fields(name_of_sample(), lines, 5)
+    assert meta[1] == "proto-sample"
+    let maps: u64 = 0
+    let lists: u64 = 0
+    for i in 1..lines.len() {
+        let f = fields(lines[i])
+        if f[0] == "heightmap" {
+            assert f.len() == 39
+            let raw: Vec<i64> = []
+            for k in 2..f.len() { raw.push(std.num.parse_i64(f[k]) ?? 0) }
+            let .Some(columns) = unpack_heightmap(raw, -64, 384) else {
+                assert false
+                return
+            }
+            for v in columns { assert v >= -64 && v <= 320 }
+            assert pack_heightmap(columns, -64, 384) == raw
+            maps += 1
+        } else if f[0] == "post" {
+            for k in 2..f.len() {
+                let v = std.num.parse_i64(f[k]) ?? -1
+                assert v >= 0 && v < 4096
+            }
+            lists += 1
+        }
+    }
+    let _ = dbg("vanilla proto sample: $maps heightmaps, $lists post-processing lists")
+    assert maps > 0 && lists > 0
+}
+
+priv fn name_of_sample() -> str { "proto-sample-12345.txt" }
+
+test "vanilla's saved proto chunk heightmaps unpack and pack back exactly" {
+    provide { std.sys.Host } { check_proto_sample() }
+}
+
+/// The `heightmap` and `post` lines that `generation_nbt` gives for one chunk, in the form of
+/// proto-sample-12345.txt.
+priv fn generation_lines(g: nbt.Compound) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.get_compound("Heightmaps") is .Some(maps) {
+        for e in maps.entries() {
+            let line = "heightmap ${e.key}"
+            if e.value is .LongArray { value } { for v in value { line = "$line $v" } }
+            out.push(line)
+        }
+    }
+    let .Some(post) = g.get_list("PostProcessing") else { return out }
+    for s in 0..post.len() {
+        let .Some(items) = post[s].as_list() else { continue }
+        if items.is_empty() { continue }
+        let line = "post $s"
+        for o in items { line = "$line ${o.as_i64() ?? -1}" }
+        out.push(line)
+    }
+    out
+}
+
+/// Where two sample lines differ: the heightmap columns (x, z, ours, vanilla) or the whole lines.
+priv fn line_difference(a: str, b: str) -> str {
+    let fa = fields(a)
+    let fb = fields(b)
+    if fa.len() != 39 || fb.len() != 39 || fa[0] != "heightmap" || fa[1] != fb[1] {
+        let first = 0u64
+        while first < fa.len() && first < fb.len() && fa[first] == fb[first] { first += 1 }
+        return "${fa[0]} ${fa[1]}: ours ${fa.len()} fields, vanilla ${fb.len()}, first difference at field $first"
+    }
+    let ra: Vec<i64> = []
+    let rb: Vec<i64> = []
+    for k in 2..39u64 {
+        ra.push(std.num.parse_i64(fa[k]) ?? 0)
+        rb.push(std.num.parse_i64(fb[k]) ?? 0)
+    }
+    let ca = unpack_heightmap(ra, -64, 384) ?? []
+    let cb = unpack_heightmap(rb, -64, 384) ?? []
+    let out = "heightmap ${fa[1]} columns (x z ours vanilla):"
+    for i in 0..std.num.min(ca.len(), cb.len()) {
+        if ca[i] != cb[i] { out = "$out (${i % 16} ${i / 16} ${ca[i]} ${cb[i]})" }
+    }
+    out
+}
+
+/// The heightmap names of the `heightmap` lines, in order, and the `_WG` lines in full.
+priv fn order_free_lines(lines: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let names: Vec<str> = []
+    let wg: Vec<str> = []
+    for l in lines {
+        let f = fields(l)
+        if f[0] != "heightmap" || f.len() < 2 { continue }
+        names.push(f[1].clone())
+        if f[1].ends_with("_WG") { wg.push(l.clone()) }
+    }
+    (names, wg)
+}
+
+/// Vanilla ran the features of the spawn chunk and its ring in an order that is not known here,
+/// and tree placement depends on that order, so the final heightmaps and PostProcessing of these
+/// chunks are not compared. The `_WG` heightmaps do not change after `TERRAIN` (they are not in
+/// `heightmapsAfter` of the later steps), so they must be equal, and the heightmaps must come in
+/// vanilla's order.
+priv fn check_proto_sample_keys() needs { std.sys.Env, std.sys.Fs } {
+    let .Some(text) = vector_text("proto-sample-12345.txt") else { return }
+    let lines = text.lines()
+    let r: Option<str> = try {
+        let p = ChunkPipeline.new("minecraft:normal", "minecraft:overworld", 12345)?
+        let checked: u64 = 0
+        let problem = ""
+        let i: u64 = 1
+        while i < lines.len() {
+            let f = fields(lines[i])
+            i += 1
+            if f[0] != "chunk" { continue }
+            let cx = (std.num.parse_i64(f[1]) ?? 0).to_i32()
+            let cz = (std.num.parse_i64(f[2]) ?? 0).to_i32()
+            let expected: Vec<str> = []
+            while i < lines.len() && !lines[i].starts_with("chunk ") && !lines[i].starts_with("status ") {
+                expected.push(lines[i].clone())
+                i += 1
+            }
+            p.raise(cx, cz, world.STATUS_TERRAIN)?
+            let g = p.generation_nbt(cx, cz)
+            let ours = generation_lines(g)
+            let (our_names, our_wg) = order_free_lines(ours)
+            let (names, wg) = order_free_lines(expected)
+            if our_names != names { problem = "chunk $cx $cz: heightmaps ${our_names.len()} in another order" }
+            for k in 0..std.num.min(our_wg.len(), wg.len()) {
+                if our_wg[k] != wg[k] {
+                    problem = "chunk $cx $cz differs"
+                    let _ = dbg(line_difference(our_wg[k], wg[k]))
+                }
+            }
+            let post_sections: u64 = if g.get_list("PostProcessing") is .Some(l) { l.len() } else { 0 }
+            if post_sections.to_i64() != (std.num.parse_i64(f[4]) ?? -1) { problem = "chunk $cx $cz: $post_sections PostProcessing sections, vanilla ${f[4]}" }
+            checked += 1
+        }
+        let _ = dbg("vanilla proto chunks checked: $checked")
+        if checked != 24 { problem = "$checked proto chunks in the sample, expected 24" }
+        .Some(problem)
+    } catch { DataError { fault, detail } => .Some("failed $fault $detail") }
+    let problem = r ?? "no result"
+    if problem != "" { let _ = dbg(problem.clone()) }
+    assert problem == ""
+}
+
+test "generation keys of proto chunks equal vanilla's saved chunks" {
+    provide { std.sys.Host } { check_proto_sample_keys() }
+}
+
+test "restored structure starts reach the beards and features of new neighbours" {
+    let r: Option<str> = try {
+        let on = ChunkPipeline.new("minecraft:normal", "minecraft:overworld", 12345)?
+        let off = on.clone()
+        let again = on.clone()
+        // Villages adapt the terrain around their pieces, so the start chunk's neighbour has a beard.
+        let villages: Vec<str> = ["minecraft:village_plains", "minecraft:village_desert", "minecraft:village_savanna", "minecraft:village_snowy", "minecraft:village_taiga"]
+        let .Some((_, vx, _, vz)) = on.locate_structure(villages, 0, 64, 0, { _, _ => .None }) else {
+            assert false
+            return
+        }
+        let cx = vx >> 4
+        let cz = vz >> 4
+        let saved = on.structures_nbt(cx, cz)
+        on.raise(cx, cz, world.STATUS_TERRAIN)?
+        let saved_chunk = saved_world_chunk(on.export(cx, cz)?, world.STATUS_TERRAIN)
+        let saved_generation = on.generation_nbt(cx, cz)
+        let problem = ""
+        // A restart with generate_structures off: only the saved chunk has starts, and a new
+        // neighbour still gets its references and beard from them (STRUCTURE_REFERENCES reads the
+        // starts of saved chunks whatever the flag is).
+        off.set_generate_structures(false)
+        off.restore_structures(cx, cz, saved)?
+        let only = Beardifier.for_chunk(on.wg.structures.reg, on.wg.structures.pools, on.wg.starts(cx, cz), cx + 1, cz)
+        if off.wg.beardifier(cx + 1, cz).affected != only.affected { problem = "beard of the neighbour with generation off" }
+        if only.affected.is_none() { problem = "the start at $cx $cz has no beard in its neighbour" }
+        // A restart with generation on: the restored starts replace the ones that generation would
+        // make, so the neighbours' terrain and features are those of the original run.
+        again.restore_structures(cx, cz, saved)?
+        again.load_proto(saved_chunk, saved_generation)?
+        if again.structures_nbt(cx + 1, cz) != on.structures_nbt(cx + 1, cz) { problem = "references of the neighbour" }
+        on.raise(cx + 1, cz, world.STATUS_FEATURES)?
+        again.raise(cx + 1, cz, world.STATUS_FEATURES)?
+        let min_y = on.wg.gen.level_min_y
+        for n in [cx, cx + 1] {
+            let d = generated_difference(on.export(n, cz)?, again.export(n, cz)?, min_y)
+            if d != "" { problem = "chunk $n $cz after the neighbour's features: $d" }
+        }
+        .Some(problem)
+    } catch { DataError { fault, detail } => .Some("failed $fault $detail") }
+    let problem = r ?? "no result"
+    if problem != "" { let _ = dbg(problem.clone()) }
+    assert problem == ""
+}
+
+priv fn random_number(mut t: std.Tape) -> nbt.Tag {
+    let v = t.int_span(-70000, 70000)
+    match t.pick(6) {
+        0 => nbt.Tag.Byte { value: (v & 127).to_i8() },
+        1 => nbt.Tag.Short { value: (v & 32767).to_i16() },
+        2 => nbt.Tag.Int { value: v.to_i32() },
+        3 => nbt.Tag.Long { value: v * 1000000000000 },
+        4 => nbt.Tag.Float { value: v.to_f32() / 7.0 },
+        _ => nbt.Tag.Double { value: v.to_f64() * 1.0e300 },
+    }
+}
+
+priv fn random_tag(mut t: std.Tape, depth: u64) -> nbt.Tag {
+    let k = if depth == 0 { t.pick(4) } else { t.pick(8) }
+    match k {
+        0 => random_number(mut t),
+        1 => nbt.Tag.string(["minecraft:water", "minecraft:stone", "minecraft:nope", "", "DUMMY"][t.pick(5)]),
+        2 => {
+            let longs: Vec<i64> = []
+            for _ in 0..t.uint_span(0, 40) { longs.push(t.int_span(-9000000000000000000, 9000000000000000000)) }
+            nbt.Tag.LongArray { value: longs }
+        },
+        3 => nbt.Tag.IntArray { value: [1, 2] },
+        4 => {
+            let items: Vec<nbt.Tag> = []
+            for _ in 0..t.uint_span(0, 6) { items.push(random_tag(mut t, depth - 1)) }
+            nbt.Tag.list(items)
+        },
+        _ => {
+            let c = nbt.Compound.new()
+            let keys = ["x", "y", "z", "i", "t", "p", "id", "MOTION_BLOCKING", "WORLD_SURFACE_WG", "bees"]
+            for _ in 0..t.uint_span(0, 7) { c.put(keys[t.pick(10)], random_tag(mut t, depth - 1)) }
+            nbt.Tag.compound(move c)
+        },
+    }
+}
+
+test "read_generation never traps on random saved data" (seed: u64, mut t: std.Tape) {
+    let g = nbt.Compound.new()
+    let keys = ["Heightmaps", "PostProcessing", "block_ticks", "fluid_ticks", "entities", "block_entities"]
+    for _ in 0..t.uint_span(0, 8) { g.put(keys[t.pick(6)], random_tag(mut t, 3)) }
+    let cx = t.int_span(-3, 3).to_i32()
+    let cz = t.int_span(-3, 3).to_i32()
+    let r = try {
+        let s = read_generation(g, cx, cz, -64, 384)?
+        for e in s.block_ticks { assert (unpack_x(e.0) >> 4) == cx && (unpack_z(e.0) >> 4) == cz }
+        for e in s.block_entities { assert (unpack_x(e.0) >> 4) == cx && (unpack_z(e.0) >> 4) == cz }
+        for p in s.post_processing {
+            assert (unpack_x(p) >> 4) == cx && (unpack_z(p) >> 4) == cz
+            assert unpack_y(p) >= -64 && unpack_y(p) < 320
+        }
+        for h in s.heightmaps {
+            if h is .Some(columns) { assert columns.is_empty() || columns.len() == 256 }
+        }
+        true
+    } catch { DataError { fault, .. } => fault == .BadField }
+    assert r
+}
+
+test "saved offsets and integers read as vanilla's numeric tags" {
+    assert saved_offset(nbt.Tag.Int { value: 0x12345 }) == 0x2345
+    assert saved_offset(nbt.Tag.Short { value: -1 }) == 0xFFFF
+    assert saved_offset(nbt.Tag.Float { value: -1.5 }) == 0xFFFE
+    assert saved_offset(nbt.Tag.Double { value: 1.0e10 }) == 32767
+    assert saved_offset(nbt.Tag.Double { value: 0.0 / 0.0 }) == 0
+    assert saved_offset(nbt.Tag.string("5")) == 0
+    let c = nbt.Compound.new()
+    c.put("a", nbt.Tag.Long { value: 0x100000005 })
+    c.put("b", nbt.Tag.Float { value: -2.7 })
+    c.put("c", nbt.Tag.Double { value: -1.0e20 })
+    c.put("d", nbt.Tag.string("1"))
+    assert saved_int(c, "a") == .Some(5)
+    assert saved_int(c, "b") == .Some(-2)
+    assert saved_int(c, "c") == .Some(-2147483648)
+    assert saved_int(c, "d").is_none()
+}
+
+priv fn tick_tag(id: str, x: i32, y: i32, z: i32, with_priority: bool) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put("i", nbt.Tag.string(id))
+    c.put("x", nbt.Tag.Int { value: x })
+    c.put("y", nbt.Tag.Int { value: y })
+    c.put("z", nbt.Tag.Int { value: z })
+    c.put("t", nbt.Tag.Int { value: 0 })
+    if with_priority { c.put("p", nbt.Tag.Int { value: 0 }) }
+    nbt.Tag.compound(move c)
+}
+
+test "saved ticks keep the valid ticks of the chunk once each" {
+    let g = nbt.Compound.new()
+    g.put("fluid_ticks", nbt.Tag.list([
+        tick_tag("minecraft:water", 17, 60, 18, true),
+        tick_tag("minecraft:water", 17, 60, 18, true),
+        tick_tag("minecraft:lava", 40, 60, 18, true),
+        tick_tag("minecraft:nope", 18, 60, 18, true),
+        tick_tag("minecraft:lava", 19, 60, 18, false),
+        nbt.Tag.Int { value: 3 },
+        tick_tag("minecraft:lava", 20, -64, 31, true),
+    ]))
+    let ticks = saved_ticks(g, "fluid_ticks", true, 1, 1)
+    let water = vanilla.Registry.FLUID.entry_id("minecraft:water") ?? 0
+    let lava = vanilla.Registry.FLUID.entry_id("minecraft:lava") ?? 0
+    assert ticks == [(pack_block_pos(17, 60, 18), water), (pack_block_pos(20, -64, 31), lava)]
+    g.put("block_ticks", nbt.Tag.string("not a list"))
+    assert saved_ticks(g, "block_ticks", false, 1, 1).is_empty()
+}
+
+priv fn air_terrain_chunk(cx: i32, cz: i32) -> world.Chunk {
+    let sections: Vec<world.Section> = []
+    for _ in 0..24 { sections.push(world.Section.uniform(AIR, 0, AIR)) }
+    world.Chunk { x: cx, z: cz, sections, status: world.STATUS_TERRAIN }
+}
+
+test "load_proto refuses chunk coordinates outside vanilla's chunk bounds before reading blocks" {
+    let made: Option<ChunkPipeline> = try { .Some(ChunkPipeline.new("minecraft:normal", "minecraft:overworld", 12345)?) } catch { DataError { .. } => .None }
+    let .Some(p) = made else { assert false; return }
+    let outside: Vec<(i32, i32)> = [
+        (MAX_CHUNK_COORDINATE + 1, 0), (0, MAX_CHUNK_COORDINATE + 1), (-MAX_CHUNK_COORDINATE - 1, 0), (0, -MAX_CHUNK_COORDINATE - 1),
+        (134217728, 0), (0, 134217728), (2147483647, 0), (0, 2147483647), (-2147483648, 0), (0, -2147483648), (-2147483648, 2147483647),
+    ]
+    for (cx, cz) in outside {
+        let refused = try { p.load_proto(air_terrain_chunk(cx, cz), nbt.Compound.new())?; false } catch { DataError { fault, .. } => fault == .BadField }
+        assert refused
+    }
+    for (cx, cz) in [(MAX_CHUNK_COORDINATE, 0i32), (0, -MAX_CHUNK_COORDINATE), (-MAX_CHUNK_COORDINATE, MAX_CHUNK_COORDINATE)] {
+        let loaded = try { p.load_proto(air_terrain_chunk(cx, cz), nbt.Compound.new())?; true } catch { DataError { fault, detail } => { let _ = dbg("$cx $cz: $fault $detail"); false } }
+        assert loaded
+    }
+}

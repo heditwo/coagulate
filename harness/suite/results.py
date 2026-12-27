@@ -1,37 +1,37 @@
+from functools import cache
 import json
 import math
 import re
 
-from harness.diff import compare_runs, plan as harness_plan, snbt
+from harness.diff import anvil, compare_runs, snbt
 from harness.diff.plan import PRELUDE
-from .chat import signed_inputs
+from harness.joinkit.decoders import blocks_report
+from .chat import chat_inputs
+from .client_profile import online
 from .inventory import missing_actions
-from .saved import BLOCK_QUERY, block_data, reloaded, stacks, world_problem
-from .scenario import BLOCK_TEST, CONTROL_FIELDS
+from .saved import (BLOCK_QUERY, PLACED_STACK, RELEASE_ARENA, RELEASE_REPLY, block_data, initial_stacks,
+                    reloaded, stacks, world_problem)
+from .scenario import BLOCK_TEST, CONTROL_FIELDS, CONTROL_REPLIES, ENTITY_COUNT
 from .sound import pitches
+from .trace import barrier_failure, client_barrier_failure, complete_trace
+from .trees import check_tree, compare_trees, setup_reply, tree_box
 
-EVIDENCE_VERSION = 4 if hasattr(harness_plan, "BARRIER_PING") else 3
+EVIDENCE_VERSION = 8
 TIME = re.compile(r"The game time is (-?\d+) tick\(s\)")
+POSITIVE_COUNT = re.compile(r"Test passed\. Count: [1-9][0-9]*")
+SETUP_ENTITY = re.compile(r"execute if entity @e\[type=(?:minecraft:)?[a-z0-9_]+,tag=[a-zA-Z0-9_-]+\]")
 TAGGED_ENTITY = re.compile(r"data get entity @e\[tag=([a-zA-Z0-9_-]+),limit=1\]")
 COMMAND_ERROR = re.compile(r"unknown (?:or incomplete )?command|not implemented|unsupported command", re.I)
 EXECUTION_ERROR = "An unexpected error occurred while trying to execute that command"
 
 
-def complete_trace(path):
-    if not path.is_file():
-        return False
-    with path.open("rb") as stream:
-        header = json.loads(next(stream, b"{}"))
-        if header.get("type") != "header":
-            return False
-        for count, line in enumerate(stream):
-            frame = json.loads(line)
-            if frame.get("type") == "end":
-                return (count > 0 and frame.get("frames") == count and not frame.get("errors")
-                        and not stream.read(1))
-            if frame.get("type") != "frame" or frame.get("error") or not frame.get("hex"):
-                return False
-    return False
+@cache
+def block_states():
+    report = blocks_report()
+    states = frozenset(report.get("names", {}).values())
+    if not states or len(states) != report.get("count"):
+        raise ValueError("Missing or incomplete vanilla block report")
+    return states
 
 
 def changed(a, b):
@@ -57,6 +57,25 @@ def observation_output(record):
     return output
 
 
+def hand_matches(action, output):
+    if "hold" in action:
+        player, item, slot = action["hold"][:3]
+    else:
+        player, slot = action["slot"]
+        item = None
+    prefix = f"{player} has the following entity data: "
+    if not isinstance(output, str) or not output.startswith(prefix):
+        return False
+    inventory = snbt.parse(output[len(prefix):])
+    if not isinstance(inventory, list) or any(
+            not isinstance(stack, dict) or not re.fullmatch(r"-?\d+b", str(stack.get("Slot"))) for stack in inventory):
+        return False
+    matches = [stack for stack in inventory if stack["Slot"] == f"{slot}b"]
+    if item is None:
+        return not matches
+    return len(matches) == 1 and matches[0].get("id") == json.dumps(item) and matches[0].get("count") == "1"
+
+
 def has_change(records, indices):
     initial = None
     for index in indices:
@@ -64,6 +83,10 @@ def has_change(records, indices):
         output = observation_output(row)
         if BLOCK_QUERY.fullmatch(row["input"]):
             value = stacks(block_data(row)["Items"])
+        elif ENTITY_COUNT.fullmatch(row["input"]):
+            if not POSITIVE_COUNT.fullmatch(output):
+                continue
+            value = output
         elif row["input"].startswith("execute if block "):
             if output not in ("Test passed", "Test failed"):
                 continue
@@ -148,8 +171,33 @@ def nbt_field(diff, candidate):
         return ""
 
 
+def same_input(actual, planned):
+    if type(actual) is not type(planned):
+        return False
+    if isinstance(planned, list):
+        return len(actual) == len(planned) and all(same_input(a, b) for a, b in zip(actual, planned))
+    if isinstance(planned, dict):
+        return actual.keys() == planned.keys() and all(same_input(actual[k], v) for k, v in planned.items())
+    return actual == planned
+
+
 def observation_indices(scenario):
     return {i for i, step in enumerate(scenario["steps"]) if step["note"][1] not in CONTROL_FIELDS}
+
+
+def unreported_outputs(name, records, candidate, diffs):
+    if len(records) != 2:
+        return
+    reported = {entry["key"].split(" ", 2)[1] for entry in diffs
+                if entry["kind"] == "observation" and entry.get("field") == "output"
+                and entry["key"].startswith("step ")}
+    lanes = {compare_runs.REFERENCE: {"steps": records["java-ref"]},
+             compare_runs.CANDIDATE: {"steps": records[candidate]}}
+    for entry in compare_runs.compare_steps(name, lanes):
+        if entry["field"] == "output" and entry["key"].split(" ", 2)[1] not in reported:
+            if candidate != compare_runs.CANDIDATE:
+                entry[candidate] = entry.pop(compare_runs.CANDIDATE)
+            yield entry
 
 
 def failed_evidence(scenario, field, error):
@@ -191,6 +239,7 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
     offset = len(prelude)
     plan = [{"rcon": command, "note": (None, "prelude")} for command in prelude] + scenario["steps"]
     observations = observation_indices(scenario)
+    placed = initial_stacks(scenario["steps"])
     if scenario.get("reference_runs", 1) != 1 or any(folder.glob("java-ref-*")):
         raise ValueError("Suite cases require exactly one reference lane")
     if not observations:
@@ -200,7 +249,10 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
     seeds = {}
     lane_records = {}
     reloads = {}
+    trees = {}
+    tree_summary = None
     candidate = candidate_lane(folder)
+    players = {step["join"] for step in plan if "join" in step}
     for lane in ("java-ref", candidate):
         path = folder / lane / "result.json"
         if not path.is_file():
@@ -228,6 +280,11 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
             issues.append((-1, lane + ".client_error"))
             checked.clear()
             continue
+        traces = {trace.stem for trace in (path.parent / "traces").glob("*.jsonl")}
+        if bots.keys() - players or traces - players:
+            issues.append((-1, lane + ".unexpected_player"))
+            checked.clear()
+            continue
         seeds[lane] = {}
         sound[lane] = pitches(path.parent, records, seeds=seeds[lane])
         lane_records[lane] = records
@@ -235,6 +292,12 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
         base = None
         verified_tick = None
         joined = False
+        baseline_index = next((n for n, step in enumerate(plan) if step["note"] == [0, "clock"]), None)
+        if baseline_index is None:
+            raise ValueError("Missing tick 0 clock")
+        baseline_reply = (TIME.fullmatch(str(records[baseline_index].get("output")))
+                          if baseline_index < len(records) else None)
+        planned_base = int(baseline_reply[1]) if baseline_reply else None
         if len(records) > len(plan):
             issues.append((len(plan), lane + ".unexpected_step"))
         for index, step in enumerate(plan):
@@ -255,22 +318,41 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
             phase = "prelude" if i < 0 else "steps"
             kind, = step.keys() - {"note", "settle"}
             needs_output = kind not in ("sleep", "wait_ticks") or i in observations
-            if (record.get("step") != index or record.get("phase") != phase or record.get("kind") != kind
-                    or record.get("input") != step[kind] or "expect" in record or record.get("error") or record.get("errors")
+            if (type(record.get("step")) is not int or record["step"] != index
+                    or record.get("phase") != phase or record.get("kind") != kind
+                    or not same_input(record.get("input"), step[kind]) or "expect" in record
+                    or record.get("error") or record.get("errors")
                     or (i in observations and isinstance(record.get("output"), str) and not record["output"].strip())
                     or "output" not in record or (needs_output and record["output"] is None)):
                 issues.append((index, lane + (".missing_observation" if i in observations else ".invalid_step")))
                 checked.discard(i)
-                if tick == 0 and field in ("clock", "freeze"):
+                if i not in observations and field != "clock":
+                    checked.difference_update(range(i, len(scenario["steps"])))
+                if tick == 0 and field == "clock":
                     checked.clear()
                 continue
+            if i in observations and kind == "client_block" and record["output"] not in block_states():
+                issues.append((index, lane + ".invalid_block_state"))
+                checked.discard(i)
             if scenario["profile"] == "village":
-                if field == "freeze" and record["output"] != "The game is frozen":
-                    issues.append((index, lane + ".freeze"))
-                    checked.clear()
                 if i in observations and not structure_data(record["input"], record["output"]):
                     issues.append((index, lane + ".missing_structure_data"))
                     checked.discard(i)
+            if (field == "setup" and kind == "rcon" and BLOCK_TEST.fullmatch(record["input"])
+                    and record["output"] != "Test passed"):
+                issues.append((index, lane + ".missing_setup_block"))
+                checked.clear()
+            if (field == "setup" and kind == "rcon" and SETUP_ENTITY.fullmatch(record["input"])
+                    and record["output"] != "Test passed. Count: 1"):
+                issues.append((index, lane + ".setup_entity_count"))
+                checked.clear()
+            if field == "check_hand" and not hand_matches(plan[index - 1], record["output"]):
+                issues.append((index, lane + ".initial_hand"))
+                checked.clear()
+            if (i in observations and kind == "rcon" and ENTITY_COUNT.fullmatch(record["input"])
+                    and record["output"] != "Test failed" and not POSITIVE_COUNT.fullmatch(record["output"])):
+                issues.append((index, lane + ".invalid_entity_count"))
+                checked.discard(i)
             if (i in observations and kind == "rcon" and BLOCK_TEST.fullmatch(record["input"])
                     and record["output"] not in ("Test passed", "Test failed")):
                 issues.append((index, lane + ".invalid_block_test"))
@@ -284,19 +366,58 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                 joined = True
                 if not isinstance(record["output"], dict) or record["output"].get("spawned") is not True:
                     issues.append((index, lane + ".spawn"))
+                    checked.difference_update(range(i, len(scenario["steps"])))
                 trace = path.parent / "traces" / (step["join"] + ".jsonl")
-                if step["join"] not in bots or not complete_trace(trace):
+                authenticated = online(scenario["profile"])
+                if step["join"] not in bots or not complete_trace(trace, authenticated=authenticated):
                     issues.append((index, lane + ".trace"))
+                    checked.clear()
                 else:
                     for failed in missing_actions(trace, records, step["join"]):
                         issues.append((failed, lane + ".inventory_input"))
-                    if scenario.get("client") == "vanilla" and scenario["profile"] == "default":
-                        for failed in signed_inputs(trace, records, step["join"]):
-                            issues.append((failed, lane + ".missing_signed_input"))
+                        checked.difference_update(range(failed - offset, len(scenario["steps"])))
+                    real = scenario.get("client") == "vanilla"
+                    if evidence_version >= (8 if real else 6):
+                        check_barrier = client_barrier_failure if real else barrier_failure
+                        failed = check_barrier(trace, plan, step["join"], index)
+                        if failed is not None:
+                            issues.append((failed, lane + ".barrier"))
+                            checked.difference_update(range(failed - offset, len(scenario["steps"])))
+                    if not real or authenticated:
+                        for failed in chat_inputs(trace, records, step["join"], signed=real):
+                            issues.append((failed, lane + (".missing_signed_input" if real else ".missing_chat_input")))
+                            checked.difference_update(range(failed - offset, len(scenario["steps"])))
+            if kind == "rcon" and (target := PLACED_STACK.fullmatch(record["input"])):
+                position = target[1].replace(" ", ", ")
+                reply = str(record["output"])
+                if not re.fullmatch(rf"Replaced 1 slot\(s\) at {position} with \[.+\]", reply):
+                    issues.append((index, lane + ".item_replace"))
+                    checked.difference_update(range(i, len(scenario["steps"])))
             if field in containers:
                 containers[field] = record
+            if tick == 0 and i in observations and kind == "rcon" and record["input"] in placed:
+                contents = stacks(block_data(record)["Items"])
+                if any(contents.get(slot) != stack for slot, stack in placed[record["input"]].items()):
+                    issues.append((index, lane + ".initial_stack"))
+                    checked.clear()
+            if ("tree" in scenario and field == "setup" and kind == "rcon"
+                    and record["output"] != setup_reply(step["rcon"])):
+                issues.append((index, lane + ".tree_setup"))
+                checked.clear()
+            if "tree" in scenario and field == "plant" and tick == 0 and record["output"] != "Test passed":
+                issues.append((index, lane + ".missing_plant"))
+                checked.clear()
+            if ("tree" in scenario and step.get("rcon") == "save-off"
+                    and record["output"] != "Automatic saving is now disabled"):
+                issues.append((index, lane + ".save_off"))
+            if field == "finish" and step.get("rcon") == RELEASE_ARENA and record["output"] != RELEASE_REPLY:
+                issues.append((index, lane + ".arena_release"))
             if "save" in step:
+                if record["output"] != "Saving the game (this may take a moment!)Saved the game":
+                    issues.append((index, lane + ".save_failed"))
                 problem = world_problem(path.parent / "world", containers)
+                if not problem and "tree" in scenario:
+                    trees[lane] = tree_box(anvil.read_chunks(path.parent / "world"))
                 if not problem and scenario.get("restart"):
                     setup, readings = reloaded(path.parent, scenario, server)
                     problem = world_problem(path.parent / "world", readings)
@@ -304,6 +425,10 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                         problem = "reload." + problem
                     else:
                         reloads[lane] = setup, {key: block_data(row) for key, row in readings.items()}
+                        if plan[index - 1].get("rcon") == RELEASE_ARENA:
+                            for key, row in containers.items():
+                                if block_data(row) != reloads[lane][1][key]:
+                                    issues.append((index, lane + ".reload.block_data." + key))
                 if problem:
                     issues.append((index, lane + "." + problem))
             if field == "clock":
@@ -318,8 +443,10 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                     verified_tick = tick
             if joined and evidence_version >= 4:
                 end = TIME.fullmatch(str(record.get("end_game_time")))
-                if not end or ((field == "clock" or i in observations)
-                               and (base is None or int(end[1]) - base != tick)):
+                timed = field == "clock" or i in observations or ("tree" in scenario and field in ("action", "finish"))
+                expected_tick = max(0, tick - 1) if field == "action" else tick
+                if not end or ((timed or evidence_version >= 5) and planned_base is not None
+                               and int(end[1]) - planned_base != expected_tick):
                     issues.append((index, lane + ".end_game_time"))
                     if field == "clock":
                         verified_tick = None
@@ -339,8 +466,16 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                 output = str(record.get("output"))
                 if COMMAND_ERROR.search(output) or "<--[HERE]" in output:
                     issues.append((index, "invalid_reference_command"))
+                    if i in observations:
+                        checked.discard(i)
+                    else:
+                        checked.difference_update(range(i, len(scenario["steps"])))
                 if field in ("setup", "arena") and "not loaded" in output.lower():
                     issues.append((index, "unloaded_arena"))
+                    checked.clear()
+            if field in CONTROL_REPLIES and record["output"] != CONTROL_REPLIES[field]:
+                issues.append((index, lane + ".control_reply"))
+                checked.difference_update(range(i, len(scenario["steps"])))
     absent = {step["note"][1] for i, step in enumerate(scenario["steps"])
               if i in observations and i not in checked and step["note"][0] == 0
               and TAGGED_ENTITY.fullmatch(step.get("rcon", ""))}
@@ -353,6 +488,16 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
             if not has_change(records, verified):
                 checked.difference_update(indices)
                 issues.append((offset + max(indices), lane + ".no_change"))
+    if "tree" in scenario and issues:
+        checked.clear()
+    elif "tree" in scenario:
+        if len(trees) != 2:
+            issues.append((len(plan) - 1, "tree.missing_box"))
+        else:
+            tree_summary = compare_trees(trees["java-ref"], trees[candidate])
+            if "position" in tree_summary:
+                issues.append((len(plan) - 1, f"tree.block{tuple(tree_summary['position'])}"))
+            check_tree(trees["java-ref"], scenario["tree"])
     if scenario.get("restart") and (len(reloads) != 2 or reloads["java-ref"] != reloads[candidate]):
         issues.append((len(plan) - 1, "reload.mismatch"))
     if any(0 <= index < offset for index, _ in issues):
@@ -367,10 +512,16 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
             issues.append((index, ".sound.seed"))
     unsupported = False
     mismatches = set()
-    for diff in diffs:
+    if (not issues and not diffs and not exit_code and (folder / "scenario.json").is_file()
+            and any("join" in step or "save" in step for step in scenario["steps"])):
+        replay = compare_runs.compare_scenario(str(folder), candidate)
+        if replay["unstable"] or replay["negative_control"]:
+            raise ValueError("Invalid differential replay")
+        diffs = replay["diffs"]
+    for diff in [*diffs, *unreported_outputs(scenario["name"], lane_records, candidate, diffs)]:
         match = re.match(r"step (\d+)", str(diff.get("step", diff["key"])))
         index = int(match[1]) if match else -1
-        if diff["kind"] == "world":
+        if diff["kind"] == "world" or (diff["kind"] == "run" and diff["key"] in ("java-ref/world", candidate + "/world")):
             index = next((n for n, step in enumerate(plan) if "save" in step), -1)
         if diff["kind"] == "observation":
             mismatches.add(index - offset)
@@ -384,6 +535,8 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
             unsupported = True
     counts = {"observations_planned": len(observations), "observations_compared": len(checked),
               "observations_equal": len(checked - mismatches)}
+    if tree_summary is not None:
+        counts["tree_blocks"] = tree_summary
     if sound.get("java-ref"):
         counts["sound_pitches"] = sound
         counts["sound_seeds"] = seeds

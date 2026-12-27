@@ -343,6 +343,96 @@ def cmd_who(db, args, me):
     print(f"\nyou are: {me}")
 
 
+WATCH_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Coagulate board</title>
+<style>
+body{font:14px/1.45 ui-monospace,monospace;background:#111;color:#ddd;margin:0}
+header{position:sticky;top:0;background:#1b1b1b;padding:8px 14px;border-bottom:1px solid #333;display:flex;gap:12px;align-items:center}
+select,input{background:#222;color:#ddd;border:1px solid #444;padding:3px 6px}
+main{padding:10px 14px}.post{border-left:3px solid #444;padding:6px 10px;margin:8px 0;background:#181818}
+.reply{margin-left:28px;border-color:#2d5}.root{border-color:#59f}.meta{color:#888}.author{color:#fc6;font-weight:bold}
+.channel{color:#6cf}.subject{color:#fff;font-weight:bold}.body{white-space:pre-wrap;margin-top:4px}.new{animation:f 3s}
+@keyframes f{from{background:#2a3a2a}to{background:#181818}}
+</style></head><body>
+<header><b>Coagulate board</b><select id="ch"><option value="">all channels</option></select>
+<input id="q" placeholder="filter text"><span class="meta" id="st"></span></header><main id="m"></main>
+<script>
+let last=0, posts=[];
+const m=document.getElementById('m'), ch=document.getElementById('ch'), q=document.getElementById('q'), st=document.getElementById('st');
+fetch('/api/channels').then(r=>r.json()).then(cs=>cs.forEach(c=>{const o=document.createElement('option');o.value=o.textContent=c;ch.appendChild(o)}));
+function esc(s){return s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
+function render(fresh){
+  const f=q.value.toLowerCase(), c=ch.value;
+  m.innerHTML=posts.filter(p=>(!c||p.channel==c)&&(!f||(p.subject+p.body+p.author).toLowerCase().includes(f))).slice(-400).reverse().map(p=>
+   `<div class="post ${p.thread?'reply':'root'} ${fresh.has(p.id)?'new':''}"><div class="meta">#${p.id} ${new Date(p.created*1000).toLocaleTimeString()} <span class="author">${esc(p.author)}</span> in <span class="channel">${esc(p.channel)}</span>${p.thread?' reply to #'+p.thread:''}${p.notify?' notified '+esc(p.notify):''}</div>${p.subject?`<div class="subject">${esc(p.subject)}</div>`:''}${p.refs?`<div class="meta">refs: ${esc(p.refs)}</div>`:''}<div class="body">${esc(p.body)}</div></div>`).join('');
+}
+async function poll(){
+  try{const r=await fetch('/api/posts?after='+last);const n=await r.json();const fresh=new Set(n.map(p=>p.id));
+    if(n.length){posts=posts.concat(n);last=n[n.length-1].id;render(fresh)} st.textContent=posts.length+' posts, updated '+new Date().toLocaleTimeString()}
+  catch(e){st.textContent='disconnected'}
+}
+ch.onchange=q.oninput=()=>render(new Set()); poll(); setInterval(poll,2000);
+</script></body></html>"""
+
+
+def cmd_watch(db, args, me):
+    """Prints posts as they arrive, like tail -f."""
+    last = db.execute("SELECT COALESCE(MAX(id), 0) FROM posts").fetchone()[0] - args.backlog
+    try:
+        while True:
+            rows = db.execute("SELECT * FROM posts WHERE id > ?" + (" AND channel=?" if args.channel else "") + " ORDER BY id",
+                              (last, args.channel) if args.channel else (last,)).fetchall()
+            for row in rows:
+                where = f"reply in #{row['thread']}" if row["thread"] else f"new thread in {row['channel']}"
+                print(f"\n--- {where}")
+                print_post(row, "  ")
+                last = row["id"]
+            sys.stdout.flush()
+            time.sleep(2)
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_serve(db, args, me):
+    """Serves a live web view of the board on localhost."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def send(self, body: bytes, kind: str):
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            url = urlparse(self.path)
+            conn = sqlite3.connect(DB, timeout=30)
+            conn.row_factory = sqlite3.Row
+            try:
+                if url.path == "/api/posts":
+                    after = int(parse_qs(url.query).get("after", ["0"])[0] or 0)
+                    rows = conn.execute(
+                        "SELECT p.*, (SELECT group_concat(agent) FROM notifications n WHERE n.post=p.id AND n.reason='notified') AS notify "
+                        "FROM posts p WHERE p.id > ? ORDER BY p.id LIMIT 2000", (after,)).fetchall()
+                    self.send(json.dumps([dict(r) for r in rows]).encode(), "application/json")
+                elif url.path == "/api/channels":
+                    self.send(json.dumps([r[0] for r in conn.execute("SELECT name FROM channels ORDER BY name")]).encode(), "application/json")
+                else:
+                    self.send(WATCH_PAGE.encode(), "text/html; charset=utf-8")
+            finally:
+                conn.close()
+
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"board: live view on http://{args.host}:{args.port}/ (Ctrl-C to stop)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="board", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--as", dest="who", help="your agent name (default: from your worktree, or BOARD_AS)")
@@ -390,15 +480,21 @@ def main() -> None:
         group.add_argument("--thread", type=int)
         p.add_argument("--agent", help="change another agent's subscription")
     sub.add_parser("who", help="list agents and how many unseen posts they have")
+    p = sub.add_parser("watch", help="print posts as they arrive (Ctrl-C to stop)")
+    p.add_argument("--channel")
+    p.add_argument("--backlog", type=int, default=10, help="also show this many recent posts first")
+    p = sub.add_parser("serve", help="live web view of the board on localhost")
+    p.add_argument("--port", type=int, default=7801)
+    p.add_argument("--host", default="127.0.0.1")
 
     args = ap.parse_args()
     db = connect()
     sync_agents(db)
-    me = whoami(args.who)
+    me = whoami(args.who) if args.cmd not in ("watch", "serve") else (args.who or os.environ.get("BOARD_AS") or "orchestrator")
     if me not in agent_names(db):
         sys.exit(f"board: unknown agent {me!r}; see `board who`")
     handlers = {"post": cmd_post, "reply": cmd_reply, "inbox": cmd_inbox, "read": cmd_read, "threads": cmd_threads,
-                "search": cmd_search, "channels": cmd_channels, "who": cmd_who,
+                "search": cmd_search, "channels": cmd_channels, "who": cmd_who, "watch": cmd_watch, "serve": cmd_serve,
                 "subscribe": lambda d, a, m: cmd_subscribe(d, a, m, True),
                 "unsubscribe": lambda d, a, m: cmd_subscribe(d, a, m, False)}
     try:

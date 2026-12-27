@@ -1,20 +1,31 @@
 from pathlib import Path
 import json
+import math
 import re
 
-from .saved import BLOCK_QUERY
+from .saved import BLOCK_QUERY, RELEASE_ARENA, RESTORE_REPLY
+from .trees import VARIANTS, tree_case
 
 HERE = Path(__file__).resolve().parent
 HARNESS = HERE.parent
 CACHE = Path.home() / ".cache/coagulate"
 TIERS = ("fast", "nightly", "exhaustive")
-CONTROL_FIELDS = {"freeze", "arena", "setup", "advance", "action", "finish", "clock"}
+CONTROL_FIELDS = {"freeze", "arena", "setup", "advance", "action", "finish", "clock", "check_hand"}
+CONTROL_REPLIES = {"freeze": "The game is frozen", "arena": RESTORE_REPLY, "advance": "Stepping 1 tick(s)"}
 BLOCK_TEST = re.compile(r"execute if block -?\d+ -?\d+ -?\d+ \S+")
+ENTITY_COUNT = re.compile(r"execute if entity @e\[type=(?:minecraft:)?[a-z0-9_]+\]")
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate field in the scenario")
+    return fields
 
 
 def authored(tier):
     for path in sorted((HARNESS / "scenarios/suite").glob("*/*.json")):
-        case = json.loads(path.read_text())
+        case = json.loads(path.read_text(), object_pairs_hook=unique_fields)
         if TIERS.index(case.pop("tier")) <= TIERS.index(tier):
             yield path.parent.name, path.stem, case
 
@@ -36,13 +47,18 @@ def compile_case(area, name, case):
     if any(not re.fullmatch("[a-z0-9_-]+", key) for key in (area, name)):
         raise ValueError((area, name))
     extra = case.keys() - {"profile", "prelude", "setup", "ticks", "at", "observe", "finish", "client",
-                           "require_change", "change_from", "saved_containers"}
+                           "require_change", "change_from", "saved_containers", "tree"}
     if case.get("client", "joinkit") not in ("joinkit", "vanilla"):
         raise ValueError("Unknown client")
     ticks = case["ticks"]
     at = case.get("at", {})
-    if extra or type(ticks) != int or not 0 <= ticks <= 10000 or not case["observe"]:
+    if (extra or type(ticks) != int or not 0 <= ticks <= 10000 or not isinstance(case["observe"], dict)
+            or not case["observe"] or not all(isinstance(k, str) and k.strip() for k in case["observe"])):
         raise ValueError(f"invalid case {area}/{name}: {extra}")
+    if not isinstance(at, dict) or not all(isinstance(k, str) for k in at):
+        raise ValueError("at must map tick numbers to action lists")
+    if any(not isinstance(group, list) for group in (case.get("setup", []), case.get("finish", []), *at.values())):
+        raise ValueError("Use a list for each action sequence")
     if CONTROL_FIELDS.intersection(case["observe"]):
         raise ValueError("Choose observation names that do not match control steps")
     changes = case.get("require_change", [])
@@ -50,8 +66,9 @@ def compile_case(area, name, case):
             not isinstance(field, str) or not isinstance(case["observe"].get(field), str)
             or not (case["observe"][field].startswith("data get entity ")
                     or BLOCK_TEST.fullmatch(case["observe"][field])
+                    or ENTITY_COUNT.fullmatch(case["observe"][field])
                     or BLOCK_QUERY.fullmatch(case["observe"][field])) for field in changes):
-        raise ValueError("require_change needs entity data, a block test or a container query")
+        raise ValueError("require_change needs entity data, an entity count, a block test or a container query")
     if changes and not ticks:
         raise ValueError("require_change needs at least two observations per field")
     change_from = case.get("change_from", 0)
@@ -62,13 +79,15 @@ def compile_case(area, name, case):
             not isinstance(field, str) or not isinstance(case["observe"].get(field), str)
             or not BLOCK_QUERY.fullmatch(case["observe"][field]) for field in containers):
         raise ValueError("saved_containers needs names of full block queries at fixed positions")
-    if containers and case.get("finish") != [{"save": True}]:
-        raise ValueError("saved_containers requires a save immediately after the final observations")
+    if containers and case.get("finish") not in ([{"save": True}], [RELEASE_ARENA, {"save": True}]):
+        raise ValueError("saved_containers requires a final save with an optional arena release")
     if any(not k.isdecimal() or str(int(k)) != k or int(k) > ticks for k in at):
         raise ValueError(f"invalid tick in {name}")
     steps = []
 
     def emit(tick, field, action):
+        if field not in CONTROL_FIELDS and isinstance(action, dict) and not ({"rcon", "client_block"} & action.keys()):
+            raise ValueError("An observation needs a command or a client block reading")
         if isinstance(action, dict) and set(action) == {"structure"}:
             for command in structure(action["structure"]):
                 emit(tick, field, command)
@@ -77,6 +96,11 @@ def compile_case(area, name, case):
         if (not isinstance(step, dict) or len(step.keys() - {"settle"}) != 1
                 or {"expect", "note", "phase"} & step.keys()):
             raise ValueError(action)
+        if "rcon" in step and (not isinstance(step["rcon"], str) or not step["rcon"].strip()):
+            raise ValueError("Empty command")
+        settle = step.get("settle", 0)
+        if type(settle) not in (int, float) or settle < 0 or not math.isfinite(settle):
+            raise ValueError("Invalid settle time")
         if "join" in step and not re.fullmatch("[a-zA-Z0-9_]{1,16}", step["join"]):
             raise ValueError("invalid player name")
         steps.append(dict(step, note=[tick, field]))
@@ -86,7 +110,20 @@ def compile_case(area, name, case):
         emit(0, "clock", "time query gametime")
     emit(0, "arena", {"rcon": "forceload add -16 -16 15 15", "settle": 1})
     for action in case.get("setup", []):
-        emit(0, "setup", action)
+        if isinstance(action, dict) and "check_hand" in action:
+            previous = steps[-1]
+            selection = previous.get("hold") or previous.get("slot")
+            expected_length = (3, 4) if "hold" in previous else (2,)
+            if (len(action) != 1 or action["check_hand"] is not True or not isinstance(selection, list)
+                    or len(selection) not in expected_length or not isinstance(selection[0], str)
+                    or not re.fullmatch("[a-zA-Z0-9_]{1,16}", selection[0])):
+                raise ValueError("check_hand must follow hold or slot")
+            slot = selection[2] if "hold" in previous else selection[1]
+            if type(slot) is not int or not 0 <= slot < 9:
+                raise ValueError("check_hand needs a hotbar slot")
+            emit(0, "check_hand", f"data get entity {selection[0]} Inventory")
+        else:
+            emit(0, "setup", action)
     for tick in range(ticks + 1):
         for action in at.get(str(tick), []):
             emit(tick, "action", action)
@@ -103,6 +140,10 @@ def compile_case(area, name, case):
     if not re.fullmatch("[a-z0-9-]+", profile):
         raise ValueError("invalid lab profile")
     compiled = {"name": f"{area}--{name}", "profile": profile, "steps": steps}
+    if "tree" in case:
+        if case["tree"] not in VARIANTS or case != tree_case(case["tree"]):
+            raise ValueError("A tree case needs the complete planting, bone-meal and save sequence")
+        compiled["tree"] = case["tree"]
     if changes:
         compiled["require_change"] = changes
         if change_from:

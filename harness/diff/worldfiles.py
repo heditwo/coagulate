@@ -18,6 +18,13 @@ SKIPPED = {"session.lock", "level.dat"}
 LEVEL_VOLATILE = {("Data", "LastPlayed"), ("Data", "Time")}
 CHUNK_VOLATILE = {"LastUpdate", "InhabitedTime"}
 WEATHER_TIMERS = {("data", "rain_time"), ("data", "thunder_time")}
+ADVANCEMENTS_FILE = re.compile(r"^players/advancements/[^/]+\.json$")
+ADVANCEMENT_TIME = re.compile(r'^"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}"$')
+PLAYER_FILE = re.compile(r"^players/data/[^/]+\.dat(_old)?$")
+PLAYER_WARNING_TICKS = ("warden_spawn_tracker", "ticks_since_last_warning")
+RECIPE_BOOK_SETS = (("recipeBook", "recipes"), ("recipeBook", "toBeDisplayed"))
+STAT_TICK_COUNTERS = {"minecraft:play_time", "minecraft:total_world_time", "minecraft:time_since_death",
+                      "minecraft:time_since_rest"}
 CHUNK_TICKETS = re.compile(r"^dimensions/[^/]+/[^/]+/data/minecraft/chunk_tickets\.dat$")
 STATS_FILE = re.compile(r"^players/stats/[^/]+\.json$")
 REGION_FILE = re.compile(r"^dimensions/[^/]+/[^/]+/(region|entities|poi)/r\.-?\d+\.-?\d+\.mca$")
@@ -116,7 +123,7 @@ def read_file(world: str, relative: str) -> dict:
             value = json.loads(data.decode("utf-8"), object_pairs_hook=JsonObject)
         except (UnicodeDecodeError, ValueError) as error:
             raise ValueError(f"{relative}: {error}") from None
-        return flatten_json(value, stats=bool(STATS_FILE.match(relative)))
+        return normalise_json(relative, flatten_json(value, stats=bool(STATS_FILE.match(relative))))
     if REGION_FILE.match(relative):
         try:
             chunks = anvil.read_region(path, typed=True)
@@ -128,7 +135,8 @@ def read_file(world: str, relative: str) -> dict:
                 if key and key[0] in CHUNK_VOLATILE and on("world_volatile"):
                     continue
                 flat[(("chunk", cx, cz),) + key] = value
-        return flat
+        entities = "/entities/" in relative
+        return sorted_attribute_lists(flat, entities=True) if entities and on("saved_attribute_order") else flat
     return {(("bytes",),): data.hex()}
 
 
@@ -149,8 +157,95 @@ def sorted_list(flat: dict, prefix: tuple) -> dict:
     return rest
 
 
+def _attribute_prefixes(flat: dict, entities: bool) -> set:
+    """The paths of the 'attributes' lists of a player file (at its root) or of the saved entities of an
+    entities region (an entity compound in Entities, also as a passenger)."""
+    out = set()
+    for key in flat:
+        for i, part in enumerate(key):
+            if part != "attributes" or i + 1 >= len(key) or not isinstance(key[i + 1], int):
+                continue
+            prefix = key[:i + 1]
+            if not entities and prefix == ("attributes",):
+                out.add(prefix)
+            elif entities and len(prefix) >= 4 and prefix[1] == "Entities" and isinstance(prefix[2], int) \
+                    and all(p == "Passengers" or isinstance(p, int) for p in prefix[3:-1]):
+                out.add(prefix)
+    return out
+
+
+MODIFIER_FIELDS = {"id": "string:", "amount": "double:", "operation": "string:"}
+
+
+def _attribute_list_valid(flat: dict, prefix: tuple) -> bool:
+    """Every element is an attribute compound: a string id, a double base, optionally a list of modifier
+    compounds (string id, double amount, string operation), nothing else; the ids are distinct."""
+    if flat.get(prefix + (ELEMENT,)) != "compound":
+        return False
+    count = flat.get(prefix + (LENGTH,), 0)
+    seen = set()
+    for key, value in flat.items():
+        if key[:len(prefix)] != prefix or len(key) <= len(prefix) + 1 or not isinstance(key[len(prefix)], int):
+            continue
+        rest = key[len(prefix) + 1:]
+        if rest in (("id",), ("base",)):
+            if not str(value).startswith("string:" if rest == ("id",) else "double:"):
+                return False
+        elif rest[0] == "modifiers":
+            if rest[1:] == (ELEMENT,):
+                if value not in ("compound", "end"):
+                    return False
+            elif rest[1:] == (LENGTH,):
+                pass
+            elif len(rest) == 3 and isinstance(rest[1], int) and rest[2] in MODIFIER_FIELDS:
+                if not str(value).startswith(MODIFIER_FIELDS[rest[2]]):
+                    return False
+                seen.add((key[len(prefix)], rest[1], rest[2]))
+            else:
+                return False
+        else:
+            return False
+    for index in range(count):
+        if prefix + (index, "id") not in flat or prefix + (index, "base") not in flat:
+            return False
+        for modifier in range(flat.get(prefix + (index, "modifiers", LENGTH), 0)):
+            if any((index, modifier, name) not in seen for name in MODIFIER_FIELDS):
+                return False
+    ids = [flat[prefix + (i, "id")] for i in range(count)]
+    return len(set(ids)) == len(ids)
+
+
+def sorted_attribute_lists(flat: dict, entities: bool = False) -> dict:
+    """Rule saved_attribute_order: the attribute lists of players and saved entities as multisets, when they
+    hold only valid attribute compounds with distinct ids."""
+    for prefix in sorted(_attribute_prefixes(flat, entities), key=len, reverse=True):
+        if _attribute_list_valid(flat, prefix):
+            flat = sorted_list(flat, prefix)
+    return flat
+
+
+def normalise_json(relative: str, flat: dict) -> dict:
+    """The rules for saved JSON files (canon.RULES)."""
+    if ADVANCEMENTS_FILE.match(relative) and on("advancement_file_times"):
+        # Only <advancement>.criteria.<criterion> holds a criterion time.
+        flat = {k: "<time>" if len(k) == 3 and k[1] == "criteria" and isinstance(k[0], str) and isinstance(k[2], str)
+                and isinstance(v, str) and ADVANCEMENT_TIME.match(v) else v for k, v in flat.items()}
+    if STATS_FILE.match(relative) and on("player_tick_counters"):
+        flat = {k: v for k, v in flat.items()
+                if not (len(k) == 3 and k[:2] == ("stats", "minecraft:custom") and k[2] in STAT_TICK_COUNTERS
+                        and isinstance(v, str) and re.fullmatch(r"\d+", v))}
+    return flat
+
+
 def normalise_data(relative: str, flat: dict) -> dict:
     """The rules for saved data files (canon.RULES)."""
+    if PLAYER_FILE.match(relative) and on("saved_attribute_order"):
+        flat = sorted_attribute_lists(flat)
+    if PLAYER_FILE.match(relative) and on("player_tick_counters"):
+        flat = {k: v for k, v in flat.items() if not (k == PLAYER_WARNING_TICKS and str(v).startswith("int:"))}
+    if PLAYER_FILE.match(relative) and on("saved_recipe_book_order"):
+        for prefix in RECIPE_BOOK_SETS:
+            flat = sorted_list(flat, prefix)
     if relative == "level.dat_old" and on("level_dat_old"):
         return {}
     if relative == "level.dat_old" and on("world_level"):

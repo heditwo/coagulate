@@ -105,6 +105,23 @@ RULES = {
                         "run errors and expectations are never masked. Normal world generation needs this: features "
                         "across chunk borders, fluid ticks and light depend on vanilla's chunk task order.",
     "rcon_timing": "RCON 'tick query': the measured times are left out.",
+    "unordered_chunk_lists": "Saved chunks: the block_entities, block_ticks and fluid_ticks lists compared as "
+                             "multisets. Before, they were always sorted without proof; now the saved order is "
+                             "compared unless a vanilla-vs-vanilla run shows that it changes.",
+    "saved_attribute_order": "Saved players/data/*.dat (and .dat_old) and saved entities: the 'attributes' list "
+                             "is written in the order of an attribute map that changes between vanilla runs "
+                             "(testsuite run 20261227T180126.636281Z); it is compared as a multiset. Every attribute, "
+                             "its base and its modifiers are kept.",
+    "saved_recipe_book_order": "Saved players/data/*.dat (and .dat_old): recipeBook.recipes and "
+                               "recipeBook.toBeDisplayed are sets in vanilla, written in an order that changes between "
+                               "runs (testsuite run 20261227T180126.636281Z); they are compared as multisets.",
+    "advancement_file_times": "Saved players/advancements/<uuid>.json: the time of each obtained criterion is the "
+                              "wall clock; those time strings are left out. Which criteria are obtained is kept.",
+    "player_tick_counters": "Saved player files: minecraft:custom play_time, total_world_time, time_since_death "
+                            "and time_since_rest in players/stats/<uuid>.json, and warden_spawn_tracker "
+                            "ticks_since_last_warning in players/data/<uuid>.dat, count the ticks that the player was "
+                            "online, which depends on how long the run took (218 vs 217 in two vanilla runs); their "
+                            "values are left out, their presence is kept. Every other statistic and field is kept.",
     "weather_timers": "Saved data/minecraft/weather.dat: rain_time and thunder_time are drawn at random when the "
                       "weather changes (vanilla-vs-vanilla run: different in every scenario) and are left out. raining, "
                       "thundering and clear_weather_time are kept.",
@@ -148,7 +165,9 @@ SCENARIO_DISABLED: set = set()
 # Rules on hold: written and self-tested, but not applied until a vanilla-vs-vanilla run proves them.
 # prove_rules.py turns each one on (PROOF_ENABLED) and counts the baseline differences that it removes.
 HELD = {"unordered_game_rule_values", "respawn_head_yaw", "unordered_rcon_attributes", "real_client_cadence",
-        "unordered_stat_types", "weather_timers", "world_clock_ticks", "level_dat_old", "unordered_chunk_tickets"}
+        "unordered_stat_types", "weather_timers", "world_clock_ticks", "level_dat_old", "unordered_chunk_tickets",
+        "unordered_chunk_lists", "saved_attribute_order", "advancement_file_times", "player_tick_counters",
+        "saved_recipe_book_order"}
 PROOF_ENABLED: set = set()
 
 

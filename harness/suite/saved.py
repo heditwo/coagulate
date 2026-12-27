@@ -10,6 +10,13 @@ from harness.diff import anvil, plan, snbt
 from harness.joinkit.wire import DecodeError, Tag
 
 BLOCK_QUERY = re.compile(r"data get block (-?\d+) (-?\d+) (-?\d+)")
+SET_BLOCK = re.compile(r"setblock (-?\d+ -?\d+ -?\d+) [a-z0-9_:]+(?:\[[^\]]*\])?(\{.*\})?(?: (?:replace|destroy|keep|strict))?")
+PLACED_STACK = re.compile(
+    r"item replace block (-?\d+ -?\d+ -?\d+) container\.(\d+) with (?:minecraft:)?([a-z0-9_]+)"
+    r"(?:\[minecraft:custom_data=(\{.*\})\])? (\d+)")
+RELEASE_ARENA = "forceload remove -16 -16 15 15"
+RELEASE_REPLY = "Unmarked 4 chunks in minecraft:overworld from [-1, -1] to [0, 0] for force loading"
+RESTORE_REPLY = "Marked 4 chunks in minecraft:overworld from [-1, -1] to [0, 0] to be force loaded"
 
 
 def saved_container(chunks, position):
@@ -69,9 +76,14 @@ def component_value(value):
 
 
 def stacks(items):
+    if not isinstance(items, list):
+        raise ValueError("Expected an inventory list")
     slots = {}
     for stack in items:
         item = component_value(stack).value
+        if (not isinstance(item, dict) or item.keys() - {"Slot", "count", "id", "components"}
+                or item["Slot"].type != "byte" or item["count"].type != "int" or item["id"].type != "string"):
+            raise ValueError("Invalid inventory stack")
         slot = item["Slot"].value
         if slot in slots:
             raise ValueError("Duplicate inventory slot")
@@ -80,6 +92,30 @@ def stacks(items):
             raise ValueError("Invalid component map")
         slots[slot] = (item["id"], item["count"], components)
     return slots
+
+
+def initial_stacks(steps):
+    placed = {}
+    for step in steps:
+        if step["note"][1] != "setup":
+            continue
+        command = step.get("rcon", "")
+        if block := SET_BLOCK.fullmatch(command):
+            query = "data get block " + block[1]
+            placed.pop(query, None)
+            if block[2] and "Items" in block[2]:
+                data = snbt.parse(block[2])
+                if "Items" in data:
+                    placed[query] = stacks(data["Items"])
+            continue
+        match = PLACED_STACK.fullmatch(command)
+        if not match:
+            continue
+        position, slot, item, custom, count = match.groups()
+        components = component_value({"minecraft:custom_data": snbt.parse(custom)}) if custom else None
+        placed.setdefault("data get block " + position, {})[int(slot)] = (
+            Tag("string", "minecraft:" + item), Tag("int", int(count)), components)
+    return placed
 
 
 def matches(chunks, row):
@@ -111,8 +147,7 @@ def world_problem(folder, containers):
 
 RELOAD_REPLIES = (
     ("The game is frozen",),
-    ("No chunks were marked for force loading",
-     "Marked 4 chunks in minecraft:overworld from [-1, -1] to [0, 0] to be force loaded"),
+    ("No chunks were marked for force loading", RESTORE_REPLY),
 )
 
 
@@ -138,6 +173,8 @@ def reloaded(folder, scenario, server):
             or any(row.get("error") or row.get("errors") or not row.get("output") for row in rows)):
         raise ValueError("Invalid reload result")
     setup = rows[:len(RELOAD_REPLIES)]
+    if scenario["steps"][-2].get("rcon") == RELEASE_ARENA and setup[1]["output"] != RESTORE_REPLY:
+        raise ValueError("Reload did not restore all four arena chunks")
     for row, allowed in zip(setup, RELOAD_REPLIES, strict=True):
         if row["output"] not in allowed:
             raise ValueError(f"{folder.name} reload {row['input']}: {row['output']!r}")

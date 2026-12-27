@@ -118,6 +118,7 @@ class World:
         self.registries: dict[str, list] = {}
         self.tags: dict[str, dict] = {}
         self.login: dict | None = None
+        self.spawn: dict | None = None   # spawn info of the latest Login or Respawn: the current dimension
         self.position: list | None = None
         self.default_spawn = None
         self.chunks: set = set()
@@ -161,8 +162,8 @@ class World:
             section[((y & 15) << 8) | ((z & 15) << 4) | (x & 15)] = state
 
     def dimension(self) -> tuple:
-        """(min_y, height) of the dimension type of the login packet."""
-        index = self.login["spawn"]["dimension_type"] if self.login else 0
+        """(min_y, height) of the dimension type of the latest Login or Respawn packet."""
+        index = self.spawn["dimension_type"] if self.spawn else 0
         entries = self.registries.get("minecraft:dimension_type", [])
         if not 0 <= index < len(entries):
             raise DecodeError(f"dimension type ID {index} is outside the registry ({len(entries)} entries)")
@@ -352,6 +353,27 @@ def login(r: Reader, w: World) -> dict:
     if value["spawn"]["dimension"] not in value["dimensions"]:
         raise DecodeError(f"dimension {value['spawn']['dimension']} is not in the dimension list")
     w.login = value
+    w.spawn = value["spawn"]
+    return value
+
+
+def respawn(r: Reader, w: World) -> dict:
+    """Respawn (also a dimension change): the client makes a new level, so its chunks and block states go,
+    and the new dimension type decides the section count of the chunks that follow."""
+    value = {"spawn": spawn_info(r), "data_kept": r.ubyte()}
+    if w.login is None:
+        raise DecodeError("Respawn before Login")
+    if value["spawn"]["dimension"] not in w.login["dimensions"]:
+        raise DecodeError(f"dimension {value['spawn']['dimension']} is not in the dimension list")
+    previous, w.spawn = w.spawn, value["spawn"]
+    try:
+        w.dimension()
+    except DecodeError:
+        w.spawn = previous
+        raise
+    w.chunks.clear()
+    w.sections.clear()
+    w.block_entities.clear()
     return value
 
 
@@ -796,6 +818,7 @@ DECODERS = {
     ("configuration", "store_cookie"): store_cookie,
     ("configuration", "code_of_conduct"): code_of_conduct,
     ("play", "login"): login,
+    ("play", "respawn"): respawn,
     ("play", "player_position"): player_position,
     ("play", "keep_alive"): keep_alive,
     ("play", "ping"): ping,

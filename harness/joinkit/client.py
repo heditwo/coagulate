@@ -122,7 +122,9 @@ class Client:
     # Sending -----------------------------------------------------------------------------------
 
     def send(self, name: str, payload: bytes = b"") -> None:
-        packet_id = SB[(self.state, name)]
+        self.send_raw(SB[(self.state, name)], name, payload)
+
+    def send_raw(self, packet_id: int, name: str, payload: bytes = b"") -> None:
         assert self.sock is not None
         self.sock.sendall(pack_body(encode_varint(packet_id) + payload, self.threshold))
         self.sequence.append(f"c2s {self.state} {name}")

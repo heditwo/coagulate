@@ -54,7 +54,8 @@ pub fn gameplay_owns(packet_id: i32) -> bool {
     packet_id == sb("container_click") || packet_id == sb("container_close") || packet_id == sb("set_creative_mode_slot")
         || packet_id == sb("player_action") || packet_id == sb("use_item_on") || packet_id == sb("use_item")
         || packet_id == sb("set_carried_item") || packet_id == sb("container_button_click") || packet_id == sb("rename_item")
-        || packet_id == sb("set_beacon") || packet_id == sb("container_slot_state_changed")
+        || packet_id == sb("set_beacon") || packet_id == sb("container_slot_state_changed") || packet_id == sb("client_command")
+        || packet_id == sb("edit_book")
 }
 
 /// The packet id and the body of a raw Play payload.
@@ -64,10 +65,10 @@ pub fn split_payload(payload: [u8]) -> Option<(i32, Vec<u8>)> {
     .Some((id, payload[payload.len() - r.remaining()..].to_vec()))
 }
 
-priv fn gp_id(w: World, i: u64) -> u64 { w.players[i].entity_id.to_u64() }
+pub fn gp_id(w: World, i: u64) -> u64 { w.players[i].entity_id.to_u64() }
 
 /// Gives gameplay the values that the server owns: position, rotation and game mode.
-priv fn World.gameplay_sync(mut w: World, i: u64) {
+pub fn World.gameplay_sync(mut w: World, i: u64) {
     let id = gp_id(w, i)
     let .Some(found) = w.gameplay.take_player(id) else { return }
     let p = found
@@ -196,9 +197,22 @@ pub fn World.worn(w: World, i: u64) -> Vec<component.Stack> {
 
 /// One serverbound packet that gameplay owns. A body that does not decode is ignored.
 pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], mut out: Vec<Outgoing>) needs { blocks.Host } {
+    match w.gameplay_decode(i, packet_id, body) {
+        .Ok(_) => {},
+        .Err(protocol.DecodeError.Skipped) => return,
+        .Err(e) => {
+            w.gameplay_decode_failed(i, "${e}", mut out)
+            return
+        },
+    }
+    if packet_id == sb("client_command") {
+        w.gameplay_client_command(i, body, mut out)
+        return
+    }
     // hasClientLoaded: vanilla ignores these until the client says it has loaded.
     let gated = packet_id == sb("player_action") || packet_id == sb("use_item_on") || packet_id == sb("use_item")
     if gated && !w.players[i].loaded { return }
+    w.gameplay_sync_rules()
     w.gameplay_sync(i)
     w.gameplay.refresh_block_caches(mut w.level)
     let player = gp_id(w, i)
@@ -212,7 +226,7 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
     } else if packet_id == sb("set_creative_mode_slot") {
         let ir = component.Reader.new(body)
         let .Some(slot) = (try ir.i16()).ok() else { return }
-        let .Some(st) = (try w.gameplay.items.read_stack_untrusted(mut ir)).ok() else { return }
+        let .Some(st) = (try w.gameplay.items.read_stack_validated(mut ir)).ok() else { return }
         w.gameplay.creative_slot(player, slot.to_i32(), st)
     } else if packet_id == sb("player_action") {
         let .Some(action) = (try r.var_int()).ok() else { return }
@@ -241,6 +255,8 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
         let .Some(container) = (try r.var_int()).ok() else { return }
         let .Some(enabled) = (try r.bool()).ok() else { return }
         w.gameplay.slot_state_changed(player, container, slot, enabled)
+    } else if packet_id == sb("edit_book") {
+        if (try protocol.EditBook.decode(mut r)).ok() is .Some(b) { w.gameplay.edit_book(player, b.slot, b.pages, b.title) }
     }
     // BlockEntity.setChanged: container contents reach the block entity data at once, before
     // block code that the queued actions run can change the same block entities.
@@ -253,9 +269,38 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
     w.gameplay_end_failed(mut out)
 }
 
+/// The whole packet as vanilla's PacketDecoder reads it for this player: the packet's stream
+/// codec (Set Creative Mode Slot with ItemStack.validatedStreamCodec) and no bytes left over.
+priv fn World.gameplay_decode(w: World, i: u64, packet_id: i32, body: [u8]) -> Result<(), protocol.DecodeError> {
+    let pw = protocol.Writer.new()
+    pw.var_int(packet_id)
+    pw.bytes(body)
+    let ctx = protocol.PlayContext { infinite_materials: w.players[i].game_mode == gameplay.CREATIVE, can_use_command_blocks: true }
+    match try protocol.decode_play_serverbound_in(pw.view_of(), w.gameplay.items, ctx) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    if packet_id == sb("set_creative_mode_slot") {
+        let ir = component.Reader.new(body)
+        let _ = ir.i16() catch { _ => return .Err(protocol.DecodeError.InvalidValue) }
+        let _ = w.gameplay.items.read_stack_validated(mut ir) catch { _ => return .Err(protocol.DecodeError.InvalidValue) }
+    }
+    .Ok(())
+}
+
+/// A packet that vanilla cannot decode: Connection.exceptionCaught disconnects the player with
+/// the generic reason. Coagulate gap: the reason quotes our failure text, not the Java exception.
+priv fn World.gameplay_decode_failed(mut w: World, i: u64, why: str, mut out: Vec<Outgoing>) {
+    let conn = w.players[i].conn
+    w.core.logs.push("Failed to decode a packet from ${w.players[i].name}: ${why}")
+    w.gameplay_failed.push((conn, "io.netty.handler.codec.DecoderException: ${why}"))
+    w.gameplay_end_failed(mut out)
+}
+
 /// ServerPlayer.tick for each player, in the level's entity tick.
 pub fn World.gameplay_level_tick(mut w: World, mut out: Vec<Outgoing>) needs { blocks.Host } {
     w.gameplay.now_ms = w.core.wall_ms
+    w.gameplay_sync_rules()
     w.gameplay.refresh_block_caches(mut w.level)
     let mark = w.level_event_mark()
     for i in 0..w.players.len() {
@@ -278,7 +323,7 @@ pub fn World.gameplay_connection_tick(mut w: World, i: u64, mut payloads: Vec<Ve
     w.gameplay_events(mut payloads, i, mut out)
 }
 
-priv fn World.level_event_mark(mut w: World) -> u64 {
+pub fn World.level_event_mark(mut w: World) -> u64 {
     let events = w.level.take_events()
     let n = events.len()
     for e in events { w.level.emit(e) }
@@ -287,7 +332,7 @@ priv fn World.level_event_mark(mut w: World) -> u64 {
 
 /// Vanilla sends level events, sounds and block destruction stages at once, to the players near
 /// them (the server's event dispatch).
-priv fn World.gameplay_level_events(mut w: World, mark: u64, mut out: Vec<Outgoing>) {
+pub fn World.gameplay_level_events(mut w: World, mark: u64, mut out: Vec<Outgoing>) {
     let _ = mark
     w.dispatch_events(mut out)
 }
@@ -387,18 +432,24 @@ pub fn World.gameplay_flush(mut w: World, mut out: Vec<Outgoing>) {
 /// out. The leave waits for World.gameplay_end_failed, because callers may iterate the players.
 priv fn World.encode_failed(mut w: World, e: gameplay.Event, why: str, mut out: Vec<Outgoing>) {
     let player = event_player(e)
+    // Packet.isSkippable: PacketEncoder drops system chat and the combat kill packet after it logs
+    // the error, and the connection stays.
+    if e is .SystemMessage { .. } || e is .PlayerCombatKill { .. } {
+        w.core.logs.push("Error sending packet: ${why}")
+        return
+    }
     for p in w.players {
         if p.entity_id.to_u64() != player { continue }
         w.core.logs.push("Failed to encode a packet for ${p.name}: ${why}")
-        if !(w.gameplay_failed.any { f => f.0 == p.conn }) { w.gameplay_failed.push((p.conn, why.clone())) }
+        if !(w.gameplay_failed.any { f => f.0 == p.conn }) { w.gameplay_failed.push((p.conn, "io.netty.handler.codec.EncoderException: ${why}")) }
         return
     }
 }
 
 /// Disconnects the players whose packets failed to encode, once, at a point where nothing
 /// iterates the players: the disconnect packet with vanilla's generic reason, then World.leave
-/// (player files, peer updates). Coagulate gap: the reason quotes our failure text, not the
-/// Java exception text.
+/// (player files, peer updates). The reason is "Internal Exception: " and the exception's
+/// toString. Coagulate gap: the message after the exception class is our failure text.
 pub fn World.gameplay_end_failed(mut w: World, mut out: Vec<Outgoing>) {
     for (conn, why) in std.mem.take(mut w.gameplay_failed) {
         if w.index_of(conn).is_none() { continue }
@@ -436,7 +487,7 @@ pub fn World.gameplay_flush_to_outboxes(mut w: World) {
 /// The events of a player's connection tick: its own packets go to `payloads` (sent with the
 /// rest of its tick), the packets for other connections go out at once; each connection keeps
 /// the order of the events.
-priv fn World.gameplay_events(mut w: World, mut payloads: Vec<Vec<u8>>, i: u64, mut out: Vec<Outgoing>) {
+pub fn World.gameplay_events(mut w: World, mut payloads: Vec<Vec<u8>>, i: u64, mut out: Vec<Outgoing>) {
     let own = w.players[i].conn
     for e in w.gameplay.take_events() {
         match try w.event_deliveries(e.clone()) {

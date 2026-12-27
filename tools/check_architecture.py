@@ -14,7 +14,7 @@ LAYERS = {
     "vanilla": (1, 0),
     "component": (2, 0), "protocol": (2, 1), "anvil": (2, 1),
     "world": (3, 0), "item": (3, 0),
-    "chat": (4, 0), "light": (4, 1), "loot": (4, 2), "blocks": (4, 3), "worldgen": (4, 4), "gameplay": (4, 5), "entity": (4, 6), "commands": (4, 7),
+    "chat": (4, 0), "light": (4, 1), "loot": (4, 2), "blocks": (4, 3), "worldgen": (4, 4), "gameplay": (4, 5), "entity": (4, 6), "portal": (4, 7), "commands": (4, 8),
     "coagulate": (5, 0),
 }
 FORMATS = {"protocol", "anvil"}

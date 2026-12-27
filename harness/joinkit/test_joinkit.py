@@ -104,6 +104,34 @@ class DecoderTest(unittest.TestCase):
         with self.assertRaises(DecodeError):
             decoders.paletted_container(Reader(data), 4096, 100, block_states=True)
 
+    @staticmethod
+    def spawn_info(dimension_type: int, dimension: str) -> bytes:
+        return (encode_varint(dimension_type) + encode_string(dimension) + encode_varint(0) + encode_varint(0)
+                + b"\x00\x00" + encode_varint(0) + encode_varint(63))
+
+    def test_respawn_changes_the_dimension(self):
+        """Codegen #345: after a Respawn into the Nether the client decodes chunks with 16 sections (the
+        Nether's dimension type), and the level of the old dimension is gone."""
+        world = decoders.World()
+        world.registries["minecraft:dimension_type"] = [("minecraft:overworld", None), ("minecraft:the_nether", None)]
+        dimensions = encode_varint(2) + encode_string("minecraft:overworld") + encode_string("minecraft:the_nether")
+        login = (b"\x00\x00\x00\x07\x00" + dimensions + encode_varint(20) + encode_varint(4) + encode_varint(4)
+                 + b"\x00\x01\x00" + self.spawn_info(0, "minecraft:overworld") + b"\x00\x00")
+        decoders.login(Reader(login), world)
+        self.assertEqual((world.min_y(), world.section_count()), (-64, 24))
+        world.chunks.add((0, 0))
+        respawn = decoders.respawn(Reader(self.spawn_info(1, "minecraft:the_nether") + b"\x03"), world)
+        self.assertEqual(respawn["data_kept"], 3)
+        self.assertEqual((world.min_y(), world.section_count(), world.chunks), (0, 16, set()))
+        decoders.respawn(Reader(self.spawn_info(0, "minecraft:overworld") + b"\x00"), world)
+        self.assertEqual(world.section_count(), 24)
+        for bad in (self.spawn_info(5, "minecraft:the_nether") + b"\x00", self.spawn_info(1, "minecraft:the_moon") + b"\x00"):
+            with self.assertRaises(DecodeError):
+                decoders.respawn(Reader(bad), world)
+            self.assertEqual(world.section_count(), 24)
+        with self.assertRaises(DecodeError):
+            decoders.respawn(Reader(self.spawn_info(1, "minecraft:the_nether") + b"\x00"), decoders.World())
+
     def test_registry_sent_twice(self):
         world = decoders.World()
         packet = encode_string("minecraft:cat_variant") + encode_varint(1) + encode_string("minecraft:red") + b"\x00"

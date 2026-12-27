@@ -1,0 +1,145 @@
+/// `FlatLevelSource` and `FlatLevelGeneratorSettings`: the settings of a flat generator, its
+/// layers and the biome features that `adjustGenerationSettings` gives the flat biome.
+namespace worldgen
+
+/// The decoration step indices of `GenerationStep.Decoration` that the flat settings use.
+priv const STEP_LAKES: u64 = 1
+priv const STEP_UNDERGROUND_STRUCTURES: u64 = 3
+priv const STEP_SURFACE_STRUCTURES: u64 = 4
+priv const STEP_TOP_LAYER_MODIFICATION: u64 = 10
+
+/// `DimensionType.Y_SIZE`: the largest sum of layer heights.
+priv const FLAT_MAX_HEIGHT: i64 = 4064
+
+/// The id prefix of the inline `FillLayerFeature`s; vanilla ids never start with "#".
+pub const FILL_LAYER_PREFIX: str = "#fill_layer:"
+
+pub struct FlatSettings {
+    /// One block state per layer, from the bottom (`getLayers`).
+    pub layers: Vec<u32>
+    pub biome: u32
+    pub features: bool
+    pub lakes: bool
+    /// The structure set ids of `structure_overrides`, in order; none means every set.
+    pub overrides: Option<Vec<str>>
+}
+
+/// The `FlatLevelGeneratorSettings` codec: layers, biome (plains when absent or unknown),
+/// features, lakes and structure_overrides (a list of ids, one id, or a #tag).
+pub fn FlatSettings.parse(pack: DataPack, biomes: BiomeRegistry, v: std.json.Value) -> FlatSettings fails { DataError } {
+    let layers: Vec<u32> = []
+    let list = json_field(v, "layers")?
+    if !list.is_array() { fail DataError { fault: .BadField, detail: "flat layers must be a list" } }
+    let total: i64 = 0
+    for i in 0..list.len() {
+        let .Some(l) = list.at_view(i) else { continue }
+        let layer = l.to_owned()
+        let block = full_id(json_str(json_field(layer, "block")?)?)
+        let height = json_i32(json_field(layer, "height")?)?
+        if height < 0 || height.to_i64() > FLAT_MAX_HEIGHT { fail DataError { fault: .BadField, detail: "flat layer height $height" } }
+        let .Some(b) = vanilla.block.by_name(block) else { fail DataError { fault: .BadField, detail: "flat layer block $block" } }
+        let .Some(state) = vanilla.block.default_state(b) else { fail DataError { fault: .BadField, detail: "flat layer block $block" } }
+        total += height.to_i64()
+        if total > FLAT_MAX_HEIGHT { fail DataError { fault: .BadField, detail: "sum of flat layer heights is above $FLAT_MAX_HEIGHT" } }
+        for _ in 0..height { layers.push(state) }
+    }
+    let plains = biomes.id("minecraft:plains")?
+    let biome = if json_opt(v, "biome") is .Some(bv) {
+        let name = full_id(json_str(bv)?)
+        try { biomes.id(name)? } catch { DataError { .. } => plains }
+    } else { plains }
+    let features = if json_opt(v, "features") is .Some(f) { f.as_bool() ?? false } else { false }
+    let lakes = if json_opt(v, "lakes") is .Some(f) { f.as_bool() ?? false } else { false }
+    let overrides: Option<Vec<str>> = if json_opt(v, "structure_overrides") is .Some(o) { .Some(structure_set_list(pack, o)?) } else { .None }
+    FlatSettings { layers, biome, features, lakes, overrides }
+}
+
+/// A holder set of structure sets: a list of ids, one id, or a #tag.
+priv fn structure_set_list(pack: DataPack, v: std.json.Value) -> Vec<str> fails { DataError } {
+    let out: Vec<str> = []
+    if v.is_str() {
+        let s = json_str(v)?
+        if s.starts_with("#") { return pack.tag("worldgen/structure_set", s[1..s.len()].clone())? }
+        out.push(full_id(s))
+        return out
+    }
+    for i in 0..v.len() {
+        let .Some(e) = v.at_view(i) else { continue }
+        out.push(full_id(json_str(e.to_owned())?))
+    }
+    out
+}
+
+/// `getSpawnHeight`: the top of the layers, inside the level.
+pub fn FlatSettings.spawn_height(s: FlatSettings, level_min_y: i32, level_height: i32) -> i32 {
+    level_min_y + std.num.min(level_height, s.layers.len().to_i32())
+}
+
+/// `getBaseColumn`: the layers from the bottom of the level; liquids stay states, other blocks
+/// are solid.
+pub fn flat_column(layers: Vec<u32>, level_min_y: i32) -> NoiseColumn {
+    let n = layers.len()
+    let col = NoiseColumn { min_y: level_min_y, blocks: Vec.filled(n, AIR), fluid_updates: Vec.filled(n, false), top_index: 0, gradient_x: 0, gradient_z: 0 }
+    for i in 0..n {
+        let s = layers[i]
+        if is_air(s) { continue }
+        let liquid = if vanilla.block.block_of(s) is .Some(blk) { (vanilla.block.block_class(blk) ?? "") == "LiquidBlock" } else { false }
+        col.blocks[i] = if liquid { s } else { SOLID }
+        col.top_index = std.num.max(col.top_index, i.to_i32())
+    }
+    col
+}
+
+/// `adjustGenerationSettings` for the flat biome: the lava lakes, the biome's own features when
+/// `features` is on (without the structure steps, and without its lakes when `lakes` is on), and a
+/// fill layer feature for each layer that does not block motion.
+pub fn FlatSettings.biome_steps(s: FlatSettings, pack: DataPack, biomes: BiomeRegistry, tags: BlockTags) -> Vec<Vec<str>> fails { DataError } {
+    let steps: Vec<Vec<str>> = []
+    if s.lakes {
+        add_step_feature(mut steps, STEP_LAKES, "minecraft:lake_lava_underground")
+        add_step_feature(mut steps, STEP_LAKES, "minecraft:lake_lava_surface")
+    }
+    let void_gen = loop (i: u64 = 0) {
+        if i >= s.layers.len() { break true }
+        if !is_air(s.layers[i]) { break false }
+        continue(i + 1)
+    }
+    if s.features && (!void_gen || biomes.name(s.biome) == "minecraft:the_void") {
+        let own = biome_feature_steps(pack, biomes.name(s.biome))?
+        for step in 0..own.len() {
+            if step == STEP_UNDERGROUND_STRUCTURES || step == STEP_SURFACE_STRUCTURES || (s.lakes && step == STEP_LAKES) { continue }
+            for id in own[step] { add_step_feature(mut steps, step, id) }
+        }
+    }
+    for i in 0..s.layers.len() {
+        if !heightmap_opaque(tags, HM_MOTION_BLOCKING, s.layers[i]) {
+            add_step_feature(mut steps, STEP_TOP_LAYER_MODIFICATION, "${FILL_LAYER_PREFIX}$i:${s.layers[i]}")
+        }
+    }
+    steps
+}
+
+priv fn add_step_feature(mut steps: Vec<Vec<str>>, step: u64, id: str) {
+    if steps.len() <= step {
+        steps.reserve(step + 1 - steps.len())
+        while steps.len() <= step { steps.push([]) }
+    }
+    steps[step].push(id.clone())
+}
+
+/// `FillLayerFeature.place`: the layer's block in every air block of the layer in the chunk.
+pub fn place_flat_fill_layer(mut w: FeatureWorld, id: str, origin_x: i32, origin_z: i32) {
+    let rest: str = id[FILL_LAYER_PREFIX.len()..id.len()].clone()
+    let parts = rest.split(":")
+    if parts.len() != 2 { return }
+    let height = std.num.parse_i64(parts[0]) ?? 0
+    let state = (std.num.parse_i64(parts[1]) ?? 0).to_u32()
+    let y = w.level.min_y() + height.to_i32()
+    for dx in 0..16 {
+        for dz in 0..16 {
+            let x = origin_x + dx.to_i32()
+            let z = origin_z + dz.to_i32()
+            if is_air(w.level.get(x, y, z)) { let _ = w.level.set_block(x, y, z, state, 2) }
+        }
+    }
+}

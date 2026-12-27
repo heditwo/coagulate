@@ -456,11 +456,14 @@ def mask_vanilla_unstable(diffs: list, vanilla_diffs: list) -> tuple[list, list]
             kept.append(d)
             continue
         key = _mask_key(d)
-        remaining = [c for c in cells if _cell_key(c) not in allowed[key]]
+        # One pass with a flag per cell: a run where Coagulate differs everywhere has millions of cells, and a
+        # list membership test per cell made this quadratic (runs that never finished).
+        is_allowed = [_cell_key(c) in allowed[key] for c in cells]
+        remaining = [c for c, hide in zip(cells, is_allowed) if not hide]
+        hidden = [c for c, hide in zip(cells, is_allowed) if hide]
         third = [dict({"place": c[0], "coagulate": _shown(c)[-1], "vanilla": sorted(varying[key][json.dumps(c[0])])},
                       **({"chunk": [c[0][0] >> 4, c[0][2] >> 4]} if _is_block(c[0]) else {}))
                  for c in remaining if json.dumps(c[0]) in varying[key]]
-        hidden = [c for c in cells if c not in remaining]
         evidence = [{"place": c[0], "values": _shown(c), "vanilla_lane": allowed[key][_cell_key(c)]} for c in hidden]
         if not remaining:
             masked.append(dict(d, evidence=evidence))

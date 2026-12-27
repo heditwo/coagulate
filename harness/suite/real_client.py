@@ -8,6 +8,7 @@ import time
 
 from harness.diff.runner import Runner, load_scenario, register_player
 from harness.vanilla_client.session import Session
+from .client_profile import online
 
 
 def client_port(port):
@@ -122,7 +123,7 @@ def main():
     parser.set_defaults(port=25565, rcon_port=25575, rcon_password_file="/run/secrets/rcon_password")
     args = parser.parse_args()
     scenario = load_scenario(args.scenario)
-    args.discovery_url = "http://mocksession:8080/minecraft/client" if scenario["profile"] == "default" else ""
+    args.discovery_url = "http://mocksession:8080/minecraft/client" if online(scenario["profile"]) else ""
     Path(args.out).mkdir(parents=True, exist_ok=True)
     result = ClientRunner(args).run(scenario)
     (Path(args.out) / "result.json").write_text(json.dumps(result, default=str))

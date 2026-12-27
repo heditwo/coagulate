@@ -23,6 +23,8 @@ from harness.diff import plan
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The proxy writes a trace's end line when both sides have closed; on a loaded machine that can take long.
 TRACE_WAIT = 180
+COPY_ATTEMPTS = 30
+COPY_WAIT = 1.0
 HARNESS = os.path.dirname(HERE)
 SERVERS = ("java-ref", "coagulate")
 WORLD_DIR = {"java-ref": "/data/world", "coagulate": os.environ.get("COAGULATE_WORLD_DIR", "/data/world")}
@@ -99,15 +101,35 @@ def lane_failed(folder: str, label: str, server: str, error: str, env) -> None:
         handle.write(log.stdout or b"")
 
 
-def copy_world(server: str, target: str, env) -> str | None:
-    """Copies the world folder out of the server container (works for volumes and tmpfs)."""
+def stable_world_archive(server: str, env, attempts: int = COPY_ATTEMPTS, wait: float = COPY_WAIT):
+    """A tar of the world folder that two reads in a row give byte for byte, or (None, error). The server
+    can still write after the save step (for example a player's data and unloaded chunks after a
+    disconnect), so a single tar can fail ('file changed as we read it') or catch a half-written state."""
     source = WORLD_DIR[server]
-    result = compose("exec", "-T", server, "tar", "-C", os.path.dirname(source), "-cf", "-",
-                     os.path.basename(source), check=False, capture=True, env=env)
-    if result.returncode != 0:
-        return result.stderr.decode(errors="replace").strip()[-300:]
+    command = ("exec", "-T", server, "tar", "-C", os.path.dirname(source), "-cf", "-",
+               os.path.basename(source))
+    previous, error = None, "no copy"
+    for _ in range(attempts):
+        result = compose(*command, check=False, capture=True, env=env)
+        if result.returncode != 0:
+            previous, error = None, result.stderr.decode(errors="replace").strip()[-300:]
+        elif previous is not None and result.stdout == previous:
+            return result.stdout, None
+        else:
+            previous, error = result.stdout, "the world folder kept changing"
+        time.sleep(wait)
+    return None, f"no stable copy after {attempts} reads: {error}"
+
+
+def copy_world(server: str, target: str, env) -> str | None:
+    """Copies the world folder out of the server container (works for volumes and tmpfs), once it no
+    longer changes. Any failure is returned and fails the lane's world comparison."""
+    source = WORLD_DIR[server]
+    data, error = stable_world_archive(server, env)
+    if error:
+        return error
     os.makedirs(target, exist_ok=True)
-    with tarfile.open(fileobj=io.BytesIO(result.stdout)) as archive:
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
         archive.extractall(target, filter="data")
     inner = os.path.join(target, os.path.basename(source))
     for name in os.listdir(inner):
@@ -233,6 +255,10 @@ def run_locked(args, out: str, env: dict) -> int:
             if any("save" in step for step in definition["steps"]):
                 error = copy_world(server, os.path.join(folder, label, "world"), env)
                 if error:
+                    # No world folder: compare_runs reports the saved world as missing (a run failure).
+                    shutil.rmtree(os.path.join(folder, label, "world"), ignore_errors=True)
+                    with open(os.path.join(folder, label, "world-copy-error.txt"), "w") as handle:
+                        handle.write(error + "\n")
                     print(f"  world copy failed on {server}: {error}", file=sys.stderr)
     unmatched = os.path.join(out, "proxy-traces", "unmatched")
     if os.path.isdir(unmatched):

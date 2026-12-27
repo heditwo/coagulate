@@ -1,0 +1,189 @@
+// The respawn of a player: ServerPlayer.findRespawnPositionAndUseSpawnBlock (respawn anchor, bed,
+// forced point or world spawn) and the gameplay part of PlayerList.respawn (a new player with
+// ServerPlayer.restoreFrom, copyRespawnPosition and snapTo). The server sends the Respawn packet,
+// the position and the level data around these calls (server/game/gameplay_respawn.blood).
+namespace gameplay
+
+/// The world spawn of TeleportTransition.createDefault: the position that the server's spawn
+/// finder gives (findAdjustedSharedSpawnPos, the bottom centre of the block) and the yaw and pitch
+/// of the level's respawn data.
+@derive(Copy, Eq, Show)
+pub struct WorldSpawn {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+}
+
+/// The TeleportTransition of a respawn.
+@derive(Copy, Eq, Show)
+pub struct RespawnTarget {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+    pub pitch: f32
+    /// TeleportTransition.missingRespawnBlock: the bed or the anchor is gone, empty or blocked.
+    pub missing_block: bool = false
+}
+
+/// The environment attribute gameplay/respawn_anchor_works of a dimension type.
+pub fn respawn_anchor_works(dimension_type: str) -> bool { dimension_type == "minecraft:the_nether" }
+
+/// BedRule.canSetSpawn of the bed's environment attribute: gameplay/bed_rule for beds,
+/// gameplay/straw_bed_rule for straw beds. The Nether and the End use DESTROY_ON_USE, the other
+/// dimension types CAN_SLEEP_WHEN_DARK (beds) and DESTROY_ON_LEAVE (straw beds).
+pub fn bed_can_set_spawn(dimension_type: str, state: u32) -> bool {
+    if dimension_type == "minecraft:the_nether" || dimension_type == "minecraft:the_end" { return false }
+    !has_block_class(state, "StrawBedBlock")
+}
+
+/// ServerPlayer.RespawnPosAngle.calculateLookAtYaw: the yaw from the position to the bottom
+/// centre of the block.
+pub fn look_at_yaw(px: f64, py: f64, pz: f64, x: i32, y: i32, z: i32) -> f32 {
+    let dx = x.to_f64() + 0.5 - px
+    let dy = y.to_f64() - py
+    let dz = z.to_f64() + 0.5 - pz
+    let length = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+    let (nx, nz): (f64, f64) = if length < (1.0e-5f32).to_f64() { (0.0, 0.0) } else { (dx / length, dz / length) }
+    core.wrap_degrees_f64(core.mth_atan2(nz, nx) * 180.0 / std.f64.PI.to_f32().to_f64() - 90.0).to_f32()
+}
+
+priv fn anchor_charge(state: u32) -> i32 {
+    let v = vanilla.block.value(state, "charges") ?? "0"
+    let values: [str; 5] = ["0", "1", "2", "3", "4"]
+    for i in 0..5 {
+        if values[i] == v { return i.to_i32() }
+    }
+    0
+}
+
+priv fn target_facing_block(p: (f64, f64, f64), x: i32, y: i32, z: i32) -> RespawnTarget {
+    RespawnTarget { x: p.0, y: p.1, z: p.2, yaw: look_at_yaw(p.0, p.1, p.2, x, y, z), pitch: 0.0 }
+}
+
+/// ServerPlayer.findRespawnAndUseSpawnBlock in `level` (the level of the respawn point). With
+/// `consume`, a respawn anchor loses one charge (Level.setBlockAndUpdate). None when the block
+/// cannot be used.
+pub fn find_respawn_block(mut cx: blocks.Context, mut level: world.Level, c: RespawnConfig, consume: bool) -> Option<RespawnTarget> needs { blocks.Host } {
+    let state = level.block_at(c.x, c.y, c.z)
+    let kind = level.dimension.type_name.clone()
+    let charge = anchor_charge(state)
+    if has_block_class(state, "RespawnAnchorBlock") && (c.forced || charge > 0) && respawn_anchor_works(kind) {
+        let stand = anchor_stand_up_position(cx, mut level, c.x, c.y, c.z)
+        if !c.forced && consume && stand.is_some() {
+            let next = vanilla.block.with_value(state, "charges", "${charge - 1}") ?? state
+            let _ = cx.set_block(mut level, c.x, c.y, c.z, next, blocks.UPDATE_ALL, blocks.UPDATE_LIMIT)
+        }
+        let .Some(p) = stand else { return .None }
+        return .Some(target_facing_block(p, c.x, c.y, c.z))
+    }
+    if is_bed_block(state) && bed_can_set_spawn(kind, state) {
+        let facing = vanilla.block.value(state, "facing") ?? "north"
+        let .Some(p) = bed_stand_up_position(cx, mut level, c.x, c.y, c.z, facing, c.yaw) else { return .None }
+        return .Some(target_facing_block(p, c.x, c.y, c.z))
+    }
+    if !c.forced { return .None }
+    let free_bottom = possible_to_respawn_in(state)
+    let free_top = possible_to_respawn_in(level.block_at(c.x, c.y + 1, c.z))
+    if !free_bottom || !free_top { return .None }
+    .Some(RespawnTarget { x: c.x.to_f64() + 0.5, y: c.y.to_f64() + 0.1, z: c.z.to_f64() + 0.5, yaw: c.yaw, pitch: c.pitch })
+}
+
+/// ServerPlayer.findRespawnPositionAndUseSpawnBlock: the respawn point of the player when its
+/// block can be used, else the world spawn (TeleportTransition.missingRespawnBlock when the
+/// player has a respawn point, createDefault when it has none). Coagulate gap: the server has
+/// one level, so a respawn point in another dimension has no level and gives the world spawn
+/// without the missing block flag, as vanilla does for a level that does not exist.
+pub fn Game.find_respawn_position(g: Game, mut cx: blocks.Context, mut level: world.Level, player: u64, consume: bool, spawn: WorldSpawn) -> RespawnTarget needs { blocks.Host } {
+    let default = RespawnTarget { x: spawn.x, y: spawn.y, z: spawn.z, yaw: spawn.yaw, pitch: spawn.pitch }
+    let .Some(p) = g.players.get_view(player) else { return default }
+    let .Some(c) = p.respawn.clone() else { return default }
+    if c.dimension != level.dimension.name { return default }
+    match find_respawn_block(mut cx, mut level, c, consume) {
+        .Some(t) => t,
+        .None => RespawnTarget { x: spawn.x, y: spawn.y, z: spawn.z, yaw: spawn.yaw, pitch: spawn.pitch, missing_block: true },
+    }
+}
+
+/// ServerPlayer.transferInventoryXpAndScore.
+priv fn PlayerState.transfer_inventory_xp_and_score(mut p: PlayerState, old: PlayerState) {
+    p.inventory = old.inventory.clone()
+    p.xp_level = old.xp_level
+    p.xp_total = old.xp_total
+    p.xp_progress = old.xp_progress
+    p.score = old.score
+}
+
+/// ServerPlayer.restoreFrom on the new player `p`. The state that vanilla keeps outside the
+/// ServerPlayer comes along too: the advancements and the statistics (PlayerList keeps them by
+/// UUID), the operator level and the connection's block change acknowledgement and drop throttle.
+priv fn Game.restore_from(mut g: Game, mut p: PlayerState, old: PlayerState, keep_all: bool) {
+    p.game_mode = old.game_mode
+    p.attributes = old.attributes.base_values_copy()
+    if keep_all {
+        for a in old.attributes.instances {
+            for m in a.modifiers {
+                if a.permanent.any({ id => id == m.id }) { p.attributes.add_permanent(a.attribute, m.id, m.amount, m.op) }
+            }
+        }
+        p.set_health(old.health)
+        p.food = old.food
+        p.saturation = old.saturation
+        p.exhaustion = old.exhaustion
+        p.food_timer = old.food_timer
+        for e in old.effects { let _ = g.add_player_effect(mut p, e.clone()) }
+        p.transfer_inventory_xp_and_score(old)
+    } else {
+        p.set_health(p.max_health())
+        if g.rules.keep_inventory || old.is_spectator() { p.transfer_inventory_xp_and_score(old) }
+    }
+    p.enchantment_seed = old.enchantment_seed
+    p.ender_chest = old.ender_chest.clone()
+    p.last_sent_xp = -1
+    p.last_sent_health = -1.0
+    p.last_sent_food = -1
+    p.known_recipes = old.known_recipes.clone()
+    p.recipe_book_flags = old.recipe_book_flags.clone()
+    p.recipe_highlights = old.recipe_highlights.clone()
+    p.combat.last_death = old.combat.last_death.clone()
+    p.combat.name = old.combat.name.clone()
+    p.combat.display_name = old.combat.display_name.clone()
+    p.adv = old.adv.clone()
+    p.stats = old.stats.clone()
+    p.op_level = old.op_level
+    p.ack_up_to = old.ack_up_to
+    p.drop_spam = old.drop_spam
+    p.biome = old.biome.clone()
+}
+
+/// PlayerList.respawn for gameplay: a new player state (Entity.random from `random_seed`) takes
+/// the kept state of the old one (ServerPlayer.restoreFrom with `keep_all`), the respawn point
+/// unless `target` has the missing block flag (copyRespawnPosition), and the target position
+/// (snapTo). The player moves to the end of the player list. With `keep_all`, the kept effects
+/// give their Update Mob Effect events here, before the Respawn packet. False when gameplay does
+/// not know the player.
+pub fn Game.respawn(mut g: Game, player: u64, keep_all: bool, target: RespawnTarget, random_seed: i64) -> bool {
+    let .Some(old) = g.take_player(player) else { return false }
+    let p = PlayerState { id: old.id, random: player_random(random_seed) }
+    g.restore_from(mut p, old, keep_all)
+    if !target.missing_block { p.respawn = old.respawn.clone() }
+    p.x = target.x
+    p.y = target.y
+    p.z = target.z
+    p.yaw = target.yaw
+    p.pitch = std.f32.clamp(target.pitch % 360.0f32, -90.0, 90.0)
+    g.move_to_end_of_player_list(p.id)
+    g.put_player(p)
+    true
+}
+
+/// The gameplay packets of PlayerList.respawn after Change Difficulty: Set Experience, then the
+/// active effects (sendActivePlayerEffects).
+pub fn Game.respawn_sync(mut g: Game, player: u64) {
+    let .Some(p) = g.players.get_view(player) else { return }
+    let q = p.clone()
+    g.emit(.SetExperience { player: q.id, progress: q.xp_progress, level: q.xp_level, total: q.xp_total })
+    g.send_active_effects(q)
+}

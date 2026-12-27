@@ -42,6 +42,8 @@ the same world settings offline. An explicit `prelude` list replaces all
 runner prelude commands. Use `[]` to run without them. The suite checks
 the phase, action and input of each step in order in both lanes. An invalid
 vanilla prelude command fails the case even if both replies match.
+Each `client_block` reading must match a full block state in the vanilla
+block report. Missing properties and unknown numeric IDs fail the case.
 The suite requires
 a comparison for every case. It rejects `capture_only`, `negative_control`
 and `reference_runs`. Run those harness experiments directly with the
@@ -82,6 +84,9 @@ Select the lowest tier that must run this case. Example:
   `data get entity` query. Each lane must return at least two distinct SNBT
   values on ticks verified in both lanes. An absent entity or a change in key order does
   not count as a change. Vanilla still supplies the expected values.
+- For an item merge, require a change in both the stack and the count from
+  `execute if entity @e[type=item]`. Each lane needs two distinct positive
+  counts. Disappearance alone cannot establish that two stacks merged.
 - For a block transition, use `require_change` with a named
   `execute if block X Y Z STATE` query at fixed coordinates. Each lane must
   return both `Test passed` and `Test failed` on ticks verified in both lanes.
@@ -118,6 +123,9 @@ Select the lowest tier that must run this case. Example:
   item on the top face of the block in that order.
   For `dig` in 26.4.1 use action 0 to start and 3 to stop. Action 1 changes
   the destroy direction. For example: `{"dig":["Probe",4,64,4,3]}`.
+  The suite checks the action, block coordinates, top face and positive
+  sequence number. For `swap_hands`, `release_use` and `drop`, it checks the
+  action and requires zero coordinates, face and sequence number.
   The harness assigns packets to the active step by receipt time.
   Freeze does not stop players, networking or async chunk work.
 - Set `"client":"vanilla"` and select `--real-client` for cases that need
@@ -135,12 +143,20 @@ Select the lowest tier that must run this case. Example:
   `"all"` for Ctrl+Q. The suite requires one matching serverbound packet
   during each close or drop step in each lane. See `client/inventory.json`.
   Use RCON observations.
-  The `default` profile uses the mock session service. The flat profile
-  runs offline. The real client types `chat` and `command` through its chat
+  The client uses the mock session service when the profile enables online
+  mode or keeps the vanilla default. This includes `default` and `flat-online`.
+  Each online join needs an authenticated trace, even without chat.
+  The `flat` profile runs offline. For joinkit, the suite checks each unsigned
+  message and command against the requested text and step. For messages,
+  it also checks the timestamp and salt that joinkit derives from the text.
+  The real client
+  types `chat` and `command` through its chat
   window. For online chat, `/me` and `/msg`, the suite requires an authenticated
   trace, a chat session update and the requested text with signature fields
   in the correct step. The server validates the signatures. Run
   `x570-run python3 -m harness.suite nightly --real-client --self --match signed-chat`.
+  Use `--match flat-online-chat` to test an authenticated join, a signed
+  message and a private message on a flat world.
 - Never put expected outputs in a case. An invalid vanilla command, a missing
   trace, a missing result or an unsupported Coagulate command must fail.
 
@@ -157,11 +173,37 @@ and list order. See `review/component-save.json` for a chest with two
 different sets of custom item data. The harness also compares the saved
 worlds between lanes.
 
+Use `{"use_item":"Probe"}` to use the main hand. Joinkit increments
+one sequence for each player's `use_item`, `use_on`, `place` and `dig`
+actions. The suite checks these numbers in the trace. See
+`gameplay/snowball-target.json` for a projectile and a target block.
+
+Use `{"click":["Probe","open",0,0,1]}` to shift-click slot 0 in the
+current menu. The suite reads the window ID and state from the server
+packets. It checks the click against the latest menu contents or slot
+update. Joinkit sends no predicted slots or cursor item. Use plain stacks
+that the joinkit menu decoder can read. See `gameplay/chest-quick-move.json`.
+
+For a frozen setup that uses `setblock` with an explicit `Items` list,
+each stack must be present in the first full block query at tick 0.
+Use a full item ID, a byte slot and an integer count. The suite checks
+these types in live, saved and reloaded stacks. A later `item replace block` overrides
+the specified slot. For a setup that uses `item replace block` with a container slot,
+an item and an explicit count, the first full block query at tick 0 must
+show that stack. The suite also checks the type and value of each field
+in a single `minecraft:custom_data` component. A missing or changed stack
+invalidates all observations for the case.
+
 Use `--restart` to select only cases with saved containers. After each save,
 the suite stops the server, starts the same container and repeats the block
 queries without the setup commands. The suite checks the container ID and
 start times, compares the reloaded stacks with the save and compares the
 full block data between lanes. These checks add no ticks to the report.
+
+For active timers, use `"finish":["forceload remove -16 -16 15 15",{"save":true}]`.
+The server releases the four chunks before the save. After restart the
+suite freezes the game before it loads the chunks again. In this mode
+the full block data must also match the last live reading in each lane.
 Coagulate uses a private temporary directory for `/data` with the host user
 and group IDs so the files survive the stop. Vanilla keeps its lab volume.
 Run coverage, agent verification and real clients separately.
@@ -174,6 +216,22 @@ Missing sounds fail the case. See `sound_pitches` and `sound_seeds` in
 allows different seeds because its first lane uses stock vanilla.
 
 Fast runs short interaction tests. Nightly adds representative cross-products.
+Use `--area worldgen --match 'bone-meal-*'` for ten nightly tree cases.
+Exhaustive adds two 2×2 spruce groups across chunk edges. Their northwest
+corners are at (-1,64,0) and (0,64,-1). The player keeps the nearby chunks
+loaded. These cases do not test a missing neighbor chunk. Probe uses
+bone meal on the plant at 0,64,0. The suite checks the initial plant,
+the resulting trunk and leaves, and a low stone ceiling that prevents growth.
+It compares each saved block state at X and Z from -8 to 8 and Y from
+63 to 92. The `tree_blocks` result gives separate counts for the 8,670
+positions, the SHA-256 of the sorted reference positions and states, and
+the first difference. These positions add no tick observations.
+The tree cases disable automatic saving before the final explicit flush.
+Both commands must succeed. A missing world fails the case.
+The suite checks the planting commands and the game time at each use of
+bone meal and at the save. Invalid evidence excludes the tree block counts
+and all four live readings.
+
 Nightly also reads authored inputs from `tools/oracles/entity/traces.py`,
 `projectile_traces.py` and `mob_traces.py`. Select these with
 `--area entities --match 'oracle-*'`. Each run uses new worlds and fixed
@@ -189,6 +247,19 @@ floor, neighbours, mob size, abilities and path penalties. Types that occur
 only after these checks have no raw example. The suite places a strip of
 blocks with `strict` and checks the centre state and mob NBT at each tick.
 The raw type selects the input. Vanilla supplies the observed movement.
+Before the mob spawns, the suite checks every block in the strip, including
+both halves of each door. An `execute if block` test in `setup` must pass
+in both lanes. A failed setup test excludes all readings for that case.
+Block update and item use cases also check the target before the action.
+Entity cases check the contact block or vehicle. Path cases check the
+villager before the mob spawns. In setup, use
+`execute if entity @e[type=villager,tag=target]` to require exactly one
+entity with that type and tag.
+Item use cases read the inventory after `hold` to check the selected stack.
+The air case selects an empty slot. In `setup`, use `{"check_hand":true}`
+after `hold` to verify the item ID and count, or after `slot` to verify
+that the selected slot is empty. The check adds no observation counts.
+Shape update cases place the target with `strict` to keep the selected state.
 
 Exhaustive uses all summonable registry entries from the extractor, the
 environment and action lists in `matrix.py`, all effects, six neighbour
@@ -226,13 +297,39 @@ failure can occur after the last case. A failed case sets `ok` to false in
 `report.json`. If the harness wrote a report, the suite keeps the original
 in `harness-report.json`. A proof checks the saved plan, the driver exit
 code, the seed agent records and both lane results. Older runs can predate
-the driver record or the seed agent records.
+the driver record or the seed agent records. The verifier compares the
+recorded step outputs again. Before it accepts a case with a player or a
+save, it also runs the harness comparison on the traces and saved worlds.
+Trace frame numbers must start at zero and increase by one. Each payload
+must contain the recorded number of bytes.
 A difference has the first tick, field and harness step when available.
 Each case lists the number of planned, compared and equal named observations.
 One observation is one named query at one tick. Both lanes must verify the
 tick before the query counts as compared or equal. If either tick-0 clock
 is invalid, no observations count. A later invalid clock excludes that tick.
-For evidence version 4, each step from the first join must include the game
+From evidence version 8, each real client trace must contain one System
+Chat packet for each step from join until leave. The suite checks the
+ordered `suite-barrier-` messages, including the step ID and overlay flag.
+Reserve this prefix for the driver.
+
+From evidence version 7, the runner writes `completed.json` after the lab
+shuts down. Replay checks the order and SHA-256 of each requested case
+file against this list. A partial run cannot pass with partial totals.
+The file records completion even if a case failed. Check the case results
+for failures. The suite checks the exact freeze, force load and single
+step replies. A wrong reply excludes all readings that follow it.
+
+From evidence version 6, each joinkit player needs a Ping Request and
+matching Pong Response for every step from join until leave. Each response
+must arrive before the next step's request. A missing or incorrect pair
+excludes readings from that step onwards.
+From evidence version 5, each step after the first join must end at the
+planned game time. Actions for tick N run before the advance to N. Setup
+and tick 0 actions must use the same game time as the first reading.
+The driver records the SHA-256 of each JaCoCo dump. Replay checks each
+digest and detects exchanged file names. It also checks the counters and
+the list of uncovered methods against the XML report.
+From evidence version 4, each step from the first join must include the game
 time at the step barrier. Each clock and observation must end on its planned
 tick in both lanes. The suite uses the same Ping and Pong step boundaries
 as the packet comparator when it checks inventory, chat and sound packets.
@@ -257,15 +354,23 @@ the observations in that case.
 the two seed sequences and their limits. The candidate container receives
 `COAGULATE_TEST_SEED=1`. Check support in the candidate build. This setting
 alone cannot prove that both runtimes consume seeds in the same order.
-Each JVM records the transformed classes. See `agent-sites.json` in the
-case folder. Replay and `require_change` use the active harness rules for
+Each seeded JVM must record the transformations of `RandomSupport`,
+`Level` and `SpreadPlayersCommand` exactly once. Cases with a player
+also require `PlayerSpawnFinder`. See `agent-sites.json`
+in the case folder. Replay and `require_change` use the active harness rules for
 entity data replies. Other observations retain their raw values.
 To compare the named observations without SNBT key sorting
 and print a digest for each tick, run:
 
 ~~~sh
 python3 -m harness.suite.proof RUN/gameplay--hopper
+python3 -m harness.suite.proof --run RUN
 ~~~
+
+Use `--run` with self recordings from evidence version 2 or later.
+The command checks the complete case list and totals. It replays each
+case and prints the verified case, tick and observation counts per area.
+A failure in any case stops the command before it prints totals.
 
 The proof requires two vanilla results and a passing harness comparison.
 Absolute game time is outside the digest. The verifier checks its increment
@@ -275,9 +380,13 @@ and the motion of dropped items with no explicit UUID in the input.
 `--coverage` loads JaCoCo before the seed agent so that the class IDs match
 the original inner server JAR. The CLI reads execution data through loopback
 inside the vanilla container before shutdown. It checks for a nonempty
-recording per case before it combines them. For a self-test it samples
+recording per case before it combines them. Each session ID, start time
+and dump time in the XML must match the recording. For a self-test it samples
 the second lane. Open `record/index.html`. See `record/summary.json`, `record/coverage.xml` and
 `record/gaps.csv`. Sort the gaps by missed lines, identify the owning
 package and add a case for the missed method. Check its counters again.
+The suite checks method and class execution against instruction counts.
+It adds class, method, instruction and branch counts for each package.
+It uses the package line counts because classes can share source lines.
 Startup contributes to the counts. A covered line can still have untested
 branches. Keep all reports, worlds and traces in the cache.

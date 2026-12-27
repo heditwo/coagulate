@@ -55,6 +55,9 @@ def canonical_chunk(chunk: dict) -> dict:
         if key in CHUNK_VOLATILE and on("world_volatile"):
             continue
         if key == "sections":
+            # The section list itself: every Y in file order, so a changed, missing or repeated section
+            # shows even when the sections have no other field.
+            out["sections/Y"] = [section.get("Y") if isinstance(section, dict) else section for section in value]
             for section in value:
                 y = section.get("Y")
                 for skey, svalue in section.items():
@@ -72,13 +75,73 @@ def canonical_chunk(chunk: dict) -> dict:
                     else:
                         out[f"sections/{y}/{skey}"] = svalue
         elif key in ("block_entities", "block_ticks", "fluid_ticks"):
-            out[key] = sorted(json.dumps(v, sort_keys=True) for v in value)
+            items = [json.dumps(v, sort_keys=True) for v in value]
+            out[key] = sorted(items) if on("unordered_chunk_lists") else items
         elif key == "Heightmaps":
             for name, data in value.items():
                 out[f"Heightmaps/{name}"] = data
         else:
             out[key] = value
     return out
+
+
+CHUNK_LISTS = ("block_entities", "block_ticks", "fluid_ticks")
+
+
+def tag_types(tag) -> dict:
+    """path -> typed value ('type:value', or ('list of <type>', length) for a list) at each exact path of a
+    chunk. With rule unordered_chunk_lists the entries of the block entity and tick lists are first put in
+    the order of their typed content, as the value comparison does."""
+    from harness.diff import worldfiles
+    flat = worldfiles.flatten_tag(tag)
+    if on("unordered_chunk_lists"):
+        for name in CHUNK_LISTS:
+            flat = worldfiles.sorted_list(flat, (name,))
+    out = {}
+    for path, value in flat.items():
+        if path and path[0] in CHUNK_VOLATILE and on("world_volatile"):
+            continue
+        if path and path[-1] == worldfiles.ELEMENT:
+            out[path] = ("list of " + value, flat.get(path[:-1] + (worldfiles.LENGTH,), 0))
+        elif isinstance(value, str) and ":" in value:
+            # Block states, biomes, light and heightmaps are compared per position by canonical_chunk (and
+            # masked per position); here only their tag types count, or one changed block would make the
+            # whole section array a cell that no vanilla run can mask.
+            out[path] = value.split(":", 1)[0] if _per_position(path) else value
+    return out
+
+
+def _per_position(path: tuple) -> bool:
+    if path[:1] == ("Heightmaps",):
+        return True
+    return len(path) >= 3 and path[0] == "sections" and path[2] in ("block_states", "biomes", "SkyLight", "BlockLight")
+
+
+def compare_types(scenario: str, reference: str, candidate: str, dimension: str, keys: set) -> list:
+    """The typed value of every exact path where the two chunks differ in type or value. The value
+    comparison (canonical_chunk) reads numbers without their width; these cells keep type and value
+    together, so a vanilla run can mask a place only with the exact typed value that it wrote (reviewer
+    #452, #468: a type from one vanilla run and a value from another never mask together)."""
+    try:
+        typed = [anvil.read_chunks(w, dimension, typed=True) for w in (reference, candidate)]
+    except anvil.AnvilError:
+        return []
+    grouped = collections.defaultdict(list)
+    for key in sorted(keys):
+        if key not in typed[0] or key not in typed[1]:
+            continue
+        a, b = tag_types(typed[0][key]), tag_types(typed[1][key])
+        # A path that only one side has counts too, with None for the other side: a new field must carry its
+        # own typed value into the mask evidence.
+        for path in sorted(set(a) | set(b), key=repr):
+            if a.get(path) != b.get(path):
+                place = "/".join(str(c) if not isinstance(c, tuple) else c[0] for c in path)
+                general = "/".join("*" if isinstance(c, int) else c if isinstance(c, str) else c[0] for c in path)
+                grouped[general].append((key, f"chunk {key[0]},{key[1]} {place}: {a.get(path)} vs {b.get(path)}"[:300],
+                                         cell([key[0], key[1], place], a.get(path), b.get(path), show=True)))
+    return [diff(scenario, "world", "chunk typed value", field=place, count=len(items), examples=[e for _, e, _ in items[:3]],
+                 chunks=[list(k) for k, _, _ in items], cells=[c for _, _, c in items])
+            for place, items in sorted(grouped.items())]
 
 
 def _block_example(field: str, a, b, chunk: tuple) -> str:
@@ -154,6 +217,7 @@ def compare_worlds(scenario: str, reference: str, candidate: str, dimension: str
         diffs.append(diff(scenario, "world", what, field=field_name, count=len(chunks),
                           examples=[e for _, e, _ in items[:3]], chunks=[list(c) for c in chunks],
                           cells=[c for _, _, cells in items for c in cells]))
+    diffs += compare_types(scenario, reference, candidate, dimension, full)
     diffs += compare_level(scenario, reference, candidate)
     from harness.diff import worldfiles
     diffs += worldfiles.compare_world_files(scenario, reference, candidate)

@@ -4,16 +4,16 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from harness.diff import canon
+from harness.diff.plan import BARRIER_PING
 from harness.diff.test_rules import frame, number
 from harness.joinkit.bot import Bot
 from harness.joinkit.client import SB
+from harness.joinkit.decoders import CLIENTBOUND, World
 from harness.joinkit.wire import encode_varint
 from harness.suite.inventory import missing_actions
-from harness.diff.runner import BARRIER_PING
 from harness.suite.real_client import Client, ClientRunner
-from harness.suite.results import verify
-from harness.suite.scenario import authored, compile_case
+from harness.suite.results import hand_matches, verify
+from harness.suite.scenario import CONTROL_REPLIES, authored, compile_case
 
 
 class InventoryInputs(unittest.TestCase):
@@ -28,6 +28,8 @@ class InventoryInputs(unittest.TestCase):
         self.drop = frame("play", "c2s", "player_action") | {"t": 2.1, "hex": "2905" + "00" * 10}
 
     def write_trace(self, *frames):
+        for packet in frames:
+            packet["len"] = len(packet["hex"]) // 2
         records = number(list(frames))
         records[0]["started"] = "1970-01-01T00:00:00+00:00"
         records.append({"type": "end", "frames": len(frames), "errors": []})
@@ -37,6 +39,20 @@ class InventoryInputs(unittest.TestCase):
         self.write_trace(*frames)
         return missing_actions(self.path, self.rows, "probe")
 
+    def test_setup_hand_needs_the_requested_stack(self):
+        prefix = "Probe has the following entity data: "
+        stack = '{count:1,Slot:0b,id:"minecraft:stone"}'
+        hold = {"hold": ["Probe", "minecraft:stone", 0]}
+        empty = {"slot": ["Probe", 0]}
+        self.assertTrue(hand_matches(hold, prefix + f"[{stack}]"))
+        self.assertTrue(hand_matches(empty, prefix + "[]"))
+        self.assertFalse(hand_matches(empty, prefix + f"[{stack}]"))
+        for contents in ("", stack + "," + stack, stack.replace("0b", "1b"),
+                         stack.replace("stone", "dirt"), stack.replace("count:1", "count:2")):
+            self.assertFalse(hand_matches(hold, prefix + f"[{contents}]"))
+        for invalid in ("No entity was found", prefix + "{}", prefix + "[{}]", "Other" + prefix + "[]"):
+            self.assertFalse(hand_matches(empty, invalid))
+
     def test_required_once_at_correct_step(self):
         self.assertEqual(self.failures(self.close, self.drop), [])
         self.assertEqual(self.failures(), [1, 2])
@@ -44,13 +60,110 @@ class InventoryInputs(unittest.TestCase):
         self.assertEqual(self.failures(self.close, self.drop | {"t": 1.9}), [2])
         self.assertEqual(self.failures(self.close | {"dir": "s2c"}, self.drop), [1])
 
-    @unittest.skipUnless(hasattr(canon, "barrier_markers"), "Requires harness barrier markers")
     def test_barrier_bounds_override_packet_time(self):
         ping = frame("play", "c2s", "ping_request", (BARRIER_PING + 1).to_bytes(8, "big"))
         ping["hex"] = "26" + ping["hex"][2:]
         self.assertEqual(self.failures(self.close | {"t": 2.0001}, ping, self.drop), [])
         self.assertEqual(self.failures(self.close, ping, self.drop | {"t": 1.9999}), [])
         self.assertEqual(self.failures(ping, self.close, self.drop), [1])
+
+    def test_click_uses_the_open_menu_and_latest_state(self):
+        def update(name, payload):
+            raw = encode_varint(CLIENTBOUND["play"].index(name)) + bytes.fromhex(payload)
+            return frame("play", "s2c", name) | {"hex": raw.hex()}
+
+        opened = update("open_screen", "05 02 08 0001 41")
+        content = update("container_set_content", "05 07 01 00 00")
+        changed = update("container_set_slot", "05 08 0000 00")
+        closed = update("container_close", "05")
+        bot = Bot.__new__(Bot)
+        bot.world = World()
+        bot.world.containers[5] = {"state": 8}
+        packets = []
+
+        def send(name, payload):
+            raw = encode_varint(SB["play", name]) + payload
+            packets.append(frame("play", "c2s", name) | {"hex": raw.hex(), "t": 1.1})
+
+        bot.send = send
+        bot.click(5, 0, 0, 1)
+        click, = packets
+        self.rows[1:] = [{"kind": "click", "input": ["probe", "open", 0, 0, 1], "start": 1}]
+        self.assertEqual(self.failures(opened, content, changed, click), [])
+        for frames in [(content, changed, click), (opened, changed, click), (opened, content, click),
+                       (opened, content, click, changed), (opened, content, changed, closed, click),
+                       (opened, content, changed, opened, click), (opened, content, changed),
+                       (opened, content, changed, click, click)]:
+            self.assertEqual(self.failures(*frames), [1])
+        raw = bytes.fromhex(click["hex"])
+        for i in range(len(raw)):
+            for bad in (raw[:i], raw[:i] + bytes([raw[i] ^ 1]) + raw[i + 1:]):
+                self.assertEqual(self.failures(opened, content, changed, click | {"hex": bad.hex()}), [1])
+        for packet in (opened, content, changed):
+            original = packet["hex"]
+            for n in range(0, len(original), 2):
+                packet["hex"] = original[:n]
+                self.assertEqual(self.failures(opened, content, changed, click), [1])
+            packet["hex"] = original
+        self.rows[1]["input"][1] = 5
+        self.assertEqual(self.failures(opened, content, changed, click), [])
+        self.rows[1]["input"][1] = 6
+        self.assertEqual(self.failures(opened, content, changed, click), [1])
+
+    def test_item_and_block_interactions_share_the_player_sequence(self):
+        packets = []
+        bot = Bot.__new__(Bot)
+        bot.position = None
+
+        def send(name, payload=b""):
+            if name != "client_tick_end":
+                raw = encode_varint(SB["play", name]) + payload
+                packets.append(frame("play", "c2s", name) | {"hex": raw.hex(), "t": len(packets) + 1.1})
+
+        bot.send = send
+        bot.use_item()
+        bot.punch()
+        bot.use_on(0, 64, 5)
+        bot.dig(0, 64, 5)
+        self.rows[1:] = [{"kind": "use_item", "input": "probe", "start": 1},
+                         {"kind": "punch", "input": "probe", "start": 2},
+                         {"kind": "use_on", "input": ["probe", 0, 64, 5], "start": 3},
+                         {"kind": "dig", "input": ["probe", 0, 64, 5], "start": 4}]
+        self.assertEqual(self.failures(*packets), [])
+        for i, packet in enumerate(packets):
+            self.assertEqual(self.failures(*packets[:i], *packets[i+1:]), [i + 1])
+        use, punch, block, dig = packets
+        for bad in ("0101" + "00" * 8, "0002" + "00" * 8, "00017fc00000" + "00" * 4):
+            self.assertEqual(self.failures(use | {"hex": use["hex"][:2] + bad}, punch, block, dig), [1])
+        self.assertEqual(self.failures(use, punch, block | {"hex": block["hex"][:-2] + "01"}, dig), [3])
+        self.assertEqual(self.failures(use, punch, block, dig | {"hex": dig["hex"][:-2] + "04"}), [4])
+
+    def test_digging_and_hand_actions(self):
+        packets = []
+        bot = Bot.__new__(Bot)
+
+        def send(name, payload=b""):
+            if name == "player_action":
+                raw = encode_varint(SB["play", name]) + payload
+                packets.append(frame("play", "c2s", name) | {"hex": raw.hex(), "t": 1.1})
+
+        bot.send = send
+        for action in range(4):
+            bot.sequence_number = 0
+            bot.dig(-1, 64, 5, action=action)
+            packet = packets[-1]
+            self.rows[1:] = [{"kind": "dig", "input": ["probe", -1, 64, 5, action], "start": 1}]
+            self.assertEqual(self.failures(packet), [])
+            for tail in ("0001", "0100"):
+                self.assertEqual(self.failures(packet | {"hex": packet["hex"][:-4] + tail}), [1])
+            self.rows[1]["input"][1] = 1
+            self.assertEqual(self.failures(packet), [1])
+        for name, code in (("swap_hands", 8), ("release_use", 6)):
+            bot.player_action(code)
+            self.rows[1:] = [{"kind": name, "input": "probe", "start": 1}]
+            self.assertEqual(self.failures(packets[-1]), [])
+            self.assertEqual(self.failures(packets[-2]), [1])
+            self.assertEqual(self.failures(packets[-1] | {"hex": packets[-1]["hex"][:-2] + "01"}), [1])
 
     def test_wrong_container_or_action(self):
         self.assertEqual(self.failures(self.close | {"hex": "1301"}, self.drop), [1])
@@ -112,16 +225,26 @@ class InventoryInputs(unittest.TestCase):
         for i, step in enumerate(scenario["steps"]):
             kind, = step.keys() - {"note", "settle"}
             tick, field = step["note"]
-            output = f"The game time is {tick + 42} tick(s)" if field == "clock" else "ok"
+            output = f"The game time is {tick + 42} tick(s)" if field == "clock" else CONTROL_REPLIES.get(field, "ok")
             if kind == "join":
                 output = {"spawned": True}
             if field == "inventory":
                 count = 3 if tick < 3 else 2
                 output = f"probe has the following entity data: [{{count: {count}}}]"
             rows.append(dict(step=i, phase="steps", kind=kind, start=i, input=step[kind], output=output,
-                             end_game_time=f"The game time is {42 + tick} tick(s)"))
+                             end_game_time=f"The game time is {42 + tick - (field == 'action')} tick(s)"))
         close = next(r["step"] for r in rows if r["kind"] == "close")
         drop = next(r["step"] for r in rows if r["kind"] == "drop")
+        join = next(r["step"] for r in rows if r["kind"] == "join")
+        markers = []
+        for i in range(join, len(rows)):
+            text = f"suite-barrier-{BARRIER_PING + i}".encode()
+            raw = b"\x7d\x08\x00\x18" + text + b"\x00"
+            markers.append(frame("play", "s2c", "system_chat") | {"hex": raw.hex(), "t": i + 0.2})
+
+        def capture(*actions, barriers=markers):
+            self.write_trace(*sorted([*actions, *barriers], key=lambda packet: packet["t"]))
+
         root = self.path.parent
         for lane in ("java-ref", "coagulate"):
             folder = root / lane
@@ -129,10 +252,30 @@ class InventoryInputs(unittest.TestCase):
             result = dict(server=lane, scenario=scenario["name"], client="vanilla", bots={"probe": {}}, steps=rows)
             (folder / "result.json").write_text(json.dumps(result))
             self.path = folder / "traces/probe.jsonl"
-            self.write_trace(self.close | {"t": close + 0.1})
+            capture(self.close | {"t": close + 0.1})
         result = verify(root, scenario, [], 0, False)
         self.assertEqual((result["status"], result["step"]), ("fail", drop))
         self.assertIn("inventory_input", result["field"])
+        self.assertEqual(result["observations_compared"], 3)
+        actions = self.close | {"t": close + 0.1}, self.drop | {"t": drop + 0.1}
+        for bad in ([], markers[1:], markers + [markers[-1].copy()],
+                    [markers[0] | {"dir": "c2s"}, *markers[1:]],
+                    [markers[0] | {"hex": markers[0]["hex"][:-2] + "01"}, *markers[1:]],
+                    [markers[0] | {"hex": markers[1]["hex"]}, *markers[1:]]):
+            for lane in ("java-ref", "coagulate"):
+                self.path = root / lane / "traces/probe.jsonl"
+                capture(*actions, barriers=bad)
+            failed = verify(root, scenario, [], 0, False)
+            self.assertIn(".barrier", failed["field"])
+            self.assertLess(failed["observations_compared"], failed["observations_planned"])
+        for lane in ("java-ref", "coagulate"):
+            self.path = root / lane / "traces/probe.jsonl"
+            capture(*actions)
+        self.assertEqual(verify(root, scenario, [], 0, False)["status"], "pass")
+        scenario["profile"] = "flat-online"
+        unauthenticated = verify(root, scenario, [], 0, False)
+        self.assertEqual(unauthenticated["observations_compared"], 0)
+        self.assertIn(".trace", unauthenticated["field"])
 
     @patch("harness.suite.real_client.Runner.run", return_value={"steps": []})
     def test_driver_marks_only_vanilla_cases(self, run):
@@ -156,10 +299,8 @@ class InventoryInputs(unittest.TestCase):
                              "steps": [{"rcon": "list", "settle": 0}]})
         self.assertIsNone(result["error"])
         player.sync.assert_called_once()
-        if runner.rcon.command.call_args.args == ("time query gametime",):
-            self.assertEqual(result["steps"][0]["end_game_time"], reply)
-        else:
-            runner.rcon.command.assert_called_once_with("seed")
+        runner.rcon.command.assert_called_once_with("time query gametime")
+        self.assertEqual(result["steps"][0]["end_game_time"], reply)
 
     def test_client_barrier_requires_a_new_exact_log_entry(self):
         runner = ClientRunner.__new__(ClientRunner)
@@ -175,8 +316,6 @@ class InventoryInputs(unittest.TestCase):
         def reply(command):
             if command == "time query gametime":
                 return "The game time is 42 tick(s)"
-            if command == "seed":
-                return
             self.assertEqual(command, f'tellraw probe "{marker}"')
             with self.path.open("a") as stream:
                 stream.write(new_line)
@@ -185,9 +324,8 @@ class InventoryInputs(unittest.TestCase):
         new_line = line
         result = runner.barrier(7)
         commands = [call.args[0] for call in runner.rcon.command.call_args_list]
-        self.assertIn(commands[0], ("seed", "time query gametime"))
-        self.assertEqual(commands[1:], [f'tellraw probe "{marker}"'])
-        self.assertEqual(result, None if commands[0] == "seed" else "The game time is 42 tick(s)")
+        self.assertEqual(commands, ["time query gametime", f'tellraw probe "{marker}"'])
+        self.assertEqual(result, "The game time is 42 tick(s)")
         with patch("harness.diff.runner.BARRIER_TIMEOUT", 0.01):
             for new_line in ("", line.replace(marker, marker + "0"), line.replace("[CHAT]", "[CHAT] <probe>")):
                 with self.subTest(new_line=new_line), self.assertRaises(TimeoutError):

@@ -137,10 +137,11 @@ public final class StructureOracle {
             ResourceKey<WorldPreset> presetKey = switch (dimension) {
                 case "large_biomes" -> WorldPresets.LARGE_BIOMES;
                 case "amplified" -> WorldPresets.AMPLIFIED;
+                case "flat", "flat_features" -> WorldPresets.FLAT;
                 default -> WorldPresets.NORMAL;
             };
             ResourceKey<LevelStem> stemKey = switch (dimension) {
-                case "overworld", "large_biomes", "amplified" -> LevelStem.OVERWORLD;
+                case "overworld", "large_biomes", "amplified", "flat", "flat_features" -> LevelStem.OVERWORLD;
                 case "nether" -> LevelStem.NETHER;
                 case "end" -> LevelStem.END;
                 default -> throw new IllegalArgumentException("unknown dimension " + dimension);
@@ -166,7 +167,14 @@ public final class StructureOracle {
             this.access = layers.compositeAccess();
             LevelStem stem = this.access.lookupOrThrow(Registries.LEVEL_STEM).getValueOrThrow(stemKey);
             DimensionType type = stem.type().value();
-            this.generator = stem.generator();
+            if (dimension.equals("flat_features")) {
+                var ops = net.minecraft.resources.RegistryOps.create(com.mojang.serialization.JsonOps.INSTANCE, this.access);
+                var settings = net.minecraft.world.level.levelgen.flat.FlatLevelGeneratorSettings.CODEC
+                    .parse(ops, com.google.gson.JsonParser.parseString(ChunkOracle.FLAT_FEATURES)).getOrThrow();
+                this.generator = new net.minecraft.world.level.levelgen.FlatLevelSource(settings);
+            } else {
+                this.generator = stem.generator();
+            }
             this.height = LevelHeightAccessor.create(type.minY(), type.height());
             this.randomState = RandomState.createForGenerator(this.access.lookupOrThrow(Registries.NOISE), seed, this.generator, this.height);
             this.structureState = this.generator.createState(this.access.lookupOrThrow(Registries.STRUCTURE_SET), this.randomState, seed);

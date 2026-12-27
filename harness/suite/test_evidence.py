@@ -10,7 +10,8 @@ from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from harness.suite import __main__ as suite, proof
+from harness.suite import __main__ as suite, lab, proof
+from harness.suite.scenario import CONTROL_REPLIES
 from harness.suite.results import count_observations, verify
 
 
@@ -36,7 +37,9 @@ class EvidenceControls(unittest.TestCase):
     def driver(self, cmd, **kwargs):
         if cmd[0] == "docker":
             return subprocess.CompletedProcess(cmd, 0)
-        self.assertEqual(cmd[cmd.index("--out") + 1], self.folder)
+        self.folder = cmd[cmd.index("--out") + 1]
+        self.assertEqual(self.folder, self.out / Path(cmd[3]).stem)
+        self.case = self.folder / self.folder.name
         self.assertEqual(list(self.folder.iterdir()), [])
         self.evidence = Path(kwargs["env"]["COAGULATE_SUITE_EVIDENCE"])
         self.assertTrue(self.evidence.is_dir())
@@ -47,12 +50,14 @@ class EvidenceControls(unittest.TestCase):
         report = {"ok": True, "scenarios": [entry]}
         (self.folder / "report.json").write_text(json.dumps(report))
         for lane in ("java-ref", "coagulate"):
-            (self.evidence / f"sites-{lane}.txt").write_text("test/RandomSupport\n")
+            (self.evidence / f"sites-{lane}.txt").write_text("\n".join(sorted(lab.REQUIRED_SEED_SITES)))
             rows = []
             for i, step in enumerate(scenario["steps"]):
                 tick, field = step["note"]
                 kind, = step.keys() - {"note", "settle"}
-                output = f"The game time is {tick + 17} tick(s)" if field == "clock" else "ok"
+                output = f"The game time is {tick + 17} tick(s)" if field == "clock" else CONTROL_REPLIES.get(field, "ok")
+                if kind == "save":
+                    output = "Saving the game (this may take a moment!)Saved the game"
                 rows.append(dict(phase="steps", step=i, input=step[kind], kind=kind, output=output))
             data = dict(server="java-ref", scenario=scenario["name"], steps=rows, bots={}, error=None)
             (self.case / lane).mkdir()
@@ -69,10 +74,10 @@ class EvidenceControls(unittest.TestCase):
         change(data)
         path.write_text(json.dumps(data))
 
-    def run_case(self, *, empty=False):
+    def run_case(self, *, empty=False, extra=()):
         args = Namespace(coverage=self.coverage, image=None, real_client=False, verify_agent=False)
         args.self = True
-        selected = [] if empty else [("review", "evidence", self.spec)]
+        selected = [] if empty else [("review", "evidence", self.spec), *extra]
         with patch.object(suite, "lab", self.lab), patch("harness.suite.lab.subprocess.run", self.driver), \
                 redirect_stdout(io.StringIO()):
             return suite.run(args, selected, self.out)
@@ -85,11 +90,83 @@ class EvidenceControls(unittest.TestCase):
         with self.assertRaises(ValueError):
             proof.check(self.folder)
 
+    def test_lab_container_limits(self):
+        harness = self.out / "harness"
+        harness.mkdir()
+        with patch.object(lab, "HARNESS", harness), patch.object(lab.render, "render", return_value="config"), \
+                patch.object(lab.subprocess, "run"):
+            for real_client in (False, True):
+                run = self.out / str(real_client)
+                run.mkdir()
+                with lab.project(run, False, True, image=None, real_client=real_client):
+                    services = json.loads((run / "lab.json").read_text())["services"]
+                    self.assertEqual(services["java-ref"]["mem_limit"], "2g")
+                    self.assertEqual(services["diff-runner"]["mem_limit"], "2g" if real_client else "512m")
+                    mount = f"{harness}/config:/lab/harness/config:ro"
+                    self.assertEqual(mount in services["diff-runner"]["volumes"], real_client)
+                    self.assertNotIn("MINECRAFT_API_DISCOVERY_HOST", services["coagulate"]["environment"])
+                    for name in ("diff-proxy-java-ref", "diff-proxy-coagulate", "mocksession"):
+                        self.assertTrue(services[name]["mem_limit"])
+
     def test_complete(self):
         self.assertEqual(self.run_case(), 0)
         self.assertEqual([t["observations"] for t in proof.check(self.folder)["ticks"]], [1, 1])
         counts = json.loads((self.out / "observations.json").read_text())
         self.assertEqual(counts, {"review": {"pass": {"planned": 2, "compared": 2, "equal": 2}}})
+
+    def test_whole_run_checks_each_case(self):
+        extra = [("review", "second", self.spec), ("blocks", "third", self.spec | {"ticks": 2})]
+        self.assertEqual(self.run_case(extra=extra), 0)
+        self.assertEqual(proof.check_run(self.out), {
+            "review": {"cases": 2, "ticks": 4, "observations": 4},
+            "blocks": {"cases": 1, "ticks": 3, "observations": 3}})
+        self.change_lane("coagulate", lambda data: data["steps"][-1].update(output="lost"))
+        with self.assertRaisesRegex(ValueError, "tick 2"):
+            proof.check_run(self.out)
+        self.assertEqual(proof.check(self.out / "review--evidence")["scenario"], "review--evidence")
+
+    def test_run_cannot_substitute_another_case(self):
+        self.assertEqual(self.run_case(extra=[("review", "second", self.spec)]), 0)
+        (self.folder / "report.json").write_text((self.out / "review--evidence/report.json").read_text())
+        with self.assertRaisesRegex(ValueError, "Wrong scenario"):
+            proof.check_run(self.out)
+
+    def test_run_rejects_non_integer_totals(self):
+        self.assertEqual(self.run_case(), 0)
+        for filename, altered in (("parity.json", {"review": {"pass": True}}),
+                                  ("observations.json", {"review": {"pass": {
+                                      "planned": 2, "compared": 2, "equal": 2.0}}})):
+            path = self.out / filename
+            original = path.read_text()
+            path.write_text(json.dumps(altered))
+            with self.assertRaisesRegex(ValueError, "counts by area"):
+                proof.check_run(self.out)
+            path.write_text(original)
+
+    def test_interrupted_run_with_consistent_partial_totals(self):
+        self.assertEqual(self.run_case(extra=[("blocks", "second", self.spec)]), 0)
+        for file in ("parity.json", "observations.json"):
+            path = self.out / file
+            totals = json.loads(path.read_text())
+            del totals["blocks"]
+            path.write_text(json.dumps(totals))
+        results = self.out / "results.jsonl"
+        results.write_text(results.read_text().splitlines()[0] + "\n")
+        (self.out / "cases/blocks--second.json").unlink()
+        with self.assertRaisesRegex(ValueError, "ordered case plans"):
+            proof.check_run(self.out)
+
+    def test_completion_requires_teardown(self):
+        self.teardown_error = True
+        self.assertEqual(self.run_case(), 1)
+        self.assertFalse((self.out / "completed.json").exists())
+
+    def test_changed_plan_in_both_copies(self):
+        self.assertEqual(self.run_case(), 0)
+        for path in (self.case / "scenario.json", self.out / "cases/review--evidence.json"):
+            path.write_text(json.dumps(json.loads(path.read_text()) | {"profile": "other"}))
+        with self.assertRaisesRegex(ValueError, "ordered case plans"):
+            proof.check(self.folder)
 
     def test_replay_checks_case_roster(self):
         self.assertEqual(self.run_case(), 0)
@@ -155,7 +232,7 @@ class EvidenceControls(unittest.TestCase):
     def test_missing_saved_evidence(self):
         self.assertEqual(self.run_case(), 0)
         for path in (self.out / "selection.json", self.folder / "driver.json",
-                     self.out / "observations.json",
+                     self.out / "observations.json", self.out / "completed.json",
                      self.out / "parity.json", self.out / "results.jsonl",
                      self.folder / "agent-sites.json", self.folder / "evidence/sites-java-ref.txt",
                      self.out / "cases/review--evidence.json"):
@@ -211,6 +288,30 @@ class EvidenceControls(unittest.TestCase):
         self.corrupt = lambda: self.change_lane("coagulate", lambda data: data.update(error="timeout"))
         self.assert_failed()
 
+    def test_extra_player_in_both_lanes(self):
+        def corrupt():
+            for lane in ("java-ref", "coagulate"):
+                self.change_lane(lane, lambda data: data.update(bots={"Probe": {}}))
+        self.corrupt = corrupt
+        self.assert_failed()
+
+    def test_unrequested_player_trace(self):
+        def corrupt():
+            traces = self.case / "coagulate/traces"
+            traces.mkdir()
+            (traces / "Other.jsonl").touch()
+        self.corrupt = corrupt
+        self.assert_failed()
+
+    def test_harness_plan_must_keep_argument_types(self):
+        def corrupt():
+            path = self.case / "scenario.json"
+            scenario = json.loads(path.read_text())
+            scenario["steps"][0]["note"][0] = False
+            path.write_text(json.dumps(scenario))
+        self.corrupt = corrupt
+        self.assert_failed()
+
     def test_identical_client_errors(self):
         def corrupt():
             for lane in ("java-ref", "coagulate"):
@@ -225,6 +326,15 @@ class EvidenceControls(unittest.TestCase):
                 self.change_lane(lane, lambda data: data["steps"].pop())
         self.corrupt = corrupt
         self.assert_failed()
+
+    def test_unreported_world_difference(self):
+        self.spec["finish"] = [{"save": True}]
+        difference = {"kind": "world", "key": "file level.dat", "field": "content"}
+        with patch("harness.suite.results.world_problem", return_value=None), \
+                patch("harness.suite.results.compare_runs.compare_scenario",
+                      return_value={"diffs": [difference], "unstable": [], "negative_control": False}):
+            self.assert_failed()
+        self.assertIn("finish.save.content", (self.out / "results.jsonl").read_text())
 
     def test_missing_worlds(self):
         self.spec["finish"] = [{"save": True}]
@@ -295,6 +405,54 @@ class EvidenceControls(unittest.TestCase):
     def test_missing_agent_evidence(self):
         self.corrupt = lambda: (self.evidence / "sites-coagulate.txt").unlink()
         self.assert_failed()
+
+    def test_partial_seed_agent_evidence(self):
+        self.assertEqual(self.run_case(), 0)
+        path = self.folder / "evidence/sites-java-ref.txt"
+        sites = path.read_text().splitlines()
+        with self.assertRaisesRegex(ValueError, "seed agent evidence"):
+            lab.agent_sites(self.folder, True, False, joined=True)
+        for missing in sites:
+            path.write_text("\n".join(site for site in sites if site != missing))
+            with self.assertRaisesRegex(ValueError, "seed agent evidence"):
+                lab.agent_sites(self.folder, True, False)
+        path.write_text("\n".join(sites * 2))
+        with self.assertRaisesRegex(ValueError, "seed agent evidence"):
+            lab.agent_sites(self.folder, True, False)
+
+    def test_recording_digest_and_coverage_option(self):
+        self.coverage = True
+        directory = self.out / "record"
+        directory.mkdir()
+        path = directory / "review--evidence.exec"
+        header = bytes.fromhex("01c0c0100710 0001 61 0000000000000001 0000000000000002")
+        cls = bytes.fromhex("11 123456789abcdef0 000f") + b"net/minecraft/A"
+        path.write_bytes(header + cls + b"\x03\x04")
+        self.assertEqual(self.run_case(), 0)
+        driver = json.loads((self.folder / "driver.json").read_text())
+        self.assertEqual(driver["recording_sha256"], lab.recording_digest(path))
+        path.write_bytes(header + cls + b"\x03\x02")
+        with self.assertRaisesRegex(ValueError, "differs from the dump"):
+            proof.check(self.folder)
+        selection = self.out / "selection.json"
+        selection.write_text(json.dumps(json.loads(selection.read_text()) | {"coverage": False}))
+        with self.assertRaisesRegex(ValueError, "coverage option"):
+            proof.check(self.folder)
+
+    def test_unsupported_evidence_versions(self):
+        self.assertEqual(self.run_case(), 0)
+        selection = self.out / "selection.json"
+        for version in (True, 0, 1.0, 1000):
+            selection.write_text(json.dumps(json.loads(selection.read_text()) | {"evidence_version": version}))
+            with self.assertRaisesRegex(ValueError, "Unsupported evidence version"):
+                proof.check(self.folder)
+
+    def test_invalid_driver_exit_types(self):
+        self.assertEqual(self.run_case(), 0)
+        for code in (False, 0.0, "0", None, 2):
+            (self.folder / "driver.json").write_text(json.dumps({"exit_code": code}))
+            with self.assertRaisesRegex(ValueError, "driver failed"):
+                proof.check(self.folder)
 
     def test_missing_recording_after_successful_dump(self):
         self.coverage = True

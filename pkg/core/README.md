@@ -40,4 +40,6 @@ These are verified through pkg/entity's golden tests (physics traces against van
 
 ## Java UTF-8 decoding
 
-`java_utf8.blood`: `java_utf8(bytes)` decodes UTF-8 as vanilla's Netty strings do: malformed input becomes U+FFFD by the rules at the top of the file. The tests check it against Netty 4.2.19 on Java 25.
+`java_utf8.blood`: `java_utf8(bytes)` decodes UTF-8 as vanilla's Netty strings do: malformed input becomes U+FFFD by the rules at the top of the file.
+
+Provenance: the decoder was implemented from knowledge of the JDK UTF-8 decoder's rules and of Netty's behaviour. The first version (protocol commit e4f1aca) used the JDK's structure and helper names from memory; it was then restated from the observed rules. No source file was copied and no source revision is claimed. The tests verify the behaviour only: 31 fixed vectors and 200,000 generated inputs, with expected output hashes recorded from Netty 4.2.19 on Java 25 (the generator and the hash are the same in the test and in the Java program that recorded them).
