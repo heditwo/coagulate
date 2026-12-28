@@ -1,0 +1,161 @@
+namespace gametest
+
+priv fn integer(ctx: commands.Context, name: str, fallback: i32) -> i32 fails { InvalidInstance } {
+    let .Some(value) = ctx.arg(name) else { return fallback }
+    let .Int(n) = value else { fail InvalidInstance { field: name.clone() } }
+    n
+}
+
+pub struct TestTicker {
+    priv completed: Vec<TestEvent> = []
+    priv failed: Vec<str> = []
+    priv running: Option<BuiltinTests> = .None
+    priv extra: Vec<(str, Instance)> = []
+}
+
+pub fn TestTicker.take_events(mut ticker: TestTicker) -> Vec<TestEvent> {
+    if std.mem.replace(mut ticker.running, .None) is .Some(tests) {
+        let events = std.mem.take(mut tests.events)
+        ticker.running = .Some(tests)
+        return events
+    }
+    std.mem.take(mut ticker.completed)
+}
+
+pub fn TestTicker.remember_failure(mut ticker: TestTicker, name: core.Identifier) {
+    let id = name.text()
+    if !ticker.failed.contains(id) { ticker.failed.push(id) }
+}
+
+pub fn TestTicker.register(mut ticker: TestTicker, name: core.Identifier, instance: Instance) {
+    let id = name.text()
+    ticker.extra.retain { entry => entry.0 != id }
+    ticker.extra.push((id, instance.clone()))
+}
+
+priv fn resolve_test(ticker: TestTicker, name: str) -> Instance fails { InvalidInstance } {
+    for entry in ticker.extra {
+        if entry.0 == name { return entry.1.clone() }
+    }
+    Instance.builtin(name)?
+}
+
+pub fn TestTicker.find_tests(ticker: TestTicker, selector: str) -> Vec<str> {
+    let pattern = selector_pattern(selector)
+    let matches = vanilla.data.ids("test_instance")
+    for entry in ticker.extra {
+        if !matches.contains(entry.0) { matches.push(entry.0.clone()) }
+    }
+    matches.retain { id => selector_matches(pattern, id) }
+    matches
+}
+
+priv fn single_selection(ticker: TestTicker, names: [str], verify: bool) -> str fails { InvalidInstance } {
+    if names.len() == 1 { return names[0].clone() }
+    if !verify {
+        let instances: Vec<Instance> = []
+        for name in names { instances.push(resolve_test(ticker, name)?) }
+        let groups = select_groups(instances)
+        if groups.len() == 1 && groups[0].tests.len() == 1 {
+            return names[groups[0].tests[0]].clone()
+        }
+    }
+    fail InvalidInstance { field: "tests" }
+}
+
+pub fn TestTicker.active(ticker: TestTicker) -> bool {
+    ticker.running.is_some()
+}
+
+priv fn stop<H: commands.Host>(mut ticker: TestTicker, mut host: H) {
+    if std.mem.replace(mut ticker.running, .None) is .Some(tests) { tests.activation.teardown(mut host) }
+}
+
+pub fn TestTicker.tick<H: commands.Host>(mut ticker: TestTicker, mut host: H) fails { InvalidInstance } {
+    ticker.completed.clear()
+    let .Some(tests) = std.mem.replace(mut ticker.running, .None) else { return }
+    let more = try { tests.tick(mut host)? } catch {
+        InvalidInstance { field } => {
+            tests.activation.teardown(mut host)
+            fail InvalidInstance { field }
+        },
+    }
+    if more { ticker.running = .Some(tests) }
+    else { ticker.completed = std.mem.take(mut tests.events) }
+}
+
+pub fn TestTicker.execute<H: commands.Host>(mut ticker: TestTicker, mut host: H, source: commands.Source,
+        ctx: commands.Context) -> i32 fails { InvalidInstance } {
+    ticker.completed.clear()
+    if ctx.word(0) != "test" || ctx.command.is_none() { fail InvalidInstance { field: "command" } }
+    if ctx.word(1) == "stop" {
+        stop(mut ticker, mut host)
+        return 1
+    }
+    let verify = ctx.word(1) == "verify"
+    let rerun = ctx.word(1) == "runfailed"
+    if ctx.word(1) != "run" && ctx.word(1) != "runmultiple" && !verify && !rerun { fail InvalidInstance { field: "command" } }
+    let matches = if rerun {
+        stop(mut ticker, mut host)
+        let required = match ctx.arg("onlyRequiredTests") {
+            .None => false,
+            .Some(.Bool(value)) => value,
+            _ => fail InvalidInstance { field: "onlyRequiredTests" },
+        }
+        let selected: Vec<str> = []
+        for id in ticker.failed {
+            if !required || resolve_test(ticker, id)?.required { selected.push(id.clone()) }
+        }
+        if selected.is_empty() {
+            source.success(mut host, commands.tr("commands.test.no_tests"), false)
+            return 0
+        }
+        selected
+    } else {
+        let .Some(value) = ctx.arg("tests") else { fail InvalidInstance { field: "tests" } }
+        let text = match value {
+            .Raw(id) | .Id(id) => id.clone(),
+            _ => fail InvalidInstance { field: "tests" },
+        }
+        let matches = ticker.find_tests(text)
+        if matches.is_empty() {
+            let pattern = selector_pattern(text)
+            source.failure(mut host, commands.translatable("argument.resource_selector.not_found", [.Str(pattern), .Str("minecraft:test_instance")]))
+            return 0
+        }
+        matches
+    }
+    let id = single_selection(ticker, matches, verify)?
+    let .Some(name) = (try core.Identifier.parse(id)).ok() else { fail InvalidInstance { field: "tests" } }
+    let instance = resolve_test(ticker, id)?
+    if ctx.word(1) == "runmultiple" || verify {
+        let copies = if verify { 400 } else { integer(ctx, "amount", 1)? }
+        if copies < 0 {
+            source.failure(mut host, commands.tr("command.failed"))
+            return 0
+        }
+        stop(mut ticker, mut host)
+        if copies > 0 { ticker.failed.clear() }
+        let width = if verify { 10 } else { 8 }
+        ticker.running = start_builtin(mut host, source, name, instance, .None, copies, width, no_retries(), verify)?
+        return if ticker.active() { 1 } else { 0 }
+    }
+    let tries = integer(ctx, "numberOfTimes", 1)?
+    let halt = match ctx.arg("untilFailed") {
+        .None => ctx.arg("numberOfTimes").is_none(),
+        .Some(.Bool(flag)) => flag,
+        _ => fail InvalidInstance { field: "untilFailed" },
+    }
+    let rotation: Rotation = match integer(ctx, "rotationSteps", 0)? {
+        0 => .None,
+        1 => .Clockwise90,
+        2 => .Half,
+        3 => .Counterclockwise90,
+        _ => fail InvalidInstance { field: "rotationSteps" },
+    }
+    let retries = RetryOptions { tries, halt_on_failure: halt }
+    stop(mut ticker, mut host)
+    ticker.failed.clear()
+    ticker.running = start_builtin(mut host, source, name, instance, rotation, 1, integer(ctx, "testsPerRow", 8)?, retries, false)?
+    if ticker.active() { 1 } else { 0 }
+}

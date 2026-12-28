@@ -1,286 +1,333 @@
+// pack.mcmeta as Pack.readPackMetadata reads it: the "pack" section (with the description-only
+// fallback), "features" and "overlays". Each section uses the rules of its vanilla codec.
 namespace datapack
 
-@derive(Copy, Eq, Show)
-pub enum MetaFault {
-    BadJson
-    MissingField
-    BadField
-    BadFormat
-}
-
 pub struct MetaError {
-    pub fault: MetaFault
     pub detail: str
 }
 
 @derive(Copy, Eq, Show)
-pub struct MajorRange {
+pub struct IntRange {
     pub min: i32
     pub max: i32
 }
 
-pub struct FilterPattern {
-    pub ns: Option<str>
-    pub path: Option<str>
-}
-
-pub struct Overlay {
-    pub directory: str
-    pub min_format: PackFormat
-    pub max_format: PackFormat
-    pub formats: Option<MajorRange>
-}
-
 pub struct PackMeta {
-    pub description: std.json.Value
-    pub min_format: PackFormat
-    pub max_format: PackFormat
-    pub pack_format: Option<i32>
-    pub supported_formats: Option<MajorRange>
+    pub description: commands.Component
+    pub formats: FormatRange
+    pub compatibility: Compatibility
     pub features: Vec<str>
-    pub filters: Vec<FilterPattern>
-    pub overlays: Vec<Overlay>
+    /// The overlay directories for the current format, in file order.
+    pub overlays: Vec<str>
 }
 
-pub fn PackMeta.accepts(m: PackMeta, version: PackFormat) -> bool {
-    format_accepts(m.min_format, m.max_format, version)
+/// The result of reading the metadata of one pack, and the lines that vanilla logs on the way.
+pub struct MetaRead {
+    pub meta: Option<PackMeta>
+    pub log: Vec<str>
 }
 
-/// Wiki rule for packs that also support formats below 82. Discovery does not reject on this until a vanilla probe confirms the error.
-pub fn PackMeta.legacy_fields_ok(m: PackMeta) -> bool {
-    let old = m.min_format.major < LEGACY_MAJOR
-    if !old {
-        return m.pack_format.is_none() && m.supported_formats.is_none()
-    }
-    let .Some(supported) = m.supported_formats else { return false }
-    if m.pack_format.is_none() { return false }
-    supported.min == m.min_format.major && supported.max == m.max_format.major
+/// `PackFormat.IntermediaryFormat`.
+@derive(Copy)
+priv struct DeclaredFormat {
+    min: Option<PackFormat>
+    max: Option<PackFormat>
+    format: Option<i32>
+    supported: Option<IntRange>
 }
 
-pub fn Overlay.legacy_fields_ok(o: Overlay) -> bool {
-    let old = o.min_format.major < LEGACY_MAJOR
-    let .Some(formats) = o.formats else { return !old }
-    if !old { return false }
-    formats.min == o.min_format.major && formats.max == o.max_format.major
+/// Reads pack.mcmeta. `text` is `.None` when the pack has no pack.mcmeta file.
+pub fn read_pack_meta(id: str, text: Option<str>, current: PackFormat) -> MetaRead {
+    let log: Vec<str> = []
+    let .Some(raw) = text else {
+        log.push("Missing metadata in pack $id")
+        return MetaRead { meta: .None, log }
+    }
+    let failed = "Failed to read pack $id metadata"
+    let fallback = "Error reading pack metadata, attempting fallback type"
+    let .Some(root) = parse_root(raw) else {
+        log.push(fallback)
+        log.push(failed)
+        return MetaRead { meta: .None, log }
+    }
+    let .Some(pack) = root.get_view("pack") else {
+        log.push("Missing metadata in pack $id")
+        return MetaRead { meta: .None, log }
+    }
+    let pack_value = pack.to_owned()
+    let read: Option<(commands.Component, FormatRange)> = try { .Some(parse_pack_section(pack_value)?) } catch { MetaError { .. } => .None }
+    let (description, formats) = match read {
+        .Some(r) => r,
+        .None => {
+            log.push(fallback)
+            let fb: Option<commands.Component> = try { .Some(parse_description_field(pack_value)?) } catch { MetaError { .. } => .None }
+            let .Some(d) = fb else {
+                log.push(failed)
+                return MetaRead { meta: .None, log }
+            }
+            let unknown = PackFormat { major: INT_MAX, minor: 0 }
+            (d, FormatRange { min: unknown, max: unknown })
+        },
+    }
+    let features: Option<Vec<str>> = try { .Some(parse_features_section(root)?) } catch { MetaError { .. } => .None }
+    let .Some(flags) = features else {
+        log.push(failed)
+        return MetaRead { meta: .None, log }
+    }
+    let compatibility = compatibility_for(formats, current)
+    let overlays: Option<Vec<str>> = try { .Some(parse_overlays_section(root, current, mut log)?) } catch { MetaError { .. } => .None }
+    let .Some(dirs) = overlays else {
+        log.push(failed)
+        return MetaRead { meta: .None, log }
+    }
+    MetaRead { meta: .Some(PackMeta { description, formats, compatibility, features: flags, overlays: dirs }), log }
 }
 
-pub fn parse_meta(text: str) -> PackMeta fails { MetaError } {
-    let root = try { std.json.Value.parse(text)? } catch {
-        std.json.Bad { .. } => fail MetaError { fault: .BadJson, detail: "pack.mcmeta" }
-    }
-    if !root.is_object() {
-        fail MetaError { fault: .BadField, detail: "root" }
-    }
-    let pack = required(root, "pack")?
-    if !pack.is_object() {
-        fail MetaError { fault: .BadField, detail: "pack" }
-    }
-    let description = required(pack, "description")?
-    if !description.is_str() && !description.is_array() && !description.is_object() {
-        fail MetaError { fault: .BadField, detail: "description" }
-    }
-    let min_format = parse_bound(required(pack, "min_format")?, false)?
-    let max_format = parse_bound(required(pack, "max_format")?, true)?
-    if !format_le(min_format, max_format) {
-        fail MetaError { fault: .BadFormat, detail: "min_format is above max_format" }
-    }
-    let pack_format: Option<i32> = match optional(pack, "pack_format") {
-        .None => Option<i32>.None,
-        .Some(v) => Option<i32>.Some(positive_i32(v, "pack_format")?),
-    }
-    let supported_formats: Option<MajorRange> = match optional(pack, "supported_formats") {
-        .None => Option<MajorRange>.None,
-        .Some(v) => Option<MajorRange>.Some(parse_major_range(v)?),
-    }
-    let features = parse_features(root)?
-    let filters = parse_filters(root)?
-    let overlays = parse_overlays(root)?
-    PackMeta {
-        description,
-        min_format,
-        max_format,
-        pack_format,
-        supported_formats,
-        features,
-        filters,
-        overlays,
-    }
+priv fn parse_root(text: str) -> Option<std.json.Value> {
+    let .Some(object) = first_object_text(text) else { return .None }
+    let v: Option<std.json.Value> = try { .Some(std.json.Value.parse(object)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(root) = v else { return .None }
+    if !root.is_object() { return .None }
+    .Some(root)
 }
 
-priv fn optional(v: std.json.Value, key: str) -> Option<std.json.Value> {
+priv fn bad(detail: str) -> MetaError {
+    MetaError { detail: detail.clone() }
+}
+
+/// A record field. JsonOps turns a JSON null into a missing field.
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
     let .Some(f) = v.get_view(key) else { return .None }
     if f.is_null() { return .None }
     .Some(f.to_owned())
 }
 
 priv fn required(v: std.json.Value, key: str) -> std.json.Value fails { MetaError } {
-    let .Some(f) = optional(v, key) else {
-        fail MetaError { fault: .MissingField, detail: key.clone() }
-    }
+    let .Some(f) = field(v, key) else { fail bad("No key $key") }
     f
 }
 
-priv fn positive_i32(v: std.json.Value, field: str) -> i32 fails { MetaError } {
-    let .Some(n) = v.as_i64() else {
-        fail MetaError { fault: .BadFormat, detail: field.clone() }
-    }
-    if n < 0 || n > 2147483647 {
-        fail MetaError { fault: .BadFormat, detail: field.clone() }
-    }
-    n.to_i32()
+priv fn object(v: std.json.Value) fails { MetaError } {
+    if !v.is_object() { fail bad("Not a JSON object") }
 }
 
-priv fn parse_bound(v: std.json.Value, open_max: bool) -> PackFormat fails { MetaError } {
-    if v.as_i64() is .Some(_) {
-        let major = positive_i32(v, "format")?
-        let minor = if open_max { ANY_MINOR } else { 0 }
-        return PackFormat { major, minor }
-    }
-    if !v.is_array() {
-        fail MetaError { fault: .BadFormat, detail: "format" }
-    }
-    if v.len() != 1 && v.len() != 2 {
-        fail MetaError { fault: .BadFormat, detail: "format list" }
-    }
-    let major = positive_i32(at(v, 0)?, "format")?
-    let minor = if v.len() == 1 { 0 } else { positive_i32(at(v, 1)?, "format")? }
-    PackFormat { major, minor }
+/// `Codec.INT` on JsonOps.
+priv fn int_value(v: std.json.Value) -> i32 fails { MetaError } {
+    if v is .Number { value } { return gson_int(value.text) }
+    fail bad("Not a number")
 }
 
-priv fn at(v: std.json.Value, i: u64) -> std.json.Value fails { MetaError } {
-    let .Some(e) = v.at_view(i) else {
-        fail MetaError { fault: .BadFormat, detail: "format list" }
-    }
+/// `ExtraCodecs.NON_NEGATIVE_INT`.
+priv fn non_negative(v: std.json.Value) -> i32 fails { MetaError } {
+    let n = int_value(v)?
+    if n < 0 { fail bad("Value must be non-negative: $n") }
+    n
+}
+
+priv fn element(v: std.json.Value, i: u64) -> std.json.Value fails { MetaError } {
+    let .Some(e) = v.at_view(i) else { fail bad("Missing element") }
     e.to_owned()
 }
 
-priv fn parse_major_range(v: std.json.Value) -> MajorRange fails { MetaError } {
-    if v.as_i64() is .Some(_) {
-        let n = positive_i32(v, "supported_formats")?
-        return MajorRange { min: n, max: n }
+/// `PackFormat.BOTTOM_CODEC` (minor 0) and `TOP_CODEC` (minor INT_MAX): one int, or a list of
+/// 1 to 256 ints of which the first two count.
+priv fn pack_format(v: std.json.Value, default_minor: i32) -> PackFormat fails { MetaError } {
+    if !v.is_array() {
+        return PackFormat { major: non_negative(v)?, minor: default_minor }
     }
-    if v.is_array() {
-        if v.len() != 2 {
-            fail MetaError { fault: .BadFormat, detail: "supported_formats" }
-        }
-        let min = positive_i32(at(v, 0)?, "supported_formats")?
-        let max = positive_i32(at(v, 1)?, "supported_formats")?
-        if min > max {
-            fail MetaError { fault: .BadFormat, detail: "supported_formats" }
-        }
-        return MajorRange { min, max }
-    }
-    if !v.is_object() {
-        fail MetaError { fault: .BadFormat, detail: "supported_formats" }
-    }
-    let min = positive_i32(required(v, "min_inclusive")?, "supported_formats")?
-    let max = positive_i32(required(v, "max_inclusive")?, "supported_formats")?
-    if min > max {
-        fail MetaError { fault: .BadFormat, detail: "supported_formats" }
-    }
-    MajorRange { min, max }
+    let n = v.len()
+    let values: Vec<i32> = []
+    for i in 0..n { values.push(non_negative(element(v, i)?)?) }
+    if n < 1 || n > 256 { fail bad("List size must be between 1 and 256") }
+    PackFormat { major: values[0], minor: if n > 1 { values[1] } else { default_minor } }
 }
 
-priv fn parse_features(root: std.json.Value) -> Vec<str> fails { MetaError } {
-    let .Some(section) = optional(root, "features") else { return [] }
-    if !section.is_object() {
-        fail MetaError { fault: .BadField, detail: "features" }
+/// `InclusiveRange.codec(Codec.INT)`: an int, a list of two ints, or min_inclusive and max_inclusive.
+priv fn int_range(v: std.json.Value) -> IntRange fails { MetaError } {
+    if v.is_number() {
+        let n = int_value(v)?
+        return IntRange { min: n, max: n }
     }
-    let enabled = required(section, "enabled")?
-    if !enabled.is_array() {
-        fail MetaError { fault: .BadField, detail: "features.enabled" }
+    let (min, max) = if v.is_array() {
+        let values: Vec<i32> = []
+        for i in 0..v.len() { values.push(int_value(element(v, i)?)?) }
+        if values.len() != 2 { fail bad("Input is not a list of 2 elements") }
+        (values[0], values[1])
+    } else {
+        object(v)?
+        (int_value(required(v, "min_inclusive")?)?, int_value(required(v, "max_inclusive")?)?)
     }
-    let out: Vec<str> = []
+    if min > max { fail bad("min_inclusive must be less than or equal to max_inclusive") }
+    IntRange { min, max }
+}
+
+priv fn parse_description_field(pack: std.json.Value) -> commands.Component fails { MetaError } {
+    object(pack)?
+    let v = required(pack, "description")?
+    let tag = try { component.parse_json_tag(v.encode())? } catch { std.json.Bad { .. } => fail bad("description") }
+    match commands.component_from_tag(tag) {
+        .Ok(c) => c,
+        .Err(e) => fail bad(e),
+    }
+}
+
+priv fn parse_pack_section(pack: std.json.Value) -> (commands.Component, FormatRange) fails { MetaError } {
+    let description = parse_description_field(pack)?
+    let declared = DeclaredFormat {
+        min: if field(pack, "min_format") is .Some(v) { .Some(pack_format(v, 0)?) } else { .None },
+        max: if field(pack, "max_format") is .Some(v) { .Some(pack_format(v, INT_MAX)?) } else { .None },
+        format: if field(pack, "pack_format") is .Some(v) { .Some(int_value(v)?) } else { .None },
+        supported: if field(pack, "supported_formats") is .Some(v) { .Some(int_range(v)?) } else { .None },
+    }
+    let range = validate_format(declared, true, false, "Pack", "supported_formats")?
+    (description, range)
+}
+
+priv fn DeclaredFormat.effective_min_major(f: DeclaredFormat) -> i32 {
+    match f.min {
+        .Some(m) => if f.supported is .Some(s) { if s.min < m.major { s.min } else { m.major } } else { m.major },
+        .None => if f.supported is .Some(s) { s.min } else { INT_MAX },
+    }
+}
+
+/// `PackFormat.IntermediaryFormat.validate` with `lastPreMinorVersion` 81.
+priv fn validate_format(f: DeclaredFormat, has_pack_format: bool, require_old: bool, context: str, old_name: str) -> FormatRange fails { MetaError } {
+    let last = LAST_PRE_MINOR_VERSION
+    if f.min.is_some() != f.max.is_some() {
+        fail bad("$context missing field, must declare both min_format and max_format")
+    }
+    if require_old && f.supported.is_none() {
+        fail bad("$context missing required field $old_name, must be present in all overlays for any overlays to work across game versions")
+    }
+    if f.min is .Some(min) {
+        let .Some(max) = f.max else { fail bad(context) }
+        return validate_new_format(f, min, max, has_pack_format, require_old, context, old_name)?
+    }
+    if f.supported is .Some(s) {
+        if s.max > last {
+            fail bad("$context declares support for version newer than $last, but is missing mandatory fields min_format and max_format")
+        }
+        if has_pack_format {
+            let .Some(main) = f.format else {
+                fail bad("$context declares support for formats up to $last, but game versions supporting formats 15 to $last require a pack_format field. Add \"pack_format\": ${s.min} or require a version greater or equal to ${last + 1}.0.")
+            }
+            check_main_format(main, s.min, s.max)?
+        }
+        return FormatRange { min: PackFormat { major: s.min, minor: 0 }, max: PackFormat { major: s.max, minor: 0 } }
+    }
+    if has_pack_format && f.format is .Some(main) {
+        if main > last {
+            fail bad("$context declares support for version newer than $last, but is missing mandatory fields min_format and max_format")
+        }
+        let single = PackFormat { major: main, minor: 0 }
+        return FormatRange { min: single, max: single }
+    }
+    fail bad("$context could not be parsed, missing format version information")
+}
+
+priv fn validate_new_format(f: DeclaredFormat, min: PackFormat, max: PackFormat, has_pack_format: bool, require_old: bool, context: str, old_name: str) -> FormatRange fails { MetaError } {
+    let last = LAST_PRE_MINOR_VERSION
+    if format_lt(max, min) {
+        fail bad("$context min_format (${format_text(min)}) is greater than max_format (${format_text(max)})")
+    }
+    if min.major > last && !require_old {
+        if f.supported.is_some() {
+            fail bad("$context key $old_name is deprecated starting from pack format ${last + 1}. Remove $old_name from your pack.mcmeta.")
+        }
+        if has_pack_format && f.format is .Some(main) { check_main_format(main, min.major, max.major)? }
+        return FormatRange { min, max }
+    }
+    let .Some(old) = f.supported else {
+        fail bad("$context declares support for format ${min.major}, but game versions supporting formats 15 to $last require a $old_name field. Add \"$old_name\": [${min.major}, $last] or require a version greater or equal to ${last + 1}.0.")
+    }
+    if old.min != min.major {
+        fail bad("$context version declaration mismatch between $old_name (from ${old.min}) and min_format (${format_text(min)})")
+    }
+    if old.max != max.major && old.max != last {
+        fail bad("$context version declaration mismatch between $old_name (up to ${old.max}) and max_format (${format_text(max)})")
+    }
+    if has_pack_format {
+        let .Some(main) = f.format else {
+            fail bad("$context declares support for formats up to $last, but game versions supporting formats 15 to $last require a pack_format field. Add \"pack_format\": ${min.major} or require a version greater or equal to ${last + 1}.0.")
+        }
+        check_main_format(main, min.major, max.major)?
+    }
+    FormatRange { min, max }
+}
+
+priv fn check_main_format(main: i32, min: i32, max: i32) fails { MetaError } {
+    if main < min || main > max {
+        fail bad("Pack declared support for versions $min to $max but declared main format is $main")
+    }
+    if main < 15 {
+        fail bad("Multi-version packs cannot support minimum version of less than 15, since this will leave versions in range unable to load pack.")
+    }
+}
+
+/// The "features" section: `FeatureFlags.CODEC` on the "enabled" list. An unknown flag fails it.
+priv fn parse_features_section(root: std.json.Value) -> Vec<str> fails { MetaError } {
+    let .Some(section) = root.get_view("features") else { return [] }
+    let v = section.to_owned()
+    object(v)?
+    let enabled = required(v, "enabled")?
+    if !enabled.is_array() { fail bad("Not a list") }
+    let ids: Vec<str> = []
     for i in 0..enabled.len() {
-        let .Some(e) = enabled.at_view(i) else { continue }
-        let .Some(id) = e.as_str() else {
-            fail MetaError { fault: .BadField, detail: "features.enabled" }
-        }
-        if id.len() == 0 {
-            fail MetaError { fault: .BadField, detail: "features.enabled" }
-        }
-        out.push(id.clone())
+        let e = element(enabled, i)?
+        let .Some(text) = e.as_str() else { fail bad("Not a string") }
+        let id = try { core.Identifier.parse(text)? } catch { core.InvalidIdentifier { .. } => fail bad("Not a valid resource location: $text") }
+        ids.push(id.text())
     }
-    out
+    for id in ids {
+        if !is_feature_flag(id) { fail bad("Unknown feature ids: [$id]") }
+    }
+    feature_set(ids)
 }
 
-priv fn parse_filters(root: std.json.Value) -> Vec<FilterPattern> fails { MetaError } {
-    let .Some(section) = optional(root, "filter") else { return [] }
-    if !section.is_object() {
-        fail MetaError { fault: .BadField, detail: "filter" }
-    }
-    let block = required(section, "block")?
-    if !block.is_array() {
-        fail MetaError { fault: .BadField, detail: "filter.block" }
-    }
-    let out: Vec<FilterPattern> = []
-    for i in 0..block.len() {
-        let .Some(e) = block.at_view(i) else { continue }
-        let item = e.to_owned()
-        if !item.is_object() {
-            fail MetaError { fault: .BadField, detail: "filter.block" }
-        }
-        let ns: Option<str> = match optional(item, "namespace") {
-            .None => Option<str>.None,
-            .Some(v) => Option<str>.Some(json_str(v, "filter.namespace")?),
-        }
-        let path: Option<str> = match optional(item, "path") {
-            .None => Option<str>.None,
-            .Some(v) => Option<str>.Some(json_str(v, "filter.path")?),
-        }
-        out.push(FilterPattern { ns, path })
-    }
-    out
-}
-
-priv fn json_str(v: std.json.Value, field: str) -> str fails { MetaError } {
-    let .Some(s) = v.as_str() else {
-        fail MetaError { fault: .BadField, detail: field.clone() }
-    }
-    s
-}
-
-priv fn parse_overlays(root: std.json.Value) -> Vec<Overlay> fails { MetaError } {
-    let .Some(section) = optional(root, "overlays") else { return [] }
-    if !section.is_object() {
-        fail MetaError { fault: .BadField, detail: "overlays" }
-    }
-    let entries = required(section, "entries")?
-    if !entries.is_array() {
-        fail MetaError { fault: .BadField, detail: "overlays.entries" }
-    }
-    let out: Vec<Overlay> = []
-    for i in 0..entries.len() {
-        let .Some(e) = entries.at_view(i) else { continue }
-        let item = e.to_owned()
-        if !item.is_object() {
-            fail MetaError { fault: .BadField, detail: "overlays.entries" }
-        }
-        let directory = json_str(required(item, "directory")?, "overlay.directory")?
-        if !overlay_dir_ok(directory) {
-            fail MetaError { fault: .BadField, detail: "overlay.directory" }
-        }
-        let min_format = parse_bound(required(item, "min_format")?, false)?
-        let max_format = parse_bound(required(item, "max_format")?, true)?
-        if !format_le(min_format, max_format) {
-            fail MetaError { fault: .BadFormat, detail: "overlay format" }
-        }
-        let formats: Option<MajorRange> = match optional(item, "formats") {
-            .None => Option<MajorRange>.None,
-            .Some(v) => Option<MajorRange>.Some(parse_major_range(v)?),
-        }
-        out.push(Overlay { directory: directory.clone(), min_format, max_format, formats })
-    }
-    out
-}
-
-priv fn overlay_dir_ok(name: str) -> bool {
-    if name.len() == 0 || name == "." || name == ".." { return false }
-    for c in name.chars() {
-        let letter = c >= 97 && c <= 122
-        let digit = c >= 48 && c <= 57
-        let mark = c == 95 || c == 45 || c == 46
-        if !letter && !digit && !mark { return false }
+priv fn overlay_directory_ok(name: str) -> bool {
+    if name.len() == 0 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
     }
     true
+}
+
+/// The "overlays" section with `PackFormat.validateHolderList`. Answers the directories that apply
+/// to `current`.
+priv fn parse_overlays_section(root: std.json.Value, current: PackFormat, mut log: Vec<str>) -> Vec<str> fails { MetaError } {
+    let .Some(section) = root.get_view("overlays") else { return [] }
+    let v = section.to_owned()
+    object(v)?
+    let entries = required(v, "entries")?
+    if !entries.is_array() { fail bad("Not a list") }
+    let declared: Vec<(str, DeclaredFormat)> = []
+    for i in 0..entries.len() {
+        let e = element(entries, i)?
+        object(e)?
+        let min: Option<PackFormat> = if field(e, "min_format") is .Some(x) { .Some(pack_format(x, 0)?) } else { .None }
+        let max: Option<PackFormat> = if field(e, "max_format") is .Some(x) { .Some(pack_format(x, INT_MAX)?) } else { .None }
+        let supported: Option<IntRange> = if field(e, "formats") is .Some(x) { .Some(int_range(x)?) } else { .None }
+        let .Some(dir) = required(e, "directory")?.as_str() else { fail bad("Not a string") }
+        if !overlay_directory_ok(dir) { fail bad("$dir is not accepted directory name") }
+        let format: Option<i32> = if min is .Some(m) { .Some(m.major) } else { .None }
+        declared.push((dir.clone(), DeclaredFormat { min, max, format, supported }))
+    }
+    let min_version = INT_MAX
+    for d in declared {
+        let m = d.1.effective_min_major()
+        if m < min_version { min_version = m }
+    }
+    let applicable: Vec<str> = []
+    for d in declared {
+        let (dir, f) = (d.0.clone(), d.1)
+        if f.min.is_none() && f.max.is_none() && f.supported.is_none() {
+            log.push("Unknown or broken overlay entry $dir")
+            continue
+        }
+        let range = validate_format(f, false, min_version <= LAST_PRE_MINOR_VERSION, "Overlay \"$dir\"", "formats")?
+        if range.contains(current) { applicable.push(dir) }
+    }
+    applicable
 }

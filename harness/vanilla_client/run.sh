@@ -17,6 +17,7 @@
 #                                       screenshots repeat in vanilla
 #   CLIENT_TRACE=0                      connect the client directly (default: through the recording proxy,
 #                                       traces in <run>/<label>/traces/*.jsonl, same format as the diff traces)
+#   CLIENT_SEEDED=1                     use the suite seed agent and the candidate's test seeds
 #   KEEP_LAB=1                          do not remove the private project at the end
 set -euo pipefail
 export MISE_QUIET=1
@@ -69,7 +70,14 @@ run_dir="$runs/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$run_dir"
 ln -sfn "$run_dir" "$runs/latest"
 
-compose() { docker compose -p "$project" -f "$harness/compose.yaml" "$@"; }
+files=(-f "$harness/compose.yaml")
+if [[ "${CLIENT_SEEDED:-0}" == "1" ]]; then
+  export CLIENT_SEED_DIR="$run_dir/seeds"
+  "$repo/tools/oracles/determinism/build.sh" "$CLIENT_SEED_DIR"
+  export COAGULATE_JAVA_EXTRA_OPTS="${COAGULATE_JAVA_EXTRA_OPTS:-} -Dmax.bg.threads=1 -javaagent:/seeds/agent.jar=/seeds"
+  files+=(-f "$here/seeded.yaml")
+fi
+compose() { docker compose -p "$project" "${files[@]}" "$@"; }
 cleanup() {
   if [[ "${KEEP_LAB:-0}" != "1" ]]; then
     compose --profile '*' down -v >/dev/null 2>&1 || true
@@ -127,8 +135,11 @@ for lane in "${lanes[@]}"; do
       status=1
     fi
   fi
-  compose logs --no-color "$server" > "$out/server.log" 2>&1 || true
+  for file in whitelist.json usercache.json; do
+    compose exec -T "$server" cat "/data/$file" > "$out/$file" || status=1
+  done
   compose stop "$server" >/dev/null
+  compose logs --no-color "$server" > "$out/server.log" 2>&1 || status=1
 done
 
 # The fixed-view screenshots (session.py takes them at one fixed position and rotation after each
@@ -149,26 +160,4 @@ if [[ "$candidate" != "java-ref" && -d "$run_dir/java-ref/screenshots" && -d "$r
   done
 fi
 
-python3 - "$run_dir" <<'PY'
-import json, sys
-from pathlib import Path
-run = Path(sys.argv[1])
-summary = {"run": str(run), "servers": {}, "compare": {}}
-for report in sorted(run.glob("*/report.json")):
-    data = json.loads(report.read_text())
-    summary["servers"][data["server"]] = {
-        "ok": data["ok"],
-        "failed_steps": [s["step"] for s in data["steps"] if not s["ok"]],
-        "errors": data["errors"],
-        "log_warnings": len(data.get("log", {}).get("warnings_and_errors", [])),
-        "disconnects": data.get("log", {}).get("disconnect_lines", []),
-        "resources": data.get("resources"),
-    }
-for item in sorted(run.glob("compare-*.json")):
-    summary["compare"][item.stem.removeprefix("compare-")] = json.loads(item.read_text())
-summary["ok"] = bool(summary["servers"]) and all(s["ok"] for s in summary["servers"].values()) \
-    and all(c.get("similar") for c in summary["compare"].values())
-(run / "report.json").write_text(json.dumps(summary, indent=2) + "\n")
-print(json.dumps(summary, indent=2))
-PY
-exit "$status"
+python3 -m harness.vanilla_client.summary "$run_dir" "$status" "${lanes[@]}"

@@ -1,0 +1,163 @@
+// The scoreboard packets that players must get: ServerScoreboard's broadcasts at the moment of
+// each change, and PlayerList.updateEntireScoreboard at join.
+namespace commands
+
+/// Team parameters as ClientboundSetPlayerTeamPacket.Parameters sends them.
+pub struct TeamParams {
+    pub display: Component
+    pub prefix: Component
+    pub suffix: Component
+    pub nametag_visibility: str
+    pub collision_rule: str
+    /// The TeamColor id (0 black to 15 white), or none.
+    pub color: Option<u8>
+    /// Bit 0 friendly fire, bit 1 seeing friendly invisibles.
+    pub options: u8
+}
+
+/// One scoreboard packet. Objective methods: 0 add, 1 remove, 2 change; team methods: 0 add,
+/// 1 remove, 2 change, 3 join, 4 leave.
+pub enum ScorePacket {
+    Objective { name: str, method: u8, display: Component, hearts: bool, number_format: Option<nbt.Tag> }
+    Display { slot: u8, objective: str }
+    Score { owner: str, objective: str, value: i32, display: Option<Component>, number_format: Option<nbt.Tag> }
+    Reset { owner: str, objective: Option<str> }
+    Team { name: str, method: u8, params: Option<TeamParams>, players: Vec<str> }
+}
+
+priv fn slot_id(slot: str) -> u8 {
+    (DISPLAY_SLOTS.find_index { s => s == slot } ?? 0).to_u8()
+}
+
+priv fn State.is_tracked(st: State, objective: str) -> bool { st.tracked.contains(objective) }
+
+priv fn State.display_count(st: State, objective: str) -> u64 {
+    let n: u64 = 0
+    for slot in DISPLAY_SLOTS {
+        if st.display.get_cloned(slot) == .Some(objective.clone()) { n += 1 }
+    }
+    n
+}
+
+priv fn State.objective_packet(st: State, name: str, method: u8) -> ScorePacket {
+    match st.objective(name) {
+        .Some(o) => .Objective { name: name.clone(), method, display: o.display.clone(), hearts: o.render == "hearts", number_format: o.number_format.clone() },
+        .None => .Objective { name: name.clone(), method, display: literal(name), hearts: false, number_format: .None },
+    }
+}
+
+/// ServerScoreboard.getStartTrackingPackets.
+priv fn State.start_tracking_packets(st: State, objective: str) -> Vec<ScorePacket> {
+    let out: Vec<ScorePacket> = [st.objective_packet(objective, 0)]
+    for slot in DISPLAY_SLOTS {
+        if st.display.get_cloned(slot) == .Some(objective.clone()) { out.push(.Display { slot: slot_id(slot), objective: objective.clone() }) }
+    }
+    // Scoreboard.listPlayerScores: the holders in their map order.
+    for holder in st.holders.keys() {
+        let .Some(list) = st.scores.get_view(holder) else { continue }
+        for sc in list {
+            if sc.objective == objective {
+                out.push(.Score { owner: holder.clone(), objective: objective.clone(), value: sc.value, display: sc.display.clone(), number_format: sc.number_format.clone() })
+            }
+        }
+    }
+    out
+}
+
+priv fn State.start_tracking(mut st: State, objective: str) {
+    for p in st.start_tracking_packets(objective) { st.score_packets.push(p.clone()) }
+    st.tracked.push(objective.clone())
+}
+
+priv fn State.stop_tracking(mut st: State, objective: str) {
+    st.score_packets.push(.Objective { name: objective.clone(), method: 1, display: literal(""), hearts: false, number_format: .None })
+    for slot in DISPLAY_SLOTS {
+        if st.display.get_cloned(slot) == .Some(objective.clone()) { st.score_packets.push(.Display { slot: slot_id(slot), objective: objective.clone() }) }
+    }
+    st.tracked.retain { t => t != objective }
+}
+
+priv fn Team.params(t: Team) -> TeamParams {
+    let color: Option<u8> = match t.color {
+        .Some(c) => match (TEAM_COLORS.find_index { n => n == c }) {
+            .Some(i) => if i < 16 { .Some(i.to_u8()) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    TeamParams {
+        display: t.display.clone(), prefix: t.prefix.clone(), suffix: t.suffix.clone(),
+        nametag_visibility: t.nametag_visibility.clone(), collision_rule: t.collision_rule.clone(), color,
+        options: (if t.friendly_fire { 1 } else { 0 }) | (if t.see_friendly_invisibles { 2 } else { 0 }),
+    }
+}
+
+/// ServerScoreboard's reaction to one change, with the state as it is after the change.
+pub fn State.score_event(mut st: State, move ev: ScoreEvent) {
+    match ev {
+        .ObjectiveAdded(_) => {},
+        .ObjectiveChanged(name) => if st.is_tracked(name) { st.score_packets.push(st.objective_packet(name, 2)) },
+        .ObjectiveRemoved(name) => if st.is_tracked(name) { st.stop_tracking(name) },
+        .ScoreChanged { holder, objective } => {
+            if st.is_tracked(objective) {
+                if st.scores.get_view(holder) is .Some(list) {
+                    for sc in list {
+                        if sc.objective == objective {
+                            st.score_packets.push(.Score { owner: holder.clone(), objective: objective.clone(), value: sc.value, display: sc.display.clone(), number_format: sc.number_format.clone() })
+                        }
+                    }
+                }
+            }
+        },
+        .ScoreRemoved { holder, objective } => if st.is_tracked(objective) { st.score_packets.push(.Reset { owner: holder.clone(), objective: .Some(objective.clone()) }) },
+        .HolderRemoved(holder) => if !st.tracked.is_empty() { st.score_packets.push(.Reset { owner: holder.clone(), objective: .None }) },
+        .DisplayChanged { slot, old } => {
+            let now = st.display.get_cloned(slot)
+            if old.is_some() && old != now {
+                let previous = old ?? ""
+                if st.display_count(previous) > 0 {
+                    st.score_packets.push(.Display { slot: slot_id(slot), objective: now.clone() ?? "" })
+                } else {
+                    st.stop_tracking(previous)
+                }
+            }
+            if now is .Some(name) {
+                if st.is_tracked(name) {
+                    st.score_packets.push(.Display { slot: slot_id(slot), objective: name.clone() })
+                } else {
+                    st.start_tracking(name)
+                }
+            }
+        },
+        .TeamAdded(name) => {
+            if st.team(name) is .Some(t) { st.score_packets.push(.Team { name: name.clone(), method: 0, params: .Some(t.params()), players: t.members.clone() }) }
+        },
+        .TeamChanged(name) => {
+            if st.team(name) is .Some(t) { st.score_packets.push(.Team { name: name.clone(), method: 2, params: .Some(t.params()), players: [] }) }
+        },
+        .TeamRemoved(name) => st.score_packets.push(.Team { name: name.clone(), method: 1, params: .None, players: [] }),
+        .TeamJoined { team, members } => {
+            for m in members { st.score_packets.push(.Team { name: team.clone(), method: 3, params: .None, players: [m.clone()] }) }
+        },
+        .TeamLeft { team, members } => {
+            for m in members { st.score_packets.push(.Team { name: team.clone(), method: 4, params: .None, players: [m.clone()] }) }
+        },
+    }
+}
+
+/// PlayerList.updateEntireScoreboard: every team with its players, then each displayed objective
+/// once with its start tracking packets.
+pub fn State.join_score_packets(st: State) -> Vec<ScorePacket> {
+    let out: Vec<ScorePacket> = []
+    for name in st.team_order.keys() {
+        if st.team(name) is .Some(t) { out.push(.Team { name: name.clone(), method: 0, params: .Some(t.params()), players: t.members.clone() }) }
+    }
+    let seen: Vec<str> = []
+    for slot in DISPLAY_SLOTS {
+        let .Some(name) = st.display.get_cloned(slot) else { continue }
+        if seen.contains(name) { continue }
+        seen.push(name.clone())
+        for p in st.start_tracking_packets(name) { out.push(p.clone()) }
+    }
+    out
+}

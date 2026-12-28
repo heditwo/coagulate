@@ -66,27 +66,43 @@ priv fn load_table(missing: u32) -> Option<Table> needs { std.sys.Env, std.sys.F
 }
 
 /// A world made of chunks from the saved region files.
+/// `errors` lists what could not be read. A fixture with errors must fail the test, not light
+/// a world with holes.
 priv struct SavedWorld {
     chunks: Map<i64, Vec<u32>>
     min_y: i32
+    errors: Vec<str>
 }
 
-priv fn chunk_states(chunk: anvil.Chunk, min_section: i32, sections: i32) -> Vec<u32> {
+/// The state ids of palette entries, or the first entry that is not a known state.
+priv fn state_ids(names: [str]) -> Result<Vec<u32>, str> {
+    let ids: Vec<u32> = []
+    for name in names {
+        let .Some(id) = vanilla.block.parse_state(name) else { return .Err(name.clone()) }
+        ids.push(id)
+    }
+    .Ok(ids)
+}
+
+priv fn chunk_states(chunk: anvil.Chunk, min_section: i32, sections: i32) -> Result<Vec<u32>, str> {
     let out: Vec<u32> = Vec.filled(sections.to_u64() * 4096, 0)
     for s in chunk.sections {
         let si: i32 = s.y.to_i32() - min_section
         if si < 0 || si >= sections { continue }
         let .Some(states) = s.block_states else { continue }
-        let ids: Vec<u32> = []
+        let names: Vec<str> = []
         for p in states.palette {
-            let text: str = "$p"
-            ids.push(vanilla.block.parse_state(text) ?? 0)
+            names.push("$p")
+        }
+        let ids: Vec<u32> = match state_ids(names) {
+            .Ok(v) => v,
+            .Err(name) => return .Err("chunk ${chunk.x},${chunk.z} section ${s.y}: unknown state $name"),
         }
         for i in 0..4096 {
             out[si.to_u64() * 4096 + i] = ids[states.index_at(i)]
         }
     }
-    out
+    .Ok(out)
 }
 
 impl World for SavedWorld {
@@ -112,18 +128,24 @@ impl World for SavedWorld {
 }
 
 priv fn load_world(dir: str, mut full: Map<i64, anvil.Chunk>) -> SavedWorld needs { std.sys.Fs } {
-    let w = SavedWorld { chunks: Map.new(), min_y: -64 }
+    let w = SavedWorld { chunks: Map.new(), min_y: -64, errors: [] }
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return w }
     for e in entries {
         if !e.name.ends_with(".mca") { continue }
-        let bytes = try { std.sys.Fs.read("$dir/${e.name}")? } catch { std.sys.IoError { .. } => continue }
-        let r = try { anvil.Region.parse(bytes)? } catch { anvil.RegionFault.HeaderTruncated { .. } => continue }
+        let bytes = try { std.sys.Fs.read("$dir/${e.name}")? } catch { std.sys.IoError { .. } => { w.errors.push("${e.name}: unreadable"); continue } }
+        let r = try { anvil.Region.parse(bytes)? } catch { anvil.RegionFault.HeaderTruncated { .. } => { w.errors.push("${e.name}: truncated header"); continue } }
         for i in r.chunks() {
-            let root = try { r.read(i, anvil.ReadOptions {})? } catch { f => { let _ = dbg("chunk $i: $f"); continue } }
+            let root = try { r.read(i, anvil.ReadOptions {})? } catch { f => { w.errors.push("${e.name} chunk $i: $f"); continue } }
             let .Some(c) = root else { continue }
-            let chunk = try { anvil.Chunk.from_nbt(c)? } catch { f => { let _ = dbg("chunk model: $f"); continue } }
+            let chunk = try { anvil.Chunk.from_nbt(c)? } catch { f => { w.errors.push("${e.name} chunk $i: $f"); continue } }
             if chunk.status != "minecraft:full" { continue }
-            w.chunks.insert(column_key(chunk.x, chunk.z), chunk_states(chunk, -4, 24))
+            match chunk_states(chunk, -4, 24) {
+                .Ok(states) => w.chunks.insert(column_key(chunk.x, chunk.z), states),
+                .Err(why) => {
+                    w.errors.push(why)
+                    continue
+                },
+            }
             full.insert(column_key(chunk.x, chunk.z), chunk)
         }
     }
@@ -137,15 +159,41 @@ priv fn saved_layer(s: anvil.Section, layer: Layer) -> Option<Vec<u8>> {
     }
 }
 
-/// Lights the full chunks of a saved world from scratch and compares every light section of
-/// the interior chunks with the saved light. Returns the number of sections compared and the
-/// differences.
+/// Sets one block state of a loaded saved world. Returns the old state.
+priv fn SavedWorld.set_state(mut w: SavedWorld, x: i32, y: i32, z: i32, state: u32) -> u32 {
+    let key: i64 = column_key(x >> 4, z >> 4)
+    let index: u64 = (y - w.min_y).to_u64() * 256 + ((z & 15) * 16 + (x & 15)).to_u64()
+    let old: u32 = w.light_state(x, y, z)
+    let _ = w.chunks.modify(key) { mut c => c[index] = state }
+    old
+}
+
+/// A block change to make after the first lighting: position, the state that must be there
+/// before, and the new state.
+priv struct Edit {
+    x: i32
+    y: i32
+    z: i32
+    from: str
+    state: str
+}
+
 priv fn check_world(world: str, presence: bool) -> (u64, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    check_edit(world, world, .None, presence, .None)
+}
+
+/// Lights the full chunks of a saved world from scratch, makes the optional block change through
+/// the engine as the server does, and compares every light section of the interior chunks with
+/// the light saved in `expected`. An interior chunk that `expected` does not have is a
+/// difference. `drop_expected` removes one chunk from `expected`, for the control test.
+/// Returns the number of sections compared and the differences.
+priv fn check_edit(world: str, expected: str, edit: Option<Edit>, presence: bool, drop_expected: Option<i64>) -> (u64, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
         let bedrock = vanilla.block.parse_state("minecraft:bedrock") ?? 0
         let table = load_table(bedrock) ?? Table.new(0, 0)
         if table.state_count() == 0 { return (0, []) }
         let full: Map<i64, anvil.Chunk> = Map.new()
         let w = load_world(cache_path("worlds/$world/dimensions/minecraft/overworld/region"), mut full)
+        if !w.errors.is_empty() { return (0, w.errors) }
         if full.is_empty() { return (0, []) }
         let e = Engine.new(table, Height { min_y: -64, sections: 24 }, true)
         let keys: Vec<i64> = full.keys_view().to_vec()
@@ -157,8 +205,39 @@ priv fn check_world(world: str, presence: bool) -> (u64, Vec<str>) needs { std.s
             e.light_chunk(section_x(k), section_z(k), false)
         }
         e.run(w)
-        let checked: u64 = 0
         let bad: Vec<str> = []
+        let edited_chunk: Option<i64> = .None
+        let edited_state: u32 = 0
+        if edit is .Some(ed) {
+            let key: i64 = column_key(ed.x >> 4, ed.z >> 4)
+            let .Some(from_state) = vanilla.block.parse_state(ed.from) else { return (0, ["edit: unknown state ${ed.from}"]) }
+            let .Some(new_state) = vanilla.block.parse_state(ed.state) else { return (0, ["edit: unknown state ${ed.state}"]) }
+            if !full.contains(key) { return (0, ["edit: the edited chunk is not a full chunk"]) }
+            let old_state: u32 = w.set_state(ed.x, ed.y, ed.z, new_state)
+            if old_state != from_state { return (0, ["edit: the old state is not ${ed.from}"]) }
+            e.on_block_changed(w, ed.x, ed.y, ed.z, old_state, new_state, .Same)
+            e.run(w)
+            edited_chunk = .Some(key)
+            edited_state = new_state
+        }
+        let saved_chunks: Map<i64, anvil.Chunk> = Map.new()
+        if expected == world {
+            saved_chunks = full.clone()
+        } else {
+            let expected_world = load_world(cache_path("worlds/$expected/dimensions/minecraft/overworld/region"), mut saved_chunks)
+            if !expected_world.errors.is_empty() { return (0, expected_world.errors) }
+            // The expected world must hold the edited state, so that a different block with the
+            // same light cannot pass.
+            if edit is .Some(ed) {
+                if !expected_world.light_chunk_present(ed.x >> 4, ed.z >> 4) || expected_world.light_state(ed.x, ed.y, ed.z) != edited_state {
+                    return (0, ["edit: $expected does not hold ${ed.state} at the edited position"])
+                }
+            }
+        }
+        if drop_expected is .Some(d) { let _ = saved_chunks.remove(d) }
+        if saved_chunks.is_empty() { return (0, bad) }
+        let checked: u64 = 0
+        let edited_compared: bool = false
         for k in keys {
             let cx = section_x(k)
             let cz = section_z(k)
@@ -174,7 +253,11 @@ priv fn check_world(world: str, presence: bool) -> (u64, Vec<str>) needs { std.s
                 continue(i + 1)
             }
             if !interior { continue }
-            let .Some(chunk) = full.get_view(k) else { continue }
+            let .Some(chunk) = saved_chunks.get_view(k) else {
+                if bad.len() < 10 { bad.push("chunk $cx,$cz: interior chunk missing in $expected") }
+                continue
+            }
+            if edited_chunk == .Some(k) { edited_compared = true }
             for layer in [Layer.Block, Layer.Sky] {
                 for sy in -5i32..21 {
                     let saved: Option<Vec<u8>> = loop (i: u64 = 0) {
@@ -198,6 +281,7 @@ priv fn check_world(world: str, presence: bool) -> (u64, Vec<str>) needs { std.s
                 }
             }
         }
+        if edited_chunk.is_some() && !edited_compared { bad.push("edit: the edited chunk is not an interior chunk") }
         (checked, bad)
 }
 
@@ -205,7 +289,12 @@ test "golden: light of the lab worlds matches vanilla in the interior chunks" {
     provide { std.sys.Host } {
         // The LZ4 world was edited after it was lit (a plank layer covers a torch), so vanilla
         // keeps some all-zero arrays that a fresh lighting does not make: compare values only.
-        for (world, presence) in [("java-ref", true), ("java-ref-lz4", false), ("java-ref/persistence", true)] {
+        // light-torch and light-torch-removed: harness captures of a torch at the top of section
+        // -4, placed, then placed and removed. Vanilla saves the same arrays in two runs.
+        // Worlds that end with a removal (light-torch-removed, light-overhang, light-border,
+        // light-two-sources) are compared by values: a fresh lighting makes no arrays where the
+        // removed light was. The step-by-step removal is the next test.
+        for (world, presence) in [("java-ref", true), ("java-ref-lz4", false), ("java-ref/persistence", true), ("light-torch", true), ("light-torch-removed", false), ("light-water", true), ("light-slab-glass", true), ("light-overhang", false), ("light-border", false), ("light-two-sources", false), ("light-view-edge", true), ("light-reload", true)] {
             let (checked, bad) = check_world(world, presence)
             for b in bad { let _ = dbg("$world: $b") }
             assert bad.is_empty()
@@ -217,4 +306,38 @@ test "golden: light of the lab worlds matches vanilla in the interior chunks" {
         let (first, _) = check_world("java-ref", true)
         assert first == 0 || first == 3328
     }
+}
+
+test "golden: removing the torch step by step leaves the arrays vanilla saves" {
+    provide { std.sys.Host } {
+        // Vanilla keeps all-zero block arrays where the torch light was. The engine must make the
+        // same arrays when the torch is removed after the world is lit.
+        let present = try { std.sys.Fs.exists(cache_path("worlds/light-torch-removed/dimensions/minecraft/overworld/region"))? } catch { std.sys.IoError { .. } => false }
+        let edit = Edit { x: 0, y: -49, z: 0, from: "minecraft:torch", state: "minecraft:air" }
+        let (checked, bad) = check_edit("light-torch", "light-torch-removed", .Some(edit), true, .None)
+        for b in bad { let _ = dbg("light-torch removed: $b") }
+        assert bad.is_empty()
+        assert !present || checked > 0
+        if present {
+            // Control: without chunk 0,0 in the expected world the check must fail.
+            let control = Edit { x: 0, y: -49, z: 0, from: "minecraft:torch", state: "minecraft:air" }
+            let (_, dropped) = check_edit("light-torch", "light-torch-removed", .Some(control), true, .Some(column_key(0, 0)))
+            assert !dropped.is_empty()
+            // Control: a wrong old state must fail.
+            let wrong = Edit { x: 0, y: -49, z: 0, from: "minecraft:stone", state: "minecraft:air" }
+            let (_, mismatch) = check_edit("light-torch", "light-torch-removed", .Some(wrong), true, .None)
+            assert !mismatch.is_empty()
+            // Control: a new state that the expected world does not hold must fail.
+            let glass = Edit { x: 0, y: -49, z: 0, from: "minecraft:torch", state: "minecraft:glass" }
+            let (_, other) = check_edit("light-torch", "light-torch-removed", .Some(glass), true, .None)
+            assert !other.is_empty()
+        }
+    }
+}
+
+test "fixture palettes reject unknown states" {
+    let known = state_ids(["minecraft:stone", "minecraft:torch"])
+    assert known.is_ok()
+    let unknown = state_ids(["minecraft:stone", "minecraft:not_a_block"])
+    assert unknown.err() == .Some("minecraft:not_a_block")
 }

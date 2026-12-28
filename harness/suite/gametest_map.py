@@ -13,9 +13,18 @@ def instances(registries):
             raise ValueError(f"Wrong {kind} roster")
         tables[kind] = rows
     functions = {"minecraft:" + name for name in registries["test_function"]}
+    if len(functions) != len(registries["test_function"]):
+        raise ValueError("Duplicate test function")
+    if functions != {row.get("function") for row in tables["test_instance"].values()}:
+        raise ValueError("Wrong test function roster")
     for name, instance in tables["test_instance"].items():
         if instance["type"] != "minecraft:function" or instance["function"] not in functions:
             raise ValueError(f"Unknown test function for {name}")
+        if (instance.get("structure") != "minecraft:empty"
+                or instance.get("dimension", "minecraft:overworld") != "minecraft:overworld"
+                or instance.get("rotation", "none") != "none"
+                or type(instance.get("required", True)) is not bool):
+            raise ValueError(f"Unsupported test placement for {name}")
         environment = tables["test_environment"].get(instance["environment"])
         if environment != {"type": "minecraft:all_of", "definitions": []}:
             raise ValueError(f"Unsupported test environment for {name}")

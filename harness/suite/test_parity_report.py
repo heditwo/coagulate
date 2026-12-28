@@ -13,7 +13,8 @@ class ParityReport(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name) / "parity.json"
         first = {"id": "block/0/debug", "registry": "block", "entry": "minecraft:air",
-                 "class": "AirBlock", "variant": "debug"}
+                 "class": "AirBlock", "variant": "debug", "pos": [1, 70, 1],
+                 "details": {"ticks": [0], "state_id": 0, "client": False}}
         self.plan = [first, first | {"id": "block/1/debug", "entry": "minecraft:void_air"}]
         self.rows = [probe | {"status": "pass", "diffs": 0} for probe in self.plan]
 
@@ -49,6 +50,29 @@ class ParityReport(unittest.TestCase):
         self.assertEqual(report["variant"]["items/debug"]["missing"], 1)
         self.assertEqual(report["class"]["AirBlock"]["status"], "fail")
         self.assertEqual(report["groups"]["items"]["status"], "fail")
+
+    def test_placement_result_only_applies_to_the_executed_plan(self):
+        details = {"state": "minecraft:stone", "state_id": 1, "ticks": [0],
+                   "seed": 123456789, "client": False}
+        probe = {"id": "block/1/placement", "registry": "block", "entry": "minecraft:stone",
+                 "class": "Block", "variant": "placement", "pos": [8, 65, 24], "details": details}
+        self.path.write_text(json.dumps([probe | {"status": "pass", "diffs": 0}]))
+        self.assertEqual(summarize([probe], [self.path])["total"]["passed"], 1)
+        for change in ({"pos": [8, 65, 40]}, {"details": details | {"ticks": [0, 1]}},
+                       {"details": details | {"restart": True}}, {"details": details | {"seed": 42}}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "inputs"):
+                summarize([probe | change], [self.path])
+
+    def test_positions_and_nested_inputs_must_match_with_exact_types(self):
+        original = self.rows[0]
+        for field in ("details", "pos"):
+            with self.assertRaisesRegex(ValueError, "inputs"):
+                self.check([{k: v for k, v in original.items() if k != field}])
+        for change in ({"pos": [True, 70, 1]}, {"pos": [1, 70, 3]}, {"extra": True},
+                       *({"details": original["details"] | delta} for delta in
+                         ({"ticks": [False]}, {"client": 0}, {"state_id": 0.0}, {"ticks": [0, 1]}))):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "inputs"):
+                self.check([original | change])
 
     def test_bad_roster_and_contradictory_results(self):
         for change in ({"diffs": False}, {"diffs": -1}, {"diffs": 1}, {"status": "fail"},

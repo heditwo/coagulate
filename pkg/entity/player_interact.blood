@@ -1,0 +1,399 @@
+// A player's use of an entity (ServerGamePacketListenerImpl.handleInteract, Player.interactOn,
+// Entity.interact with the type overrides, then ItemStack.interactLivingEntity): the entity side
+// runs here with the held stack; the server applies the hand change, the items given, the tool
+// damage, the statistics, the swing, the menu and the ride that the answer asks for.
+namespace entity
+
+/// How a filled item replaces the used one (`Interaction.replace_with`).
+@derive(Copy, Eq, Show)
+pub enum FillRule {
+    /// `ItemUtils.createFilledResult(stack, player, filled)`: a creative player keeps the stack
+    /// and gets the filled item once; else one item goes and the filled item takes the hand or
+    /// goes to the inventory.
+    Filled
+    /// `createFilledResult(..., false)` of `Bucketable.bucketMobPickup`, also for creative
+    /// players; the bucket carries the mob (`saveToBucketTag`).
+    Bucketed
+    /// `Mob.usePlayerItem` with the `use_remainder` component: the remainder takes an empty hand,
+    /// else goes to the inventory; creative players keep the stack.
+    Remainder
+}
+
+/// The screen that an interaction opens for the player; gameplay owns the menus.
+@derive(Copy, Eq, Show)
+pub enum EntityMenu {
+    /// `AbstractHorse.openCustomInventoryScreen` (horses, llamas, camels) and the nautilus
+    /// inventory: the saddle and body slots and, for chested types, the chest slots.
+    MountInventory(i32)
+    /// The merchant screen of a villager or wandering trader with its level.
+    Merchant { entity: i32, level: i32 }
+    /// A container entity (chest minecart, chest boat, hopper minecart) as `MenuProvider`.
+    Container(i32)
+}
+
+/// What a player's use of an entity did, for the server.
+@derive(Eq, Show)
+pub struct EntityUse {
+    pub result: InteractResult = .Pass
+    /// `InteractionResult.Success.wasItemInteraction`: the criteria trigger gets the used stack.
+    pub item_interaction: bool = false
+    /// The stack that the hand holds now (`setItemInHand`); `None` when it did not change.
+    pub hand: Option<component.Stack> = .None
+    /// Items for the player's inventory, dropped at the player when it is full
+    /// (`Inventory.add`, then `Player.drop`).
+    pub give: Vec<component.Stack> = []
+    /// `ItemStack.hurtAndBreak` on the hand stack after the change (shears, flint and steel).
+    pub hurt_hand: i32 = 0
+    /// `Stats.ITEM_USED` for this item (mob interactions award it only where vanilla does).
+    pub used_item: Option<u32> = .None
+    pub menu: Option<EntityMenu> = .None
+    /// The player starts to ride this entity (`Player.startRiding`).
+    pub ride: Option<i32> = .None
+}
+
+/// `InteractionResult.shouldSwing` of a successful result.
+pub fn EntityUse.swings(u: EntityUse) -> bool { u.result == .Success }
+
+/// `ServerGamePacketListenerImpl.handleInteract` after the range check, for a target that is an
+/// entity of this world. `location` is the clicked point relative to the target's position,
+/// `held` the stack in `hand`. The player's `sneaking` is the packet's secondary action.
+pub fn EntityWorld.player_use_entity(mut w: EntityWorld, mut lvl: world.Level, player: i32, target: i32, main_hand: bool, location: core.Vec3, held: component.Stack) -> EntityUse {
+    let .Some(p) = w.player_by_id(player) else { return EntityUse {} }
+    let .Some(tv) = w.get(target) else { return EntityUse {} }
+    let t = tv.to_owned()
+    if p.spectator {
+        // `Player.interactOn` for a spectator: menu providers open their menu, then Pass.
+        if is_container_minecart(t) { return EntityUse { menu: .Some(.Container(target)) } }
+        return EntityUse {}
+    }
+    let hand: i32 = if main_hand { 0 } else { 1 }
+    let u = w.entity_interact(mut lvl, p, t, hand, location, held)
+    if u.result.consumes_action() { return u }
+    if held.is_empty() || !t.is_living() { return EntityUse {} }
+    w.item_interact_living(mut lvl, p, target, held)
+}
+
+/// `Entity.interact` with the overrides of the entity kinds.
+priv fn EntityWorld.entity_interact(mut w: EntityWorld, mut lvl: world.Level, p: PlayerInfo, t: Entity, hand: i32, location: core.Vec3, held: component.Stack) -> EntityUse {
+    let id = t.id
+    match t.kind {
+        .ArmorStand(_) => {
+            let r = w.armor_stand_interact(id, p, held, location)
+            return EntityUse { result: r.result, hand: r.hand, item_interaction: r.hand.is_some() }
+        },
+        .ItemFrame(_) => {
+            let r = w.item_frame_interact(id, p, held)
+            return EntityUse { result: r.result, hand: r.hand, item_interaction: r.hand.is_some() }
+        },
+        .LeashKnot(_) => {
+            let r = w.leash_knot_interact(mut lvl, id, p, held.item)
+            return w.from_interaction(p, id, held, r)
+        },
+        .Interaction(_) => return EntityUse { result: w.interaction_used(id, p.uuid) },
+        .Boat(_) => return w.boat_interact(mut lvl, p, t),
+        .Minecart(_) => return w.minecart_interact(mut lvl, p, t, held),
+        _ => {},
+    }
+    if !t.mob.active { return EntityUse {} }
+    if is_villager(t) || is_wandering_trader(t) {
+        let r = w.villager_interact(id, p, hand == 0, if p.hero_amplifier >= 0 { .Some(p.hero_amplifier) } else { .None })
+        let menu: Option<EntityMenu> = if r.trading { .Some(.Merchant { entity: id, level: r.level }) } else { .None }
+        return EntityUse { result: r.result, menu }
+    }
+    if !t.is_alive() { return EntityUse {} }
+    // `Mob.checkAndHandleImportantInteractions`: a named name tag first.
+    // TODO(gameplay): spawn eggs make an offspring (`SpawnEggItem.spawnOffspringFromSpawnEgg`).
+    if held.item == vanilla.id.item.NAME_TAG {
+        let r = w.name_tag_interact(p, id, held)
+        if r.result.consumes_action() {
+            w.game_event_by(vanilla.id.game_event.ENTITY_INTERACT, t.pos, .Some(p.id), .None)
+            return r
+        }
+    }
+    let r = w.interact_living(mut lvl, p.id, id, hand, held.item)
+    w.from_interaction(p, id, held, r)
+}
+
+/// The hand change, the items given and the screen of an `Interaction`.
+priv fn EntityWorld.from_interaction(mut w: EntityWorld, p: PlayerInfo, target: i32, held: component.Stack, r: Interaction) -> EntityUse {
+    let out = EntityUse { result: r.result, hurt_hand: r.damage_tool }
+    if r.consume > 0 && !held.is_empty() {
+        out.hand = .Some(held.with_count(std.num.max(0i32, held.count - r.consume)))
+        out.item_interaction = true
+    }
+    if r.replace_with is .Some(item) {
+        let filled = component.Stack.of(item, 1)
+        if r.fill == .Bucketed { w.bucket_mob(target, mut filled) }
+        w.fill_hand(mut out, p, held, filled, r.fill)
+        out.item_interaction = true
+    }
+    if r.damage_tool > 0 { out.item_interaction = true }
+    if r.open_inventory { out.menu = .Some(.MountInventory(target)) }
+    if r.ride { out.ride = .Some(target) }
+    out
+}
+
+/// `ItemUtils.createFilledResult` and `UseRemainder.convertIntoRemainder` for the hand.
+priv fn EntityWorld.fill_hand(mut w: EntityWorld, mut out: EntityUse, p: PlayerInfo, held: component.Stack, filled: component.Stack, rule: FillRule) {
+    let creative_keeps = p.creative && rule != .Bucketed
+    if creative_keeps {
+        // Inventory.contains: gameplay gives the filled item only when the inventory has none.
+        if rule == .Filled { out.give.push(filled.clone()) }
+        return
+    }
+    let left = held.with_count(held.count - 1)
+    if left.is_empty() {
+        out.hand = .Some(filled.clone())
+        return
+    }
+    out.hand = .Some(left)
+    out.give.push(filled.clone())
+}
+
+/// `NameTagItem.interactLivingEntity`: a tag with a custom name names the target.
+priv fn EntityWorld.name_tag_interact(mut w: EntityWorld, p: PlayerInfo, target: i32, held: component.Stack) -> EntityUse {
+    let kind = vanilla.Registry.DATA_COMPONENT_TYPE.entry_id("custom_name") ?? 0
+    let sch = w.take_schemas()
+    let name: Option<nbt.Tag> = match sch.get(held, kind) {
+        .Some(t) => .Some(t.to_owned()),
+        .None => .None,
+    }
+    w.put_schemas(sch)
+    let .Some(n) = name else { return EntityUse {} }
+    let .Some(ev) = w.take(target) else { return EntityUse {} }
+    let e = ev
+    if !vanilla.entity.flag(e.type_id, .CanSerialize) {
+        w.put(e)
+        return EntityUse {}
+    }
+    let out = EntityUse { result: .Success, item_interaction: true }
+    if e.is_alive() {
+        e.data.set(data_custom_name(), DataValue.OptionalComponent(.Some(n)))
+        if e.mob.active { e.mob.persistence_required = true }
+        out.hand = .Some(held.with_count(if p.creative { held.count } else { held.count - 1 }))
+    }
+    w.put(e)
+    out
+}
+
+/// `ItemStack.interactLivingEntity` after the entity passed: the `equippable` component with
+/// `equip_on_interact` (saddles, harnesses, horse armor, carpets), then the item's own use.
+priv fn EntityWorld.item_interact_living(mut w: EntityWorld, mut lvl: world.Level, p: PlayerInfo, target: i32, held: component.Stack) -> EntityUse {
+    let st = held.clone()
+    if held.item == vanilla.id.item.NAME_TAG {
+        let r = w.name_tag_interact(p, target, st)
+        if r.result.consumes_action() {
+            w.game_event_by(vanilla.id.game_event.ENTITY_INTERACT, w.entity_pos(target), .Some(p.id), .None)
+            return r
+        }
+        return EntityUse {}
+    }
+    let r = w.equip_on_interact(p, target, st)
+    if r.result.consumes_action() {
+        w.game_event_by(vanilla.id.game_event.ENTITY_INTERACT, w.entity_pos(target), .Some(p.id), .None)
+        return r
+    }
+    EntityUse {}
+}
+
+priv fn EntityWorld.entity_pos(w: EntityWorld, id: i32) -> core.Vec3 {
+    match w.get(id) {
+        .Some(e) => e.pos,
+        .None => ZERO,
+    }
+}
+
+/// The `equippable` component of a stack: slot, `equip_on_interact` and `allowed_entities`.
+priv fn EntityWorld.equippable_of(mut w: EntityWorld, st: component.Stack) -> Option<(u64, bool, Option<nbt.Tag>)> {
+    let kind = vanilla.Registry.DATA_COMPONENT_TYPE.entry_id("equippable") ?? 0
+    let sch = w.take_schemas()
+    let out: Option<(u64, bool, Option<nbt.Tag>)> = match sch.get(st, kind) {
+        .Some(t) => match t.as_compound() {
+            .Some(c) => match equipment_slot_of_name(c.get_str("slot") ?? "") {
+                .Some(slot) => .Some((slot, input_bool(c.to_owned(), "equip_on_interact", false), match c.get("allowed_entities") {
+                    .Some(a) => .Some(a.to_owned()),
+                    .None => .None,
+                })),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    w.put_schemas(sch)
+    out
+}
+
+/// `Equippable.canBeEquippedBy`: no list, or the type in the holder set (a tag, an id or a list
+/// of ids).
+priv fn EntityWorld.allowed_entity(mut w: EntityWorld, allowed: Option<nbt.Tag>, type_id: u32) -> bool {
+    let .Some(a) = allowed else { return true }
+    if a.as_str() is .Some(s) {
+        if s.starts_with("#") { return w.tags.has(vanilla.Registry.ENTITY_TYPE, s[1..s.len()].clone(), type_id) }
+        return vanilla.Registry.ENTITY_TYPE.entry_id(s.to_owned()) == .Some(type_id)
+    }
+    let .Some(l) = a.as_list() else { return false }
+    for item in l {
+        if item.as_str() is .Some(s) && vanilla.Registry.ENTITY_TYPE.entry_id(s.to_owned()) == .Some(type_id) { return true }
+    }
+    false
+}
+
+/// `LivingEntity.canUseSlot` with the overrides of the types that have saddle or body slots.
+/// TODO(animals, monsters): these type rules move behind a family hook (board #animals, #monsters).
+pub fn can_use_slot(e: Entity, slot: u64) -> bool {
+    let t = e.type_id
+    if slot == SLOT_SADDLE {
+        if t == vanilla.id.entity_type.PIG || t == vanilla.id.entity_type.STRIDER { return e.is_alive() && !e.is_baby() }
+        if is_nautilus_type(t) { return e.is_alive() && !e.is_baby() && land_flag(e, vanilla_data_id(t, "DATA_FLAGS_ID"), 4) }
+        if is_equine_type(t) && !(t == vanilla.id.entity_type.HORSE || is_llama_type(t) || t == vanilla.id.entity_type.SKELETON_HORSE || t == vanilla.id.entity_type.ZOMBIE_HORSE) {
+            return e.is_alive() && !e.is_baby() && horse_is_tamed(e)
+        }
+    }
+    if slot == SLOT_BODY {
+        if is_happy_ghast(e) || t == vanilla.id.entity_type.SULFUR_CUBE { return e.is_alive() && !e.is_baby() }
+        if is_nautilus_type(t) { return e.is_alive() && !e.is_baby() && land_flag(e, vanilla_data_id(t, "DATA_FLAGS_ID"), 4) }
+    }
+    if is_armor_stand(e) { return armor_stand_can_use_slot(e, slot) }
+    true
+}
+
+/// `Equippable.equipOnTarget`.
+priv fn EntityWorld.equip_on_interact(mut w: EntityWorld, p: PlayerInfo, target: i32, held: component.Stack) -> EntityUse {
+    let .Some((slot, on_interact, allowed)) = w.equippable_of(held) else { return EntityUse {} }
+    if !on_interact { return EntityUse {} }
+    let .Some(ev) = w.take(target) else { return EntityUse {} }
+    let e = ev
+    let ok = can_use_slot(e, slot) && w.allowed_entity(allowed, e.type_id) && e.item_in_slot(slot).is_empty() && e.is_alive()
+    if !ok {
+        w.put(e)
+        return EntityUse {}
+    }
+    e.set_item_slot(slot, held.with_count(1))
+    if e.mob.active { e.set_drop_chance(slot, 2.0) }
+    w.put(e)
+    EntityUse { result: .Success, item_interaction: true, hand: .Some(held.with_count(if p.creative { held.count } else { held.count - 1 })) }
+}
+
+// ---- Vehicles ----
+
+/// `AbstractBoat.interact`: a player that is not sneaking gets in when there is room.
+/// TODO(riding): the player riding a boat (`startRiding`) waits for player riding on the server.
+priv fn EntityWorld.boat_interact(mut w: EntityWorld, mut lvl: world.Level, p: PlayerInfo, t: Entity) -> EntityUse {
+    if p.sneaking { return EntityUse {} }
+    let room: u64 = if (t.kind is .Boat(s)) && s.raft || boat_seats(t) == 2 { 2 } else { 1 }
+    if t.passengers.len() >= room { return EntityUse {} }
+    EntityUse { result: .Success, ride: .Some(t.id) }
+}
+
+priv fn boat_seats(t: Entity) -> u64 { if (vanilla.entity.entity_class(t.type_id) ?? "").contains("Chest") { 1 } else { 2 } }
+
+/// `AbstractMinecart.interact` with the types: a rideable minecart takes a player that is not
+/// sneaking, a furnace minecart takes fuel, a container minecart opens its menu.
+priv fn EntityWorld.minecart_interact(mut w: EntityWorld, mut lvl: world.Level, p: PlayerInfo, t: Entity, held: component.Stack) -> EntityUse {
+    let s = mc_state(t)
+    if s.rideable {
+        if p.sneaking || !t.passengers.is_empty() { return EntityUse {} }
+        return EntityUse { result: .Success, ride: .Some(t.id) }
+    }
+    if is_furnace_minecart(t) {
+        let .Some(ev) = w.take(t.id) else { return EntityUse {} }
+        let e = ev
+        let used = w.furnace_add_fuel(mut e, p.pos, held.item)
+        w.put(e)
+        let out = EntityUse { result: .Success }
+        if used && !p.creative {
+            out.hand = .Some(held.with_count(held.count - 1))
+            out.item_interaction = true
+        }
+        return out
+    }
+    if s.container { return EntityUse { result: .Success, menu: .Some(.Container(t.id)) } }
+    // TODO(server): command block minecarts open the client's command block screen for operators.
+    EntityUse {}
+}
+
+// ---- Buckets ----
+
+/// The end of `Bucketable.bucketMobPickup`: `saveToBucketTag` into the bucket, the leash drops
+/// and the mob goes away.
+priv fn EntityWorld.bucket_mob(mut w: EntityWorld, target: i32, mut bucket: component.Stack) {
+    let .Some(ev) = w.take(target) else { return }
+    let e = ev
+    w.save_to_bucket(e, mut bucket)
+    if is_leashed(e) { w.drop_leash(mut e, true, true) }
+    e.discard()
+    w.put(e)
+}
+
+/// `Bucketable.saveToBucketTag`.
+priv fn EntityWorld.save_to_bucket(mut w: EntityWorld, e: Entity, mut bucket: component.Stack) {
+    let data = if is_axolotl(e) { axolotl_bucket_data(e) } else if e.type_id == vanilla.id.entity_type.TADPOLE { tadpole_bucket_data(e) } else { bucket_default_data(e) }
+    let sch = w.take_schemas()
+    let reg = vanilla.Registry.DATA_COMPONENT_TYPE
+    if e.data.get(data_custom_name()) is .OptionalComponent(.Some(n)) { sch.set(mut bucket, reg.entry_id("custom_name") ?? 0, n.clone()) }
+    sch.set(mut bucket, reg.entry_id("bucket_entity_data") ?? 0, nbt.Tag.compound(data))
+    if is_axolotl(e) { sch.set(mut bucket, reg.entry_id("axolotl/variant") ?? 0, nbt.Tag.string(axolotl_variant_name(e))) }
+    if e.type_id == vanilla.id.entity_type.SALMON {
+        sch.set(mut bucket, reg.entry_id("salmon/size") ?? 0, nbt.Tag.string(vanilla.java.salmon_variant.serialized_name(e.data.int(data_of(e, "DATA_TYPE")).to_u32()) ?? "medium"))
+    }
+    // TODO(codegen): the tropical fish pattern, base colour and pattern colour components need
+    // the `TropicalFish.Pattern` names.
+    w.put_schemas(sch)
+}
+
+// ---- Shearing equipment ----
+
+/// `Mob.canShearEquipment`: not while ridden; a wolf only for its owner; never a villager.
+/// TODO(animals): the wolf and villager overrides move behind a family hook.
+pub fn EntityWorld.can_shear_equipment(w: EntityWorld, e: Entity, p: PlayerInfo) -> bool {
+    if is_villager(e) || is_wandering_trader(e) { return false }
+    if e.type_id == vanilla.id.entity_type.WOLF { return tame_owner(e) == .Some(p.uuid) }
+    e.passengers.is_empty()
+}
+
+/// `Mob.attemptToShearEquipment` and `shearItem`: the first slot whose item can be sheared
+/// drops at the passenger attachment. TODO(gameplay): an item with `prevent_armor_change`
+/// (Curse of Binding) stays unless the player is in creative mode.
+pub fn EntityWorld.shear_equipment(mut w: EntityWorld, mut e: Entity, p: PlayerInfo) -> bool {
+    let kind = vanilla.Registry.DATA_COMPONENT_TYPE.entry_id("equippable") ?? 0
+    for slot in 0..SLOT_COUNT {
+        let st = e.item_in_slot(slot)
+        if st.is_empty() { continue }
+        let sch = w.take_schemas()
+        let found: Option<(bool, str)> = match sch.get(st, kind) {
+            .Some(tag) => match tag.as_compound() {
+                .Some(c) => .Some((input_bool(c.to_owned(), "can_be_sheared", false) && equipment_slot_of_name(c.get_str("slot") ?? "") == .Some(slot), (c.get_str("shearing_sound") ?? "").to_owned())),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        w.put_schemas(sch)
+        let .Some((ok, sound)) = found else { continue }
+        if !ok { continue }
+        e.set_item_slot(slot, component.Stack.empty())
+        w.entity_game_event_by(e, vanilla.id.game_event.SHEAR, .Some(p.id))
+        w.spawn_at_offset(e, st, average_passenger_attachment(e))
+        if !sound.is_empty() { w.entity_sound_at(e, sound, 1.0, 1.0) }
+        return true
+    }
+    false
+}
+
+/// `EntityAttachments.getAverage(PASSENGER)`. TODO(entity): the points of babies scale with the
+/// dimensions.
+priv fn average_passenger_attachment(e: Entity) -> core.Vec3 {
+    let points = vanilla.entity.attachments(e.type_id, .Passenger)
+    if points.is_empty() { return v3(0.0, e.height.to_f64(), 0.0) }
+    let sum = ZERO
+    for p in points { sum = sum.add(v3(p.0, p.1, p.2)) }
+    sum.scale(1.0 / points.len().to_f64())
+}
+
+/// `Entity.spawnAtLocation(level, stack, offset)`.
+priv fn EntityWorld.spawn_at_offset(mut w: EntityWorld, e: Entity, move stack: component.Stack, offset: core.Vec3) {
+    if stack.is_empty() { return }
+    let item = w.new_item_at(e.pos.x + offset.x, e.pos.y + offset.y, e.pos.z + offset.z, stack)
+    item_default_pickup_delay(mut item)
+    w.add(item)
+}

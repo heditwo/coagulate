@@ -7,12 +7,12 @@ import re
 from .records import read_json
 from .scenario import CACHE, HARNESS
 from .entity_inputs import scenarios as entity_scenarios
-from .gametest import enclosure, grid, rotation_cases
+from .gametest import exhaustive_cases, rotation_cases
 from .trees import tree_cases
 
-EXTRACT_SOURCE = "a38ed4088efe24fe50a57ee36f3342864d6d4dc313478bae9ea6512949281a6d"
+EXTRACT_SOURCE = "5b1cdf03059ee88eda253180cca8307fbf30c9301d97648fc41de80664e65833"
 EXTRACT_ROOT = CACHE / "extract/26.4.1/by-source"
-EXTRACT = EXTRACT_ROOT / "73af8fd694edbeaf"
+EXTRACT = EXTRACT_ROOT / "f40d60b6d9f73dc5"
 SUFFOCATING = 1 << 6
 
 ENVIRONMENTS = ("water", "lava", "powder_snow", "cobweb", "bubble_column", "ice",
@@ -261,8 +261,7 @@ def generated(tier, area=None):
     if tier != "fast" and area in (None, "commands"):
         yield from rotation_cases()
         if tier == "exhaustive":
-            yield "commands", "test-enclosure", enclosure()
-            yield "commands", "test-grid", grid()
+            yield from exhaustive_cases()
     if tier != "fast" and area in (None, "worldgen"):
         yield from tree_cases(tier)
     if area not in (None, "entities", "blocks", "gameplay"):

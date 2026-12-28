@@ -1,0 +1,153 @@
+namespace gametest
+
+@derive(Eq)
+pub enum TestEvent {
+    Loaded { name: str, pos: core.BlockPos, rotation: Rotation }
+    BatchStarting { environment: str, index: i32, size: u64 }
+    Passed { name: str, pos: core.BlockPos, tick: i32, millis: i64, report: Report }
+    Rerun { name: str, pos: core.BlockPos }
+    BatchFinished { environment: str, index: i32 }
+}
+
+priv struct Active {
+    placement: Placement
+    run: Run
+}
+
+pub struct BuiltinTests {
+    priv source: commands.Source
+    priv instance: Instance
+    priv name: core.Identifier
+    priv rotation: Rotation
+    priv batches: Batches
+    priv grid: Grid
+    priv attempts: Attempts
+    priv repeat: bool = false
+    priv total: i32
+    priv environment: Environment
+    priv activation: Activation = Activation {}
+    priv active: Vec<Active> = []
+    priv events: Vec<TestEvent> = []
+    priv batch_index: i32 = 0
+}
+
+priv fn start_batch<H: commands.Host>(mut tests: BuiltinTests, mut host: H) -> bool fails { InvalidInstance } {
+    let .Some(batch) = tests.batches.next() else { return false }
+    tests.batch_index = batch.index
+    if tests.batches.verifying {
+        tests.rotation = verification_rotation(batch.index)
+        tests.grid.reset()
+        for item in tests.active {
+            let p = item.placement.pos
+            clear_center(item.placement, mut host)
+            let _ = host.destroy_block(item.placement.dimension, p.x, p.y, p.z, false)
+        }
+        for item in tests.active { clear_center(item.placement, mut host) }
+        tests.active.clear()
+    }
+    for _ in batch.tests {
+        let placement = empty_template(tests.instance, tests.name, tests.grid.next_corner, tests.rotation)?
+        if !placement.prepare(mut host) { fail InvalidInstance { field: "test_instance_block" } }
+        tests.grid.placed(placement.structure)
+        let run = tests.instance.loaded(1, tests.attempts)
+        tests.events.push(.Loaded { name: tests.name.text(), pos: placement.pos, rotation: placement.data.rotation })
+        tests.active.push(Active { placement, run })
+    }
+    tests.activation.teardown(mut host)
+    tests.activation = tests.environment.activate(mut host)
+    tests.events.push(.BatchStarting { environment: batch.environment.clone(), index: batch.index, size: batch.tests.len() })
+    let message = commands.translatable("commands.test.batch.starting", [.Str(batch.environment.clone()), .Int(batch.index.to_i64())])
+    tests.source.success(mut host, message, true)
+    true
+}
+
+priv fn start_builtin<H: commands.Host>(mut host: H, source: commands.Source, name: core.Identifier, instance: Instance,
+        rotation: Rotation, copies: i32, per_row: i32, retries: RetryOptions, verify: bool) -> Option<BuiltinTests> fails { InvalidInstance } {
+    if copies != 1 && retries.has_retries() { fail InvalidInstance { field: "numberOfTimes" } }
+    if copies == 0 {
+        source.success(mut host, commands.tr("commands.test.no_tests"), false)
+        return .None
+    }
+    if !always_pass(instance.kind) {
+        fail InvalidInstance { field: "function" }
+    }
+    let pos = source.pos
+    if source.entity is .Some(id) {
+        if host.entity(id) is .Some(entity) {
+            if entity.player { pos = entity.pos }
+        }
+    }
+    let x = core.floor(pos.x)
+    let z = core.floor(pos.z)
+    let .Some(surface) = host.heightmap_height(instance.dimension, "world_surface", x, z) else {
+        fail InvalidInstance { field: "surface" }
+    }
+    let origin = test_position(core.BlockPos { x, y: surface, z }, surface)
+    let groups = select_groups([instance.clone()])
+    if groups.is_empty() { return .None }
+    let tests = BuiltinTests {
+        source: source.clone(), instance: instance.clone(), name: name.clone(), rotation,
+        batches: groups[0].batches(copies), grid: Grid.new(origin, per_row),
+        attempts: instance.attempts(retries), total: copies, environment: instance.resolve_environment()?,
+    }
+    tests.batches.verifying = verify
+    if !verify { source.success(mut host, commands.translatable("commands.test.run.running", [.Int(copies.to_i64())]), false) }
+    let _ = start_batch(mut tests, mut host)?
+    .Some(tests)
+}
+
+pub fn BuiltinTests.tick<H: commands.Host>(mut tests: BuiltinTests, mut host: H) -> bool fails { InvalidInstance } {
+    tests.events.clear()
+    if tests.active.is_empty() { return false }
+    for i in 0..tests.active.len() {
+        if tests.active[i].run.progress().done { continue }
+        let ready = tests.active[i].placement.ready(host)
+        let step = tests.active[i].run.advance(ready, Signals {})
+        if step is .Passed(decision) {
+            let started = host.millis()
+            if decision.rerun {
+                tests.attempts = tests.active[i].run.attempts
+                tests.repeat = true
+                tests.total = tests.total.wrapping_add(1)
+            }
+            tests.active[i].placement.data.status = .Running
+            if !tests.active[i].placement.publish(mut host) { fail InvalidInstance { field: "running" } }
+            let elapsed = host.millis().wrapping_sub(started)
+            let pos = tests.active[i].placement.pos
+            tests.events.push(.Passed { name: tests.name.text(), pos, tick: tests.active[i].run.clock.tick,
+                millis: elapsed, report: decision.report })
+            if decision.report == .Passed {
+                tests.active[i].placement.data.status = .Passed
+                if !tests.active[i].placement.publish(mut host) { fail InvalidInstance { field: "finished" } }
+            }
+            let report = tests.active[i].run.attempts.pass_message(tests.name.text(), elapsed, tests.active[i].run.clock.tick)
+            for player in host.players() { host.deliver(.Player(player), report) }
+            if decision.rerun { tests.events.push(.Rerun { name: tests.name.text(), pos }) }
+            tests.active[i].placement.remove_barriers(mut host)
+        }
+    }
+    for item in tests.active {
+        if !item.run.progress().done { return true }
+    }
+    tests.events.push(.BatchFinished { environment: tests.instance.environment.clone(), index: tests.batch_index })
+    if !tests.batches.verifying { tests.active.clear() }
+    let dim = tests.instance.dimension
+    for (x, z) in host.forced_chunks(dim) {
+        let _ = host.set_chunk_forced(dim, x, z, false)
+    }
+    if tests.repeat {
+        tests.activation.teardown(mut host)
+        tests.repeat = false
+        tests.grid.reset()
+        let groups = select_groups([tests.instance.clone()])
+        if groups.is_empty() { return false }
+        tests.batches = groups[0].batches(1)
+    }
+    if start_batch(mut tests, mut host)? { return true }
+    tests.active.clear()
+    tests.activation.teardown(mut host)
+    let summary = commands.translatable("commands.test.summary", [.Int(tests.total.to_i64())]).with_color("white")
+    tests.source.success(mut host, summary, true)
+    tests.source.success(mut host, commands.tr("commands.test.summary.all_required_passed").with_color("green"), true)
+    false
+}

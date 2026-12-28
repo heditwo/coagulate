@@ -1,0 +1,210 @@
+/// Potent sulfur: vanilla PotentSulfurBlock and PotentSulfurBlockEntity (server side).
+/// Client particles and sounds stay on the client. Coagulate gap: the nausea effect and the
+/// geyser launch change entities and need EntityHost ops (requested from the blocks lead), so
+/// the server ticker finds their gas source and force height but does not apply them yet.
+namespace blocks
+
+/// XoroshiroRandomSource salt of PotentSulfurBlockEntity.geyserPositional.
+priv const GEYSER_SALT: i64 = -904011478
+
+/// What PotentSulfurBlock.validBlockState reads around the block.
+@derive(Copy)
+pub struct GeyserSite {
+    /// A water source above (FluidState.isSourceOfType(WATER)).
+    pub water_above: bool
+    /// The block below is in causes_continuous_geyser_eruptions and is no flowing fluid.
+    pub continuous: bool
+    /// The block below is in causes_periodic_geyser_eruptions and is no flowing fluid.
+    pub periodic: bool
+}
+
+/// The state name PotentSulfurBlock.validBlockState would set.
+pub fn sulfur_state_name(site: GeyserSite, current: str) -> str {
+    if !site.water_above { return "dry" }
+    if site.continuous { return "continuous" }
+    if site.periodic {
+        if current == "erupting" { return "erupting" }
+        return "dormant"
+    }
+    "wet"
+}
+
+/// FluidState.isEmpty or FluidState.isSource, for the block under a geyser.
+pub fn sulfur_below_fluid_ok(state: u32) -> bool {
+    let id: u32 = vanilla.block.fluid(state)
+    if id == 0 { return true }
+    let name: str = vanilla.Registry.FLUID.entry_name(id) ?? ""
+    name == "minecraft:water" || name == "minecraft:lava"
+}
+
+/// Mth.getSeed. The x product overflows as a 32-bit int before it widens.
+@overflow(wrap)
+priv fn sulfur_pos_seed(x: i32, y: i32, z: i32) -> i64 {
+    let s = (x * 3129871).to_i64() ^ (z.to_i64() * 116129781) ^ y.to_i64()
+    let t = s * s * 42317861 + s * 11
+    t >> 16
+}
+
+/// PotentSulfurBlockEntity.geyserPositional: xoroshiro of the world seed, forked, then at(pos).
+pub fn geyser_positional(world_seed: i64, x: i32, y: i32, z: i32) -> core.RandomSource {
+    let r = core.RandomSource.xoroshiro(world_seed ^ GEYSER_SALT)
+    let lo = r.xoroshiro_long()
+    let hi = r.xoroshiro_long()
+    let s = sulfur_pos_seed(x, y, z)
+    core.RandomSource.xoroshiro128(core.Seed128 { lo: s ^ lo, hi })
+}
+
+priv fn sulfur_countdown(level: world.Level, x: i32, y: i32, z: i32) -> i32 {
+    let .Some(data) = peek_block_entity(level, x, y, z) else { return -1 }
+    (data.get_i64("countdown") ?? -1).to_i32()
+}
+
+priv fn sulfur_set_countdown(mut level: world.Level, x: i32, y: i32, z: i32, n: i32) {
+    let .Some(be) = level.block_entity(x, y, z) else { return }
+    let data = be.data.clone()
+    data.put_int("countdown", n)
+    level.put_block_entity(x, y, z, world.BlockEntity { kind: be.kind.clone(), data })
+}
+
+/// PotentSulfurBlockEntity.resetCountdown.
+pub fn Context.sulfur_reset_countdown(cx: Context, mut level: world.Level, x: i32, y: i32, z: i32) {
+    sulfur_set_countdown(mut level, x, y, z, -1)
+}
+
+/// Air, the water block, or a block with an empty collision shape.
+priv fn Context.sulfur_passable(cx: Context, state: u32) -> bool {
+    if cx.data.is_air(state) || block_of(state) == block_of(cx.ids.water) { return true }
+    cx.data.shape_id(state, .Collision) == 0
+}
+
+/// PotentSulfurBlockEntity.findNoxiousGasSourceBlock. None when the column is blocked or the
+/// search (four blocks of water, then one more) does not find a surface.
+pub fn Context.sulfur_gas_source(cx: Context, level: world.Level, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32)> {
+    let max_y: i32 = y + 5
+    let py: i32 = y + 1
+    loop {
+        if py > max_y { return .None }
+        let state: u32 = get(level, x, py, z)
+        let fluid = cx.fluid_at(level, x, py, z)
+        let logged: bool = fluid.kind is .Water && fluid.source
+        let passable: bool = cx.sulfur_passable(state)
+        let water_block: bool = block_of(state) == block_of(cx.ids.water)
+        if !logged || !water_block && !passable {
+            if cx.data.is_air(state) || passable { return .Some((x, py, z)) }
+            return .None
+        }
+        py += 1
+    }
+}
+
+/// PotentSulfurBlockEntity.getUnobstructedBlockCount from pos.above().
+pub fn Context.sulfur_force_height(cx: Context, level: world.Level, x: i32, y: i32, z: i32, water_blocks: i32) -> i32 {
+    let height: i32 = 6 * water_blocks
+    if height <= 0 { return 0 }
+    for i in 0..height {
+        let state: u32 = get(level, x, y + i, z)
+        if !cx.sulfur_passable(state) { return i }
+    }
+    height
+}
+
+/// PotentSulfurBlock.validBlockState, including resetCountdown when a periodic geyser starts.
+pub fn Context.sulfur_update_shape(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) -> u32 {
+    let above = cx.fluid_at(level, x, y + 1, z)
+    let above_water: bool = above.kind is .Water && above.source
+    let below: u32 = get(level, x, y - 1, z)
+    let fluid_ok: bool = sulfur_below_fluid_ok(below)
+    let continuous: bool = cx.tags.has("minecraft:causes_continuous_geyser_eruptions", below) && fluid_ok
+    let periodic: bool = cx.tags.has("minecraft:causes_periodic_geyser_eruptions", below) && fluid_ok
+    let current: str = prop(state, "potent_sulfur_state")
+    if periodic && current != "erupting" && current != "dormant" {
+        cx.sulfur_reset_countdown(mut level, x, y, z)
+    }
+    with_prop(state, "potent_sulfur_state", sulfur_state_name(GeyserSite { water_above: above_water, continuous, periodic }, current))
+}
+
+/// PotentSulfurBlock.onPlace: a new erupting or continuous geyser plays its start sound, queues
+/// block event 0 (the client eruption clock) and emits block_activate.
+pub fn Context.sulfur_on_place(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    let mode: str = prop(state, "potent_sulfur_state")
+    if mode != "erupting" && mode != "continuous" { return }
+    cx.block_event(x, y, z, block_of(state), 0, 0)
+    let sound: str = if mode == "continuous" {
+        "minecraft:block.potent_sulfur.geyser_continuous_eruption"
+    } else {
+        "minecraft:block.potent_sulfur.geyser_eruption"
+    }
+    cx.play_block_sound(mut level, x, y, z, sound, 1.0, 1.0, -1)
+    EntityHost.game_event(mut level, "minecraft:block_activate", x, y, z, -1)
+}
+
+/// PotentSulfurBlock.triggerEvent. Always true. The eruption clock is client-only; the server
+/// stores it so a later read matches the block event.
+pub fn Context.sulfur_trigger(mut cx: Context, level: world.Level, x: i32, y: i32, z: i32) -> bool {
+    if has_block_entity(level, x, y, z) {
+        cx.entity_memory.sulfur_eruption.insert(pos_key(x, y, z), level.game_time)
+    }
+    true
+}
+
+/// The game time of the last potent-sulfur block event at this position, or -1.
+pub fn Context.sulfur_eruption_tick(cx: Context, x: i32, y: i32, z: i32) -> i64 {
+    cx.entity_memory.sulfur_eruption.lookup(pos_key(x, y, z)) ?? -1
+}
+
+/// SERVER_NAUSEA_EFFECT_TICKER (entity part pending, see the file note).
+priv fn Context.sulfur_nausea(cx: Context, level: world.Level, x: i32, y: i32, z: i32) {
+    if level.game_time % 10 != 0 { return }
+    let _ = cx.sulfur_gas_source(level, x, y, z)
+}
+
+/// LAUNCH_ENTITY_TICKER (entity part pending, see the file note).
+priv fn Context.sulfur_launch(cx: Context, level: world.Level, x: i32, y: i32, z: i32) {
+    let .Some(p) = cx.sulfur_gas_source(level, x, y, z) else { return }
+    let _ = cx.sulfur_force_height(level, x, y + 1, z, p.1 - y - 1)
+}
+
+/// SERVER_WAITING_COUNTDOWN_TICKER. Acts on game times divisible by 20, while a gas source exists.
+priv fn Context.sulfur_waiting(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    if level.game_time % 20 != 0 { return }
+    let .Some(p) = cx.sulfur_gas_source(level, x, y, z) else { return }
+    let water: i32 = p.1 - y - 1
+    let count: i32 = sulfur_countdown(level, x, y, z)
+    let mode: str = prop(state, "potent_sulfur_state")
+    if count <= 0 {
+        let rng = geyser_positional(cx.seed, x, y, z)
+        if mode == "dormant" {
+            count = 10 * (water - 1) + rng.between_inclusive(15, 30)
+        } else {
+            let _ = rng.next_int()
+            count = water - 1 + rng.between_inclusive(1, 2)
+        }
+    }
+    if count > 0 { count -= 1 }
+    sulfur_set_countdown(mut level, x, y, z, count)
+    if count == 0 {
+        let next_name: str = if mode == "dormant" { "erupting" } else { "dormant" }
+        let _ = cx.set(mut level, x, y, z, with_prop(state, "potent_sulfur_state", next_name), UPDATE_ALL)
+        if next_name == "dormant" {
+            EntityHost.game_event(mut level, "minecraft:block_deactivate", x, y, z, -1)
+        }
+    }
+}
+
+/// The server ticker for the current potent_sulfur_state. Dry does not tick.
+/// Order matches getTicker: erupting launches then waits; dormant waits then applies nausea.
+pub fn Context.sulfur_server_tick(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    match prop(state, "potent_sulfur_state") {
+        "wet" => cx.sulfur_nausea(level, x, y, z),
+        "continuous" => cx.sulfur_launch(level, x, y, z),
+        "erupting" => {
+            cx.sulfur_launch(level, x, y, z)
+            cx.sulfur_waiting(mut level, state, x, y, z)
+        },
+        "dormant" => {
+            cx.sulfur_waiting(mut level, state, x, y, z)
+            cx.sulfur_nausea(level, x, y, z)
+        },
+        _ => {},
+    }
+}

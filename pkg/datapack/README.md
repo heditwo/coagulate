@@ -1,19 +1,56 @@
 # datapack
 
-This package finds data packs for Minecraft Java Edition 26.4.1.
+Data packs of Minecraft Java Edition 26.4.1: the pack repository, `pack.mcmeta`, and the pack selection of a world. The behaviour follows the vanilla classes in `net.minecraft.server.packs` and `MinecraftServer.configurePackRepository`. Function execution is in `pkg/commands`.
 
-The current data pack format is 129.0. A pack is a directory with a `pack.mcmeta` file. The built-in pack id is `vanilla`. A world pack id is `file/<directory name>`. A feature pack id is the directory name.
+Dependencies: `core`, `nbt`, `component`, `commands`. Caps: none (tests: `.Fs`).
 
-A vanilla 26.4.1 probe showed these list names: `[vanilla (built-in)]`, `[trade_rebalance (feature)]`, `[file/demo (world)]`. A new directory in `world/datapacks` is enabled on the first start. A pack with format 130 is still a pack. A bad `pack.mcmeta` is not a pack. The vanilla log line is `Failed to read pack file/<name> metadata`.
+## Use from the server
 
-This package reads `pack.mcmeta`. It does not run functions. The commands package runs functions.
+```blood
+let found = datapack.discover_server_packs(feature_dir, world_datapacks_dir)  // log found.log
+let repo = datapack.PackRepository.new()
+repo.reload(found.packs)
+let initial = if level_dat_exists {
+    datapack.configuration_from_level(level)                       // DataPacks, enabled_features
+} else {
+    datapack.new_world_configuration(initial_enabled, initial_disabled)  // server.properties
+}
+let mode = datapack.LoadMode { new_world: !level_dat_exists, safe_mode }
+let configured = datapack.configure_pack_repository(mut repo, initial, mode)?
+// log configured.log; save with datapack.put_configuration(mut level, configured.config)
+let resources = datapack.ResourceManager.new([p.open() for p in selected_packs])  // repo.selected order
+state.functions = datapack.load_function_library(mut resources, tree, function_permission_level)
+```
 
-Discovery does not use the vanilla load order. The enabled list in `level.dat` is the load order. That list is a later item.
+`feature_dir` is the `data/minecraft/datapacks` folder of the vanilla jar. The repository does not contain it.
+
+## Pack ids
+
+| Source | Id | `/datapack list` |
+|---|---|---|
+| built-in | `vanilla` | `[vanilla (built-in)]` |
+| feature | the folder name | `[trade_rebalance (feature)]` |
+| world | `file/<folder name>` | `[file/demo (world)]` |
 
 ## Files
 
-| File | Content |
+| File | Vanilla |
 |---|---|
-| `format.blood` | Format 129.0 and range checks |
-| `mcmeta.blood` | The `pack.mcmeta` parser |
-| `discover.blood` | The built-in pack and directory packs |
+| `format.blood` | `PackFormat`, `PackCompatibility`, the current format 129.0 |
+| `gson.blood` | Gson strict reading of one object; `LazilyParsedNumber.intValue` |
+| `mcmeta.blood` | `Pack.readPackMetadata`, `PackMetadataSection`, `OverlayMetadataSection`, `FeatureFlagsMetadataSection` |
+| `features.blood` | `FeatureFlags`, `FeatureFlagRegistry.toNames` order |
+| `repository.blood` | `Pack`, `PackSource`, `Pack.Position`, `PackRepository` |
+| `discover.blood` | `ServerPacksSource`, `BuiltInPackSource`, `FolderRepositorySource`, `PackDetector` |
+| `resources.blood` | `MultiPackResourceManager`, `FallbackResourceManager`, `PathPackResources`, `OverlayedPackResources`, `VanillaPackResources` (from `vanilla.data`) |
+| `filter.blood`, `regex.blood` | `ResourceFilterSection`, `IdentifierPattern`; a `java.util.regex` subset with `find` |
+| `tags.blood` | `TagFile`, `TagEntry`, `TagLoader.load` and `build`, `DependencySorter` |
+| `functions.blood` | `ServerFunctionLibrary.reload` into `commands.FunctionLibrary` |
+| `javahash.blood` | Java HashMap iteration order |
+| `configure.blood` | `DataPackConfig` (`PackConfig`), `WorldDataConfiguration`, `configurePackRepository` |
+
+## Gaps
+
+- Zip packs are not read.
+- Symbolic links are refused without the `allowed_symlinks.txt` check.
+- Gson strict mode and std.json can differ on rare inputs (for example duplicate keys).

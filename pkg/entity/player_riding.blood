@@ -1,0 +1,289 @@
+// Players that ride entities of this world (Player.startRiding, stopRiding and rideTick;
+// ServerGamePacketListenerImpl.handlePlayerInput, handleMoveVehicle and handlePaddleBoat). The
+// player is in the vehicle's passenger list by its entity id; the server keeps the player at its
+// seat and teleports it to the dismount position. A vehicle that a player controls is client
+// authoritative: the server does not move it, it checks the moves that the client sends.
+namespace entity
+
+/// `Input`: the keys of a ServerboundPlayerInputPacket.
+@derive(Copy, Eq, Show)
+pub struct PlayerInput {
+    pub forward: bool = false
+    pub backward: bool = false
+    pub left: bool = false
+    pub right: bool = false
+    pub jump: bool = false
+    pub shift: bool = false
+    pub sprint: bool = false
+}
+
+/// `Input` from the packet's flag byte (`Input.STREAM_CODEC`).
+pub fn PlayerInput.of_flags(flags: u8) -> PlayerInput {
+    let f = vanilla.flag.player_input.FLAG_FORWARD.to_u8()
+    PlayerInput {
+        forward: flags & f != 0,
+        backward: flags & vanilla.flag.player_input.FLAG_BACKWARD.to_u8() != 0,
+        left: flags & vanilla.flag.player_input.FLAG_LEFT.to_u8() != 0,
+        right: flags & vanilla.flag.player_input.FLAG_RIGHT.to_u8() != 0,
+        jump: flags & vanilla.flag.player_input.FLAG_JUMP.to_u8() != 0,
+        shift: flags & vanilla.flag.player_input.FLAG_SHIFT.to_u8() != 0,
+        sprint: flags & vanilla.flag.player_input.FLAG_SPRINT.to_u8() != 0,
+    }
+}
+
+/// A riding player and the connection state of `handleMoveVehicle`.
+@derive(Copy, Eq, Show)
+pub struct PlayerRide {
+    pub player: i32
+    pub vehicle: i32
+    pub input: PlayerInput = PlayerInput {}
+    /// `vehicleFirstGoodX/Y/Z` (the vehicle at the start of the connection tick) and
+    /// `vehicleLastGoodX/Y/Z` (after the last accepted move).
+    pub first_good: core.Vec3 = ZERO
+    pub last_good: core.Vec3 = ZERO
+}
+
+/// The position and rotation that `ClientboundMoveVehiclePacket.fromEntity` sends back.
+@derive(Copy, Eq, Show)
+pub struct VehicleCorrection {
+    pub vehicle: i32
+    pub pos: core.Vec3
+    pub y_rot: f32
+    pub x_rot: f32
+}
+
+pub fn EntityWorld.player_ride(w: EntityWorld, player: i32) -> Option<PlayerRide> {
+    for r in w.rides {
+        if r.player == player { return .Some(r) }
+    }
+    .None
+}
+
+priv fn EntityWorld.set_ride(mut w: EntityWorld, r: PlayerRide) {
+    for i in 0..w.rides.len() {
+        if w.rides[i].player == r.player {
+            w.rides[i] = r
+            return
+        }
+    }
+    w.rides.push(r)
+}
+
+pub fn EntityWorld.is_player_id(w: EntityWorld, id: i32) -> bool { w.player_by_id(id).is_some() }
+
+/// `Entity.getControllingPassenger` when it is a player: a boat's first passenger, and the
+/// living vehicles whose type gives control to a riding player (`family_player_controls`).
+pub fn EntityWorld.controlling_player(w: EntityWorld, v: Entity) -> Option<i32> {
+    if v.passengers.is_empty() { return .None }
+    let first = v.passengers[0]
+    if !w.is_player_id(first) { return .None }
+    if v.kind is .Boat(_) { return .Some(first) }
+    if v.mob.active && family_player_controls(v, first) { return .Some(first) }
+    .None
+}
+
+/// The types that a riding player steers (horses with a saddle, pigs and striders with their
+/// stick, camels, happy ghasts, nautiluses). TODO(animals): each type answers here
+/// (`getControllingPassenger`); no type does yet, so riding players do not steer mobs.
+pub fn family_player_controls(v: Entity, player: i32) -> bool { false }
+
+/// `LivingEntity.travelRidden` on the server for a vehicle that a player steers: the type's
+/// `tickRidden` with the rider's input (`getRiddenInput`), and no movement, because the client
+/// moves the vehicle (`canSimulateMovement` is false).
+pub fn EntityWorld.travel_ridden(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, rider: i32, input: core.Vec3) {
+    let ridden = family_ridden_input(e, w.player_by_id(rider), w.player_ride(rider), input)
+    w.family_tick_ridden(mut lvl, mut e, rider, ridden)
+    e.delta = ZERO
+}
+
+/// `getRiddenInput` by type. TODO(animals): horses, camels, pigs, striders, happy ghasts and
+/// nautiluses turn the rider's keys into their input; the default is the vehicle's own.
+pub fn family_ridden_input(e: Entity, p: Option<PlayerInfo>, ride: Option<PlayerRide>, input: core.Vec3) -> core.Vec3 { input }
+
+/// `tickRidden` by type. TODO(animals): the rotation from the rider, jumps and dashes, boosts.
+pub fn EntityWorld.family_tick_ridden(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, rider: i32, input: core.Vec3) {}
+
+/// `Entity.canAddPassenger` for a player.
+priv fn can_add_player(v: Entity) -> bool {
+    if !accepts_passengers(v) { return false }
+    match v.kind {
+        .Boat(s) => v.passengers.len() < (if (vanilla.entity.entity_class(v.type_id) ?? "").contains("Chest") { 1u64 } else { 2u64 }),
+        .Minecart(_) => v.passengers.is_empty(),
+        _ => v.passengers.is_empty(),
+    }
+}
+
+/// `Player.startRiding(vehicle)` on the server: the player leaves its old vehicle, joins the
+/// passengers and the vehicle posts `entity_mount`. False when the vehicle refuses.
+pub fn EntityWorld.player_start_riding(mut w: EntityWorld, mut lvl: world.Level, player: i32, vehicle: i32) -> bool {
+    let .Some(vv) = w.get(vehicle) else { return false }
+    let v = vv.to_owned()
+    if v.passengers.contains(player) || !can_add_player(v) { return false }
+    if w.player_ride(player).is_some() { let _ = w.player_stop_riding(mut lvl, player) }
+    let .Some(mv) = w.take(vehicle) else { return false }
+    let m = mv
+    m.passengers.push(player)
+    if is_happy_ghast(m) && m.mob.active { w.happy_ghast_passenger_added(mut m, m.passengers.len() == 1) }
+    let at = m.pos
+    w.put(m)
+    w.set_ride(PlayerRide { player, vehicle, first_good: at, last_good: at })
+    w.game_event_by(vanilla.id.game_event.ENTITY_MOUNT, at, .Some(player), .None)
+    true
+}
+
+/// The player as an entity for the dismount rules (a standing player: 0.6 by 1.8).
+priv fn EntityWorld.player_proxy(w: EntityWorld, p: PlayerInfo) -> Entity {
+    let e = Entity { id: p.id, uuid: p.uuid, type_id: vanilla.id.entity_type.PLAYER, random: core.LegacyRandom.new(0), width: 0.6, height: 1.8, eye_height: 1.62 }
+    e.set_pos(p.pos.x, p.pos.y, p.pos.z)
+    e.y_rot = p.y_rot
+    e.x_rot = p.x_rot
+    e
+}
+
+/// `Player.stopRiding` and `dismountVehicle` on the server: the player leaves the passengers,
+/// the vehicle posts `entity_dismount`, and the answer is the dismount position that the server
+/// teleports the player to (`getDismountLocationForPassenger`). TODO(entity): vanilla tries the
+/// player's crouching and swimming poses where standing does not fit.
+pub fn EntityWorld.player_stop_riding(mut w: EntityWorld, mut lvl: world.Level, player: i32) -> Option<core.Vec3> {
+    let .Some(r) = w.player_ride(player) else { return .None }
+    w.rides.retain { x => x.player != player }
+    let .Some(p) = w.player_by_id(player) else { return .None }
+    let .Some(mv) = w.take(r.vehicle) else { return .Some(p.pos) }
+    let m = mv
+    m.passengers.retain { q => q != player }
+    if is_happy_ghast(m) && m.mob.active { w.happy_ghast_passenger_removed(mut m) }
+    let proxy = w.player_proxy(p)
+    let at = w.dismount_location(mut lvl, m, mut proxy)
+    w.game_event_by(vanilla.id.game_event.ENTITY_DISMOUNT, m.pos, .Some(player), .None)
+    w.put(m)
+    .Some(at)
+}
+
+/// Where a riding player sits (`positionRider`): the server moves the player there each tick.
+pub fn EntityWorld.player_seat(mut w: EntityWorld, player: i32) -> Option<core.Vec3> {
+    let .Some(r) = w.player_ride(player) else { return .None }
+    let .Some(p) = w.player_by_id(player) else { return .None }
+    let .Some(m) = w.get(r.vehicle) else { return .None }
+    .Some(rider_position(m.to_owned(), w.player_proxy(p)))
+}
+
+/// `handlePlayerInput` (`setLastClientInput`); the shift key is the player's sneaking.
+pub fn EntityWorld.set_player_input(mut w: EntityWorld, player: i32, input: PlayerInput) {
+    let .Some(r) = w.player_ride(player) else { return }
+    let n = r
+    n.input = input
+    w.set_ride(n)
+}
+
+/// `Player.rideTick` on the server: a player that holds shift gets off. Answers the dismount
+/// position. Call it in the player's tick, and when the vehicle is gone.
+pub fn EntityWorld.player_ride_tick(mut w: EntityWorld, mut lvl: world.Level, player: i32) -> Option<core.Vec3> {
+    let .Some(r) = w.player_ride(player) else { return .None }
+    if r.input.shift || w.get(r.vehicle).is_none() { return w.player_stop_riding(mut lvl, player) }
+    .None
+}
+
+/// The start of the player's connection tick: `vehicleFirstGood` and `vehicleLastGood` take the
+/// vehicle's position (`resetPosition` of `ServerGamePacketListenerImpl.tick`).
+pub fn EntityWorld.rider_connection_tick(mut w: EntityWorld, player: i32) {
+    let .Some(r) = w.player_ride(player) else { return }
+    let .Some(m) = w.get(r.vehicle) else { return }
+    let n = r
+    n.first_good = m.pos
+    n.last_good = m.pos
+    w.set_ride(n)
+}
+
+/// `handlePaddleBoat`: the paddle state of the boat the player rides.
+pub fn EntityWorld.paddle_boat(mut w: EntityWorld, player: i32, left: bool, right: bool) {
+    let .Some(r) = w.player_ride(player) else { return }
+    let .Some(bv) = w.take(r.vehicle) else { return }
+    let b = bv
+    if b.kind is .Boat(_) {
+        b.data.set(data_of(b, "DATA_ID_PADDLE_LEFT"), DataValue.Boolean(left))
+        b.data.set(data_of(b, "DATA_ID_PADDLE_RIGHT"), DataValue.Boolean(right))
+    }
+    w.put(b)
+}
+
+priv fn clamp_horizontal(v: f64) -> f64 { jclamp(v, -30000000.0, 30000000.0) }
+
+priv fn clamp_vertical(v: f64) -> f64 { jclamp(v, -20000000.0, 20000000.0) }
+
+/// `handleMoveVehicle` for the vehicle a player controls: the move goes through the vehicle's
+/// collision; a move that is too fast, ends far from where the client said, or runs into
+/// something new is refused and answered with the vehicle's position.
+/// TODO(server): the awaited teleport and `hasClientLoaded` checks, the chunk move, the player's
+/// movement statistics and the floating check belong to the connection.
+pub fn EntityWorld.player_move_vehicle(mut w: EntityWorld, mut lvl: world.Level, player: i32, target: core.Vec3, y_rot: f32, x_rot: f32, on_ground: bool) -> Option<VehicleCorrection> {
+    let .Some(r) = w.player_ride(player) else { return .None }
+    let .Some(vv) = w.get(r.vehicle) else { return .None }
+    let v0 = vv.to_owned()
+    if w.controlling_player(v0) != .Some(player) {
+        // TODO(server): vanilla answers only every 20 ticks or when the vehicle is more than a
+        // block away (`vehiclePositionLastResetAt`).
+        return .Some(VehicleCorrection { vehicle: v0.id, pos: v0.pos, y_rot: v0.y_rot, x_rot: v0.x_rot })
+    }
+    let .Some(taken) = w.take(r.vehicle) else { return .None }
+    let v = taken
+    let old = v.pos
+    let tx = clamp_horizontal(target.x)
+    let ty = clamp_vertical(target.y)
+    let tz = clamp_horizontal(target.z)
+    let ty_rot = wrap_degrees(y_rot)
+    let tx_rot = wrap_degrees(x_rot)
+    let fx = tx - r.first_good.x
+    let fy = ty - r.first_good.y
+    let fz = tz - r.first_good.z
+    if fx * fx + fy * fy + fz * fz - v.delta.length_sqr() > 100.0 {
+        let c = VehicleCorrection { vehicle: v.id, pos: v.pos, y_rot: v.y_rot, x_rot: v.x_rot }
+        w.put(v)
+        return .Some(c)
+    }
+    let old_box = v.bb
+    if v.is_living() && w.on_climbable(mut lvl, v) { v.fall_distance = 0.0 }
+    w.move_entity(mut lvl, mut v, .Player, v3(tx - r.last_good.x, ty - r.last_good.y, tz - r.last_good.z))
+    let dx = tx - v.pos.x
+    // Vanilla's test `yDist > -0.5 || yDist < 0.5` holds for every value: the height never counts.
+    let dz = tz - v.pos.z
+    let fail = dx * dx + dz * dz > 0.0625
+    if fail && w.no_collision(mut lvl, v, old_box) || w.colliding_with_anything_new(mut lvl, v, old_box, v3(tx, ty, tz)) {
+        v.set_pos(old.x, old.y, old.z)
+        v.y_rot = ty_rot
+        v.x_rot = tx_rot
+        v.set_old_pos_and_rot()
+        let c = VehicleCorrection { vehicle: v.id, pos: v.pos, y_rot: v.y_rot, x_rot: v.x_rot }
+        w.put(v)
+        return .Some(c)
+    }
+    v.set_pos(tx, ty, tz)
+    v.y_rot = ty_rot
+    v.x_rot = tx_rot
+    v.set_old_pos_and_rot()
+    let moved = v.pos.subtract(old)
+    v.on_ground = on_ground
+    // TODO(entity): `updateFallDistanceAndCheckFallDamageForClientControlledEntity`.
+    if v.on_ground { v.fall_distance = 0.0 } else if moved.y < 0.0 { v.fall_distance -= moved.y }
+    let n = r
+    n.last_good = v.pos
+    w.put(v)
+    w.set_ride(n)
+    .None
+}
+
+/// `isEntityCollidingWithAnythingNew`: a block or entity shape at the target box that the old box
+/// (deflated by 1.0E-5) did not touch.
+priv fn EntityWorld.colliding_with_anything_new(mut w: EntityWorld, mut lvl: world.Level, v: Entity, old_box: core.Aabb, target: core.Vec3) -> bool {
+    let new_box = v.make_bounding_box_at(target).deflate_all(0.00001)
+    let before = old_box.deflate_all(0.00001)
+    let collider = w.use_collider(v)
+    let shapes = w.block_collisions(mut lvl, new_box)
+    w.restore_collider(collider)
+    for s in w.entity_collisions(v, new_box) { shapes.push(s) }
+    for s in shapes {
+        for b in w.shapes.boxes(s) {
+            if b.intersects(new_box) && !b.intersects(before) { return true }
+        }
+    }
+    false
+}

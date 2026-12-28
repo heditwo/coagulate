@@ -8,24 +8,32 @@ from . import gametest, results, scenario
 
 
 class GameTestEvidence(unittest.TestCase):
-    def test_identical_incomplete_enclosures_fail_in_both_lanes(self):
-        plan = gametest.expected_plan("commands--test-enclosure")
+    def simulated_run(self, name):
+        plan = gametest.expected_plan(name)
         rows = [{"phase": "prelude", "kind": "rcon", "input": command, "output": "ok", "step": i}
                 for i, command in enumerate(results.PRELUDE)]
-        replies, _ = gametest.start(plan["name"])
+        replies, _, _ = gametest.start(plan["name"])
+        stopped = name == "commands--test-stop"
         for step in plan["steps"]:
             tick, field = step["note"]
             command = step["rcon"]
             output = replies.get(command, scenario.CONTROL_REPLIES.get(field, "Test passed"))
             if field == "clock":
                 output = f"The game time is {tick + 20} tick(s)"
-            elif field.startswith("wall_") and tick == 3:
+            elif field.startswith("wall_") and tick == 3 and not stopped:
                 output = "Test failed"
-            elif field == "instance":
-                status = "finished" if tick == 3 else "cleared"
-                output = ('4, 65, 7 has the following block data: {components:{},x:4,y:65,z:7,'
+            elif field in ("center", "other_chunk"):
+                chunk = "[0, 0]" if field == "center" else "[-1, -1]"
+                status = "marked" if tick < 3 or stopped else "not marked"
+                output = f"Chunk at {chunk} in minecraft:overworld is {status} for force loading"
+            elif field == "instance" or field.startswith("instance_"):
+                x, y, z = command.split()[-3:]
+                verifying = name == "commands--test-verify"
+                status = "finished" if tick >= (12 if verifying else 3) and not stopped else "cleared"
+                rotation = ("none", "clockwise_90", "180", "counterclockwise_90")[min(tick // 3, 3)] if verifying else "none"
+                output = (f'{x}, {y}, {z} has the following block data: {{components:{{}},x:{x},y:{y},z:{z},'
                           'id:"minecraft:test_instance_block",data:{test:"minecraft:always_pass",'
-                          'size:[I;1,1,1],ignore_entities:0b,rotation:"none",status:"' + status + '"}}')
+                          f'size:[I;1,1,1],ignore_entities:0b,rotation:"{rotation}",status:"{status}"}}}}')
             rows.append(dict(phase="steps", step=len(rows), kind="rcon", input=command, output=output))
 
         def verify():
@@ -37,6 +45,21 @@ class GameTestEvidence(unittest.TestCase):
                     (path / "result.json").write_text(json.dumps(result))
                 return results.verify(Path(folder), plan, [], 0, False)
 
+        return rows, verify
+
+    def test_batch_releases_both_the_structure_and_unrelated_forced_chunk(self):
+        rows, verify = self.simulated_run("commands--test-release")
+        self.assertEqual(verify()["status"], "pass")
+        for command in ("forceload query 4 8", "forceload query -1 -1"):
+            checks = [row for row in rows if row["input"] == command]
+            self.assertEqual(len(checks), 6)
+            for tick, wrong in ((2, checks[3]["output"]), (3, checks[2]["output"]), (4, "ok")):
+                with patch.dict(checks[tick], output=wrong):
+                    result = verify()
+                    self.assertEqual((result["status"], result["observations_compared"]), ("fail", 17))
+
+    def test_identical_incomplete_enclosures_fail_in_both_lanes(self):
+        rows, verify = self.simulated_run("commands--test-enclosure")
         self.assertEqual(verify()["status"], "pass")
         for command in (gametest.PAD, gametest.RUN):
             row = next(row for row in rows if row["input"] == command)
@@ -47,12 +70,39 @@ class GameTestEvidence(unittest.TestCase):
         self.assertEqual(result["status"], "fail")
         self.assertEqual(result["observations_compared"], 100)
 
+    def test_stopped_run_never_finishes_or_releases_the_enclosure(self):
+        rows, verify = self.simulated_run("commands--test-stop")
+        self.assertEqual(verify()["status"], "pass")
+        for command in (*gametest.NO_SELECTION, "test stop"):
+            row = next(row for row in rows if row["input"] == command)
+            with patch.dict(row, output="ok"):
+                self.assertEqual(verify()["observations_compared"], 0)
+        for row, value in zip(rows[-3:], (rows[-3]["output"].replace("cleared", "finished"), "Test failed",
+                                          rows[-1]["output"].replace("is marked", "is not marked")), strict=True):
+            with patch.dict(row, output=value):
+                result = verify()
+                self.assertEqual((result["status"], result["observations_compared"]), ("fail", 17))
+
     def test_incomplete_plan_fails_before_reading_either_lane(self):
-        for name in (*gametest.CASES, "commands--test-enclosure", "commands--test-grid"):
+        for name in (*gametest.CASES, *gametest.EXHAUSTIVE):
             plan = gametest.expected_plan(name)
             plan["steps"].pop(3)
             with self.assertRaisesRegex(ValueError, "Incomplete GameTest"):
                 results.verify_records(None, plan, [], 0, True, results.EVIDENCE_VERSION, False)
+
+    def test_verify_rejects_identical_late_rotations_and_early_completion(self):
+        rows, verify = self.simulated_run("commands--test-verify")
+        self.assertEqual(verify()["observations_equal"], 56)
+        last = [row for row in rows if row["input"] == "data get block 58 65 79"]
+        for tick in (3, 6, 9, 12):
+            with patch.dict(last[tick], output=last[tick - 1]["output"]):
+                result = verify()
+                self.assertEqual((result["status"], result["observations_compared"]), ("fail", 55))
+        with patch.dict(last[11], output=last[12]["output"]):
+            self.assertEqual(verify()["observations_compared"], 55)
+        start = next(row for row in rows if row["input"] == gametest.VERIFY)
+        with patch.dict(start, output="Running 400 test(s)..." + start["output"]):
+            self.assertEqual(verify()["observations_compared"], 0)
 
     def test_grid_wraps_after_eight_tests(self):
         case = gametest.grid()
@@ -104,6 +154,12 @@ class GameTestEvidence(unittest.TestCase):
             return gametest.successful_instance({"input": "data get block 4 65 7", "output": text}, tick)
 
         self.assertTrue(check(output, 3))
+        replies, rotation, completion = gametest.start("commands--test-retry")
+        self.assertIn(gametest.RETRY, replies)
+        record = {"input": "data get block 4 65 7", "output": output.replace("none", "clockwise_90")}
+        self.assertFalse(gametest.successful_instance(record, 3, rotation, completion))
+        self.assertFalse(gametest.successful_instance(record, 5, rotation, completion))
+        self.assertTrue(gametest.successful_instance(record, 6, rotation, completion))
         self.assertFalse(check(output, 2))
         self.assertTrue(check(output.replace("finished", "cleared"), 2))
         with self.assertRaisesRegex(ValueError, "Wrong block coordinates"):

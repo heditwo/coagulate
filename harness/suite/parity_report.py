@@ -5,11 +5,8 @@ import collections
 import json
 from pathlib import Path
 
-from .records import read_json
+from .records import read_json, same_input
 from .parity_map import GROUPS, probes
-
-IDENTITY = ("registry", "entry", "class", "variant")
-
 
 def outcomes(paths):
     by_id = {}
@@ -59,8 +56,11 @@ def summarize(plan, paths, *, combined=False):
             raise ValueError(f"Repeated planned probe: {key}")
         seen.add(key)
         row = results.pop(key, None)
-        if row is not None and any(row.get(field) != probe[field] for field in IDENTITY):
-            raise ValueError(f"Wrong probe identity: {key}")
+        if row is not None:
+            executed = {k: v for k, v in row.items() if k not in ("status", "diffs")}
+            planned = {k: v for k, v in probe.items() if not combined or k != "group"}
+            if not same_input(executed, planned):
+                raise ValueError(f"Wrong probe identity or inputs: {key}")
         status = "missing" if row is None else row["status"]
         counts[status] += 1
         for field, group in groups.items():

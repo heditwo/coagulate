@@ -2,6 +2,8 @@
 
 The entity system of Coagulate: entity storage, physics, collision, tracking packets and every entity type. The vanilla Java Edition 26.4.1 server is the specification (see `AGENTS.md`).
 
+Owners (orchestrator #980): the entities lead owns the entity base (Entity, LivingEntity, Mob base, physics, collision, tracking, saving, spawning, the tick loop, the hook hub `mob_extensions.blood`), vehicles, projectiles, items, decorations and the other non-mob entities. The animals lead owns the AI framework (goals, brains, memories, sensors, behaviours, navigation and pathfinding), passive mobs, villagers and raids. The monsters lead owns hostile mobs and bosses. The file lists are in board threads #986 and #989.
+
 Attributes (`gameplay.AttributeMap`) live in pkg/gameplay and are shared with players.
 
 ## Design

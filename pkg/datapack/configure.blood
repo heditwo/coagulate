@@ -1,0 +1,182 @@
+// The pack selection of a world: PackConfig, WorldDataConfiguration and
+// MinecraftServer.configurePackRepository.
+namespace datapack
+
+/// `DataPackConfig`.
+pub struct PackConfig {
+    pub enabled: Vec<str>
+    pub disabled: Vec<str>
+}
+
+pub struct WorldDataConfiguration {
+    pub data_packs: PackConfig
+    /// A feature flag set (see `feature_set`).
+    pub features: Vec<str>
+}
+
+pub struct Configured {
+    pub config: WorldDataConfiguration
+    pub log: Vec<str>
+}
+
+/// `IllegalStateException` of `enableForcedFeaturePacks`: vanilla stops the server load.
+pub struct ForcedPackError {
+    pub message: str
+}
+
+pub fn default_pack_config() -> PackConfig {
+    PackConfig { enabled: ["vanilla"], disabled: [] }
+}
+
+pub fn default_world_data_configuration() -> WorldDataConfiguration {
+    WorldDataConfiguration { data_packs: default_pack_config(), features: default_feature_flags() }
+}
+
+/// `Splitter.on(',').trimResults()`: empty parts stay.
+pub fn split_pack_list(text: str) -> Vec<str> {
+    [part.trim().clone() for part in text.split(",")]
+}
+
+/// `DedicatedServerProperties.getDatapackConfig` of initial-enabled-packs and initial-disabled-packs.
+pub fn config_from_properties(enabled: str, disabled: str) -> PackConfig {
+    PackConfig { enabled: split_pack_list(enabled), disabled: split_pack_list(disabled) }
+}
+
+/// The configuration of a new world (`Main.loadOrCreateConfig` without level.dat).
+pub fn new_world_configuration(enabled: str, disabled: str) -> WorldDataConfiguration {
+    WorldDataConfiguration { data_packs: config_from_properties(enabled, disabled), features: default_feature_flags() }
+}
+
+/// How the server loads the packs: `new_world` is vanilla's init mode (no level.dat);
+/// `safe_mode` is the --safeMode option.
+@derive(Copy)
+pub struct LoadMode {
+    pub new_world: bool
+    pub safe_mode: bool
+}
+
+/// `MinecraftServer.configurePackRepository`.
+pub fn configure_pack_repository(mut repo: PackRepository, initial: WorldDataConfiguration, mode: LoadMode) -> Configured fails { ForcedPackError } {
+    let init_mode = mode.new_world
+    let safe_mode = mode.safe_mode
+    let log: Vec<str> = []
+    let forced: Vec<str> = if init_mode { [] } else { initial.features.clone() }
+    let allowed: Vec<str> = if init_mode { all_feature_flags() } else { initial.features.clone() }
+    if safe_mode {
+        let config = configure_with_selection(mut repo, ["vanilla"], forced, false, mut log)?
+        return Configured { config, log }
+    }
+    let selected: Vec<str> = []
+    for id in initial.data_packs.enabled {
+        if repo.is_available(id) {
+            if !selected.contains(id) { selected.push(id.clone()) }
+        } else {
+            log.push("Missing data pack $id")
+        }
+    }
+    for p in repo.available {
+        if initial.data_packs.disabled.contains(p.id) { continue }
+        let wanted = p.meta.features.clone()
+        let is_selected = selected.contains(p.id)
+        if !is_selected && p.source.adds_automatically() {
+            if features_subset(wanted, allowed) {
+                log.push("Found new data pack ${p.id}, loading it automatically")
+                selected.push(p.id.clone())
+            } else {
+                log.push("Found new data pack ${p.id}, but can't load it due to missing features ${missing_flags_text(allowed, wanted)}")
+            }
+        }
+        if is_selected && !features_subset(wanted, allowed) {
+            log.push("Pack ${p.id} requires features ${missing_flags_text(allowed, wanted)} that are not enabled for this world, disabling pack.")
+            selected = [s.clone() for s in selected if s != p.id]
+        }
+    }
+    if selected.is_empty() {
+        log.push("No datapacks selected, forcing vanilla")
+        selected.push("vanilla")
+    }
+    let config = configure_with_selection(mut repo, selected, forced, true, mut log)?
+    Configured { config, log }
+}
+
+priv fn configure_with_selection(mut repo: PackRepository, selected: [str], forced: [str], disable_inactive: bool, mut log: Vec<str>) -> WorldDataConfiguration fails { ForcedPackError } {
+    repo.set_selected(selected)
+    enable_forced_feature_packs(mut repo, forced, mut log)?
+    let enabled = repo.selected.clone()
+    let disabled: Vec<str> = if disable_inactive { [id.clone() for id in repo.available_ids() if !enabled.contains(id)] } else { [] }
+    let features = features_join(repo.requested_features(), forced)
+    WorldDataConfiguration { data_packs: PackConfig { enabled, disabled }, features }
+}
+
+priv fn enable_forced_feature_packs(mut repo: PackRepository, forced: [str], mut log: Vec<str>) fails { ForcedPackError } {
+    let missing = features_subtract(forced, repo.requested_features())
+    if missing.is_empty() { return }
+    let selected = repo.selected.clone()
+    for p in repo.available {
+        if missing.is_empty() { break }
+        if p.source != .Feature { continue }
+        let wanted = p.meta.features.clone()
+        if wanted.is_empty() || !features_intersect(wanted, missing) || !features_subset(wanted, forced) { continue }
+        if selected.contains(p.id) {
+            fail ForcedPackError { message: "Tried to force '${p.id}', but it was already enabled" }
+        }
+        selected.push(p.id.clone())
+        log.push("Found feature pack ('${p.id}') for requested feature, forcing to enabled")
+        missing = features_subtract(missing, wanted)
+    }
+    repo.set_selected(selected)
+}
+
+priv fn string_list(c: nbt.Compound, key: str) -> Option<Vec<str>> {
+    let .Some(items) = c.get_list(key) else { return .None }
+    let out: Vec<str> = []
+    for t in items {
+        let .Some(s) = t.as_str() else { return .None }
+        out.push(s.to_owned())
+    }
+    .Some(out)
+}
+
+/// `LevelStorageSource.readDataConfig`: "DataPacks" and "enabled_features" of level.dat, each with
+/// its default when it is missing or does not decode.
+pub fn configuration_from_level(level: nbt.Compound) -> WorldDataConfiguration {
+    let packs = match level.get_compound("DataPacks") {
+        .Some(dp) => match (string_list(dp, "Enabled"), string_list(dp, "Disabled")) {
+            (.Some(e), .Some(d)) => PackConfig { enabled: e, disabled: d },
+            _ => default_pack_config(),
+        },
+        .None => default_pack_config(),
+    }
+    let features = match string_list(level, "enabled_features") {
+        .Some(names) => {
+            let ids: Vec<str> = []
+            let ok = for n in names {
+                let parsed: Option<core.Identifier> = try { .Some(core.Identifier.parse(n)?) } catch { core.InvalidIdentifier { .. } => .None }
+                let .Some(id) = parsed else { break false }
+                let text = id.text()
+                if !is_feature_flag(text) { break false }
+                ids.push(text)
+            } else { true }
+            if ok { feature_set(ids) } else { default_feature_flags() }
+        },
+        .None => default_feature_flags(),
+    }
+    WorldDataConfiguration { data_packs: packs, features }
+}
+
+/// The "DataPacks" and "enabled_features" fields that `WorldDataConfiguration.MAP_CODEC` writes.
+/// `optionalFieldOf` with a default leaves out a field that equals its default.
+pub fn put_configuration(mut level: nbt.Compound, c: WorldDataConfiguration) {
+    let _ = level.remove("DataPacks")
+    let _ = level.remove("enabled_features")
+    let d = c.data_packs
+    if !(d.enabled == ["vanilla"] && d.disabled.is_empty()) {
+        let packs = nbt.Compound.new()
+        packs.put("Enabled", nbt.Tag.list([nbt.Tag.string(s) for s in d.enabled]))
+        packs.put("Disabled", nbt.Tag.list([nbt.Tag.string(s) for s in d.disabled]))
+        level.put("DataPacks", nbt.Tag.compound(packs))
+    }
+    if c.features != default_feature_flags() {
+        level.put("enabled_features", nbt.Tag.list([nbt.Tag.string(s) for s in feature_names_order(c.features)]))
+    }
+}

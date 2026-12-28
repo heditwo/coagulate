@@ -407,6 +407,7 @@ class Session:
         self.rcon_command(f"tp {name} 0.5 {FEET} 0.5 0 60")
         given = self.rcon_command(f"give {name} minecraft:dirt 4")
         time.sleep(1.5)
+        held_after_give = self.rcon_command(f"data get entity {name} SelectedItem")
         target = f"0 {PLATFORM_TOP} 1"
         before = self.rcon_command(f"execute if block {target} minecraft:grass_block")
         self.xdo("mousedown", "1")
@@ -417,7 +418,7 @@ class Session:
         # The grass check matters: a target that is already air would pass the air check without a break.
         broke = test_passed(before) and test_passed(broken)
         self.step("break_block", broke, target=target, before=before, after=broken, give=given,
-                  screenshot=self.screenshot("break"))
+                  held_after_give=held_after_give, screenshot=self.screenshot("break"))
         self.xdo("click", "3")
         time.sleep(1)
         placed = self.rcon_command(f"execute if block {target} minecraft:dirt")

@@ -50,12 +50,20 @@ fn World.perform_command_as(mut w: World, src: commands.Source, line: str) {
     commands.perform(mut w, mut state, tree, src, line)
     w.commands.tree = tree
     w.commands.state = state
+    w.flush_command_packets()
     if w.commands.forced_dirty {
         w.commands.forced_dirty = false
         provide { coagulate.game.EntityHost } {
-            w.sync_forced_tickets(OVERWORLD)
+            w.sync_all_forced_tickets()
         }
     }
+}
+
+/// SignBlockEntity.executeClickCommandsIfPresent for one command of a clicked sign: the sign's
+/// command source, then Commands.performPrefixedCommand.
+pub fn World.run_sign_command(mut w: World, player: Option<u64>, x: i32, y: i32, z: i32, line: str) {
+    let src = commands.sign_source(w, player, OVERWORLD_NAME, x, y, z)
+    w.perform_command_as(src, line)
 }
 
 // ---- Conversions ----
@@ -104,37 +112,40 @@ fn player_display(name: str, uuid: core.Uuid) -> commands.Component {
     c
 }
 
-/// Entity.getDisplayName for an entity without a custom name: the type description, a hover that
-/// shows the entity, and the UUID as insertion.
-priv fn entity_display(kind: str, uuid: core.Uuid) -> commands.Component {
-    let key = "entity.${kind.replace(":", ".")}"
-    let name_tag = nbt.Compound.new()
-    name_tag.put_string("translate", key)
+/// Entity.getDisplayName without a team: a copy of the name (PlayerTeam.formatNameForTeam) with a
+/// show_entity hover and the UUID as insertion.
+priv fn entity_display(kind: str, uuid: core.Uuid, name: commands.Component) -> commands.Component {
     let hover = nbt.Compound.new()
     hover.put_string("action", "show_entity")
     hover.put_string("id", kind)
     hover.put("uuid", uuid_int_array(uuid))
-    hover.put("name", nbt.Tag.compound(move name_tag))
-    let c = commands.tr(key)
+    hover.put("name", name.to_tag())
+    let c = name.clone()
     c.style.hover_event = .Some(nbt.Tag.compound(move hover))
     c.style.insertion = .Some(uuid.text())
     c
 }
 
-priv fn player_info(p: Player) -> commands.EntityInfo {
+priv fn player_info(p: Player, dimension: str) -> commands.EntityInfo {
     commands.EntityInfo {
-        kind: "minecraft:player", uuid: to_command_uuid(p.uuid), dimension: OVERWORLD_NAME,
+        kind: "minecraft:player", uuid: to_command_uuid(p.uuid), dimension: dimension.clone(),
         pos: commands.Vec3 { x: p.x, y: p.y, z: p.z }, x_rot: p.pitch, y_rot: p.yaw, eye_height: 1.62,
         bbox: commands.Aabb { min_x: p.x - 0.3, min_y: p.y, min_z: p.z - 0.3, max_x: p.x + 0.3, max_y: p.y + 1.8, max_z: p.z + 0.3 },
         alive: !p.dead, player: true, name: p.name.clone(), display: player_display(p.name, p.uuid), gamemode: p.game_mode,
     }
 }
 
-priv fn entity_info(e: entity.Entity) -> commands.EntityInfo {
+priv fn entity_info(items: component.Schemas, e: entity.Entity, dimension: str) -> commands.EntityInfo {
     let kind = entity.type_name(e.type_id)
-    let display = entity_display(kind, e.uuid)
+    // ItemEntity.getName is the item's name; other entities use the type's description.
+    let name = if kind == "minecraft:item" {
+        commands.stack_item_name(items, entity.item_stack(e))
+    } else {
+        commands.tr("entity.${kind.replace(":", ".")}")
+    }
+    let display = entity_display(kind, e.uuid, name)
     commands.EntityInfo {
-        kind: kind.clone(), uuid: to_command_uuid(e.uuid), dimension: OVERWORLD_NAME,
+        kind: kind.clone(), uuid: to_command_uuid(e.uuid), dimension: dimension.clone(),
         pos: commands.Vec3 { x: e.pos.x, y: e.pos.y, z: e.pos.z }, x_rot: e.x_rot, y_rot: e.y_rot, eye_height: e.eye_height.to_f64(),
         bbox: commands.Aabb { min_x: e.bb.min_x, min_y: e.bb.min_y, min_z: e.bb.min_z, max_x: e.bb.max_x, max_y: e.bb.max_y, max_z: e.bb.max_z },
         alive: e.is_alive(), player: false, name: display.plain(), display, tags: e.tags.clone(),
@@ -280,28 +291,34 @@ priv fn World.sync_player_death(mut w: World, e: u64) {
     }
 }
 
+/// Container.getItem of the block entity at a position; None outside its slots.
+priv fn World.container_slot(w: World, x: i32, y: i32, z: i32, slot: i32) -> Option<component.Stack> {
+    if slot < 0 || slot >= gameplay.block_container_size(w.levels[OVERWORLD].level, x, y, z) { return .None }
+    let item = provide { coagulate.game.EntityHost } { blocks.GameplayHost.container_item(w.levels[OVERWORLD].level, x, y, z, slot) }
+    .Some(gameplay.compound_stack(w.gameplay.items, item))
+}
+
+/// Container.setItem of the block entity at a position; false outside its slots.
+priv fn World.set_container_slot(mut w: World, x: i32, y: i32, z: i32, slot: i32, move stack: component.Stack) -> bool {
+    if slot < 0 || slot >= gameplay.block_container_size(w.levels[OVERWORLD].level, x, y, z) { return false }
+    let item = gameplay.stack_compound(w.gameplay.items, stack)
+    provide { coagulate.game.EntityHost } { blocks.GameplayHost.container_set_item(mut w.levels[OVERWORLD].blocks, mut w.levels[OVERWORLD].level, x, y, z, slot, item) }
+    true
+}
+
 /// The slots that pkg/loot's slot sources read and write: player slots through gameplay, block
 /// container slots through the blocks host. Coagulate gap: other entities have no slots yet.
 impl loot.SlotHost for World {
     fn slot_get(h: World, owner: loot.SlotOwner, slot: i32) -> Option<component.Stack> {
         match owner {
             .Entity(e) => if h.player_index(e).is_some() { h.gameplay.player_slot(e, slot) } else { .None },
-            .Block { x, y, z } => {
-                if slot < 0 || slot >= gameplay.block_container_size(h.levels[OVERWORLD].level, x, y, z) { return .None }
-                let item = provide { coagulate.game.EntityHost } { blocks.GameplayHost.container_item(h.levels[OVERWORLD].level, x, y, z, slot) }
-                .Some(gameplay.compound_stack(h.gameplay.items, item))
-            },
+            .Block { x, y, z } => h.container_slot(x, y, z, slot),
         }
     }
     fn slot_set(mut h: World, owner: loot.SlotOwner, slot: i32, move stack: component.Stack) -> bool {
         match owner {
             .Entity(e) => if h.player_index(e).is_some() { h.gameplay.set_player_slot(e, slot, stack) } else { false },
-            .Block { x, y, z } => {
-                if slot < 0 || slot >= gameplay.block_container_size(h.levels[OVERWORLD].level, x, y, z) { return false }
-                let item = gameplay.stack_compound(h.gameplay.items, stack)
-                provide { coagulate.game.EntityHost } { blocks.GameplayHost.container_set_item(mut h.levels[OVERWORLD].blocks, mut h.levels[OVERWORLD].level, x, y, z, slot, item) }
-                true
-            },
+            .Block { x, y, z } => h.set_container_slot(x, y, z, slot, stack),
         }
     }
     fn slot_put(mut h: World, owner: loot.SlotOwner, slot: i32, move stack: component.Stack) {
@@ -400,7 +417,7 @@ impl commands.Host for World {
     fn entities_in(h: World, dimension: str) -> Vec<u64> {
         let .Some(li) = h.level_index(dimension) else { return [] }
         let ids: Vec<i32> = []
-        for p in h.players { ids.push(p.entity_id) }
+        for p in h.players { if p.level == li { ids.push(p.entity_id) } }
         for id in h.levels[li].entities.tick_order { ids.push(id) }
         ids.sort()
         let out: Vec<u64> = []
@@ -409,7 +426,7 @@ impl commands.Host for World {
     }
     fn entity(h: World, e: u64) -> Option<commands.EntityInfo> {
         if h.player_index(e) is .Some(i) {
-            let info = player_info(h.players[i])
+            let info = player_info(h.players[i], h.levels[h.players[i].level].key)
             // Experience lives in gameplay's player state.
             if h.gameplay.players.get_view(e) is .Some(p) {
                 info.xp_level = p.xp_level
@@ -420,10 +437,10 @@ impl commands.Host for World {
         let id = handle_id(e)?
         let li = h.entity_level(id)?
         let found = h.levels[li].entities.get(id)?
-        .Some(entity_info(found))
+        .Some(entity_info(h.gameplay.items, found, h.levels[li].key))
     }
     fn entity_nbt(h: World, e: u64) -> nbt.Compound {
-        if h.player_index(e) is .Some(i) { return player_nbt(h.players[i], h.gameplay_fields(h.players[i].entity_id)) }
+        if h.player_index(e) is .Some(i) { return player_nbt(h.players[i], h.gameplay.player_nbt_fields(h.players[i].entity_id.to_u64())) }
         let .Some(id) = handle_id(e) else { return nbt.Compound.new() }
         let .Some(li) = h.entity_level(id) else { return nbt.Compound.new() }
         match h.levels[li].entities.get(id) {
@@ -492,6 +509,11 @@ impl commands.Host for World {
         h.gameplay_flush_to_outboxes()
         removed
     }
+    fn give(mut h: World, player: u64, prototype: component.Stack, count: i32, max_stack: i32) {
+        let _ = max_stack
+        h.gameplay.give_items(player, prototype, count)
+        h.gameplay_flush_to_outboxes()
+    }
     fn clear_items(mut h: World, player: u64, predicate: Option<commands.ItemPredicate>, counting_only: bool, max: i32) -> i32 {
         let matching: Vec<bool> = []
         for st in h.gameplay.clear_candidates(player) {
@@ -546,6 +568,30 @@ impl commands.Host for World {
         (h.core.rain_level > 0.2, h.core.thunder_level * h.core.rain_level > 0.9)
     }
     fn give_level_random(mut h: World, dimension: str, r: core.LegacyRandom) { h.put_level_random(dimension, r) }
+
+    // ---- Loot (LootCommand) ----
+    // Coagulate gaps: random sequences are not kept per world yet (a fresh sequence each time),
+    // Inventory.add, Container.canPlaceItem and item entities wait for gameplay.
+    fn take_random_sequence(mut h: World, key: str) -> loot.Random { loot.Random.for_sequence(h.core.settings.seed, key) }
+    fn held_item(h: World, e: u64, offhand: bool) -> Option<component.Stack> {
+        if h.player_index(e).is_none() { return .None }
+        h.gameplay.player_slot(e, if offhand { 99 } else { 98 })
+    }
+    fn container_item(h: World, dimension: str, pos: commands.BlockPos, slot: i32) -> component.Stack {
+        if !is_overworld(dimension) { return component.Stack.empty() }
+        h.container_slot(pos.x, pos.y, pos.z, slot) ?? component.Stack.empty()
+    }
+    fn set_container_item(mut h: World, dimension: str, pos: commands.BlockPos, slot: i32, move stack: component.Stack) {
+        if !is_overworld(dimension) { return }
+        let _ = h.set_container_slot(pos.x, pos.y, pos.z, slot, stack)
+    }
+    fn set_entity_slot(mut h: World, e: u64, slot: i32, move stack: component.Stack) -> bool {
+        if h.player_index(e).is_none() { return false }
+        let done = h.gameplay.set_player_slot(e, slot, stack)
+        if done { h.gameplay.broadcast_player_menu(e) }
+        h.gameplay_flush_to_outboxes()
+        done
+    }
 
     // ---- Item slots (ItemCommands) ----
     fn container_size(h: World, dimension: str, pos: commands.BlockPos) -> i32 {

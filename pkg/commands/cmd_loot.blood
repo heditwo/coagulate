@@ -1,0 +1,243 @@
+// /loot (LootCommand): drops from a loot table, fishing, mining or a kill, to players, a
+// container, the world or slots.
+namespace commands
+
+/// The drops and the loot table to name in the feedback (mine and kill name it).
+priv struct LootDrops {
+    drops: Vec<component.Stack>
+    table: Option<str>
+}
+
+priv fn loot_index(ctx: Context) -> u64 {
+    loop (i: u64 = 1) {
+        let w = ctx.word(i)
+        if w.is_empty() || w == "fish" || w == "loot" || w == "kill" || w == "mine" { break i }
+        continue(i + 1)
+    }
+}
+
+/// LootCommand.getSourceHandItem.
+priv fn hand_item<H: Host>(h: H, st: State, src: Source, offhand: bool) -> Result<component.Stack, Fail> {
+    let e = src.entity_or_fail()?
+    match h.held_item(e, offhand) {
+        .Some(s) => .Ok(s),
+        .None => .Err(fail_tr("commands.drop.no_held_items", [.Text(display_of(h, st, e))])),
+    }
+}
+
+priv fn loot_tool<H: Host>(h: H, mut st: State, ctx: Context, src: Source) -> Result<Option<component.Stack>, Fail> {
+    if ctx.has_literal("mainhand") { return .Ok(.Some(hand_item(h, st, src, false)?)) }
+    if ctx.has_literal("offhand") { return .Ok(.Some(hand_item(h, st, src, true)?)) }
+    let .Some(input) = arg_item_input(ctx, "tool") else { return .Ok(.None) }
+    st.ensure_schemas()
+    .Ok(.Some(input.create_stack(st.schemas, 1)?))
+}
+
+/// LootTable.getRandomItems: the table's random sequence when it has one, else the level random.
+priv fn run_loot_table<H: Host>(mut h: H, mut st: State, table: ResourceArg, move ctx: loot.Context, dimension: str) -> Vec<component.Stack> {
+    st.ensure_schemas()
+    let sequence: Option<str> = match table {
+        .Ref(id) => loot.table_random_sequence(id),
+        .Inline(t) => match t.as_compound() {
+            .Some(c) => match c.get_str("random_sequence") { .Some(s) => .Some(s.to_owned()), .None => .None },
+            .None => .None,
+        },
+    }
+    match sequence {
+        .Some(key) => ctx.random = h.take_random_sequence(key),
+        .None => ctx.random = loot.Random.from_legacy(h.take_level_random(dimension)),
+    }
+    let out = match table {
+        .Ref(id) => loot.get_table_items(st.schemas, id, mut ctx),
+        .Inline(t) => loot.table_items(st.schemas, t, "", mut ctx),
+    }
+    match sequence {
+        .Some(key) => h.give_random_sequence(key, ctx.random),
+        .None => h.give_level_random(dimension, ctx.random.legacy),
+    }
+    out
+}
+
+priv fn center(p: BlockPos) -> loot.Pos3 { loot.Pos3 { x: p.x.to_f64() + 0.5, y: p.y.to_f64() + 0.5, z: p.z.to_f64() + 0.5 } }
+
+priv fn loot_source<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> Result<LootDrops, Fail> {
+    let at = loot_index(ctx)
+    let kind = ctx.word(at)
+    let base = loot.Context { origin: .Some(loot.Pos3 { x: src.pos.x, y: src.pos.y, z: src.pos.z }), dimension: src.dimension.clone() }
+    if src.entity is .Some(e) { base.this_entity = loot_entity(h, e) }
+    match kind {
+        "loot" => {
+            let .Some(table) = arg_resource(ctx, "loot_table") else { return .Err(fail_tr("command.failed", [])) }
+            .Ok(LootDrops { drops: run_loot_table(mut h, mut st, table, base, src.dimension), table: .None })
+        },
+        "fish" => {
+            let .Some(table) = arg_resource(ctx, "loot_table") else { return .Err(fail_tr("command.failed", [])) }
+            let p = arg_block_pos(h, ctx, src, "pos")
+            base.origin = .Some(center(p))
+            base.tool = .Some(loot_tool(h, mut st, ctx, src)? ?? component.Stack.empty())
+            .Ok(LootDrops { drops: run_loot_table(mut h, mut st, table, base, src.dimension), table: .None })
+        },
+        "mine" => {
+            let p = arg_loaded_pos(h, ctx, src, "pos")?
+            let state = h.block(src.dimension, p.x, p.y, p.z)
+            let block = vanilla.block.block_of(state) ?? 0
+            let name = vanilla.block.name(block) ?? "minecraft:air"
+            let .Some(id) = loot.block_loot_table(block) else {
+                let colon = name.find(":") ?? 0
+                return .Err(fail_tr("commands.drop.no_loot_table.block", [.Text(translatable("block.${name[0..colon]}.${name[colon + 1..]}", []))]))
+            }
+            base.origin = .Some(center(p))
+            base.block_state = .Some(state)
+            if h.block_entity(src.dimension, p.x, p.y, p.z) is .Some(be) {
+                let k: str = (be.get_str("id") ?? "").to_owned()
+                base.block_entity = .Some(loot.BlockEntityInfo { kind: k, data: be.clone() })
+            }
+            base.tool = .Some(loot_tool(h, mut st, ctx, src)? ?? component.Stack.empty())
+            .Ok(LootDrops { drops: run_loot_table(mut h, mut st, .Ref(id.clone()), base, src.dimension), table: .Some(id) })
+        },
+        _ => {
+            let target = arg_entity(h, mut st, ctx, src, "target")?
+            let kind_id = match h.entity(target) { .Some(i) => i.kind.clone(), .None => "" }
+            let colon = kind_id.find(":") ?? 0
+            let id = "${kind_id[0..colon]}:entities/${kind_id[colon + 1..]}"
+            if loot.data_tag("loot_table", id).is_none() {
+                return .Err(fail_tr("commands.drop.no_loot_table.entity", [.Text(display_of(h, st, target))]))
+            }
+            // LootCommand.dropKillLoot: magic damage, the source entity as killer.
+            base.this_entity = loot_entity(h, target)
+            base.damage_source = .Some(loot.DamageSourceInfo { kind: "minecraft:magic" })
+            if src.entity is .Some(k) {
+                let killer = loot_entity(h, k)
+                base.attacking_entity = killer.clone()
+                base.direct_attacking_entity = killer.clone()
+                if h.entity(k) is .Some(info) { if info.player { base.last_damage_player = killer } }
+            }
+            .Ok(LootDrops { drops: run_loot_table(mut h, mut st, .Ref(id.clone()), base, src.dimension), table: .Some(id) })
+        },
+    }
+}
+
+/// ItemStack.isSameItemSameComponents.
+priv fn same_item(a: component.Stack, b: component.Stack) -> bool { a.item == b.item && a.patch == b.patch }
+
+/// LootCommand.distributeToContainer.
+priv fn distribute<H: Host>(mut h: H, st: State, dimension: str, p: BlockPos, move stack: component.Stack) -> bool {
+    let changed = false
+    let size = h.container_size(dimension, p)
+    let rest = stack
+    for slot in 0..std.num.max(size, 0) {
+        if rest.is_empty() { break }
+        let current = h.container_item(dimension, p, slot)
+        if !h.container_can_place(dimension, p, slot, rest) { continue }
+        if current.is_empty() {
+            h.set_container_item(dimension, p, slot, rest.clone())
+            changed = true
+            break
+        }
+        let max = item.max_stack_size(st.schemas, current)
+        if current.count <= max && same_item(current, rest) {
+            let space = item.max_stack_size(st.schemas, rest) - current.count
+            let n = std.num.min(rest.count, space)
+            rest = rest.with_count(rest.count - n)
+            h.set_container_item(dimension, p, slot, current.with_count(current.count + n))
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn cmd_loot<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> Result<i32, Fail> {
+    st.ensure_schemas()
+    let target = ctx.word(1)
+    // The target arguments come before the source in the command, and vanilla reads the
+    // positions and entities of the target when it distributes.
+    let found = loot_source(mut h, mut st, ctx, src)?
+    let tracked: Vec<component.Stack> = []
+    match target {
+        "give" => {
+            let players = arg_players(h, mut st, ctx, src, "players")?
+            for d in found.drops {
+                for pl in players {
+                    if h.inventory_add(pl, d.clone()) { tracked.push(d.clone()) }
+                }
+            }
+        },
+        "insert" => {
+            let p = arg_loaded_pos(h, ctx, src, "targetPos")?
+            if h.container_size(src.dimension, p) < 0 {
+                return .Err(fail_tr("commands.item.target.not_a_container", [.Int(p.x.to_i64()), .Int(p.y.to_i64()), .Int(p.z.to_i64())]))
+            }
+            for d in found.drops {
+                if distribute(mut h, st, src.dimension, p, d.clone()) { tracked.push(d.clone()) }
+            }
+        },
+        "spawn" => {
+            let pos = arg_coords(ctx, "targetPos").position(h, src)
+            for d in found.drops {
+                h.spawn_item(src.dimension, pos, d.clone())
+                tracked.push(d.clone())
+            }
+        },
+        _ => {
+            let slot = arg_int(ctx, "slot")
+            let count = if ctx.arg("count").is_some() { arg_int(ctx, "count") } else { found.drops.len().to_i32() }
+            if ctx.word(2) == "block" {
+                let p = arg_loaded_pos(h, ctx, src, "targetPos")?
+                let size = h.container_size(src.dimension, p)
+                if size < 0 {
+                    return .Err(fail_tr("commands.item.target.not_a_container", [.Int(p.x.to_i64()), .Int(p.y.to_i64()), .Int(p.z.to_i64())]))
+                }
+                if slot < 0 || slot >= size { return .Err(fail_tr("commands.item.target.no_such_slot", [.Int(slot.to_i64())])) }
+                // BaseContainerBlockEntity.setItem past the size throws IndexOutOfBoundsException,
+                // which reaches Commands.performCommand. The loop only visits the slots that exist;
+                // a count past the end gives the same failure after them.
+                let room = size.to_i64() - slot.to_i64()
+                let n = std.num.max(count, 0).to_i64()
+                let overflow = n > room
+                if overflow { n = room }
+                for i in 0..n {
+                    let add = found.drops.get_cloned(i.to_u64()) ?? component.Stack.empty()
+                    let target = slot + i.to_i32()
+                    if !h.container_can_place(src.dimension, p, target, add) { continue }
+                    h.set_container_item(src.dimension, p, target, add.clone())
+                    tracked.push(add)
+                }
+                if overflow { return .Err(fail_tr("command.failed", [])) }
+            } else {
+                // Entity.getSlot is null for the slots that SlotRanges does not name, so only those
+                // inside [slot, slot + count) can take an item; the drop of slot s is drops[s - slot].
+                let last = slot.to_i64() + std.num.max(count, 0).to_i64()
+                let slots: Vec<i32> = []
+                for r in loot.slot_ranges() {
+                    for s in r.slots {
+                        if s.to_i64() >= slot.to_i64() && s.to_i64() < last && !slots.contains(s) { slots.push(s) }
+                    }
+                }
+                slots.sort()
+                for e in arg_entities(h, mut st, ctx, src, "entities")? {
+                    for s in slots {
+                        let add = found.drops.get_cloned((s.to_i64() - slot.to_i64()).to_u64()) ?? component.Stack.empty()
+                        if h.set_entity_slot(e, s, add.clone()) { tracked.push(add) }
+                    }
+                }
+            }
+        },
+    }
+    // CommandResponseTracker over the tracked stacks, without an error for none.
+    let n = tracked.len().to_i64()
+    let msg = if tracked.len() == 1 {
+        let d = tracked[0].clone()
+        let shown = stack_display(st.schemas, d)
+        match found.table {
+            .Some(id) => translatable("commands.drop.success.single_with_table", [.Int(d.count.to_i64()), .Text(shown), .Text(literal(id))]),
+            .None => translatable("commands.drop.success.single", [.Int(d.count.to_i64()), .Text(shown)]),
+        }
+    } else {
+        match found.table {
+            .Some(id) => translatable("commands.drop.success.multiple_with_table", [.Int(n), .Text(literal(id))]),
+            .None => translatable("commands.drop.success.multiple", [.Int(n)]),
+        }
+    }
+    src.success(mut h, msg, false)
+    .Ok(n.to_i32())
+}

@@ -5,6 +5,7 @@ import re
 from .records import read_json
 from .saved import BLOCK_QUERY, RELEASE_ARENA, RESTORE_REPLY, initial_stacks
 from .trees import VARIANTS, tree_case
+from . import vehicles
 
 HERE = Path(__file__).resolve().parent
 HARNESS = HERE.parent
@@ -15,13 +16,17 @@ CONTROL_REPLIES = {"freeze": "The game is frozen", "arena": RESTORE_REPLY, "adva
 BLOCK_TEST = re.compile(r"execute if block -?\d+ -?\d+ -?\d+ \S+")
 ENTITY_COUNT = re.compile(r"execute if entity @e\[type=(?:minecraft:)?[a-z0-9_]+\]")
 SADDLE_TEST = re.compile(r"execute if items entity @e\[tag=[a-zA-Z0-9_-]+,limit=1\] saddle minecraft:saddle")
+SADDLE_SLOT = re.compile(r"execute if slots entity @e\[tag=[a-zA-Z0-9_-]+,limit=1\] saddle")
 DATA_QUERY = re.compile(r"data get (?:entity|block|storage) \S+(?: \S+)*")
+FORCE_QUERY = re.compile(r"forceload query (-?[0-9]{1,8}) (-?[0-9]{1,8})")
 LIST_QUERY = re.compile(r"(?:list(?: uuids)?|(?:team|scoreboard players) list(?: \S+)?|scoreboard players get \S+ \S+)")
 DIMENSION_QUERY = re.compile(r"execute in [a-z0-9_./:-]+ (.+)")
 CONDITION = re.compile(r"(?:if|unless) (?:entity \S+|block(?: \S+){4}|blocks(?: \S+){9} (?:all|masked))")
 
 
 def authored(tier):
+    if tier in ("nightly", "exhaustive"):
+        yield "entities", vehicles.NAME, vehicles.case()
     for path in sorted((HARNESS / "scenarios/suite").glob("*/*.json")):
         case = read_json(path.read_text())
         if TIERS.index(case.pop("tier")) <= TIERS.index(tier):
@@ -52,7 +57,10 @@ def initial_inventories(steps):
 
 
 def observation_query(command):
-    if DATA_QUERY.fullmatch(command) or LIST_QUERY.fullmatch(command) or SADDLE_TEST.fullmatch(command):
+    if FORCE_QUERY.fullmatch(command):
+        return True
+    if (DATA_QUERY.fullmatch(command) or LIST_QUERY.fullmatch(command)
+            or SADDLE_TEST.fullmatch(command) or SADDLE_SLOT.fullmatch(command)):
         return True
     if dimension := DIMENSION_QUERY.fullmatch(command):
         clause = dimension[1]
@@ -148,7 +156,10 @@ def compile_case(area, name, case):
     if "change_from" in case and (not changes or type(change_from) is not int or not 0 <= change_from < ticks):
         raise ValueError("change_from needs at least two ticks for require_change")
     containers = case.get("saved_containers", [])
-    if not isinstance(containers, list) or any(
+    if (area, name) == ("entities", vehicles.NAME):
+        if case != vehicles.case():
+            raise ValueError("Incomplete chest vehicle plan")
+    elif not isinstance(containers, list) or any(
             not isinstance(field, str) or not isinstance(case["observe"].get(field), str)
             or not BLOCK_QUERY.fullmatch(case["observe"][field]) for field in containers):
         raise ValueError("saved_containers needs names of full block queries at fixed positions")

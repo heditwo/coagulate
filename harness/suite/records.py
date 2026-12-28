@@ -20,3 +20,13 @@ def finite_number(token):
 
 def read_json(text):
     return json.loads(text, object_pairs_hook=unique_fields, parse_float=finite_number, parse_constant=finite_number)
+
+
+def same_input(actual, planned):
+    if type(actual) is not type(planned):
+        return False
+    if isinstance(planned, list):
+        return len(actual) == len(planned) and all(same_input(a, b) for a, b in zip(actual, planned))
+    if isinstance(planned, dict):
+        return actual.keys() == planned.keys() and all(same_input(actual[k], v) for k, v in planned.items())
+    return actual == planned

@@ -1,10 +1,35 @@
 import unittest
 from unittest.mock import patch
 
-from . import command_map, parity_map
+from . import command_map, command_syntax, parity_map
 
 
 class CommandMap(unittest.TestCase):
+    def test_parser_evidence_requires_a_result_for_each_exact_command(self):
+        rows = [{"id": name, "entry": name, "details": {"command": name, "available": name == "list"}}
+                for name in ("list", "publish")]
+        (key, _, text), (disabled, _, _) = command_syntax.functions(rows)
+        self.assertEqual(text, f"list\n/stop_here_{key}\n")
+        marker = f"Unknown or invalid command '/stop_here_{key}' on line 2"
+        error = "Whilst parsing command on line 1: Unknown or incomplete command. See below for error at position 0: <--[HERE]"
+        success = f"Failed to load function check:{key}\n{marker}\n"
+        failure = f"Failed to load function check:{disabled}\n{error}\n"
+        self.assertEqual(command_syntax.check_log(failure + success, rows), 2)
+        for log in (success, failure, success + failure * 2, success + error + failure,
+                    success + failure.replace(error, "Whilst parsing command on line 1: Bad argument"),
+                    success.replace(marker, error) + failure, success.replace(marker, "") + failure,
+                    success + failure.replace(error, marker.replace(key, disabled))):
+            with self.assertRaises(ValueError):
+                command_syntax.check_log(log, rows)
+        rows[0]["details"]["command"] = "list uuids"
+        with self.assertRaises(ValueError):
+            command_syntax.check_log(success + failure, rows)
+
+    def test_parser_probe_must_be_one_command(self):
+        for command in ("", "#comment", "$macro", "/list", "list\nstop", "list\\", " list"):
+            with self.assertRaises(ValueError):
+                list(command_syntax.functions([{"id": "bad", "details": {"command": command}}]))
+
     def test_argument_metadata_and_permissions_must_match(self):
         node = {"type": "argument", "argument": {"type": "minecraft:integer", "min": 1},
                 "permissions": {"type": "minecraft:require",

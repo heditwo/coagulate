@@ -59,7 +59,7 @@ class DataMap(unittest.TestCase):
     def test_gametest_rotation_and_registry_inputs(self):
         registries = {"test_environment": ["default"], "test_instance": ["trial"], "test_function": ["ok"]}
         definition = {"type": "minecraft:function", "function": "minecraft:ok", "max_ticks": 1,
-                      "setup_ticks": 1, "environment": "minecraft:default"}
+                      "setup_ticks": 1, "environment": "minecraft:default", "structure": "minecraft:empty"}
         tables = {"test_instance": {"minecraft:trial": definition},
                   "test_environment": {"minecraft:default": {"type": "minecraft:all_of", "definitions": []}}}
         variants = parity_map.GROUPS["gametests"]
@@ -72,6 +72,13 @@ class DataMap(unittest.TestCase):
             for key in registries:
                 with self.assertRaises(ValueError):
                     list(parity_map.gametest_probes(registries | {key: []}, variants))
+            for functions in (["ok", "ok"], ["ok", "uncovered"]):
+                with self.assertRaises(ValueError):
+                    list(parity_map.gametest_probes(registries | {"test_function": functions}, variants))
+            for field, value in (("structure", None), ("structure", "minecraft:other"),
+                                 ("dimension", "minecraft:the_end"), ("rotation", "180"), ("required", 0)):
+                with patch.dict(definition, {field: value}), self.assertRaises(ValueError):
+                    list(parity_map.gametest_probes(registries, variants))
             for limit in (False, 0, -1, 10000):
                 definition["max_ticks"] = limit
                 with self.assertRaises(ValueError):

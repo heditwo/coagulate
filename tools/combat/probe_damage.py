@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Read vanilla health after known hits. Starts one private server, then stops it."""
+
+import os
+import re
+import socket
+import struct
+import subprocess
+import time
+from pathlib import Path
+
+LAB = Path.home() / ".cache/coagulate/scratch/combat/lab"
+JAR = Path.home() / ".cache/coagulate/jars/26.4.1/server.jar"
+PORT = 25570
+RCON_PORT = 25585
+PASSWORD = "combat"
+
+
+def read_exact(sock, count):
+    data = bytearray()
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise ConnectionError("rcon closed")
+        data.extend(chunk)
+    return bytes(data)
+
+
+class Rcon:
+    def __init__(self, host, port):
+        self.sock = socket.create_connection((host, port), timeout=10)
+        self.next_id = 1
+
+    def close(self):
+        self.sock.close()
+
+    def send(self, kind, payload):
+        request_id = self.next_id
+        self.next_id += 1
+        body = struct.pack("<ii", request_id, kind) + payload.encode() + b"\x00\x00"
+        self.sock.sendall(struct.pack("<i", len(body)) + body)
+        return request_id
+
+    def receive(self):
+        (length,) = struct.unpack("<i", read_exact(self.sock, 4))
+        body = read_exact(self.sock, length)
+        request_id, kind = struct.unpack("<ii", body[:8])
+        return request_id, kind, body[8:-2].decode()
+
+    def login(self, password):
+        self.send(3, password)
+        request_id, _, _ = self.receive()
+        if request_id == -1:
+            raise PermissionError("rcon refused")
+
+    def command(self, text):
+        self.send(2, text)
+        _, _, payload = self.receive()
+        return payload
+
+
+def java_bin():
+    found = subprocess.check_output(["mise", "which", "java"], text=True).strip()
+    return found
+
+
+def start_server():
+    if LAB.exists():
+        subprocess.run(["rm", "-rf", str(LAB)], check=True)
+    LAB.mkdir(parents=True)
+    (LAB / "eula.txt").write_text("eula=true\n")
+    (LAB / "server.properties").write_text(
+        "\n".join([
+            "online-mode=false",
+            "enforce-secure-profile=false",
+            "enable-rcon=true",
+            f"rcon.password={PASSWORD}",
+            f"rcon.port={RCON_PORT}",
+            f"server-port={PORT}",
+            "server-ip=127.0.0.1",
+            "white-list=false",
+            "spawn-protection=0",
+            "gamemode=creative",
+            "difficulty=normal",
+            "view-distance=2",
+            "simulation-distance=2",
+            "generate-structures=false",
+            "spawn-monsters=false",
+            "motd=combat-probe",
+            "",
+        ])
+    )
+    log = open(LAB / "server.log", "w")
+    proc = subprocess.Popen(
+        [java_bin(), "-Xmx1G", "-Xms256M", "-jar", str(JAR), "nogui"],
+        cwd=LAB,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+    )
+    (LAB / "server.pid").write_text(str(proc.pid))
+    deadline = time.time() + 180
+    while time.time() < deadline:
+        text = (LAB / "server.log").read_text(errors="replace")
+        if "Done (" in text:
+            return proc
+        if proc.poll() is not None:
+            raise RuntimeError("server exited before ready\n" + text[-2000:])
+        time.sleep(2)
+    raise TimeoutError((LAB / "server.log").read_text(errors="replace")[-2000:])
+
+
+def health_of(reply):
+    match = re.search(r"(-?\d+(?:\.\d+)?)f", reply)
+    if not match:
+        raise ValueError(reply)
+    return float(match.group(1))
+
+
+def run_one(rcon, lines, text):
+    reply = rcon.command(text)
+    lines.append(f"$ {text}\n{reply}")
+    print(f"$ {text}\n{reply}", flush=True)
+    return reply
+
+
+def run_cases(rcon):
+    lines = []
+
+    def cmd(text):
+        return run_one(rcon, lines, text)
+
+    cmd("forceload add 0 0")
+    for _ in range(30):
+        if "is force loaded" in cmd("forceload query 0 0"):
+            break
+        time.sleep(1)
+    time.sleep(3)
+    cmd("summon minecraft:armor_stand 0 100 0 {NoGravity:1b,Tags:[\"probe\"]}")
+    for _ in range(30):
+        if "No entity" not in cmd("data get entity @e[tag=probe,limit=1] Pos"):
+            break
+        time.sleep(1)
+    cmd("time set night")
+    cmd("kill @e[type=!player,tag=!probe]")
+    cmd("summon minecraft:husk 0 100 0 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b}")
+    cmd("attribute @e[type=minecraft:husk,limit=1] minecraft:armor base set 20")
+    cmd("attribute @e[type=minecraft:husk,limit=1] minecraft:armor_toughness base set 8")
+    before = health_of(cmd("data get entity @e[type=minecraft:husk,limit=1] Health"))
+    cmd("damage @e[type=minecraft:husk,limit=1] 10 minecraft:player_attack")
+    after = health_of(cmd("data get entity @e[type=minecraft:husk,limit=1] Health"))
+    lines.append(f"CASE diamond-like 10: {before} -> {after} loss={before - after}")
+
+    cmd("kill @e[type=minecraft:husk]")
+    cmd("summon minecraft:husk 0 100 0 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b}")
+    before = health_of(cmd("data get entity @e[type=minecraft:husk,limit=1] Health"))
+    cmd("damage @e[type=minecraft:husk,limit=1] 10 minecraft:player_attack")
+    after = health_of(cmd("data get entity @e[type=minecraft:husk,limit=1] Health"))
+    lines.append(f"CASE bare 10: {before} -> {after} loss={before - after}")
+
+    time.sleep(2)
+    cmd("effect give @e[type=minecraft:husk,limit=1] minecraft:resistance 30 1")
+    cmd("data get entity @e[type=minecraft:husk,limit=1] active_effects")
+    before = health_of(cmd("data get entity @e[type=minecraft:husk,limit=1] Health"))
+    cmd("damage @e[type=minecraft:husk,limit=1] 10 minecraft:generic")
+    after = health_of(cmd("data get entity @e[type=minecraft:husk,limit=1] Health"))
+    lines.append(f"CASE resistance-ii 10: {before} -> {after} loss={before - after}")
+
+    cmd("effect clear @e[type=minecraft:husk]")
+    time.sleep(2)
+    cmd("effect give @e[type=minecraft:husk,limit=1] minecraft:absorption 30 0")
+    cmd("effect give @e[type=minecraft:husk,limit=1] minecraft:haste 30 200 true")
+    cmd("data get entity @e[type=minecraft:husk,limit=1] active_effects")
+    before = health_of(cmd("data get entity @e[type=minecraft:husk,limit=1] Health"))
+    absorption = cmd("data get entity @e[type=minecraft:husk,limit=1] AbsorptionAmount")
+    cmd("damage @e[type=minecraft:husk,limit=1] 6 minecraft:generic")
+    after = health_of(cmd("data get entity @e[type=minecraft:husk,limit=1] Health"))
+    lines.append(f"CASE absorption-6: health {before} -> {after} absorption_before={absorption!r}")
+
+    cmd("difficulty easy")
+    cmd("kill @e[type=minecraft:husk]")
+    cmd("summon minecraft:husk 0 100 0 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b}")
+    before = health_of(cmd("data get entity @e[type=minecraft:husk,limit=1] Health"))
+    cmd("damage @e[type=minecraft:husk,limit=1] 4 minecraft:mob_attack")
+    after = health_of(cmd("data get entity @e[type=minecraft:husk,limit=1] Health"))
+    lines.append(f"CASE easy-mob 4: {before} -> {after} loss={before - after}")
+
+    cmd("difficulty normal")
+    cmd("summon minecraft:zombie 4 100 4 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b}")
+    deaths = [
+        ("generic", "minecraft:generic", ""),
+        ("fall", "minecraft:fall", ""),
+        ("mob", "minecraft:mob_attack", " by @e[type=minecraft:zombie,limit=1]"),
+        ("bed", "minecraft:bad_respawn_point", ""),
+        ("fire", "minecraft:on_fire", ""),
+        ("magic", "minecraft:magic", ""),
+        ("starve", "minecraft:starve", ""),
+    ]
+    for label, kind, by in deaths:
+        cmd("kill @e[type=minecraft:husk]")
+        cmd(f"summon minecraft:husk 0 100 0 {{NoAI:1b,NoGravity:1b,CustomName:\"Bob{label}\"}}")
+        cmd(f"damage @e[type=minecraft:husk,limit=1] 1000 {kind}{by}")
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    proc = start_server()
+    out = LAB / "readings.txt"
+    try:
+        rcon = Rcon("127.0.0.1", RCON_PORT)
+        rcon.login(PASSWORD)
+        text = run_cases(rcon)
+        try:
+            rcon.command("stop")
+        except OSError:
+            pass
+        rcon.close()
+        out.write_text(text)
+        print(text)
+        log = (LAB / "logs" / "latest.log").read_text(errors="replace")
+        for line in log.splitlines():
+            if "Named entity" in line:
+                print("DEATH", line.split("died: ", 1)[-1])
+    finally:
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    main()

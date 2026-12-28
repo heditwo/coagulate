@@ -209,8 +209,8 @@ class ComparatorControls(unittest.TestCase):
 
     def test_living_fields_require_typed_values(self):
         index = self.indices[0, "pulse"]
-        for path, valid, invalid in (("Health", "10.0f", ("10.0d", "NaNf", "1e900f", "10")),
-                                     ("HurtTime", "0s", ("0", "0b", "-1s", "32768s"))):
+        for path, valid, invalid in (("Health", "10.0f", ("10.0d", "NaNf", "1e900f", "10", "１0.0f")),
+                                     ("HurtTime", "0s", ("0", "0b", "-1s", "32768s", "1０s"))):
             query = f"data get entity @e[tag=target,limit=1] {path}"
             self.scenario["steps"][index] = {"rcon": query, "note": [0, "pulse"]}
             for value in (valid, *invalid):
@@ -313,6 +313,24 @@ class ComparatorControls(unittest.TestCase):
         self.candidate[self.indices[2, "clock"]]["output"] = "The game time is 41 tick(s)"
         self.assertEqual(self.compare()["observations_compared"], 3)
 
+    def test_saddle_slot_exists_before_and_after_equipping(self):
+        query = "execute if slots entity @e[tag=target,limit=1] saddle"
+        self.scenario = self.client_case("gameplay", "saddle", {
+            "prelude": [], "ticks": 3,
+            "observe": {"pulse": query, "neighbor": {"client_block": ["Probe", 5, 65, 5]}}
+        })
+        for rows in (self.reference, self.candidate):
+            for tick in range(4):
+                rows[self.indices[tick, "pulse"]].update(kind="rcon", input=query, output="Test passed. Count: 1")
+        self.assertEqual(self.compare()["observations_compared"], 8)
+        for tick in (0, 1, 3):
+            for reply in ("Test failed", "Test passed", "Test passed. Count: 2"):
+                for rows in (self.reference, self.candidate):
+                    rows[self.indices[tick, "pulse"]]["output"] = reply
+                self.assertEqual(self.compare()["observations_compared"], 7)
+            for rows in (self.reference, self.candidate):
+                rows[self.indices[tick, "pulse"]]["output"] = "Test passed. Count: 1"
+
     def test_saddle_needs_empty_and_occupied_slot(self):
         query = "execute if items entity @e[tag=target,limit=1] saddle minecraft:saddle"
         self.scenario = self.client_case("gameplay", "saddle", {
@@ -371,7 +389,8 @@ class ComparatorControls(unittest.TestCase):
         for rows in (self.reference, self.candidate):
             for tick in range(4):
                 rows[self.indices[tick, "pulse"]].update(kind="rcon", input=query, output="No entity was found")
-        for bad in ("", "No entity was found", valid.replace("probe1", "probe2"), valid.replace("1d", "1f"),
+        for bad in ("", "No entity was found", valid.removeprefix("Item"),
+                    valid.replace("probe1", "probe2"), valid.replace("1d", "1f"),
                     valid.replace("3d", "1e999d"), valid.replace("0d,0d,0d", "0d,0d"),
                     valid.replace("0f,0f", "0f"), valid.replace("0f,0f", "1e80f,0f"),
                     valid.replace("I;", ""), valid.replace("1,2,3,1", "1,2,3"),

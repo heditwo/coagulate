@@ -433,6 +433,16 @@ class RuleTest(unittest.TestCase):
         self.same(trace_diffs(reg + [tags(["minecraft:a", "minecraft:b"], ids)], reg + [tags(["minecraft:b", "minecraft:a"], shuffled)]))
         self.differ(trace_diffs(reg + [tags(["minecraft:a", "minecraft:b"], ids)], reg + [tags(["minecraft:a", "minecraft:b"], changed)]))
 
+    def test_play_tag_reload(self):
+        def reload_tags(ids):
+            return dict(tags(["minecraft:a"], {"minecraft:a": ids}), state="play")
+
+        self.same(trace_diffs([reload_tags([1, 2])], [reload_tags([2, 1])]))
+        self.differ(trace_diffs([reload_tags([1, 2])], [reload_tags([1, 3])]))
+        malformed = frame("play", "s2c", "update_tags", b"\x01")
+        result = canon.canonicalize(number([malformed]), PLAYERS)
+        self.assertIn("play/update_tags: decode error", result.problems[0])
+
     def test_unordered_recipes(self):
         sets = {"minecraft:furnace_input": [9, 4], "minecraft:smoker_input": [2]}
         base = session()
@@ -1917,6 +1927,305 @@ class ProofVerdictTest(unittest.TestCase):
         self.assertEqual(prove_rules.held_evidence([before], []), [before])
 
 
+class ParityMapTest(unittest.TestCase):
+    """The parity map runner (board #983/#987): manifest checks, batches and the per-probe report."""
+
+    def manifest(self, lines: list) -> str:
+        path = os.path.join(self.root, "manifest.jsonl")
+        with open(path, "w") as handle:
+            handle.write("".join(json.dumps(line) + "\n" for line in lines))
+        return path
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.root = self.folder.name
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def probe(self, probe_id="block/1/placement", **over):
+        base = {"id": probe_id, "registry": "block", "entry": "minecraft:stone", "class": "Block",
+                "variant": "placement", "pos": [0, -60, 0],
+                "details": {"seed": 123456789, "ticks": [0, 1], "client": False, "state": "minecraft:stone", "state_id": 1}}
+        base.update(over)
+        return base
+
+    def test_manifest_checks(self):
+        from harness.diff import parity_map
+        common = {"seed": 123456789, "ticks": [0, 1, 4, 20], "client": False}
+        furnace = self.probe("block_entity_type/furnace/save_reload", registry="block_entity_type",
+                             entry="minecraft:furnace", variant="save_reload", pos=[8, 65, 8],
+                             details=dict(common, block="minecraft:furnace", nbt=None, restart=True),
+                             **{"class": "FurnaceBlockEntity"})
+        item = self.probe("item/air/air", registry="item", entry="minecraft:air", variant="air",
+                          pos=[8, 65, 8], **{"class": "AirItem"},
+                          details=dict(common, player="Probe", feet=[8.5, 65, 10.5], slot=0,
+                                       hand=None, action={"use_item": "Probe"}, target=None))
+        valid = [self.probe(), furnace, item]
+        self.assertEqual(parity_map.load_manifest(self.manifest(valid)), valid)
+        for bad in (self.probe(registry="unknown_registry"), dict(self.probe(), pos=[0, 1]),
+                    {k: v for k, v in self.probe().items() if k != "details"}):
+            with self.assertRaises(parity_map.ManifestError):
+                parity_map.load_manifest(self.manifest([bad]))
+        with open(os.path.join(self.root, "cut.jsonl"), "w") as handle:
+            handle.write('{"id": "x"')
+        with self.assertRaises(parity_map.ManifestError):
+            parity_map.load_manifest(os.path.join(self.root, "cut.jsonl"))
+        with self.assertRaises(parity_map.ManifestError):
+            parity_map.load_manifest(self.manifest([self.probe(), self.probe()]))
+
+    def test_batches_group_by_variant_and_size(self):
+        from harness.diff import parity_map
+        probes = [self.probe(), self.probe(probe_id="block/2/placement", pos=[1, -60, 1]),
+                  self.probe(probe_id="block/1/water", variant="water"), self.probe(probe_id="block/3/placement", pos=[20, -60, 0])]
+        groups = parity_map.batches(probes, per_batch=2)
+        self.assertEqual(sorted(len(g) for g in groups), [1, 1, 2])
+        self.assertEqual({g[0]["variant"] for g in groups}, {"placement", "water"})
+
+    def test_placement_only_accepts_the_planned_read(self):
+        from harness.diff import parity_lab, plan
+        probe = self.probe()
+        probe["details"]["ticks"] = [0]
+        scenario, owners = parity_lab.placement([probe])
+        steps = plan.expected(scenario)
+        result = {"steps": steps}
+        steps[min(owners) - 2]["output"] = "The game is frozen"
+        for index in (min(owners) - 1, max(owners) + 1):
+            self.assertEqual(steps[index]["input"], "time query gametime")
+            steps[index]["output"] = "The game time is 51 tick(s)"
+        steps[min(owners)]["output"] = "Test passed"
+        self.assertEqual(parity_lab.observations(scenario, owners, result), {})
+        steps[max(owners)]["output"] = "Test passed"
+        self.assertEqual(parity_lab.observations(scenario, owners, result),
+                         {(probe["id"], "live", 0): "Test passed"})
+        for bad in (None, "The game time is 52 tick(s)", "invalid"):
+            with mock.patch.dict(steps[max(owners) + 1], output=bad), self.assertRaises(ValueError):
+                parity_lab.observations(scenario, owners, result)
+        steps[max(owners)]["input"] = "execute if block 0 -60 0 minecraft:air"
+        with self.assertRaises(ValueError):
+            parity_lab.observations(scenario, owners, result)
+        with self.assertRaises(ValueError):
+            parity_lab.placement([probe, probe])
+
+    def test_debug_reads_generated_cells_without_placement(self):
+        from harness.diff import parity_lab, plan
+        probe = self.probe("block/3/debug", variant="debug", pos=[3, 70, 1])
+        probe["details"].update(state_id=3, ticks=[0])
+        report = {"names": {i: "minecraft:stone" for i in range(5)}}
+        with mock.patch("harness.joinkit.decoders.blocks_report", return_value=report):
+            scenario, owners, observe = parity_lab.prepare([probe])
+            for wrong in ([1, 70, 3], [3, 69, 1], [3, 70, 3]):
+                with self.assertRaisesRegex(ValueError, "wrong debug cell"):
+                    parity_lab.prepare([dict(probe, pos=wrong)])
+        self.assertEqual(scenario["profile"], "debug-online")
+        commands = [step.get("rcon", "") for step in scenario["steps"]]
+        self.assertFalse(any(c.startswith("setblock") for c in commands))
+        index, = owners
+        steps = plan.expected(scenario)
+        self.assertEqual(steps[index]["input"], "execute if block 3 70 1 minecraft:stone")
+        steps[index - 2]["output"] = "The game is frozen"
+        for clock in (index - 1, index + 1):
+            steps[clock]["output"] = "The game time is 51 tick(s)"
+        steps[index]["output"] = "Test failed"
+        self.assertEqual(observe(scenario, owners, {"steps": steps}), {})
+        steps[index]["output"] = "Test passed"
+        self.assertEqual(observe(scenario, owners, {"steps": steps}),
+                         {(probe["id"], "live", 0): "Test passed"})
+
+    def test_batch_requires_both_lanes_and_every_read(self):
+        from harness.diff import parity_map
+        probe = self.probe()
+        first, second = parity_map.planned_reads(probe)
+        reads = {first: 0, second: 1}
+        for lanes in ({"java-ref": reads}, {"coagulate": reads},
+                      {"java-ref": reads, "coagulate": {first: 0}},
+                      {"java-ref": {first: None, second: 1}, "coagulate": {first: None, second: 1}}):
+            with self.subTest(lanes=lanes):
+                report = parity_map.batch_report([probe], lanes, [])
+                self.assertEqual(report["parity"][0]["status"], "missing")
+                self.assertTrue(report["missing_reads"])
+
+    def test_result_preserves_the_executed_plan(self):
+        from pathlib import Path
+        from harness.diff import parity_map
+        from harness.suite.parity_report import summarize
+
+        probe = self.probe()
+        probe["details"]["ticks"] = [0]
+        reads = {(probe["id"], "live", 0): "Test passed"}
+        lanes = {"java-ref": reads, "coagulate": reads.copy()}
+        rows = parity_map.batch_report([probe], lanes, [])["parity"]
+        original = json.loads(json.dumps(probe))
+        probe["pos"][0] += 1
+        probe["details"]["ticks"].append(1)
+        probe["details"]["seed"] += 1
+        probe["details"]["restart"] = True
+        path = Path(self.root) / "parity.json"
+        path.write_text(json.dumps(rows))
+        self.assertEqual(json.loads(path.read_text()), [dict(original, status="pass", diffs=0)])
+        self.assertEqual(summarize([original], [path])["total"]["passed"], 1)
+
+    def test_placement_report_round_trip(self):
+        from pathlib import Path
+        from harness.diff import parity_lab, parity_map
+        from harness.suite.parity_report import outcomes
+
+        probe = self.probe()
+        probe["details"]["ticks"] = [0]
+        path = self.manifest([probe, self.probe("block/1/water", variant="water")])
+        out = Path(self.root) / "run"
+        out.mkdir()
+        reads = {(probe["id"], "live", 0): "Test passed"}
+        lanes = {"java-ref": reads, "coagulate": reads.copy()}
+        with mock.patch.object(sys, "argv", ["parity_map", str(path), "--out", str(out)]), \
+                mock.patch.object(parity_lab, "run", return_value=(lanes, [{"kind": "world"}], "sha256:" + "a"*64)) as run, \
+                self.assertRaises(SystemExit) as exit_status:
+            parity_map.main()
+        self.assertEqual(exit_status.exception.code, 1)
+        run.assert_called_once_with([probe], out)
+        rows = outcomes([out / "parity.json"])
+        self.assertEqual(list(rows), [probe["id"]])
+        self.assertEqual(rows[probe["id"]]["status"], "fail")
+        self.assertEqual(json.loads((out / "batch.json").read_text())["unassigned"], [0])
+        self.assertEqual(json.loads((out / "batch.json").read_text())["candidate_image_id"], "sha256:" + "a"*64)
+
+    def test_placement_requires_the_saved_target_on_each_lane(self):
+        from pathlib import Path
+        from harness.diff import parity_lab, parity_map
+        probe = self.probe(pos=[18, -60, 3])
+        probe["details"]["ticks"] = [0]
+        indices = [0] * 4096
+        indices[4 * 256 + 3 * 16 + 2] = 1
+        good = section(-4, ["minecraft:air", "minecraft:stone"], indices)
+        wrong = section(-4, ["minecraft:air"], None)
+        reads = {(probe["id"], "live", 0): "Test passed"}
+        lanes = {"java-ref": reads, "coagulate": reads.copy()}
+        for sections, expected in (([good], "pass"), ([wrong], "fail"), ([], "missing"),
+                                   ([good, good], "missing")):
+            diffs = []
+            for server in lanes:
+                folder = Path(self.root) / server
+                write_world(folder / "world", {(1, 0): chunk_nbt(1, 0, sections)}, {})
+                parity_lab.verify_save(folder, [probe], server, diffs)
+            report = parity_map.batch_report([probe], lanes, diffs)
+            self.assertEqual(report["parity"][0]["status"], expected)
+            self.assertEqual(len(diffs), 0 if expected == "pass" else 2)
+            self.assertEqual(report["missing_reads"], [(probe["id"], "save", 0)] if expected == "missing" else [])
+
+    def test_saved_target_resolves_defaults_without_changing_comparison(self):
+        from harness.diff import parity_lab
+        default = section(4, ["minecraft:oak_log"], None)
+        explicit = section(4, [{"id": "minecraft:oak_log", "properties": {"axis": "y"}}], None)
+        chunks = {(0, 0): chunk_nbt(0, 0, [default])}
+        with mock.patch.object(worlddiff, "DEFAULTS", {"minecraft:oak_log": {"axis": "y"}}):
+            self.assertEqual(parity_lab.saved_state(chunks, [8, 65, 8]), "minecraft:oak_log[axis=y]")
+            self.assertNotEqual(worlddiff.canonical_chunk(chunks[(0, 0)]),
+                                worlddiff.canonical_chunk(chunk_nbt(0, 0, [explicit])))
+            self.assertIsNone(parity_lab.saved_state(chunks, [16, 65, 8]))
+
+    def test_placement_image_uses_running_container(self):
+        from harness.diff import parity_lab
+        container = "b" * 64
+        image = "sha256:" + "a" * 64
+        with mock.patch.object(parity_lab.orchestrate, "compose") as compose, \
+                mock.patch.object(parity_lab.subprocess, "check_output", return_value=image + "\n") as inspect:
+            compose.return_value.stdout = (container + "\n").encode()
+            self.assertEqual(parity_lab.candidate_image_id({}), image)
+            inspect.assert_called_once_with(["docker", "container", "inspect", "--format", "{{.Image}}", container],
+                                            text=True, env={})
+            inspect.return_value = "coagulate:local"
+            with self.assertRaises(ValueError):
+                parity_lab.candidate_image_id({})
+            compose.return_value.stdout = b""
+            with self.assertRaises(ValueError):
+                parity_lab.candidate_image_id({})
+
+    def test_failed_start_preserves_the_other_lane(self):
+        from pathlib import Path
+        from harness.diff import parity_lab, parity_map
+        from harness.joinkit import decoders
+
+        probe = self.probe("block/1/debug", variant="debug", pos=[1, 70, 3])
+        probe["details"]["ticks"] = [0]
+        lab = parity_lab.orchestrate
+        out = Path(self.root) / "debug-run"
+
+        def capture(args, path, env):
+            (out / "report.json").write_text(json.dumps({"scenarios": [{"unknown": []}]}))
+            for server in lab.SERVERS:
+                folder = out / "debug" / server
+                folder.mkdir(parents=True)
+                (folder / "result.json").write_text(json.dumps({"scenario": "debug", "server": server}))
+            return 0
+
+        def observe(scenario, owners, result):
+            if result["server"] == "coagulate":
+                raise ValueError("failed to start")
+            return {(probe["id"], "live", 0): "Test passed"}
+
+        with mock.patch.object(decoders, "blocks_report", return_value={"names": {0: "minecraft:air", 1: "minecraft:stone"}}), \
+                mock.patch.object(lab, "lock_project", return_value=io.StringIO()), \
+                mock.patch.object(lab, "compose"), mock.patch.object(lab, "run_locked", side_effect=capture), \
+                mock.patch.object(parity_lab, "observations", side_effect=observe), \
+                mock.patch.object(parity_lab, "verify_save") as save, \
+                mock.patch.object(parity_lab, "candidate_image_id", side_effect=ValueError("no container")):
+            lanes, diffs, image = parity_lab.run([probe], out)
+        self.assertIsNone(image)
+        self.assertEqual(set(lanes), {"java-ref"})
+        self.assertEqual(save.call_args.args[2], "java-ref")
+        self.assertEqual([d["error"] for d in diffs], ["failed to start", "no container"])
+        self.assertEqual(parity_map.batch_report([probe], lanes, diffs)["parity"][0]["status"], "missing")
+
+    def test_placement_lab_failure_cleans_up_project(self):
+        from pathlib import Path
+        from harness.diff import parity_lab, parity_map
+        from harness.joinkit import decoders
+
+        probe = self.probe()
+        probe["details"]["ticks"] = [0]
+        lab = parity_lab.orchestrate
+        with mock.patch.object(decoders, "blocks_report", return_value={"names": {1: "minecraft:stone"}}), \
+                mock.patch.object(lab, "lock_project", return_value=io.StringIO()), \
+                mock.patch.object(lab, "compose") as compose, \
+                mock.patch.object(lab, "run_locked", side_effect=RuntimeError("server failed")) as run:
+            lanes, diffs, image = parity_lab.run([probe], Path(self.root) / "lab")
+        self.assertIsNone(image)
+        self.assertFalse(run.call_args.args[0].self)
+        self.assertEqual(compose.call_args.args, ("--profile", "diff", "down", "-v"))
+        self.assertEqual(compose.call_args.kwargs["env"]["COMPOSE_PROJECT_NAME"], "coagulate-parity")
+        self.assertEqual(parity_map.batch_report([probe], lanes, diffs)["parity"][0]["status"], "missing")
+
+    def test_batch_attributes_same_block_states_by_id_and_tick(self):
+        from harness.diff import parity_map
+        a = self.probe()
+        b = self.probe("block/2/placement", pos=[1, -60, 0])
+        for state, probe in enumerate((a, b), 1):
+            probe["entry"] = "minecraft:oak_log"
+            probe["details"].update(state_id=state, state=f"minecraft:oak_log[axis={'xy'[state - 1]}]")
+        reads = {key: p["details"]["state"] for p in (a, b) for key in parity_map.planned_reads(p)}
+        lanes = {"java-ref": reads, "coagulate": reads.copy()}
+
+        def statuses(diffs):
+            report = parity_map.batch_report([a, b], lanes, diffs)
+            return [row["status"] for row in report["parity"]]
+
+        self.assertEqual(statuses([]), ["pass", "pass"])
+        self.assertEqual(statuses([{"kind": "run", "key": "java-ref/missing"}]), ["missing", "missing"])
+        self.assertEqual(statuses([parity_map_diff(a["pos"])]), ["fail", "pass"])
+        unknown = {"kind": "trace", "detail": "minecraft:oak_log placement"}
+        self.assertEqual(statuses([unknown]), ["fail", "fail"])
+        report = parity_map.batch_report([a, b], lanes, [unknown])
+        self.assertEqual(report["unassigned"], [0])
+        self.assertEqual([row["diffs"] for row in report["parity"]], [1, 1])
+        lanes["coagulate"][(b["id"], "live", 1)] = a["details"]["state"]
+        self.assertEqual(statuses([]), ["pass", "fail"])
+        self.assertEqual(parity_map.batch_report([a, b], lanes, [])["differences"][0]["tick"], 1)
+
+def parity_map_diff(place: list) -> dict:
+    from harness.diff.records import cell
+    return {"scenario": "s", "kind": "world", "key": "chunk", "field": "blocks", "cells": [cell(place, "a", "b")]}
+
+
 class ProofWorkersTest(unittest.TestCase):
     def test_workers_get_the_rule_state(self):
         """diffs_for gives the same result with worker processes as in one process, and each job compares
@@ -1973,6 +2282,19 @@ class RunnerBarrierTest(unittest.TestCase):
         fake.bots, fake.records = {}, []
         return fake
 
+    def test_view_distance_reaches_the_joining_client(self):
+        from harness.diff import runner
+        fake = self.runner(lambda _: "The game time is 1 tick(s)")
+        fake.args.via, fake.args.port = "proxy", 25565
+        scenario = {"name": "edge", "prelude": [], "steps": [{"join": "Alice", "settle": 0}]}
+        with mock.patch.object(runner, "register_player"), mock.patch.object(runner, "Bot") as bot:
+            for options, distance in (({}, 4), ({"view_distance": 10}, 10)):
+                fake.run(scenario | options)
+                self.assertEqual(bot.call_args.kwargs["view_distance"], distance)
+            for bad in (True, 1, 33, "10"):
+                with self.assertRaises(ValueError):
+                    fake.run(scenario | {"view_distance": bad})
+
     def test_step_ends_after_rcon_and_pong(self):
         from harness.diff import runner
         sent = []
@@ -1991,6 +2313,16 @@ class RunnerBarrierTest(unittest.TestCase):
         fake.do = do
         with mock.patch.object(runner.time, "sleep", lambda seconds: None):
             return fake.run({"name": "s", "prelude": [], "steps": [{"join": "Alice"}, {"rcon": "list"}]})
+
+    def test_step_timing_separates_command_settle_query_and_marker(self):
+        from harness.diff import runner
+        fake = self.runner(lambda _: "The game time is 7 tick(s)")
+        fake.bots = {"Alice": self.FakeBot()}
+        with mock.patch.object(runner.time, "sleep"), \
+                mock.patch.object(runner.time, "monotonic_ns", side_effect=[1, 4, 14, 15, 20, 21, 28]):
+            result = fake.run({"name": "timing", "prelude": [], "steps": [{"rcon": "list"}]})
+        self.assertEqual(result["steps"][0]["timing_ns"],
+                         {"action": 3, "settle": 10, "gametime": 5, "sync": {"Alice": 7}})
 
     def test_barrier_timeout_fails_the_lane(self):
         def timeout(text):

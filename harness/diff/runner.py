@@ -216,8 +216,12 @@ class Runner:
         self.rcon = Rcon(args.server, args.rcon_port, password)
         self.bots: dict[str, Bot] = {}
         self.records: list[dict] = []
+        self.view_distance = 4
 
     def run(self, scenario: dict) -> dict:
+        self.view_distance = scenario.get("view_distance", 4)
+        if type(self.view_distance) is not int or not 2 <= self.view_distance <= 32:
+            raise ValueError("view_distance must be an integer from 2 to 32")
         started = time.time()
         steps = plan.steps(scenario)
         error = None
@@ -225,22 +229,27 @@ class Runner:
             record = {"step": index, "phase": step.get("phase", "steps"), "start": time.time()}
             kind = next(k for k in step if k not in ("expect", "settle", "note", "phase"))
             record["kind"], record["input"] = kind, step[kind]
+            action_start = time.monotonic_ns()
             try:
                 record["output"] = self.do(kind, step[kind])
             except Exception as failure:  # one failing step must not hide the others
                 record["output"] = None
                 record["error"] = f"{type(failure).__name__}: {failure}"
+            action_end = time.monotonic_ns()
             if "expect" in step:
                 record["expect"] = step["expect"]
             settle = step.get("settle", JOIN_SETTLE if kind == "join" else DEFAULT_SETTLE if self.bots else 0.0)
             if settle:
                 time.sleep(settle)
+            record["timing_ns"] = {"action": action_end - action_start, "settle": time.monotonic_ns() - action_end}
             if self.bots:
+                self.barrier_timing = {}
                 try:
                     record["end_game_time"] = self.barrier(index)
                 except Exception as failure:  # a step without a known end makes the lane unusable
                     record["error"] = f"barrier: {type(failure).__name__}: {failure}"
                     error = record["error"]
+                record["timing_ns"].update(self.barrier_timing)
             record["end"] = time.time()
             self.records.append(record)
             if "error" in record and (kind in ("join",) or error):
@@ -261,12 +270,16 @@ class Runner:
         'harness-barrier-<value>' chat message that the main thread sends to the player). Returns the game
         time reply, which tells in which tick the step ended. Any failure raises: the step boundary is then
         unknown."""
+        start = time.monotonic_ns()
         reply = self.rcon.command("time query gametime")
+        self.barrier_timing = {"gametime": time.monotonic_ns() - start, "sync": {}}
         if not BARRIER_GAME_TIME.fullmatch(reply):
             raise ConnectionError(f"the game time query answered {reply!r}")
         for name, bot in sorted(self.bots.items()):
             if bot.alive():
+                start = time.monotonic_ns()
                 bot.sync(BARRIER_PING + step, BARRIER_TIMEOUT)
+                self.barrier_timing["sync"][name] = time.monotonic_ns() - start
         return reply
 
     def bot(self, name: str) -> Bot:
@@ -283,7 +296,8 @@ class Runner:
             # the whitelist reply is compared too.
             register_player(value)
             whitelist = self.rcon.command(f"whitelist add {value}")
-            bot = Bot(self.args.via, self.args.port, value, label=self.args.server, address="localhost")
+            bot = Bot(self.args.via, self.args.port, value, label=self.args.server, address="localhost",
+                      view_distance=self.view_distance)
             bot.barrier_rcon = self.rcon
             self.bots[value] = bot
             bot.join()

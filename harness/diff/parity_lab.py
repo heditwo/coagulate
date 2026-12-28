@@ -1,0 +1,207 @@
+"""Run one parity batch on both lab servers and collect the evidence."""
+
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+from types import SimpleNamespace
+
+from harness.diff import anvil, orchestrate, plan, worlddiff
+
+PROJECT = "coagulate-parity"
+LAB_ERRORS = (OSError, RuntimeError, ValueError, KeyError, IndexError, anvil.AnvilError, subprocess.CalledProcessError)
+STATE = re.compile(r"minecraft:[a-z0-9_]+(?:\[[a-z0-9_]+=[a-z0-9_]+(?:,[a-z0-9_]+=[a-z0-9_]+)*\])?")
+
+
+def placement(probes):
+    variant = probes[0]["variant"] if probes else "placement"
+    if variant not in ("debug", "placement"):
+        raise ValueError(f"unsupported block variant: {variant}")
+    debug = variant == "debug"
+    scenario = {"name": variant, "profile": "debug-online" if debug else "flat-online", "steps": []}
+    steps = scenario["steps"]
+    owners = {}
+    chunks = set()
+    if not probes or len({tuple(p["pos"]) for p in probes}) != len(probes):
+        raise ValueError("placement requires distinct positions and at least one probe")
+    for probe in probes:
+        details = probe["details"]
+        state = details.get("state", "")
+        if (probe["registry"] != "block" or probe["variant"] != variant
+                or details["ticks"] != [0] or details.get("seed") != 123456789
+                or details.get("client") is not False or details.get("restart")
+                or not STATE.fullmatch(state) or state.split("[")[0] != probe["entry"]
+                or probe["id"] != f"block/{details.get('state_id')}/{variant}"):
+            raise ValueError(f"invalid {variant} probe: {probe['id']}")
+        x, _, z = probe["pos"]
+        if (x >> 4, z >> 4) not in chunks:
+            chunks.add((x >> 4, z >> 4))
+            steps.append({"rcon": f"forceload add {x} {z}"})
+    if debug:
+        steps.append({"wait_ticks": 40})
+    steps.append({"rcon": "tick freeze", "expect": "The game is frozen"})
+    steps.append({"rcon": "time query gametime"})
+    prelude_size = len(plan.steps(scenario)) - len(steps)
+    commands = ("execute if block",) if debug else ("setblock", "execute if block")
+    for command in commands:
+        for probe in probes:
+            pos = " ".join(map(str, probe["pos"]))
+            owners[prelude_size + len(steps)] = probe["id"]
+            step = {"rcon": f"{command} {pos} {probe['details']['state']}"}
+            if command == "execute if block":
+                step["expect"] = "Test passed"
+            steps.append(step)
+    steps.append({"rcon": "time query gametime"})
+    steps.append({"save": True, "expect": "Saving the game (this may take a moment!)Saved the game"})
+    return scenario, owners
+
+
+def observations(scenario, owners, result):
+    from harness.diff.runner import BARRIER_GAME_TIME
+
+    if result.get("error") or plan.check(scenario, result["steps"]):
+        raise ValueError("failed or incomplete placement lane")
+    steps = result["steps"]
+    start = steps[min(owners) - 1].get("output")
+    end = steps[max(owners) + 1].get("output")
+    if (steps[min(owners) - 2].get("output") != "The game is frozen"
+            or not isinstance(start, str) or not BARRIER_GAME_TIME.fullmatch(start) or end != start):
+        raise ValueError("placement clock was not frozen across the reads")
+    reads = {}
+    for index, step in enumerate(result["steps"]):
+        if step.get("error"):
+            raise ValueError(f"failed step {index}")
+        if index in owners and step["input"].startswith("execute if block "):
+            if step.get("output") == "Test passed":
+                reads[owners[index], "live", 0] = step["output"]
+    return reads
+
+
+def saved_state(chunks, pos):
+    x, y, z = pos
+    coord = x >> 4, z >> 4
+    chunk = chunks.get(coord)
+    if (not chunk or chunk.get("status") != worlddiff.FULL
+            or (chunk.get("xPos"), chunk.get("zPos")) != coord):
+        return None
+    sections = [s for s in chunk.get("sections", []) if s.get("Y") == y >> 4]
+    if len(sections) != 1 or "block_states" not in sections[0]:
+        return None
+    states = anvil.unpack_palette(sections[0]["block_states"], 4096, 4)
+    return worlddiff.full_state(states[(y & 15) * 256 + (z & 15) * 16 + (x & 15)], resolve_defaults=True)
+
+
+def verify_save(folder, probes, server, diffs):
+    chunks = anvil.read_chunks(folder / "world")
+    saved = {}
+    for probe in probes:
+        key = probe["id"]
+        state = saved_state(chunks, probe["pos"])
+        saved[key] = state
+        if state != probe["details"]["state"]:
+            diffs.append({"kind": "world", "key": "saved block", "probe_id": key, "server": server,
+                          "pos": probe["pos"], "expected": probe["details"]["state"], "actual": state})
+    (folder / "saved-blocks.json").write_text(json.dumps(saved, indent=1))
+
+
+def candidate_image_id(env):
+    container = orchestrate.compose("ps", "-q", "coagulate", capture=True, env=env).stdout.decode().strip()
+    if not re.fullmatch(r"[0-9a-f]{12,64}", container):
+        raise ValueError("expected one running candidate container")
+    image = subprocess.check_output(["docker", "container", "inspect", "--format", "{{.Image}}", container],
+                                    text=True, env=env).strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+        raise ValueError("invalid candidate image ID")
+    return image
+
+
+def prepare(probes):
+    from harness.joinkit.decoders import blocks_report
+    from harness.diff import parity_summon
+
+    if probes and probes[0]["variant"] == "summon":
+        scenario, owners = parity_summon.summon(probes)
+        return scenario, owners, parity_summon.observations
+
+    scenario, owners = placement(probes)
+    names = blocks_report().get("names", {})
+    for probe in probes:
+        details = probe["details"]
+        if type(details.get("state_id")) is not int or names.get(details["state_id"]) != details["state"]:
+            raise ValueError(f"state does not match the local blocks report: {probe['id']}")
+        if scenario["name"] == "debug":
+            x, z = divmod(details["state_id"], math.isqrt(len(names) - 1) + 1)
+            if probe["pos"] != [2 * x + 1, 70, 2 * z + 1]:
+                raise ValueError(f"wrong debug cell: {probe['id']}")
+    return scenario, owners, observations
+
+
+def run(probes, out):
+    scenario, owners, observe = prepare(probes)
+    name = scenario["name"]
+    problem = orchestrate.output_folder_problem(out)
+    if problem:
+        raise ValueError(problem)
+    out.mkdir(parents=True, exist_ok=True)
+    lock = orchestrate.lock_project(PROJECT)
+    if lock is None:
+        raise RuntimeError("parity project is busy")
+    lanes, diffs, image = {}, [], None
+    with lock:
+        cases = out / "cases"
+        cases.mkdir()
+        path = cases / f"{name}.json"
+        path.write_text(json.dumps(scenario))
+        override = out / "mount.json"
+        target = "/scenarios/" + os.path.relpath(cases, Path(orchestrate.HARNESS) / "scenarios")
+        override.write_text(json.dumps({"services": {
+            "diff-runner": {"volumes": [f"{cases}:{os.path.normpath(target)}:ro"]},
+            "coagulate": {"image": f"{PROJECT}/coagulate:local"},
+        }}))
+        harness = Path(orchestrate.HARNESS)
+        env = dict(os.environ, COMPOSE_PROJECT_NAME=PROJECT, COAGULATE_DIFF_OUT=str(out),
+                   COMPOSE_FILE=f"{harness}/compose.yaml:{override}",
+                   HOST_UID=str(os.getuid()), HOST_GID=str(os.getgid()))
+        args = SimpleNamespace(scenarios=[str(path)], servers="java-ref,coagulate",
+                               self=False, verbose=False, lab_profile=None)
+        try:
+            orchestrate.compose("build", "coagulate", env=env)
+            code = orchestrate.run_locked(args, str(out), env)
+            report = json.loads((out / "report.json").read_text())
+            diffs = report["scenarios"][0]["unknown"]
+            if code and not diffs:
+                raise ValueError("comparison failed without differences")
+            readings = {}
+            if name == "summon":
+                ticks = {p["id"]: iter(p["details"]["ticks"]) for p in probes}
+                for index, step in enumerate(plan.steps(scenario)):
+                    if step.get("rcon", "").startswith("data get entity "):
+                        readings[index] = next(ticks[owners[index]])
+            for d in diffs:
+                match = re.match(r"step (\d+) ", d["key"])
+                if match and int(match[1]) in owners:
+                    d["probe_id"] = owners[int(match[1])]
+                    if int(match[1]) in readings:
+                        d.update(phase="live", tick=readings[int(match[1])])
+            for server in orchestrate.SERVERS:
+                try:
+                    folder = out / name / server
+                    result = json.loads((folder / "result.json").read_text())
+                    if result["server"] != server or result["scenario"] != name:
+                        raise ValueError(f"wrong lane for {server}")
+                    lanes[server] = observe(scenario, owners, result)
+                    if name in ("placement", "debug"):
+                        verify_save(folder, probes, server, diffs)
+                    elif name == "summon":
+                        from harness.diff import parity_vehicles
+                        parity_vehicles.verify_save(folder, probes, server, lanes[server], diffs)
+                except LAB_ERRORS as error:
+                    diffs.append({"kind": "run", "server": server, "error": str(error)})
+            image = candidate_image_id(env)
+        except LAB_ERRORS as error:
+            diffs.append({"kind": "run", "error": str(error)})
+        finally:
+            orchestrate.compose("--profile", "diff", "down", "-v", env=env)
+    return lanes, diffs, image

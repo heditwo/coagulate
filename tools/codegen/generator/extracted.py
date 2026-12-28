@@ -12,6 +12,19 @@ def emit_entity_details(m, src):
     classes = sorted({t["class"] for t in types} | {a["owner"] for t in types for a in t["data"]}, key=sort_key)
     out.append(str_array("CLASS", classes, 4))
     out.append(int_array("TYPE_CLASS", "u16", [classes.index(t["class"]) for t in types], 24))
+    names = sorted({n for t in types for n in t["class_chain"] + t["interfaces"]}, key=sort_key)
+    chain_start, chain, iface_start, ifaces = [0], [], [0], []
+    for t in types:
+        check(t["class_chain"][0] == t["class"] and t["class_chain"][-1] == "Entity", "class chain of " + t["name"])
+        chain.extend(names.index(n) for n in t["class_chain"])
+        chain_start.append(len(chain))
+        ifaces.extend(names.index(n) for n in t["interfaces"])
+        iface_start.append(len(ifaces))
+    out.append(str_array("TYPE_NAME", names, 4))
+    out.append(int_array("CLASS_CHAIN_START", "u16", chain_start, 16))
+    out.append(int_array("CLASS_CHAIN", "u16", chain))
+    out.append(int_array("INTERFACE_START", "u16", iface_start, 16))
+    out.append(int_array("INTERFACE", "u16", ifaces))
     starts, fields, owners, sers = [0], [], [], []
     for t in types:
         data = sorted(t["data"], key=lambda a: a["id"])

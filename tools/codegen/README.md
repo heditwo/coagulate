@@ -109,6 +109,10 @@ Shapes are taken for an empty world at the origin, with no entity context: the c
 
 `spawn_predicate` is the kind of `BlockBehaviour.Properties.isValidSpawn`. Vanilla sets it with lambdas and method references that have no stable name, so the extractor calls the predicate with probe states (stone, air, glowstone) and probe entity types (zombie, ocelot, parrot, polar bear, blaze). It fails on a result pattern that it does not know. `Default` is vanilla's default predicate: the top face of the state is sturdy and its light emission is below 14. The caller evaluates it with its own level.
 
+## Entity classes
+
+`vanilla.entity.class_chain(type)` gives the simple class names from the entity type's class up to `Entity`. `extends(type, class)` is vanilla's `instanceof` for a class, for example `Zombie`, `Monster`, `Animal`, `AbstractFish` or `Raider`. `interfaces(type)` and `implements(type, interface)` do the same for interfaces, for example `Enemy`, `NeutralMob` or `Bucketable`. The extractor reads the class from the type argument of each `EntityType` constant.
+
 ## Sulfur cube archetypes
 
 `generator/sulfur.py` writes `vanilla.sulfur_cube_archetype` from the data pack files `data/minecraft/sulfur_cube_archetype/*.json` (vanilla `SulfurCubeArchetype`). An archetype is an entry id of the synchronised `sulfur_cube_archetype` registry. Functions: `items_holder_set`, `items` (resolved item ids), `for_item`, `modifiers` (`Modifier`: attribute id, modifier id, amount, `Operation`), `buoyant`, `explosion`, `contact_damage` (the amount stays as its FloatProvider JSON), `knockback`, `sounds` (sound event ids), `location_based_effects_json` (the enchantment effect JSON list).

@@ -78,7 +78,8 @@ class Scenarios(unittest.TestCase):
                 scenario.compile_case("a", "b", {"ticks": 1, "observe": observe})
 
     def test_observations_cannot_modify_the_world(self):
-        for command in ("setblock 0 64 0 stone", "execute if entity @a run setblock 0 64 0 stone",
+        for command in ("forceload add 0 0", "forceload remove all", "forceload query 0 0 run kill @e",
+                        "setblock 0 64 0 stone", "execute if entity @a run setblock 0 64 0 stone",
                         "execute unless entity @e[type=pig] run summon pig",
                         "execute in minecraft:overworld run kill @e",
                         "execute if block 0 64 0 stone run tick step 1",
@@ -398,6 +399,25 @@ class Comparison(unittest.TestCase):
                 self.assertEqual((result["status"], result["observations_compared"]), ("fail", 0))
         second["output"] = "Other has the following entity data: []"
         self.assertEqual(self.check()["observations_compared"], 0)
+
+    def test_pig_attack_requires_damage_at_tick_six_and_a_complete_hurt_timer(self):
+        spec = next(c for c in scenario.authored("nightly") if c[:2] == ("gameplay", "attack-pig"))
+        plan = scenario.compile_case(*spec)
+        self.assertEqual([step["note"][0] for step in plan["steps"] if "attack" in step], [6])
+        self.assertEqual(len(results.observation_indices(plan)), 68)
+        self.assertEqual(set(plan["require_change"]), {"health", "hurt_time", "motion"})
+        for steps in (plan["steps"][:-1], [s for s in plan["steps"] if "attack" not in s]):
+            with self.assertRaisesRegex(ValueError, "Incomplete pig attack"):
+                results.verify_records(None, plan | {"steps": steps}, [], 0, True, results.EVIDENCE_VERSION, False)
+        prefix = "Pig has the following entity data: "
+        for tick, timer in ((0, 0), (5, 0), (6, 9), (7, 8), (14, 1), (15, 0), (16, 0)):
+            self.assertTrue(results.pig_attack_reading(tick, "hurt_time", prefix + f"{timer}s"))
+            self.assertFalse(results.pig_attack_reading(tick, "hurt_time", prefix + f"{timer + 1}s"))
+        for field, value in (("health", "9.0f"), ("motion", "[0.0d, 0.0d, -0.4000000059604645d]")):
+            self.assertTrue(results.pig_attack_reading(6, field, prefix + value))
+            self.assertFalse(results.pig_attack_reading(5, field, prefix + value))
+            self.assertFalse(results.pig_attack_reading(6, field, "No entity was found"))
+            self.assertFalse(results.pig_attack_reading(6, field, prefix.replace("Pig", "Cow") + value))
 
     def test_invalid_vectors_cannot_prove_motion(self):
         prefix = "Pig has the following entity data: "

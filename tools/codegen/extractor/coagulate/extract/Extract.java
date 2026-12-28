@@ -611,6 +611,16 @@ public final class Extract {
                 w.name("name").value(BuiltInRegistries.ENTITY_TYPE.getKey(t).toString());
                 Class<?> cls = entityClass(t);
                 w.name("class").value(cls.getSimpleName());
+                w.name("class_chain").beginArray();
+                for (Class<?> c = cls; c != null && net.minecraft.world.entity.Entity.class.isAssignableFrom(c); c = c.getSuperclass()) {
+                    w.value(c.getSimpleName());
+                }
+                w.endArray();
+                w.name("interfaces").beginArray();
+                for (String name : allInterfaces(cls)) {
+                    w.value(name);
+                }
+                w.endArray();
                 List<net.minecraft.network.syncher.EntityDataAccessor<?>> accessors = new ArrayList<>();
                 w.name("data").beginArray();
                 List<Class<?>> chain = new ArrayList<>();

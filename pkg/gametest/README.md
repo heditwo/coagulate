@@ -5,6 +5,31 @@ with a named environment. Use `Instance.layout` to calculate the structure
 origin and bounds. After placement, call `Grid.placed` to advance the grid
 for that dimension.
 
+Use `TestFunctions.load` to register a generated group of tests with
+one callback ID. Use `GeneratedTest.single` for one test. Call
+`TestFunctions.start` for a registered test. At `RunStep.Invoke`, run the
+callback once. Call `Run.succeed` or `Run.fail_function` when it finishes.
+Read `Run.error` for the original error. The command adapter currently
+executes only the built-in function.
+
+Use `EntityBuilder.at_block` to spawn at the bottom center of a block.
+For an exact position, set `position` to a relative vector. Use the
+entity world and level for the test dimension. Set `spawn_reason` to
+finalize a mob. Set `free_will` to false to remove goals and brain
+behaviors after the mob enters the world.
+
+Use the structure's `absolute_pos` and `absolute_vec` for a block and a
+continuous position, respectively. The relative transforms follow
+GameTestHelper. A round trip can change the input. Use `assertion_at`
+with a relative block position. `TestBlockData.record_failure` saves the
+full description and marks the absolute position with the original message.
+
+Use `Instance.resolve_environment` to load an environment before placement.
+The decoder supports named built-ins, nested `all_of`, `clock_time` and
+`difficulty`. It rejects other types and nesting at depth 32. Call
+`Environment.activate` after placement and `Activation.teardown` on
+completion or stop. Teardown restores the saved values in reverse order.
+
 Call `select_groups` with the instances selected by the command. A manual
 test runs only if all selected tests are manual. Use `Group.batches` to
 repeat the selection. Each call to `Batches.next` returns at most 50
@@ -29,11 +54,56 @@ Use `summarize` with the current `Run.progress` values to get the progress
 bar and the indices of failed tests. A failure can appear before the run
 is complete.
 
-The caller must place blocks, send block updates, and remove barriers
-after a pass. The package does not modify the world.
+For the built-in empty template, keep one `TestTicker` per server.
+Call `TestTicker.execute` with the command host, source and parsed context
+for `test run`, `test runmultiple`, `test verify`, `test runfailed` or `test stop`.
+Verification runs four batches of 100 copies, one per rotation. It uses
+ten columns and removes the previous batch before it reuses the grid.
+Call `TestTicker.remember_failure` for each failed instance. Repeated
+failures of one instance count once. `test runfailed true` selects only
+required tests. An empty selection retains the failures. A nonempty
+run clears them. The command adapter can start one distinct instance.
+Use `TestTicker.find_tests` for the complete selector result before
+manual tests are filtered. Use the level's point of interest storage
+for `test_blocks` and `nearest_test`. For `containing_test` and
+`looked_at_test`, supply the structure bounds without padding for
+each test block. Return `None` for an absent block entity.
+Read `TestTicker.take_events` after each command and tick. The built-in
+runner reports structure loads before batch start. A retry follows
+the pass event and precedes batch completion. The next tick clears
+unread events.
+Call `TestTicker.tick` once per normal game tick after the levels tick. It uses the
+host to place the test blocks, update their data and remove barriers.
+At the end of the batch it releases all forced chunks in the dimension.
+Other templates need their own placement and block callbacks.
+The command host still needs hooks to discard non-player entities in the
+test volume and clear scheduled block ticks and block events there.
 
 Call `Sequence.next` until it returns a wait, a failure, or a terminal
 result. For `Check`, run the assertion. On success, use the result of
 `assertion_passed` as the next step. On failure, retry on the next tick
 or report the failure in overtime. For `RunAndWait`, run the action once
 and resume on the next tick.
+
+Use `Instance.callbacks` for scheduled actions. Call `due` once per
+test tick, after the start function and before sequences. Use the same
+action ID to replace a single deadline. Each `each_tick` registration
+runs separately until the tick before the timeout. The host supplies
+the actions. The order of actions with equal deadlines is unverified.
+
+Use `parse_launch` to read standalone GameTest arguments. Handle `Help`
+before startup. A `Run` result contains paths and test options. The
+parser makes no file changes. The host must validate the universe path
+before it resets a test world.
+
+For the standalone test server, use `ServerOptions.plan` with registry
+names and instances in the same order. It excludes manual tests. Only
+an explicit selection enables repeats or verification. Verification
+uses two batches of 50 per rotation. Use `server_start` with the level
+random source. The standalone server still needs a host entry point.
+
+Use `Reporter.for_launch` with the UTC start timestamp. Call `record`
+in completion order with the elapsed milliseconds and the original
+test error, if any. Send each returned warning or error to the log.
+With `--report`, call `finish` with the total elapsed milliseconds
+and write the returned UTF-8 XML to the report path.

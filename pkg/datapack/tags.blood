@@ -1,0 +1,253 @@
+// Tags: TagFile, TagEntry and TagLoader (load from the pack stacks, build in dependency order).
+namespace datapack
+
+@derive(Eq, Show)
+pub struct TagEntry {
+    /// The full identifier (`ns:path`), without `#`.
+    pub id: str
+    pub tag: bool
+    pub required: bool
+}
+
+/// `TagEntry.toString`: `#` for a tag, `?` for an optional entry.
+pub fn TagEntry.text(e: TagEntry) -> str {
+    let s = if e.tag { "#${e.id}" } else { e.id.clone() }
+    if e.required { s } else { "$s?" }
+}
+
+pub struct EntryWithSource {
+    pub entry: TagEntry
+    pub source: str
+}
+
+/// `TagLoader.EntryWithSource.toString`.
+pub fn EntryWithSource.text(e: EntryWithSource) -> str {
+    "${e.entry.text()} (from ${e.source})"
+}
+
+pub struct TagBuilder {
+    pub id: str
+    pub entries: Vec<EntryWithSource>
+}
+
+pub struct TagFiles {
+    /// In the identifier order of `listResourceStacks`.
+    pub builders: Vec<TagBuilder>
+    pub log: Vec<str>
+}
+
+pub struct BuiltTags {
+    /// In the order that vanilla builds them; each tag's values without duplicates, in order.
+    pub tags: Vec<(str, Vec<str>)>
+    pub log: Vec<str>
+}
+
+/// `Codec.BOOL` on JsonOps: a boolean, or a number whose byte value is not zero.
+priv fn json_bool(v: std.json.Value) -> bool fails { MetaError } {
+    if v.as_bool() is .Some(b) { return b }
+    if v is .Number { value } { return (gson_int(value.text) & 0xFF) != 0 }
+    fail MetaError { detail: "Not a boolean" }
+}
+
+/// `ExtraCodecs.TAG_OR_ELEMENT_ID`.
+priv fn tag_or_element(v: std.json.Value) -> (str, bool) fails { MetaError } {
+    let .Some(text) = v.as_str() else { fail MetaError { detail: "Not a string" } }
+    let tag = text.starts_with("#")
+    let name = if tag { text[1..text.len()].clone() } else { text.clone() }
+    let id = try { core.Identifier.parse(name)? } catch { core.InvalidIdentifier { .. } => fail MetaError { detail: "Not a valid resource location: $name" } }
+    (id.text(), tag)
+}
+
+/// `TagEntry.CODEC`: an id string, or `{"id": ..., "required": bool}`.
+pub fn parse_tag_entry(v: std.json.Value) -> TagEntry fails { MetaError } {
+    if v.is_str() {
+        let (id, tag) = tag_or_element(v)?
+        return TagEntry { id, tag, required: true }
+    }
+    if !v.is_object() { fail MetaError { detail: "Not a JSON object" } }
+    let .Some(raw) = v.get_view("id") else { fail MetaError { detail: "No key id" } }
+    if raw.is_null() { fail MetaError { detail: "No key id" } }
+    let (id, tag) = tag_or_element(raw.to_owned())?
+    let required = match v.get_view("required") {
+        .Some(r) => if r.is_null() { true } else { json_bool(r.to_owned())? },
+        .None => true,
+    }
+    TagEntry { id, tag, required }
+}
+
+/// `TagFile.CODEC`: "values" (required) and "replace" (default false).
+pub fn parse_tag_file(v: std.json.Value) -> (Vec<TagEntry>, bool) fails { MetaError } {
+    if !v.is_object() { fail MetaError { detail: "Not a JSON object" } }
+    let .Some(values) = v.get_view("values") else { fail MetaError { detail: "No key values" } }
+    if !values.is_array() { fail MetaError { detail: "Not a list" } }
+    let entries: Vec<TagEntry> = []
+    for i in 0..values.len() {
+        let .Some(e) = values.at_view(i) else { continue }
+        entries.push(parse_tag_entry(e.to_owned())?)
+    }
+    let replace = match v.get_view("replace") {
+        .Some(r) => if r.is_null() { false } else { json_bool(r.to_owned())? },
+        .None => false,
+    }
+    (entries, replace)
+}
+
+/// `TagLoader.load` for `directory` (such as "tags/function"). A file that is not JSON makes no
+/// builder; a file that is JSON but not a tag file makes an empty one.
+pub fn load_tag_files(mut m: ResourceManager, directory: str) -> TagFiles needs { std.sys.Fs } {
+    let builders: Vec<TagBuilder> = []
+    let log: Vec<str> = []
+    let prefix_len = directory.len() + 1
+    for stack in m.list_resource_stacks(directory, ".json") {
+        let (ns, path) = (stack.0.0.clone(), stack.0.1.clone())
+        let id = "$ns:${path[prefix_len..path.len() - 5]}"
+        let location = "$ns:$path"
+        for r in stack.1 {
+            let fail_line = "Couldn't read tag list $id from $location in data pack ${r.pack}"
+            let .Some(text) = read_source(r.source) else {
+                log.push(fail_line)
+                continue
+            }
+            let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+            let .Some(v) = parsed else {
+                log.push(fail_line)
+                continue
+            }
+            let at = loop (i: u64 = 0) {
+                if i >= builders.len() {
+                    builders.push(TagBuilder { id: id.clone(), entries: [] })
+                    break i
+                }
+                if builders[i].id == id { break i }
+                continue(i + 1)
+            }
+            let file: Option<(Vec<TagEntry>, bool)> = try { .Some(parse_tag_file(v)?) } catch { MetaError { .. } => .None }
+            let .Some((entries, replace)) = file else {
+                log.push(fail_line)
+                continue
+            }
+            if replace { builders[at].entries = [] }
+            for e in move entries { builders[at].entries.push(EntryWithSource { entry: e, source: r.pack.clone() }) }
+        }
+    }
+    TagFiles { builders, log }
+}
+
+priv fn index_of(ids: [str], id: str) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+/// A HashMultimap<Identifier, Identifier> of direct dependencies: per key, values in HashSet
+/// order (expected size 2, so a table of 4).
+priv struct DependencyMap {
+    keys: Vec<str>
+    values: Vec<Vec<str>>
+}
+
+priv fn DependencyMap.get(d: DependencyMap, key: str) -> Vec<str> {
+    let .Some(i) = index_of(d.keys, key) else { return [] }
+    let hashes = [identifier_hash(v) for v in d.values[i]]
+    [d.values[i][k].clone() for k in java_hash_order(hashes, 4)]
+}
+
+priv fn DependencyMap.put(mut d: DependencyMap, key: str, value: str) {
+    match index_of(d.keys, key) {
+        .Some(i) => if index_of(d.values[i], value).is_none() { d.values[i].push(value.clone()) },
+        .None => {
+            d.keys.push(key.clone())
+            d.values.push([value.clone()])
+        },
+    }
+}
+
+/// `DependencySorter.isCyclic(from, to)`: whether `from` is reachable from `to`.
+priv fn DependencyMap.reaches(d: DependencyMap, to: str, from: str) -> bool {
+    let seen: Vec<str> = [to.clone()]
+    let stack: Vec<str> = [to.clone()]
+    while stack.len() > 0 {
+        let at = stack[stack.len() - 1].clone()
+        stack.truncate(stack.len() - 1)
+        for dep in d.get(at) {
+            if dep == from { return true }
+            if index_of(seen, dep).is_none() {
+                seen.push(dep.clone())
+                stack.push(dep.clone())
+            }
+        }
+    }
+    false
+}
+
+/// `TagLoader.build`. `element(id, required)` says whether an element exists.
+pub fn build_tags(builders: [TagBuilder], element: (str, bool) -> bool) -> BuiltTags {
+    let ids = [b.id.clone() for b in builders]
+    let order = java_hash_order([identifier_hash(id) for id in ids], 16)
+    let deps = DependencyMap { keys: [], values: [] }
+    for pass in 0..2u64 {
+        for k in order {
+            for e in builders[k].entries {
+                if !e.entry.tag || e.entry.required != (pass == 0) { continue }
+                if !deps.reaches(e.entry.id, ids[k]) { deps.put(ids[k], e.entry.id) }
+            }
+        }
+    }
+    let built: Vec<(str, Vec<str>)> = []
+    let log: Vec<str> = []
+    let visited: Vec<str> = []
+    for k in order {
+        // Post-order walk of visitDependenciesAndElement without recursion.
+        let stack: Vec<(str, u64)> = []
+        if index_of(visited, ids[k]).is_none() {
+            visited.push(ids[k].clone())
+            stack.push((ids[k].clone(), 0))
+        }
+        while stack.len() > 0 {
+            let top = stack.len() - 1
+            let (id, next) = (stack[top].0.clone(), stack[top].1)
+            let children = deps.get(id)
+            if next < children.len() {
+                stack[top].1 = next + 1
+                let child = children[next].clone()
+                if index_of(visited, child).is_none() {
+                    visited.push(child.clone())
+                    stack.push((child, 0))
+                }
+                continue
+            }
+            stack.truncate(top)
+            let .Some(b) = index_of(ids, id) else { continue }
+            let values: Vec<str> = []
+            let missing: Vec<str> = []
+            for e in builders[b].entries {
+                let ok = if e.entry.tag {
+                    match index_of([t.0.clone() for t in built], e.entry.id) {
+                        .Some(t) => {
+                            for v in built[t].1 {
+                                if index_of(values, v).is_none() { values.push(v.clone()) }
+                            }
+                            true
+                        },
+                        .None => !e.entry.required,
+                    }
+                } else if element(e.entry.id, e.entry.required) {
+                    if index_of(values, e.entry.id).is_none() { values.push(e.entry.id.clone()) }
+                    true
+                } else {
+                    !e.entry.required
+                }
+                if !ok { missing.push(e.text()) }
+            }
+            if missing.is_empty() {
+                built.push((id, values))
+            } else {
+                let joined = ""
+                for i in 0..missing.len() { joined = if i == 0 { missing[i].clone() } else { "$joined, ${missing[i]}" } }
+                log.push("Couldn't load tag $id as it is missing following references: $joined")
+            }
+        }
+    }
+    BuiltTags { tags: built, log }
+}

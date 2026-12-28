@@ -1,0 +1,618 @@
+// A java.util.regex.Pattern subset for data pack filters: Pattern.compile and
+// Pattern.asPredicate (Matcher.find). Matching uses a backtracking bytecode VM with a step
+// budget, so untrusted patterns and input cannot trap the server or recurse without bound.
+namespace datapack
+
+pub struct RegexError {
+    pub detail: str
+}
+
+pub struct Regex {
+    priv prog: Vec<Inst>
+    priv classes: Vec<ClassSpec>
+    priv mark_count: u64
+}
+
+priv const MAX_DEPTH: u64 = 256
+priv const MAX_REPEAT: u64 = 4096
+priv const MAX_INSTRUCTIONS: u64 = 65536
+priv const STEP_BUDGET: u64 = 1000000
+
+@derive(Copy)
+priv enum ClassAtom {
+    Single { c: u32 }
+    Range { lo: u32, hi: u32 }
+    Digit { negated: bool }
+    Word { negated: bool }
+    Space { negated: bool }
+}
+
+priv struct ClassSpec {
+    negated: bool
+    atoms: Vec<ClassAtom>
+}
+
+priv enum Node {
+    Empty
+    Literal { c: u32 }
+    Any
+    Class { index: u64 }
+    Start
+    End
+    Seq { items: Vec<u64> }
+    Alt { branches: Vec<u64> }
+    Repeat { child: u64, min: u64, max: u64, has_max: bool, greedy: bool }
+}
+
+@derive(Copy)
+priv enum Inst {
+    Char { c: u32 }
+    Any
+    Class { index: u64 }
+    Start
+    End
+    Split { a: u64, b: u64 }
+    Jump { to: u64 }
+    Mark { slot: u64 }
+    Progress { slot: u64 }
+    Match
+}
+
+@derive(Copy)
+priv enum Esc {
+    Char { c: u32 }
+    Digit { negated: bool }
+    Word { negated: bool }
+    Space { negated: bool }
+}
+
+priv struct Parser {
+    text: str
+    pos: u64
+    depth: u64 = 0
+    nodes: Vec<Node> = []
+    classes: Vec<ClassSpec> = []
+}
+
+/// Compiles a regular expression with Java Pattern syntax for the supported subset.
+pub fn Regex.compile(text: str) -> Regex fails { RegexError } {
+    let p = Parser { text: text.clone(), pos: 0 }
+    let root = parse_alt(mut p)?
+    if p.pos < p.text.len() {
+        fail RegexError { detail: "Unmatched closing parenthesis" }
+    }
+    let prog: Vec<Inst> = []
+    let marks: u64 = 0
+    emit_node(p.nodes, root, mut prog, mut marks)?
+    emit(mut prog, .Match)?
+    Regex { prog, classes: p.classes, mark_count: marks }
+}
+
+/// Matcher.find: true when the pattern matches anywhere in the input.
+pub fn Regex.find(r: Regex, input: str) -> bool {
+    let stack: Vec<(u64, u64)> = []
+    let marks: Vec<u64> = Vec.filled(r.mark_count, 0)
+    let steps: u64 = 0
+    let start: u64 = 0
+    let n = input.len()
+    while start <= n {
+        if steps >= STEP_BUDGET { return false }
+        stack.clear()
+        if run_at(r, input, start, mut stack, mut marks, mut steps) { return true }
+        if start == n { break }
+        if !input.is_char_boundary(start) { return false }
+        let d = std.text.decode_char(input, start)
+        start += d.len
+    }
+    false
+}
+
+priv fn peek(p: Parser) -> u32 {
+    let d = std.text.decode_char(p.text, p.pos)
+    let c: u32 = d.c
+    c
+}
+
+priv fn next_cp(mut p: Parser) -> u32 {
+    let d = std.text.decode_char(p.text, p.pos)
+    p.pos += d.len
+    let c: u32 = d.c
+    c
+}
+
+priv fn push_node(mut p: Parser, move node: Node) -> u64 {
+    let index = p.nodes.len()
+    p.nodes.push(node)
+    index
+}
+
+priv fn parse_alt(mut p: Parser) -> u64 fails { RegexError } {
+    let first = parse_seq(mut p)?
+    if p.pos >= p.text.len() || peek(p) != '|' { return first }
+    let branches: Vec<u64> = [first]
+    while p.pos < p.text.len() && peek(p) == '|' {
+        p.pos += 1
+        branches.push(parse_seq(mut p)?)
+    }
+    push_node(mut p, .Alt { branches })
+}
+
+priv fn parse_seq(mut p: Parser) -> u64 fails { RegexError } {
+    let items: Vec<u64> = []
+    while p.pos < p.text.len() {
+        let c = peek(p)
+        if c == '|' || c == ')' { break }
+        let atom = parse_atom(mut p)?
+        let quantified = parse_quantifier(mut p, atom)?
+        items.push(quantified)
+    }
+    if items.len() == 0 { return push_node(mut p, .Empty) }
+    if items.len() == 1 { return items[0] }
+    push_node(mut p, .Seq { items })
+}
+
+priv fn parse_atom(mut p: Parser) -> u64 fails { RegexError } {
+    let c = peek(p)
+    if c == '*' || c == '+' || c == '?' || c == '{' {
+        fail RegexError { detail: "Dangling quantifier" }
+    }
+    if c == '^' {
+        p.pos += 1
+        return push_node(mut p, .Start)
+    }
+    if c == '$' {
+        p.pos += 1
+        return push_node(mut p, .End)
+    }
+    if c == '.' {
+        p.pos += 1
+        return push_node(mut p, .Any)
+    }
+    if c == '[' { return parse_class(mut p)? }
+    if c == '(' { return parse_group(mut p)? }
+    if c == '\\' {
+        let e = parse_escape(mut p)?
+        return push_escaped(mut p, e)
+    }
+    let cp = next_cp(mut p)
+    push_node(mut p, .Literal { c: cp })
+}
+
+priv fn parse_group(mut p: Parser) -> u64 fails { RegexError } {
+    p.pos += 1
+    if p.pos < p.text.len() && peek(p) == '?' {
+        p.pos += 1
+        if p.pos < p.text.len() && peek(p) == ':' {
+            p.pos += 1
+        } else {
+            fail RegexError { detail: "Unsupported group syntax" }
+        }
+    }
+    if p.depth >= MAX_DEPTH { fail RegexError { detail: "Nesting is too deep" } }
+    p.depth += 1
+    let inner = parse_alt(mut p)?
+    p.depth -= 1
+    if p.pos >= p.text.len() || peek(p) != ')' {
+        fail RegexError { detail: "Unclosed group" }
+    }
+    p.pos += 1
+    inner
+}
+
+priv fn parse_quantifier(mut p: Parser, atom: u64) -> u64 fails { RegexError } {
+    if p.pos >= p.text.len() { return atom }
+    let c = peek(p)
+    let found = true
+    let lower: u64 = 0
+    let upper: u64 = 0
+    let bounded = false
+    if c == '*' {
+        p.pos += 1
+    } else if c == '+' {
+        p.pos += 1
+        lower = 1
+    } else if c == '?' {
+        p.pos += 1
+        upper = 1
+        bounded = true
+    } else if c == '{' {
+        let counts = parse_brace(mut p)?
+        lower = counts.0
+        upper = counts.1
+        bounded = counts.2
+    } else {
+        found = false
+    }
+    if !found { return atom }
+    let greedy = true
+    if p.pos < p.text.len() {
+        let m = peek(p)
+        if m == '?' {
+            greedy = false
+            p.pos += 1
+        } else if m == '+' {
+            p.pos += 1
+        }
+    }
+    if p.pos < p.text.len() {
+        let n = peek(p)
+        if n == '*' || n == '+' || n == '?' || n == '{' {
+            fail RegexError { detail: "Dangling quantifier" }
+        }
+    }
+    push_node(mut p, .Repeat { child: atom, min: lower, max: upper, has_max: bounded, greedy })
+}
+
+priv fn parse_brace(mut p: Parser) -> (u64, u64, bool) fails { RegexError } {
+    p.pos += 1
+    let lower = parse_uint(mut p)?
+    if p.pos < p.text.len() && peek(p) == '}' {
+        p.pos += 1
+        return (lower, lower, true)
+    }
+    if p.pos >= p.text.len() || peek(p) != ',' {
+        fail RegexError { detail: "Invalid quantifier" }
+    }
+    p.pos += 1
+    if p.pos < p.text.len() && peek(p) == '}' {
+        p.pos += 1
+        return (lower, 0, false)
+    }
+    let upper = parse_uint(mut p)?
+    if upper < lower { fail RegexError { detail: "Invalid quantifier range" } }
+    if p.pos >= p.text.len() || peek(p) != '}' {
+        fail RegexError { detail: "Invalid quantifier" }
+    }
+    p.pos += 1
+    (lower, upper, true)
+}
+
+priv fn parse_uint(mut p: Parser) -> u64 fails { RegexError } {
+    if p.pos >= p.text.len() { fail RegexError { detail: "Invalid quantifier" } }
+    let first = peek(p)
+    if first < '0' || first > '9' { fail RegexError { detail: "Invalid quantifier" } }
+    let value: u64 = 0
+    while p.pos < p.text.len() {
+        let c = peek(p)
+        if c < '0' || c > '9' { break }
+        if value > MAX_REPEAT { fail RegexError { detail: "Repeat count is too large" } }
+        value = value * 10 + (c - '0').to_u64()
+        if value > MAX_REPEAT { fail RegexError { detail: "Repeat count is too large" } }
+        p.pos += 1
+    }
+    value
+}
+
+priv fn parse_class(mut p: Parser) -> u64 fails { RegexError } {
+    p.pos += 1
+    let negated = false
+    if p.pos < p.text.len() && peek(p) == '^' {
+        negated = true
+        p.pos += 1
+    }
+    let atoms: Vec<ClassAtom> = []
+    let first = true
+    let closed = false
+    while p.pos < p.text.len() {
+        if peek(p) == ']' && !first {
+            p.pos += 1
+            closed = true
+            break
+        }
+        first = false
+        let atom = parse_class_atom(mut p)?
+        match atom {
+            .Single { c } => {
+                if p.pos < p.text.len() && peek(p) == '-' {
+                    let before_dash = p.pos
+                    p.pos += 1
+                    if p.pos < p.text.len() && peek(p) != ']' {
+                        let end_atom = parse_class_atom(mut p)?
+                        match end_atom {
+                            .Single { c: hi } => {
+                                if hi < c { fail RegexError { detail: "Invalid character range" } }
+                                atoms.push(.Range { lo: c, hi })
+                            },
+                            _ => fail RegexError { detail: "Invalid character range" },
+                        }
+                    } else {
+                        p.pos = before_dash
+                        atoms.push(atom)
+                    }
+                } else {
+                    atoms.push(atom)
+                }
+            },
+            _ => atoms.push(atom),
+        }
+    }
+    if !closed { fail RegexError { detail: "Unclosed character class" } }
+    let index = p.classes.len()
+    p.classes.push(ClassSpec { negated, atoms })
+    push_node(mut p, .Class { index })
+}
+
+priv fn parse_class_atom(mut p: Parser) -> ClassAtom fails { RegexError } {
+    let c = peek(p)
+    if c == '\\' {
+        let e = parse_escape(mut p)?
+        return match e {
+            .Char { c: cp } => .Single { c: cp },
+            .Digit { negated } => .Digit { negated },
+            .Word { negated } => .Word { negated },
+            .Space { negated } => .Space { negated },
+        }
+    }
+    let cp = next_cp(mut p)
+    .Single { c: cp }
+}
+
+priv fn parse_escape(mut p: Parser) -> Esc fails { RegexError } {
+    p.pos += 1
+    if p.pos >= p.text.len() { fail RegexError { detail: "Trailing backslash" } }
+    let c = peek(p)
+    if c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 's' || c == 'S' {
+        p.pos += 1
+        if c == 'd' { return .Digit { negated: false } }
+        if c == 'D' { return .Digit { negated: true } }
+        if c == 'w' { return .Word { negated: false } }
+        if c == 'W' { return .Word { negated: true } }
+        if c == 's' { return .Space { negated: false } }
+        return .Space { negated: true }
+    }
+    if c == 't' {
+        p.pos += 1
+        return .Char { c: 9 }
+    }
+    if c == 'n' {
+        p.pos += 1
+        return .Char { c: 10 }
+    }
+    if c == 'r' {
+        p.pos += 1
+        return .Char { c: 13 }
+    }
+    if c == 'f' {
+        p.pos += 1
+        return .Char { c: 12 }
+    }
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+        fail RegexError { detail: "Unsupported escape" }
+    }
+    let cp = next_cp(mut p)
+    .Char { c: cp }
+}
+
+priv fn push_escaped(mut p: Parser, e: Esc) -> u64 {
+    match e {
+        .Char { c } => push_node(mut p, .Literal { c }),
+        .Digit { negated } => push_single_class(mut p, .Digit { negated }),
+        .Word { negated } => push_single_class(mut p, .Word { negated }),
+        .Space { negated } => push_single_class(mut p, .Space { negated }),
+    }
+}
+
+priv fn push_single_class(mut p: Parser, atom: ClassAtom) -> u64 {
+    let index = p.classes.len()
+    p.classes.push(ClassSpec { negated: false, atoms: [atom] })
+    push_node(mut p, .Class { index })
+}
+
+priv fn emit(mut prog: Vec<Inst>, move inst: Inst) fails { RegexError } {
+    if prog.len() >= MAX_INSTRUCTIONS { fail RegexError { detail: "Pattern is too large" } }
+    prog.push(inst)
+}
+
+priv fn set_inst(mut prog: Vec<Inst>, at: u64, move inst: Inst) fails { RegexError } {
+    prog.set(at, inst) catch { NotFound { .. } => fail RegexError { detail: "Internal program index" } }
+}
+
+priv fn emit_node(nodes: Vec<Node>, index: u64, mut prog: Vec<Inst>, mut marks: u64) fails { RegexError } {
+    if index >= nodes.len() { fail RegexError { detail: "Internal node index" } }
+    match nodes[index] {
+        .Empty => {},
+        .Literal { c } => emit(mut prog, .Char { c })?,
+        .Any => emit(mut prog, .Any)?,
+        .Class { index: class_index } => emit(mut prog, .Class { index: class_index })?,
+        .Start => emit(mut prog, .Start)?,
+        .End => emit(mut prog, .End)?,
+        .Seq { items } => {
+            for i in 0..items.len() {
+                emit_node(nodes, items[i], mut prog, mut marks)?
+            }
+        },
+        .Alt { branches } => {
+            if branches.len() == 0 { return }
+            if branches.len() == 1 {
+                emit_node(nodes, branches[0], mut prog, mut marks)?
+                return
+            }
+            let jumps: Vec<u64> = []
+            for i in 0..branches.len() {
+                if i + 1 < branches.len() {
+                    let split_at = prog.len()
+                    emit(mut prog, .Split { a: 0, b: 0 })?
+                    let branch_start = prog.len()
+                    emit_node(nodes, branches[i], mut prog, mut marks)?
+                    let jump_at = prog.len()
+                    emit(mut prog, .Jump { to: 0 })?
+                    jumps.push(jump_at)
+                    let next = prog.len()
+                    set_inst(mut prog, split_at, .Split { a: branch_start, b: next })?
+                } else {
+                    emit_node(nodes, branches[i], mut prog, mut marks)?
+                }
+            }
+            let end = prog.len()
+            for j in jumps { set_inst(mut prog, j, .Jump { to: end })? }
+        },
+        .Repeat { child, min: lower, max: upper, has_max: bounded, greedy } => {
+            for _ in 0..lower {
+                emit_node(nodes, child, mut prog, mut marks)?
+            }
+            if bounded {
+                let extra = upper - lower
+                for _ in 0..extra {
+                    let split_at = prog.len()
+                    emit(mut prog, .Split { a: 0, b: 0 })?
+                    let body_start = prog.len()
+                    emit_node(nodes, child, mut prog, mut marks)?
+                    let after = prog.len()
+                    if greedy {
+                        set_inst(mut prog, split_at, .Split { a: body_start, b: after })?
+                    } else {
+                        set_inst(mut prog, split_at, .Split { a: after, b: body_start })?
+                    }
+                }
+            } else {
+                let loop_start = prog.len()
+                emit(mut prog, .Split { a: 0, b: 0 })?
+                let body_start = prog.len()
+                let slot = marks
+                marks += 1
+                emit(mut prog, .Mark { slot })?
+                emit_node(nodes, child, mut prog, mut marks)?
+                emit(mut prog, .Progress { slot })?
+                emit(mut prog, .Jump { to: loop_start })?
+                let after = prog.len()
+                if greedy {
+                    set_inst(mut prog, loop_start, .Split { a: body_start, b: after })?
+                } else {
+                    set_inst(mut prog, loop_start, .Split { a: after, b: body_start })?
+                }
+            }
+        },
+    }
+}
+
+priv fn is_digit_cp(c: u32) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_word_cp(c: u32) -> bool {
+    is_digit_cp(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_space_cp(c: u32) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == 0x0B || c == 0x0C || c == '\r'
+}
+
+priv fn is_line_terminator(c: u32) -> bool {
+    c == 0x0A || c == 0x0D || c == 0x85 || c == 0x2028 || c == 0x2029
+}
+
+priv fn atom_matches(atom: ClassAtom, c: u32) -> bool {
+    match atom {
+        .Single { c: want } => c == want,
+        .Range { lo, hi } => c >= lo && c <= hi,
+        .Digit { negated } => if negated { !is_digit_cp(c) } else { is_digit_cp(c) },
+        .Word { negated } => if negated { !is_word_cp(c) } else { is_word_cp(c) },
+        .Space { negated } => if negated { !is_space_cp(c) } else { is_space_cp(c) },
+    }
+}
+
+priv fn class_matches(spec: ClassSpec, c: u32) -> bool {
+    for i in 0..spec.atoms.len() {
+        if atom_matches(spec.atoms[i], c) { return !spec.negated }
+    }
+    spec.negated
+}
+
+priv fn at_input_end(input: str, pos: u64) -> bool {
+    let n = input.len()
+    if pos == n { return true }
+    if pos > n || !input.is_char_boundary(pos) { return false }
+    let d = std.text.decode_char(input, pos)
+    let cp: u32 = d.c
+    if pos + d.len == n { return is_line_terminator(cp) }
+    if cp == 0x0D && pos + 2 == n && input.byte(pos + 1) == 0x0A { return true }
+    false
+}
+
+priv fn run_at(r: Regex, input: str, start: u64, mut stack: Vec<(u64, u64)>, mut marks: Vec<u64>, mut steps: u64) -> bool {
+    let pc: u64 = 0
+    let pos = start
+    loop {
+        steps += 1
+        if steps > STEP_BUDGET { return false }
+        if pc >= r.prog.len() { return false }
+        let inst = r.prog[pc]
+        let matched = true
+        match inst {
+            .Char { c } => {
+                if pos < input.len() {
+                    let d = std.text.decode_char(input, pos)
+                    let cp: u32 = d.c
+                    if cp == c {
+                        pos += d.len
+                        pc += 1
+                    } else {
+                        matched = false
+                    }
+                } else {
+                    matched = false
+                }
+            },
+            .Any => {
+                if pos < input.len() {
+                    let d = std.text.decode_char(input, pos)
+                    let cp: u32 = d.c
+                    if !is_line_terminator(cp) {
+                        pos += d.len
+                        pc += 1
+                    } else {
+                        matched = false
+                    }
+                } else {
+                    matched = false
+                }
+            },
+            .Class { index } => {
+                if pos < input.len() && index < r.classes.len() {
+                    let d = std.text.decode_char(input, pos)
+                    let cp: u32 = d.c
+                    if class_matches(r.classes[index], cp) {
+                        pos += d.len
+                        pc += 1
+                    } else {
+                        matched = false
+                    }
+                } else {
+                    matched = false
+                }
+            },
+            .Start => {
+                if pos == 0 { pc += 1 } else { matched = false }
+            },
+            .End => {
+                if at_input_end(input, pos) { pc += 1 } else { matched = false }
+            },
+            .Split { a, b } => {
+                stack.push((b, pos))
+                pc = a
+            },
+            .Jump { to } => pc = to,
+            .Mark { slot } => {
+                if slot < marks.len() {
+                    marks[slot] = pos
+                    pc += 1
+                } else {
+                    matched = false
+                }
+            },
+            .Progress { slot } => {
+                if slot >= marks.len() || pos == marks[slot] {
+                    matched = false
+                } else {
+                    pc += 1
+                }
+            },
+            .Match => return true,
+        }
+        if !matched {
+            let frame = stack.pop() catch { NotFound { .. } => return false }
+            pc = frame.0
+            pos = frame.1
+        }
+    }
+}

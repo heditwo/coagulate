@@ -1,0 +1,177 @@
+// The enchantment entity effects that act on the world (explode, summon_entity, apply_impulse,
+// replace_block, set_block_properties, run_function), as plans for the owner of the world.
+namespace combat
+
+/// The entity an effect acts on, as the effect reads it.
+@derive(Copy)
+pub struct EffectTarget {
+    pub x_rot: f32
+    pub y_rot: f32
+}
+
+/// One world change asked by an enchantment entity effect.
+pub enum WorldAction {
+    /// Entity.addDeltaMovement. Players then get Set Entity Motion; living targets get 10 ticks of
+    /// post-impulse grace.
+    Impulse { dx: f64, dy: f64, dz: f64 }
+    /// ServerLevel.explode. `damage_type` is empty when the effect has none. With
+    /// `attribute_to_user` the entity is the explosion source and the damage cause.
+    Explode {
+        x: f64, y: f64, z: f64, radius: f32, attribute_to_user: bool, damage_type: str,
+        knockback_multiplier: Option<f32>, immune_blocks: Option<nbt.Tag>, create_fire: bool,
+        block_interaction: str, small_particle: Option<nbt.Tag>, large_particle: Option<nbt.Tag>,
+        block_particles: Option<nbt.Tag>, sound: Option<nbt.Tag>
+    }
+    /// EntityType.spawn with reason triggered at the block, then snapTo the exact position. A
+    /// lightning bolt gets the owner player as its cause.
+    Summon { entity_type: str, x: f64, y: f64, z: f64, join_team: bool }
+    /// Test `predicate` at the block, set the state from `block_state`, then send the game event.
+    ReplaceBlock { x: i32, y: i32, z: i32, predicate: Option<nbt.Tag>, block_state: nbt.Tag, game_event: str }
+    /// Apply the block item state properties when they change the state, then the game event.
+    SetBlockProperties { x: i32, y: i32, z: i32, properties: nbt.Tag, game_event: str }
+    RunFunction { function: str }
+}
+
+priv const DEG: f32 = 0.017453292
+
+/// Math.cosFromSin without fast math: the cosine sign from the angle quadrant.
+priv fn cos_from_sin(sin: f32, angle: f32) -> f32 {
+    let cos = std.f64.sqrt((1.0 - sin * sin).to_f64()).to_f32()
+    let half_pi: f32 = 1.5707964
+    let two_pi: f32 = 6.2831855
+    let a = angle + half_pi
+    let b = a - core.java_f2i(a / two_pi).to_f32() * two_pi
+    if b.to_f64() < 0.0 { b += two_pi }
+    if b >= 3.1415927 { -cos } else { cos }
+}
+
+priv fn java_sin_f(v: f32) -> f32 { worldgen.java_sin(v.to_f64()).to_f32() }
+
+/// Entity.getLookQuaternion transforming (x, y, z): rotationY(-yRot) then rotateX(xRot), in
+/// float, with the double fused multiply-add transform.
+pub fn look_transform(t: EffectTarget, x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let ay = -t.y_rot * DEG * 0.5
+    let sy = java_sin_f(ay)
+    let cy = cos_from_sin(sy, ay)
+    let ax = t.x_rot * DEG * 0.5
+    let sx = java_sin_f(ax)
+    let cx = cos_from_sin(sx, ax)
+    let zero: f32 = 0.0
+    let qx = cy * sx + zero * cx
+    let qy = sy * cx + zero * sx
+    let qz = zero * cx - sy * sx
+    let qw = cy * cx - zero * sx
+    let xx = qx * qx
+    let yy = qy * qy
+    let zz = qz * qz
+    let ww = qw * qw
+    let xy = qx * qy
+    let xz = qx * qz
+    let yz = qy * qz
+    let xw = qx * qw
+    let zw = qz * qw
+    let yw = qy * qw
+    let k = 1.0 / (xx + yy + zz + ww)
+    let rx = std.f64.fma(((xx - yy - zz + ww) * k).to_f64(), x, std.f64.fma((2.0 * (xy - zw) * k).to_f64(), y, (2.0 * (xz + yw) * k).to_f64() * z))
+    let ry = std.f64.fma((2.0 * (xy + zw) * k).to_f64(), x, std.f64.fma(((yy - xx - zz + ww) * k).to_f64(), y, (2.0 * (yz - xw) * k).to_f64() * z))
+    let rz = std.f64.fma((2.0 * (xz - yw) * k).to_f64(), x, std.f64.fma((2.0 * (yz + xw) * k).to_f64(), y, ((zz - xx - yy + ww) * k).to_f64() * z))
+    (rx, ry, rz)
+}
+
+priv fn vec3(c: nbt.Compound, key: str) -> (f64, f64, f64) {
+    let .Some(t) = c.get(key) else { return (0.0, 0.0, 0.0) }
+    let .Some(l) = t.as_list() else { return (0.0, 0.0, 0.0) }
+    if l.len() < 3 { return (0.0, 0.0, 0.0) }
+    (l[0].as_f64() ?? 0.0, l[1].as_f64() ?? 0.0, l[2].as_f64() ?? 0.0)
+}
+
+priv fn vec3i(c: nbt.Compound, key: str) -> (i32, i32, i32) {
+    let (x, y, z) = vec3(c, key)
+    (core.java_d2i(x), core.java_d2i(y), core.java_d2i(z))
+}
+
+priv fn level_field(c: nbt.Compound, key: str, level: i32) -> f32 {
+    if c.get(key) is .Some(t) { loot.level_value(t, level) } else { 0.0 }
+}
+
+priv fn opt(c: nbt.Compound, key: str) -> Option<nbt.Tag> {
+    if c.get(key) is .Some(t) { .Some(t.to_owned()) } else { .None }
+}
+
+priv fn block_of(x: f64, y: f64, z: f64, off: (i32, i32, i32)) -> (i32, i32, i32) {
+    let (ox, oy, oz) = off
+    (core.java_d2i(x.floor()) + ox, core.java_d2i(y.floor()) + oy, core.java_d2i(z.floor()) + oz)
+}
+
+priv fn in_spawnable_bounds(x: i32, y: i32, z: i32) -> bool {
+    y >= -20000000 && y < 20000000 && x >= -30000000 && z >= -30000000 && x < 30000000 && z < 30000000
+}
+
+/// The world action of one entity effect at `position`. `level_random` is the level random
+/// (summon_entity picks its type from it). Effects that are not world effects give nothing.
+pub fn world_actions(effect: nbt.Tag, level: i32, t: EffectTarget, x: f64, y: f64, z: f64, mut level_random: loot.Random) -> Vec<WorldAction> {
+    let out: Vec<WorldAction> = []
+    let .Some(c) = effect.as_compound() else { return out }
+    let kind = effect_kind(c)
+    if kind == "all_of" {
+        if c.get_list("effects") is .Some(list) {
+            for e in list {
+                for a in world_actions(e, level, t, x, y, z, mut level_random) { out.push(a.clone()) }
+            }
+        }
+        return out
+    }
+    if kind == "apply_impulse" {
+        let (dx, dy, dz) = vec3(c, "direction")
+        let (sx, sy, sz) = vec3(c, "coordinate_scale")
+        let m = level_field(c, "magnitude", level).to_f64()
+        let (rx, ry, rz) = look_transform(t, dx, dy, dz)
+        out.push(.Impulse { dx: rx * sx * m, dy: ry * sy * m, dz: rz * sz * m })
+        return out
+    }
+    if kind == "explode" {
+        let (ox, oy, oz) = vec3(c, "offset")
+        let knockback: Option<f32> = if c.get("knockback_multiplier") is .Some(k) { .Some(loot.level_value(k, level)) } else { .None }
+        out.push(.Explode {
+            x: x + ox, y: y + oy, z: z + oz,
+            radius: std.f32.max(level_field(c, "radius", level), 0.0),
+            attribute_to_user: (c.get_i64("attribute_to_user") ?? 0) != 0,
+            damage_type: (c.get_str("damage_type") ?? "").to_owned(),
+            knockback_multiplier: knockback,
+            immune_blocks: opt(c, "immune_blocks"),
+            create_fire: (c.get_i64("create_fire") ?? 0) != 0,
+            block_interaction: (c.get_str("block_interaction") ?? "none").to_owned(),
+            small_particle: opt(c, "small_particle"),
+            large_particle: opt(c, "large_particle"),
+            block_particles: opt(c, "block_particles"),
+            sound: opt(c, "sound"),
+        })
+        return out
+    }
+    if kind == "summon_entity" {
+        let (bx, by, bz) = block_of(x, y, z, (0, 0, 0))
+        if !in_spawnable_bounds(bx, by, bz) { return out }
+        let .Some(set) = c.get("entity") else { return out }
+        let types = loot.holder_set_names("minecraft:entity_type", set)
+        if types.is_empty() { return out }
+        let pick = types[level_random.next_int(types.len().to_i32()).to_u64()].clone()
+        out.push(.Summon { entity_type: pick, x: x, y: y, z: z, join_team: (c.get_i64("join_team") ?? 0) != 0 })
+        return out
+    }
+    if kind == "replace_block" {
+        let .Some(state) = c.get("block_state") else { return out }
+        let (bx, by, bz) = block_of(x, y, z, vec3i(c, "offset"))
+        out.push(.ReplaceBlock { x: bx, y: by, z: bz, predicate: opt(c, "predicate"), block_state: state.to_owned(), game_event: (c.get_str("trigger_game_event") ?? "").to_owned() })
+        return out
+    }
+    if kind == "set_block_properties" {
+        let .Some(props) = c.get("properties") else { return out }
+        let (bx, by, bz) = block_of(x, y, z, vec3i(c, "offset"))
+        out.push(.SetBlockProperties { x: bx, y: by, z: bz, properties: props.to_owned(), game_event: (c.get_str("trigger_game_event") ?? "").to_owned() })
+        return out
+    }
+    if kind == "run_function" {
+        out.push(.RunFunction { function: (c.get_str("function") ?? "").to_owned() })
+    }
+    out
+}

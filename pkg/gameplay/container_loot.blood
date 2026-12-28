@@ -26,22 +26,40 @@ priv fn put_loot_items(s: component.Schemas, mut be: world.BlockEntity, items: [
     be.data.put("Items", items_tag(s, items))
 }
 
-/// RandomizableContainer.unpackLootTable(null) of the block entity at a position.
-pub fn unpack_loot(s: component.Schemas, mut level: world.Level, mut mem: BlockMemory, x: i32, y: i32, z: i32) {
+/// RandomizableContainer.unpackLootTable(null) of the block entity at a position. LootTable.fill
+/// puts each stack with Container.setItem, which runs BlockEntity.setChanged for the containers
+/// other than decorated pots and hoppers (CrafterBlockEntity.setSlotState first).
+pub fn unpack_loot(s: component.Schemas, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, x: i32, y: i32, z: i32) needs { blocks.Host } {
     let .Some(found) = level.block_entity(x, y, z) else { return }
     let be = found
     if !be.data.contains("LootTable") { return }
     let items = loot_items(s, be)
-    unpack_into(s, mut level, mut mem, x, y, z, mut be.data, mut items)
+    let placements = unpack_into(s, mut level, mem, x, y, z, mut be.data, items)
     put_loot_items(s, mut be, items)
-    level.put_block_entity(x, y, z, be)
+    level.put_block_entity(x, y, z, be.clone())
+    let changes = be.kind != "minecraft:decorated_pot" && be.kind != "minecraft:hopper"
+    for (slot, st) in placements {
+        if be.kind == "minecraft:crafter" {
+            let c = load_crafter(be.data)
+            if slot < c.disabled.len() && c.disabled[slot] {
+                c.disabled[slot] = false
+                save_crafter(c, mut be.data)
+                level.put_block_entity(x, y, z, be.clone())
+                block_entity_changed(mut cx, mut level, x, y, z)
+            }
+        }
+        items[slot] = st.clone()
+        put_loot_items(s, mut be, items)
+        level.put_block_entity(x, y, z, be.clone())
+        if changes { block_entity_changed(mut cx, mut level, x, y, z) }
+    }
 }
 
 /// The loot unpack of a removed container (BlockEntity.preRemoveSideEffects, then
 /// Containers.dropContents): the saved data of the block entity that the level no longer holds
 /// and its slot count; answers the slot items after LootTable.fill, empty slots as empty compounds.
 /// A decorated pot keeps its one item in "item".
-pub fn removed_container_loot(s: component.Schemas, mut level: world.Level, mut mem: BlockMemory, x: i32, y: i32, z: i32, data: nbt.Compound, size: i32) -> Vec<nbt.Compound> {
+pub fn removed_container_loot(s: component.Schemas, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, x: i32, y: i32, z: i32, data: nbt.Compound, size: i32) -> Vec<nbt.Compound> {
     let n: u64 = if size > 0 { size.to_u64() } else { 0 }
     let saved = data.clone()
     let pot = n == 1 && !saved.contains("Items")
@@ -53,16 +71,17 @@ pub fn removed_container_loot(s: component.Schemas, mut level: world.Level, mut 
     } else {
         stacks_from_data(s, saved, n)
     }
-    unpack_into(s, mut level, mut mem, x, y, z, mut saved, mut items)
+    for (slot, st) in unpack_into(s, mut level, mem, x, y, z, mut saved, items) { items[slot] = st.clone() }
     [stack_compound(s, st) for st in items]
 }
 
 /// The common part of unpackLootTable: the loot table and its seed leave the data, then
-/// LootTable.fill with the CHEST parameters at the block center puts the loot into `items`.
-priv fn unpack_into(s: component.Schemas, mut level: world.Level, mut mem: BlockMemory, x: i32, y: i32, z: i32, mut data: nbt.Compound, mut items: Vec<component.Stack>) {
+/// LootTable.fill with the CHEST parameters at the block center answers the slots and stacks to
+/// put into `items`, in vanilla's order.
+priv fn unpack_into(s: component.Schemas, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, x: i32, y: i32, z: i32, mut data: nbt.Compound, items: [component.Stack]) -> Vec<(u64, component.Stack)> {
     let table: str = match data.get_str("LootTable") {
         .Some(t) => t.to_owned(),
-        .None => return,
+        .None => return [],
     }
     let seed = data.get_i64("LootTableSeed") ?? 0
     let _ = data.remove("LootTable")
@@ -72,19 +91,23 @@ priv fn unpack_into(s: component.Schemas, mut level: world.Level, mut mem: Block
         loot.Random.new(seed)
     } else {
         match sequence {
-            .Some(key) => mem.sequences.take(key, mem.world_seed),
+            .Some(key) => mem.with_mutex { m => m.sequences.take(key, m.world_seed) },
             .None => loot.Random.from_legacy(level.rng),
         }
     }
     let ctx = loot.Context { origin: .Some(loot.Pos3 { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5 }), random }
     let stacks = loot.get_table_items(s, table, mut ctx)
-    fill_container(s, mut items, stacks, mut ctx.random)
+    let placements = fill_placements(s, items, stacks, mut ctx.random)
     if seed == 0 {
         match sequence {
-            .Some(key) => mem.sequences.put(key, ctx.random),
+            .Some(key) => {
+                let r = ctx.random
+                mem.with_mutex { m => m.sequences.put(key, r) }
+            },
             .None => level.rng = ctx.random.legacy,
         }
     }
+    placements
 }
 
 /// Util.shuffle.
@@ -115,8 +138,10 @@ priv fn next_between(mut r: loot.Random, min: i32, max: i32) -> i32 {
     if min >= max { min } else { r.next_int(max - min + 1) + min }
 }
 
-/// LootTable.fill: empty slots in random order, stacks split to spread over them.
-pub fn fill_container(s: component.Schemas, mut items: Vec<component.Stack>, move stacks: Vec<component.Stack>, mut r: loot.Random) {
+/// LootTable.fill: empty slots in random order, stacks split to spread over them. Answers each
+/// slot and its stack in the order of the setItem calls.
+pub fn fill_placements(s: component.Schemas, items: [component.Stack], move stacks: Vec<component.Stack>, mut r: loot.Random) -> Vec<(u64, component.Stack)> {
+    let placements: Vec<(u64, component.Stack)> = []
     let available: Vec<u64> = []
     for i in 0..items.len() {
         if items[i].is_empty() { available.push(i) }
@@ -141,8 +166,10 @@ pub fn fill_container(s: component.Schemas, mut items: Vec<component.Stack>, mov
     for st in splittable { result.push(st.clone()) }
     shuffle_stacks(mut result, mut r)
     for st in result {
-        if available.is_empty() { return }
+        if available.is_empty() { break }
         let slot = available.pop() ?? 0
-        items[slot] = if st.is_empty() { component.Stack.empty() } else if st.count > std.num.min(99, item.max_stack_size(s, st)) { st.with_count(std.num.min(99, item.max_stack_size(s, st))) } else { st.clone() }
+        let placed = if st.is_empty() { component.Stack.empty() } else if st.count > std.num.min(99, item.max_stack_size(s, st)) { st.with_count(std.num.min(99, item.max_stack_size(s, st))) } else { st.clone() }
+        placements.push((slot, placed))
     }
+    placements
 }

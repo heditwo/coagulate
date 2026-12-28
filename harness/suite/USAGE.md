@@ -4,7 +4,7 @@ Run from the repository root. Use the x570 for every lab run. Use the lab images
 and cached data from the harness setup. Generate the local registry tables with
 `python3 tools/codegen/gen.py --no-extract` when the extractor cache is ready.
 Nightly and exhaustive matrices read `blocks.json` and `entities.json` from
-`~/.cache/coagulate/extract/26.4.1/by-source/73af8fd694edbeaf/`.
+`~/.cache/coagulate/extract/26.4.1/by-source/f40d60b6d9f73dc5/`.
 The suite checks the full extractor stamp. It checks the block entity
 captures and the lists of variable fields against the generated tables.
 Fast, restart and real-client runs do not load the generated matrix tables.
@@ -153,10 +153,18 @@ Select the lowest tier that must run this case. Example:
   It drops removed entities and clears the records on respawn.
   For `attack`, the suite checks the same target ID and requires a
   `punch` packet after the attack in the same step.
+  The `attack-pig` case checks health, hurt time, motion and position
+  through tick 16. The pig has no AI. The hit changes its motion at
+  tick 6, and its position stays fixed. Hurt time returns to zero at
+  tick 15. A tracker packet across a tick boundary is a strict failure
+  even when all 68 readings match.
   The `saddle-pig` case requires both a change in player inventory and
   a change in the pig's saddle slot. Use `execute if items entity
   @e[tag=TAG,limit=1] saddle minecraft:saddle` for this slot. The only
   valid replies are `Test failed` and `Test passed. Count: 1`.
+  The separate query `execute if slots entity @e[tag=TAG,limit=1] saddle`
+  must return `Test passed. Count: 1` on all four ticks. The empty slot
+  exists before the player equips the pig.
   For `dig` in 26.4.1 use action 0 to start and 3 to stop. Action 1 changes
   the destroy direction. For example: `{"dig":["Probe",4,64,4,3]}`.
   The suite checks the action, block coordinates, top face and positive
@@ -288,6 +296,17 @@ shared server. The `unavailable` probes check rejection of commands that
 the default dedicated server excludes. A parse error for an available
 path is a failed probe, even if both servers give the same error.
 
+To check syntax without executing any generated commands, use
+`python3 -m harness.suite.command_syntax --pack "$world/datapacks/check"`.
+Use a new flat vanilla world on the x570. Enable `vanilla,file/check`
+and set `function-permission-level=4` for this check. Each function has
+one command and an invalid second line. Vanilla must reject the second
+line for an available path and the first line for an unavailable path.
+Stop the server after startup. Check its full console log with
+`python3 -m harness.suite.command_syntax --log "$log"`. The function
+names include a digest of the probe ID and command. This check gives
+no credit for execution or parity.
+
 Use a separate world for each dimension, portal and pack probe.
 For `dimensions`, select the specified preset and compare the full chunk
 at the probe position, from `min_y` through `min_y + height - 1`.
@@ -321,6 +340,17 @@ arguments. The instance block stays cleared through tick 2. It finishes
 on tick 3. In the exhaustive tier, use `--match test-enclosure` to check
 all 25 barrier positions before and after completion. Use
 `--match test-grid` to check nine instances across two rows.
+Use `--match test-verify` to sample four positions on a ten-by-ten grid.
+Check the initial rotation and the next three rotations at ticks 3, 6
+and 9. The last batch must finish on tick 12. Use
+`--match test-retry` for two runs at the same position. The test block
+stays cleared through tick 5 and finishes on tick 6.
+Use `--match test-release` to check the forced chunks. Both the
+structure chunk and an unrelated chunk must stay marked through tick 2.
+The batch must release both chunks on tick 3.
+Use `--match test-stop` to check empty and missing selections, start
+the wildcard selection and stop it at tick 2. The test block must stay
+cleared. The roof barrier and the forced chunk must stay in place.
 
 Each line gives one probe ID, registry, entry, class, variant, position
 and details. The details include the world seed and the observation
@@ -333,10 +363,38 @@ server recordings can establish parity.
 Use `python3 -m harness.suite.parity_report blocks RUN/parity.json` to
 summarize the runner results by registry entry, class and variant. For
 separate batches, supply all the files in one command. Select the same
-group and optional `--variant` as the generator. The report checks IDs
-against a new plan. It fails if a probe failed or is missing. A duplicate,
+group and optional `--variant` as the generator. Each result must contain
+the full probe plus `status` and `diffs`. The report compares all fields
+and JSON types against a new plan, including coordinates, state IDs,
+and tick windows. It fails if a probe failed or is missing. A duplicate,
 unexpected or inconsistent row invalidates the report. This command
 summarizes runner decisions. It does not replay the raw evidence.
+
+For a placement batch, use
+`python3 -m harness.suite.placement_reads RUN --batch 0 --size 256`.
+Supply the same zero-based batch number and size as the runner. This
+also works for a selection of states. Replace `--batch 0 --size 256`
+with e.g. `--state-ids 8 9 139 140 141` in execution order. Use
+`--candidate-image "$IMAGE_ID"` to check the recorded ID against an
+independent value. Both result files must list the same probes. The
+check regenerates the probes and checks the commands and replies in
+each lane. It requires a game time reading after the freeze and another
+after the last block query. Both readings in a lane must match. Older
+captures without these readings fail. This check gives no credit for
+saved worlds, candidate identity or overall parity.
+
+Add `--variant debug` for the debug grid. The server must load each
+chunk once, wait 40 ticks and read the generated cells without
+`setblock`. In this preset the weather rule is already false.
+
+For summons, use
+`python3 -m harness.suite.summon_reads RUN --batch 0 --size 2`.
+Use the runner's batch number and size. Supply `--candidate-image`
+to check an independent image ID. This checks both result files,
+all setup replies, one match per selector, the UUIDs, and the typed
+position, motion and rotation at ticks 0, 1, 4 and 20. A successful
+check confirms the reads only. Entity data can still differ between
+lanes, and the saved worlds need a separate check.
 
 Use `python3 -m harness.suite.parity_report all RUN1/parity.json RUN2/parity.json`
 to check all groups together. Supply results from each batch once.
@@ -380,10 +438,18 @@ in a single `minecraft:custom_data` component. A missing or changed stack
 invalidates all observations for the case.
 
 Use `--restart` to select only cases with saved containers. After each save,
-the suite stops the server, starts the same container and repeats the block
+the suite stops the server, starts the same container and repeats the data
 queries without the setup commands. The suite checks the container ID and
 start times, compares the reloaded stacks with the save and compares the
 full block data between lanes. These checks add no ticks to the report.
+
+Use `nightly --self --restart --area entities --match chest-vehicles`
+to check acacia boats and bamboo rafts. Each family includes a plain
+vehicle, an empty chest, a chest with components in slots 0 and 26, and
+two unopened loot tables, one with an explicit seed. Each UUID must
+identify exactly one root entity in chunk `(0, 0)`. A second occurrence
+in any entity chunk or passenger list fails the check. Check the inventory and loot fields
+in live data, the entity region and the reloaded data.
 
 For active timers, use `"finish":["forceload remove -16 -16 15 15",{"save":true}]`.
 The server releases the four chunks before the save. After restart the

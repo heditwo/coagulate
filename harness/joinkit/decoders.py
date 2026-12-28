@@ -848,6 +848,7 @@ DECODERS = {
     ("play", "remove_entities"): remove_entities,
     ("play", "player_info_update"): player_info_update,
     ("play", "update_attributes"): update_attributes,
+    ("play", "update_tags"): update_tags,
     ("play", "update_recipes"): recipes.update_recipes,
     ("play", "update_advancements"): extra.update_advancements,
     ("play", "sound"): extra.sound,

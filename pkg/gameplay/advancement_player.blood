@@ -259,26 +259,35 @@ pub fn PlayerAdvancements.criteria_where(pa: PlayerAdvancements, i: u64, done: b
     out
 }
 
-/// AdvancementRewards.grant: experience, loot, recipes, function. Coagulate gap: loot and
-/// functions are not given yet.
+/// AdvancementRewards.grant: experience, loot, recipes, function (Event.RewardFunction).
 pub fn Game.grant_rewards(mut g: Game, mut p: PlayerState, i: u64) {
     g.give_experience_points(mut p, g.advancements.all[i].reward_experience)
-    let recipes = g.advancements.all[i].reward_recipes.clone()
-    if !recipes.is_empty() { let _ = g.award_recipes(mut p, recipes) }
-}
-
-/// SimpleCriterionTrigger.trigger: the listeners of a trigger type, in HashMap order, that pass
-/// `accept`, then the awards in that order.
-pub fn Game.trigger(mut g: Game, mut p: PlayerState, trigger: str, accept: Criterion -> bool) {
-    let .Some(l) = p.adv.listeners.get_view(trigger) else { return }
-    let matched: Vec<(u64, str)> = []
-    for slot in l.order.order() {
-        let (adv, crit) = l.keys[slot]
-        for cr in g.advancements.all[adv].criteria {
-            if cr.name == crit && accept(cr) { matched.push((adv, crit.clone())) }
+    let tables = g.advancements.all[i].reward_loot.clone()
+    let changes = false
+    for table in tables {
+        let ctx = loot.Context {
+            origin: .Some(loot.Pos3 { x: p.x, y: p.y, z: p.z }),
+            this_entity: .Some(g.loot_entity(p)),
+            random: loot.Random.from_legacy(g.random),
+        }
+        let items = loot.get_table_items(g.items, table, mut ctx)
+        g.random = ctx.random.legacy
+        for st in items {
+            let rest = st.clone()
+            if p.inventory.add(g.items, mut rest, p.has_infinite_materials()) {
+                let a = p.random.next_float()
+                let b = p.random.next_float()
+                if sound_id_of("minecraft:entity.item.pickup") is .Some(sid) { g.sound_at_player(p, sid, 0.2, ((a - b) * 0.7 + 1.0) * 2.0, 0) }
+                changes = true
+            } else {
+                g.drops.push(Drop { player: p.id, stack: rest, thrown: false, targeted: true })
+            }
         }
     }
-    for (adv, crit) in matched { let _ = g.award(mut p, adv, crit) }
+    if changes { g.broadcast_current_menu(mut p) }
+    let recipes = g.advancements.all[i].reward_recipes.clone()
+    if !recipes.is_empty() { let _ = g.award_recipes(mut p, recipes) }
+    if g.advancements.all[i].reward_function is .Some(f) { g.emit(.RewardFunction { player: p.id, function: f.clone() }) }
 }
 
 /// PlayerAdvancements.flushDirty: Update Advancements when something changed.
@@ -354,11 +363,33 @@ pub fn Game.update_advancements_event(g: Game, p: PlayerState, reset: bool, adde
 
 // ---- Triggers ----
 
+/// SimpleCriterionTrigger.trigger: the listeners of a trigger type in HashMap order whose
+/// criterion matches (progress.criterion_matches), then the awards in that order.
+pub fn Game.fire(mut g: Game, mut p: PlayerState, trigger: str, fired: progress.Fired) {
+    if !p.adv.listeners.contains(trigger) { return }
+    let ctx = g.player_context(p)
+    g.fire_in(mut p, trigger, fired, mut ctx)
+}
+
+/// Game.fire with a player context that the caller filled (location facts).
+pub fn Game.fire_in(mut g: Game, mut p: PlayerState, trigger: str, fired: progress.Fired, mut ctx: loot.Context) {
+    let .Some(l) = p.adv.listeners.get_cloned(trigger) else { return }
+    let matched: Vec<(u64, str)> = []
+    for slot in l.order.order() {
+        let (adv, crit) = l.keys[slot]
+        for cr in g.advancements.all[adv].criteria {
+            if cr.name == crit && progress.criterion_matches(g.items, trigger, cr.conditions, fired, mut ctx) { matched.push((adv, crit.clone())) }
+        }
+    }
+    g.random = ctx.random.legacy
+    for (adv, crit) in matched { let _ = g.award(mut p, adv, crit) }
+}
+
 /// InventoryChangeTrigger.trigger.
 pub fn Game.trigger_inventory_changed(mut g: Game, mut p: PlayerState, changed: component.Stack) {
-    let full: i64 = 0
-    let empty: i64 = 0
-    let occupied: i64 = 0
+    let full: i32 = 0
+    let empty: i32 = 0
+    let occupied: i32 = 0
     for st in p.inventory.items {
         if st.is_empty() {
             empty += 1
@@ -367,61 +398,18 @@ pub fn Game.trigger_inventory_changed(mut g: Game, mut p: PlayerState, changed: 
             if st.count >= item.max_stack_size(g.items, st) { full += 1 }
         }
     }
-    let inv = p.inventory.items.clone()
-    let schemas = g.items
-    g.trigger(mut p, "minecraft:inventory_changed") { cr => inventory_matches(schemas, cr.conditions, inv, changed, full, empty, occupied) }
-}
-
-priv fn in_bounds(t: Option<view nbt.Tag>, v: i64) -> bool {
-    let .Some(b) = t else { return true }
-    if b.as_i64() is .Some(n) { return v == n }
-    let .Some(c) = b.as_compound() else { return true }
-    if c.get_i64("min") is .Some(lo) { if v < lo { return false } }
-    if c.get_i64("max") is .Some(hi) { if v > hi { return false } }
-    true
-}
-
-priv fn inventory_matches(s: component.Schemas, cond: nbt.Tag, inv: [component.Stack], changed: component.Stack, full: i64, empty: i64, occupied: i64) -> bool {
-    let .Some(c) = cond.as_compound() else { return true }
-    if c.contains("player") { return false }
-    if c.get_compound("slots") is .Some(slots) {
-        if !in_bounds(slots.get("occupied"), occupied) || !in_bounds(slots.get("full"), full) || !in_bounds(slots.get("empty"), empty) { return false }
-    }
-    let .Some(items) = c.get_list("items") else { return true }
-    if items.is_empty() { return true }
-    if items.len() == 1 { return !changed.is_empty() && item_matches(s, items[0], changed) }
-    let left: Vec<nbt.Tag> = items.to_owned()
-    for st in inv {
-        if left.is_empty() { return true }
-        if st.is_empty() { continue }
-        let kept: Vec<nbt.Tag> = []
-        for pred in left {
-            if !item_matches(s, pred, st) { kept.push(pred.clone()) }
-        }
-        left = kept
-    }
-    left.is_empty()
-}
-
-priv fn item_matches(s: component.Schemas, pred: nbt.Tag, st: component.Stack) -> bool {
-    !st.is_empty() && loot.item_predicate(s, pred, st)
+    let items = p.inventory.items.clone()
+    g.fire(mut p, "minecraft:inventory_changed", .Inventory { items, changed: changed.clone(), full, empty, occupied })
 }
 
 /// RecipeUnlockedTrigger.
 pub fn Game.trigger_recipe_unlocked(mut g: Game, mut p: PlayerState, recipe: str) {
-    g.trigger(mut p, "minecraft:recipe_unlocked") { cr => recipe_matches(cr.conditions, recipe) }
-}
-
-priv fn recipe_matches(cond: nbt.Tag, recipe: str) -> bool {
-    let .Some(c) = cond.as_compound() else { return false }
-    if c.contains("player") { return false }
-    let .Some(r) = c.get_str("recipe") else { return false }
-    component.full_id(r.to_owned()) == recipe
+    g.fire(mut p, "minecraft:recipe_unlocked", .RecipeUnlocked { recipe: recipe.clone() })
 }
 
 /// PlayerTrigger TICK: every tick for every player.
 pub fn Game.trigger_tick(mut g: Game, mut p: PlayerState) {
-    g.trigger(mut p, "minecraft:tick") { cr => no_player_condition(cr.conditions) }
+    g.fire(mut p, "minecraft:tick", .Player)
 }
 
 /// PlayerTrigger LOCATION (ServerPlayer.doTick every 20 ticks). `locations` are the world facts
@@ -430,57 +418,17 @@ pub fn Game.trigger_location(mut g: Game, mut p: PlayerState, locations: Vec<loo
     if !p.adv.listeners.contains("minecraft:location") { return }
     let ctx = g.player_context(p)
     ctx.locations = locations.clone()
-    let schemas = g.items
-    g.trigger(mut p, "minecraft:location") { cr => player_condition_matches(schemas, cr.conditions, ctx) }
+    g.fire_in(mut p, "minecraft:location", .Player, mut ctx)
 }
 
-priv fn player_condition_matches(s: component.Schemas, cond: nbt.Tag, ctx: loot.Context) -> bool {
-    let .Some(c) = cond.as_compound() else { return true }
-    let .Some(player) = c.get("player") else { return true }
-    let local = ctx.clone()
-    loot.condition(s, player.to_owned(), mut local)
-}
-
-/// EffectsChangedTrigger: `source` is the entity that gave the effect.
+/// EffectsChangedTrigger: `source` is the entity that gave the effect. Coagulate gap: gameplay
+/// has no entity facts for the source, so a `source` condition does not match.
 pub fn Game.trigger_effects_changed(mut g: Game, mut p: PlayerState, source: Option<u64>) {
     if !p.adv.listeners.contains("minecraft:effects_changed") { return }
-    let ctx = g.player_context(p)
-    let effects = p.effects.clone()
-    let schemas = g.items
-    let has_source = source.is_some()
-    g.trigger(mut p, "minecraft:effects_changed") { cr => player_condition_matches(schemas, cr.conditions, ctx) && effects_changed_matches(cr.conditions, effects, has_source) }
+    let _ = source
+    let effects = g.loot_entity(p).effects.clone()
+    g.fire(mut p, "minecraft:effects_changed", .Effects { effects, source: .None })
 }
-
-priv fn effects_changed_matches(cond: nbt.Tag, effects: [Effect], has_source: bool) -> bool {
-    let .Some(c) = cond.as_compound() else { return true }
-    if c.get_compound("effects") is .Some(wanted) {
-        for w in wanted.entries() {
-            let id = component.full_id(w.key)
-            let found = loop (k: u64 = 0) {
-                if k >= effects.len() { break Option<Effect>.None }
-                if effects[k].id == id { break .Some(effects[k].clone()) }
-                continue(k + 1)
-            }
-            let .Some(e) = found else { return false }
-            let .Some(pred) = w.value.as_compound() else { continue }
-            if !in_bounds(pred.get("amplifier"), e.amplifier.to_i64()) || !in_bounds(pred.get("duration"), e.duration.to_i64()) { return false }
-            if pred.get_i64("ambient") is .Some(v) { if (v != 0) != e.ambient { return false } }
-            if pred.get_i64("visible") is .Some(v) { if (v != 0) != e.show_particles { return false } }
-        }
-    }
-    if c.contains("source") {
-        if !has_source { return false }
-        // Coagulate gap: the entity predicate of the source is not evaluated yet.
-        return false
-    }
-    true
-}
-
-priv fn no_player_condition(t: nbt.Tag) -> bool {
-    let .Some(c) = t.as_compound() else { return true }
-    !c.contains("player")
-}
-
 // ---- Recipe book ----
 
 /// ServerRecipeBook.addRecipes: new, not special recipes; one Recipe Book Add for all of them.

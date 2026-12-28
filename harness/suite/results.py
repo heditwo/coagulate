@@ -5,18 +5,18 @@ from harness.diff import anvil, compare_runs, snbt
 from harness.diff.plan import PRELUDE
 from harness.joinkit import wire
 from harness.joinkit.decoders import blocks_report
-from . import gametest
-from .records import read_json
+from . import gametest, vehicles
+from .records import read_json, same_input
 from .chat import chat_inputs
 from .client_profile import online
-from .entity_data import entity_vector, living_value, structure_data, tagged_entity_data
+from .entity_data import entity_vector, living_value, pig_attack_reading, structure_data, tagged_entity_data
 from .inventory import missing_actions
 from .portals import transfer_failure, transfer_steps
 from .recipe_book import book_failure
 from .saved import (BLOCK_QUERY, PLACED_STACK, RELEASE_ARENA, RELEASE_REPLY, block_data,
                     reloaded, stacks, world_problem)
-from .scenario import (BLOCK_TEST, CONTROL_FIELDS, CONTROL_REPLIES, ENTITY_COUNT, SADDLE_TEST,
-                       check_observations, check_players, initial_inventories)
+from .scenario import (BLOCK_TEST, CONTROL_FIELDS, CONTROL_REPLIES, ENTITY_COUNT, SADDLE_SLOT, SADDLE_TEST,
+                       FORCE_QUERY, HARNESS, check_observations, check_players, compile_case, initial_inventories)
 from .sound import command_pitch, pitches
 from .trace import barrier_failure, client_barrier_failure, complete_trace
 from .trees import check_tree, compare_trees, setup_reply, tree_box
@@ -155,14 +155,10 @@ def nbt_field(diff, candidate):
         return ""
 
 
-def same_input(actual, planned):
-    if type(actual) is not type(planned):
-        return False
-    if isinstance(planned, list):
-        return len(actual) == len(planned) and all(same_input(a, b) for a, b in zip(actual, planned))
-    if isinstance(planned, dict):
-        return actual.keys() == planned.keys() and all(same_input(actual[k], v) for k, v in planned.items())
-    return actual == planned
+def force_reply(query, forced):
+    x, z = (int(value) // 16 for value in query.groups())
+    status = "marked" if forced else "not marked"
+    return f"Chunk at [{x}, {z}] in minecraft:overworld is {status} for force loading"
 
 
 def observation_indices(scenario):
@@ -224,11 +220,23 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
     plan = [{"rcon": command, "note": (None, "prelude")} for command in prelude] + scenario["steps"]
     observations = observation_indices(scenario)
     check_observations(scenario["steps"])
+    vehicle_case = scenario["name"] == "entities--" + vehicles.NAME
+    if vehicle_case:
+        expected = compile_case("entities", vehicles.NAME, vehicles.case())
+        if scenario.get("restart"):
+            expected["restart"] = True
+        if not same_input(scenario, expected):
+            raise ValueError("Incomplete chest vehicle plan")
+    if scenario["name"] == "gameplay--attack-pig":
+        case = read_json((HARNESS / "scenarios/suite/gameplay/attack-pig.json").read_text())
+        case.pop("tier")
+        if not same_input(scenario, compile_case("gameplay", "attack-pig", case)):
+            raise ValueError("Incomplete pig attack setup or observation window")
     test_plan = gametest.expected_plan(scenario["name"])
     if test_plan is not None and not same_input(scenario, test_plan):
         raise ValueError("Incomplete GameTest setup or observation window")
     if test_plan is not None:
-        test_replies, rotation = gametest.start(scenario["name"])
+        test_replies, rotation, completion = gametest.start(scenario["name"])
     placed = initial_inventories(scenario["steps"])
     if scenario.get("reference_runs", 1) != 1 or any(folder.glob("java-ref-*")):
         raise ValueError("Suite cases require exactly one reference lane")
@@ -325,18 +333,30 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
             if i in observations and kind == "client_block" and record["output"] not in block_states():
                 issues.append((index, lane + ".invalid_block_state"))
                 checked.discard(i)
+            force = FORCE_QUERY.fullmatch(step.get("rcon", "")) if i in observations else None
+            if force and record["output"] not in (force_reply(force, True), force_reply(force, False)):
+                issues.append((index, lane + ".invalid_force_query"))
+                checked.discard(i)
             if test_plan is not None:
                 if step.get("rcon") in test_replies and record["output"] != test_replies[step["rcon"]]:
                     issues.append((index, lane + ".test_start"))
                     checked.clear()
                 if i in observations:
-                    if field.startswith("wall_"):
-                        valid = record["output"] == ("Test passed" if tick < 3 else "Test failed")
+                    active = completion is None or tick < completion
+                    if force:
+                        valid = record["output"] == force_reply(force, active)
+                    elif field.startswith("wall_"):
+                        valid = record["output"] == ("Test passed" if active else "Test failed")
                     else:
-                        valid = gametest.successful_instance(record, tick, rotation)
+                        turn = gametest.ROTATIONS[min(tick // 3, 3)] if rotation is None else rotation
+                        valid = gametest.successful_instance(record, tick, turn, completion)
                     if not valid:
                         issues.append((index, lane + ".test_instance"))
                         checked.discard(i)
+            if (scenario["name"] == "gameplay--attack-pig" and i in observations
+                    and not pig_attack_reading(tick, field, record["output"])):
+                issues.append((index, lane + ".attack_target"))
+                checked.discard(i)
             if scenario["profile"] == "village":
                 if i in observations and not structure_data(record["input"], record["output"]):
                     issues.append((index, lane + ".missing_structure_data"))
@@ -359,6 +379,10 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
             if (i in observations and kind == "rcon" and ENTITY_COUNT.fullmatch(record["input"])
                     and record["output"] != "Test failed" and not POSITIVE_COUNT.fullmatch(record["output"])):
                 issues.append((index, lane + ".invalid_entity_count"))
+                checked.discard(i)
+            if (i in observations and kind == "rcon" and SADDLE_SLOT.fullmatch(record["input"])
+                    and record["output"] != "Test passed. Count: 1"):
+                issues.append((index, lane + ".missing_saddle_slot"))
                 checked.discard(i)
             if (i in observations and kind == "rcon" and SADDLE_TEST.fullmatch(record["input"])
                     and record["output"] not in ("Test failed", "Test passed. Count: 1")):
@@ -423,6 +447,8 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                     issues.append((index, lane + ".item_replace"))
                     checked.difference_update(range(i, len(scenario["steps"])))
             if field in containers:
+                if vehicle_case:
+                    vehicles.reading(field, record)
                 containers[field] = record
             if tick == 0 and i in observations and kind == "rcon" and record["input"] in placed:
                 contents = stacks(block_data(record)["Items"])
@@ -444,19 +470,23 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
             if "save" in step:
                 if record["output"] != "Saving the game (this may take a moment!)Saved the game":
                     issues.append((index, lane + ".save_failed"))
-                problem = world_problem(path.parent / "world", containers)
+                world = path.parent / "world"
+                problem = world_problem(world, {} if vehicle_case else containers)
+                if not problem and vehicle_case:
+                    problem = vehicles.saved_problem(world, containers)
                 if not problem and "tree" in scenario:
                     trees[lane] = tree_box(anvil.read_chunks(path.parent / "world"))
                 if not problem and scenario.get("restart"):
                     setup, readings = reloaded(path.parent, scenario, server)
-                    problem = world_problem(path.parent / "world", readings)
+                    problem = vehicles.saved_problem(world, readings) if vehicle_case else world_problem(world, readings)
                     if problem:
                         problem = "reload." + problem
                     else:
-                        reloads[lane] = setup, {key: block_data(row) for key, row in readings.items()}
+                        decode = vehicles.reading if vehicle_case else lambda key, row: block_data(row)
+                        reloads[lane] = setup, {key: decode(key, row) for key, row in readings.items()}
                         if plan[index - 1].get("rcon") == RELEASE_ARENA:
                             for key, row in containers.items():
-                                if block_data(row) != reloads[lane][1][key]:
+                                if decode(key, row) != reloads[lane][1][key]:
                                     issues.append((index, lane + ".reload.block_data." + key))
                 if problem:
                     issues.append((index, lane + "." + problem))

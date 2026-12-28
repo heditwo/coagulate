@@ -34,15 +34,28 @@ def living_value(path, output):
     if not name or not found:
         return False
     if path == "HurtTime":
-        return bool(re.fullmatch(r"(?:0|[1-9]\d{0,4})s", payload)) and int(payload[:-1]) <= 32767
-    if path == "Health" and re.fullmatch(r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?f", payload):
+        return bool(re.fullmatch(r"(?:0|[1-9][0-9]{0,4})s", payload)) and int(payload[:-1]) <= 32767
+    if path == "Health" and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?f", payload):
         return finite_scalar(payload, "f")
     return False
 
 
+def pig_attack_reading(tick, field, output):
+    name, found, payload = output.partition(" has the following entity data: ")
+    if name != "Pig" or not found:
+        return False
+    if field == "health":
+        return payload == ("10.0f" if tick < 6 else "9.0f")
+    if field == "hurt_time":
+        return payload == f"{max(0, 15 - tick) if tick >= 6 else 0}s"
+    if field == "motion":
+        return payload == ("[0.0d, 0.0d, 0.0d]" if tick < 6 else "[0.0d, 0.0d, -0.4000000059604645d]")
+    return field == "position" and payload == "[5.5d, 65.0d, 5.5d]"
+
+
 def tagged_entity_data(tag, output):
-    _, found, payload = output.partition(" has the following entity data: ")
-    if not found:
+    name, found, payload = output.partition(" has the following entity data: ")
+    if not name.strip() or not found:
         return False
     data = snbt.parse(payload)
     if not isinstance(data, dict) or not isinstance(data.get("Tags"), list) or f'"{tag}"' not in data["Tags"]:
@@ -63,8 +76,8 @@ def tagged_entity_data(tag, output):
 
 def structure_data(command, output):
     path = command.rsplit(" ", 1)[-1]
-    _, found, payload = output.partition(" has the following entity data: ")
-    if not found:
+    name, found, payload = output.partition(" has the following entity data: ")
+    if not name.strip() or not found:
         return False
     value = snbt.parse(payload)
     if path == "LeftHanded":

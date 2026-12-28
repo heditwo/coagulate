@@ -1,15 +1,8 @@
 // The server tickers of furnaces, brewing stands and crafters on the saved form of their block
-// entities. pkg/blocks calls them in vanilla's ticker order through BlockHooks.tick_block_entity.
-//
-// Coagulate gap: a block state change from these tickers (a furnace that lights or goes out, the
-// bottles of a brewing stand, a crafter that stops crafting) and BlockEntity.setChanged have no
-// light, neighbour, shape or comparator updates, because the host op gets no pkg/blocks context.
+// entities. pkg/blocks calls them in vanilla's ticker order through GameplayHost.tick_block_entity.
+// Their block changes go through pkg/blocks (Level.setBlock), and the block entity data is in the
+// level before each change, as vanilla's block entities hold it live.
 namespace gameplay
-
-/// Level.setBlock from a host op (see the gap above).
-priv fn host_set_block(mut level: world.Level, x: i32, y: i32, z: i32, state: u32, flags: u32) {
-    let _ = level.set_block(x, y, z, state, flags)
-}
 
 /// The loot context of a block entity (BaseContainerBlockEntity.getLootContext) with a random.
 pub fn block_entity_context(mut level: world.Level, x: i32, y: i32, z: i32, move random: loot.Random) -> loot.Context {
@@ -48,25 +41,25 @@ priv fn host_drop(mut level: world.Level, s: component.Schemas, x: i32, y: i32, 
 
 /// The server ticker of a block entity that gameplay owns, for pkg/blocks' ticker loop.
 /// Beacons tick in Game.tick_block_entities, because their effects change gameplay's players.
-pub fn tick_owned_block_entity(s: component.Schemas, recipes: Recipes, mut level: world.Level, mut mem: BlockMemory, x: i32, y: i32, z: i32, state: u32) needs { blocks.EntityHost } {
+pub fn tick_owned_block_entity(s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, x: i32, y: i32, z: i32, state: u32) needs { blocks.Host } {
     let .Some(be) = peek_block_entity(level, x, y, z) else { return }
     let kind = be.kind.clone()
     if is_furnace_kind(kind) {
-        tick_furnace_data(s, recipes, mut level, mut mem, x, y, z, kind)
+        tick_furnace_data(s, recipes, mut cx, mut level, mem, x, y, z, kind)
     } else if kind == "minecraft:brewing_stand" {
-        tick_brewing_data(s, recipes, mut level, mut mem, x, y, z)
+        tick_brewing_data(s, recipes, mut cx, mut level, mem, x, y, z)
     } else if kind == "minecraft:hopper" {
-        tick_hopper(s, recipes, mut level, mut mem, x, y, z, state)
+        tick_hopper(s, recipes, mut cx, mut level, mem, x, y, z, state)
     } else if kind == "minecraft:crafter" {
-        tick_crafter_data(mut level, x, y, z, state)
+        tick_crafter_data(mut cx, mut level, x, y, z, state)
     }
 }
 
 /// AbstractFurnaceBlockEntity.serverTick.
 // Java int arithmetic: saved counters can hold any int, and vanilla wraps.
 @overflow(wrap)
-pub fn tick_furnace_data(s: component.Schemas, recipes: Recipes, mut level: world.Level, mut mem: BlockMemory, x: i32, y: i32, z: i32, kind: str) needs { blocks.EntityHost } {
-    let .Some(found) = load_inv(s, mut level, mut mem, x, y, z) else { return }
+pub fn tick_furnace_data(s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, x: i32, y: i32, z: i32, kind: str) needs { blocks.Host } {
+    let .Some(found) = load_inv(s, mut cx, mut level, mem, x, y, z) else { return }
     let inv = found
     let .Some(be_found) = level.block_entity(x, y, z) else { return }
     let be = be_found
@@ -132,15 +125,16 @@ pub fn tick_furnace_data(s: component.Schemas, recipes: Recipes, mut level: worl
     } else if f.cook_spent > 0 {
         f.cook_spent = std.num.clamp(f.cook_spent - 2, 0, std.num.max(0, f.cook_total))
     }
-    if was_lit != is_lit {
-        changed = true
-        let state = level.block_at(x, y, z)
-        let lit = vanilla.block.with_value(state, "lit", if is_lit { "true" } else { "false" }) ?? state
-        host_set_block(mut level, x, y, z, lit, blocks.UPDATE_ALL)
-    }
+    if was_lit != is_lit { changed = true }
     save_furnace(f, mut be.data)
     if changed { be.data.put("Items", items_tag(s, inv.items)) }
     level.put_block_entity(x, y, z, be)
+    if was_lit != is_lit {
+        let state = level.block_at(x, y, z)
+        let lit = vanilla.block.with_value(state, "lit", if is_lit { "true" } else { "false" }) ?? state
+        let _ = cx.set(mut level, x, y, z, lit, blocks.UPDATE_ALL)
+    }
+    if changed { block_entity_changed(mut cx, mut level, x, y, z) }
 }
 
 /// AbstractFurnaceBlockEntity.canBurn with the container limit of 99.
@@ -165,17 +159,17 @@ priv fn burn_into(mut items: Vec<component.Stack>, result: component.Stack) {
 /// in the host memory, and BrewingStandBlockEntity.loadAdditional's rule (the item in slot 3 while
 /// brewing) makes it when the memory has none.
 @overflow(wrap)
-pub fn tick_brewing_data(s: component.Schemas, recipes: Recipes, mut level: world.Level, mut mem: BlockMemory, x: i32, y: i32, z: i32) needs { blocks.EntityHost } {
-    let .Some(found) = load_inv(s, mut level, mut mem, x, y, z) else { return }
+pub fn tick_brewing_data(s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, x: i32, y: i32, z: i32) needs { blocks.Host } {
+    let .Some(found) = load_inv(s, mut cx, mut level, mem, x, y, z) else { return }
     let inv = found
     let .Some(be_found) = level.block_entity(x, y, z) else { return }
     let be = be_found
     let b = load_brewing(be.data, s)
     let key = block_key(x, y, z)
     if b.brew_time > 0 {
-        if mem.brewing_ingredient.get_cloned(key) is .Some(item_) { b.ingredient = item_ }
+        let saved = mem.with_mutex { m => m.brewing_ingredient.get_cloned(key) }
+        if saved is .Some(item_) { b.ingredient = item_ }
     }
-    let changed = false
     let fuel = inv.items[4].clone()
     if b.fuel <= 0 && s.has(fuel, vanilla.id.data_component_type.BREWING_FUEL) {
         b.fuel = fuel_int(s, mut level, x, y, z, fuel, vanilla.id.data_component_type.BREWING_FUEL, "uses", 0)
@@ -187,7 +181,7 @@ pub fn tick_brewing_data(s: component.Schemas, recipes: Recipes, mut level: worl
             if rest.is_empty() { next = rem } else { host_drop(mut level, s, x, y, z, rem) }
         }
         inv.items[4] = next
-        changed = true
+        brewing_changed(s, mut cx, mut level, mut be, b, inv.items, x, y, z)
     }
     let brewable = is_brewable(s, recipes, inv.items)
     let ingredient = inv.items[3].clone()
@@ -199,16 +193,22 @@ pub fn tick_brewing_data(s: component.Schemas, recipes: Recipes, mut level: worl
         } else if !brewable || ingredient.is_empty() || ingredient.item != b.ingredient {
             b.brew_time = 0
         }
-        changed = true
+        brewing_changed(s, mut cx, mut level, mut be, b, inv.items, x, y, z)
     } else if brewable && b.fuel > 0 {
         let speed = if b.speed > 0.0 { b.speed } else { 1.0 }
         b.fuel -= 1
         b.brew_time = core.java_d2i((400.0 / speed).to_f64().ceil())
         b.total_brew_time = b.brew_time
         b.ingredient = ingredient.item
-        changed = true
+        brewing_changed(s, mut cx, mut level, mut be, b, inv.items, x, y, z)
     }
-    if b.brew_time > 0 { mem.brewing_ingredient.insert(key, b.ingredient) } else { let _ = mem.brewing_ingredient.remove(key) }
+    let running = b.brew_time > 0
+    let ingredient_now = b.ingredient
+    mem.with_mutex { m =>
+        if running { m.brewing_ingredient.insert(key, ingredient_now) } else { let _ = m.brewing_ingredient.remove(key) }
+    }
+    save_brewing(b, mut be.data)
+    level.put_block_entity(x, y, z, be)
     // lastPotionCount starts as null after a load, so the first tick always sets the state; a
     // state that already shows the bottles makes no change either way.
     let state = level.block_at(x, y, z)
@@ -217,11 +217,16 @@ pub fn tick_brewing_data(s: component.Schemas, recipes: Recipes, mut level: worl
         for k in 0..3 {
             next = vanilla.block.with_value(next, "has_bottle_${k}", if inv.items[k].is_empty() { "false" } else { "true" }) ?? next
         }
-        if next != state { host_set_block(mut level, x, y, z, next, blocks.UPDATE_CLIENTS) }
+        if next != state { let _ = cx.set(mut level, x, y, z, next, blocks.UPDATE_CLIENTS) }
     }
+}
+
+/// BlockEntity.setChanged of a brewing stand: its fields and items go to the level first.
+priv fn brewing_changed(s: component.Schemas, mut cx: blocks.Context, mut level: world.Level, mut be: world.BlockEntity, b: BrewingState, items: [component.Stack], x: i32, y: i32, z: i32) needs { blocks.Host } {
     save_brewing(b, mut be.data)
-    if changed { be.data.put("Items", items_tag(s, inv.items)) }
-    level.put_block_entity(x, y, z, be)
+    be.data.put("Items", items_tag(s, items))
+    level.put_block_entity(x, y, z, be.clone())
+    block_entity_changed(mut cx, mut level, x, y, z)
 }
 
 /// BrewingStandBlockEntity.isBrewable.
@@ -252,7 +257,7 @@ priv fn do_brew(s: component.Schemas, recipes: Recipes, mut level: world.Level, 
 
 /// CrafterBlockEntity.serverTick.
 @overflow(wrap)
-pub fn tick_crafter_data(mut level: world.Level, x: i32, y: i32, z: i32, state: u32) {
+pub fn tick_crafter_data(mut cx: blocks.Context, mut level: world.Level, x: i32, y: i32, z: i32, state: u32) needs { blocks.Host } {
     let .Some(found) = level.block_entity(x, y, z) else { return }
     let be = found
     let remaining = get_int_or(be.data, "crafting_ticks_remaining", 0) - 1
@@ -261,6 +266,6 @@ pub fn tick_crafter_data(mut level: world.Level, x: i32, y: i32, z: i32, state: 
     level.put_block_entity(x, y, z, be)
     if remaining == 0 {
         let next = vanilla.block.with_value(state, "crafting", "false") ?? state
-        host_set_block(mut level, x, y, z, next, blocks.UPDATE_ALL)
+        let _ = cx.set(mut level, x, y, z, next, blocks.UPDATE_ALL)
     }
 }

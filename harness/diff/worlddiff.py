@@ -28,14 +28,14 @@ def defaults() -> dict:
     return DEFAULTS
 
 
-def full_state(entry) -> str:
-    """A saved palette entry as name[all properties], with default values for missing properties."""
+def full_state(entry, *, resolve_defaults=False) -> str:
+    """Resolve defaults for a manifest query. The world comparison keeps the saved spelling."""
     if isinstance(entry, str):
         name, props = entry, {}
     else:
         name = entry.get("id", entry.get("Name", "?"))
         props = dict(entry.get("properties", entry.get("Properties", {})))
-    if on("world_default_properties"):
+    if resolve_defaults or on("world_default_properties"):
         for key, value in defaults().get(name, {}).items():
             props.setdefault(key, value)
     return name + ("[" + ",".join(f"{k}={v}" for k, v in sorted(props.items())) + "]" if props else "")

@@ -1,0 +1,127 @@
+"""Check placement inputs and frozen block reads. This check gives no saved-world or parity credit."""
+
+import argparse
+from itertools import islice
+from pathlib import Path
+
+from harness.diff import plan
+from .parity_map import probes
+from .batch_reads import check_roster
+from .records import read_json, same_input
+from .results import TIME
+
+
+def placement_batch(index, size, variant="placement"):
+    if index < 0 or not 1 <= size <= 256:
+        raise ValueError("Invalid batch number or size")
+    rows = list(islice(probes("blocks", variant), index * size, (index + 1) * size))
+    if not rows:
+        raise ValueError("No such placement batch")
+    return rows
+
+
+def selected_states(ids, variant="placement"):
+    if not 1 <= len(ids) <= 256 or len(set(ids)) != len(ids) or any(type(i) is not int or i < 0 for i in ids):
+        raise ValueError("Expected 1 to 256 distinct state IDs")
+    wanted = set(ids)
+    selected = {}
+    for row in probes("blocks", variant):
+        state = row["details"]["state_id"]
+        if state in wanted:
+            selected[state] = row
+            if len(selected) == len(ids):
+                return [selected[i] for i in ids]
+    raise ValueError("Unknown state ID")
+
+
+def check_batch(folder, rows, image):
+    check_roster(folder, rows, image)
+    variant = rows[0]["variant"]
+    for lane in ("java-ref", "coagulate"):
+        result = read_json((folder / variant / lane / "result.json").read_text())
+        check_lane(rows, lane, result, variant)
+
+
+def check_lane(rows, lane, result, variant="placement"):
+    if (variant not in ("placement", "debug") or result.get("server") != lane or result.get("scenario") != variant
+            or result.get("error") or result.get("bots") != {}):
+        raise ValueError(f"Invalid placement lane: {lane}")
+    records = iter(result["steps"])
+
+    index = 0
+
+    def take(command, reply, *, phase="steps", kind="rcon"):
+        nonlocal index
+        record = next(records, None)
+        expected = {"step": index, "phase": phase, "kind": kind, "input": command}
+        if (not isinstance(record, dict) or record.get("error") or record.get("errors")
+                or not same_input({k: record.get(k) for k in expected}, expected)):
+            raise ValueError(f"{lane} step {index}: expected {command}")
+        if kind == "wait_ticks":
+            if "output" not in record or record["output"] is not None or "expect" in record:
+                raise ValueError(f"{lane} step {index}: invalid wait")
+            index += 1
+            return
+        output = record.get("output")
+        if (not isinstance(output, str) or ("expect" in record and record["expect"] != output)
+                or (reply is None and not TIME.fullmatch(output)) or (reply is not None and output != reply)):
+            raise ValueError(f"{lane} step {index}: invalid reply to {command}")
+        index += 1
+        return output
+
+    clock = "time query gametime"
+    take(clock, None, phase="prelude")
+    for command in plan.PRELUDE[1:]:
+        _, key, value = command.split()
+        state = "already" if variant == "debug" and key == "advance_weather" else "now"
+        take(command, f"Game rule {key} is {state} set to {value}", phase="prelude")
+    forced = set()
+    for row in rows:
+        x, _, z = row["pos"]
+        chunk = x // 16, z // 16
+        if chunk in forced:
+            continue
+        forced.add(chunk)
+        take(f"forceload add {x} {z}", f"Marked chunk [{x // 16}, {z // 16}] in minecraft:overworld to be force loaded")
+    if variant == "debug":
+        take(40, None, kind="wait_ticks")
+    take("tick freeze", "The game is frozen")
+    frozen = take(clock, None)
+    if variant == "placement":
+        for row in rows:
+            pos = " ".join(map(str, row["pos"]))
+            reply = "Could not set the block" if row["entry"] == "minecraft:air" else "Changed the block at " + pos.replace(" ", ", ")
+            take(f"setblock {pos} {row['details']['state']}", reply)
+    for row in rows:
+        pos = " ".join(map(str, row["pos"]))
+        take(f"execute if block {pos} {row['details']['state']}", "Test passed")
+    take(clock, frozen)
+    take(True, "Saving the game (this may take a moment!)Saved the game", kind="save")
+    if list(records):
+        raise ValueError(f"Unexpected steps in {lane}")
+    return frozen
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--variant", choices=("placement", "debug"), default="placement")
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--batch", type=int)
+    selection.add_argument("--state-ids", type=int, nargs="+")
+    parser.add_argument("--size", type=int)
+    parser.add_argument("--candidate-image")
+    args = parser.parse_args()
+    if (args.size is None) != (args.batch is None):
+        parser.error("Use --size with --batch only")
+    try:
+        rows = (selected_states(args.state_ids, args.variant) if args.state_ids
+                else placement_batch(args.batch, args.size, args.variant))
+        check_batch(args.folder, rows, args.candidate_image)
+    except (OSError, KeyError, TypeError, ValueError, OverflowError) as error:
+        parser.error(str(error))
+    print(f"Verified {len(rows)} frozen {args.variant} reads per lane. Saved worlds and parity remain unchecked.")
+
+
+if __name__ == "__main__":
+    main()
