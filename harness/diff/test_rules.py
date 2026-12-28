@@ -129,13 +129,14 @@ def center(x: int, z: int) -> dict:
     return frame("play", "s2c", "set_chunk_cache_center", encode_varint(x) + encode_varint(z))
 
 
-def chunk(x: int, z: int, block: int = 0, heightmaps: list | None = None, palette_first: int | None = None) -> dict:
+def chunk(x: int, z: int, block: int = 0, heightmaps: list | None = None, palette_first: int | None = None,
+          fluid_count: int = 0) -> dict:
     """A chunk whose section 0 is filled with block (0 = air). palette_first writes section 0 with a
     4-bit palette [palette_first, block] instead of a single value: the same blocks, other bytes."""
     sections = b""
     for index in range(24):
         state = block if index == 0 else 0
-        sections += struct.pack(">hh", 4096 if state else 0, 0)
+        sections += struct.pack(">hh", 4096 if state else 0, fluid_count if index == 0 else 0)
         if index == 0 and palette_first is not None:
             sections += b"\x04" + encode_varint(2) + encode_varint(palette_first) + encode_varint(block)
             sections += (0x1111111111111111).to_bytes(8, "big") * 256
@@ -335,6 +336,40 @@ class RuleTest(unittest.TestCase):
         self.same(compare_runs.compare_traces("other", "Probe", events(original), events(early),
                                               [{"kind": "rcon", "input": "list"}]))
 
+    def test_order_reports_source_sequences_after_filtering(self):
+        def trace(start, names):
+            return canon.Canonical([canon.Event(0, "s2c", "play", name, value, start + i)
+                                    for i, (name, value) in enumerate(names)])
+
+        steps = [{"kind": "rcon", "input": "give Probe stone 65"}]
+        slot, sound = ("container_set_slot", 1), ("sound", 0)
+        other = ("container_set_slot", 2)
+        for a, b, offset in (([slot, sound], [sound, slot], 0),
+                             ([slot, sound, slot], [slot, slot, sound], 1),
+                             ([slot, other], [other, slot], 0)):
+            left = trace(73, [("set_time", 0), *a])
+            right = trace(91, [*b, ("set_time", 0)])
+            diff, = compare_runs.compare_traces("give", "Probe", left, right, steps)
+            self.assertEqual((diff["java_seq"], diff["coagulate_seq"]), (74 + offset, 91 + offset))
+
+    def test_partial_give_mask_reports_first_sequence_of_each_subset(self):
+        def trace(start, values):
+            return canon.Canonical([canon.Event(0, "s2c", "play", "container_set_slot", value, start + 3 * i)
+                                    for i, value in enumerate(values)])
+
+        ref = trace(73, [0, 1, 2, 3])
+        steps = [{"kind": "rcon", "input": "give Probe stone 65"}]
+        candidate = compare_runs.compare_traces("give", "Probe", ref, trace(91, [1, 0, 3, 2]), steps)
+        for extra, start in (([1, 0, 2, 3], 0), ([0, 1, 3, 2], 2)):
+            vanilla = compare_runs.compare_traces("give", "Probe", ref, trace(201, extra), steps)
+            kept, masked = compare_runs.mask_vanilla_unstable(candidate, vanilla)
+            for rows, index in ((kept, 2 - start), (masked, start)):
+                diff, = rows
+                self.assertEqual([c[0] for c in diff["cells"]], [index, index + 1])
+                self.assertEqual(diff["order_sequences"], [[i, 73 + i * 3, 91 + i * 3] for i in (index, index + 1)])
+                self.assertEqual((diff["first_seq"], diff["java_seq"], diff["coagulate_seq"]),
+                                 (73 + index * 3, 73 + index * 3, 91 + index * 3))
+
     def test_keep_alive_id(self):
         base = session()
         self.same(trace_diffs(base + [keep_alive("s2c", 11), keep_alive("c2s", 11)],
@@ -440,6 +475,75 @@ class RuleTest(unittest.TestCase):
         with mock.patch.object(canon, "DISABLED", {"chunk_order"}):
             swapped = trace_diffs(base + [chunk(0, 0), chunk(1, 0)], base + [chunk(1, 0), chunk(0, 0)])
             self.assertTrue(any(d["field"] == "chunk order" for d in swapped))
+
+    def test_repeated_chunk_reports_each_changed_part_once(self):
+        base = session() + [center(0, 0)]
+        reference = base + [chunk(0, 0), chunk(0, 0), chunk(0, 0)]
+        candidate = base + [chunk(0, 0, block=1), chunk(0, 0, heightmaps=[(1, 7)]), chunk(0, 0, block=2)]
+        diffs = trace_diffs(reference, candidate)
+        self.assertEqual([(d["field"], d["coords"]) for d in diffs],
+                         [("bytes:heightmaps", [[0, 0]]), ("bytes:sections", [[0, 0]])])
+
+    def test_section_examples_separate_counts_values_and_encoding(self):
+        base = session() + [center(0, 0)]
+        a = chunk(0, 0, block=1, palette_first=5, fluid_count=1)
+        b = chunk(0, 0, block=1)
+        diff, = trace_diffs(base + [a, b], base + [b, chunk(0, 0)])
+        self.assertEqual(diff["field"], "bytes:sections")
+        first, second = diff["sections"]
+        self.assertEqual(first["section_y"], -4)
+        self.assertEqual(first["blocks"], "encoding")
+        self.assertEqual(first["fluid_count"], {"java": 1, "coagulate": 0})
+        self.assertNotIn("block_count", first)
+        self.assertNotIn("biomes", first)
+        self.assertEqual(second["blocks"], "values")
+        self.assertEqual(second["block_count"], {"java": 4096, "coagulate": 0})
+        self.assertLess(first["java_seq"], second["java_seq"])
+        self.assertLess(first["coagulate_seq"], second["coagulate_seq"])
+        repeated, = trace_diffs(base + [a] * 6, base + [b] * 6)
+        self.assertEqual(len(repeated["sections"]), 5)
+
+    def test_partial_packet_mask_keeps_only_matching_chunk_examples(self):
+        base = session() + [center(0, 0)]
+        reference = base + [chunk(0, 0), chunk(1, 0)]
+        vanilla = trace_diffs(reference, base + [chunk(0, 0, block=1), chunk(1, 0)])
+        candidate = trace_diffs(reference, base + [chunk(0, 0, block=1), chunk(1, 0, block=2)])
+        kept, masked = compare_runs.mask_vanilla_unstable(candidate, vanilla)
+        for rows, x in ((kept, 1), (masked, 0)):
+            diff, = rows
+            self.assertEqual(diff["count"], 1)
+            self.assertEqual(diff["coords"], [[x, 0]])
+            self.assertEqual(diff["examples"], [f"{x},0"])
+            self.assertEqual([s["chunk"] for s in diff["sections"]], [[x, 0]])
+        self.assertEqual(candidate[0]["coords"], [[0, 0], [1, 0]])
+
+    def test_light_mask_examples_preserve_byte_differences(self):
+        base = session() + [center(0, 0)]
+        empty = bytes([0, 0, 1, 1, 0, 0, 0])
+        array = bytes([1, 1, 0, 0, 0, 1]) + encode_varint(2048) + bytes(2048) + b"\x00"
+
+        def packet(data):
+            row = chunk(0, 0)
+            row["hex"] = row["hex"][:-12] + data.hex()
+            return row
+
+        diff, = trace_diffs(base + [packet(empty)], base + [packet(array)])
+        self.assertEqual(diff["field"], "bytes:light")
+        example, = diff["light_masks"]
+        self.assertEqual((example["chunk"], example["section_y"], example["light"]), ([0, 0], -5, "sky"))
+        self.assertEqual((example["java"], example["coagulate"]), ("empty", "array"))
+        other = array[:-2] + b"\x01\x00"
+        changed, = trace_diffs(base + [packet(array)], base + [packet(other)])
+        self.assertEqual(changed["field"], "bytes:light")
+        self.assertNotIn("light_masks", changed)
+
+        def update(data):
+            return frame("play", "s2c", "light_update", bytes(2) + data)
+
+        block = bytes([0, 0, 0, 1, 6, 0, 0])
+        repeated, = trace_diffs(base + [update(empty), update(block)], base + [update(empty), update(bytes(6))])
+        self.assertEqual([(d["section_y"], d["light"], d["java"], d["coagulate"]) for d in repeated["light_masks"]],
+                         [(-4, "block", "empty", "absent"), (-3, "block", "empty", "absent")])
 
     def test_light_update_order(self):
         def update(x, value):
@@ -569,9 +673,10 @@ class RuleTest(unittest.TestCase):
             for lane, pitches in zip(("java-ref", "coagulate"), lanes):
                 os.makedirs(os.path.join(folder, lane, "traces"))
                 step = {"step": 0, "phase": "steps", "kind": "rcon" if command else "join",
-                        "input": command or "Alice", "start": 0.0}
+                        "input": command or "Alice", "start": 0.0, "output": "ok"}
                 with open(os.path.join(folder, lane, "result.json"), "w") as handle:
-                    json.dump({"steps": [step], "bots": {"Alice": {}}}, handle)
+                    json.dump({"scenario": name, "server": "java-ref", "steps": [step],
+                               "bots": {"Alice": {"errors": []}}}, handle)
                 records = number(session() + [sound(seed, pitch, name=sound_name) for seed, (sound_name, pitch)
                                               in enumerate(pitches)])
                 with open(os.path.join(folder, lane, "traces", "Alice.jsonl"), "w") as handle:
@@ -601,6 +706,13 @@ class RuleTest(unittest.TestCase):
             missing = []
             self.assertEqual(prove_rules.random_pitch_sounds([os.path.join(root)], missing) - {pickup}, set())
             self.assertTrue(any("offplan" in m and "not the plan" in m for m in missing), missing)
+            off["steps"][0]["input"] = "Alice"
+            off["server"] = "coagulate"
+            with open(path, "w") as handle:
+                json.dump(off, handle)
+            missing = []
+            self.assertEqual(prove_rules.random_pitch_sounds([root], missing), set())
+            self.assertTrue(any("invalid vanilla result" in m for m in missing))
 
     def test_login_key(self):
         def key(salt: bytes, public: bytes, server: str = "server", auth: bool = True) -> dict:
@@ -948,6 +1060,8 @@ def nbt_payload(value) -> tuple[int, bytes]:
         return 7, struct.pack(">i", len(value)) + value
     if isinstance(value, tuple) and value[0] == "byte":
         return 1, struct.pack(">b", value[1])
+    if isinstance(value, tuple) and value[0] == "long":
+        return 4, struct.pack(">q", value[1])
     if isinstance(value, bool):
         return 1, struct.pack(">b", value)
     if isinstance(value, int):
@@ -994,8 +1108,9 @@ def section(y: int, palette: list, indices: list | None) -> dict:
 
 
 def chunk_nbt(x: int, z: int, sections: list, status: str = "minecraft:full", last_update: int = 0) -> dict:
-    return {"DataVersion": 5141, "xPos": x, "zPos": z, "yPos": -4, "status": status, "LastUpdate": last_update,
-            "InhabitedTime": last_update, "sections": sections, "block_entities": [], "Heightmaps": {}}
+    return {"DataVersion": 5141, "xPos": x, "zPos": z, "yPos": -4, "status": status,
+            "LastUpdate": ("long", last_update), "InhabitedTime": ("long", last_update),
+            "sections": sections, "block_entities": [], "Heightmaps": {}}
 
 
 def write_world(folder: str, chunks: dict, level: dict) -> None:
@@ -1019,7 +1134,7 @@ def write_world(folder: str, chunks: dict, level: dict) -> None:
 class WorldRuleTest(unittest.TestCase):
     STONE_GRASS = section(-4, ["minecraft:stone", "minecraft:grass_block[snowy=false]"], [0] * 4000 + [1] * 96)
     GRASS_STONE = section(-4, ["minecraft:grass_block[snowy=false]", "minecraft:stone"], [1] * 4000 + [0] * 96)
-    LEVEL = {"spawn": {"pos": [0, -59, 0]}, "LastPlayed": 1, "Time": 5}
+    LEVEL = {"spawn": {"pos": [0, -59, 0]}, "LastPlayed": ("long", 1), "Time": ("long", 5)}
 
     def compare(self, chunks_a: dict, chunks_b: dict, level_a=None, level_b=None) -> list:
         with tempfile.TemporaryDirectory() as root:
@@ -1035,6 +1150,48 @@ class WorldRuleTest(unittest.TestCase):
         partial = chunk_nbt(1, 0, [self.STONE_GRASS], status="minecraft:features")
         full = chunk_nbt(0, 0, [self.STONE_GRASS])
         self.assertNotEqual(self.compare({(0, 0): full, (1, 0): partial}, {(0, 0): full}), [])
+
+    def test_masked_block_does_not_hide_unseen_encoding(self):
+        palette = ["minecraft:stone", "minecraft:dirt"]
+        for y in (-4, 0, 15):
+            def chunk(names, indices):
+                return {(0, 0): chunk_nbt(0, 0, [section(y, names, indices)])}
+
+            indices = [1] + [0] * 4095
+            reference = chunk(palette, indices)
+            for offset in (1, 15, 16, 255, 256, 4095):
+                with self.subTest(y=y, offset=offset):
+                    changed = indices.copy()
+                    changed[offset] = 1
+                    second = chunk(palette, changed)
+                    reordered = chunk(palette[::-1], [1 - index for index in changed])
+                    vanilla = self.compare(reference, second)
+                    kept, masked = compare_runs.mask_vanilla_unstable(self.compare(reference, reordered), vanilla)
+                    self.assertIn("blocks", {d["field"] for d in masked})
+                    fields = {d["field"] for d in kept}
+                    self.assertTrue({"block_encoding", "sections/*/block_states/palette/*",
+                                     "sections/*/block_states/data"} <= fields)
+                    self.assertNotIn("blocks", fields)
+
+    def test_biome_encoding_and_decoded_values_are_independent(self):
+        def chunk(palette, words, extra=1):
+            biomes = {"palette": palette, "data": ("longs", words), "extra": extra}
+            return {(0, 0): chunk_nbt(0, 0, [{"Y": 0, "biomes": biomes}])}
+
+        palette = ["minecraft:plains", "minecraft:desert"]
+        words = [0, -1] * 32
+        original = chunk(palette, words)
+        self.assertEqual(self.compare(original, original), [])
+        for other, field in ((chunk(palette[::-1], [~v for v in words]), "sections/*/biomes/palette/*"),
+                             (chunk(palette, words, 2), "sections/*/biomes/extra")):
+            for a, b in ((original, other), (other, original)):
+                fields = {d["field"] for d in self.compare(a, b)}
+                self.assertIn("biome_encoding", fields)
+                self.assertIn(field, fields)
+                self.assertNotIn("biomes", fields)
+        changed = chunk(palette, [1, *words[1:]])
+        fields = {d["field"] for d in self.compare(original, changed)}
+        self.assertTrue({"biomes", "biome_encoding", "sections/*/biomes/data"} <= fields)
 
     def test_world_tag_types(self):
         """A number of another width (Byte for Int) is a difference even when the value is the same, also in a
@@ -1061,6 +1218,17 @@ class WorldRuleTest(unittest.TestCase):
         self.addCleanup(canon.PROOF_ENABLED.discard, "unordered_chunk_lists")
         diffs = self.compare({(0, 0): dict(same, block_entities=chests(False, 0))}, {(0, 0): dict(same, block_entities=chests(0, False))})
         self.assertNotEqual(diffs, [])
+
+    def test_chunk_mask_keeps_literal_slashes_distinct_from_nested_tags(self):
+        chunk = chunk_nbt(0, 0, [self.STONE_GRASS]) | {"a/b": 1, "a": {"b": 1}}
+        reference = {(0, 0): chunk}
+        vanilla = self.compare(reference, {(0, 0): chunk | {"a/b": True}})
+        candidate = self.compare(reference, {(0, 0): chunk | {"a": {"b": True}}})
+        kept, masked = compare_runs.mask_vanilla_unstable(candidate, vanilla)
+        self.assertEqual(masked, [])
+        self.assertEqual(kept[0]["cells"][0][0], [0, 0, ["a", "b"]])
+        self.assertEqual(vanilla[0]["cells"][0][0], [0, 0, ["a/b"]])
+        self.assertEqual(compare_runs.mask_vanilla_unstable(vanilla, vanilla)[0], [])
 
     def test_world_tag_types_empty_lists(self):
         """The element tag of a list is compared also when a list is empty (an empty list is written with
@@ -1223,12 +1391,42 @@ class WorldRuleTest(unittest.TestCase):
         self.assertTrue(self.compare(left, world(plain, [padding, padding, bottom])))
         self.assertTrue(self.compare(left, world(plain, [padding, dict(bottom, extra=1)])))
 
+    def test_malformed_sections_cannot_agree(self):
+        for sections in ([1], [{}], [{"Y": 0}, {"Y": 0}], [{"Y": 1, "biomes": 2}],
+                         [section(1, [1], None)], [section(1, [{"id": "a", "properties": 1}], None)],
+                         [section(1, [{"id": "a", "properties": {"facing": 1}}], None)],
+                         [{"Y": 1, "block_states": {"palette": "a"}}],
+                         [{"Y": 1, "block_states": {"palette": ["a"], "data": ("longs", [])}}],
+                         [section(1, ["a", "b"], None)], [section(1, ["a", "b"], [2] * 4096)]):
+            with self.subTest(sections=str(sections)[:80]):
+                bad = {(0, 0): chunk_nbt(0, 0, sections)}
+                diff, = self.compare(bad, bad)
+                self.assertEqual(diff["field"], "decode")
+                self.assertEqual([s.split()[0] for s in diff["examples"]], ["java-ref", "coagulate"])
+
     def test_world_section_list(self):
         """Reviewer #333: section Y values, missing and repeated sections are compared."""
         same = chunk_nbt(0, 0, [])
         for a, b in (([{"Y": 1}], [{"Y": 2}]), ([{"Y": 1}, {"Y": 1}], [{"Y": 1}]), ([{"Y": 1}, {"Y": 2}], [{"Y": 2}, {"Y": 1}])):
             self.assertNotEqual(self.compare({(0, 0): dict(same, sections=a)}, {(0, 0): dict(same, sections=b)}), [], (a, b))
         self.assertEqual(self.compare({(0, 0): dict(same, sections=[{"Y": 1}])}, {(0, 0): dict(same, sections=[{"Y": 1}])}), [])
+
+    def test_invalid_chunk_collections_identify_each_lane(self):
+        chunk = chunk_nbt(0, 0, [])
+        good = {(0, 0): chunk}
+        for field, invalid in (("Heightmaps", [3, []]), ("block_entities", [{}, [1]]),
+                               ("block_ticks", [1, ["bad"]]), ("fluid_ticks", ["abc", [1]])):
+            for value in invalid:
+                bad = {(0, 0): dict(chunk, **{field: value})}
+                for a, b, lanes in ((good, bad, ["coagulate"]), (bad, good, ["java-ref"]),
+                                    (bad, bad, ["java-ref", "coagulate"])):
+                    with self.subTest(field=field, value=value, lanes=lanes):
+                        diffs = self.compare(a, b)
+                        decode, = [d for d in diffs if d["field"] == "decode"]
+                        self.assertEqual(decode["chunks"], [[0, 0]])
+                        self.assertEqual([s.split()[0] for s in decode["examples"]], lanes)
+                        self.assertTrue(all(field in s for s in decode["examples"]))
+                        self.assertIn(decode, compare_runs.mask_vanilla_unstable(diffs, diffs)[0])
 
     def test_unordered_chunk_lists(self):
         same = chunk_nbt(0, 0, [self.STONE_GRASS])
@@ -1242,15 +1440,19 @@ class WorldRuleTest(unittest.TestCase):
         self.assertNotEqual(order([chest, sign], [sign, dict(chest, x=3)]), [])
         self.assertNotEqual(order([chest, sign, sign], [sign, chest, chest]), [])
 
+    def block_difference(self, diffs):
+        self.assertCountEqual([d["field"] for d in diffs], ["blocks", "block_encoding", "sections/*/block_states/data"])
+        return next(d for d in diffs if d["field"] == "blocks")
+
     def test_world_single_block(self):
         """Negative control: one changed block at one position is found, with its position and both states."""
         changed = [0] * 4000 + [1] * 96
         changed[0x123] = 1
         diffs = self.compare({(0, 0): chunk_nbt(0, 0, [self.STONE_GRASS])},
                              {(0, 0): chunk_nbt(0, 0, [section(-4, ["minecraft:stone", "minecraft:grass_block[snowy=false]"], changed)])})
-        self.assertEqual(len(diffs), 1, diffs)
-        self.assertEqual(diffs[0]["chunks"], [[0, 0]])
-        self.assertIn("3,-63,2: minecraft:stone vs minecraft:grass_block", diffs[0]["examples"][0])
+        blocks = self.block_difference(diffs)
+        self.assertEqual(blocks["chunks"], [[0, 0]])
+        self.assertIn("3,-63,2: minecraft:stone vs minecraft:grass_block", blocks["examples"][0])
 
     def worlds(self, *block_lists) -> list:
         """Writes one world per block list (section -4 of chunk 0,0) and returns their folders' diffs:
@@ -1277,16 +1479,16 @@ class WorldRuleTest(unittest.TestCase):
         third_value[10] = 1                             # varying position, value vanilla never made
         vanilla, good, bad, odd = self.worlds(reference, second, same_as_second, stable_changed, third_value)
         kept, masked = compare_runs.mask_vanilla_unstable(good, vanilla)
-        self.assertEqual((kept, len(masked)), ([], 1))
-        self.assertEqual(masked[0]["evidence"], [{"place": [10, -64, 0], "values": ["minecraft:stone", "minecraft:dirt"],
+        self.assertEqual(kept, [])
+        self.assertEqual(self.block_difference(masked)["evidence"], [{"place": [10, -64, 0], "values": ["minecraft:stone", "minecraft:dirt"],
                                                   "vanilla_lane": "java-ref-2"}])
         kept, _ = compare_runs.mask_vanilla_unstable(bad, vanilla)
-        self.assertEqual(len(kept), 1)
-        self.assertEqual(kept[0]["cells"][0][0], [4, -64, 1])
-        self.assertEqual(kept[0]["masked_cells"], 1)
+        blocks = self.block_difference(kept)
+        self.assertEqual(blocks["cells"][0][0], [4, -64, 1])
+        self.assertEqual(blocks["masked_cells"], 1)
         kept, _ = compare_runs.mask_vanilla_unstable(odd, vanilla)
-        self.assertEqual(len(kept), 1)
-        self.assertEqual(kept[0]["third_values"], [{"place": [10, -64, 0], "chunk": [0, 0],
+        blocks = self.block_difference(kept)
+        self.assertEqual(blocks["third_values"], [{"place": [10, -64, 0], "chunk": [0, 0],
                                                      "coagulate": "minecraft:grass_block[snowy=false]",
                                                      "vanilla": ["minecraft:dirt", "minecraft:stone"]}])
 
@@ -1536,6 +1738,23 @@ class WorldRuleTest(unittest.TestCase):
         old = lambda played: self.nbt_file(b"\x0a\x00\x04Data" + b"\x04\x00\x0aLastPlayed" + struct.pack(">q", played) + b"\x00")
         self.assertEqual(self.files({"level.dat_old": old(1), "session.lock": b"a"}, {"level.dat_old": old(2), "session.lock": b"b"}), [])
 
+    def test_clock_mask_applies_only_to_block_region_long_values(self):
+        def region(kind, fields):
+            with tempfile.TemporaryDirectory() as root:
+                write_world(root, {(0, 0): fields}, self.LEVEL)
+                path = os.path.join(root, "dimensions/minecraft/overworld/region/r.0.0.mca")
+                with open(path, "rb") as handle:
+                    return {f"dimensions/minecraft/the_nether/{kind}/r.0.0.mca": handle.read()}
+
+        for name in ("LastUpdate", "InhabitedTime"):
+            first = {name: ("long", 1)}
+            later = {name: ("long", 2)}
+            self.assertEqual(self.files(region("region", first), region("region", later)), [])
+            for wrong in ({}, {name: 1}, {name: "x"}, {name: {"nested": 1}}):
+                self.assertTrue(self.files(region("region", first), region("region", wrong)))
+            for kind in ("entities", "poi"):
+                self.assertTrue(self.files(region(kind, first), region(kind, later)))
+
     def test_world_files_entity_regions(self):
         import zlib
         def region(value: int) -> bytes:
@@ -1576,6 +1795,28 @@ class WorldRuleTest(unittest.TestCase):
         broken = {region: region_with_external(), "dimensions/minecraft/overworld/entities/c.0.0.mcc": b"broken"}
         self.assertEqual(self.files(broken, dict(broken))[0]["field"], "read java-ref")
 
+    def test_external_chunk_ownership_is_per_lane_and_exact_path(self):
+        header = struct.pack(">I", (2 << 8) | 1) + bytes(8188)
+        data = named_nbt({"v": 1})
+        external = header + struct.pack(">iB", 1, 0x83)
+        inline = header + struct.pack(">iB", len(data) + 1, 3) + data
+        for kind in ("entities", "region", "poi"):
+            folder = f"dimensions/minecraft/overworld/{kind}"
+            region, mcc = f"{folder}/r.0.0.mca", f"{folder}/c.0.0.mcc"
+            used = {region: external, mcc: data}
+            evidence = self.files(used, {region: inline, mcc: b"other"})
+            for content in (b"orphan", data):
+                stale = {region: inline, mcc: content}
+                for a, b, side in ((used, stale, "coagulate"), (stale, used, "java-ref")):
+                    diff, = self.files(a, b)
+                    self.assertEqual((diff["key"], diff["field"]), ("file " + mcc, "orphan in " + side))
+                    self.assertTrue(compare_runs.mask_vanilla_unstable([diff], evidence)[0])
+            for alias in ("c.00.0.mcc", "c.0.-0.mcc", "c.1.0.mcc"):
+                path = f"{folder}/{alias}"
+                for left, right in ((b"a", b"b"), (b"b", b"a")):
+                    diff, = self.files(used | {path: left}, used | {path: right})
+                    self.assertEqual((diff["key"], diff["field"]), ("file " + path, "content"))
+
     def test_world_file_paths_are_unambiguous(self):
         """Reviewer #252: a key with a dot is not a nested path, in NBT and in JSON."""
         name = "data/example/command_storage.dat"
@@ -1598,11 +1839,11 @@ class WorldRuleTest(unittest.TestCase):
         vanilla = [dict(d, lane="java-ref-3") for d in vanilla]
         kept, masked = compare_runs.mask_vanilla_unstable(good, vanilla)
         self.assertEqual(kept, [])
-        entry = compare_runs._masked_entry(masked[0])
+        entry = compare_runs._masked_entry(self.block_difference(masked))
         self.assertEqual((entry["cells"], len(entry["evidence"])), (21, 21))
         self.assertEqual(entry["evidence"][-1], {"place": [12, -64, 8], "values": ["minecraft:stone", "minecraft:dirt"],
                                                  "vanilla_lane": "java-ref-3"})
-        many = dict(good[0], cells=[[i, "a", "b"] for i in range(25)])
+        many = dict(self.block_difference(good), cells=[[i, "a", "b"] for i in range(25)])
         self.assertEqual(len(compare_runs._brief(many)["cells"]), 25)
 
     def test_vanilla_unstable_three_runs(self):
@@ -1613,7 +1854,8 @@ class WorldRuleTest(unittest.TestCase):
         coagulate = list(third)
         vanilla2, vanilla3, good = self.worlds(reference, second, third, coagulate)
         kept, masked = compare_runs.mask_vanilla_unstable(good, vanilla2 + vanilla3)
-        self.assertEqual((kept, len(masked)), ([], 1))
+        self.assertEqual(kept, [])
+        self.block_difference(masked)
 
     def test_vanilla_unstable_keeps_failures(self):
         problem = {"scenario": "s", "kind": "trace-check", "key": "coagulate/A", "field": "", "detail": "decode error",
@@ -1628,9 +1870,23 @@ class WorldRuleTest(unittest.TestCase):
         self.assertNotEqual(self.compare({(0, 0): chunk_nbt(0, 0, [self.STONE_GRASS])},
                                          {(0, 0): dict(chunk_nbt(0, 0, [self.STONE_GRASS]), yPos=-5)}), [])
 
+    def test_chunk_clocks_keep_presence_and_type(self):
+        chunk = chunk_nbt(0, 0, [self.STONE_GRASS], last_update=222)
+        for name in ("LastUpdate", "InhabitedTime"):
+            for value in (None, 222, "x", {"nested": 222}):
+                with self.subTest(name=name, value=value):
+                    changed = chunk.copy()
+                    if value is None:
+                        del changed[name]
+                    else:
+                        changed[name] = value
+                    diffs = self.compare({(0, 0): chunk}, {(0, 0): changed})
+                    self.assertIn(name, [d["field"] for d in diffs if d["key"] == "chunk typed value"])
+
     def test_world_level(self):
         full = {(0, 0): chunk_nbt(0, 0, [self.STONE_GRASS])}
-        self.assertEqual(self.compare(full, full, self.LEVEL, dict(self.LEVEL, LastPlayed=777, Time=99)), [])
+        later = dict(self.LEVEL, LastPlayed=("long", 777), Time=("long", 99))
+        self.assertEqual(self.compare(full, full, self.LEVEL, later), [])
         self.assertNotEqual(self.compare(full, full, self.LEVEL, dict(self.LEVEL, spawn={"pos": [1, -59, 0]})), [])
 
 
@@ -1641,12 +1897,13 @@ class LaneFailureTest(unittest.TestCase):
     def fixture(definition: dict, results: dict) -> tuple:
         """No prelude in the plan, and step records with the phase that the runner writes."""
         definition = dict({"prelude": []}, **definition)
-        results = {k: dict(v, steps=[dict({"phase": "steps"}, **s) for s in v.get("steps", [])]) for k, v in results.items()}
+        results = {k: dict(v, scenario="s", server="coagulate" if k == "coagulate" else "java-ref",
+                           steps=[dict({"phase": "steps"}, **s) for s in v.get("steps", [])])
+                   for k, v in results.items()}
         return definition, results
 
     def scenario(self, root: str, definition: dict, results: dict, worlds: tuple = ()) -> list:
         definition, lanes = self.fixture(definition, {"java-ref": results, "coagulate": results})
-        results = lanes["java-ref"]
         folder = os.path.join(root, "s")
         os.makedirs(folder)
         with open(os.path.join(folder, "scenario.json"), "w") as handle:
@@ -1654,7 +1911,7 @@ class LaneFailureTest(unittest.TestCase):
         for lane in ("java-ref", "coagulate"):
             os.makedirs(os.path.join(folder, lane))
             with open(os.path.join(folder, lane, "result.json"), "w") as handle:
-                json.dump(results, handle)
+                json.dump(lanes[lane], handle)
         for lane in worlds:
             os.makedirs(os.path.join(folder, lane, "world"))
         return compare_runs.compare_scenario(folder)["diffs"]
@@ -1821,7 +2078,7 @@ class LaneFailureTest(unittest.TestCase):
     def test_decode_failure_in_vanilla_lane_is_no_evidence(self):
         """The extra vanilla lane's trace has a frame that the proxy could not decode: a trace-check
         failure of that lane, and its data does not mask the A/B difference."""
-        joined = {"steps": [{"step": 0, "kind": "rcon", "input": "list", "output": "A", "start": 0.0}],
+        joined = {"steps": [{"step": 0, "kind": "join", "input": "Alice", "output": "A", "start": 0.0}],
                   "bots": {"Alice": {"errors": [], "disconnect_reason": None}}}
         lanes = {"java-ref": joined, "coagulate": dict(joined, steps=[dict(joined["steps"][0], output="B")]),
                  "java-ref-2": dict(joined, steps=[dict(joined["steps"][0], output="B")])}
@@ -1830,7 +2087,7 @@ class LaneFailureTest(unittest.TestCase):
                                       "error": "bad frame", "raw": "00"}])
         with tempfile.TemporaryDirectory() as root:
             folder = os.path.join(root, "s")
-            definition, results = self.fixture({"reference_runs": 2, "steps": [{"rcon": "list"}]}, lanes)
+            definition, results = self.fixture({"reference_runs": 2, "steps": [{"join": "Alice"}]}, lanes)
             os.makedirs(folder)
             with open(os.path.join(folder, "scenario.json"), "w") as handle:
                 json.dump(definition, handle)
@@ -2278,7 +2535,7 @@ class ParityMapTest(unittest.TestCase):
             compose.return_value.stdout = (container + "\n").encode()
             self.assertEqual(parity_lab.candidate_image_id({}), image)
             inspect.assert_called_once_with(["docker", "container", "inspect", "--format", "{{.Image}}", container],
-                                            text=True, env={})
+                                            text=True, env={}, timeout=15)
             inspect.return_value = "coagulate:local"
             with self.assertRaises(ValueError):
                 parity_lab.candidate_image_id({})
@@ -2297,7 +2554,8 @@ class ParityMapTest(unittest.TestCase):
         out = Path(self.root) / "debug-run"
 
         def capture(args, path, env):
-            (out / "report.json").write_text(json.dumps({"scenarios": [{"unknown": []}]}))
+            entry = {"scenario": "debug", "ok": True, "unknown": []}
+            (out / "report.json").write_text(json.dumps({"ok": True, "stale_known": [], "scenarios": [entry]}))
             for server in lab.SERVERS:
                 folder = out / "debug" / server
                 folder.mkdir(parents=True)
@@ -2383,7 +2641,9 @@ class ProofWorkersTest(unittest.TestCase):
         with the rule state of the call (DISABLED and PROOF_ENABLED)."""
         from harness.diff import prove_rules
 
-        def fake(folder):
+        def fake(folder, *, self_test=False, skip_capture=False):
+            if skip_capture and os.path.basename(folder) == "c":
+                return {"capture_only": True}
             return {"negative_control": False, "diffs": [{"scenario": os.path.basename(folder), "kind": "k", "key": "x",
                                                           "field": ",".join(sorted(canon.DISABLED | canon.PROOF_ENABLED))}]}
         with tempfile.TemporaryDirectory() as run:
@@ -2429,7 +2689,7 @@ class RunnerBarrierTest(unittest.TestCase):
         from harness.diff import runner
         fake = runner.Runner.__new__(runner.Runner)
         fake.args = types.SimpleNamespace(server="java-ref")
-        fake.rcon = types.SimpleNamespace(command=command)
+        fake.rcon = types.SimpleNamespace(command=command, broken="")
         fake.bots, fake.records = {}, []
         return fake
 
@@ -2494,6 +2754,45 @@ class RunnerBarrierTest(unittest.TestCase):
     def test_missing_pong_fails_the_lane(self):
         result = self.run_scenario(self.runner(lambda text: "The game time is 7 tick(s)"), self.FakeBot(fail=True))
         self.assertTrue(result["error"].startswith("barrier: BotError"))
+        self.assertIn("Alice", result["steps"][0]["timing_ns"]["sync"])
+
+    def test_debug_lane_stops_when_the_command_channel_breaks(self):
+        from harness.diff.rcon import Rcon
+        fake = self.runner(None)
+        fake.rcon = Rcon.__new__(Rcon)
+        fake.rcon.next_id, fake.rcon.broken = 1, ""
+        fake.rcon.sock = mock.Mock()
+        fake.rcon.sock.recv.return_value = b""
+        result = fake.run({"name": "debug", "prelude": [],
+                           "steps": [{"rcon": "forceload add 307 223"}, {"save": True}]})
+        step, = result["steps"]
+        self.assertEqual(result["error"], "ConnectionError: RCON connection closed")
+        self.assertEqual(step["error"], result["error"])
+        self.assertEqual(step["input"], "forceload add 307 223")
+
+    def test_recoverable_action_failure_keeps_later_observations(self):
+        fake = self.runner(mock.Mock(side_effect=[ValueError("bad action"), "ok"]))
+        result = fake.run({"name": "debug", "prelude": [],
+                           "steps": [{"rcon": "list"}, {"rcon": "seed"}]})
+        first, second = result["steps"]
+        self.assertEqual(first["error"], "ValueError: bad action")
+        self.assertEqual(second["output"], "ok")
+
+    def test_save_timeout_survives_a_failed_clock_query(self):
+        from harness.diff import runner
+        command = mock.Mock(side_effect=[TimeoutError("save timed out"), ConnectionError("connection unusable")])
+        fake = self.runner(command)
+        fake.bots = {"Probe": self.FakeBot()}
+        with mock.patch.object(runner.time, "monotonic_ns", side_effect=[1, 101, 102, 103, 108]):
+            result = fake.run({"name": "gravity", "prelude": [],
+                               "steps": [{"save": True, "settle": 0}, {"rcon": "list"}]})
+        step, = result["steps"]
+        self.assertEqual(command.call_args_list, [mock.call("save-all flush"), mock.call("time query gametime")])
+        self.assertEqual(result["error"], "TimeoutError: save timed out; barrier: ConnectionError: connection unusable")
+        self.assertEqual(step["error"], result["error"])
+        self.assertIsNone(step["output"])
+        self.assertNotIn("end_game_time", step)
+        self.assertEqual(step["timing_ns"], {"action": 100, "settle": 1, "gametime": 5, "sync": {}})
 
     def test_invalid_game_time_reply_fails_the_lane(self):
         for reply in ("", "Unknown or incomplete command, see below for error", "The time is 120",
@@ -2560,14 +2859,14 @@ class RconTest(unittest.TestCase):
             return chunk
 
     @staticmethod
-    def reply(request_id: int, text: str) -> bytes:
-        body = struct.pack("<ii", request_id, 0) + text.encode() + b"\x00\x00"
+    def reply(request_id: int, text: str, kind: int = 0) -> bytes:
+        body = struct.pack("<ii", request_id, kind) + text.encode() + b"\x00\x00"
         return struct.pack("<i", len(body)) + body
 
     def rcon(self, replies):
-        from harness.diff import runner
+        from harness.diff import rcon as runner
         rcon = runner.Rcon.__new__(runner.Rcon)
-        rcon.struct, rcon.next_id, rcon.broken = struct, 5, ""
+        rcon.next_id, rcon.broken = 5, ""
         rcon.sock = self.Socket(replies)
         return rcon
 
@@ -2581,7 +2880,7 @@ class RconTest(unittest.TestCase):
         self.assertEqual(len(rcon.sock.sent), sent)
 
     def test_save_timeout_only_applies_to_flush_reply(self):
-        from harness.diff import runner
+        from harness.diff import rcon as runner
         for success in (True, False):
             rcon = self.rcon([self.reply(5, "saved"), self.reply(6, "ok")] if success else [])
             changes = []
@@ -2621,14 +2920,14 @@ class RconTest(unittest.TestCase):
         self.assertEqual(len(rcon.sock.sent), sent)
 
     def test_connect_waits_for_the_listener(self):
-        from harness.diff import runner
+        from harness.diff import rcon as runner
         attempts = []
 
         def connect(address, timeout):
             attempts.append(address)
             if len(attempts) < 3:
                 raise ConnectionRefusedError(111, "Connection refused")
-            return self.Socket([self.reply(1, "")])
+            return self.Socket([self.reply(1, "", 2)])
         with mock.patch("socket.create_connection", connect), mock.patch.object(runner.time, "sleep", lambda s: None):
             rcon = runner.Rcon("java-ref", 25575, "secret")
         self.assertEqual(len(attempts), 3)

@@ -8,11 +8,14 @@ import gzip
 import json
 import os
 import re
+import stat
+import zlib
 
 from harness.diff import anvil
 from harness.diff.canon import on
 from harness.diff.records import cell, diff
 from harness.joinkit.wire import DecodeError, Tag
+from harness.suite.records import finite_number
 
 SKIPPED = {"session.lock", "level.dat"}
 LEVEL_VOLATILE = {("Data", "LastPlayed"), ("Data", "Time")}
@@ -27,7 +30,7 @@ STAT_TICK_COUNTERS = {"minecraft:play_time", "minecraft:total_world_time", "mine
                       "minecraft:time_since_rest"}
 CHUNK_TICKETS = re.compile(r"^dimensions/[^/]+/[^/]+/data/minecraft/chunk_tickets\.dat$")
 STATS_FILE = re.compile(r"^players/stats/[^/]+\.json$")
-REGION_FILE = re.compile(r"^dimensions/[^/]+/[^/]+/(region|entities|poi)/r\.-?\d+\.-?\d+\.mca$")
+REGION_FOLDER = re.compile(r"dimensions/[^/]+/[^/]+/(region|entities|poi)")
 EXTERNAL_CHUNK = re.compile(r"^(dimensions/[^/]+/[^/]+/(?:region|entities|poi))/c\.(-?\d+)\.(-?\d+)\.mcc$")
 OVERWORLD_REGION = "dimensions/minecraft/overworld/region/"
 
@@ -39,13 +42,43 @@ ELEMENT, LENGTH, KEYS = ("element",), ("length",), ("keys",)
 
 def listing(world: str) -> tuple[set, set]:
     files, folders = set(), set()
-    for root, dirs, names in os.walk(world):
-        relative = os.path.relpath(root, world)
-        for name in dirs:
-            folders.add(os.path.normpath(os.path.join(relative, name)))
-        for name in names:
-            files.add(os.path.normpath(os.path.join(relative, name)))
+    pending = [""]
+    while pending:
+        relative = pending.pop()
+        root = os.path.join(world, relative) if relative else world
+        try:
+            if not stat.S_ISDIR(os.lstat(root).st_mode):
+                raise ValueError(f"{relative or '.'}: expected a directory without links")
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    name = os.path.join(relative, entry.name)
+                    mode = entry.stat(follow_symlinks=False).st_mode
+                    if stat.S_ISDIR(mode):
+                        folders.add(name)
+                        pending.append(name)
+                    elif stat.S_ISREG(mode):
+                        files.add(name)
+                    else:
+                        raise ValueError(f"{name}: link or special file in saved world")
+        except OSError as error:
+            path = os.path.relpath(error.filename or root, world)
+            raise ValueError(f"{path}: {type(error).__name__}: {error.strerror or error}") from None
     return files, folders
+
+
+def read_failure(scenario, lane, world, error):
+    detail = str(error).replace(os.path.join(world, ""), "")
+    return diff(scenario, "world", "read", field=lane, detail=detail)
+
+
+def scan_worlds(scenario, reference, candidate):
+    files, errors = [], []
+    for lane, world in (("java-ref", reference), ("coagulate", candidate)):
+        try:
+            files.append(listing(world))
+        except ValueError as error:
+            errors.append(read_failure(scenario, lane, world, error))
+    return files, errors
 
 
 def flatten_tag(tag: Tag, path: tuple = ()) -> dict:
@@ -62,6 +95,15 @@ def flatten_tag(tag: Tag, path: tuple = ()) -> dict:
             out.update(flatten_tag(inner, path + (index,)))
         return out
     return {path: f"{tag.type}:{json.dumps(tag.value)}"}
+
+
+def flatten_chunk(tag: Tag) -> dict:
+    flat = flatten_tag(tag)
+    if on("world_volatile"):
+        for name in CHUNK_VOLATILE:
+            if flat.get((name,), "").startswith("long:"):
+                flat[(name,)] = "long:<time>"
+    return flat
 
 
 class JsonObject(list):
@@ -95,10 +137,12 @@ def covered_external_chunks(world: str, files: set) -> set:
     Any other .mcc file is compared by its bytes."""
     covered = set()
     for name in files:
-        match = EXTERNAL_CHUNK.match(name)
+        match = EXTERNAL_CHUNK.fullmatch(name)
         if not match:
             continue
         cx, cz = int(match.group(2)), int(match.group(3))
+        if name != f"{match.group(1)}/c.{cx}.{cz}.mcc":
+            continue
         region = f"{match.group(1)}/r.{cx >> 5}.{cz >> 5}.mca"
         if region in files and (cx, cz) in anvil.external_chunks(os.path.join(world, region)):
             covered.add(name)
@@ -114,28 +158,33 @@ def read_file(world: str, relative: str) -> dict:
         try:
             if data[:2] == b"\x1f\x8b":
                 data = gzip.decompress(data)
-            flat = flatten_tag(anvil.read_named_nbt(data, typed=True))
-        except (OSError, EOFError, DecodeError, anvil.AnvilError) as error:
+            root = anvil.read_named_nbt(data, typed=True)
+            if relative == "level.dat" and ("Data" not in root.value or root.value["Data"].type != "compound"):
+                raise ValueError("level.dat: missing Data compound")
+            flat = flatten_tag(root)
+        except (OSError, EOFError, zlib.error, DecodeError, anvil.AnvilError) as error:
             raise ValueError(f"{relative}: {error}") from None
         return normalise_data(relative, flat)
     if relative.endswith(".json"):
         try:
-            value = json.loads(data.decode("utf-8"), object_pairs_hook=JsonObject)
-        except (UnicodeDecodeError, ValueError) as error:
+            value = json.loads(data.decode("utf-8"), object_pairs_hook=JsonObject,
+                               parse_float=finite_number, parse_constant=finite_number)
+            return normalise_json(relative, flatten_json(value, stats=bool(STATS_FILE.match(relative))))
+        except (ValueError, RecursionError) as error:
             raise ValueError(f"{relative}: {error}") from None
-        return normalise_json(relative, flatten_json(value, stats=bool(STATS_FILE.match(relative))))
-    if REGION_FILE.match(relative):
+    folder, _, name = relative.rpartition("/")
+    region = REGION_FOLDER.fullmatch(folder)
+    if region and anvil.region_coordinates(name) is not None:
         try:
             chunks = anvil.read_region(path, typed=True)
         except (anvil.AnvilError, OSError) as error:
             raise ValueError(f"{relative}: {error}") from None
+        flatten = flatten_chunk if region[1] == "region" else flatten_tag
         flat = {}
         for (cx, cz), tag in sorted(chunks.items()):
-            for key, value in flatten_tag(tag).items():
-                if key and key[0] in CHUNK_VOLATILE and on("world_volatile"):
-                    continue
+            for key, value in flatten(tag).items():
                 flat[(("chunk", cx, cz),) + key] = value
-        entities = "/entities/" in relative
+        entities = region[1] == "entities"
         return sorted_attribute_lists(flat, entities=True) if entities and on("saved_attribute_order") else flat
     return {(("bytes",),): data.hex()}
 
@@ -248,8 +297,9 @@ def normalise_data(relative: str, flat: dict) -> dict:
             flat = sorted_list(flat, prefix)
     if relative == "level.dat_old" and on("level_dat_old"):
         return {}
-    if relative == "level.dat_old" and on("world_level"):
-        flat = {k: v for k, v in flat.items() if k not in LEVEL_VOLATILE}
+    if relative in ("level.dat", "level.dat_old") and on("world_level"):
+        flat = {k: "long:<time>" if k in LEVEL_VOLATILE and v.startswith("long:") else v
+                for k, v in flat.items()}
     if relative == "data/minecraft/weather.dat" and on("weather_timers"):
         flat = {k: v for k, v in flat.items() if k not in WEATHER_TIMERS}
     if relative == "data/minecraft/world_clocks.dat" and on("world_clock_ticks"):
@@ -259,18 +309,26 @@ def normalise_data(relative: str, flat: dict) -> dict:
     return flat
 
 
-def _jsonable(path: tuple) -> list:
+def json_path(path: tuple) -> list:
     return [list(c) if isinstance(c, tuple) else c for c in path]
 
 
-def compare_world_files(scenario: str, reference: str, candidate: str) -> list:
-    files = [listing(reference), listing(candidate)]
+def compare_world_files(scenario: str, reference: str, candidate: str, *, files=None) -> list:
+    if files is None:
+        files, errors = scan_worlds(scenario, reference, candidate)
+        if errors:
+            return errors
     # The overworld block regions (and the external chunks they refer to) belong to worlddiff's chunk
     # comparison; only files that its reader really reads are left out here.
-    owned = [{n for n in f if n.startswith(OVERWORLD_REGION) and REGION_FILE.match(n)} for f, _ in files]
-    covered = [covered_external_chunks(w, f) for w, (f, _) in zip((reference, candidate), files)]
+    owned = [{n for n in f if n.startswith(OVERWORLD_REGION)
+              and anvil.region_coordinates(n[len(OVERWORLD_REGION):]) is not None} for f, _ in files]
+    covered = []
+    for lane, world, (names, _) in zip(("java-ref", "coagulate"), (reference, candidate), files):
+        try:
+            covered.append(covered_external_chunks(world, names))
+        except (anvil.AnvilError, OSError) as error:
+            return [read_failure(scenario, lane, world, error)]
     skipped = [SKIPPED | owned[i] | {n for n in covered[i] if n.startswith(OVERWORLD_REGION)} for i in (0, 1)]
-    readers = [covered[i] - skipped[i] for i in (0, 1)]
     diffs = []
     for kind, index in (("file", 0), ("folder", 1)):
         a, b = files[0][index], files[1][index]
@@ -281,22 +339,34 @@ def compare_world_files(scenario: str, reference: str, candidate: str) -> list:
             diffs.append(diff(scenario, "world", f"{kind} {name}", field=f"missing in {side}",
                               cells=[cell([name], name in a, name in b)]))
     for name in sorted(files[0][0] & files[1][0]):
-        if name in skipped[0] or name in skipped[1] or name in readers[0] or name in readers[1]:
+        if name in covered[0] or name in covered[1]:
+            if (name in covered[0]) != (name in covered[1]):
+                side = "coagulate" if name in covered[0] else "java-ref"
+                try:
+                    values = ["external chunk" if name in owned_files else read_file(world, name)[(("bytes",),)]
+                              for world, owned_files in zip((reference, candidate), covered)]
+                except (OSError, ValueError) as error:
+                    diffs.append(diff(scenario, "world", f"file {name}", field=f"read {side}", detail=str(error)))
+                    continue
+                diffs.append(diff(scenario, "world", f"file {name}", field=f"orphan in {side}",
+                                  cells=[cell([name], *values)]))
+            continue
+        if name in skipped[0] or name in skipped[1]:
             continue
         try:
             a = read_file(reference, name)
-        except ValueError as error:
+        except (OSError, ValueError) as error:
             diffs.append(diff(scenario, "world", f"file {name}", field="read java-ref", detail=str(error)))
             continue
         try:
             b = read_file(candidate, name)
-        except ValueError as error:
+        except (OSError, ValueError) as error:
             diffs.append(diff(scenario, "world", f"file {name}", field="read coagulate", detail=str(error)))
             continue
-        changed = sorted((key for key in set(a) | set(b) if a.get(key) != b.get(key)), key=lambda k: json.dumps(_jsonable(k)))
+        changed = sorted((key for key in set(a) | set(b) if a.get(key) != b.get(key)), key=lambda k: json.dumps(json_path(k)))
         if changed:
             diffs.append(diff(scenario, "world", f"file {name}", field="content", count=len(changed),
-                              examples=[f"{json.dumps(_jsonable(k))}: {str(a.get(k))[:80]} vs {str(b.get(k))[:80]}"
+                              examples=[f"{json.dumps(json_path(k))}: {str(a.get(k))[:80]} vs {str(b.get(k))[:80]}"
                                         for k in changed[:3]],
-                              cells=[cell([name, _jsonable(k)], a.get(k), b.get(k), show=True) for k in changed]))
+                              cells=[cell([name, json_path(k)], a.get(k), b.get(k), show=True) for k in changed]))
     return diffs

@@ -8,11 +8,15 @@ pub const MAX_UNACKED_BATCHES: u32 = 10
 pub const LATENCY_SYNC_TICKS: u64 = 601
 
 pub struct Settings {
+    /// player-idle-timeout in minutes; 0 or less turns the kick off.
+    player_idle_timeout: i32 = 0
     chat: chat.Policy = chat.Policy {}
     seed: i64
     max_players: u64
     view_distance: u8 = 10
     simulation_distance: u8 = 10
+    /// max-chained-neighbor-updates.
+    max_chained_neighbor_updates: i64 = 1000000
     difficulty: u8 = 1
     game_mode: u8 = 0
     hardcore: bool = false
@@ -76,6 +80,8 @@ pub struct Player {
     pending_teleport: i32 = 0
     /// ServerGamePacketListenerImpl.tickCount and awaitingTeleportTime.
     connection_ticks: u64 = 0
+    /// ServerPlayer.lastActionTime (monotonic milliseconds).
+    last_action_ms: u64 = 0
     awaiting_since: u64 = 0
     tracking: Tracking = Tracking {}
     game_mode: u8 = 0
@@ -92,8 +98,10 @@ pub struct Player {
     /// The packets vanilla sends on the tick after the join are still due.
     fresh: bool = true
     sent: Set<i64> = Set.new()
-    /// PlayerChunkSender.pendingChunks.
+    /// PlayerChunkSender.pendingChunks: chunks in view that are ready to go out.
     queue: PendingChunks = PendingChunks.new()
+    /// Chunks in view that are not sent and not ready yet, in the order they came into view.
+    waiting: Vec<(i32, i32)> = []
     desired_per_tick: f32 = 9.0
     batch_quota: f32 = 0.0
     unacked: u32 = 0
@@ -144,7 +152,6 @@ pub struct Core {
     pending_ticking_state: bool = false
     /// Ticks since the start, also while frozen (vanilla's server tick count).
     server_ticks: u64 = 0
-    pending_clock: bool = false
     pending_difficulty: bool = false
     /// Success messages of the last command that vanilla broadcasts to operators and logs as
     /// "System chat: [Rcon: ...]".
@@ -168,6 +175,8 @@ pub struct Core {
     white_list: bool = false
     whitelist_entries_changed: bool = false
     white_list_changed: bool = false
+    /// server.properties keys to write after a command.
+    property_updates: Vec<(str, str)> = []
     /// whitelist reload: read whitelist.json again in the tick loop.
     whitelist_reload: bool = false
     /// server.properties, which vanilla writes again when a command changes a property.
@@ -215,6 +224,7 @@ pub fn World.new_seeded(move settings: Settings, move flat: coagulate.flat.World
     let y = flat.surface_y()
     let level = coagulate.world.new_level(flat)
     let cx = blocks.Context.vanilla(level.dimension, settings.seed)
+    cx.max_chained = settings.max_chained_neighbor_updates
     let gp = coagulate.game.new_gameplay(settings.seed)
     let entities = entity.EntityWorld.new(level.dimension.min_y, level.dimension.height.to_i32(), settings.seed)
     let chat = ChatRoom { settings: settings.chat.clone() }
@@ -245,8 +255,9 @@ pub fn World.index_of(w: World, conn: u64) -> Option<u64> {
 
 /// A disconnect packet, then the connection closes.
 pub fn World.kick(mut w: World, conn: u64, reason: protocol.Text, mut out: Vec<Outgoing>) {
+    let text = coagulate.session.component_text(reason.tag.clone())
     out.push(disconnect_packet(w.core, conn, reason))
-    w.leave(conn, mut out)
+    w.leave_because(conn, text, mut out)
 }
 
 pub fn World.disconnect_duplicates(mut w: World, uuid: core.Uuid, mut out: Vec<Outgoing>) {
@@ -295,29 +306,41 @@ priv fn effective_view(w: Core, p: Player) -> i32 {
     std.num.clamp(p.requested_view.to_i32(), 2, w.settings.view_distance.to_i32())
 }
 
-/// Recomputes the chunks a player must see (ChunkMap.applyChunkTrackingView): new ones become
-/// pending, and a chunk that leaves the view is forgotten when it was sent, else only dropped.
-priv fn update_view(w: Core, mut p: Player, mut payloads: Vec<Vec<u8>>) {
+/// Recomputes the chunks a player must see (ChunkMap.applyChunkTrackingView). A position that
+/// leaves the view goes through PlayerChunkSender.dropChunk in view order (x, then z): a pending
+/// position is dropped without a packet, any other tracked position is forgotten. A new position
+/// becomes pending at once when its chunk is ready, else it waits for a later admission.
+priv fn update_view(w: Core, slot: LevelSlot, mut p: Player, mut payloads: Vec<Vec<u8>>) {
     let vd = effective_view(w, p)
     let wanted = coagulate.chunk.chunks_in_view(p.center_x, p.center_z, vd)
     let keep: Set<i64> = Set.new()
     for c in wanted { keep.insert(chunk_key(c.0, c.1)) }
-    for c in p.queue.iter_order() {
-        if !keep.contains(chunk_key(c.0, c.1)) { let _ = p.queue.remove(c.0, c.1) }
-    }
-    for c in wanted {
-        if !p.sent.contains(chunk_key(c.0, c.1)) && !p.queue.contains(c.0, c.1) { p.queue.add(c.0, c.1) }
-    }
-    let gone: Vec<i64> = []
-    for key in p.sent.items_view() {
+    let all: Vec<(i32, i32)> = []
+    for key in p.sent.items_view() { all.push(((key >> 32).to_i32(), key.to_i32())) }
+    for c in p.waiting { all.push(c) }
+    for c in p.queue.iter_order() { all.push(c) }
+    all.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let waiting: Vec<(i32, i32)> = []
+    let seen: Set<i64> = Set.new()
+    for c in all {
+        let key = chunk_key(c.0, c.1)
         if !keep.contains(key) {
-            gone.push(key)
+            if p.queue.contains(c.0, c.1) {
+                let _ = p.queue.remove(c.0, c.1)
+            } else {
+                let _ = p.sent.remove(key)
+                if !p.dead { payloads.push(coagulate.packets.forget_level_chunk(c.0, c.1)) }
+            }
+        } else if seen.insert(key) && !p.queue.contains(c.0, c.1) && !p.sent.contains(key) {
+            waiting.push(c)
         }
     }
-    for key in gone {
-        let _ = p.sent.remove(key)
-        payloads.push(coagulate.packets.forget_level_chunk((key >> 32).to_i32(), key.to_i32()))
+    for c in wanted {
+        let key = chunk_key(c.0, c.1)
+        if p.sent.contains(key) || p.queue.contains(c.0, c.1) || !seen.insert(key) { continue }
+        if chunk_ready(slot, c.0, c.1) { p.queue.add(c.0, c.1) } else { waiting.push(c) }
     }
+    p.waiting = waiting
 }
 
 /// Configuration ends in Play. A competing login can have joined since the first check.
@@ -342,13 +365,18 @@ pub fn World.join_saved(mut w: World, conn: u64, joined: coagulate.session.Joine
         .Some(s) => (s.x, s.y, s.z),
         .None => w.find_player_spawn(),
     }
+    // PrepareSpawnTask: the saved level when the server has it, else the level of the world spawn.
+    let li = match save.state {
+        .Some(s) => match s.dimension { .Some(d) => w.level_index(d) ?? OVERWORLD, .None => OVERWORLD },
+        .None => OVERWORLD,
+    }
     let p = Player {
         conn, entity_id, peer_ip: joined.peer_ip.clone(), name: joined.name.clone(), uuid: joined.uuid, x, y, z,
         chat: chat.State.with_mode(coagulate.chat_wire.visibility(joined.chat_mode)),
         properties: joined.properties.clone(), text_filtering: joined.text_filtering, allow_listing: joined.allow_listing,
         requested_view: joined.view_distance, skin_parts: joined.skin_parts, center_x: chunk_of(x), center_z: chunk_of(z),
-        pending_teleport: FIRST_TELEPORT_ID, teleport_seq: FIRST_TELEPORT_ID, game_mode: w.core.settings.game_mode, heartbeat: coagulate.session.Heartbeat { sent_ms: now_ms, latency_ms: joined.latency_ms },
-        tracking: Tracking.start(x, y, z, 0.0, 0.0),
+        pending_teleport: FIRST_TELEPORT_ID, teleport_seq: FIRST_TELEPORT_ID, game_mode: w.core.settings.game_mode, heartbeat: coagulate.session.Heartbeat { sent_ms: now_ms, latency_ms: joined.latency_ms }, last_action_ms: now_ms,
+        tracking: Tracking.start(x, y, z, 0.0, 0.0), level: li,
     }
     if save.state is .Some(s) {
         p.yaw = s.yaw
@@ -370,7 +398,7 @@ pub fn World.join_saved(mut w: World, conn: u64, joined: coagulate.session.Joine
         online_mode: w.chat.settings.online, enforces_secure_chat: w.chat.settings.secure(),
         entity_id, hardcore: s.hardcore, max_players: s.max_players.to_i32(),
         view_distance: s.view_distance.to_i32(), simulation_distance: s.simulation_distance.to_i32(),
-        dimension_type: w.level_dimension_type_id(OVERWORLD), game_mode: mode, is_flat: w.is_flat_world(), sea_level: w.level_sea_level(OVERWORLD),
+        dimension_type: w.level_dimension_type_id(li), dimension: w.levels[li].key.clone(), game_mode: mode, is_flat: w.is_flat_world(), sea_level: w.level_sea_level(li),
     }))
     payloads.push(coagulate.packets.change_difficulty(s.difficulty, false))
     payloads.push(coagulate.packets.player_abilities(abilities_flags(mode), 0.05, 0.1))
@@ -419,7 +447,7 @@ pub fn World.join_saved(mut w: World, conn: u64, joined: coagulate.session.Joine
         }
     }
     payloads.push(me_payload)
-    w.level_info_payloads(OVERWORLD, mut payloads)
+    w.level_info_payloads(li, mut payloads)
     let last = w.players.len() - 1
     payloads.push(coagulate.packets.set_chunk_cache_center(w.players[last].center_x, w.players[last].center_z))
     for wp in w.waypoints_for(last) {
@@ -428,7 +456,8 @@ pub fn World.join_saved(mut w: World, conn: u64, joined: coagulate.session.Joine
     w.systems_join_bossbars(last, mut payloads)
     payloads.push(coagulate.packets.post_effects_none())
     w.gameplay_join(last, mut payloads, mut out)
-    update_view(w.core, mut w.players[last], mut payloads)
+    let last_li = w.players[last].level
+    update_view(w.core, w.levels[last_li], mut w.players[last], mut payloads)
     send(w.core, mut out, conn, payloads)
     // ChunkMap.addEntity: the others who have the new player's chunk see it at once.
     for v in 0..w.players.len() {
@@ -467,11 +496,11 @@ pub fn World.leave_because(mut w: World, conn: u64, reason: str, mut out: Vec<Ou
         let fields = w.gameplay_fields(gone.entity_id)
         let advancements = w.gameplay_advancements(gone.entity_id)
         let stats = w.gameplay.stats_json(gone.entity_id.to_u64())
-        w.gameplay_leave(gone.entity_id)
+        w.gameplay_leave(gone, mut out)
         w.untrack_leaving_player(gone.entity_id)
         // ServerLevel.removePlayerImmediately: onTrackingEnd updates the sleeping player list.
         w.gameplay.update_sleeping_players()
-        let files = w.core.player_files_of(gone, fields, advancements, stats)
+        let files = w.core.player_files_of(gone, w.levels[gone.level].key, fields, advancements, stats)
         for f in move files {
             w.core.files.push(move f)
         }
@@ -498,12 +527,12 @@ pub fn World.leave_because(mut w: World, conn: u64, reason: str, mut out: Vec<Ou
 
 /// handleAcceptTeleportPacket: the latest teleport id ends the wait, and the packet's position
 /// then counts as a move. The same id again, or values that are not finite, is a kick reason.
-priv fn accept_teleport(w: Core, mut p: Player, id: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, mut payloads: Vec<Vec<u8>>) -> Option<str> {
+priv fn accept_teleport(w: Core, slot: LevelSlot, mut p: Player, id: i32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, mut payloads: Vec<Vec<u8>>) -> Option<str> {
     if id != p.teleport_seq { return .None }
     let finite = x == x && y == y && z == z && x.abs() <= 1.0e308 && y.abs() <= 1.0e308 && z.abs() <= 1.0e308 && yaw == yaw && pitch == pitch && yaw.abs() <= 3.0e38 && pitch.abs() <= 3.0e38
     if p.pending_teleport == 0 || !finite { return .Some("multiplayer.disconnect.invalid_player_movement") }
     p.pending_teleport = 0
-    apply_move(w, mut p, coagulate.inbound.Move { x, y, z, yaw, pitch, has_pos: true, has_rot: true, on_ground: false }, mut payloads)
+    apply_move(w, slot, mut p, coagulate.inbound.Move { x, y, z, yaw, pitch, has_pos: true, has_rot: true, on_ground: false }, mut payloads)
     .None
 }
 
@@ -523,7 +552,7 @@ priv fn await_teleport(mut p: Player, m: coagulate.inbound.Move, mut payloads: V
     }
 }
 
-priv fn apply_move(w: Core, mut p: Player, m: coagulate.inbound.Move, mut payloads: Vec<Vec<u8>>) {
+priv fn apply_move(w: Core, slot: LevelSlot, mut p: Player, m: coagulate.inbound.Move, mut payloads: Vec<Vec<u8>>) {
     // Vanilla ignores movement until the client confirms the last teleport.
     if p.pending_teleport != 0 {
         return
@@ -544,7 +573,7 @@ priv fn apply_move(w: Core, mut p: Player, m: coagulate.inbound.Move, mut payloa
         p.center_x = cx
         p.center_z = cz
         payloads.push(coagulate.packets.set_chunk_cache_center(cx, cz))
-        update_view(w, mut p, mut payloads)
+        update_view(w, slot, mut p, mut payloads)
     }
 }
 
@@ -593,15 +622,20 @@ priv fn World.sync_one_level_view(mut w: World, li: u64) {
 pub fn World.play(mut w: World, conn: u64, packet: coagulate.inbound.PlayIn, now_ms: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
     w.sync_level_view()
     let .Some(i) = w.index_of(conn) else { return }
+    w.note_action(i, packet, now_ms)
     let payloads: Vec<Vec<u8>> = []
     let kick = false
     let kick_reason: Option<str> = .None
     match packet {
         .AcceptTeleportation(id) => {
             let p = w.players[i]
-            kick_reason = accept_teleport(w.core, mut w.players[i], id, p.x, p.y, p.z, p.yaw, p.pitch, mut payloads)
+            let li = p.level
+            kick_reason = accept_teleport(w.core, w.levels[li], mut w.players[i], id, p.x, p.y, p.z, p.yaw, p.pitch, mut payloads)
         },
-        .AcceptTeleportAt { id, x, y, z, yaw, pitch } => kick_reason = accept_teleport(w.core, mut w.players[i], id, x, y, z, yaw, pitch, mut payloads),
+        .AcceptTeleportAt { id, x, y, z, yaw, pitch } => {
+            let li = w.players[i].level
+            kick_reason = accept_teleport(w.core, w.levels[li], mut w.players[i], id, x, y, z, yaw, pitch, mut payloads)
+        },
         .Move(m) => {
             // Vanilla allows one position per client tick, and moves a player only after the
             // client said it has loaded.
@@ -615,7 +649,8 @@ pub fn World.play(mut w: World, conn: u64, packet: coagulate.inbound.PlayIn, now
                     if w.players[i].pending_teleport != 0 {
                         await_teleport(mut w.players[i], m, mut payloads)
                     } else if !w.sleeping_move(i, m, mut payloads) {
-                        apply_move(w.core, mut w.players[i], m, mut payloads)
+                        let li = w.players[i].level
+                        apply_move(w.core, w.levels[li], mut w.players[i], m, mut payloads)
                     }
                 }
             }
@@ -628,9 +663,10 @@ pub fn World.play(mut w: World, conn: u64, packet: coagulate.inbound.PlayIn, now
             let vd = view
             if vd != w.players[i].requested_view {
                 w.players[i].requested_view = vd
-                update_view(w.core, mut w.players[i], mut payloads)
+                let li = w.players[i].level
+                update_view(w.core, w.levels[li], mut w.players[i], mut payloads)
             }
-            w.systems_client_info(i, info)
+            w.systems_client_info(i, info, mut out)
         },
         .ChunkBatchReceived(rate) => batch_received(mut w.players[i], rate),
         .Punch => w.gameplay_punch(i, mut out),
@@ -653,18 +689,34 @@ pub fn World.play(mut w: World, conn: u64, packet: coagulate.inbound.PlayIn, now
     }
 }
 
-/// ChunkMap.getChunkToSend for the pending chunks: only a chunk that is in memory, or that the
-/// flat template makes now, can go out; the others stay pending.
-fn sendable_chunks(level: world.Level, pending: PendingChunks) -> Set<i64> {
+/// ChunkHolder.getChunkToSend: the chunk is full and block ticking. A chunk whose promotion
+/// failed never gets there.
+fn chunk_ready(slot: LevelSlot, cx: i32, cz: i32) -> bool {
+    slot.chunks.map.is_block_ticking(cx, cz) && slot.level.has_chunk(cx, cz)
+}
+
+/// ChunkMap.markChunkPendingToSend: a waiting chunk becomes pending when it is ready.
+fn admit_ready_chunks(slot: LevelSlot, mut p: Player) {
+    if p.waiting.is_empty() { return }
+    let still: Vec<(i32, i32)> = []
+    for c in p.waiting {
+        if chunk_ready(slot, c.0, c.1) { p.queue.add(c.0, c.1) } else { still.push(c) }
+    }
+    p.waiting = still
+}
+
+/// PlayerChunkSender checks each chosen chunk again: one that is no longer ready stays pending.
+fn sendable_chunks(slot: LevelSlot, pending: PendingChunks) -> Set<i64> {
     let ready: Set<i64> = Set.new()
     for c in pending.iter_order() {
-        if level.has_chunk(c.0, c.1) || !level.template.is_empty() { ready.insert(core.ChunkPos { x: c.0, z: c.1 }.pack()) }
+        if chunk_ready(slot, c.0, c.1) { ready.insert(core.ChunkPos { x: c.0, z: c.1 }.pack()) }
     }
     ready
 }
 
 /// Vanilla's PlayerChunkSender: one batch per tick, sized by what the client reports.
 priv fn next_chunks(mut slot: LevelSlot, mut p: Player, mut payloads: Vec<Vec<u8>>) {
+    admit_ready_chunks(slot, mut p)
     if p.unacked >= p.max_unacked {
         return
     }
@@ -674,7 +726,7 @@ priv fn next_chunks(mut slot: LevelSlot, mut p: Player, mut payloads: Vec<Vec<u8
     if p.batch_quota < 1.0 || p.queue.len() == 0 {
         return
     }
-    let chosen = p.queue.collect_to_send(p.center_x, p.center_z, p.batch_quota, false, sendable_chunks(slot.level, p.queue))
+    let chosen = p.queue.collect_to_send(p.center_x, p.center_z, p.batch_quota, false, sendable_chunks(slot, p.queue))
     if chosen.is_empty() {
         return
     }
@@ -767,6 +819,9 @@ pub fn World.tick(mut w: World, now_ms: u64, mut out: Vec<Outgoing>) needs { blo
     w.gameplay_end_failed(mut out)
     for conn in timed_out {
         w.kick(conn, translated("disconnect.timeout"), mut out)
+    }
+    for conn in w.idle_players(now_ms) {
+        w.kick(conn, translated("multiplayer.disconnect.idling"), mut out)
     }
     if w.core.server_ticks % LATENCY_SYNC_TICKS == 0 && !w.players.is_empty() {
         let entries: Vec<coagulate.packets.Latency> = []

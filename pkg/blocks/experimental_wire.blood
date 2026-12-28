@@ -1,0 +1,179 @@
+/// The experimental redstone wire evaluator of the minecraft:redstone_experiments feature,
+/// written from public descriptions only (SpaceWalkerRS, "A look into the experimental redstone
+/// changes in 24w33a"; the 24w34a notes on the left-first order). Lab readings with the
+/// flat-redstone profile decide the open points; until then it is not wired to the feature flag.
+namespace blocks
+
+@derive(Copy)
+priv struct PendingWire {
+    x: i32
+    y: i32
+    z: i32
+    power: i32
+    /// The direction the evaluator travelled to reach this wire (its front).
+    from: u64
+}
+
+priv struct WireNetwork {
+    wires: Vec<PendingWire> = []
+    index: Map<i64, u64> = Map.new()
+    turn_off: Vec<u64> = []
+    turn_on: Vec<u64> = []
+}
+
+/// Upper bound on queue steps for one evaluation. Phase 1 only lowers powers and phase 2 only
+/// raises them, so a real network ends far below this; the bound keeps a fault from hanging a tick.
+priv const MAX_WIRE_STEPS: u64 = 1000000
+
+priv fn Context.experimental_power_of(cx: Context, state: u32) -> i32 {
+    if block_of(state) == cx.ids.redstone_wire { int_prop(state, "power") } else { 0 }
+}
+
+/// The best signal from the blocks around a wire, with wires not counting (as the default
+/// evaluator's block signal).
+priv fn Context.experimental_block_signal(mut cx: Context, level: world.Level, x: i32, y: i32, z: i32) -> i32 {
+    cx.wire_signals = false
+    let s: i32 = cx.best_neighbor_signal(level, x, y, z)
+    cx.wire_signals = true
+    s
+}
+
+priv fn Context.wire_power_at(cx: Context, level: world.Level, n: WireNetwork, x: i32, y: i32, z: i32) -> i32 {
+    if (try n.index.get(pos_key(x, y, z))) is .Ok(i) { return n.wires[i].power }
+    cx.experimental_power_of(get(level, x, y, z))
+}
+
+priv fn WireNetwork.slot(mut n: WireNetwork, cx: Context, level: world.Level, x: i32, y: i32, z: i32, from: u64) -> u64 {
+    let key: i64 = pos_key(x, y, z)
+    if (try n.index.get(key)) is .Ok(i) { return i }
+    let i: u64 = n.wires.len()
+    n.wires.push(PendingWire { x, y, z, power: cx.experimental_power_of(get(level, x, y, z)), from })
+    n.index.insert(key, i)
+    i
+}
+
+/// Horizontal directions in the order a wire reached while travelling `front` looks at them:
+/// front, then left before right (24w34a), then back.
+priv fn travel_order(front: u64) -> [u64; 4] {
+    [front, counter_clockwise(front), clockwise(front), opposite(front)]
+}
+
+/// The wires that exchange power with the wire at (x, y, z), with the direction to each, using the
+/// same reach rules as the incoming wire signal (up a conductor side, down a non-conductor side).
+priv fn Context.connected_wires(cx: Context, level: world.Level, x: i32, y: i32, z: i32, front: u64) -> Vec<(i32, i32, i32, u64)> {
+    let out: Vec<(i32, i32, i32, u64)> = []
+    let wire: u32 = cx.ids.redstone_wire
+    let (_, above, _) = neighbor_position(x, y, z, UP)
+    let (_, below, _) = neighbor_position(x, y, z, DOWN)
+    let roofed: bool = cx.data.has(get(level, x, above, z), F_REDSTONE_CONDUCTOR)
+    for d in travel_order(front) {
+        let (nx, _, nz) = neighbor_position(x, y, z, d)
+        let n: u32 = get(level, nx, y, nz)
+        if block_of(n) == wire { out.push((nx, y, nz, d)) }
+        if cx.data.has(n, F_REDSTONE_CONDUCTOR) {
+            if !roofed && block_of(get(level, nx, above, nz)) == wire { out.push((nx, above, nz, d)) }
+        } else if block_of(get(level, nx, below, nz)) == wire {
+            out.push((nx, below, nz, d))
+        }
+    }
+    out
+}
+
+priv fn Context.pending_wire_signal(cx: Context, level: world.Level, n: WireNetwork, x: i32, y: i32, z: i32) -> i32 {
+    let best: i32 = 0
+    for (wx, wy, wz, _) in cx.connected_wires(level, x, y, z, NORTH) {
+        best = std.num.max(best, cx.wire_power_at(level, n, wx, wy, wz))
+    }
+    std.num.max(0, best - 1)
+}
+
+/// Evaluates the wire network that contains (x, y, z) after a block update reached it while
+/// travelling `front` (NO_DIRECTION or a vertical direction: no horizontal context). Answers the
+/// positions whose power changed, in the order they send block updates.
+pub fn Context.experimental_wire_evaluate(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, front: u64) -> Vec<(i32, i32, i32)> needs { Host } {
+    // Open point: vanilla picks a random horizontal direction here; north until the lab shows
+    // which random draw it uses.
+    let start_front: u64 = if front == NO_DIRECTION || front == UP || front == DOWN { NORTH } else { front }
+    let n = WireNetwork {}
+    if block_of(get(level, x, y, z)) == cx.ids.redstone_wire {
+        n.turn_off.push(n.slot(cx, level, x, y, z, start_front))
+    } else {
+        // A removed wire: the gap cannot carry power, so the surviving wires around it start.
+        for (wx, wy, wz, d) in cx.connected_wires(level, x, y, z, start_front) {
+            n.turn_off.push(n.slot(cx, level, wx, wy, wz, d))
+        }
+    }
+    let steps: u64 = 0
+    let off_head: u64 = 0
+    while off_head < n.turn_off.len() && steps < MAX_WIRE_STEPS {
+        let i: u64 = n.turn_off[off_head]
+        off_head += 1
+        steps += 1
+        let w: PendingWire = n.wires[i]
+        let block_signal: i32 = cx.experimental_block_signal(level, w.x, w.y, w.z)
+        let incoming: i32 = std.num.max(block_signal, cx.pending_wire_signal(level, n, w.x, w.y, w.z))
+        if incoming > w.power {
+            n.wires[i].power = incoming
+        } else if incoming < w.power {
+            n.wires[i].power = 0
+            if block_signal > 0 { n.turn_on.push(i) }
+        }
+        let power: i32 = n.wires[i].power
+        for (cx2, cy2, cz2, d) in cx.connected_wires(level, w.x, w.y, w.z, w.from) {
+            let other: i32 = cx.wire_power_at(level, n, cx2, cy2, cz2)
+            if other > power {
+                n.turn_off.push(n.slot(cx, level, cx2, cy2, cz2, d))
+            } else if other < power - 1 {
+                n.turn_on.push(n.slot(cx, level, cx2, cy2, cz2, d))
+            }
+        }
+    }
+    let on_head: u64 = 0
+    while on_head < n.turn_on.len() && steps < MAX_WIRE_STEPS {
+        let i: u64 = n.turn_on[on_head]
+        on_head += 1
+        steps += 1
+        let w: PendingWire = n.wires[i]
+        let block_signal: i32 = cx.experimental_block_signal(level, w.x, w.y, w.z)
+        let incoming: i32 = std.num.max(block_signal, cx.pending_wire_signal(level, n, w.x, w.y, w.z))
+        if incoming > w.power { n.wires[i].power = incoming }
+        let power: i32 = n.wires[i].power
+        // Open point: the public description enqueues stronger neighbours here; a raise can only
+        // help weaker ones, so they are the ones queued.
+        for (cx2, cy2, cz2, d) in cx.connected_wires(level, w.x, w.y, w.z, w.from) {
+            if cx.wire_power_at(level, n, cx2, cy2, cz2) < power - 1 {
+                n.turn_on.push(n.slot(cx, level, cx2, cy2, cz2, d))
+            }
+        }
+    }
+    let changed: Vec<(i32, i32, i32)> = []
+    for w in n.wires {
+        let state: u32 = get(level, w.x, w.y, w.z)
+        if block_of(state) == cx.ids.redstone_wire && int_prop(state, "power") != w.power {
+            let _ = cx.set(mut level, w.x, w.y, w.z, with_prop(state, "power", "${w.power}"), UPDATE_CLIENTS)
+            changed.push((w.x, w.y, w.z))
+        }
+    }
+    for w in n.wires {
+        if !changed.contains((w.x, w.y, w.z)) { continue }
+        cx.experimental_wire_updates(mut level, w.x, w.y, w.z, w.from)
+    }
+    changed
+}
+
+/// Block updates around a changed wire: only blocks it can power. In order back, front, left,
+/// right, then down: the neighbour in each connected direction (and below), and the blocks around
+/// that neighbour when it is a conductor.
+priv fn Context.experimental_wire_updates(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, front: u64) needs { Host } {
+    let state: u32 = get(level, x, y, z)
+    let wire: u32 = block_of(state)
+    let order: [u64; 5] = [opposite(front), front, counter_clockwise(front), clockwise(front), DOWN]
+    for d in order {
+        if d != DOWN && !side_connected(prop(state, dir_name(d))) { continue }
+        let (nx, ny, nz) = neighbor_position(x, y, z, d)
+        cx.neighbor_changed_at(mut level, nx, ny, nz, wire)
+        if cx.data.has(get(level, nx, ny, nz), F_REDSTONE_CONDUCTOR) {
+            cx.update_neighbors_except(mut level, nx, ny, nz, wire, opposite(d))
+        }
+    }
+}

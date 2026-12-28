@@ -109,6 +109,66 @@ pub fn close_fd(fd: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move f)
 }
 
+/// Vanilla's login listener ticks 600 times at 20 TPS. The reactor has no server tick, so the
+/// same timeout is 600 * 50 ms of monotonic time.
+pub const LOGIN_TIMEOUT_NS: u64 = 600 * 50_000_000
+
+pub fn login_user_name(c: Conn) -> str {
+    let address = if c.peer_ip.is_empty() { "local" } else { "/${c.peer_ip}:${c.peer_port}" }
+    match c.game.requested_name {
+        .Some(name) => "${name} (${address})",
+        .None => address,
+    }
+}
+
+fn login_phase(s: coagulate.session.Session) -> bool {
+    s.login_listener && (s.state == .Login || s.state == .LoginAck)
+}
+
+fn configuration_phase(s: coagulate.session.Session) -> bool {
+    s.state == .KnownPacks || s.state == .CodeOfConduct || s.state == .ResourcePack || s.state == .FinishAck
+}
+
+pub fn login_timed_out(c: Conn, now: u64) -> bool {
+    c.kind == .Game && !c.finishing && !c.closed && login_phase(c.game)
+        && now >= c.game.login_started_ns && now - c.game.login_started_ns >= LOGIN_TIMEOUT_NS
+}
+
+pub fn server_disconnect_log(c: Conn) -> Option<str> {
+    if c.game.disconnect_announced || !c.game.disconnect_explicit || !login_phase(c.game) { return .None }
+    let .Some(reason) = c.game.disconnect_reason else { return .None }
+    .Some("Disconnecting ${login_user_name(c)}: ${reason}")
+}
+
+pub fn lost_connection_log(c: Conn) -> Option<str> {
+    let reason = match c.game.disconnect_reason {
+        .Some(text) => text.clone(),
+        .None => vanilla.lang.format("multiplayer.disconnect.generic", []),
+    }
+    if login_phase(c.game) {
+        return .Some("${login_user_name(c)} lost connection: ${reason}")
+    }
+    if configuration_phase(c.game) {
+        return .Some("${c.game.name} (${c.game.uuid.text()}) lost connection: ${reason}")
+    }
+    .None
+}
+
+fn login_timeout(mut r: Reactor, token: u64, mut c: Conn) {
+    let reason_text = vanilla.lang.format("multiplayer.disconnect.slow_login", [])
+    let json = coagulate.session.json_translate("multiplayer.disconnect.slow_login", [])
+    let framed = std.bytes.Bytes.new()
+    if coagulate.session.push_payload(mut framed, coagulate.packets.login_disconnect(json), c.game.compression) {
+        r.auth.push_game(token, mut c.outbox, framed.view_of())
+        c.game.disconnect_reason = .Some(reason_text)
+        c.game.disconnect_explicit = true
+        c.finishing = true
+        c.inbox.clear()
+    } else {
+        c.closed = true
+    }
+}
+
 priv fn read_some(fd: i32, limit: u64, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
     let got: Step = try {
@@ -178,6 +238,9 @@ priv fn hang_up(mut r: Reactor, mut poll: std.sys.Poller, c: Conn) needs { std.s
     if c.kind == .Rcon {
         r.logs.push(("RCON Client /${c.peer_ip} #${c.thread_no}", "Thread RCON Client /${c.peer_ip} shutting down"))
     } else {
+        if lost_connection_log(c) is .Some(line) {
+            r.logs.push(("Server thread", line))
+        }
         r.close_game()
     }
     std.sys.Poll.deregister(mut poll, c.fd) ?? ()
@@ -249,6 +312,9 @@ fn process(mut r: Reactor, token: u64, mut c: Conn, requests: std.sync.Channel<c
             let auth = std.mem.replace(mut r.auth, coagulate.online.Auth {})
             let outcome = feed_game(r, mut auth, token, mut c, mut events)
             r.auth = auth
+            if c.game.login_listener && c.game.login_started_ns == 0 {
+                c.game.login_started_ns = r.policy.now_ms * 1000000
+            }
             if outcome == .Open && !c.game.pending_login.is_empty() {
                 c.waiting = r.backlog.send(requests, token, .CheckDuplicate { conn: token, uuid: c.game.uuid })
                 if !c.waiting { c.closed = true }
@@ -320,6 +386,10 @@ fn settle(mut r: Reactor, mut poll: std.sys.Poller, token: u64, move c: Conn) ne
     }
     for line in move std.mem.take(mut conn.game.handler_errors) { r.handler_errors.push(line) }
     for line in move std.mem.take(mut conn.game.info_logs) { r.logs.push(("Server thread", line)) }
+    if server_disconnect_log(conn) is .Some(line) {
+        r.logs.push(("Server thread", line))
+        conn.game.disconnect_announced = true
+    }
     if !conn.closed && conn.outbox.len() > 0 {
         if !flush(mut conn) {
             conn.closed = true
@@ -380,6 +450,9 @@ priv fn on_conn(mut r: Reactor, mut poll: std.sys.Poller, ev: std.sys.PollEvent,
                 if conn.kind == .Game { r.auth.decrypt(token, mut conn.inbox, start) }
                 conn.last_active = now
                 process(mut r, token, mut conn, requests)
+                if conn.game.login_listener && conn.game.login_started_ns == 0 {
+                    conn.game.login_started_ns = now
+                }
             },
             .Blocked => {},
             _ => conn.closed = true,
@@ -523,26 +596,47 @@ priv fn drain_replies(mut r: Reactor, mut poll: std.sys.Poller, replies: std.syn
 
 fn sweep(mut r: Reactor, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net } {
     let challenges: Vec<u64> = []
+    let login_timeouts: Vec<u64> = []
     let ms = now / 1000000
     let expired: Vec<u64> = []
     let idle = r.settings.idle_timeout_ns
     let rcon_idle = r.settings.rcon_idle_timeout_ns
     r.conns.for_each { token, c =>
-        let limit = if c.kind == .Rcon { rcon_idle } else { idle }
-        if !c.waiting && now > c.last_active && now - c.last_active > limit {
-            expired.push(token)
-        } else if !c.finishing && (c.game.state == .KnownPacks || c.game.state == .CodeOfConduct || c.game.state == .ResourcePack || c.game.state == .FinishAck) && c.game.heartbeat.due(ms) {
-            challenges.push(token)
+        if c.kind == .Game && login_phase(c.game) {
+            if !c.finishing && login_timed_out(c, now) {
+                login_timeouts.push(token)
+            }
+        } else {
+            let limit = if c.kind == .Rcon { rcon_idle } else { idle }
+            if !c.waiting && now > c.last_active && now - c.last_active > limit {
+                expired.push(token)
+            } else if !c.finishing && configuration_phase(c.game) && c.game.heartbeat.due(ms) {
+                challenges.push(token)
+            }
         }
     }
     for token in challenges {
         let .Some(c) = r.conns.remove(token) else { continue }
+        if c.game.heartbeat.pending {
+            c.game.disconnect_reason = .Some(vanilla.lang.format("disconnect.timeout", []))
+        }
         let out = std.bytes.Bytes.new()
         let outcome = c.game.configuration_heartbeat(ms, mut out)
         r.auth.push_game(token, mut c.outbox, out.view_of())
         c.finishing = outcome == .Finish
         c.closed = outcome == .Drop
         settle(mut r, mut poll, token, move c)
+    }
+    for token in login_timeouts {
+        if r.conns.remove(token) is .Some(c) {
+            let conn = c
+            if !login_phase(conn.game) || conn.finishing || conn.closed {
+                r.conns.insert(token, move conn)
+                continue
+            }
+            login_timeout(mut r, token, mut conn)
+            settle(mut r, mut poll, token, move conn)
+        }
     }
     for token in expired {
         if r.conns.remove(token) is .Some(c) {

@@ -233,20 +233,87 @@ test "random adds and removes keep len and contains consistent" (seed: u64, mut 
     }
 }
 
-test "a pending chunk that is not in memory of a level without a template is not sendable" {
+test "a chunk waits until its holder is block ticking, and a ready neighbour goes out first" {
     provide { blocks.Host.Quiet } {
         let w = World.new(Settings { seed: 1, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
-        let level = w.levels[OVERWORLD].level.clone()
-        assert level.ensure(0, 0)
-        level.template = []
+        let out: Vec<Outgoing> = []
+        w.join(1, coagulate.session.Joined { uuid: core.offline_uuid("Alex"), name: "Alex", view_distance: 2 }, 0, mut out)
+        // Before the first tick no holder is ticking: every chunk in view waits and none is pending.
+        assert w.players[0].queue.len() == 0 && !w.players[0].waiting.is_empty()
+        assert !chunk_ready(w.levels[OVERWORLD], 0, 0)
+        out.clear()
+        w.tick(50, mut out)
+        // The tick loads the view; ready chunks are pending or sent, the nearest first.
+        assert chunk_ready(w.levels[OVERWORLD], 0, 0)
+        assert names_for(out, 1).contains("minecraft:chunk_batch_start")
+        assert w.players[0].sent.contains(chunk_key(0, 0))
+        // A chunk without a ready holder is not sendable, even when it is in memory.
         let pending = PendingChunks.new()
         pending.add(0, 0)
-        pending.add(5, 5)
-        let ready = sendable_chunks(level, pending)
-        assert ready.contains(core.ChunkPos { x: 0, z: 0 }.pack()) && !ready.contains(core.ChunkPos { x: 5, z: 5 }.pack())
-        // Selection filters first: the chunk that cannot go stays pending.
-        let sent = pending.collect_to_send(0, 0, 9.0, false, ready)
-        assert sent == [(0, 0)] && pending.len() == 1 && pending.contains(5, 5)
-        assert pending.collect_to_send(0, 0, 9.0, false, sendable_chunks(level, pending)).is_empty()
+        pending.add(40, 40)
+        assert w.levels[OVERWORLD].level.ensure(40, 40)
+        let ready = sendable_chunks(w.levels[OVERWORLD], pending)
+        assert ready.contains(core.ChunkPos { x: 0, z: 0 }.pack()) && !ready.contains(core.ChunkPos { x: 40, z: 40 }.pack())
+        // Vanilla takes the nearest pending chunk first and then drops it when it is not ready, which
+        // is why only ready chunks become pending.
+        assert pending.collect_to_send(40, 40, 1.0, false, ready).is_empty() && pending.len() == 2
+        assert pending.collect_to_send(0, 0, 1.0, false, ready) == [(0, 0)] && pending.contains(40, 40)
+    }
+}
+
+test "moving away forgets chunks that were waiting or sent, and drops pending ones silently" {
+    provide { blocks.Host.Quiet } {
+        let w = World.new(Settings { seed: 1, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        let out: Vec<Outgoing> = []
+        w.join(1, coagulate.session.Joined { uuid: core.offline_uuid("Alex"), name: "Alex", view_distance: 2 }, 0, mut out)
+        let waiting = w.players[0].waiting.len()
+        assert waiting > 0 && w.players[0].queue.len() == 0
+        // One waiting chunk becomes pending: leaving the view drops it without a forget.
+        let first = w.players[0].waiting[0]
+        w.players[0].queue.add(first.0, first.1)
+        w.players[0].waiting = w.players[0].waiting[1..].to_vec()
+        w.players[0].center_x += 100
+        let payloads: Vec<Vec<u8>> = []
+        update_view(w.core, w.levels[OVERWORLD], mut w.players[0], mut payloads)
+        assert payloads.len() == waiting - 1
+        assert w.players[0].queue.len() == 0 && w.players[0].waiting.len() == waiting
+    }
+}
+
+test "leaving the view forgets sent and waiting positions in view order and drops pending ones" {
+    provide { blocks.Host.Quiet } {
+        let w = World.new(Settings { seed: 1, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        let out: Vec<Outgoing> = []
+        w.join(1, coagulate.session.Joined { uuid: core.offline_uuid("Alex"), name: "Alex", view_distance: 2 }, 0, mut out)
+        w.players[0].sent = Set.new()
+        w.players[0].sent.insert(chunk_key(0, 0))
+        w.players[0].queue = PendingChunks.new()
+        w.players[0].queue.add(2, 0)
+        w.players[0].waiting = [(1, 0)]
+        let payloads: Vec<Vec<u8>> = []
+        w.forget_player_chunks(0, mut payloads)
+        assert payloads == [coagulate.packets.forget_level_chunk(0, 0), coagulate.packets.forget_level_chunk(1, 0)]
+        assert w.players[0].queue.len() == 0 && w.players[0].waiting.is_empty() && w.players[0].sent.is_empty()
+    }
+}
+
+test "a ready position becomes pending at once, so a quick shrink before the next tick sends no forget" {
+    provide { blocks.Host.Quiet } {
+        let w = World.new(Settings { seed: 1, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        let out: Vec<Outgoing> = []
+        w.join(1, coagulate.session.Joined { uuid: core.offline_uuid("Alex"), name: "Alex", view_distance: 2 }, 0, mut out)
+        w.tick(50, mut out)
+        w.players[0].sent = Set.new()
+        w.players[0].queue = PendingChunks.new()
+        w.players[0].waiting = []
+        let payloads: Vec<Vec<u8>> = []
+        update_view(w.core, w.levels[OVERWORLD], mut w.players[0], mut payloads)
+        assert w.players[0].queue.contains(0, 0) && payloads.is_empty()
+        // (0,0) is ready, so it became pending at once. The view then moves so that it leaves:
+        // a pending chunk is dropped without a forget packet.
+        w.players[0].center_x = 4
+        update_view(w.core, w.levels[OVERWORLD], mut w.players[0], mut payloads)
+        assert !payloads.contains(coagulate.packets.forget_level_chunk(0, 0))
+        assert !w.players[0].queue.contains(0, 0)
     }
 }

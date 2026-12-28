@@ -20,6 +20,7 @@ import struct
 import sys
 import uuid as uuidlib
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 
 from harness.joinkit import commands
@@ -56,10 +57,10 @@ RULES = {
                   "packet of each clientbound type; the full interleaving inside a step is not compared, because "
                   "vanilla interleaves packets from its tick and network threads differently in each run. "
                   "RCON give keeps repeated clientbound packets in order for each stack.",
-    "world_volatile": "Saved chunks: LastUpdate and InhabitedTime (run time) are left out.",
+    "world_volatile": "Saved chunks: ignore only the long values of LastUpdate and InhabitedTime.",
     "bottom_sky_padding": "All-zero SkyLight sections at Y=-5 may move between full, lit overworld chunks. "
                           "Keep the total count and require a zero bottom slice at Y=-4 on both sides.",
-    "world_level": "level.dat: LastPlayed (wall clock) and Time (game time at save) are left out.",
+    "world_level": "level.dat: ignore only the long values of Data.LastPlayed and Data.Time.",
     "unordered_heightmaps": "Chunk heightmaps are a map (vanilla's order changes between runs); they are sorted by type. "
                             "The heightmap data is kept.",
     "chunk_batching": "Chunk Batch Start/Finished and Chunk Batch Received are left out (batch size depends on load "
@@ -550,6 +551,15 @@ ENTITY_FIRST = {
 }
 
 
+class SectionEvidence(NamedTuple):
+    block_count: int
+    fluid_count: int
+    blocks: bytes
+    biomes: bytes
+    block_encoding: bytes
+    biome_encoding: bytes
+
+
 @dataclass
 class Event:
     step: int
@@ -558,6 +568,8 @@ class Event:
     name: str
     payload: object
     seq: int
+    light_masks: tuple | None = None
+    sections: dict[int, SectionEvidence] | None = None
 
     def key(self) -> str:
         return f"{self.state}/{self.dir}/{self.name}"
@@ -582,6 +594,7 @@ def _hex_tail(r: Reader) -> str:
 class Context:
     def __init__(self, players: dict):
         self.world = decoders.World()
+        self.sections = {}
         self.entities: dict = {}
         self.uuids: dict = {}
         self.teleports: dict = {}
@@ -662,7 +675,9 @@ def canonical_s2c(ctx: Context, state: str, name: str, body: bytes):
         return list(value)
     if name == "level_chunk_with_light":
         x, z = value
-        return {"x": x, "z": z, "sha1": hashlib.sha1(body).hexdigest(), "parts": chunk_parts(body, ctx.world)}
+        ctx.sections = {}
+        return {"x": x, "z": z, "sha1": hashlib.sha1(body).hexdigest(),
+                "parts": chunk_parts(body, ctx.world, ctx.sections)}
     if name == "light_update":
         x, z = value
         return {"x": x, "z": z, "sha1": hashlib.sha1(body).hexdigest()}
@@ -801,7 +816,7 @@ def canonical_s2c(ctx: Context, state: str, name: str, body: bytes):
     return {"hex": body[1:].hex() if body else ""}
 
 
-def chunk_parts(body: bytes, world) -> dict:
+def chunk_parts(body: bytes, world, details: dict) -> dict:
     """Hashes of the parts of a chunk packet (rules unordered_heightmaps and chunk_palette)."""
     r = Reader(body)
     r.varint()
@@ -815,11 +830,20 @@ def chunk_parts(body: bytes, world) -> dict:
     buffer = Reader(raw_sections)
     resolved = []
     biome_count = len(world.registries.get("minecraft:worldgen/biome", [])) or 1
-    for _ in range(world.section_count()):
+    bottom = world.min_y() // 16
+    for index in range(world.section_count()):
         counts = (buffer.short(), buffer.short())
+        start = buffer.pos
         states = decoders.paletted_container(buffer, 4096, world.block_state_count(), block_states=True)
+        middle = buffer.pos
         biomes = decoders.paletted_container(buffer, 4096, biome_count, block_states=False)
-        resolved.append(struct.pack(">hh", *counts) + array.array("I", states).tobytes() + array.array("I", biomes).tobytes())
+        blocks = array.array("I", states).tobytes()
+        biome_ids = array.array("I", biomes).tobytes()
+        details[bottom + index] = SectionEvidence(
+            *counts, hashlib.sha1(blocks).digest(), hashlib.sha1(biome_ids).digest(),
+            hashlib.sha1(raw_sections[start:middle]).digest(), hashlib.sha1(raw_sections[middle:buffer.pos]).digest())
+        if on("chunk_palette"):
+            resolved.append(struct.pack(">hh", *counts) + blocks + biome_ids)
     sections = b"".join(resolved) if on("chunk_palette") else raw_sections
     start = r.pos
     for _ in range(r.count(1 << 16)):
@@ -1026,7 +1050,12 @@ def canonicalize(path_or_records, players, starts: list | None = None, commands:
         elif name == "player_info_update" and on("latency_timing") and payload \
                 and all(set(e) <= {"uuid", "latency"} for e in payload):
             step = -1
-        out.events.append(Event(step, direction, state, name, payload, record["seq"]))
+        event = Event(step, direction, state, name, payload, record["seq"])
+        if name == "level_chunk_with_light" and "parts" in payload:
+            event.sections = ctx.sections
+        if name in ("level_chunk_with_light", "light_update") and "x" in payload and ctx.world.light_masks:
+            event.light_masks = (ctx.world.min_y() // 16 - 1, *ctx.world.light_masks)
+        out.events.append(event)
     out.chat_times = ctx.chat_times
     out.session_sent, out.sessions_seen = ctx.session_sent, ctx.sessions_seen
     out.problems += ctx.problems

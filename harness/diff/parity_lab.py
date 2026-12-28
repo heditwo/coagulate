@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 from harness.diff import anvil, orchestrate, parity_advancements, parity_client_entities, parity_updates, plan, worlddiff
 from harness.diff import parity_block_entities as block_entities
+from harness.suite.records import read_json
 
 PROJECT = "coagulate-parity"
 LAB_ERRORS = (OSError, RuntimeError, ValueError, KeyError, IndexError, anvil.AnvilError, subprocess.CalledProcessError)
@@ -122,7 +123,7 @@ def candidate_image_id(env):
     if not re.fullmatch(r"[0-9a-f]{12,64}", container):
         raise ValueError("expected one running candidate container")
     image = subprocess.check_output(["docker", "container", "inspect", "--format", "{{.Image}}", container],
-                                    text=True, env=env).strip()
+                                    text=True, env=env, timeout=15).strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise ValueError("invalid candidate image ID")
     return image
@@ -162,7 +163,43 @@ def capture_failures(folder, image, diffs, env):
 
 def prepare(probes):
     from harness.joinkit.decoders import blocks_report
-    from harness.diff import parity_gametests, parity_items, parity_summon
+    from harness.diff import parity_gametests, parity_items, parity_packs, parity_portals, parity_summon
+
+    if probes and probes[0]["registry"] == "recipe":
+        if probes[0]["variant"] in ("crafting_table", "stonecutter"):
+            from harness.diff import parity_crafting
+            scenario, owners = parity_crafting.scenario(probes)
+            return scenario, owners, parity_crafting.observations
+        from harness.diff import parity_brewing
+        scenario, owners = parity_brewing.scenario(probes)
+        return scenario, owners, parity_brewing.observations
+
+    if probes and probes[0]["registry"] == "loot_table":
+        if probes[0]["details"]["context"] == "minecraft:shearing":
+            from harness.diff import parity_shearing
+            scenario, owners = parity_shearing.scenario(probes)
+            return scenario, owners, parity_shearing.observations
+        from harness.diff import parity_loot
+        scenario, owners = parity_loot.scenario(probes)
+        return scenario, owners, parity_loot.observations
+
+    if probes and probes[0]["registry"] == "dimension":
+        from harness.diff import parity_dimensions
+        scenario, owners = parity_dimensions.scenario(probes)
+        return scenario, owners, parity_dimensions.observations
+
+    if probes and probes[0]["registry"] == "command":
+        from harness.diff import parity_commands
+        scenario, owners = parity_commands.scenario(probes)
+        return scenario, owners, parity_commands.observations
+
+    if probes and probes[0]["registry"] == "data_pack":
+        scenario, owners = parity_packs.scenario(probes)
+        return scenario, owners, parity_packs.observations
+
+    if probes and probes[0]["variant"] == parity_portals.PORTAL_VARIANT:
+        scenario, owners = parity_portals.scenario(probes)
+        return scenario, owners, parity_portals.observations
 
     if probes and probes[0]["registry"] == "trigger_type":
         scenario, owners = parity_advancements.scenario(probes)
@@ -220,7 +257,11 @@ def verify_block_lane(folder, probes, result, server, diffs, reads):
         check_update_lane(probes, server, result, folder / "traces/Probe.jsonl")
     else:
         verify_save(folder, probes, server, diffs)
-        check_lane(probes, server, result, variant)
+        failed = set()
+        check_lane(probes, server, result, variant, failed=failed)
+        missing = {row["id"] for row in probes if (row["id"], "live", 0) not in reads}
+        if missing != failed:
+            raise ValueError(f"{server}: placement replies disagree with recorded reads")
 
 
 def verify_item_lane(folder, probes, result, server, diffs, reads):
@@ -230,12 +271,34 @@ def verify_item_lane(folder, probes, result, server, diffs, reads):
     checks = (("item packets", parity_items.verify_packets, (folder, result, reads[probe["id"], "live", 0])),
               ("saved inventory", parity_item_save.verify_inventory, (folder, probe, reads)),
               ("saved blocks", verify_save, (folder, probes, server, diffs, reads)))
+    if probe["variant"] == "entity":
+        checks += (("saved target", parity_item_save.verify_target, (folder, probe, server, reads, diffs)),)
     for label, check, args in checks:
         try:
             check(*args)
         except LAB_ERRORS as error:
             diffs.append({"kind": "run", "server": server, "probe_id": probe["id"],
                           "error": f"{label}: {error}"})
+
+
+def comparison_differences(path, name, code):
+    from harness.suite.results import comparison
+
+    report = read_json(path.read_text())
+    if (not isinstance(report, dict) or type(code) is not int or code not in (0, 1)
+            or report.get("ok") is not (code == 0) or report.get("stale_known") != []
+            or not isinstance(report.get("scenarios"), list) or len(report["scenarios"]) != 1):
+        raise ValueError("invalid batch comparison report")
+    entry, = report["scenarios"]
+    if (not isinstance(entry, dict) or entry.get("ok") is not report["ok"]
+            or any(row.get("error") or row.get("errors") for row in (report, entry))):
+        raise ValueError("inconsistent batch comparison result")
+    diffs, passed = comparison(report, name)
+    if passed != report["ok"] or any(not isinstance(d, dict) or d.get("scenario") != name
+                                     or not isinstance(d.get("key"), str) or not isinstance(d.get("kind"), str)
+                                     or "probe_id" in d for d in diffs):
+        raise ValueError("invalid batch differences")
+    return diffs
 
 
 def run(probes, out):
@@ -256,10 +319,14 @@ def run(probes, out):
         path.write_text(json.dumps(scenario))
         override = out / "mount.json"
         target = "/scenarios/" + os.path.relpath(cases, Path(orchestrate.HARNESS) / "scenarios")
-        override.write_text(json.dumps({"services": {
+        services = {
             "diff-runner": {"volumes": [f"{cases}:{os.path.normpath(target)}:ro"]},
             "coagulate": {"image": f"{PROJECT}/coagulate:local"},
-        }}))
+        }
+        if probes and probes[0]["registry"] == "data_pack":
+            from harness.diff import parity_packs
+            parity_packs.mount_packs(services, out, probes[0])
+        override.write_text(json.dumps({"services": services}))
         harness = Path(orchestrate.HARNESS)
         env = dict(os.environ, COMPOSE_PROJECT_NAME=PROJECT, COAGULATE_DIFF_OUT=str(out),
                    COMPOSE_FILE=f"{harness}/compose.yaml:{override}",
@@ -267,18 +334,20 @@ def run(probes, out):
         args = SimpleNamespace(scenarios=[str(path)], servers="java-ref,coagulate",
                                self=False, verbose=False, lab_profile=None)
         try:
-            if name in block_entities.VARIANTS:
+            pack_restart = bool(probes) and probes[0]["registry"] == "data_pack" and probes[0]["variant"] == "restart"
+            if name in block_entities.VARIANTS or pack_restart:
                 from harness.suite.restart import persistent_data
                 env["COMPOSE_FILE"] += ":" + str(persistent_data(out))
             orchestrate.compose("build", "coagulate", env=env)
             code = orchestrate.run_locked(args, str(out), env)
-            report = json.loads((out / "report.json").read_text())
-            diffs = report["scenarios"][0]["unknown"]
+            diffs = comparison_differences(out / "report.json", name, code)
             if code and not diffs:
                 raise ValueError("comparison failed without differences")
-            if name in block_entities.VARIANTS:
+            if name in block_entities.VARIANTS or name == "brewing":
                 block_entities.assign_reads(diffs, owners, "live")
-            elif probes[0]["registry"] in ("item", "test_instance", "trigger_type") or name in parity_client_entities.VARIANTS:
+            elif (probes[0]["registry"] in ("item", "test_instance", "trigger_type", "data_pack", "command",
+                                           "dimension", "loot_table", "recipe")
+                  or name in parity_client_entities.VARIANTS or probes[0]["variant"] == "transfer"):
                 for d in diffs:
                     match = re.match(r"step (\d+) ", d["key"])
                     if match and int(match[1]) in owners:
@@ -300,38 +369,60 @@ def run(probes, out):
             for server in orchestrate.SERVERS:
                 try:
                     folder = out / name / server
-                    result = json.loads((folder / "result.json").read_text())
-                    if result["server"] != server or result["scenario"] != name:
+                    result = read_json((folder / "result.json").read_text())
+                    if not isinstance(result, dict) or result.get("server") != server or result.get("scenario") != name:
                         raise ValueError(f"wrong lane for {server}")
-                    if name in block_entities.VARIANTS:
+                    if name in block_entities.VARIANTS or name == "brewing":
                         lanes[server] = observe(scenario, owners, result, diffs=diffs)
                         block_entities.verify_save(folder, probes, lanes[server], "live", diffs=diffs)
                         continue
-                    if probes[0]["registry"] == "test_instance":
-                        from harness.diff import parity_gametests
+                    if probes[0]["registry"] in ("test_instance", "data_pack"):
+                        from harness.diff import parity_gametests, parity_packs
                         try:
                             lanes[server] = observe(scenario, owners, result)
                         except LAB_ERRORS as error:
                             diffs.append({"kind": "run", "server": server, "probe_id": probes[0]["id"],
                                           "error": str(error)})
-                        parity_gametests.verify_save(folder, probes[0], lanes.get(server))
+                        if probes[0]["registry"] == "data_pack":
+                            parity_packs.verify_save(folder, probes[0])
+                        else:
+                            parity_gametests.verify_save(folder, probes[0], lanes.get(server))
                         continue
-                    lanes[server] = observe(scenario, owners, result)
+                    reads = observe(scenario, owners, result)
+                    if name == "crafting":
+                        from harness.diff import parity_crafting
+                        parity_crafting.verify_lane(folder, probes[0], result, reads)
+                    if name == "mooshroom-loot":
+                        from harness.diff import parity_shearing
+                        parity_shearing.verify_lane(folder, probes[0], result)
+                    elif probes[0]["registry"] == "loot_table":
+                        from harness.diff import parity_loot
+                        parity_loot.verify_save(folder, probes[0], reads)
+                    if probes[0]["registry"] == "dimension":
+                        from harness.diff import parity_dimensions
+                        parity_dimensions.verify_save(folder, probes[0], reads)
+                    if probes[0]["registry"] == "command":
+                        from harness.diff import parity_commands
+                        parity_commands.verify_lane(folder, result)
+                    lanes[server] = reads
                     if probes[0]["registry"] == "trigger_type":
                         parity_advancements.verify_lane(folder, probes, result, lanes[server], diffs)
                     elif name in parity_client_entities.VARIANTS:
                         parity_client_entities.verify_lane(folder, result, probes[0], lanes[server])
                     elif probes[0]["registry"] == "item":
                         verify_item_lane(folder, probes, result, server, diffs, lanes[server])
-                    elif probes[0]["registry"] == "block":
+                    elif probes[0]["registry"] == "block" and probes[0]["variant"] != "transfer":
                         verify_block_lane(folder, probes, result, server, diffs, lanes[server])
                     elif name == "summon":
-                        from harness.diff import parity_vehicles
-                        parity_vehicles.verify_save(folder, probes, server, lanes[server], diffs)
+                        from harness.diff import parity_summon_save
+                        parity_summon_save.verify_save(folder, probes, server, lanes[server], diffs)
                 except LAB_ERRORS as error:
                     diffs.append({"kind": "run", "server": server, "error": str(error)})
-            if name in block_entities.VARIANTS and set(lanes) == set(orchestrate.SERVERS):
-                block_entities.reload_batch(probes, out, env, lanes, diffs)
+            if set(lanes) == set(orchestrate.SERVERS):
+                if name in block_entities.VARIANTS:
+                    block_entities.reload_batch(probes, out, env, lanes, diffs)
+                elif pack_restart:
+                    parity_packs.restart_batch(probes, out, env, lanes, diffs)
             image = candidate_image_id(env)
         except LAB_ERRORS as error:
             diffs.append({"kind": "run", "error": str(error)})

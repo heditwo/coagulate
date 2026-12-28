@@ -81,6 +81,8 @@ class UpdateReads(unittest.TestCase):
             check_update_lane(rows, "java-ref", result, "trace")
             verify.assert_called_once_with("trace", "java-ref", steps, "Probe", 8)
             verify.reset_mock()
+            with self.assertRaises(ValueError):
+                check_update_lane(rows, "java-ref", result | {"errors": ["timeout"]}, "trace")
             baseline = [s for s in steps if s["input"] == "time query gametime"][1]
             for value in ("050", "５０", "9223372036854775808"):
                 with patch.dict(baseline, output=f"The game time is {value} tick(s)"), self.assertRaises(ValueError):

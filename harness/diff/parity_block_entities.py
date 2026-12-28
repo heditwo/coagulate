@@ -8,6 +8,7 @@ import re
 import subprocess
 
 from harness.diff import anvil, compare_runs, orchestrate, plan, snbt
+from harness.suite.records import read_json
 from harness.suite.restart import started
 from harness.suite.saved import block_data, component_value, saved_container
 
@@ -24,7 +25,7 @@ def scenario(probes, *, reload=False):
     variant = probes[0]["variant"]
     piston = variant == "moving_piston"
     ticks = PISTON_TICKS if piston else TICKS
-    steps, owners = [], {}
+    steps = []
     seen = set()
     prelude = [] if reload else plan.PRELUDE
     for probe in probes:
@@ -69,6 +70,12 @@ def scenario(probes, *, reload=False):
             for height, state in ((y - 1, "minecraft:stone"), (y, details["block"] + (details["nbt"] or "") + " strict")):
                 steps.append({"rcon": f"setblock {x} {height} {z} {state}",
                               "expect": f"Changed the block at {x}, {height}, {z}"})
+    name = variant + ("--reload" if reload else "")
+    return timed_queries(name, probes, steps, ticks, prelude, piston=piston, reload=reload)
+
+
+def timed_queries(name, probes, steps, ticks, prelude, *, piston=False, reload=False):
+    owners = {}
     previous = 0
     for tick in ticks:
         if tick:
@@ -85,7 +92,7 @@ def scenario(probes, *, reload=False):
         steps.append({"rcon": "time query gametime"})
         previous = tick
     steps.append({"save": True, "expect": "Saving the game (this may take a moment!)Saved the game"})
-    return {"name": variant + ("--reload" if reload else ""), "profile": "flat-online",
+    return {"name": name, "profile": "flat-online",
             "prelude": prelude, "steps": steps}, owners
 
 
@@ -136,13 +143,17 @@ def read_block(step, probe, phase, tick):
 
 
 def observations(scenario, owners, result, *, diffs=None):
+    ticks = PISTON_TICKS if scenario["name"].removesuffix("--reload") == "moving_piston" else TICKS
+    return timed_observations(scenario, owners, result, ticks, read_block, diffs=diffs)
+
+
+def timed_observations(scenario, owners, result, ticks, read, *, diffs=None):
     if (result.get("error") or result.get("errors") or result.get("scenario") != scenario["name"]
             or plan.check(scenario, result["steps"])):
         raise ValueError("incomplete block entity lane")
     phase = "reload" if scenario["name"].endswith("--reload") else "live"
     plan.require_flat_prelude(scenario, result["steps"], reload=phase == "reload")
     plan.require_probe_setup(result["steps"])
-    ticks = PISTON_TICKS if scenario["name"].removesuffix("--reload") == "moving_piston" else TICKS
     clocks = iter([0] + [t for tick in ticks for t in (tick, tick)])
     base = None
     reads = {}
@@ -166,7 +177,7 @@ def observations(scenario, owners, result, *, diffs=None):
             if tick != planned_tick:
                 raise ValueError("block entity query outside its tick window")
             try:
-                value = read_block(step, probe, phase, tick)
+                value = read(step, probe, phase, tick)
             except (KeyError, TypeError, ValueError) as error:
                 if diffs is None:
                     raise
@@ -207,7 +218,7 @@ def verify_record(folder, chunks, probe, reads, phase):
     if probe["variant"] == "moving_piston":
         live = piston_data(probe, 1)
     else:
-        live = snbt.parse(reads[key, phase, TICKS[-1]])
+        live = snbt.parse(reads[key, phase, probe["details"]["ticks"][-1]])
     if "keepPacked" in live or component_value(saved) != component_value(live | {"keepPacked": "0b"}):
         raise ValueError(f"{phase} saved block entity differs from final read: {key}")
 
@@ -243,10 +254,14 @@ def reload_batch(probes, out, env, lanes, diffs):
         try:
             restart_lane(server, env, path, folder)
             lane = folder / server
-            result = json.loads((lane / "result.json").read_text())
-            if result["server"] != server:
-                raise ValueError("wrong restart lane")
-            reads = observations(definition, owners, result, diffs=diffs)
+            try:
+                result = read_json((lane / "result.json").read_text())
+                if not isinstance(result, dict) or result.get("server") != server or result.get("bots") != {}:
+                    raise ValueError("wrong restart lane")
+                reads = observations(definition, owners, result, diffs=diffs)
+            except (OSError, ValueError, KeyError, RecursionError) as error:
+                diffs.append({"kind": "run", "phase": "reload", "server": server, "error": str(error)})
+                reads = {}
             lanes[server].update(reads)
             for probe in probes:
                 key = probe["id"]

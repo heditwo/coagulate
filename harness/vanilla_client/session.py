@@ -14,14 +14,14 @@ import os
 import re
 import shutil
 import signal
-import socket
-import struct
 import subprocess
 import sys
 import threading
 import time
 import urllib.request
 from pathlib import Path
+
+from harness.diff.rcon import Rcon
 
 HERE = Path(__file__).resolve().parent
 
@@ -45,44 +45,6 @@ FEET = PLATFORM_TOP + 1
 # Seconds after the teleport before a fixed-view screenshot: the hand and the view stop moving.
 FIXED_VIEW_WAIT = 3
 DISCONNECT_MARKERS = ("Disconnected", "Lost connection", "Connection lost", "disconnect.", "Kicked")
-
-
-class Rcon:
-    def __init__(self, host: str, port: int, password: str):
-        self.sock = socket.create_connection((host, port), timeout=10)
-        self.next_id = 1
-        self._send(3, password)
-        request_id, _ = self._receive()
-        if request_id == -1:
-            raise RuntimeError("RCON login refused")
-
-    def _send(self, kind: int, payload: str) -> int:
-        request_id = self.next_id
-        self.next_id += 1
-        body = struct.pack("<ii", request_id, kind) + payload.encode() + b"\0\0"
-        self.sock.sendall(struct.pack("<i", len(body)) + body)
-        return request_id
-
-    def _read(self, count: int) -> bytes:
-        data = b""
-        while len(data) < count:
-            chunk = self.sock.recv(count - len(data))
-            if not chunk:
-                raise ConnectionError("RCON closed")
-            data += chunk
-        return data
-
-    def _receive(self) -> tuple[int, str]:
-        (length,) = struct.unpack("<i", self._read(4))
-        if not 10 <= length <= 1 << 20:
-            raise ConnectionError(f"bad RCON length {length}")
-        body = self._read(length)
-        request_id, _kind = struct.unpack("<ii", body[:8])
-        return request_id, body[8:-2].decode(errors="replace")
-
-    def command(self, text: str) -> str:
-        self._send(2, text)
-        return self._receive()[1]
 
 
 class Monitor(threading.Thread):
@@ -119,9 +81,41 @@ class Monitor(threading.Thread):
         }
 
 
-def test_passed(reply: str) -> bool:
-    """True only for vanilla's success reply of 'execute if block' ('Test passed', maybe with a count)."""
-    return isinstance(reply, str) and reply.startswith("Test passed")
+def player_vector(name, text, suffix, length):
+    prefix = f"{name} has the following entity data: "
+    number = r"-?[0-9]+(?:\.[0-9]+)?(?:E-?[0-9]+)?" + suffix
+    if not text.startswith(prefix) or not re.fullmatch(r"\[" + ", ".join([number] * length) + r"\]", text[len(prefix):]):
+        return None
+    values = [float(token[:-1]) for token in text[len(prefix) + 1:-1].split(", ")]
+    if not all(math.isfinite(v) for v in values):
+        return None
+    if suffix == "f" and (abs(values[0]) > 3.4028235e38 or abs(values[1]) > 90):
+        return None
+    return values
+
+
+def inventory_grid(image):
+    width, height = image.size
+    scale = min(2, width // 320, height // 240)
+    if not scale:
+        return False
+    left = (width // scale // 2 - 88) * scale
+    top = (height // scale // 2 - 83) * scale
+    for row in (84, 102, 120, 142):
+        y = top + (row + 8) * scale
+        for column in range(9):
+            x = left + (8 + column * 18) * scale
+            if image.getpixel((x - scale, y)) != (55,) * 3 or image.getpixel((x + 16 * scale, y)) != (255,) * 3:
+                return False
+    return True
+
+
+def teleport_reply(name):
+    return f"Teleported {name} to 0.500000, {FEET:.6f}, 0.500000"
+
+
+def dirt_stack(name, count):
+    return f'{name} has the following entity data: {{count: {count}, id: "minecraft:dirt"}}'
 
 
 class Session:
@@ -154,17 +148,19 @@ class Session:
         assert self.rcon is not None
         try:
             return self.rcon.command(text)
-        except (OSError, ConnectionError) as error:
-            return f"<rcon error: {error}>"
+        except OSError as error:
+            message = f"RCON error: {error}"
+            self.report["errors"].append(message)
+            return f"<{message}>"
 
     def xdo(self, *argv: str) -> str:
-        result = subprocess.run(["xdotool", *argv], capture_output=True, text=True, timeout=30)
+        result = subprocess.run(["xdotool", *argv], check=True, capture_output=True, text=True, timeout=30)
         return result.stdout.strip()
 
     def screenshot(self, name: str) -> str:
         path = self.shots / f"{name}.png"
         subprocess.run(["import", "-display", os.environ.get("DISPLAY", ":99"), "-window", "root", str(path)],
-                       capture_output=True, timeout=30)
+                       capture_output=True, timeout=30, check=True)
         return str(path.relative_to(self.out))
 
     def log_text(self) -> str:
@@ -187,13 +183,11 @@ class Session:
 
     def position(self) -> list[float] | None:
         text = self.rcon_command(f"data get entity {self.args.username} Pos")
-        values = re.findall(r"(-?\d+(?:\.\d+)?(?:E-?\d+)?)d", text)
-        return [float(v) for v in values] if len(values) == 3 else None
+        return player_vector(self.args.username, text, "d", 3)
 
     def rotation(self) -> list[float] | None:
         text = self.rcon_command(f"data get entity {self.args.username} Rotation")
-        values = re.findall(r"(-?\d+(?:\.\d+)?(?:E-?\d+)?)f", text)
-        return [float(v) for v in values] if len(values) == 2 else None
+        return player_vector(self.args.username, text, "f", 2)
 
     def prepare_game_dir(self) -> None:
         self.game.mkdir(parents=True, exist_ok=True)
@@ -237,15 +231,7 @@ class Session:
     def connect_rcon(self) -> None:
         host, port = self.args.rcon.rsplit(":", 1)
         password = Path(self.args.rcon_password_file).read_text().strip()
-        deadline = time.monotonic() + 60
-        while True:
-            try:
-                self.rcon = Rcon(host, int(port), password)
-                return
-            except OSError:
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(1)
+        self.rcon = Rcon(host, int(port), password, timeout=10)
 
     def wait_join(self) -> bool:
         started = time.monotonic()
@@ -288,35 +274,35 @@ class Session:
     def allow_player(self) -> None:
         # Vanilla 26.4.1 defaults to white-list=true, so the player must be on the list first.
         output = self.rcon_command(f"whitelist add {self.args.username}")
-        accepted = output.startswith("Added ") or output == "Player is already whitelisted"
+        accepted = output == f"Added {self.args.username} to the whitelist" or output == "Player is already whitelisted"
         self.step("allow_player", accepted, rcon={"whitelist add": output})
 
     def fix_world(self) -> None:
         name = self.args.username
-        outputs = {}
-        for command in (
-            "forceload add -16 -16 15 15",
-            f"fill -8 {PLATFORM_TOP - 1} -8 8 {PLATFORM_TOP - 1} 8 minecraft:stone",
-            f"fill -8 {PLATFORM_TOP} -8 8 {PLATFORM_TOP} 8 minecraft:grass_block",
-            "gamerule advance_time false",
-            "gamerule advance_weather false",
-            "gamerule random_tick_speed 0",
-            "gamerule spawn_mobs false",
-            "time set 6000",
-            "weather clear",
-            f"gamemode survival {name}",
-            f"clear {name}",
-            f"effect clear {name}",
-            f"tp {name} 0.5 {FEET} 0.5 0 30",
-        ):
-            outputs[command] = self.rcon_command(command)
-        self.step("fix_world", True, rcon=outputs)
+        expected = {
+            "forceload add -16 -16 15 15": "Marked 4 chunks in minecraft:overworld from [-1, -1] to [0, 0] to be force loaded",
+            f"fill -8 {PLATFORM_TOP - 1} -8 8 {PLATFORM_TOP - 1} 8 minecraft:stone": "Successfully filled 289 block(s)",
+            f"fill -8 {PLATFORM_TOP} -8 8 {PLATFORM_TOP} 8 minecraft:grass_block": "Successfully filled 289 block(s)",
+            "gamerule advance_time false": "Game rule advance_time is now set to false",
+            "gamerule advance_weather false": "Game rule advance_weather is now set to false",
+            "gamerule random_tick_speed 0": "Game rule random_tick_speed is now set to 0",
+            "gamerule spawn_mobs false": "Game rule spawn_mobs is now set to false",
+            "time set 6000": "Set minecraft:overworld to 6000 tick(s)",
+            "weather clear": "Set the weather to clear",
+            f"gamemode survival {name}": "",
+            f"clear {name}": f"No items were found on player {name}",
+            f"effect clear {name}": "Target has no effects to remove",
+            f"tp {name} 0.5 {FEET} 0.5 0 30": teleport_reply(name),
+        }
+        outputs = {command: self.rcon_command(command) for command in expected}
+        self.step("fix_world", outputs == expected, rcon=outputs)
 
     def comparison_view(self) -> None:
         time.sleep(self.args.settle)
         self.xdo("mousemove", str(self.args.width // 2), str(self.args.height // 2))
-        self.step("view", self.client_alive(), screenshot=self.screenshot("view"),
-                  position=self.position(), rotation=self.rotation())
+        position, rotation = self.position(), self.rotation()
+        self.step("view", self.client_alive() and position == [0.5, FEET, 0.5] and rotation == [0, 30],
+                  screenshot=self.screenshot("view"), position=position, rotation=rotation)
         self.xdo("key", "F1")
         time.sleep(1)
         self.step("view_no_hud", self.client_alive(), screenshot=self.screenshot("view-no-hud"))
@@ -329,8 +315,11 @@ class Session:
         # Dropped items get a random start in vanilla, so two vanilla runs show them at other places
         # (client vanilla-vs-vanilla run 20261227T072929Z). Item drops are compared in the packet scenarios.
         self.rcon_command("kill @e[type=minecraft:item]")
-        self.rcon_command(f"tp {self.args.username} 0.5 {FEET} 0.5 0 30")
+        reply = self.rcon_command(f"tp {self.args.username} 0.5 {FEET} 0.5 0 30")
         time.sleep(FIXED_VIEW_WAIT)
+        if (reply != teleport_reply(self.args.username) or self.position() != [0.5, FEET, 0.5]
+                or self.rotation() != [0, 30]):
+            self.report["errors"].append(f"wrong camera pose for fixed view {name}")
         shots = {"hud": self.screenshot(f"fixed-{name}")}
         self.xdo("key", "F1")
         time.sleep(1)
@@ -347,7 +336,8 @@ class Session:
         time.sleep(1)
         after = self.position()
         moved = math.dist(before[::2], after[::2]) if before and after else None
-        self.step("walk_forward", bool(moved and moved > 1.0), before=before, after=after,
+        forward = bool(before == [0.5, FEET, 0.5] and after and after[:2] == before[:2] and 1 < after[2] - before[2] <= 8)
+        self.step("walk_forward", forward, before=before, after=after,
                   distance=None if moved is None else round(moved, 2), screenshot=self.screenshot("walk"))
 
     def smoke_look(self) -> None:
@@ -361,7 +351,8 @@ class Session:
             time.sleep(0.15)
         time.sleep(1)
         after = self.rotation()
-        changed = bool(before and after and abs(before[0] - after[0]) > 1 and abs(before[1] - after[1]) > 1)
+        changed = bool(before == [0, 30] and after and 1 < (after[0] - before[0]) % 360 < 180
+                       and after[1] - before[1] > 1)
         self.step("look_around", changed, before=before, after=after, screenshot=self.screenshot("look"))
 
     def smoke_inventory(self) -> None:
@@ -370,8 +361,10 @@ class Session:
         shot = self.screenshot("inventory")
         self.xdo("key", "Escape")
         time.sleep(1)
-        self.step("inventory", self.client_alive(), screenshot=shot,
-                  note="check the screenshot: the inventory screen must show")
+        from PIL import Image
+        with Image.open(self.out / shot) as image:
+            opened = inventory_grid(image.convert("RGB"))
+        self.step("inventory", self.client_alive() and opened, screenshot=shot, grid_visible=opened)
 
     def smoke_chat(self) -> None:
         message = "hello from the vanilla client"
@@ -404,7 +397,7 @@ class Session:
         # Looking south at pitch 60 from (0.5, FEET, 0.5), the crosshair is on the top of grass
         # block (0, PLATFORM_TOP, 1). After it is broken, the ray hits the far wall of the hole, so a
         # placed block fills the same position.
-        self.rcon_command(f"tp {name} 0.5 {FEET} 0.5 0 60")
+        teleport = self.rcon_command(f"tp {name} 0.5 {FEET} 0.5 0 60")
         given = self.rcon_command(f"give {name} minecraft:dirt 4")
         time.sleep(1.5)
         held_after_give = self.rcon_command(f"data get entity {name} SelectedItem")
@@ -416,14 +409,16 @@ class Session:
         time.sleep(1)
         broken = self.rcon_command(f"execute if block {target} minecraft:air")
         # The grass check matters: a target that is already air would pass the air check without a break.
-        broke = test_passed(before) and test_passed(broken)
-        self.step("break_block", broke, target=target, before=before, after=broken, give=given,
+        broke = (teleport == teleport_reply(name) and given == f"Gave 4 [Dirt] to {name}"
+                 and held_after_give == dirt_stack(name, 4) and before == broken == "Test passed")
+        self.step("break_block", broke, target=target, before=before, after=broken, give=given, teleport=teleport,
                   held_after_give=held_after_give, screenshot=self.screenshot("break"))
         self.xdo("click", "3")
         time.sleep(1)
         placed = self.rcon_command(f"execute if block {target} minecraft:dirt")
         held = self.rcon_command(f"data get entity {name} SelectedItem")
-        self.step("place_block", broke and test_passed(placed), target=target, after=placed, held_after=held,
+        self.step("place_block", broke and placed == "Test passed" and held in (dirt_stack(name, 3), dirt_stack(name, 4)),
+                  target=target, after=placed, held_after=held,
                   screenshot=self.screenshot("place"))
 
     def analyse_log(self) -> None:

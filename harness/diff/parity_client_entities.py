@@ -3,7 +3,8 @@
 import struct
 from uuid import UUID
 
-from harness.diff import anvil, canon, plan, snbt
+from harness.diff import canon, plan, snbt
+from harness.diff.parity_player_save import player_data
 from harness.joinkit import decoders, wire
 from harness.suite import inventory, results
 from harness.suite.client_blocks import verify_client_blocks
@@ -228,8 +229,7 @@ def verify_lane(folder, result, probe, reads):
         reading = reads[probe["id"], "live", tick]
         data = snbt.parse(reading.partition(canon.ENTITY_DATA)[2])
         if probe["variant"] == "player":
-            path = folder / "world/players/data" / f"{profile}.dat"
-            check_player(profile, data, anvil.read_nbt_file(path, typed=True).value)
+            check_player(profile, data, player_data(folder, profile))
         else:
             if inventory.missing_actions(trace, steps, "Probe"):
                 raise ValueError("invalid rod packets")

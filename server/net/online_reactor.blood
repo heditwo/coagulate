@@ -4,19 +4,31 @@ priv fn login_frame(r: Reactor, mut auth: coagulate.online.Auth, mut login: coag
     let packet = protocol.decode_login_serverbound(body) catch { e => return coagulate.session.login_decode_error(c.game, body, e, mut c.outbox) }
     match login.stage {
         .Hello => {
-            let .Start(start) = packet else { return coagulate.session.unexpected_login(mut c.game, r.policy, packet, mut c.outbox) }
+            let .Start(start) = packet else {
+                coagulate.session.note_unexpected_login(mut c.game, packet)
+                return coagulate.session.unexpected_login(mut c.game, r.policy, packet, mut c.outbox)
+            }
             if !coagulate.offline.valid_name(start.name) {
+                coagulate.session.note_disconnect(mut c.game, "Internal Exception: java.lang.IllegalStateException: Invalid characters in username")
                 return coagulate.session.login_state_error(c.game, mut c.outbox, "Invalid characters in username")
             }
+            c.game.requested_name = .Some(start.name.clone())
             c.game.name = start.name.clone()
             login.stage = .Preparing
             auth.preparing.push(token)
             .Open
         },
         .Key => {
-            let .Key(response) = packet else { return coagulate.session.unexpected_login(mut c.game, r.policy, packet, mut c.outbox) }
-            let .Some(digest) = login.exchange(c.game.name, response) else { return coagulate.session.login_state_error(c.game, mut c.outbox, "Protocol error") }
+            let .Key(response) = packet else {
+                coagulate.session.note_unexpected_login(mut c.game, packet)
+                return coagulate.session.unexpected_login(mut c.game, r.policy, packet, mut c.outbox)
+            }
+            let .Some(digest) = login.exchange(c.game.name, response) else {
+                coagulate.session.note_disconnect(mut c.game, "Internal Exception: java.lang.IllegalStateException: Protocol error")
+                return coagulate.session.login_state_error(c.game, mut c.outbox, "Protocol error")
+            }
             if auth.prevent_proxy && c.peer_ip.is_empty() {
+                coagulate.session.note_explicit_disconnect(mut c.game, vanilla.lang.format("multiplayer.disconnect.unverified_username", []))
                 return coagulate.online.refuse(mut c.outbox, "multiplayer.disconnect.unverified_username")
             }
             let ip = if auth.prevent_proxy { c.peer_ip.clone() } else { "" }
@@ -24,12 +36,18 @@ priv fn login_frame(r: Reactor, mut auth: coagulate.online.Auth, mut login: coag
             .Open
         },
         .Options => {
-            if packet != .OptionsApplied { return coagulate.session.unexpected_login(mut c.game, r.policy, packet, mut c.outbox) }
+            if packet != .OptionsApplied {
+                coagulate.session.note_unexpected_login(mut c.game, packet)
+                return coagulate.session.unexpected_login(mut c.game, r.policy, packet, mut c.outbox)
+            }
             login.stage = .Active
             login.decrypt(mut c.inbox, 0)
             login.finish(mut c.game, r.status, r.policy, mut c.outbox)
         },
-        _ => coagulate.session.unexpected_login(mut c.game, r.policy, packet, mut c.outbox),
+        _ => {
+            coagulate.session.note_unexpected_login(mut c.game, packet)
+            coagulate.session.unexpected_login(mut c.game, r.policy, packet, mut c.outbox)
+        },
     }
 }
 
@@ -153,8 +171,12 @@ priv fn stop_auth(move pool: Pool) {
 
 priv fn accept_answer(mut login: coagulate.online.Login, mut c: Conn, answer: Answer) -> coagulate.session.Outcome {
     if login.stage != .Checking { return .Drop }
-    if answer.unavailable { return coagulate.online.refuse(mut c.outbox, "multiplayer.disconnect.authservers_down") }
+    if answer.unavailable {
+        coagulate.session.note_explicit_disconnect(mut c.game, vanilla.lang.format("multiplayer.disconnect.authservers_down", []))
+        return coagulate.online.refuse(mut c.outbox, "multiplayer.disconnect.authservers_down")
+    }
     let .Some(profile) = answer.profile else {
+        coagulate.session.note_explicit_disconnect(mut c.game, vanilla.lang.format("multiplayer.disconnect.unverified_username", []))
         return coagulate.online.refuse(mut c.outbox, "multiplayer.disconnect.unverified_username")
     }
     c.game.name = profile.name.clone()
@@ -193,24 +215,13 @@ fn publish_services(mut auth: coagulate.online.Auth, mut r: Reactor, requests: s
 }
 
 pub fn pump_auth(mut auth: coagulate.online.Auth, mut r: Reactor, mut poll: std.sys.Poller, pool: Pool, now: u64, requests: std.sync.Channel<coagulate.tick.Request>) needs { std.sys.Poll, std.sys.Net, std.sys.Random } {
-    let expired: Vec<u64> = []
     let gone: Vec<u64> = []
-    auth.logins.for_each { token, login =>
-        if r.conns.get_view(token) is .Some(c) {
-            if !c.finishing && (c.game.state == .Login || c.game.state == .LoginAck) && login.started > 0 && now > login.started && now - login.started >= 30000000000 {
-                expired.push(token)
-            }
-        } else { gone.push(token) }
+    auth.logins.for_each { token, _login =>
+        if r.conns.get_view(token) is .None {
+            gone.push(token)
+        }
     }
     for token in gone { auth.remove(token) }
-    for token in expired {
-        let .Some(c) = r.conns.remove(token) else { continue }
-        let kick = std.bytes.Bytes.new()
-        c.closed = coagulate.online.refuse(mut kick, "multiplayer.disconnect.slow_login") == .Drop
-        auth.push_game(token, mut c.outbox, kick.view_of())
-        c.finishing = true
-        settle(mut r, mut poll, token, move c)
-    }
     for token in move std.mem.take(mut auth.preparing) {
         let .Some(conn) = r.conns.remove(token) else { continue }
         let c = conn

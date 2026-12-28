@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from harness.diff import parity_advancements, parity_recipe_unlocks as unlocks, plan
 from harness.joinkit.decoders import CLIENTBOUND
-from harness.joinkit.wire import DecodeError, encode_varint
+from harness.joinkit.wire import Tag, encode_varint
 
 
 def row(recipe):
@@ -36,48 +36,61 @@ class RecipeUnlockTest(unittest.TestCase):
                 parity_advancements.scenario(bad)
 
     def test_display_identity_and_exact_steps(self):
-        def check(frames, ids=(12,), replace=False):
-            packet = {"entries": [{"id": i} for i in ids], "replace": replace}
-            with (patch.object(unlocks, "step_frames", return_value=frames),
-                  patch.object(unlocks.recipes, "recipe_book_add", return_value=packet)):
-                unlocks.verify_displays(None, [], {"minecraft:diamond_block": 12})
+        add = encode_varint(CLIENTBOUND["play"].index("recipe_book_add"))
+        entries = [encode_varint(i) + bytes([3, 0, 0, 0, 0, 0, 0, 2 if i == 1 else 3]) for i in range(28)]
+        self.enterContext(patch.object(unlocks, "display_entries", return_value=entries))
 
-        add = {"name": "recipe_book_add", "hex": "00"}
-        check([(12, add)])
-        for frames in ([], [(11, add)], [(13, add)], [(12, add), (12, add)], [(12, {"name": "recipe_book_remove"})]):
-            with self.assertRaises(ValueError):
-                check(frames)
-        with self.assertRaises(ValueError):
-            check([(12, add)], replace=True)
-        with self.assertRaises(ValueError):
-            check([(12, add)], ids=(13,))
+        def frame(step, raw):
+            return step, {"name": "recipe_book_add", "hex": raw.hex()}
 
-    def test_display_packet_decoding(self):
-        def packet(ids, *, replace=False):
-            stonecutter = bytes([3, 0, 0, 0])
-            entries = b"".join(encode_varint(i) + stonecutter + bytes(4) for i in ids)
-            packet_id = CLIENTBOUND["play"].index("recipe_book_add")
-            return encode_varint(packet_id) + encode_varint(len(ids)) + entries + bytes([replace])
-
-        def check(data, *prior):
-            frames = ((index, {"name": "recipe_book_add", "hex": body.hex()})
-                      for index, body in (*prior, (12, data)))
+        def verify(frames):
+            steps = [{"kind": "rcon"}, {"kind": "join"}]
             with patch.object(unlocks, "step_frames", return_value=frames):
-                unlocks.verify_displays(None, [], {"minecraft:map_cloning": 12})
+                unlocks.verify_displays(None, steps, {"minecraft:diamond_block": 12, "minecraft:map_cloning": 13})
 
-        ids = list(range(20, 28))
-        valid = packet(ids)
-        check(valid)
-        check(valid, (1, packet([1], replace=True)))
-        with self.assertRaisesRegex(ValueError, "recipe display before grant"):
-            check(valid, (1, packet([1, 27], replace=True)))
-        with self.assertRaisesRegex(ValueError, "recipe display before grant"):
-            check(valid, (11, valid))
-        with self.assertRaisesRegex(ValueError, "recipe displays do not match"):
-            check(packet(ids[::-1]))
-        with self.assertRaises(DecodeError):
-            check(valid[:-2])
-        with self.assertRaisesRegex(ValueError, "recipe book replaced"):
-            check(packet(ids, replace=True))
-        with self.assertRaisesRegex(DecodeError, "trailing bytes"):
-            check(valid + b"\x00")
+        empty = frame(1, add + b"\x00\x01")
+        first = frame(1, add + b"\x01" + entries[1] + b"\x00")
+        diamond = frame(12, add + b"\x01" + entries[12] + b"\x00")
+        raw = add + b"\x08" + b"".join(entries[20:28]) + b"\x00"
+        maps = frame(13, raw)
+        valid = [empty, first, diamond, maps]
+        verify(valid)
+        for index, item in enumerate(valid):
+            for replacement in ([], [item, item], [(item[0] + 1, item[1])],
+                                [(item[0], {"name": "recipe_book_remove"})]):
+                with self.subTest(index=index, replacement=replacement), self.assertRaises(ValueError):
+                    verify(valid[:index] + replacement + valid[index + 1:])
+        for bad in (raw[:-2], raw + b"\x00", add + b"\x08" + b"".join(entries[20:28][::-1]) + b"\x00"):
+            with self.assertRaises(ValueError):
+                verify(valid[:-1] + [frame(13, bad)])
+        for offset in range(len(raw)):
+            changed = bytearray(raw)
+            changed[offset] ^= 1
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                verify(valid[:-1] + [frame(13, changed)])
+
+    def test_component_bearing_entries_keep_their_exact_bytes(self):
+        add = encode_varint(CLIENTBOUND["play"].index("recipe_book_add"))
+        entry = bytes([12, 3, 0, 5, 17, 1, 1, 0, 3, 1, 0, 0, 0, 0, 3])
+        with patch.object(unlocks, "display_entries", return_value={12: entry}):
+            self.assertEqual(unlocks.grant_packet([12]), add + b"\x01" + entry + b"\x00")
+
+    def test_saved_recipes_and_highlights_match_unlocks(self):
+        table = Tag("string", unlocks.FIRST)
+        diamond = Tag("string", "minecraft:diamond_block")
+        fields = {"recipes": Tag("list", [diamond, table], "string"),
+                  "toBeDisplayed": Tag("list", [table, diamond], "string")}
+        data = {"recipeBook": Tag("compound", fields)}
+        with patch.object(unlocks, "player_data", return_value=data):
+            unlocks.verify_saved_book(None, None, [diamond.value])
+            for key in fields:
+                for invalid in (None, table, Tag("list", [table, diamond], "int"),
+                                Tag("list", [table], "string"), Tag("list", [table, table], "string"),
+                                Tag("list", [table, diamond, diamond], "string")):
+                    with patch.dict(fields, {key: invalid}), self.assertRaisesRegex(ValueError, key):
+                        unlocks.verify_saved_book(None, None, [diamond.value])
+            with self.assertRaises(ValueError):
+                unlocks.verify_saved_book(None, None, [])
+            for key in fields:
+                fields[key] = Tag("list", [table], "string")
+            unlocks.verify_saved_book(None, None, [])

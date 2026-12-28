@@ -30,6 +30,13 @@ class ReadJson(unittest.TestCase):
 
 
 class SameInput(unittest.TestCase):
+    def test_nested_float_zero_preserves_sign(self):
+        negative = read_json('{"input":[-0.0]}')
+        positive = read_json('{"input":[0.0]}')
+        self.assertTrue(same_input(negative, read_json('{"input":[-0e0]}')))
+        self.assertFalse(same_input(negative, positive))
+        self.assertFalse(same_input(positive, negative))
+
     def test_recursive_type_equality(self):
         base = {"flag": True, "count": 1, "ratio": 1.0, "none": None,
                 "items": [{"value": [1, 2.0, "3"]}]}

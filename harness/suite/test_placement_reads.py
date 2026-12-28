@@ -57,6 +57,9 @@ class PlacementReads(unittest.TestCase):
         failed = {"previous"}
         self.steps[11].update(output="Test failed", expect="Test passed")
         with self.assertRaises(ValueError):
+            check_lane(rows, "java-ref", self.result | {"errors": ["timeout"]}, failed=failed)
+        self.assertEqual(failed, {"previous"})
+        with self.assertRaises(ValueError):
             check_lane(rows, "java-ref", self.result)
         for index, change in [(5, {"output": "Test failed", "expect": "Test passed"}),
                               (10, {"output": "Could not set the block"}),

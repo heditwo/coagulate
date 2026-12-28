@@ -81,6 +81,73 @@ priv fn sign_text() -> nbt.Tag {
     nbt.Tag.compound(move c)
 }
 
+/// ComponentSerialization.CODEC's NBT forms: a string, a non-empty list or a compound.
+priv fn is_component_form(t: nbt.Tag) -> bool {
+    match t {
+        .String { .. } | .Compound { .. } => true,
+        .List { .. } => (t.as_list().map { move l => l.len() } ?? 0) > 0,
+        _ => false,
+    }
+}
+
+/// ComponentSerialization.CODEC.listOf(4, 4).
+priv fn sign_lines_of(t: nbt.Tag) -> Option<Vec<nbt.Tag>> {
+    let .Some(list) = t.as_list() else { return .None }
+    if list.len() != 4 { return .None }
+    let out: Vec<nbt.Tag> = []
+    for line in list {
+        if !is_component_form(line) { return .None }
+        out.push(line.clone())
+    }
+    .Some(out)
+}
+
+priv const DYE_COLORS: [str; 16] = [
+    "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+    "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+]
+
+/// SignText.CODEC decoded and encoded again; None when the decode fails (the side loads as
+/// SignText.EMPTY). filtered_messages is lenient, so a bad one counts as absent, and it is saved
+/// only when it differs from messages.
+priv fn sign_text_of(t: nbt.Tag) -> Option<nbt.Tag> {
+    let .Some(c) = t.as_compound() else { return .None }
+    let .Some(raw) = c.get("messages") else { return .None }
+    let .Some(messages) = sign_lines_of(raw.to_owned()) else { return .None }
+    let filtered: Option<Vec<nbt.Tag>> = match c.get("filtered_messages") {
+        .Some(f) => sign_lines_of(f.to_owned()),
+        .None => .None,
+    }
+    let color: str = match c.get("color") {
+        .Some(v) => {
+            let .Some(name) = v.as_str() else { return .None }
+            let known: bool = loop (i: u64 = 0) {
+                if i >= DYE_COLORS.len() { break false }
+                if DYE_COLORS[i] == name { break true }
+                continue(i + 1)
+            }
+            if !known { return .None }
+            name.to_owned()
+        },
+        .None => "black",
+    }
+    let glowing: bool = match c.get("has_glowing_text") {
+        .Some(v) => {
+            let .Some(n) = v.as_i64() else { return .None }
+            n.to_i8() != 0
+        },
+        .None => false,
+    }
+    let out = nbt.Compound.new()
+    out.put("messages", nbt.Tag.list(messages.clone()))
+    if filtered is .Some(f) {
+        if !(nbt.Tag.list(f.clone()) == nbt.Tag.list(messages.clone())) { out.put("filtered_messages", nbt.Tag.list(f)) }
+    }
+    out.put_string("color", color)
+    out.put_byte("has_glowing_text", if glowing { 1 } else { 0 })
+    .Some(nbt.Tag.compound(move out))
+}
+
 priv fn listener() -> nbt.Tag {
     let selector = nbt.Compound.new()
     selector.put_long("tick", -1)
@@ -109,7 +176,7 @@ pub fn default_data(kind: str, game_time: i64) -> nbt.Compound {
         c.put_int("lit_time_remaining", 0)
         c.put("RecipesUsed", nbt.Tag.compound(nbt.Compound.new()))
     } else if k == "hopper" {
-        c.put_int("TransferCooldown", 0)
+        c.put_int("TransferCooldown", -1)
         empty_items(mut c)
     } else if k == "mob_spawner" {
         c.put_short("MaxNearbyEntities", 6)
@@ -187,14 +254,9 @@ pub fn default_data(kind: str, game_time: i64) -> nbt.Compound {
         c.put("listener", listener())
     } else if k == "sculk_catalyst" {
         c.put("cursors", nbt.Tag.empty_list(.End))
-    } else if k == "trial_spawner" {
-        let data = nbt.Compound.new()
-        data.put("entity", nbt.Tag.compound(nbt.Compound.new()))
-        c.put("spawn_data", nbt.Tag.compound(move data))
     } else if k == "vault" {
-        let server = nbt.Compound.new()
-        server.put_long("state_updating_resumes_at", game_time)
-        c.put("server_data", nbt.Tag.compound(move server))
+        // VaultServerData.CODEC leaves state_updating_resumes_at out while it is 0.
+        c.put("server_data", nbt.Tag.compound(nbt.Compound.new()))
         let key = nbt.Compound.new()
         key.put_int("count", 1)
         key.put_string("id", "minecraft:trial_key")
@@ -264,26 +326,80 @@ pub fn merge_known(mut data: nbt.Compound, extra: nbt.Compound) {
 pub fn load_with_components(kind: str, old: nbt.Compound, data: nbt.Compound, defaults: nbt.Compound) -> nbt.Compound {
     let out = nbt.Compound.new()
     for e in defaults.entries() {
-        out.put(e.key, e.value.clone())
+        out.put(e.key, load_default(kind, e.key) ?? e.value.clone())
     }
     for e in old.entries() {
         if !data.contains(e.key) && keeps_when_absent(kind, e.key, old, data) { out.put(e.key, e.value.clone()) }
     }
     for e in data.entries() {
         if e.key == "x" || e.key == "y" || e.key == "z" || e.key == "id" { continue }
-        if defaults.contains(e.key) || old.contains(e.key) || optional_field(e.key) { out.put(e.key, e.value.clone()) }
+        if defaults.contains(e.key) || old.contains(e.key) || optional_field(kind, e.key) { out.put(e.key, e.value.clone()) }
     }
+    saved_form(kind, mut out)
     out
 }
 
-/// Fields that a block entity has only when set (BaseContainerBlockEntity and the named block
-/// entities: CustomName, Lock, LootTable and its seed).
-priv fn optional_field(key: str) -> bool {
-    key == "CustomName" || key == "lock" || key == "LootTable" || key == "LootTableSeed"
+/// The fields that saveAdditional writes only in some cases, after loadAdditional read them.
+priv fn saved_form(kind: str, mut out: nbt.Compound) {
+    if kind == "minecraft:sign" || kind == "minecraft:hanging_sign" {
+        // SignBlockEntity saves allow_op_features only when it is true.
+        let allow: bool = (out.get("allow_op_features").map { move t => t.as_i64() ?? 0 } ?? 0) != 0
+        if allow { out.put_byte("allow_op_features", 1) } else { let _ = out.remove("allow_op_features") }
+        for side in ["front_text", "back_text"] {
+            let loaded: nbt.Tag = match out.get(side) {
+                .Some(t) => sign_text_of(t.to_owned()) ?? sign_text(),
+                .None => sign_text(),
+            }
+            out.put(side, loaded)
+        }
+    }
+    if kind == "minecraft:decorated_pot" && out.contains("LootTable") {
+        // DecoratedPotBlockEntity: a pot with a loot table has no item, loaded or saved.
+        let _ = out.remove("item")
+    }
+}
+
+/// Fields that a block entity has only when set (the parity map's filled probes load them into
+/// a new block entity): CustomName, Lock, LootTable and its seed of the
+/// containers and named block entities, and the nullable fields of each type's loadAdditional.
+priv fn optional_field(kind: str, key: str) -> bool {
+    if key == "CustomName" || key == "lock" || key == "LootTable" || key == "LootTableSeed" { return true }
+    match kind {
+        "minecraft:brushable_block" => key == "item" || key == "hit_direction",
+        "minecraft:end_gateway" => key == "exit_portal" || key == "ExactTeleport",
+        "minecraft:beehive" => key == "flower_pos",
+        "minecraft:conduit" => key == "Target",
+        "minecraft:creaking_heart" => key == "creaking",
+        "minecraft:skull" => key == "profile" || key == "note_block_sound" || key == "custom_name",
+        "minecraft:shulker_box" => key == "Items",
+        "minecraft:jukebox" => key == "RecordItem" || key == "ticks_since_song_started" || key == "playlist_position",
+        "minecraft:lectern" => key == "Book" || key == "Page",
+        "minecraft:decorated_pot" => key == "sherds" || key == "item",
+        "minecraft:beacon" => key == "primary_effect" || key == "secondary_effect",
+        "minecraft:mob_spawner" => key == "SpawnData" || key == "custom_spawn_rules",
+        "minecraft:banner" => key == "patterns",
+        "minecraft:command_block" => key == "LastOutput" || key == "LastExecution",
+        "minecraft:sign" | "minecraft:hanging_sign" => key == "allow_op_features",
+        "minecraft:test_instance_block" => key == "errors",
+        _ => false,
+    }
+}
+
+/// A loadAdditional default that is not the value of a new block entity:
+/// BrewingStandBlockEntity reads total_brew_time and total_fuel with getIntOr(400) and (20).
+priv fn load_default(kind: str, key: str) -> Option<nbt.Tag> {
+    if kind == "minecraft:brewing_stand" {
+        if key == "total_brew_time" { return .Some(nbt.Tag.Int { value: 400 }) }
+        if key == "total_fuel" { return .Some(nbt.Tag.Int { value: 20 }) }
+    }
+    .None
 }
 
 priv fn keeps_when_absent(kind: str, key: str, old: nbt.Compound, data: nbt.Compound) -> bool {
     if kind == "minecraft:potent_sulfur" && key == "countdown" { return true }
+    // TestInstanceBlockEntity.loadAdditional reads "data" with ifPresent; its error markers are
+    // cleared every time, so "errors" does not stay.
+    if kind == "minecraft:test_instance_block" && key == "data" { return true }
     if kind == "minecraft:jukebox" && key == "ticks_since_song_started" {
         let before = match old.get("RecordItem") { .Some(t) => t.to_owned(), .None => nbt.Tag.compound(nbt.Compound.new()) }
         let after = match data.get("RecordItem") { .Some(t) => t.to_owned(), .None => nbt.Tag.compound(nbt.Compound.new()) }

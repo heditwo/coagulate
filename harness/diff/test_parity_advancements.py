@@ -73,9 +73,11 @@ class InventoryCriteriaTest(unittest.TestCase):
                 observe(case, owners, result)
         saved = {"DataVersion": 5141, name: {"criteria": {criterion: "2026-12-28 11:22:54 +0000"}, "done": True}}
         with (patch.object(criteria, "authenticated_profile", return_value="abc"),
+              patch.object(criteria.unlocks, "verify_saved_book") as book,
               patch("harness.diff.parity_join_award.verify_packets", return_value=1798456974554),
               patch.object(Path, "read_text", return_value=json.dumps(saved))):
             criteria.verify_lane(Path("."), [row], result, reads, [])
+            book.assert_called_once_with(Path("."), "abc", {})
             with patch.dict(reads, {(row["id"], "live", 0): False}), self.assertRaises(ValueError):
                 criteria.verify_lane(Path("."), [row], result, reads, [])
 
@@ -188,6 +190,44 @@ class InventoryCriteriaTest(unittest.TestCase):
                 save.write_text(json.dumps(data | {"minecraft:recipes/root": impossible}))
                 with self.assertRaisesRegex(ValueError, "impossible"):
                     criteria.verify_lane(folder, [row], result, reads, [])
+
+    def test_consumption_requires_action_window_and_saved_use(self):
+        name, criterion = "minecraft:husbandry/balanced_diet", "pufferfish"
+        self.definitions[name] = {"criteria": {criterion: {}, "apple": {}}, "requirements": [[criterion], ["apple"]]}
+        row = dict(self.row, entry="minecraft:consume_item", details={"award": True, "ticks": [0, 1],
+                   "criterion": {"advancement": name, "criterion": criterion,
+                                 "conditions": {"item": {"items": "minecraft:pufferfish"}}}})
+        with patch.object(parity_map, "check_inputs"):
+            case, owners, observe = parity_lab.prepare([row])
+        result, _ = self.diamond_lane(case)
+        steps = result["steps"]
+        use, = [s["step"] for s in steps if s["kind"] == "use_item"]
+        self.assertEqual(steps[use + 1]["input"], 45)
+        reads = observe(case, owners, result)
+        self.assertEqual(list(reads.values()), [False, True])
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        players = folder / "world/players"
+        for kind in ("stats", "advancements"):
+            (players / kind).mkdir(parents=True)
+        saved = {"DataVersion": 5141, name: {"criteria": {criterion: "2026-12-28 11:22:54 +0000"}, "done": False}}
+        (players / "advancements/abc.json").write_text(json.dumps(saved))
+        stats = players / "stats/abc.json"
+        stats.write_text(json.dumps({"DataVersion": 5141, "stats": {"minecraft:used": {"minecraft:pufferfish": 1}}}))
+        packets = {}
+        with (patch.object(criteria, "awards", return_value=("abc", packets)),
+              patch.object(criteria.inventory, "missing_actions", return_value=[]) as actions):
+            for index in (use - 1, use, use + 1, use + 2):
+                packets[name, criterion] = (index, 1798456974554)
+                errors = []
+                criteria.verify_lane(folder, [row], result, reads, errors)
+                self.assertEqual(bool(errors), index not in (use, use + 1))
+            actions.return_value = [use]
+            with self.assertRaisesRegex(ValueError, "use packet"):
+                criteria.verify_lane(folder, [row], result, reads, [])
+            actions.return_value = []
+            stats.write_text(stats.read_text().replace(": 1}", ": true}"))
+            with self.assertRaisesRegex(ValueError, "use count"):
+                criteria.verify_lane(folder, [row], result, reads, [])
 
     def test_completion_requires_one_criterion_in_each_group(self):
         self.definitions["test:grouped"] = {"criteria": dict.fromkeys("abc"), "requirements": [["a", "b"], ["c"]]}

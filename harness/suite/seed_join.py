@@ -8,10 +8,10 @@ import subprocess
 import sys
 
 from harness.diff import plan
+from harness.diff.compare_runs import read_result
 from .client_profile import online
 from .seed_saddle import check_saddle, saddle_plan
 from .lab import lab, run_folder
-from .records import read_json
 from .trace import complete_trace
 
 HEADER = "index\tunix_ms\tthread\tfactory\tsequence\tseed_hex\tcaller1\tcaller2\tcaller3\n"
@@ -60,6 +60,20 @@ def join_plan(profile):
             "prelude": [], "steps": [{"join": "Probe"}]}
 
 
+def capture_steps(case, path):
+    result = read_result(path, case["name"], "java-ref")
+    steps = result["steps"]
+    if (result.get("error") or plan.check(case, steps) or "end" not in steps[-1]
+            or any(row.get("error") or row.get("errors") for row in steps)):
+        raise ValueError("Incomplete diagnostic capture")
+    join, = (row["output"] for row in steps if row["kind"] == "join")
+    bot = result["bots"].get("Probe")
+    if (not bot or bot["errors"] or bot.get("disconnect_reason") is not None
+            or not isinstance(join, dict) or join.get("spawned") is not True):
+        raise ValueError("Player did not join")
+    return steps
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -80,15 +94,9 @@ def main():
             subprocess.run([sys.executable, "-m", "harness.diff.orchestrate", scenario,
                             "--servers", "java-ref", "--out", out / "capture"], env=env, check=True)
             lane = out / "capture" / case["name"] / "java-ref"
-            result = read_json((lane / "result.json").read_text())
-            steps = result["steps"]
+            steps = capture_steps(case, lane / "result.json")
             path = lane / "traces/Probe.jsonl"
-            if result.get("error") or plan.check(case, steps) or any(row.get("error") for row in steps):
-                raise RuntimeError("Incomplete diagnostic capture")
-            join, = (row for row in steps if row["kind"] == "join")
-            if (result["bots"]["Probe"]["errors"]
-                    or not join["output"]["spawned"]
-                    or not complete_trace(path, authenticated=online(case["profile"]))):
+            if not complete_trace(path, authenticated=online(case["profile"])):
                 raise RuntimeError("Player did not join")
             trace, = evidence.glob("seeds-*.tsv")
             export = out / (label + ".tsv")

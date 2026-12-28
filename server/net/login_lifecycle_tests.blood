@@ -1,0 +1,134 @@
+namespace coagulate.reactor
+
+priv fn lt_reactor(online_mode: bool) -> Reactor {
+    Reactor {
+        settings: Settings { rcon_password: "", max_connections: 10, idle_timeout_ns: 30000000000, rcon_idle_timeout_ns: 30000000000 },
+        status: coagulate.session.StatusInfo { online_players: 0, max_players: 10, motd: "" },
+        policy: coagulate.session.JoinPolicy { online_mode },
+    }
+}
+
+priv fn lt_conn() -> Conn {
+    Conn {
+        fd: -1,
+        kind: .Game,
+        inbox: std.bytes.Bytes.new(),
+        outbox: std.bytes.Bytes.new(),
+        last_active: 0,
+        peer_ip: "127.0.0.1",
+        peer_port: 25565,
+        game: coagulate.session.Session {},
+    }
+}
+
+priv fn lt_handshake(mut c: Conn) {
+    let h = protocol.Handshake { protocol_version: protocol.PROTOCOL_VERSION, server_address: "localhost", server_port: 25565, intent: .Login }
+    assert coagulate.session.push_payload(mut c.inbox, h.payload() ?? [], protocol.Compression.disabled())
+}
+
+priv fn lt_hello(mut c: Conn, name: str) {
+    let packet = protocol.LoginServerbound.Start(protocol.LoginStart { name: name.clone(), uuid: core.Uuid.nil() })
+    assert coagulate.session.push_payload(mut c.inbox, packet.payload() ?? [], protocol.Compression.disabled())
+}
+
+priv fn lt_ends_with(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() > hay.len() {
+        return false
+    }
+    hay[hay.len() - needle.len()..].eq(needle)
+}
+
+priv fn lt_timeout_bytes() -> std.bytes.Bytes {
+    let want = std.bytes.Bytes.new()
+    let json = coagulate.session.json_translate("multiplayer.disconnect.slow_login", [])
+    assert coagulate.session.push_payload(mut want, coagulate.packets.login_disconnect(json), protocol.Compression.disabled())
+    want
+}
+
+test "login timeout is 600 vanilla ticks of monotonic time" {
+    assert LOGIN_TIMEOUT_NS == 30000000000
+    let c = lt_conn()
+    c.game.state = .Login
+    c.game.login_listener = true
+    c.game.login_started_ns = 1000
+    assert !login_timed_out(c, 1000 + LOGIN_TIMEOUT_NS - 1)
+    assert login_timed_out(c, 1000 + LOGIN_TIMEOUT_NS)
+    let h = lt_conn()
+    h.game.state = .Handshaking
+    assert !login_timed_out(h, 1000 + LOGIN_TIMEOUT_NS)
+}
+
+test "a login that never sends Hello times out with slow_login bytes and logs" {
+    let r = lt_reactor(false)
+    let c = lt_conn()
+    c.game.state = .Login
+    c.game.login_listener = true
+    c.game.login_started_ns = 1000
+    assert login_timed_out(c, 1000 + LOGIN_TIMEOUT_NS)
+    login_timeout(mut r, 7, mut c)
+    assert c.finishing && !c.closed
+    assert c.game.disconnect_reason == .Some("Took too long to log in")
+    assert c.outbox.view_of().eq(lt_timeout_bytes().view_of())
+    assert server_disconnect_log(c) == .Some("Disconnecting /127.0.0.1:25565: Took too long to log in")
+    assert lost_connection_log(c) == .Some("/127.0.0.1:25565 lost connection: Took too long to log in")
+}
+
+test "an offline login that stalls after Hello times out with the requested name" {
+    let r = lt_reactor(false)
+    let auth = coagulate.online.Auth {}
+    let c = lt_conn()
+    let events: Vec<coagulate.session.Event> = []
+    lt_handshake(mut c)
+    lt_hello(mut c, "Alex")
+    assert feed_game(r, mut auth, 3, mut c, mut events) == .Open
+    assert c.game.state == .LoginAck && c.game.login_listener && c.game.requested_name == .Some("Alex")
+    c.game.login_started_ns = 1000
+    assert !login_timed_out(c, 1000 + LOGIN_TIMEOUT_NS - 1)
+    assert login_timed_out(c, 1000 + LOGIN_TIMEOUT_NS)
+    login_timeout(mut r, 3, mut c)
+    let want = lt_timeout_bytes()
+    assert lt_ends_with(c.outbox.view_of(), want.view_of())
+    assert server_disconnect_log(c) == .Some("Disconnecting Alex (/127.0.0.1:25565): Took too long to log in")
+    assert lost_connection_log(c) == .Some("Alex (/127.0.0.1:25565) lost connection: Took too long to log in")
+}
+
+test "an online login that stalls after Hello times out before the key exchange" {
+    let r = lt_reactor(true)
+    let auth = coagulate.online.Auth {}
+    let c = lt_conn()
+    let events: Vec<coagulate.session.Event> = []
+    lt_handshake(mut c)
+    lt_hello(mut c, "Alex")
+    assert feed_game(r, mut auth, 4, mut c, mut events) == .Open
+    assert c.game.state == .Login && c.game.login_listener && c.game.requested_name == .Some("Alex")
+    assert auth.preparing == [4]
+    c.game.login_started_ns = 1000
+    assert login_timed_out(c, 1000 + LOGIN_TIMEOUT_NS)
+    login_timeout(mut r, 4, mut c)
+    assert c.outbox.view_of().eq(lt_timeout_bytes().view_of())
+    assert c.game.disconnect_reason == .Some("Took too long to log in")
+    assert server_disconnect_log(c) == .Some("Disconnecting Alex (/127.0.0.1:25565): Took too long to log in")
+    assert lost_connection_log(c) == .Some("Alex (/127.0.0.1:25565) lost connection: Took too long to log in")
+}
+
+test "pre-Play lost connection lines use vanilla names, UUID and fallback reason" {
+    let login = lt_conn()
+    login.game.state = .Login
+    login.game.login_listener = true
+    assert lost_connection_log(login) == .Some("/127.0.0.1:25565 lost connection: Disconnected")
+    login.game.requested_name = .Some("Alex")
+    assert lost_connection_log(login) == .Some("Alex (/127.0.0.1:25565) lost connection: Disconnected")
+    let config = lt_conn()
+    config.game.state = .KnownPacks
+    config.game.name = "Alex"
+    config.game.uuid = core.offline_uuid("Alex")
+    assert lost_connection_log(config) == .Some("Alex (${core.offline_uuid("Alex").text()}) lost connection: Disconnected")
+    config.game.disconnect_reason = .Some("This server requires a custom resource pack")
+    assert lost_connection_log(config) == .Some("Alex (${core.offline_uuid("Alex").text()}) lost connection: This server requires a custom resource pack")
+    let handshake = lt_conn()
+    assert lost_connection_log(handshake).is_none()
+    let play = lt_conn()
+    play.game.state = .Play
+    play.game.name = "Alex"
+    assert lost_connection_log(play).is_none()
+}

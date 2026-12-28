@@ -321,6 +321,17 @@ priv fn EntityWorld.husk_finalize_spawn(mut w: EntityWorld, mut lvl: world.Level
     .Some(SpawnGroupData.Husk { is_baby: z.0, can_spawn_jockey: z.1, tried_camel_husk: true })
 }
 
+/// `Bogged.mobInteract`: shears take the mushrooms of an unsheared bogged (`Bogged.shear` with the
+/// PLAYERS sound category, the `shearing/bogged` drops at the top of its box).
+pub fn EntityWorld.bogged_interact(mut w: EntityWorld, mut e: Entity, p: PlayerInfo, held: u32) -> Option<Interaction> {
+    if held != vanilla.id.item.SHEARS || e.data.boolean(data_bogged_sheared()) { return .None }
+    w.shear_sound(e, "minecraft:entity.bogged.shear")
+    for drop in w.shearing_loot(e, "minecraft:shearing/bogged") { w.spawn_at_location(e, drop.clone(), e.height) }
+    e.data.set(data_bogged_sheared(), DataValue.Boolean(true))
+    w.entity_game_event_by(e, vanilla.id.game_event.SHEAR, .Some(p.id))
+    .Some(Interaction { result: .Success, damage_tool: 1 })
+}
+
 /// `Spider.finalizeSpawn` after `Mob.finalizeSpawn`: one spider in 100 gets a skeleton rider; the
 /// first spider of a group draws the effect that the group shares.
 priv fn EntityWorld.spider_finalize_spawn(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut r: RandomSource, reason: SpawnReason, group: Option<SpawnGroupData>, d: DifficultyInstance) -> Option<SpawnGroupData> {
@@ -381,6 +392,93 @@ pub fn zombie_handle_attributes(mut e: Entity, special: f32, reason: SpawnReason
     }
 }
 
+/// `Mth.nextInt(random, min, max)`.
+priv fn next_int_between(mut r: core.LegacyRandom, min: i32, max: i32) -> i32 { if min >= max { min } else { r.next_int_bound(max - min + 1) + min } }
+
+/// The rest of `Zombie.hurtServer` after a hurt: on hard, a zombie with a target (or a living
+/// attacker) can call a zombie of its own type 7 to 40 blocks away, in up to 50 tries. Each call
+/// lowers the chance of the caller by 0.05 and of the reinforcement by 0.05.
+/// TODO(light): the dimension's monster spawn light (`SpawnLight`) and the real light levels.
+pub fn EntityWorld.zombie_call_reinforcements(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, src: DamageSource) {
+    let target: Option<i32> = match e.mob.target {
+        .Some(t) => .Some(t),
+        .None => match w.damage_attacker(src) {
+            .Some(a) => if a.living { .Some(a.id) } else { .None },
+            .None => .None,
+        },
+    }
+    let .Some(tid) = target else { return }
+    if w.env.difficulty != DIFFICULTY_HARD { return }
+    if !(e.random.next_float().to_f64() < e.attribute(vanilla.id.attribute.SPAWN_REINFORCEMENTS)) || !w.env.spawning_monsters { return }
+    let x = e.block_x()
+    let y = e.block_y()
+    let z = e.block_z()
+    let t = e.type_id
+    let .Some(made) = w.create(t) else { return }
+    let r = made
+    for _ in 0..50 {
+        let xt = x + next_int_between(mut e.random, 7, 40) * next_int_between(mut e.random, -1, 1)
+        let yt = y + next_int_between(mut e.random, 7, 40) * next_int_between(mut e.random, -1, 1)
+        let zt = z + next_int_between(mut e.random, 7, 40) * next_int_between(mut e.random, -1, 1)
+        if !w.is_spawn_position_ok(mut lvl, t, xt, yt, zt) { continue }
+        let sky = w.sky_light_at(mut lvl, xt, yt, zt)
+        let bl = w.block_light_at(mut lvl, xt, yt, zt)
+        let rules = w.check_spawn_rules_for(mut lvl, SpawnLight {}, .Reinforcement, t, xt, yt, zt, { _x: i32, _y: i32, _z: i32 => sky }, { _x: i32, _y: i32, _z: i32 => bl }) ?? true
+        if !rules { continue }
+        r.set_pos(xt.to_f64(), yt.to_f64(), zt.to_f64())
+        let at = v3(xt.to_f64(), yt.to_f64(), zt.to_f64())
+        let near_player = w.players.any { p => !p.spectator && !p.dead && p.pos.distance_to_sqr(at) < 49.0 }
+        if near_player || !w.is_unobstructed(r) || !w.no_collision(mut lvl, r, r.bb) { continue }
+        if !is_drowned(r) && contains_any_liquid(mut lvl, r.bb) { continue }
+        w.set_target(mut r, .Some(tid))
+        let _ = w.finalize_spawn(mut lvl, mut r, .Reinforcement, .None)
+        r.living.attributes.add_permanent(vanilla.id.attribute.SPAWN_REINFORCEMENTS, "minecraft:reinforcement_callee_charge", -0.05f32.to_f64(), .AddValue)
+        w.add_with_passengers(r)
+        let existing = e.living.attributes.modifier_amount(vanilla.id.attribute.SPAWN_REINFORCEMENTS, "minecraft:reinforcement_caller_charge") ?? 0.0
+        let _ = e.living.attributes.remove_modifier(vanilla.id.attribute.SPAWN_REINFORCEMENTS, "minecraft:reinforcement_caller_charge")
+        e.living.attributes.add_permanent(vanilla.id.attribute.SPAWN_REINFORCEMENTS, "minecraft:reinforcement_caller_charge", existing - 0.05, .AddValue)
+        return
+    }
+}
+
+/// A zombie out of its slot while its melee hit runs: what `Zombie.killedEntity` reads of it.
+@derive(Copy)
+pub struct KillingZombie {
+    pub id: i32
+    pub random: core.LegacyRandom
+    pub silent: bool
+    pub pos: core.BlockPos
+}
+
+/// `Zombie.killedEntity`: on normal and hard, a zombie that kills a villager makes it a zombie
+/// villager (on normal one time in two). Answers false after a conversion: the villager then drops
+/// nothing and sends no death game event.
+pub fn EntityWorld.zombie_killed_entity(mut w: EntityWorld, mut lvl: world.Level, mut victim: Entity, src: DamageSource) -> bool {
+    let .Some(id) = src.entity else { return true }
+    if !is_villager(victim) || (w.env.difficulty != DIFFICULTY_NORMAL && w.env.difficulty != DIFFICULTY_HARD) { return true }
+    if w.killing_zombie is .Some(k) && k.id == id {
+        let z = k
+        let perished = w.zombie_kill_villager(mut lvl, mut victim, mut z.random, z.silent, z.pos)
+        w.killing_zombie = .Some(z)
+        return perished
+    }
+    let zombie = match w.get(id) {
+        .Some(o) => is_zombie_type(o.type_id),
+        .None => false,
+    }
+    if !zombie { return true }
+    let .Some(o) = w.take(id) else { return true }
+    let z = o
+    let perished = w.zombie_kill_villager(mut lvl, mut victim, mut z.random, z.is_silent(), block_pos_of(z))
+    w.put(z)
+    perished
+}
+
+priv fn EntityWorld.zombie_kill_villager(mut w: EntityWorld, mut lvl: world.Level, mut victim: Entity, mut r: core.LegacyRandom, silent: bool, at: core.BlockPos) -> bool {
+    if w.env.difficulty != DIFFICULTY_HARD && r.next_bool() { return true }
+    !w.convert_villager_to_zombie_villager(mut lvl, mut victim, silent, at)
+}
+
 /// `Mob.isSunBurnTick` and `burnUndead` for the types in the `burn_in_daylight` tag.
 pub fn EntityWorld.burn_in_daylight(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) needs { blocks.Host } {
     if !e.is_alive() || !w.type_is(e, "burn_in_daylight") { return }
@@ -405,12 +503,14 @@ pub fn EntityWorld.monster_idle_time(mut w: EntityWorld, mut lvl: world.Level, m
 /// Type hooks after a successful melee hit (`doHurtTarget` overrides).
 pub fn EntityWorld.after_hurt_target(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, t: TargetInfo) {
     let effective = w.difficulty_at().effective
-    if e.type_id == vanilla.id.entity_type.ZOMBIE || e.type_id == vanilla.id.entity_type.DROWNED || e.type_id == vanilla.id.entity_type.ZOMBIE_VILLAGER {
+    // `Zombie.doHurtTarget` runs first for every zombie kind (the subclasses call `super`).
+    if is_zombie_type(e.type_id) {
         if e.item_in_slot(SLOT_MAINHAND).is_empty() && e.is_on_fire() && e.random.next_float() < effective * 0.3f32 {
             let secs = (2 * effective.to_i32()).to_f32()
             w.ignite_target(t, secs)
         }
-    } else if e.type_id == vanilla.id.entity_type.HUSK {
+    }
+    if e.type_id == vanilla.id.entity_type.HUSK {
         if e.item_in_slot(SLOT_MAINHAND).is_empty() {
             w.effect_on_target(e, t, vanilla.id.mob_effect.HUNGER, 0, 140 * effective.to_i32())
         }

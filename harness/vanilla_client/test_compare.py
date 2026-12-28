@@ -53,6 +53,13 @@ class CompareTest(unittest.TestCase):
     def test_size_difference_fails(self):
         self.assertFalse(similar({"same_size": False}))
 
+    def test_no_ground_or_contradictory_counts_cannot_pass(self):
+        self.assertFalse(check(Picture(grass=SKY), Picture(grass=SKY))["similar"])
+        result = check(Picture(), Picture())
+        for change in ({"tiles": 0}, {"changed_tiles": True}, {"changed_tiles": 1},
+                       {"masked_fraction": 1}, {"changed_fraction": -1}, {"changed_fraction": False}):
+            self.assertFalse(similar(result | change))
+
 
 if __name__ == "__main__":
     unittest.main()

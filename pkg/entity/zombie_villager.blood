@@ -8,6 +8,10 @@ priv fn zombie_villager_field(name: str) -> u8 { (vanilla.entity.data_id(vanilla
 
 pub fn zombie_villager_converting(e: Entity) -> bool { e.data.boolean(zombie_villager_field("DATA_CONVERTING_ID")) }
 
+pub fn zombie_villager_data_finalized(e: Entity) -> bool { e.data.boolean(zombie_villager_field("DATA_VILLAGER_DATA_FINALIZED")) }
+
+pub fn set_zombie_villager_data_finalized(mut e: Entity, v: bool) { e.set_data_bool(zombie_villager_field("DATA_VILLAGER_DATA_FINALIZED"), v) }
+
 pub fn zombie_villager_data(e: Entity) -> VillagerData {
     match e.data.get(zombie_villager_field("DATA_VILLAGER_DATA")) {
         .VillagerData { kind, profession, level } => VillagerData { kind, profession, level },
@@ -39,12 +43,11 @@ pub fn random_zombie_villager_data(mut r: core.LegacyRandom) -> VillagerData {
 
 /// `VillagerDataHolder.finalizeVillagerType` before the Zombie spawn setup: the type of the biome.
 pub fn zombie_villager_finalize_early(mut lvl: world.Level, mut e: Entity) {
-    let f = zombie_villager_field("DATA_VILLAGER_DATA_FINALIZED")
-    if e.data.boolean(f) { return }
+    if zombie_villager_data_finalized(e) { return }
     let d = zombie_villager_data(e)
     d.kind = villager_type_for_biome(biome_name_at(mut lvl, block_pos_of(e)))
     set_zombie_villager_data(mut e, d)
-    e.set_data_bool(f, true)
+    set_zombie_villager_data_finalized(mut e, true)
 }
 
 /// `ZombieVillager.tick` before the Zombie tick: the cure timer.
@@ -110,37 +113,79 @@ pub fn EntityWorld.remove_effect(mut w: EntityWorld, mut e: Entity, effect: u32)
     w.on_effect_removed(mut e, x)
 }
 
-/// `finishConversion`: the villager takes the place, data and rotation of the zombie villager.
-/// TODO(ai): the preserved armor, gossips, trade offers and experience, the brain refresh and the
-/// cure reputation event.
+/// `EquipmentSlot.getIndex`: the hands count from 0, the armor from 0, the body and saddle are 0.
+priv fn equipment_slot_index(slot: u64) -> u64 {
+    if slot == SLOT_OFFHAND { return 1 }
+    if slot == SLOT_FEET { return 0 }
+    if slot == SLOT_LEGS { return 1 }
+    if slot == SLOT_CHEST { return 2 }
+    if slot == SLOT_HEAD { return 3 }
+    0
+}
+
+/// `ZombieVillager.finishConversion`: `convertTo(VILLAGER, single(this, false, false))`, then the
+/// preserved equipment drops while items with Curse of Binding move to the villager's inventory;
+/// the villager gets the data, gossips, offers and experience, its spawn setup, the cure gossip of
+/// the player who started the cure, nausea and the converted sound.
 priv fn EntityWorld.finish_villager_conversion(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
     if e.is_removed() { return }
-    let v = w.new_mob(vanilla.id.entity_type.VILLAGER)
-    v.set_pos_v(e.pos)
-    v.y_rot = e.y_rot
-    v.x_rot = e.x_rot
-    v.y_head_rot = e.y_head_rot
-    v.living.y_body_rot = e.living.y_body_rot
-    v.delta = e.delta
-    v.on_ground = e.on_ground
-    v.set_old_pos_and_rot()
-    if e.is_no_ai() { v.set_no_ai(true) }
-    if e.is_zombie_baby() { set_age(mut v, -24000) }
-    v.mob.persistence_required = e.mob.persistence_required
-    set_villager_data_finalized(mut v, e.data.boolean(zombie_villager_field("DATA_VILLAGER_DATA_FINALIZED")))
+    let v = w.convert_single_begin(mut lvl, mut e, vanilla.id.entity_type.VILLAGER, false, false)
+    // TODO(entities): vanilla keeps the slots in a HashSet; two bound items with the same index
+    // overwrite each other in hash order, here in slot order.
+    let bound: Vec<u64> = []
+    for slot in 0..SLOT_COUNT {
+        let st = e.item_in_slot(slot)
+        if st.is_empty() { continue }
+        if w.prevents_armor_change(st) {
+            bound.push(slot)
+        } else if e.mob.equipment.drop_chances[slot] > 1.0f32 {
+            e.set_item_slot(slot, component.Stack.empty())
+            w.spawn_at_location(e, st, 0.0)
+        }
+    }
+    let vs = take_villager(mut v)
+    for slot in bound {
+        let i = equipment_slot_index(slot)
+        if i < vs.inventory.len() { vs.inventory[i] = e.item_in_slot(slot) }
+    }
+    if e.mob.kept.get("Gossips") is .Some(t) { vs.gossips = gossips_of(t.to_owned()) }
+    if e.mob.kept.get_compound("Offers") is .Some(o) { vs.offers = .Some(gameplay.merchant_offers_of(o)) }
+    vs.xp = (e.mob.kept.get_i64("Xp") ?? 0).to_i32()
+    put_villager(mut v, vs)
+    set_villager_data_finalized(mut v, zombie_villager_data_finalized(e))
     set_villager_data(mut v, zombie_villager_data(e))
     let _ = w.finalize_spawn(mut lvl, mut v, .Conversion, .None)
+    w.refresh_villager_brain(mut lvl, mut v)
     if e.mob.extra.conversion_starter is .Some(u) {
         if w.player_by_uuid(u).is_some() {
             w.out.push(.PlayerCriterion { player: u, trigger: "minecraft:cured_zombie_villager", fired: progress.Fired.CuredZombie { zombie: w.loot_info_of(e), villager: w.loot_info_of(v) } })
-            // TODO(ai): `onReputationEvent(ZOMBIE_VILLAGER_CURED)` gossip for the player.
+            w.villager_reputation_event(mut v, .ZombieVillagerCured, u)
         }
     }
     let _ = w.add_effect(mut v, EffectInstance { effect: vanilla.id.mob_effect.NAUSEA, duration: 200 })
     if !e.is_silent() { w.level_event(vanilla.level_event.SOUND_ZOMBIE_CONVERTED, e.block_x(), e.block_y(), e.block_z(), 0) }
-    w.add(v)
-    e.discard()
+    let _ = w.convert_single_finish(mut lvl, mut e, v)
+}
+/// `Zombie.convertVillagerToZombieVillager`: `convertTo(ZOMBIE_VILLAGER, single(villager, true, true))`;
+/// the zombie villager gets the finalized flag, its spawn setup with `ZombieGroupData(false, true)`,
+/// then the villager data, a copy of the gossips, the offers (made now if the villager had none)
+/// and the experience. `silent` and `at` are the killer's.
+pub fn EntityWorld.convert_villager_to_zombie_villager(mut w: EntityWorld, mut lvl: world.Level, mut v: Entity, silent: bool, at: core.BlockPos) -> bool {
+    if v.is_removed() { return false }
+    let z = w.convert_single_begin(mut lvl, mut v, vanilla.id.entity_type.ZOMBIE_VILLAGER, true, true)
+    set_zombie_villager_data_finalized(mut z, villager_data_finalized(v))
+    let _ = w.finalize_spawn(mut lvl, mut z, .Conversion, .Some(SpawnGroupData.Zombie { is_baby: false, can_spawn_jockey: true }))
+    set_zombie_villager_data(mut z, villager_data(v))
+    let offers = w.villager_offers(mut v)
+    let s = take_villager(mut v)
+    z.mob.kept.put("Gossips", gossips_tag(s.gossips))
+    z.mob.kept.put("Offers", nbt.Tag.compound(gameplay.merchant_offers_tag(offers)))
+    z.mob.kept.put_int("Xp", s.xp)
+    put_villager(mut v, s)
+    if !silent { w.level_event(vanilla.level_event.SOUND_ZOMBIE_INFECTED, at.x, at.y, at.z, 0) }
+    let _ = w.convert_single_finish(mut lvl, mut v, z)
+    true
 }
 
-/// `ZombieVillager.removeWhenFarAway`. TODO(ai): the traded experience also keeps it.
-pub fn zombie_villager_remove_when_far_away(e: Entity) -> bool { !zombie_villager_converting(e) }
+/// `ZombieVillager.removeWhenFarAway`: a converting or experienced zombie villager stays.
+pub fn zombie_villager_remove_when_far_away(e: Entity) -> bool { !zombie_villager_converting(e) && (e.mob.kept.get_i64("Xp") ?? 0) == 0 }

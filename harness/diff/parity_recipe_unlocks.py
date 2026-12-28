@@ -3,7 +3,9 @@
 from functools import cache
 import re
 
-from harness.joinkit import recipes, wire
+from harness.joinkit import wire
+from harness.joinkit.decoders import CLIENTBOUND
+from harness.diff.parity_player_save import player_data
 from harness.suite.recipe_map import recipe_displays
 from harness.suite.trace import step_frames
 
@@ -40,28 +42,48 @@ def grant_steps(probes):
             for recipe in names]
 
 
+@cache
+def display_entries():
+    from harness.suite.recipe_book import display_entries as generated_entries
+
+    return generated_entries()
+
+
+def grant_packet(ids, *, replace=False):
+    entries = display_entries()
+    return (wire.encode_varint(CLIENTBOUND["play"].index("recipe_book_add")) + wire.encode_varint(len(ids))
+            + b"".join(entries[i] for i in ids) + bytes([replace]))
+
+
 def verify_displays(trace, steps, grants):
-    expected = {index: displays()[recipe] for recipe, index in grants.items()}
+    expected = {index: grant_packet(displays()[recipe]) for recipe, index in grants.items()}
     first_grant = min(expected)
-    targets = {display for ids in expected.values() for display in ids}
-    received = {}
+    join = next(i for i, step in enumerate(steps) if step["kind"] == "join")
+    initial = [grant_packet(displays()[FIRST]), grant_packet([], replace=True)]
+    received = set()
     for index, frame in step_frames(trace, steps, "s2c", {"recipe_book_add", "recipe_book_remove"},
                                     authenticated=True, verify_clientbound=True):
-        early = index < first_grant
-        if early and frame["name"] == "recipe_book_remove":
-            continue
-        if not early and (frame["name"] != "recipe_book_add" or index not in expected or index in received):
+        if frame["name"] != "recipe_book_add":
             raise ValueError(f"unexpected recipe book change at step {index}")
-        _, reader = wire.split_id(bytes.fromhex(frame["hex"]))
-        packet = recipes.recipe_book_add(reader)
-        reader.end("recipe_book_add")
-        ids = [entry["id"] for entry in packet["entries"]]
-        if early:
-            if targets.intersection(ids):
-                raise ValueError(f"recipe display before grant at step {index}")
-            continue
-        if packet["replace"]:
-            raise ValueError(f"recipe book replaced at step {index}")
-        received[index] = ids
-    if received != expected:
-        raise ValueError("recipe displays do not match the grants")
+        raw = bytes.fromhex(frame["hex"])
+        if index < first_grant:
+            if index != join or not initial or raw != initial.pop():
+                raise ValueError(f"unexpected recipe display before grant at step {index}")
+        elif index in received or raw != expected.get(index):
+            raise ValueError(f"wrong recipe grant packet at step {index}")
+        else:
+            received.add(index)
+    if initial or received != expected.keys():
+        raise ValueError("missing recipe book updates")
+
+
+def verify_saved_book(folder, profile, grants):
+    book = player_data(folder, profile).get("recipeBook")
+    if book is None or book.type != "compound":
+        raise ValueError("missing saved recipe book")
+    expected = {FIRST, *grants}
+    for key in ("recipes", "toBeDisplayed"):
+        values = book.value.get(key)
+        if (values is None or values.type != "list" or values.element != "string"
+                or len(values.value) != len(expected) or {item.value for item in values.value} != expected):
+            raise ValueError(f"wrong saved recipe book {key}")

@@ -455,6 +455,43 @@ class EvidenceControls(unittest.TestCase):
         self.corrupt = corrupt
         self.assert_failed()
 
+    def test_saved_world_replay_checks_lane_identity(self):
+        self.spec["finish"] = [{"save": True}]
+
+        def prepare():
+            for lane in ("java-ref", "coagulate"):
+                (self.case / lane / "world").mkdir()
+                self.change_lane(lane, add_times)
+
+        def add_times(data):
+            for i, step in enumerate(data["steps"]):
+                step.update(start=i, end=i + 1)
+
+        self.corrupt = prepare
+        with patch("harness.suite.results.world_problem", return_value=None), \
+                patch("harness.diff.worlddiff.compare_worlds", return_value=[]) as worlds:
+            self.assertEqual(self.run_case(), 0)
+            scenario = json.loads((self.case / "scenario.json").read_text())
+            self.assertEqual(verify(self.case, scenario, [], 0, True, evidence_version=8)["status"], "pass")
+            self.assertEqual(worlds.call_count, 2)
+            self.assertEqual(verify(self.case, scenario, [], 0, False)["status"], "fail")
+            self.assertEqual(worlds.call_count, 2)
+            self.change_lane("coagulate", lambda data: data.update(server="coagulate"))
+            self.assertEqual(verify(self.case, scenario, [], 0, False)["status"], "pass")
+            self.assertEqual(worlds.call_count, 3)
+
+    def test_packet_order_failure_keeps_the_packet_name_and_equal_reads(self):
+        self.assertEqual(self.run_case(), 0)
+        scenario = json.loads((self.case / "scenario.json").read_text())
+        difference = {"kind": "order", "key": "s2c first-occurrence order",
+                      "step": "step 0", "field": "play/s2c/system_chat"}
+        result = verify(self.case, scenario, [difference], 1, True)
+        self.assertEqual(result["status"], "fail")
+        self.assertEqual(result["step"], 0)
+        self.assertTrue(result["field"].endswith(".order.play/s2c/system_chat"))
+        self.assertGreater(result["observations_equal"], 0)
+        self.assertEqual(result["observations_equal"], result["observations_planned"])
+
     def test_unreported_world_difference(self):
         self.spec["finish"] = [{"save": True}]
         difference = {"kind": "world", "key": "file level.dat", "field": "content"}

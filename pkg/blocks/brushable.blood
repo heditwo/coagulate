@@ -1,0 +1,274 @@
+/// Brushable blocks: vanilla BrushableBlockEntity and the block entity part of BrushableBlock
+/// (the scheduled tick, brushing, the loot unpack, the drop and the dusted property).
+namespace blocks
+
+priv const BRUSH_COOLDOWN_TICKS: i64 = 10
+priv const BRUSH_RESET_TICKS: i64 = 40
+priv const BRUSH_RESET_RETRACTION_TICKS: i64 = 4
+priv const REQUIRED_BRUSHES: i32 = 10
+priv const BRUSH_COMPLETED_EVENT: i32 = 3008
+
+/// brushCount, brushCountResetsAtTick and coolDownEndsAtTick, which vanilla does not save.
+@derive(Copy)
+priv struct BrushCounters {
+    brush_count: i32 = 0
+    brush_count_resets_at: i64 = 0
+    cooldown_ends_at: i64 = 0
+}
+
+/// The live fields of a BrushableBlockEntity. Coagulate gap: hit_direction stays in the block
+/// entity data while a brush is in progress, because the update tag reads it from there; vanilla
+/// does not write it to disk.
+priv struct BrushState {
+    brush_count: i32 = 0
+    brush_count_resets_at: i64 = 0
+    cooldown_ends_at: i64 = 0
+    item: nbt.Compound = nbt.Compound.new()
+    hit_direction: Option<u64> = .None
+    loot_table: Option<str> = .None
+    loot_table_seed: i64 = 0
+}
+
+priv fn brushable_data(mut level: world.Level, x: i32, y: i32, z: i32) -> Option<nbt.Compound> {
+    let .Some(be) = level.block_entity(x, y, z) else { return .None }
+    if be.kind != "minecraft:brushable_block" { return .None }
+    .Some(be.data.clone())
+}
+
+priv fn save_brushable(mut level: world.Level, x: i32, y: i32, z: i32, data: nbt.Compound) {
+    let .Some(be) = level.block_entity(x, y, z) else { return }
+    if be.kind != "minecraft:brushable_block" { return }
+    save_block_entity(mut level, x, y, z, data)
+}
+
+/// Direction.LEGACY_ID_CODEC: a number converted with Number.byteValue, then
+/// Direction.from3DDataValue (Mth.abs(data % 6)).
+priv fn direction_from_legacy(t: nbt.Tag) -> Option<u64> {
+    let .Some(n) = component.java_int_value(t) else { return .None }
+    let b: i32 = n.to_i8().to_i32()
+    let m: i32 = b % 6
+    .Some((if m < 0 { -m } else { m }).to_u64())
+}
+
+/// BrushableBlockEntity.loadAdditional: the saved fields and the live counters.
+priv fn Context.load_brush(cx: Context, data: nbt.Compound, x: i32, y: i32, z: i32) -> BrushState {
+    let st = load_state(cx.items, data)
+    if cx.entity_memory.brushables.get_view(pos_key(x, y, z)) is .Some(c) {
+        st.brush_count = c.brush_count
+        st.brush_count_resets_at = c.brush_count_resets_at
+        st.cooldown_ends_at = c.cooldown_ends_at
+    }
+    st
+}
+
+priv fn Context.store_brush(mut cx: Context, mut data: nbt.Compound, x: i32, y: i32, z: i32, st: BrushState) {
+    store_state(mut data, st)
+    let key = pos_key(x, y, z)
+    if st.brush_count != 0 || st.brush_count_resets_at != 0 || st.cooldown_ends_at != 0 {
+        cx.entity_memory.brushables.insert(key, BrushCounters { brush_count: st.brush_count, brush_count_resets_at: st.brush_count_resets_at, cooldown_ends_at: st.cooldown_ends_at })
+    } else {
+        let _ = cx.entity_memory.brushables.remove(key)
+    }
+}
+
+priv fn load_state(s: component.Schemas, data: nbt.Compound) -> BrushState {
+    let st = BrushState {}
+    st.loot_table_seed = data.get_i64("LootTableSeed") ?? 0
+    if data.get_str("LootTable") is .Some(t) {
+        st.loot_table = .Some(t.to_owned())
+    } else if data.get("item") is .Some(t) {
+        st.item = saved_stack(s, t.to_owned())
+    }
+    if data.get("hit_direction") is .Some(t) {
+        st.hit_direction = direction_from_legacy(t.to_owned())
+    }
+    st
+}
+
+/// BrushableBlockEntity.saveAdditional and getUpdateTag's fields: the loot table or the item,
+/// and the hit direction.
+priv fn store_state(mut data: nbt.Compound, st: BrushState) {
+    match st.loot_table.clone() {
+        .Some(table) => {
+            data.put_string("LootTable", table)
+            if st.loot_table_seed != 0 {
+                data.put_long("LootTableSeed", st.loot_table_seed)
+            } else {
+                let _ = data.remove("LootTableSeed")
+            }
+            let _ = data.remove("item")
+        },
+        .None => {
+            let _ = data.remove("LootTable")
+            let _ = data.remove("LootTableSeed")
+            if is_empty_item(st.item) {
+                let _ = data.remove("item")
+            } else {
+                data.put("item", nbt.Tag.compound(st.item.clone()))
+            }
+        },
+    }
+    match st.hit_direction {
+        .Some(d) => data.put_byte("hit_direction", d.to_i8()),
+        .None => { let _ = data.remove("hit_direction") },
+    }
+}
+
+priv fn completion_state(brush_count: i32) -> i32 {
+    if brush_count == 0 {
+        0
+    } else if brush_count < 3 {
+        1
+    } else if brush_count < 6 {
+        2
+    } else {
+        3
+    }
+}
+
+priv fn stack_tag(s: component.Schemas, st: component.Stack) -> nbt.Compound {
+    if st.is_empty() { return nbt.Compound.new() }
+    match st.to_codec(s).as_compound() {
+        .Some(c) => c.to_owned(),
+        .None => nbt.Compound.new(),
+    }
+}
+
+/// BrushableBlockEntity.unpackLootTable. Answers whether a loot table was unpacked so the
+/// caller can run BlockEntity.setChanged.
+priv fn Context.unpack_brush_loot(cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, player: i32, mut st: BrushState) -> bool {
+    let .Some(table) = st.loot_table.clone() else { return false }
+    let seed = st.loot_table_seed
+    let sequence = loot.table_random_sequence(table)
+    let random: loot.Random = if seed != 0 {
+        loot.Random.new(seed)
+    } else {
+        match sequence {
+            .Some(key) => loot.Random.for_sequence(cx.seed, key),
+            .None => loot.Random.from_legacy(level.rng),
+        }
+    }
+    let ctx = loot.Context {
+        origin: .Some(loot.Pos3 { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5 }),
+        random,
+    }
+    let items = loot.get_table_items(cx.items, table, mut ctx)
+    if seed == 0 {
+        match sequence {
+            .Some(_) => {},
+            .None => level.rng = ctx.random.legacy,
+        }
+    }
+    let first: component.Stack = if items.is_empty() { component.Stack.empty() } else { items[0].clone() }
+    st.item = stack_tag(cx.items, first)
+    st.loot_table = .None
+    st.loot_table_seed = 0
+    let _ = player
+    true
+}
+
+/// BrushableBlockEntity.dropContent.
+priv fn Context.drop_brush_content(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, player: i32, mut data: nbt.Compound, mut st: BrushState) needs { Host } {
+    if cx.unpack_brush_loot(mut level, x, y, z, player, mut st) {
+        cx.store_brush(mut data, x, y, z, st)
+        cx.block_entity_set_changed(mut level, x, y, z, data)
+    }
+    if is_empty_item(st.item) { return }
+    let width: f64 = (vanilla.entity.width(vanilla.id.entity_type.ITEM) ?? 0.25f32).to_f64()
+    let center_range: f64 = 1.0 - width
+    let half_size: f64 = width / 2.0
+    let drop_dir: u64 = st.hit_direction ?? UP
+    let drop_x: i32 = x + dx(drop_dir)
+    let drop_y: i32 = y + dy(drop_dir)
+    let drop_z: i32 = z + dz(drop_dir)
+    let xo: f64 = drop_x.to_f64() + 0.5 * center_range + half_size
+    let half_height: f64 = ((vanilla.entity.height(vanilla.id.entity_type.ITEM) ?? 0.25f32) / 2.0f32).to_f64()
+    let yo: f64 = drop_y.to_f64() + 0.5 + half_height
+    let zo: f64 = drop_z.to_f64() + 0.5 * center_range + half_size
+    let amount: i32 = level.rng.next_int_bound(21) + 10
+    let take: i32 = std.num.min(amount, item_count(st.item))
+    let dropped = with_count(st.item, take)
+    EntityHost.spawn_item_with_velocity(mut level, xo, yo, zo, dropped, 0.0, 0.0, 0.0)
+    st.item = nbt.Compound.new()
+}
+
+/// BrushableBlockEntity.brushingCompleted.
+priv fn Context.brush_completed(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, player: i32, mut data: nbt.Compound, mut st: BrushState) needs { Host } {
+    cx.drop_brush_content(mut level, x, y, z, player, mut data, mut st)
+    let state: u32 = get(level, x, y, z)
+    level.emit(.Level { event: BRUSH_COMPLETED_EVENT, x, y, z, data: state.to_i32(), global: false, except: 0 })
+    let turns: u32 = if cx.kind(state) is .Brushable { field_block_any(block_of(state), "BrushableBlock.turnsInto") } else { 0 }
+    let next: u32 = if turns == 0 { cx.ids.air } else { vanilla.block.default_state(turns) ?? cx.ids.air }
+    let _ = cx.set(mut level, x, y, z, next, UPDATE_ALL)
+}
+
+/// BrushableBlockEntity.brush. Answers whether the brushing completed; if true the caller
+/// (BrushItem.onUseTick) damages the brush by 1 with the player and the used hand.
+@overflow(wrap)
+pub fn Context.brushable_brush(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, game_time: i64, player: i32, direction: u64) -> bool needs { Host } {
+    let .Some(data) = brushable_data(mut level, x, y, z) else { return false }
+    let st = cx.load_brush(data, x, y, z)
+    if st.hit_direction is .None { st.hit_direction = .Some(direction) }
+    st.brush_count_resets_at = game_time + BRUSH_RESET_TICKS
+    if game_time < st.cooldown_ends_at {
+        cx.store_brush(mut data, x, y, z, st)
+        save_brushable(mut level, x, y, z, data)
+        return false
+    }
+    st.cooldown_ends_at = game_time + BRUSH_COOLDOWN_TICKS
+    if cx.unpack_brush_loot(mut level, x, y, z, player, mut st) {
+        cx.store_brush(mut data, x, y, z, st)
+        cx.block_entity_set_changed(mut level, x, y, z, data)
+    }
+    let previous: i32 = completion_state(st.brush_count)
+    st.brush_count += 1
+    if st.brush_count >= REQUIRED_BRUSHES {
+        cx.brush_completed(mut level, x, y, z, player, mut data, mut st)
+        return true
+    }
+    level.schedule_block_tick(x, y, z, block_of(get(level, x, y, z)), 2, world.PRIORITY_NORMAL)
+    let now: i32 = completion_state(st.brush_count)
+    cx.store_brush(mut data, x, y, z, st)
+    save_brushable(mut level, x, y, z, data)
+    if previous != now {
+        let state: u32 = get(level, x, y, z)
+        let updated: u32 = with_prop(state, "dusted", "${now}")
+        let _ = cx.set(mut level, x, y, z, updated, UPDATE_ALL)
+    }
+    false
+}
+
+/// BrushableBlockEntity.checkReset.
+@overflow(wrap)
+pub fn Context.brushable_check_reset(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32) needs { Host } {
+    let .Some(data) = brushable_data(mut level, x, y, z) else { return }
+    let st = cx.load_brush(data, x, y, z)
+    let time: i64 = level.game_time
+    if st.brush_count != 0 && time >= st.brush_count_resets_at {
+        let previous = completion_state(st.brush_count)
+        st.brush_count = std.num.max(0, st.brush_count - 2)
+        let current = completion_state(st.brush_count)
+        if previous != current {
+            cx.store_brush(mut data, x, y, z, st)
+            save_brushable(mut level, x, y, z, data)
+            let state: u32 = get(level, x, y, z)
+            let _ = cx.set(mut level, x, y, z, with_prop(state, "dusted", "${current}"), UPDATE_ALL)
+        }
+        st.brush_count_resets_at = time + BRUSH_RESET_RETRACTION_TICKS
+    }
+    if st.brush_count == 0 {
+        st.hit_direction = .None
+        st.brush_count_resets_at = 0
+        st.cooldown_ends_at = 0
+    } else {
+        level.schedule_block_tick(x, y, z, block_of(get(level, x, y, z)), 2, world.PRIORITY_NORMAL)
+    }
+    cx.store_brush(mut data, x, y, z, st)
+    save_brushable(mut level, x, y, z, data)
+}
+
+/// BrushableBlock.tick: checkReset on the block entity, then the falling block part.
+pub fn Context.brushable_tick(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    cx.brushable_check_reset(mut level, x, y, z)
+    cx.falling_tick(mut level, state, x, y, z)
+}

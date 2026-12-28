@@ -1,0 +1,196 @@
+/// The trial spawner block entity in the level: TrialSpawnerBlockEntity's server tick,
+/// TrialSpawner.tickServer / TrialSpawnerState.tickAndGetNext and the effect application to
+/// the level, with the loot rolls of TrialSpawner.ejectReward and the dispensing items.
+namespace blocks
+
+priv fn trial_spawner_stack_compound(s: component.Schemas, st: component.Stack) -> nbt.Compound {
+    match st.to_codec(s).as_compound() {
+        .Some(c) => c.to_owned(),
+        .None => nbt.Compound.new(),
+    }
+}
+
+/// TrialSpawnerStateData.getDispensingItems: LootTable.getRandomItems(params, seed) with the
+/// low resolution positional seed, built as a WeightedList of single items weighted by the drop
+/// count. Loot drops that do not decode as stacks are skipped by trial_spawner_dispensing_items.
+priv fn trial_spawner_roll_dispensing(
+    cx: Context,
+    mut level: world.Level,
+    table: str,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Vec<TrialSpawnerWeightedItem> {
+    let seed = trial_spawner_low_resolution_seed(cx.seed, x, y, z)
+    let sequence = loot.table_random_sequence(table)
+    let random: loot.Random = if seed != 0 {
+        loot.Random.new(seed)
+    } else {
+        match sequence {
+            .Some(key) => loot.Random.for_sequence(cx.seed, key),
+            .None => loot.Random.from_legacy(level.rng),
+        }
+    }
+    let ctx = loot.Context { random }
+    let stacks = loot.get_table_items(cx.items, table, mut ctx)
+    if seed == 0 {
+        match sequence {
+            .Some(_) => {},
+            .None => level.rng = ctx.random.legacy,
+        }
+    }
+    let drops: Vec<nbt.Compound> = []
+    for st in stacks {
+        drops.push(trial_spawner_stack_compound(cx.items, st))
+    }
+    trial_spawner_dispensing_items(cx.items, drops)
+}
+
+/// TrialSpawner.ejectReward: the loot table with LootParams.Builder(level).create(EMPTY), then
+/// DropItemDispenseBehavior.spawnItem(level, item, 2, Direction.UP, center above the block) for
+/// each drop (one nextDouble for the power and three triangle draws), then level event 3014.
+priv fn trial_spawner_eject_reward(
+    mut cx: Context,
+    mut level: world.Level,
+    x: i32,
+    y: i32,
+    z: i32,
+    table: str,
+) needs { Host } {
+    let sequence = loot.table_random_sequence(table)
+    let random: loot.Random = match sequence {
+        .Some(key) => loot.Random.for_sequence(cx.seed, key),
+        .None => loot.Random.from_legacy(level.rng),
+    }
+    let ctx = loot.Context { random }
+    let stacks = loot.get_table_items(cx.items, table, mut ctx)
+    if sequence.is_none() { level.rng = ctx.random.legacy }
+    if stacks.is_empty() { return }
+    let spawn_x = x.to_f64() + 0.5
+    let spawn_y = y.to_f64() + 1.2 - 0.125
+    let spawn_z = z.to_f64() + 0.5
+    for st in stacks {
+        let item = trial_spawner_stack_compound(cx.items, st)
+        let _power = level.rng.next_double() * 0.1 + 0.2
+        let vx = level.rng.triangle(0.0, 0.0172275 * 2.0)
+        let vy = level.rng.triangle(0.2, 0.0172275 * 2.0)
+        let vz = level.rng.triangle(0.0, 0.0172275 * 2.0)
+        EntityHost.spawn_item_with_velocity(mut level, spawn_x, spawn_y, spawn_z, item, vx, vy, vz)
+    }
+    level.emit(.Level { event: 3014, x, y, z, data: 0, global: false, except: 0 })
+}
+
+/// BlockState.getCollisionShape(level, pos).isEmpty(), negated, for the block under the ominous
+/// item spawn position (TrialSpawnerState.calculatePositionAbove). The collision shape is the
+/// state's stored collision shape.
+priv fn trial_spawner_block_has_collision(cx: Context, level: world.Level, x: i32, y: i32, z: i32) -> bool {
+    cx.data.shape_id(get(level, x, y, z), .Collision) != 0
+}
+
+priv fn apply_trial_spawner_effect(
+    mut cx: Context,
+    mut level: world.Level,
+    x: i32,
+    y: i32,
+    z: i32,
+    base: nbt.Compound,
+    config: TrialSpawnerFullConfig,
+    data: TrialSpawnerStateData,
+    effect: TrialSpawnerEffect,
+) needs { Host } {
+    match effect {
+        .MarkUpdated => {
+            let saved = TrialSpawnerSavedData { state: data.clone(), config: config.clone() }
+            let stored = trial_spawner_store(base, saved)
+            cx.block_entity_set_changed(mut level, x, y, z, stored)
+            send_block_updated(mut level, x, y, z)
+        },
+        .SetState { state: next } => {
+            let saved = TrialSpawnerSavedData { state: data.clone(), config: config.clone() }
+            let stored = trial_spawner_store(base, saved)
+            cx.block_entity_set_changed(mut level, x, y, z, stored)
+            let current = get(level, x, y, z)
+            let changed = with_prop(current, "trial_spawner_state", next.name())
+            let _ = cx.set(mut level, x, y, z, changed, UPDATE_ALL)
+        },
+        .SetOminous { ominous } => {
+            let current = get(level, x, y, z)
+            let changed = with_prop(current, "ominous", if ominous { "true" } else { "false" })
+            let _ = cx.set(mut level, x, y, z, changed, UPDATE_ALL)
+        },
+        .LevelEvent { event, x: ex, y: ey, z: ez, data: ev_data } => {
+            level.emit(.Level { event, x: ex, y: ey, z: ez, data: ev_data, global: false, except: 0 })
+        },
+        .Sound { sound, x: sx, y: sy, z: sz, volume, pitch, .. } => {
+            cx.play_block_sound(mut level, core.floor(sx), core.floor(sy), core.floor(sz), sound, volume, pitch, -1)
+        },
+        .TransformBadOmen { player, .. } => {
+            EntityHost.trial_spawner_transform_bad_omen(mut level, player)
+        },
+        .DiscardMob { uuid, drop_equipment, .. } => {
+            EntityHost.trial_spawner_discard_mob(mut level, uuid, drop_equipment)
+        },
+        .EjectLoot { loot_table, x: lx, y: ly, z: lz } => {
+            trial_spawner_eject_reward(mut cx, mut level, lx, ly, lz, loot_table)
+        },
+    }
+}
+
+/// The fields of TrialSpawnerStateData that vanilla keeps only in memory.
+@derive(Eq, Show)
+priv struct TrialSpawnerMemory {
+    display_entity: bool = false
+    dispensing: Option<Vec<TrialSpawnerWeightedItem>> = .None
+}
+
+/// TrialSpawnerBlockEntity's server ticker: loads the block entity data, runs
+/// TrialSpawner.tickServer and applies the effects in vanilla order, then saves the data back.
+pub fn Context.trial_spawner_tick(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    let .Some(saved) = trial_spawner_block_load(mut level, x, y, z) else { return }
+    let .Some(be) = level.block_entity(x, y, z) else { return }
+    let base = be.data.clone()
+    let full_config = saved.config.clone()
+    let config = TrialSpawnerTickConfig {
+        normal: full_config.normal.value() ?? TrialSpawnerConfig.default(),
+        ominous: full_config.ominous.value() ?? TrialSpawnerConfig.default(),
+        target_cooldown_length: full_config.target_cooldown_length,
+        required_player_range: full_config.required_player_range,
+    }
+    let d = saved.state
+    let key = pos_key(x, y, z)
+    if cx.entity_memory.trial_spawners.lookup(key) is .Some(m) {
+        d.display_entity = m.display_entity
+        d.dispensing = m.dispensing.clone()
+    }
+    let current = trial_spawner_state_of(prop(state, "trial_spawner_state")) ?? .Inactive
+    let is_ominous = is_on(state, "ominous")
+    let input = TrialSpawnerTickInput {
+        spawner_x: x,
+        spawner_y: y,
+        spawner_z: z,
+        game_time: level.game_time,
+        can_spawn_in_level: EntityHost.trial_spawner_can_spawn(level),
+    }
+    let _ = trial_spawner_tick_server(
+        mut d,
+        current,
+        config,
+        is_ominous,
+        input,
+        mut level,
+        mut cx,
+        { mut c, mut l, data, e => apply_trial_spawner_effect(mut c, mut l, x, y, z, base, full_config, data, e) },
+        { l, px, py, pz, range, los => EntityHost.trial_spawner_players(l, px, py, pz, range, los) },
+        { l, u => EntityHost.trial_spawner_player(l, u) },
+        { l, u => EntityHost.trial_spawner_mob(l, u) },
+        { mut l, px, py, pz, sd, sr, om => EntityHost.trial_spawner_spawn_mob(mut l, px, py, pz, sd, sr, om) },
+        { mut l, data => EntityHost.trial_spawner_display_entity(mut l, data) },
+        { c, mut l, table, tx, ty, tz => trial_spawner_roll_dispensing(c, mut l, table, tx, ty, tz) },
+        { mut l, px, py, pz, item => EntityHost.trial_spawner_spawn_ominous_item(mut l, px, py, pz, item) },
+        { l, ax, ay, az, bx, by, bz => EntityHost.trial_spawner_clip(l, ax, ay, az, bx, by, bz) },
+        { c, l, bx, by, bz => trial_spawner_block_has_collision(c, l, bx, by, bz) },
+    )
+    cx.entity_memory.trial_spawners.insert(key, TrialSpawnerMemory { display_entity: d.display_entity, dispensing: d.dispensing.clone() })
+    let final_saved = TrialSpawnerSavedData { state: d, config: full_config.clone() }
+    trial_spawner_block_store(mut level, x, y, z, final_saved)
+}

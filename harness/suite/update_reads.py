@@ -12,7 +12,8 @@ def check_update_lane(rows, lane, result, trace):
     if variant == "random_tick" and len(rows) != 1:
         raise ValueError("A random_tick batch requires one target")
     if (variant not in TIMED_BLOCK_VARIANTS or result.get("scenario") != variant
-            or result.get("server") != lane or result.get("error") or set(result["bots"]) != {"Probe"}):
+            or result.get("server") != lane or result.get("error") or result.get("errors")
+            or set(result["bots"]) != {"Probe"}):
         raise ValueError(f"Invalid block lane: {lane}")
     bot = result["bots"]["Probe"]
     if bot["errors"] != [] or bot["disconnect_reason"] is not None:

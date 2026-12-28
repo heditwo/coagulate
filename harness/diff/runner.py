@@ -55,6 +55,7 @@ import time
 from harness.joinkit import decoders
 from harness.joinkit.bot import Bot, BotError
 from harness.diff import plan
+from harness.diff.rcon import Rcon
 
 DEFAULT_SETTLE = 0.3
 # After a join, the server keeps sending chunks; wait for them, so that the next step's window and
@@ -66,81 +67,6 @@ BARRIER_PING = plan.BARRIER_PING
 # on the lab machine; run 20261227T150453Z default-join: no Pong within 15 s in all four vanilla lanes), and
 # the Pong comes after them on the same connection.
 BARRIER_TIMEOUT = 120.0
-RCON_CONNECT_WAIT = 60.0
-SAVE_REPLY_TIMEOUT = 120.0
-
-
-class Rcon:
-    def __init__(self, host: str, port: int, password: str):
-        import socket
-        import struct
-        self.struct = struct
-        # The server's health check can pass before its RCON listener is up (run 20261227 self run,
-        # default-join: connection refused right after the default world loaded), so a refused connection
-        # is tried again for a while.
-        deadline = time.monotonic() + RCON_CONNECT_WAIT
-        while True:
-            try:
-                self.sock = socket.create_connection((host, port), timeout=15)
-                break
-            except ConnectionRefusedError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(1)
-        self.next_id = 1
-        self.broken = ""
-        self._send(3, password)
-        if self._receive()[0] == -1:
-            raise PermissionError("RCON authentication failed")
-
-    def _send(self, kind: int, text: str) -> int:
-        request_id = self.next_id
-        self.next_id += 1
-        body = self.struct.pack("<ii", request_id, kind) + text.encode() + b"\x00\x00"
-        self.sock.sendall(self.struct.pack("<i", len(body)) + body)
-        return request_id
-
-    def _read(self, count: int) -> bytes:
-        data = b""
-        while len(data) < count:
-            chunk = self.sock.recv(count - len(data))
-            if not chunk:
-                raise ConnectionError("RCON connection closed")
-            data += chunk
-        return data
-
-    def _receive(self) -> tuple[int, str]:
-        (length,) = self.struct.unpack("<i", self._read(4))
-        body = self._read(length)
-        request_id, _ = self.struct.unpack("<ii", body[:8])
-        return request_id, body[8:-2].decode("utf-8", "replace")
-
-    def command(self, text: str) -> str:
-        """Runs a command and returns the reply. A timeout or a reply to another request breaks the
-        connection for good, so that a late reply can never become the answer to a later command."""
-        if self.broken:
-            raise ConnectionError(f"RCON connection unusable: {self.broken}")
-        try:
-            # A send that times out may have written part of a frame, so the stream is unusable too.
-            request_id = self._send(2, text)
-            if text == "save-all flush":
-                # Vanilla can spend more than 15 seconds flushing a view-distance 10 world.
-                timeout = self.sock.gettimeout()
-                self.sock.settimeout(SAVE_REPLY_TIMEOUT)
-                try:
-                    reply_id, body = self._receive()
-                finally:
-                    self.sock.settimeout(timeout)
-            else:
-                reply_id, body = self._receive()
-        except (OSError, ConnectionError) as error:
-            self.broken = f"{type(error).__name__}: {error}"
-            raise
-        if reply_id != request_id:
-            self.broken = f"reply {reply_id} to request {request_id}"
-            raise ConnectionError(f"RCON reply {reply_id} does not answer request {request_id}")
-        return body
-
 
 _REGISTRIES: dict | None = None
 
@@ -255,12 +181,13 @@ class Runner:
                 try:
                     record["end_game_time"] = self.barrier(index)
                 except Exception as failure:  # a step without a known end makes the lane unusable
-                    record["error"] = f"barrier: {type(failure).__name__}: {failure}"
-                    error = record["error"]
+                    barrier_error = f"barrier: {type(failure).__name__}: {failure}"
+                    error = f"{record['error']}; {barrier_error}" if "error" in record else barrier_error
+                    record["error"] = error
                 record["timing_ns"].update(self.barrier_timing)
             record["end"] = time.time()
             self.records.append(record)
-            if "error" in record and (kind in ("join",) or error):
+            if "error" in record and (kind == "join" or error or self.rcon.broken):
                 error = record["error"]
                 break
         bots = {}
@@ -279,15 +206,19 @@ class Runner:
         time reply, which tells in which tick the step ended. Any failure raises: the step boundary is then
         unknown."""
         start = time.monotonic_ns()
-        reply = self.rcon.command("time query gametime")
-        self.barrier_timing = {"gametime": time.monotonic_ns() - start, "sync": {}}
+        try:
+            reply = self.rcon.command("time query gametime")
+        finally:
+            self.barrier_timing = {"gametime": time.monotonic_ns() - start, "sync": {}}
         if plan.game_time(reply) is None:
             raise ConnectionError(f"the game time query answered {reply!r}")
         for name, bot in sorted(self.bots.items()):
             if bot.alive():
                 start = time.monotonic_ns()
-                tellraw_ns = bot.sync(BARRIER_PING + step, BARRIER_TIMEOUT)
-                self.barrier_timing["sync"][name] = time.monotonic_ns() - start
+                try:
+                    tellraw_ns = bot.sync(BARRIER_PING + step, BARRIER_TIMEOUT)
+                finally:
+                    self.barrier_timing["sync"][name] = time.monotonic_ns() - start
                 if tellraw_ns is not None:
                     self.barrier_timing.setdefault("tellraw", {})[name] = tellraw_ns
         return reply

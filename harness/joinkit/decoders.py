@@ -128,6 +128,7 @@ class World:
         self.game_events: list = []
         self.center = None
         self.chunk_blocks = 0
+        self.light_masks = None
         # Block states per section, keyed by (chunk x, section index, chunk z); kept only when asked,
         # because a join holds about 2800 sections.
         self.keep_blocks = False
@@ -474,7 +475,7 @@ def level_chunk_with_light(r: Reader, w: World) -> tuple:
         r.short()
         r.varint()
         r.nbt(allow_end=True)  # OPTIONAL_COMPOUND_TAG: TAG_End means no data
-    light_data(r, sections)
+    w.light_masks = light_data(r, sections)
     for name, values in heightmaps.items():
         bits = (w.dimension_height() + 1).bit_length()
         expected = -(-256 // (64 // bits))
@@ -537,7 +538,7 @@ def paletted_container(r: Reader, entries: int, global_size: int, block_states: 
     return indices
 
 
-def light_data(r: Reader, sections: int) -> None:
+def light_data(r: Reader, sections: int) -> tuple:
     raw_masks = [r.bytes_prefixed(64) for _ in range(4)]
     # BitSet.toByteArray never ends with a zero byte; another form decodes, but differs from vanilla bytes.
     if any(raw and raw[-1] == 0 for raw in raw_masks):
@@ -555,11 +556,12 @@ def light_data(r: Reader, sections: int) -> None:
             raise DecodeError(f"{what} light: {len(arrays)} arrays for {bin(mask).count('1')} mask bits")
         if any(len(a) != 2048 for a in arrays):
             raise DecodeError(f"{what} light array is not 2048 bytes")
+    return sky, block, empty_sky, empty_block
 
 
 def light_update(r: Reader, w: World) -> tuple:
     x, z = r.varint(), r.varint()
-    light_data(r, w.section_count())
+    w.light_masks = light_data(r, w.section_count())
     return x, z
 
 
@@ -692,16 +694,24 @@ def forget_level_chunk(r: Reader, w: World):
 
 
 def item_stack(r: Reader):
-    """Optional item stack: None, or (item id, count). Stacks with data components are not decoded."""
+    """Optional stack with the component patch when present."""
     count = r.varint()
     if count <= 0:
         return None
     item = r.varint()
     added, removed = r.count(256), r.count(256)
+    if added == 1 and not removed:
+        kind = r.varint()
+        names = extra._component_types()
+        if 0 <= kind < len(names) and names[kind] == "minecraft:base_color":
+            color = r.varint()
+            if not 0 <= color < 16:
+                raise DecodeError("invalid base color")
+            return item, count, ("minecraft:base_color", color)
     if added:
         raise Unsupported("item stack with data components (not supported by the harness)")
-    for _ in range(removed):
-        r.varint()
+    if removed:
+        return item, count, ("removed", tuple(r.varint() for _ in range(removed)))
     return (item, count)
 
 

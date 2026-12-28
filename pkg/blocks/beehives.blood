@@ -1,0 +1,260 @@
+/// Beehives and bee nests: vanilla BeehiveBlockEntity (server side). The bee entity part of a
+/// release (EntityType.loadEntityRecursive, the Bee fields, addFreshEntity) goes through
+/// EntityHost; the hive keeps the occupants as saved NBT.
+namespace blocks
+
+pub const HIVE_MAX_OCCUPANTS: u64 = 3
+priv const MIN_OCCUPATION_TICKS_NECTAR: i32 = 2400
+priv const MIN_OCCUPATION_TICKS_NECTARLESS: i32 = 600
+
+/// BeehiveBlockEntity.IGNORED_BEE_TAGS: the entity fields a hive does not keep.
+priv const IGNORED_BEE_TAGS: [str; 25] = [
+    "Air", "drop_chances", "equipment", "Brain", "CanPickUpLoot", "DeathTime", "fall_distance", "FallFlying", "Fire",
+    "HurtTime", "LeftHanded", "Motion", "NoGravity", "OnGround", "PortalCooldown", "Pos", "Rotation", "sleeping_pos",
+    "CannotEnterHiveTicks", "TicksSincePollination", "CropsGrownSincePollination", "hive_pos", "Passengers", "leash", "UUID",
+]
+
+/// BeehiveBlockEntity.BeeReleaseStatus.
+@derive(Copy, Eq, Show)
+pub enum BeeRelease {
+    HoneyDelivered
+    BeeReleased
+    Emergency
+}
+
+/// One stored occupant (BeehiveBlockEntity.Occupant): the entity data with its "id".
+pub struct HiveOccupant {
+    pub entity_data: nbt.Compound
+    pub ticks_in_hive: i32
+    pub min_ticks_in_hive: i32
+}
+
+/// Occupant.LIST_CODEC as TagValueInput.read takes it: an entry without the three fields, with a
+/// bad entity_data or an unknown entity type is left out, and the valid entries stay (the codec's
+/// partial result).
+pub fn hive_occupants(data: nbt.Compound) -> Vec<HiveOccupant> {
+    let out: Vec<HiveOccupant> = []
+    let .Some(list) = data.get_list("bees") else { return out }
+    for t in list {
+        if hive_occupant_from(t) is .Some(o) { out.push(o) }
+    }
+    out
+}
+
+/// ResourceLocation.parse of an entity type id: no namespace, or an empty one, means minecraft.
+priv fn entity_type_id(raw: str) -> str {
+    if raw.starts_with(":") { return "minecraft${raw}" }
+    component.full_id(raw)
+}
+
+priv fn hive_occupant_from(t: nbt.Tag) -> Option<HiveOccupant> {
+    let c = t.as_compound()?
+    let found = c.get_compound("entity_data")?
+    let entity = found.to_owned()
+    let raw = entity.get_str("id")?
+    // TypedEntityData.codec(EntityType.CODEC): the id must name a registered entity type.
+    let id: str = entity_type_id(raw.to_owned())
+    if vanilla.Registry.ENTITY_TYPE.entry_id(id).is_none() { return .None }
+    entity.put_string("id", id)
+    let tv = component.java_int_value(c.get("ticks_in_hive")?.to_owned())?
+    let mv = component.java_int_value(c.get("min_ticks_in_hive")?.to_owned())?
+    .Some(HiveOccupant { entity_data: entity, ticks_in_hive: tv, min_ticks_in_hive: mv })
+}
+
+/// BeehiveBlockEntity.saveAdditional for the bees: the list is always written.
+pub fn put_hive_occupants(mut data: nbt.Compound, bees: [HiveOccupant]) {
+    let list: Vec<nbt.Tag> = []
+    for b in bees {
+        let c = nbt.Compound.new()
+        c.put("entity_data", nbt.Tag.compound(b.entity_data.clone()))
+        c.put_int("ticks_in_hive", b.ticks_in_hive)
+        c.put_int("min_ticks_in_hive", b.min_ticks_in_hive)
+        list.push(nbt.Tag.compound(move c))
+    }
+    if list.is_empty() { data.put("bees", nbt.Tag.empty_list(.End)) } else { data.put("bees", nbt.Tag.list(move list)) }
+}
+
+/// flower_pos (BlockPos.CODEC, Codec.INT_STREAM of three): an int array, a long array or a list of
+/// numbers; a longer stream gives its first three as the partial result.
+pub fn hive_flower(data: nbt.Compound) -> Option<(i32, i32, i32)> {
+    let .Some(t) = data.get("flower_pos") else { return .None }
+    let nums: Vec<i32> = match t.to_owned() {
+        .IntArray { value } => value,
+        .LongArray { value } => [component.java_int_value(nbt.Tag.Long { value: v }) ?? 0 for v in value],
+        .ByteArray { value } => [v.to_i8().to_i32() for v in value],
+        _ => match t.as_list() {
+            .Some(list) => {
+                let out: Vec<i32> = []
+                for e in list {
+                    let .Some(n) = component.java_int_value(e) else { return .None }
+                    out.push(n)
+                }
+                out
+            },
+            .None => return .None,
+        },
+    }
+    if nums.len() < 3 { return .None }
+    .Some((nums[0], nums[1], nums[2]))
+}
+
+priv fn put_hive_flower(mut data: nbt.Compound, flower: Option<(i32, i32, i32)>) {
+    match flower {
+        .Some(p) => data.put("flower_pos", nbt.Tag.IntArray { value: [p.0, p.1, p.2] }),
+        .None => { let _ = data.remove("flower_pos") },
+    }
+}
+
+/// Occupant.of: the saved entity without the ignored fields, 2400 ticks with nectar, else 600.
+pub fn hive_occupant_of(entity_data: nbt.Compound) -> HiveOccupant {
+    let c = entity_data.clone()
+    for k in IGNORED_BEE_TAGS { let _ = c.remove(k) }
+    let nectar: bool = (c.get_i64("HasNectar") ?? 0) != 0
+    HiveOccupant { entity_data: c, ticks_in_hive: 0, min_ticks_in_hive: if nectar { MIN_OCCUPATION_TICKS_NECTAR } else { MIN_OCCUPATION_TICKS_NECTARLESS } }
+}
+
+/// BeehiveBlockEntity.isFireNearby: a FireBlock in the 3x3x3 box.
+pub fn Context.hive_fire_nearby(cx: Context, level: world.Level, x: i32, y: i32, z: i32) -> bool {
+    for dx_ in -1i32..2 {
+        for dy_ in -1i32..2 {
+            for dz_ in -1i32..2 {
+                if cx.kind(get(level, x + dx_, y + dy_, z + dz_)) is .Fire { return true }
+            }
+        }
+    }
+    false
+}
+
+/// BeehiveBlockEntity.isFull.
+pub fn hive_is_full(level: world.Level, x: i32, y: i32, z: i32) -> bool {
+    match peek_block_entity(level, x, y, z) {
+        .Some(d) => hive_occupants(d).len() >= HIVE_MAX_OCCUPANTS,
+        .None => false,
+    }
+}
+
+/// BeehiveBlockEntity.releaseOccupant. Answers whether the occupant left the hive.
+priv fn Context.hive_release_occupant(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, state: u32, b: HiveOccupant, status: BeeRelease, flower: Option<(i32, i32, i32)>) -> i32 needs { Host } {
+    if WorldHost.environment_flag(level, "minecraft:gameplay/bees_stay_in_hive", x, y, z) && status != .Emergency { return -1 }
+    let face: u64 = facing(state)
+    let fx: i32 = x + dx(face)
+    let fz: i32 = z + dz(face)
+    let blocked: bool = cx.data.shape_id(get(level, fx, y, fz), .Collision) != 0
+    if blocked && status != .Emergency { return -1 }
+    let made = EntityHost.hive_create_occupant(mut level, b.entity_data, b.ticks_in_hive, x, y, z, flower, status == .HoneyDelivered)
+    if made.entity < 0 { return -1 }
+    let snap: Option<(f64, f64, f64)> = .None
+    if made.bee {
+        if status == .HoneyDelivered && cx.tags.has("minecraft:beehives", state) && prop(state, "honey_level") != "" {
+            let honey: i32 = int_prop(state, "honey_level")
+            if honey < 5 {
+                let up: i32 = if level.rng.next_int_bound(100) == 0 { 2 } else { 1 }
+                if honey + up > 5 { up -= 1 }
+                let _ = cx.set(mut level, x, y, z, with_prop(state, "honey_level", "${honey + up}"), UPDATE_ALL)
+            }
+        }
+        let delta: f64 = if blocked { 0.0 } else { 0.55 + (made.width / 2.0).to_f64() }
+        snap = .Some((x.to_f64() + 0.5 + delta * dx(face).to_f64(), y.to_f64() + 0.5 - (made.height / 2.0).to_f64(), z.to_f64() + 0.5 + delta * dz(face).to_f64()))
+    }
+    cx.play_block_sound(mut level, x, y, z, "minecraft:block.beehive.exit", 1.0, 1.0, -1)
+    EntityHost.game_event(mut level, "minecraft:block_change", x, y, z, made.entity)
+    if EntityHost.hive_add_entity(mut level, made.entity, snap) { made.entity } else { -1 }
+}
+
+/// BeehiveBlockEntity.serverTick.
+pub fn Context.beehive_tick(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    let .Some(data) = peek_block_entity(level, x, y, z) else { return }
+    let bees = hive_occupants(data)
+    let flower = hive_flower(data)
+    let kept: Vec<HiveOccupant> = []
+    let changed: bool = false
+    for b in bees {
+        let ready: bool = b.ticks_in_hive > b.min_ticks_in_hive
+        let ticked = HiveOccupant { entity_data: b.entity_data.clone(), ticks_in_hive: b.ticks_in_hive.wrapping_add(1), min_ticks_in_hive: b.min_ticks_in_hive }
+        if ready {
+            let nectar: bool = (b.entity_data.get_i64("HasNectar") ?? 0) != 0
+            let status: BeeRelease = if nectar { .HoneyDelivered } else { .BeeReleased }
+            if cx.hive_release_occupant(mut level, x, y, z, get(level, x, y, z), ticked, status, flower) >= 0 {
+                changed = true
+                continue
+            }
+        }
+        kept.push(ticked)
+    }
+    let d = data.clone()
+    put_hive_occupants(mut d, kept)
+    if changed { cx.block_entity_set_changed(mut level, x, y, z, d) } else { store_quietly(mut level, x, y, z, d) }
+    if !kept.is_empty() && level.rng.next_double() < 0.005 {
+        let reg = vanilla.Registry.by_name("sound_event") ?? vanilla.Registry.BLOCK
+        let id: u32 = reg.entry_id("minecraft:block.beehive.work") ?? 0
+        let seed: i64 = (level.sound_seeds.next(32).to_i64() << 32) + level.sound_seeds.next(32).to_i64()
+        level.emit(.Sound { sound: id, category: 4, x: x.to_f64() + 0.5, y: y.to_f64(), z: z.to_f64() + 0.5, volume: 1.0, pitch: 1.0, seed, except: 0 })
+    }
+}
+
+/// BeehiveBlockEntity.releaseAllOccupants then emptyAllLivingFromHive: the released bees near
+/// `player` (-1 for none) get angry, or stay out while the hive is smoked.
+pub fn Context.beehive_empty_all(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, player: i32, status: BeeRelease) -> Vec<i32> needs { Host } {
+    let .Some(data) = peek_block_entity(level, x, y, z) else { return [] }
+    let flower = hive_flower(data)
+    let kept: Vec<HiveOccupant> = []
+    let released: Vec<i32> = []
+    for b in hive_occupants(data) {
+        let id: i32 = cx.hive_release_occupant(mut level, x, y, z, state, b, status, flower)
+        if id >= 0 { released.push(id) } else { kept.push(b.clone()) }
+    }
+    let .Some(now) = block_entity_data(mut level, x, y, z) else { return released }
+    let d = now.clone()
+    put_hive_occupants(mut d, kept)
+    if released.is_empty() { save_block_entity(mut level, x, y, z, d) } else { cx.block_entity_set_changed(mut level, x, y, z, d) }
+    if player >= 0 {
+        let sedated: bool = cx.is_smokey_pos(level, x, y, z)
+        for id in released { EntityHost.hive_anger(mut level, id, player, sedated) }
+    }
+    released
+}
+
+/// BeehiveBlockEntity.setChanged: a fire next to the hive releases everyone first.
+pub fn Context.beehive_set_changed(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, data: nbt.Compound) needs { Host } {
+    if cx.hive_fire_nearby(level, x, y, z) {
+        let _ = cx.beehive_empty_all(mut level, get(level, x, y, z), x, y, z, -1, .Emergency)
+    }
+    let .Some(now) = block_entity_data(mut level, x, y, z) else { return }
+    let kept = data.clone()
+    if now.get("bees") is .Some(b) { kept.put("bees", b.to_owned()) }
+    cx.block_entity_set_changed(mut level, x, y, z, kept)
+}
+
+/// BeehiveBlockEntity.addOccupant for a bee that enters: `saved` is Entity.save of the bee,
+/// `bee_flower` its saved flower. The caller removes the bee (discard) when this answers true.
+pub fn Context.beehive_add_occupant(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, saved: nbt.Compound, bee_flower: Option<(i32, i32, i32)>, bee: i32) -> bool needs { Host } {
+    let .Some(data) = block_entity_data(mut level, x, y, z) else { return false }
+    let bees = hive_occupants(data)
+    if bees.len() >= HIVE_MAX_OCCUPANTS { return false }
+    bees.push(hive_occupant_of(saved))
+    let d = data.clone()
+    put_hive_occupants(mut d, bees)
+    if bee_flower is .Some(f) {
+        if hive_flower(d).is_none() || level.rng.next_bool() { put_hive_flower(mut d, .Some(f)) }
+    }
+    save_block_entity(mut level, x, y, z, d)
+    let reg = vanilla.Registry.by_name("sound_event") ?? vanilla.Registry.BLOCK
+    let id: u32 = reg.entry_id("minecraft:block.beehive.enter") ?? 0
+    let seed: i64 = (level.sound_seeds.next(32).to_i64() << 32) + level.sound_seeds.next(32).to_i64()
+    level.emit(.Sound { sound: id, category: 4, x: x.to_f64(), y: y.to_f64(), z: z.to_f64(), volume: 1.0, pitch: 1.0, seed, except: 0 })
+    EntityHost.game_event(mut level, "minecraft:block_change", x, y, z, bee)
+    cx.block_entity_set_changed(mut level, x, y, z, d)
+    true
+}
+
+/// The emergency releases that BeehiveBlock.updateShape asked for (see hive_fire_releases).
+pub fn Context.run_hive_fire_releases(mut cx: Context, mut level: world.Level) needs { Host } {
+    if cx.entity_memory.hive_fire_releases.is_empty() { return }
+    let due = std.mem.take(mut cx.entity_memory.hive_fire_releases)
+    for p in due {
+        let state: u32 = get(level, p.0, p.1, p.2)
+        if cx.kind(state) is .Beehive && has_block_entity(level, p.0, p.1, p.2) {
+            let _ = cx.beehive_empty_all(mut level, state, p.0, p.1, p.2, -1, .Emergency)
+        }
+    }
+}

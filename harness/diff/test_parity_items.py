@@ -96,6 +96,14 @@ class ItemTest(unittest.TestCase):
         steps, observe = self.lane()
         self.assertEqual(len(observe()), 4)
         pigs = [s for s in steps if str(s["input"]).startswith("data get entity @e")]
+        summon, = [s["input"] for s in steps if str(s["input"]).startswith("summon ")]
+        self.assertEqual(summon, 'summon minecraft:pig 8 65 8 {Tags:["item_target"],NoAI:1b,UUID:[I;1,2,3,4]}')
+        for pig in pigs:
+            pig["output"] = pig["output"].replace("1,2,3,4", "9,2,3,4")
+        with self.assertRaisesRegex(ValueError, "identity"):
+            observe()
+        for pig in pigs:
+            pig["output"] = pig["output"].replace("9,2,3,4", "1,2,3,4")
         pigs[-1]["output"] = pigs[-1]["output"].replace("1,2,3,4", "1,2,3,5")
         with self.assertRaisesRegex(ValueError, "identity"):
             observe()
@@ -108,24 +116,25 @@ class ItemTest(unittest.TestCase):
         self.row.update(id="item/stone/entity", variant="entity")
         self.row["details"].update(action={"interact": ["Probe", "minecraft:pig"]}, target="minecraft:pig")
         steps, observe = self.lane()
-        for step in steps:
-            if str(step["input"]).startswith("data get entity @e"):
-                step["output"] = step["output"].replace("1,2,3,4", "-2147483648,-1,1,2147483647")
         initial = observe()[self.row["id"], "live", 0]
+        initial["pig"] = initial["pig"].replace("1,2,3,4", "-2147483648,-1,1,2147483647")
         with patch.object(items, "verify_client_blocks"), \
                 patch.object(items.inventory, "missing_actions", return_value=[]) as check:
             items.verify_packets(Path("."), {"steps": steps, "server": "java-ref"}, initial)
             self.assertEqual(check.call_args.kwargs["target_uuid"], bytes.fromhex("80000000ffffffff000000017fffffff"))
 
-    def test_packet_failure_preserves_both_save_checks(self):
+    def test_packet_failure_preserves_all_save_checks(self):
+        self.row["variant"] = "entity"
         reads = {(self.row["id"], "live", 0): {}}
         errors = []
         with (patch.object(items, "verify_packets", side_effect=ValueError("incomplete trace")),
               patch("harness.diff.parity_item_save.verify_inventory", side_effect=ValueError("wrong count")),
+              patch("harness.diff.parity_item_save.verify_target", side_effect=ValueError("missing pig")),
               patch.object(parity_lab, "verify_save", side_effect=OSError("missing chunk"))):
             parity_lab.verify_item_lane(Path("."), [self.row], {}, "java-ref", errors, reads)
         self.assertEqual([e["error"] for e in errors], ["item packets: incomplete trace",
-                                                       "saved inventory: wrong count", "saved blocks: missing chunk"])
+                                                       "saved inventory: wrong count", "saved blocks: missing chunk",
+                                                       "saved target: missing pig"])
 
     def test_inventory_and_target_windows(self):
         with patch.object(items.results, "block_states", return_value={"minecraft:air", "minecraft:stone"}):

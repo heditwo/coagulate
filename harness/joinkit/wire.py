@@ -61,9 +61,10 @@ def offline_uuid(name: str) -> uuid.UUID:
 
 
 class Reader:
-    def __init__(self, data: bytes, offset: int = 0):
+    def __init__(self, data: bytes, offset: int = 0, *, unique_nbt_keys: bool = False):
         self.data = data
         self.pos = offset
+        self.unique_nbt_keys = unique_nbt_keys
 
     def remaining(self) -> int:
         return len(self.data) - self.pos
@@ -184,6 +185,13 @@ class Reader:
         return _nbt_payload(self, kind, 0)
 
 
+def _compound_key(r: Reader, fields: dict) -> str:
+    name = _nbt_string(r)
+    if r.unique_nbt_keys and name in fields:
+        raise DecodeError(f"duplicate NBT key {name!r}")
+    return name
+
+
 def _nbt_payload(r: Reader, kind: int, depth: int):
     if depth > 512:
         raise DecodeError("NBT is nested too deep")
@@ -217,7 +225,7 @@ def _nbt_payload(r: Reader, kind: int, depth: int):
             item = r.ubyte()
             if item == 0:
                 return out
-            name = _nbt_string(r)
+            name = _compound_key(r, out)
             out[name] = _nbt_payload(r, item, depth + 1)
     if kind == 11:
         return [struct.unpack(">i", r.take(4))[0] for _ in range(_nbt_len(r))]
@@ -258,7 +266,7 @@ def typed_nbt_payload(r: Reader, kind: int, depth: int = 0) -> Tag:
             item = r.ubyte()
             if item == 0:
                 return Tag("compound", out)
-            name = _nbt_string(r)
+            name = _compound_key(r, out)
             out[name] = typed_nbt_payload(r, item, depth + 1)
     if kind == 7:
         return Tag("byte_array", [b - 256 if b > 127 else b for b in r.take(_nbt_len(r))])

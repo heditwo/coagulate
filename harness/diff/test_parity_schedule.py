@@ -1,6 +1,7 @@
 """Check parity batch boundaries and queue rotation with synthetic probes."""
 
 import unittest
+from itertools import combinations
 
 from harness.diff.parity_schedule import queues, schedule
 
@@ -33,13 +34,37 @@ class ParityScheduleTest(unittest.TestCase):
             for left, right in zip(batch, batch[1:]):
                 self.assertGreaterEqual(right["pos"][2] - left["pos"][2], 32)
 
+    def test_nearby_targets_share_a_teleport_across_region_boundaries(self):
+        pads = [(248, 8), (248, 200), (280, 8), (264, 8), (280, 24)]
+        for variant in ("gravity", "water", "update"):
+            rows = [{"id": str(i), "group": "blocks", "variant": variant, "pos": [x, 65, z]}
+                    for i, (x, z) in enumerate(pads)]
+            batches = queues(rows, 42)["blocks/" + variant]
+            self.assertCountEqual([r["id"] for batch in batches for r in batch], [r["id"] for r in rows])
+            first = next(batch for batch in batches if batch[0]["id"] == "0")
+            self.assertEqual([p["id"] for p in first[:2]], ["0", "2"])
+            for batch in batches:
+                for a, b in combinations(batch, 2):
+                    self.assertGreaterEqual(max(abs(x - y) for x, y in zip(a["pos"], b["pos"])), 32)
+            with self.assertRaisesRegex(ValueError, "duplicate timed pad"):
+                queues(rows + [rows[0] | {"id": "duplicate"}])
+
     def test_isolated_probes(self):
         for group, variant in (("items", "air"), ("items", "block"), ("items", "entity"),
-                               ("blocks", "random_tick"), ("gametests", "none")):
+                               ("blocks", "random_tick"), ("gametests", "none"), ("portals", "transfer")):
             with self.subTest(group=group, variant=variant):
                 rows = [{"id": name, "variant": variant} for name in ("first", "second")]
                 self.assertEqual(queues([row | {"group": group} for row in rows]),
                                  {f"{group}/{variant}": [[rows[0]], [rows[1]]]})
+
+    def test_unsupported_fire_and_wire_do_not_invalidate_other_placements(self):
+        items = ("stone", "fire", "redstone_wire", "fire", "dirt")
+        rows = [{"id": str(i), "entry": "minecraft:" + name, "pos": [i * 32, 65, 8],
+                 "group": "blocks", "variant": "placement"} for i, name in enumerate(items)]
+        batches = queues(rows, 42)["blocks/placement"]
+        self.assertCountEqual([[p["id"] for p in batch] for batch in batches], [["0", "4"], ["1"], ["2"], ["3"]])
+        debug = queues([row | {"variant": "debug"} for row in rows])["blocks/debug"]
+        self.assertEqual(len(debug), 1)
 
     def test_inventory_batches_follow_ordered_grants(self):
         plan = [inventory("first", "diamond", "stone"),
@@ -65,6 +90,16 @@ class ParityScheduleTest(unittest.TestCase):
         batches = queues(plan)
         self.assertEqual(batches, {})
         self.assertEqual(list(schedule(batches)), [])
+
+    def test_bad_criteria_do_not_block_independent_probes(self):
+        bad_recipe = inventory("invalid_recipe") | {"entry": "minecraft:recipe_unlocked"}
+        bad_items = inventory("invalid_items", "stone", "stone")
+        valid = inventory("valid", "stone")
+        unsupported = {}
+        batches = queues([bad_recipe, valid, bad_items], unsupported=unsupported)
+        self.assertEqual(set(unsupported), {"invalid_recipe", "invalid_items"})
+        self.assertIn("distinct items", unsupported["invalid_items"])
+        self.assertEqual([row["id"] for _, _, batch in schedule(batches) for row in batch], ["valid"])
 
     def test_round_robin_covers_each_queue_once(self):
         batches = {"items/air": [[{"id": name}] for name in ("a", "b", "c")],

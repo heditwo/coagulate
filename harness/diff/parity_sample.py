@@ -2,10 +2,16 @@
 
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+import hashlib
+import json
 from math import log, sqrt
 from random import Random
 
 SAMPLE_SIZE = 2500
+
+
+def sample_digest(sample):
+    return hashlib.sha256(json.dumps(sample, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def draw(plan, size, seed):
@@ -62,7 +68,8 @@ def report(commit, seed, populations, selected, statuses):
     passed = sum(g["passed"] for g in groups.values())
     missing = sum(g["missing"] for g in groups.values())
     return {"commit": commit, "at": datetime.now(timezone.utc).isoformat(), "method": "sample",
-            "seed": seed, "population": population, "sampled": len(sample), "passed": passed,
+            "seed": seed, "sample_sha256": sample_digest(sample),
+            "population": population, "sampled": len(sample), "passed": passed,
             "failed": len(sample) - passed, "missing": missing, "groups": groups,
             "estimate_pct": round(100 * estimate, 8),
             "ci95_pct": min(100, 100 * sqrt(log(40) * bound / 2)),

@@ -2,6 +2,7 @@
 
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from harness.diff.parity_fixtures import flat_steps
@@ -53,6 +54,26 @@ class BlockEntityTest(unittest.TestCase):
         self.assertEqual(reload[0]["input"], "tick freeze")
         self.assertFalse(any(str(s["input"]).startswith("setblock") for s in reload))
         self.assertEqual(list(before() | after()), parity_map.planned_reads(self.probe))
+
+    def test_invalid_restart_preserves_save_failures(self):
+        out = Path(self.enterContext(TemporaryDirectory()))
+        (out / "cases").mkdir()
+        lanes = {"java-ref": {}, "coagulate": {}}
+        diffs = []
+
+        def restart(server, env, path, folder):
+            lane = folder / server
+            lane.mkdir()
+            (lane / "result.json").write_text('{"server":"wrong","server":"' + server + '"}')
+
+        with (patch.object(entities, "restart_lane", side_effect=restart),
+              patch.object(entities, "verify_save", side_effect=ValueError("missing save")),
+              patch.object(entities.compare_runs, "compare_scenario", return_value={"diffs": []})):
+            entities.reload_batch([self.probe], out, {}, lanes, diffs)
+        for server, reads in lanes.items():
+            self.assertEqual(reads, {})
+            self.assertEqual([d["error"] for d in diffs if d["server"] == server],
+                             ["Duplicate field in JSON", "missing save"])
 
     def test_piston_extension_and_restart(self):
         self.probe.update(variant="moving_piston", id="block_entity_type/piston/moving_piston",

@@ -2,7 +2,7 @@
 
 from harness.diff import plan
 from harness.joinkit import decoders, wire
-from .records import read_json
+from .records import read_json, same_input
 from .trace import barrier_failure, complete_trace
 
 
@@ -28,7 +28,7 @@ def verify_client_blocks(path, lane, records, player, joined):
         raise ValueError(f"{lane}: missing client reads")
     with path.open() as stream:
         header = read_json(next(stream))
-        if header.get("server") != lane or header.get("protocol") != 779:
+        if header.get("server") != lane or not same_input(header.get("protocol"), 779):
             raise ValueError(f"{lane}: wrong trace header")
         for frame in map(read_json, stream):
             if frame.get("dir") != "s2c" or frame["state"] not in ("play", "configuration"):
@@ -38,7 +38,7 @@ def verify_client_blocks(path, lane, records, player, joined):
                 packet, reader = wire.split_id(raw)
                 state = frame["state"]
                 name = names.get((state, packet))
-                if name is None or name != frame["name"] or packet != frame["id"]:
+                if name is None or name != frame["name"] or not same_input(frame.get("id"), packet):
                     raise ValueError(f"{lane}: wrong packet identity at frame {frame['seq']}")
                 if (state, name) in WORLD_PACKETS:
                     decoders.DECODERS[state, name](reader, world)

@@ -1,6 +1,7 @@
 """Run one zero-based parity batch. Other variants receive no credit."""
 
 import argparse
+from collections import defaultdict
 from copy import deepcopy
 import json
 import sys
@@ -8,7 +9,14 @@ import sys
 from harness.suite.records import read_json, same_input
 
 REQUIRED = {"id", "registry", "entry", "class", "variant", "pos", "details"}
-REGISTRIES = ("block", "entity_type", "block_entity_type", "item", "test_instance", "trigger_type")
+REGISTRIES = ("block", "entity_type", "block_entity_type", "item", "test_instance", "trigger_type", "data_pack",
+              "command", "dimension", "loot_table", "recipe")
+RECIPE_VARIANTS = ("brewing_stand", "crafting_table", "stonecutter")
+LOOT_VARIANTS = ("roll",)
+DIMENSION_VARIANTS = ("generate",)
+COMMAND_VARIANTS = ("execute", "redirect")
+PORTAL_VARIANT = "transfer"
+PACK_VARIANTS = ("load", "reload", "restart")
 
 
 class ManifestError(ValueError):
@@ -67,8 +75,9 @@ def check_inputs(rows):
     from harness.suite.parity_map import probes
 
     groups = {"block": "blocks", "block_entity_type": "block_entities", "entity_type": "entities",
-              "trigger_type": "advancements"}
-    group = groups[rows[0]["registry"]]
+              "trigger_type": "advancements", "data_pack": "packs", "command": "commands", "dimension": "dimensions",
+              "loot_table": "loot", "recipe": "recipes"}
+    group = "portals" if rows[0]["variant"] == PORTAL_VARIANT else groups[rows[0]["registry"]]
     pending = {row["id"]: row for row in rows}
     for expected in probes(group, rows[0]["variant"]):
         key = expected["id"]
@@ -84,13 +93,54 @@ def planned_reads(probe: dict) -> list:
     return [(probe["id"], phase, tick) for phase in phases for tick in probe["details"]["ticks"]]
 
 
+def difference_owners(difference, positions):
+    cells = difference.get("cells", [])
+    if not isinstance(cells, list):
+        raise ValueError("invalid difference cells")
+    owners = set()
+    for cell in cells:
+        if not isinstance(cell, list) or len(cell) not in (3, 5):
+            raise ValueError("invalid difference cell")
+        place = cell[0]
+        if isinstance(place, list) and len(place) >= 3 and all(type(n) is int for n in place[:3]):
+            owners.update(positions.get(tuple(place[:3]), {None}))
+        else:
+            owners.add(None)
+    if "probe_id" not in difference:
+        return owners
+    probe_id = difference["probe_id"]
+    if difference["kind"] == "world" and owners - {None, probe_id}:
+        return set()
+    return {probe_id}
+
+
+def validate_attribution(diffs, expected):
+    for d in diffs:
+        if not isinstance(d, dict) or not isinstance(d.get("kind"), str):
+            raise ValueError("invalid difference")
+        if "probe_id" in d and not isinstance(d["probe_id"], str):
+            raise ValueError("invalid difference probe ID")
+        if d.get("key") == "saved block" and "probe_id" not in d:
+            raise ValueError("missing saved block probe ID")
+        if "probe_id" in d and ("phase" in d or "tick" in d):
+            tick = d.get("tick", 0)
+            phase = d.get("phase", "live")
+            if type(tick) is not int or not isinstance(phase, str) or (d["probe_id"], phase, tick) not in expected:
+                raise ValueError("unplanned difference phase or tick")
+
+
 def batch_report(probes: list, lanes: dict, differences: list) -> dict:
     """Compare decoded observations keyed by (probe ID, phase, tick). None indicates a failed read."""
     plan = {p["id"]: planned_reads(p) for p in probes}
     expected = {key for keys in plan.values() for key in keys}
-    positions = {tuple(p["pos"]): p["id"] for p in probes}
+    if len(plan) != len(probes):
+        raise ValueError("duplicate probe ID")
+    positions = defaultdict(set)
+    for probe in probes:
+        positions[tuple(probe["pos"])].add(probe["id"])
     counts = dict.fromkeys(plan, 0)
     diffs = list(differences)
+    validate_attribution(diffs, expected)
     missing = {(d["probe_id"], "save", d.get("tick", 0)) for d in diffs
                if d.get("key") == "saved block" and d.get("actual") is None}
     compared = {(d["probe_id"], d["phase"], d["tick"]) for d in diffs
@@ -100,13 +150,20 @@ def batch_report(probes: list, lanes: dict, differences: list) -> dict:
         if server not in lanes:
             diffs.append({"kind": "run", "server": server, "error": "missing lane"})
             continue
-        for key in lanes[server].keys() - expected:
+        for key in lanes[server]:
+            if (not isinstance(key, tuple) or len(key) != 3 or not isinstance(key[0], str)
+                    or not isinstance(key[1], str) or type(key[2]) is not int):
+                raise ValueError("invalid observation key")
+            if key in expected:
+                continue
             diffs.append({"kind": "run", "server": server, "error": "unexpected read", "read": key})
     for key in sorted(expected):
         values = [lanes.get(server, {}).get(key) for server in ("java-ref", "coagulate")]
         if None in values:
             missing.add(key)
-        elif key not in compared and json.dumps(values[0], sort_keys=True) != json.dumps(values[1], sort_keys=True):
+            continue
+        left, right = [json.dumps(value, sort_keys=True, allow_nan=False) for value in values]
+        if key not in compared and left != right:
             diffs.append({"kind": "read", "probe_id": key[0], "phase": key[1], "tick": key[2],
                           "java-ref": values[0], "coagulate": values[1]})
 
@@ -114,16 +171,7 @@ def batch_report(probes: list, lanes: dict, differences: list) -> dict:
     for index, difference in enumerate(diffs):
         if difference["kind"] == "run":
             continue
-        if "probe_id" in difference:
-            owners = {difference["probe_id"]}
-        else:
-            owners = set()
-            for cell in difference.get("cells", []):
-                place = cell[0]
-                if isinstance(place, list) and len(place) >= 3 and all(type(n) is int for n in place[:3]):
-                    owners.add(positions.get(tuple(place[:3])))
-                else:
-                    owners.add(None)
+        owners = difference_owners(difference, positions)
         if not owners or not owners.issubset(counts):
             unassigned.append(index)
             owners = counts.keys()
@@ -155,7 +203,8 @@ def main() -> None:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--batch", type=int, default=0)
     advancement_variants = (parity_advancements.VARIANT, parity_advancements.IMPOSSIBLE)
-    variants = ("debug", "placement", *advancement_variants, *parity_updates.VARIANTS, *parity_block_entities.VARIANTS,
+    variants = ("debug", "placement", PORTAL_VARIANT, *PACK_VARIANTS, *COMMAND_VARIANTS, *advancement_variants,
+                *DIMENSION_VARIANTS, *LOOT_VARIANTS, *RECIPE_VARIANTS, *parity_updates.VARIANTS, *parity_block_entities.VARIANTS,
                 "summon", *parity_client_entities.VARIANTS, *parity_items.VARIANTS, *parity_gametests.VARIANTS)
     parser.add_argument("--variant", choices=variants, default="placement")
     selection = parser.add_mutually_exclusive_group()
@@ -175,7 +224,18 @@ def main() -> None:
             registry = "test_instance"
         if args.variant in advancement_variants:
             registry = "trigger_type"
-        isolated = registry in ("item", "test_instance") or args.variant == "random_tick"
+        if args.variant in PACK_VARIANTS:
+            registry = "data_pack"
+        if args.variant in COMMAND_VARIANTS:
+            registry = "command"
+        if args.variant in DIMENSION_VARIANTS:
+            registry = "dimension"
+        if args.variant in LOOT_VARIANTS:
+            registry = "loot_table"
+        if args.variant in RECIPE_VARIANTS:
+            registry = "recipe"
+        isolated = (registry in ("item", "test_instance", "data_pack", "command", "dimension", "loot_table")
+                    or args.variant in ("random_tick", "crafting_table", "stonecutter", PORTAL_VARIANT))
         if isolated and args.size not in (None, 1):
             parser.error(f"{args.variant} requires --size 1")
         size = args.size or (1 if isolated else 256)
@@ -199,7 +259,7 @@ def main() -> None:
         if not 0 <= args.batch < len(groups):
             parser.error(f"no {args.variant} batch at this index")
         probes = groups[args.batch]
-        if registry in ("block", "block_entity_type", "trigger_type") or args.variant == "summon":
+        if registry in ("block", "block_entity_type", "trigger_type", "data_pack") or args.variant == "summon":
             check_inputs(probes)
         lanes, diffs, image = parity_lab.run(probes, out)
     except (ValueError, RuntimeError) as error:

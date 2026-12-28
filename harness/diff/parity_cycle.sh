@@ -14,9 +14,6 @@ stamp="$(date -u +%Y%m%dT%H%M%SZ)-$short"
 run="$base/$stamp"
 mkdir "$run" "$run/source"
 git archive "$commit" | tar -xC "$run/source"
-for module in parity_cycle parity_schedule parity_sample parity_publish; do
-    cp "harness/diff/$module.py" "$run/source/harness/diff/$module.py"
-done
 (
     cd "$run/source"
     python3 tools/codegen/gen.py --no-datagen
@@ -26,7 +23,9 @@ done
 ) >"$run/build.log" 2>&1
 tar -C "$run/source" -cf "$run/source.tar" .
 checksum=$(sha256sum "$run/source.tar" | cut -d' ' -f1)
-remote=".cache/coagulate/scratch/harness/parity-cycle/$stamp"
+# x570-run excludes /parity from both cache syncs. Keep large evidence on x570.
+remote=".cache/coagulate/parity/cycles/$stamp"
+printf '%s\n' "hedi@x570:$remote" >"$run/evidence-location"
 rsync --mkpath -a "$run/source.tar" "hedi@x570:$remote/"
 x570-run bash -c '
     export MISE_QUIET=1 PYTHONDONTWRITEBYTECODE=1

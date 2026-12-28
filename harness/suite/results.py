@@ -622,7 +622,7 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
     mismatches = set()
     if (not issues and not diffs and not exit_code and (folder / "scenario.json").is_file()
             and any("join" in step or "save" in step for step in scenario["steps"])):
-        replay = compare_runs.compare_scenario(str(folder), candidate)
+        replay = compare_runs.compare_scenario(str(folder), candidate, self_test=self_test)
         if replay["unstable"] or replay["negative_control"]:
             raise ValueError("Invalid differential replay")
         diffs = replay["diffs"]
@@ -636,6 +636,8 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
         suffix = nbt_field(diff, candidate)
         if diff["kind"] == "packet":
             suffix = "." + diff["key"] + "." + diff["field"]
+        elif diff["kind"] == "order":
+            suffix = ".order." + (diff.get("field") or diff["key"])
         issues.append((index, suffix or diff.get("field") or diff["kind"]))
         if (not self_test and diff["kind"] == "observation"
                 and COMMAND_ERROR.search(str(diff.get(candidate)))

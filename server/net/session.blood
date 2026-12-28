@@ -52,6 +52,7 @@ pub struct JoinPolicy {
     /// Empty when enable-code-of-conduct is off.
     conducts: coagulate.config.CodeOfConducts = coagulate.config.CodeOfConducts { texts: [] }
     resource_pack: Option<coagulate.config.ResourcePackInfo> = .None
+    server_links: Vec<protocol.ServerLink> = []
     online_mode: bool = false
     accepts_transfers: bool = false
     check_duplicates: bool = false
@@ -135,6 +136,18 @@ pub struct Session {
     allow_listing: bool = false
     skin_parts: u8 = 0x7F
     known_core: bool = false
+    /// True while vanilla has ServerLoginPacketListenerImpl (after a valid login handshake).
+    login_listener: bool = false
+    /// Monotonic nanoseconds when the login listener was created.
+    login_started_ns: u64 = 0
+    /// The username from ServerboundHelloPacket, for Login getUserName().
+    requested_name: Option<str> = .None
+    /// Reason text of a disconnect packet the server sent, for onDisconnect logging.
+    disconnect_reason: Option<str> = .None
+    /// True after the Login disconnect() log line was written.
+    disconnect_announced: bool = false
+    /// True when vanilla calls ServerLoginPacketListenerImpl.disconnect(), which logs a line.
+    disconnect_explicit: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -229,6 +242,42 @@ pub fn json_translate(key: str, args: Vec<str>) -> str {
     out
 }
 
+/// The plain text of a vanilla JSON text component, using the English translation texts.
+pub fn json_reason_text(json: str) -> str {
+    let tag = (try component.parse_json_tag(json)).ok() ?? nbt.Tag.End
+    component_text(tag)
+}
+
+/// The plain text of a text component tag as Component.getString() renders it.
+pub fn component_text(tag: nbt.Tag) -> str {
+    match tag {
+        .String { value } => value.clone(),
+        .Compound { value } => {
+            let out = ""
+            if value.get_str("text") is .Some(text) {
+                out.push(text)
+            }
+            if value.get_str("translate") is .Some(key_view) {
+                let key = key_view.to_owned()
+                let args: Vec<str> = []
+                if value.get_list("with") is .Some(items) {
+                    for item in items {
+                        args.push(component_text(item))
+                    }
+                }
+                out.push(vanilla.lang.format(key, args))
+            }
+            if value.get_list("extra") is .Some(items) {
+                for item in items {
+                    out.push(component_text(item))
+                }
+            }
+            out
+        },
+        _ => "",
+    }
+}
+
 /// Frames `payload` with the compression the connection uses now.
 pub fn push_payload(mut out: std.bytes.Bytes, payload: [u8], compression: protocol.Compression) -> bool {
     if payload.is_empty() || coagulate.packets.failed_packet(payload).is_some() { return false }
@@ -244,6 +293,7 @@ pub fn encoding_failure(mut s: Session, mut out: std.bytes.Bytes, state: vanilla
     let compression = s.compression
     s.failed_packet = name.clone()
     let message = coagulate.packets.packet_error(name)
+    s.disconnect_reason = .Some(message.clone())
     if state == .Login {
         let json = json_translate("disconnect.genericReason", [message])
         return outcome_of(push_payload(mut out, coagulate.packets.login_disconnect(json), compression), .Finish)
@@ -265,12 +315,31 @@ pub fn refuse_login(s: Session, mut out: std.bytes.Bytes, json: str) -> Outcome 
     outcome_of(push_payload(mut out, coagulate.packets.login_disconnect(json), s.compression), .Finish)
 }
 
+pub fn refuse_login_reason(mut s: Session, mut out: std.bytes.Bytes, json: str, reason: str) -> Outcome {
+    note_explicit_disconnect(mut s, reason)
+    refuse_login(s, mut out, json)
+}
+
+pub fn note_disconnect(mut s: Session, reason: str) {
+    s.disconnect_reason = .Some(reason.clone())
+}
+
+pub fn note_explicit_disconnect(mut s: Session, reason: str) {
+    s.disconnect_reason = .Some(reason.clone())
+    s.disconnect_explicit = true
+}
+
 /// The Configuration packets before Select Known Packs, in vanilla order.
 pub fn push_configuration_start(s: Session, policy: JoinPolicy, mut out: std.bytes.Bytes) -> bool {
     let flags = datapack.feature_names_order(policy.packs.features)
     let packs: Vec<coagulate.packets.KnownPack> = [coagulate.packets.KnownPack { pack_namespace: k.ns.clone(), id: k.id.clone(), version: k.version.clone() } for k in policy.packs.known.packs]
-    push_payload(mut out, coagulate.packets.brand(.Configuration, policy.brand), s.compression)
-        && push_payload(mut out, coagulate.packets.update_enabled_features(flags), s.compression)
+    if !push_payload(mut out, coagulate.packets.brand(.Configuration, policy.brand), s.compression) { return false }
+    if !policy.server_links.is_empty() {
+        let links = protocol.ConfigurationClientbound.ServerLinks(protocol.ServerLinks { links: policy.server_links.clone() })
+        let .Ok(payload) = try links.payload() else { return false }
+        if !push_payload(mut out, payload, s.compression) { return false }
+    }
+    push_payload(mut out, coagulate.packets.update_enabled_features(flags), s.compression)
         && push_payload(mut out, coagulate.packets.select_known_packs(packs), s.compression)
 }
 
@@ -297,6 +366,7 @@ priv fn handle_handshake(mut s: Session, body: [u8], info: StatusInfo, policy: J
                 let key = if h.protocol_version < 754 { "multiplayer.disconnect.outdated_client" } else { "multiplayer.disconnect.incompatible" }
                 return refuse_login(s, mut out, json_translate(key, args))
             }
+            s.login_listener = true
             .Open
         },
     }
@@ -323,19 +393,42 @@ priv fn handle_status(mut s: Session, body: [u8], mut out: std.bytes.Bytes) -> O
 
 pub const UNEXPECTED_QUERY: str = "multiplayer.disconnect.unexpected_query_response"
 
+pub fn unexpected_login_reason(packet: protocol.LoginServerbound) -> str {
+    match packet {
+        .CookieResponse(_) | .PluginResponse(_) => vanilla.lang.format(UNEXPECTED_QUERY, []),
+        .Start(_) => "Internal Exception: java.lang.IllegalStateException: Unexpected hello packet",
+        .Key(_) => "Internal Exception: java.lang.IllegalStateException: Unexpected key packet",
+        .OptionsApplied => "Internal Exception: java.lang.IllegalStateException: Unexpected acknowledgement packet",
+        .Acknowledged => "Internal Exception: java.lang.IllegalStateException: Unexpected login acknowledgement packet",
+    }
+}
+
+pub fn note_unexpected_login(mut s: Session, packet: protocol.LoginServerbound) {
+    s.disconnect_reason = .Some(unexpected_login_reason(packet))
+    if packet is .CookieResponse(_) || packet is .PluginResponse(_) {
+        s.disconnect_explicit = true
+    }
+}
+
 priv fn handle_login(mut s: Session, body: [u8], info: StatusInfo, policy: JoinPolicy, mut out: std.bytes.Bytes) -> Outcome {
     let packet = protocol.decode_login_serverbound(body) catch { e => return login_decode_error(s, body, e, mut out) }
-    let .Start(start) = packet else { return unexpected_login(mut s, policy, packet, mut out) }
+    let .Start(start) = packet else {
+        note_unexpected_login(mut s, packet)
+        return unexpected_login(mut s, policy, packet, mut out)
+    }
     let name = start.name
     if !coagulate.offline.valid_name(name) {
+        note_disconnect(mut s, "Internal Exception: java.lang.IllegalStateException: Invalid characters in username")
         return login_state_error(s, mut out, "Invalid characters in username")
     }
+    s.requested_name = .Some(name.clone())
     if policy.online_mode {
         return .Drop
     }
     let uuid = core.offline_uuid(name)
     if policy.refusal(uuid, s.peer_ip, info) is .Some(reason) {
-        return refuse_login(s, mut out, reason)
+        let text = json_reason_text(reason)
+        return refuse_login_reason(mut s, mut out, reason, text)
     }
     s.name = name.clone()
     s.uuid = uuid
@@ -370,7 +463,8 @@ priv fn packet_name(state: vanilla.packet.State, body: [u8]) -> Option<str> {
     coagulate.packets.in_name(state, id)
 }
 
-priv fn configuration_error(s: Session, mut out: std.bytes.Bytes) -> Outcome {
+priv fn configuration_error(mut s: Session, mut out: std.bytes.Bytes) -> Outcome {
+    s.disconnect_reason = .Some(vanilla.lang.format("disconnect.packetError", []))
     outcome_of(push_disconnect(mut out, .Configuration, coagulate.game.translated("disconnect.packetError"), s.compression), .Finish)
 }
 
@@ -381,6 +475,7 @@ priv const REQUIRED_PACK: str = "multiplayer.requiredTexturePrompt.disconnect"
 priv fn declined_required(mut s: Session, policy: JoinPolicy, answer: protocol.ResourcePackResponse) -> bool {
     if answer.action != .Declined || !(policy.resource_pack is .Some(p) && p.required) { return false }
     s.info_logs.push("Disconnecting ${s.name} due to resource pack ${answer.id.text()} rejection")
+    s.disconnect_reason = .Some(vanilla.lang.format(REQUIRED_PACK, []))
     true
 }
 
@@ -421,10 +516,16 @@ priv fn handle_configuration(mut s: Session, policy: JoinPolicy, body: [u8], ass
             s.allow_listing = info.allow_server_listings
             s.language = info.locale.clone()
         },
-        .CookieResponse(_) => return outcome_of(push_disconnect(mut out, .Configuration, coagulate.game.translated(UNEXPECTED_QUERY), s.compression), .Finish),
-        .KeepAlive(reply) => if !s.heartbeat.accept(reply.id, policy.now_ms) { return configuration_timeout(s, mut out) },
+        .CookieResponse(_) => {
+            s.disconnect_reason = .Some(vanilla.lang.format(UNEXPECTED_QUERY, []))
+            return outcome_of(push_disconnect(mut out, .Configuration, coagulate.game.translated(UNEXPECTED_QUERY), s.compression), .Finish)
+        },
+        .KeepAlive(reply) => if !s.heartbeat.accept(reply.id, policy.now_ms) {
+            s.disconnect_reason = .Some(vanilla.lang.format("disconnect.timeout", []))
+            return configuration_timeout(s, mut out)
+        },
         .KnownPacks(packs) => {
-            if s.state != .KnownPacks { return configuration_error(s, mut out) }
+            if s.state != .KnownPacks { return configuration_error(mut s, mut out) }
             // SynchronizeRegistriesTask: known entries go without data only when the client accepts the whole offer.
             s.known_core = packs == s.requested_packs
             let sync = if s.known_core { assets.known.view_of() } else { assets.full.view_of() }
@@ -437,23 +538,23 @@ priv fn handle_configuration(mut s: Session, policy: JoinPolicy, body: [u8], ass
             return next_task(mut s, policy, .CodeOfConduct, mut out)
         },
         .AcknowledgeFinish => {
-            if s.state != .FinishAck { return configuration_error(s, mut out) }
+            if s.state != .FinishAck { return configuration_error(mut s, mut out) }
             s.state = .Play
             events.push(.Join(Joined { latency_ms: s.heartbeat.latency_ms, name: s.name.clone(), uuid: s.uuid, view_distance: s.view_distance, skin_parts: s.skin_parts, chat_mode: s.chat_mode, text_filtering: s.text_filtering, allow_listing: s.allow_listing }))
         },
         .AcceptCodeOfConduct => {
-            if s.state != .CodeOfConduct { return configuration_error(s, mut out) }
+            if s.state != .CodeOfConduct { return configuration_error(mut s, mut out) }
             return next_task(mut s, policy, .ResourcePack, mut out)
         },
         .ResourcePack(answer) => {
             if declined_required(mut s, policy, answer) { return outcome_of(push_disconnect(mut out, .Configuration, coagulate.game.translated(REQUIRED_PACK), s.compression), .Finish) }
             if answer.action == .Accepted || answer.action == .Downloaded { return .Open }
-            if s.state != .ResourcePack { return configuration_error(s, mut out) }
+            if s.state != .ResourcePack { return configuration_error(mut s, mut out) }
             return next_task(mut s, policy, .FinishAck, mut out)
         },
         .PluginMessage(m) => if s.debug.accept(m) is .Some(error) {
             s.handler_errors.push(error)
-            return configuration_error(s, mut out)
+            return configuration_error(mut s, mut out)
         },
         _ => {},
     }
@@ -469,12 +570,16 @@ pub fn handle_packet(mut s: Session, body: [u8], info: StatusInfo, policy: JoinP
         .Login => handle_login(mut s, body, info, policy, mut out),
         .LoginAck => {
             let packet = protocol.decode_login_serverbound(body) catch { e => return login_decode_error(s, body, e, mut out) }
-            if packet != .Acknowledged { return unexpected_login(mut s, policy, packet, mut out) }
+            if packet != .Acknowledged {
+                note_unexpected_login(mut s, packet)
+                return unexpected_login(mut s, policy, packet, mut out)
+            }
             if policy.compression_threshold >= 0 {
                 s.compression = protocol.Compression.with_threshold(policy.compression_threshold)
             }
             s.heartbeat.sent_ms = policy.now_ms
             s.state = .KnownPacks
+            s.login_listener = false
             s.requested_packs = policy.packs.known.clone()
             if !push_configuration_start(s, policy, mut out) {
                 return encoding_failure(mut s, mut out, .Configuration, "minecraft:custom_payload")

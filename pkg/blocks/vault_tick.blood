@@ -1,0 +1,152 @@
+/// The vault in the level: the server ticker and the effect list of vault.blood applied to the
+/// level, with the player detection and the display loot roll through the hosts.
+///
+/// Coagulate gap: the display roll for a vault that becomes active is taken before the state
+/// tick, so it comes before the ejection draws of that tick instead of after them.
+namespace blocks
+
+priv fn vault_sound_source(name: str) -> u32 {
+    match name {
+        "hostile" => 5,
+        "neutral" => 6,
+        "player" | "players" => 7,
+        "ambient" => 8,
+        _ => 4,
+    }
+}
+
+/// LootTable.getRandomItems(params, level random) for a vault: origin at the block centre.
+priv fn Context.vault_roll(cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, table: str) -> Vec<nbt.Compound> {
+    let ctx = loot.Context {
+        origin: .Some(loot.Pos3 { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5 }),
+        random: loot.Random.from_legacy(level.rng),
+    }
+    let items = loot.get_table_items(cx.items, table, mut ctx)
+    level.rng = ctx.random.legacy
+    [stack_compound_of(cx.items, st) for st in items]
+}
+
+priv fn stack_compound_of(s: component.Schemas, st: component.Stack) -> nbt.Compound {
+    match st.to_codec(s).as_compound() {
+        .Some(c) => c.to_owned(),
+        .None => nbt.Compound.new(),
+    }
+}
+
+/// Applies vault effects to the level in their order. Answers the key items to consume.
+pub fn Context.apply_vault_effects(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, d: VaultBlockData, effects: [VaultEffect]) -> i32 needs { Host } {
+    let consumed: i32 = 0
+    for e in effects {
+        match e {
+            .PlaySound { sound, source, pos, volume, pitch } => {
+                let reg = vanilla.Registry.by_name("sound_event") ?? vanilla.Registry.BLOCK
+                let id: u32 = reg.entry_id(sound) ?? 0
+                let seed: i64 = (level.sound_seeds.next(32).to_i64() << 32) + level.sound_seeds.next(32).to_i64()
+                level.emit(.Sound { sound: id, category: vault_sound_source(source), x: pos.x.to_f64() + 0.5, y: pos.y.to_f64() + 0.5, z: pos.z.to_f64() + 0.5, volume, pitch, seed, except: 0 })
+            },
+            .LevelEvent { id, data, pos } => level.emit(.Level { event: id, x: pos.x, y: pos.y, z: pos.z, data, global: false, except: 0 }),
+            .SetVaultState { pos, state, ominous } => {
+                let s: u32 = get(level, pos.x, pos.y, pos.z)
+                let next = with_prop(with_prop(s, "vault_state", state.serialized_name()), "ominous", if ominous { "true" } else { "false" })
+                let _ = cx.set(mut level, pos.x, pos.y, pos.z, next, UPDATE_ALL)
+            },
+            .EjectItem { item, x: ex, y: ey, z: ez, dx: vx, dy: vy, dz: vz } => EntityHost.spawn_item_with_velocity(mut level, ex, ey, ez, item, vx, vy, vz),
+            .CycleDisplayItem { .. } => {},
+            .AwardStat { kind, key, count, .. } => cx.award_stat(-1, kind, key, count),
+            .ConsumeKeyItem { count } => consumed += count,
+            .SetChanged => {
+                let .Some(data) = block_entity_data(mut level, x, y, z) else { continue }
+                for en in d.save().entries() { data.put(en.key, en.value.clone()) }
+                cx.block_entity_set_changed(mut level, x, y, z, data)
+            },
+            .SendBlockUpdated => send_block_updated(mut level, x, y, z),
+        }
+    }
+    let .Some(data) = block_entity_data(mut level, x, y, z) else { return consumed }
+    for en in d.save().entries() { data.put(en.key, en.value.clone()) }
+    save_block_entity(mut level, x, y, z, data)
+    consumed
+}
+
+priv fn Context.vault_load(cx: Context, data: nbt.Compound, x: i32, y: i32, z: i32) -> VaultBlockData {
+    let d = VaultBlockData.load(cx.items, data)
+    d.server_data.last_insert_fail_timestamp = cx.entity_memory.vault_fails.lookup(pos_key(x, y, z)) ?? 0
+    d
+}
+
+priv fn Context.vault_keep(mut cx: Context, x: i32, y: i32, z: i32, d: VaultBlockData) {
+    cx.entity_memory.vault_fails.insert(pos_key(x, y, z), d.server_data.last_insert_fail_timestamp)
+}
+
+/// The reward roll of VaultBlockEntity.Server.resolveItemsToEject: origin, the player as
+/// THIS_ENTITY and the key as TOOL; the table's random sequence when it has one.
+priv fn Context.vault_reward_roll(cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, table: str, key: component.Stack) -> Vec<nbt.Compound> {
+    let sequence = loot.table_random_sequence(table)
+    let random: loot.Random = match sequence {
+        .Some(name) => loot.Random.for_sequence(cx.seed, name),
+        .None => loot.Random.from_legacy(level.rng),
+    }
+    let ctx = loot.Context {
+        origin: .Some(loot.Pos3 { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5 }),
+        tool: .Some(key.clone()),
+        random,
+    }
+    let items = loot.get_table_items(cx.items, table, mut ctx)
+    if sequence.is_none() { level.rng = ctx.random.legacy }
+    [stack_compound_of(cx.items, st) for st in items]
+}
+
+/// VaultBlock.useItemOn with a non-empty stack on an ACTIVE vault, then
+/// VaultBlockEntity.Server.tryInsertKey. Answers the key items that the player loses.
+/// Coagulate gap: reward tables with a random sequence start a fresh sequence each time.
+pub fn Context.vault_use_key(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, player: i32, uuid: core.Uuid, held: nbt.Compound, infinite: bool) -> i32 needs { Host } {
+    let current: VaultState = VaultState.from_serialized_name(prop(state, "vault_state")) ?? .Inactive
+    if !(current is .Active) || is_empty_item(held) { return 0 }
+    let .Some(data) = peek_block_entity(level, x, y, z) else { return 0 }
+    let d = cx.vault_load(data, x, y, z)
+    let valid: bool = can_eject_reward(d.config, current) && is_valid_to_insert(d.config, held) && !d.server_data.has_rewarded_player(uuid)
+    let reward: Vec<nbt.Compound> = if valid {
+        let table: str = d.config.loot_table.clone()
+        cx.vault_reward_roll(mut level, x, y, z, table, compound_stack_of(cx.items, held))
+    } else { [] }
+    let players = EntityHost.players_in_range(level, x, y, z, d.config.deactivation_range, false)
+    let input = VaultInsertInput { pos: core.BlockPos { x, y, z }, game_time: level.game_time, state: current, ominous: is_on(state, "ominous"), player: uuid, stack_to_insert: held.clone(), player_infinite_materials: infinite, reward_loot: reward, players_in_range: players }
+    let effects = d.try_insert_key(input)
+    for e in effects {
+        if e is .AwardStat { kind, key, count, .. } { cx.award_stat(player, kind, key, count) }
+    }
+    let kept: Vec<VaultEffect> = []
+    for e in effects {
+        if !(e is .AwardStat { .. }) { kept.push(e.clone()) }
+    }
+    let consumed: i32 = cx.apply_vault_effects(mut level, x, y, z, d, kept)
+    cx.vault_keep(x, y, z, d)
+    consumed
+}
+
+priv fn compound_stack_of(s: component.Schemas, item: nbt.Compound) -> component.Stack {
+    let decoded = try component.Stack.from_codec(s, nbt.Tag.compound(item.clone()))
+    match decoded {
+        .Ok(st) => st,
+        .Err(_) => component.Stack.empty(),
+    }
+}
+
+/// VaultBlockEntity.Server.tick.
+pub fn Context.vault_tick(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    let .Some(data) = peek_block_entity(level, x, y, z) else { return }
+    let d = cx.vault_load(data, x, y, z)
+    let current: VaultState = VaultState.from_serialized_name(prop(state, "vault_state")) ?? .Inactive
+    let range: f64 = if current is .Inactive { d.config.activation_range } else { d.config.deactivation_range }
+    let players = EntityHost.players_in_range(level, x, y, z, range, false)
+    let display: Vec<nbt.Compound> = match d.tick_display_loot_table(level.game_time, current, players) {
+        .Some(table) => cx.vault_roll(mut level, x, y, z, table),
+        .None => [],
+    }
+    let input = VaultTickInput { pos: core.BlockPos { x, y, z }, game_time: level.game_time, state: current, ominous: is_on(state, "ominous"), players_in_range: players, display_loot: display }
+    let r = core.RandomSource.from_legacy(level.rng)
+    let (_, effects) = d.tick(input, mut r)
+    if r.to_legacy() is .Some(back) { level.rng = back }
+    let _ = cx.apply_vault_effects(mut level, x, y, z, d, effects)
+    cx.vault_keep(x, y, z, d)
+}

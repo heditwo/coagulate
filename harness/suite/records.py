@@ -25,6 +25,8 @@ def read_json(text):
 def same_input(actual, planned):
     if type(actual) is not type(planned):
         return False
+    if isinstance(planned, float) and planned == 0.0:
+        return actual == 0.0 and math.copysign(1, actual) == math.copysign(1, planned)
     if isinstance(planned, list):
         return len(actual) == len(planned) and all(same_input(a, b) for a, b in zip(actual, planned))
     if isinstance(planned, dict):

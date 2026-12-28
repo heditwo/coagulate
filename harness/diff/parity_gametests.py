@@ -67,17 +67,25 @@ def observations(case, owners, result):
 
 
 def verify_save(folder, probe, reads):
-    from harness.diff.parity_lab import saved_state
-
-    world = folder / "world"
-    pos = probe["pos"]
-    if saved_state(anvil.read_chunks(world), pos) != "minecraft:test_instance_block":
-        raise ValueError("missing saved GameTest block")
-    saved = saved_container(anvil.read_chunks(world, typed=True), tuple(pos))
     if reads is None:
         raise ValueError("no final GameTest read to verify saved instance")
     details = probe["details"]
     final = reads[probe["id"], "live", details["ticks"][-1]]
-    live = block_data({"input": details["observe"], "output": final})
+    verify_instance(folder, probe["pos"], {"input": details["observe"], "output": final})
+
+
+def verify_instance(folder, pos, record, *, created=False):
+    from harness.diff.parity_lab import saved_state
+
+    world = folder / "world"
+    chunks = anvil.read_chunks(world)
+    if saved_state(chunks, pos) != "minecraft:test_instance_block":
+        raise ValueError("missing saved GameTest block")
+    if created:
+        x, y, z = pos
+        if saved_state(chunks, (x, y + 1, z + 1)) != "minecraft:bedrock":
+            raise ValueError("missing saved GameTest floor")
+    saved = saved_container(anvil.read_chunks(world, typed=True), tuple(pos))
+    live = block_data(record)
     if component_value(saved) != component_value(live | {"keepPacked": "0b"}):
         raise ValueError("saved GameTest instance differs from final read")

@@ -29,6 +29,21 @@ pub fn World.take_command_state(mut w: World) -> commands.State {
 pub fn World.restore_command_state(mut w: World, move state: commands.State) {
     w.commands.state = state
     w.commands.state_out = false
+    w.apply_pending_scores()
+}
+
+/// Host.apply_score_events: the command's state comes back for a moment, so that the waiting
+/// score events count and send before the command's feedback.
+fn World.lend_command_state(mut w: World, mut st: commands.State) {
+    if w.commands.pending_scores.is_empty() { return }
+    let placeholder = std.mem.replace(mut w.commands.state, std.mem.replace(mut st, commands.State {}))
+    w.commands.state_out = false
+    w.apply_pending_scores()
+    w.commands.state_out = true
+    st = std.mem.replace(mut w.commands.state, placeholder)
+}
+
+fn World.apply_pending_scores(mut w: World) {
     for e in std.mem.take(mut w.commands.pending_scores) {
         for (conn, payload) in w.gameplay_score_deliveries(e) {
             for k in 0..w.players.len() {
@@ -82,6 +97,7 @@ fn World.perform_command_as(mut w: World, src: commands.Source, line: str) {
     commands.perform(mut w, mut state, tree, src, line)
     w.commands.tree = tree
     w.restore_command_state(state)
+    w.apply_pending_functions()
     w.flush_command_packets()
     if w.commands.forced_dirty {
         w.commands.forced_dirty = false
@@ -288,7 +304,8 @@ priv fn World.teleport_player_to(mut w: World, i: u64, pos: commands.Vec3, y_rot
         w.players[i].center_x = cx
         w.players[i].center_z = cz
         payloads.push(coagulate.packets.set_chunk_cache_center(cx, cz))
-        update_view(w.core, mut w.players[i], mut payloads)
+        let li = w.players[i].level
+        update_view(w.core, w.levels[li], mut w.players[i], mut payloads)
     }
     for pl in move payloads {
         w.players[i].outbox.push(pl)
@@ -482,7 +499,7 @@ impl commands.Host for World {
         .Some(entity_info(h.gameplay.items, found, h.levels[li].key))
     }
     fn entity_nbt(h: World, e: u64) -> nbt.Compound {
-        if h.player_index(e) is .Some(i) { return player_nbt(h.players[i], h.gameplay.player_nbt_fields(h.players[i].entity_id.to_u64())) }
+        if h.player_index(e) is .Some(i) { return player_nbt(h.players[i], h.levels[h.players[i].level].key, h.gameplay.player_nbt_fields(h.players[i].entity_id.to_u64())) }
         let .Some(id) = handle_id(e) else { return nbt.Compound.new() }
         let .Some(li) = h.entity_level(id) else { return nbt.Compound.new() }
         match h.levels[li].entities.get(id) {
@@ -587,6 +604,7 @@ impl commands.Host for World {
     fn advancement_progress(h: World, player: u64, id: str) -> Option<(bool, Vec<(str, bool)>)> { h.gameplay.advancement_progress(player, id) }
     fn sends_scores_now(h: World) -> bool { true }
     fn send_score_packets(mut h: World, move packets: Vec<commands.ScorePacket>) { h.broadcast_score_packets(packets) }
+    fn apply_score_events(mut h: World, mut st: commands.State) { h.lend_command_state(mut st) }
     // PlayerAdvancements.award broadcasts its announcement at once, before the feedback.
     fn advancement_award(mut h: World, player: u64, id: str, grant: bool) -> bool {
         let changed = h.gameplay.advancement_award(player, id, grant)
@@ -886,6 +904,17 @@ impl commands.Host for World {
     fn whitelist_remove(mut h: World, u: commands.Uuid) { h.whitelist_remove(from_command_uuid(u)) }
     fn whitelist_names(h: World) -> Vec<str> { h.whitelist_names() }
     fn reload_whitelist(mut h: World) { h.core.whitelist_reload = true }
+    fn run_datapack(mut h: World, src: commands.Source, args: commands.DatapackArgs) -> Result<i32, commands.Fail> { h.datapack_command(src, args) }
+    fn run_reload(mut h: World, src: commands.Source) -> i32 {
+        src.success(mut h, commands.tr("commands.reload.success"), true)
+        h.reload_command(src)
+        0
+    }
+    fn selected_packs(h: World) -> Vec<str> { h.packs.repo.selected.clone() }
+    fn unselected_packs(h: World) -> Vec<str> {
+        let features = h.pack_features()
+        [p.id.clone() for p in h.packs.repo.available if !h.packs.repo.selected.contains(p.id) && datapack.features_subset(p.meta.features, features)]
+    }
     fn profile_by_name(mut h: World, name: str) -> Option<(str, commands.Uuid)> {
         let (canonical, uuid) = h.resolve_profile(name)?
         .Some((canonical, to_command_uuid(uuid)))
@@ -956,9 +985,7 @@ impl commands.Host for World {
     fn load_block_entity(mut h: World, dimension: str, x: i32, y: i32, z: i32, data: nbt.Compound) -> bool {
         let .Some(li) = h.level_index(dimension) else { return false }
         if h.load_test_instance(li, x, y, z, data) { return true }
-        if peek_block_entity(h.levels[li].level, x, y, z).is_none() { return false }
-        h.levels[li].level.merge_block_entity(x, y, z, data)
-        true
+        h.set_block_entity_data(li, x, y, z, data)
     }
     /// BlockInput.place: the shape update, the state, then the block entity data, which counts
     /// as a change even when the state stays the same.
@@ -968,12 +995,7 @@ impl commands.Host for World {
         let changed = provide { coagulate.game.EntityHost } {
             h.levels[li].blocks.place_block_input(mut h.levels[li].level, x, y, z, state, named, flags.to_u32())
         }
-        if data is .Some(extra) {
-            if peek_block_entity(h.levels[li].level, x, y, z).is_some() {
-                h.levels[li].level.merge_block_entity(x, y, z, extra)
-                return true
-            }
-        }
+        if data is .Some(extra) && h.place_block_entity_data(li, x, y, z, extra) { return true }
         changed
     }
     fn update_neighbours_on_block_set(mut h: World, dimension: str, x: i32, y: i32, z: i32, old: u32) {
@@ -1028,12 +1050,12 @@ impl commands.Host for World {
     fn set_clock_ticks(mut h: World, clock: str, ticks: i64) {
         if clock != OVERWORLD_NAME { return }
         h.core.clock = ticks
-        h.core.pending_clock = true
+        h.broadcast_clock_change()
     }
     fn add_clock_ticks(mut h: World, clock: str, ticks: i64) {
         if clock != OVERWORLD_NAME { return }
         h.core.clock += ticks
-        h.core.pending_clock = true
+        h.broadcast_clock_change()
     }
     /// ServerClockManager.moveToTimeMarker: forward to the next tick of the day with the marker.
     fn move_to_time_marker(mut h: World, clock: str, marker: str) -> u8 {
@@ -1043,7 +1065,7 @@ impl commands.Host for World {
         let into = ((now % DAY_TICKS) + DAY_TICKS) % DAY_TICKS
         if into == mark { return 1 }
         h.core.clock = now - into + mark + (if mark < into { DAY_TICKS } else { 0 })
-        h.core.pending_clock = true
+        h.broadcast_clock_change()
         2
     }
     fn timeline(h: World, id: str) -> Option<(str, i64, i64)> {
@@ -1152,6 +1174,11 @@ impl commands.Host for World {
     }
     fn default_gamemode(h: World) -> u8 { h.core.settings.game_mode }
     fn set_default_gamemode(mut h: World, mode: u8) { h.core.settings.game_mode = mode }
+    /// DedicatedServer.setPlayerIdleTimeout: the value also goes to server.properties.
+    fn set_idle_timeout(mut h: World, minutes: i32) {
+        h.core.settings.player_idle_timeout = minutes
+        h.core.property_updates.push(("player-idle-timeout", "${minutes}"))
+    }
     fn game_time(h: World) -> i64 { h.core.game_time }
     fn spawn(h: World) -> commands.Vec3 {
         commands.Vec3 { x: h.core.spawn_x.to_f64(), y: h.core.spawn_y.to_f64(), z: h.core.spawn_z.to_f64() }

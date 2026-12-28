@@ -12,6 +12,7 @@ from harness.suite.records import same_input
 VARIANTS = ("air", "block", "entity")
 TICKS = (0, 1, 4, 20)
 PIG = "@e[type=minecraft:pig,tag=item_target]"
+PIG_UUID = (1, 2, 3, 4)
 
 
 def scenario(probes):
@@ -37,7 +38,8 @@ def scenario(probes):
     if variant == "block":
         steps.append({"rcon": f"setblock {x} {y} {z} minecraft:stone", "expect": f"Changed the block at {x}, {y}, {z}"})
     elif variant == "entity":
-        steps.append({"rcon": f'summon minecraft:pig {x} {y} {z} {{Tags:["item_target"],NoAI:1b}}',
+        uuid = ",".join(map(str, PIG_UUID))
+        steps.append({"rcon": f'summon minecraft:pig {x} {y} {z} {{Tags:["item_target"],NoAI:1b,UUID:[I;{uuid}]}}',
                       "expect": "Summoned new Pig"})
     hand = details["hand"]
     steps.append({"hold": ["Probe", hand, 0], "expect": "held"} if hand
@@ -80,7 +82,6 @@ def observations(scenario, owners, result):
     clocks = iter(t for t in TICKS for _ in range(2))
     hand = next(s for s in scenario["steps"] if "hold" in s or "slot" in s)
     reads = {}
-    pig_uuid = None
     for index, row in enumerate(steps):
         output = row.get("output")
         if row.get("error") or row.get("errors") or ("expect" in row and output != row["expect"]):
@@ -113,10 +114,8 @@ def observations(scenario, owners, result):
             x, y, z = probe["pos"]
             if tick == 0 and [float(v[:-1]) for v in data["Pos"]] != [x + 0.5, y, z + 0.5]:
                 raise ValueError("wrong pig position")
-            uuid = data["UUID"]
-            if pig_uuid is not None and pig_uuid != uuid:
-                raise ValueError("pig identity changed")
-            pig_uuid = uuid
+            if tuple(map(int, data["UUID"][1])) != PIG_UUID:
+                raise ValueError("wrong summoned pig identity")
         else:
             initial = "minecraft:stone" if field == "target" and probe["variant"] == "block" else "minecraft:air"
             if not isinstance(output, str) or output not in results.block_states() or (tick == 0 and output != initial):

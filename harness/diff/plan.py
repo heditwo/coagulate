@@ -3,6 +3,7 @@ comparison expects them in every lane's result. Standard library only."""
 
 # Makes both worlds deterministic before any chunk is generated: no animals at chunk generation, spawn
 # exactly at the spawn point, no weather, no random ticks. The first command sets the game time base.
+import json
 import os
 import re
 
@@ -108,16 +109,22 @@ def expected(scenario: dict) -> list:
 def check(scenario: dict, records: list) -> list:
     """Problems of one lane's step records against the plan: a step that is not the planned one, a
     missing step (the run stopped) or a step that the plan does not have."""
+    if not isinstance(records, list):
+        return ["expected a list of step records"]
     plan = expected(scenario)
     problems = []
     for index, wanted in enumerate(plan):
         if index >= len(records):
             problems.append(f"{len(plan) - index} planned step(s) did not run (from step {index})")
             break
-        got = {k: records[index].get(k) for k in wanted}
+        if not isinstance(records[index], dict):
+            problems.append(f"step {index}: expected a step record")
+            continue
+        got = {k: records[index][k] for k in wanted if k in records[index]}
         if "expect" not in wanted and "expect" in records[index]:
             got["expect"] = records[index]["expect"]
-        if got != wanted:
+        # Python equality would accept true for step 1 and 1 for a save flag.
+        if json.dumps(got, sort_keys=True) != json.dumps(wanted, sort_keys=True):
             problems.append(f"step {index}: planned {wanted}, ran {got}")
     if len(records) > len(plan):
         problems.append(f"{len(records) - len(plan)} step(s) that the plan does not have (from step {len(plan)})")

@@ -1,7 +1,10 @@
 import io
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
-from harness.suite.seed_join import export_trace, join_plan, online
+from harness.suite.seed_join import capture_steps, export_trace, join_plan, online
 from harness.suite.seed_saddle import CALLERS, pig_draws, pig_source, saddle_plan
 
 
@@ -20,6 +23,24 @@ class SeedExport(unittest.TestCase):
             self.assertEqual(join_plan(profile), {"name": "seed-join", "profile": profile,
                              "capture_only": True, "prelude": [], "steps": [{"join": "Probe"}]})
             self.assertEqual(online(profile), profile != "flat")
+
+    def test_capture_binds_the_reference_join_and_export_time(self):
+        case = join_plan("flat")
+        step = dict(step=0, phase="steps", kind="join", input="Probe", output={"spawned": True}, start=1, end=2)
+        result = dict(scenario=case["name"], server="java-ref", bots={"Probe": {"errors": []}}, steps=[step])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "result.json"
+            path.write_text(json.dumps(result))
+            self.assertEqual(capture_steps(case, path), [step])
+            changes = ({"server": "coagulate"}, {"scenario": "other"}, {"errors": ["timeout"]},
+                       {"bots": {"Probe": {"errors": [], "disconnect_reason": "lost"}}},
+                       {"steps": [{k: v for k, v in step.items() if k != "end"}]},
+                       *({"steps": [step | delta]} for delta in
+                         ({"errors": ["timeout"]}, {"end": 0}, {"input": "Other"}, {"output": {"spawned": 1}})))
+            for change in changes:
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    path.write_text(json.dumps(result | change))
+                    capture_steps(case, path)
 
     def test_join_boundary(self):
         out = io.StringIO()

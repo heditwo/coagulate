@@ -5,9 +5,10 @@ from functools import cache
 import re
 
 from harness.diff import parity_recipe_unlocks as unlocks, plan
+from harness.diff import parity_adventure
 from harness.diff.parity_client_entities import login_identity
 from harness.joinkit import extra, wire
-from harness.suite import data_map, matrix, recipe_map
+from harness.suite import data_map, inventory, matrix, recipe_map
 from harness.suite.records import read_json
 from harness.suite.trace import barrier_failure, complete_trace, step_frames
 
@@ -80,11 +81,30 @@ def join_criterion(probe):
     return probe["entry"] == "minecraft:tick" and target(probe) == (joining.NAME, joining.CRITERION)
 
 
+def food_item(probe):
+    if probe["entry"] != "minecraft:consume_item" or probe["variant"] != VARIANT:
+        return None
+    name, criterion = target(probe)
+    item = "minecraft:" + criterion
+    if (name == "minecraft:husbandry/balanced_diet" and re.fullmatch("[a-z0-9_]+", criterion)
+            and probe["details"]["criterion"]["conditions"] == {"item": {"items": item}}):
+        return item
+    return None
+
+
 def scenario(probes):
+    if probes and parity_adventure.supported(probes[0]):
+        return parity_adventure.scenario(probes)
     control = len(probes) == 1 and probes[0]["variant"] == IMPOSSIBLE
     at_join = len(probes) == 1 and join_criterion(probes[0])
     recipes = probes and probes[0]["entry"] == unlocks.TRIGGER
-    if at_join:
+    food = food_item(probes[0]) if len(probes) == 1 else None
+    if food:
+        from harness.diff.parity_map import check_inputs
+        check_inputs(probes)
+        items = ()
+        grants = [{"use_item": "Probe", "expect": "used"}, {"wait_ticks": 45}]
+    elif at_join:
         from harness.diff.parity_map import check_inputs
         check_inputs(probes)
         items, grants = (), []
@@ -100,9 +120,13 @@ def scenario(probes):
         if len(groups) != 1 or len({target(p) for p in probes}) != len(probes):
             raise ValueError("expected distinct criteria for one inventory sequence")
         items, = groups
-    if not recipes and not at_join:
+    if not recipes and not at_join and not food:
         grants = [{"rcon": f"give Probe {items[-1]}"}]
     steps = [{"rcon": "tick freeze", "expect": "The game is frozen"}, {"join": "Probe"}]
+    if food:
+        steps.extend([{"rcon": "gamemode creative Probe", "expect": "Set Probe's game mode to Creative Mode"},
+                      {"hold": ["Probe", food, 0], "expect": "held"},
+                      {"rcon": f"execute if items entity Probe weapon.mainhand {food}", "expect": YES}])
     steps.extend({"rcon": f"give Probe {item}"} for item in items[:-1])
     owners = {}
     for tick in (0, 1):
@@ -131,6 +155,8 @@ def scenario(probes):
         name = "recipe-criteria"
     if at_join:
         name = "join-criterion"
+    if food:
+        name = "consume-criterion"
     return {"name": name, "profile": "flat-online", "steps": steps}, owners
 
 
@@ -165,8 +191,9 @@ def observations(case, owners, result):
             probe, planned, _ = owners[index]
             if planned != tick or step.get("end_game_time") != f"The game time is {base + tick} tick(s)":
                 raise ValueError("criterion outside frozen window")
-            if output in (YES, NO):
-                reads[probe["id"], "live", tick] = output == YES
+            positive = parity_adventure.PASS if parity_adventure.supported(probe) else YES
+            if output in (positive, NO):
+                reads[probe["id"], "live", tick] = output == positive
         elif step["kind"] == "rcon" and command.startswith("give "):
             if not isinstance(output, str) or not re.fullmatch(r"Gave 1 \[.+\] to Probe", output):
                 raise ValueError("failed item grant")
@@ -244,6 +271,18 @@ def verify_lane(folder, probes, result, reads, diffs):
     joined = next(i for i, s in enumerate(steps) if s["kind"] == "join")
     grants = [i for i, s in enumerate(steps) if s["kind"] == "rcon" and s["input"].startswith(("give ", "recipe give "))]
     at_join = len(probes) == 1 and join_criterion(probes[0])
+    food = food_item(probes[0]) if len(probes) == 1 else None
+    adventure = len(probes) == 1 and parity_adventure.supported(probes[0])
+    if adventure:
+        if grants:
+            raise ValueError("unexpected adventure grant")
+        window = parity_adventure.verify_action(folder, result, probes[0], joined)
+        grants = [window.start]
+    if food:
+        if grants:
+            raise ValueError("unexpected grant during consumption")
+        use, = [i for i, step in enumerate(steps) if step["kind"] == "use_item"]
+        grants = [use]
     if not grants and not at_join:
         raise ValueError("missing inventory grant")
     trace = folder / "traces/Probe.jsonl"
@@ -262,6 +301,15 @@ def verify_lane(folder, probes, result, reads, diffs):
             unlocks.verify_displays(trace, steps, recipe_steps)
     except wire.DecodeError as error:
         raise ValueError("invalid advancement packet") from error
+    if food:
+        if inventory.missing_actions(trace, steps, "Probe"):
+            raise ValueError("missing held food or use packet")
+        stats = read_json((folder / "world/players/stats" / f"{profile}.json").read_text())
+        count = stats["stats"]["minecraft:used"][food]
+        if type(count) is not int or count != 1 or stats.get("DataVersion") != 5141:
+            raise ValueError("invalid saved food use count")
+    if at_join or recipe_steps:
+        unlocks.verify_saved_book(folder, profile, recipe_steps)
     saved = read_json((folder / "world/players/advancements" / f"{profile}.json").read_text())
     times = saved_progress(saved)
     if at_join:
@@ -285,7 +333,17 @@ def verify_lane(folder, probes, result, reads, diffs):
         index, millis = awarded.get((name, criterion), (None, None))
         saved_time = times.get((name, criterion))
         expected = probe["details"]["award"]
-        if (index != grant or saved_time is None or saved_time.timestamp() != millis // 1000
+        in_window = index == grant
+        if food:
+            in_window = index in (grant, grant + 1)
+        if adventure:
+            in_window = index in window
+            root = parity_adventure.ROOT, "killed_something"
+            action, = [i for i, s in enumerate(steps) if s["kind"] == "rcon" and s["input"].startswith("damage ")]
+            if (root not in awarded or awarded[root][0] != action or root not in times
+                    or times[root].timestamp() != awarded[root][1] // 1000):
+                raise ValueError("missing adventure root award")
+        if (not in_window or saved_time is None or saved_time.timestamp() != millis // 1000
                 or reads.get((key, "live", 0)) is not False or reads.get((key, "live", 1)) is not expected):
             diffs.append({"kind": "run", "server": result["server"], "probe_id": key,
                           "error": "inconsistent advancement criterion evidence",

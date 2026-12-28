@@ -30,12 +30,12 @@ class ClientBlocks(unittest.TestCase):
                         dict(kind="leave", input="Probe")]
         self.update = packet("block_update", bytes(8) + b"\x01")
 
-    def replay(self, frames, authenticated=True):
+    def replay(self, frames, authenticated=True, *, protocol=779):
         world = decoders.World()
         world.registries["minecraft:dimension_type"] = [("minecraft:overworld", {"min_y": 0, "height": 16})]
         world.chunks.add((0, 0))
         world.sections[0, 0, 0] = [0] * 4096
-        rows = [dict(type="header", server="java-ref", protocol=779),
+        rows = [dict(type="header", server="java-ref", protocol=protocol),
                 *(frame | {"seq": i} for i, frame in enumerate(frames)),
                 dict(type="end", frames=len(frames), errors=[], encryption={"authenticated": authenticated})]
         self.path.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -50,6 +50,13 @@ class ClientBlocks(unittest.TestCase):
                        [packet("block_update", bytes(8) + b"\x01\x00"), marker(0), marker(1)]):
             with self.assertRaises(ValueError):
                 self.replay(frames)
+
+    def test_protocol_and_packet_ids_require_integers(self):
+        frames = [self.update, marker(0), marker(1)]
+        with self.subTest(field="protocol"), self.assertRaises(ValueError):
+            self.replay(frames, protocol=779.0)
+        with self.subTest(field="id"), self.assertRaises(ValueError):
+            self.replay([self.update | {"id": float(self.update["id"])}, *frames[1:]])
 
     def test_trace_and_read_must_match(self):
         frames = [self.update, marker(0), marker(1)]

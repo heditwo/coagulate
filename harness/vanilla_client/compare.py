@@ -20,8 +20,17 @@ TILE = 16
 
 
 def similar(result: dict, max_changed_fraction: float = 0.02, max_changed_tiles: float = 0.01) -> bool:
-    return bool(result.get("same_size")) and result["changed_fraction"] <= max_changed_fraction \
-        and result["changed_tile_fraction"] <= max_changed_tiles
+    tiles = result.get("tiles")
+    changed = result.get("changed_tiles")
+    pixels = result.get("changed_fraction")
+    fraction = result.get("changed_tile_fraction")
+    masked = result.get("masked_fraction")
+    return (result.get("same_size") is True and type(tiles) is int and type(changed) is int
+            and 0 < tiles and 0 <= changed <= tiles
+            and type(masked) in (int, float) and 0 <= masked < 1
+            and type(pixels) in (int, float) and 0 <= pixels <= max_changed_fraction
+            and type(fraction) in (int, float) and fraction == round(changed / tiles, 4)
+            and fraction <= max_changed_tiles)
 
 
 def is_sky(pixel: tuple) -> bool:

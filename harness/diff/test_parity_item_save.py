@@ -40,6 +40,17 @@ class ItemSaveTest(unittest.TestCase):
     def verify(self):
         parity_item_save.verify_inventory(self.folder, self.probe, self.reads)
 
+    def test_target_uses_final_pig_read_and_keeps_item_attribution(self):
+        probe = self.probe | {"id": "item/glass_bottle/entity", "entry": "minecraft:glass_bottle",
+                              "variant": "entity", "details": {"target": "minecraft:pig", "ticks": [0, 1, 4, 20]}}
+        reads = {(probe["id"], "live", tick): {"pig": str(tick)} for tick in parity_items.TICKS}
+        diffs = []
+        with patch.object(parity_item_save.parity_summon_save, "verify_save") as verify:
+            parity_item_save.verify_target(self.folder, probe, "java-ref", reads, diffs)
+            verify.assert_called_once_with(self.folder, [probe | {"entry": "minecraft:pig"}], "java-ref",
+                                           {(probe["id"], "live", 20): "20"}, diffs)
+        self.assertEqual(probe["entry"], "minecraft:glass_bottle")
+
     def test_matching_final_inventory(self):
         self.save([STACK])
         self.verify()

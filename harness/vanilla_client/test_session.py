@@ -1,55 +1,11 @@
 """Tests for the step checks of the real-client session (harness.vanilla_client.session), with a
 mocked RCON and no client."""
 
-import json
-from pathlib import Path
-import tempfile
 import types
 import unittest
 from unittest import mock
 
-from harness.vanilla_client import session, summary
-
-
-class SummaryTest(unittest.TestCase):
-    def saved_profile(self, folder):
-        profile = {"name": "smoke", "uuid": str(summary.offline_uuid("smoke"))}
-        (folder / "whitelist.json").write_text(json.dumps([profile]))
-        (folder / "usercache.json").write_text(json.dumps([profile | {"expiresOn": "2027-01-01 12:00:00 +0000"}]))
-        (folder / "server.log").write_text("smoke joined the game")
-
-    def test_save_errors_and_profile_contents(self):
-        with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
-            self.saved_profile(folder)
-            (folder / "server.log").write_text("Cannot save files: Invalid argument\nCannot save player data: error")
-            self.assertEqual(summary.persistence_errors(folder, "smoke"), ["2 server save errors"])
-            for name in ("whitelist.json", "usercache.json"):
-                self.saved_profile(folder)
-                path = folder / name
-                for text in (path.read_text().replace("smoke", "wrong"), "[]", "{"):
-                    path.write_text(text)
-                    self.assertIn(name, summary.persistence_errors(folder, "smoke")[0])
-
-    def test_requires_all_lanes_and_comparisons(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            labels = ["java-ref", "java-ref-2"]
-            for label in labels:
-                (root / label).mkdir()
-                self.saved_profile(root / label)
-                (root / label / "report.json").write_text(json.dumps(
-                    {"server": label, "username": "smoke", "ok": True, "steps": [], "errors": []}))
-            self.assertTrue(summary.summarize(root, labels[:1], 0)["ok"])
-            missing = summary.summarize(root, labels, 0)
-            self.assertFalse(missing["ok"])
-            self.assertEqual(len(missing["compare"]), 12)
-            for name in missing["compare"]:
-                (root / f"compare-{name}.json").write_text('{"similar": true}')
-            self.assertTrue(summary.summarize(root, labels, 0)["ok"])
-            self.assertFalse(summary.summarize(root, labels, 1)["ok"])
-            (root / "java-ref-2" / "report.json").unlink()
-            self.assertFalse(summary.summarize(root, labels, 0)["ok"])
+from harness.vanilla_client import session
 
 
 def run_break_and_place(replies: dict) -> dict:
@@ -66,10 +22,71 @@ def run_break_and_place(replies: dict) -> dict:
     return steps
 
 
+class MovementTest(unittest.TestCase):
+    def setUp(self):
+        self.client = session.Session.__new__(session.Session)
+        self.client.args = types.SimpleNamespace(username="smoke")
+        self.client.step = mock.Mock()
+        self.client.xdo = mock.Mock()
+        self.client.screenshot = mock.Mock()
+        self.enterContext(mock.patch.object(session.time, "sleep"))
+
+    def test_vectors_need_finite_typed_values_for_this_player(self):
+        prefix = "smoke has the following entity data: "
+        self.client.rcon_command = mock.Mock(return_value=prefix + "[0.5d, 240.0d, 5.0d]")
+        self.assertEqual(self.client.position(), [0.5, 240, 5])
+        for bad in ("[1d, 240d, 1E999d]", "[0d, 240d, 2f]", "[0d, 240d, 3d] trailing", "0d, 240d, 3d"):
+            self.client.rcon_command.return_value = prefix + bad
+            self.assertIsNone(self.client.position())
+        self.client.rcon_command.return_value = "Alice has the following entity data: [0.5d, 240.0d, 2.0d]"
+        self.assertIsNone(self.client.position())
+        for bad in ("[0f, 91f]", "[1E999f, 0f]", "[0d, 30d]"):
+            self.client.rcon_command.return_value = prefix + bad
+            self.assertIsNone(self.client.rotation())
+
+    def test_camera_reset_requires_the_exact_position_and_rotation(self):
+        for pos, rot, valid in (([0.5, 240, 0.5], [0, 30], True), ([0.5, 239, 0.5], [0, 30], False),
+                                ([0.5, 240, 0.5], [4, 30], False), (None, None, False)):
+            self.client.report = {"errors": []}
+            self.client.rcon_command = mock.Mock(return_value=session.teleport_reply("smoke"))
+            self.client.position = mock.Mock(return_value=pos)
+            self.client.rotation = mock.Mock(return_value=rot)
+            self.client.fixed_view("walk")
+            self.assertEqual(not self.client.report["errors"], valid)
+
+    def test_forward_motion_is_south_from_the_platform_origin(self):
+        for after in ([0.5, 240, 4.8], [0.5, 240, -4], [4.5, 240, 0.5], [0.5, 239, 5], [0.5, 240, 100], None):
+            self.client.position = mock.Mock(side_effect=[[0.5, 240, 0.5], after])
+            self.client.smoke_walk()
+            self.assertEqual(self.client.step.call_args.args[1], after == [0.5, 240, 4.8])
+
+    def test_look_requires_a_right_turn_and_downward_pitch(self):
+        for after in ([22.5, 39], [360, 32], [-20, 39], [22.5, 25], [22.5, 30], None):
+            self.client.rotation = mock.Mock(side_effect=[[0, 30], after])
+            self.client.smoke_look()
+            self.assertEqual(self.client.step.call_args.args[1], after == [22.5, 39])
+
+    def test_inventory_needs_all_four_rows_of_bevelled_slots(self):
+        image = mock.Mock(size=(854, 480))
+        image.getpixel.side_effect = lambda pos: (55,) * 3 if pos[0] % 36 == 12 else (255,) * 3
+        self.assertTrue(session.inventory_grid(image))
+        image.getpixel.side_effect = None
+        image.getpixel.return_value = (55,) * 3
+        self.assertFalse(session.inventory_grid(image))
+
+
 class BreakAndPlaceTest(unittest.TestCase):
-    GOOD = {"execute if block 0 239 1 minecraft:grass_block": "Test passed",
+    GOOD = {"tp ": "Teleported smoke to 0.500000, 240.000000, 0.500000",
+            "give ": "Gave 4 [Dirt] to smoke",
+            "data get ": 'smoke has the following entity data: {count: 4, id: "minecraft:dirt"}',
+            "execute if block 0 239 1 minecraft:grass_block": "Test passed",
             "execute if block 0 239 1 minecraft:air": "Test passed",
             "execute if block 0 239 1 minecraft:dirt": "Test passed"}
+
+    def test_invalid_grants_or_inventory_reads_fail(self):
+        for key in ("tp ", "give ", "data get ", "execute if block 0 239 1 minecraft:grass_block"):
+            for reply in ("", "<rcon error: closed>", "Test passed. Count: 0"):
+                self.assertEqual(run_break_and_place(self.GOOD | {key: reply}), {"break_block": False, "place_block": False})
 
     def test_real_break_and_place(self):
         self.assertEqual(run_break_and_place(self.GOOD), {"break_block": True, "place_block": True})

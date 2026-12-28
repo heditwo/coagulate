@@ -48,7 +48,7 @@ def check_batch(folder, rows, image):
 def check_lane(rows, lane, result, variant="placement", *, failed=None):
     """Collect negative placement assertions only after the entire lane validates."""
     if (variant not in ("placement", "debug") or result.get("server") != lane or result.get("scenario") != variant
-            or result.get("error") or result.get("bots") != {}):
+            or result.get("error") or result.get("errors") or result.get("bots") != {}):
         raise ValueError(f"Invalid placement lane: {lane}")
     records = iter(result["steps"])
     negatives = set()

@@ -6,6 +6,13 @@ namespace coagulate.game
 
 pub struct PackSystem {
     repo: datapack.PackRepository = datapack.PackRepository.new()
+    /// A function library that a reload made while a command held the command state; the command
+    /// system takes it after the command (apply_pending_functions).
+    pending_functions: Option<commands.FunctionLibrary> = .None
+    /// /datapack and /reload work that needs files (PendingPackWork).
+    pending: Vec<PendingPackWork> = []
+    /// The tags of the registries of the selected packs (Update Tags after a reload).
+    tags: Vec<datapack.RegistryTags> = []
     /// The world's data configuration; `.None` until the packs loaded.
     config: Option<datapack.WorldDataConfiguration> = .None
     function_level: u8 = 2
@@ -43,6 +50,7 @@ pub struct PackLoad {
     result: PackStartResult = PackStartResult {}
     system: PackSystem = PackSystem {}
     data: Option<datapack.ReloadableData> = .None
+    tags: Vec<datapack.RegistryTags> = []
 }
 
 /// The pack part of the server start (Main.loadOrCreateConfig, WorldLoader.load): discovery,
@@ -88,7 +96,10 @@ pub fn load_server_packs(world_dir: str, player_dir: str, start: PackStart) -> P
         return load
     }
     for l in data.functions.errors { load.result.errors.push(l.clone()) }
-    load.system = PackSystem { repo, config: .Some(configured.config), function_level: start.function_level }
+    let (tags, tag_log) = datapack.load_existing_registry_tags(mut resources)
+    for l in tag_log { load.result.errors.push(l.clone()) }
+    load.tags = tags
+    load.system = PackSystem { repo, config: .Some(configured.config), function_level: start.function_level, pending_functions: .None, pending: [], tags: load.tags.clone() }
     load.data = .Some(data)
     load
 }
@@ -104,14 +115,6 @@ pub fn World.apply_server_packs(mut w: World, move load: PackLoad) {
     w.gameplay.set_advancements(data.advancements)
 }
 
-/// Both steps at once, for tests and tools that have a world already.
-pub fn World.datapack_start(mut w: World, start: PackStart) -> PackStartResult needs { std.sys.Fs } {
-    let load = load_server_packs(w.core.settings.world_dir, w.core.settings.player_dir, start)
-    let result = load.result.clone()
-    if result.problem.is_none() { w.apply_server_packs(load) }
-    result
-}
-
 /// ServerFunctionManager.tick: #minecraft:load once after a (re)load, then #minecraft:tick,
 /// while the tick rate manager runs normally.
 pub fn World.datapack_server_tick(mut w: World, runs_normally: bool) {
@@ -123,5 +126,225 @@ pub fn World.datapack_server_tick(mut w: World, runs_normally: bool) {
     commands.tick_functions(mut w, mut state, tree)
     w.commands.tree = tree
     w.restore_command_state(state)
+    w.apply_pending_functions()
     w.flush_command_packets()
+}
+// ---- /datapack and /reload (DataPackCommand, ReloadCommand, MinecraftServer.reloadResources) ----
+
+pub fn World.pack_features(w: World) -> Vec<str> {
+    match w.packs.config {
+        .Some(c) => c.features.clone(),
+        .None => datapack.default_feature_flags(),
+    }
+}
+
+/// Work of /datapack and /reload that reads or writes files. A command runs without file
+/// access, so it queues this and the tick thread finishes it right after the command
+/// (finish_pack_commands), before the reply goes out.
+pub enum PendingPackWork {
+    List { src: commands.Source, kind: datapack.ListKind }
+    Create { src: commands.Source, id: str, description: commands.Component }
+    Reload { src: commands.Source, selection: Vec<str> }
+    ReloadCommand { src: commands.Source }
+}
+
+/// /datapack: enable and disable check their pack at once, as getPack does, and send their
+/// message; the reload, the lists and create follow in finish_pack_commands.
+pub fn World.datapack_command(mut w: World, src: commands.Source, args: commands.DatapackArgs) -> Result<i32, commands.Fail> {
+    let features = w.pack_features()
+    match args {
+        .List => w.packs.pending.push(.List { src: src.clone(), kind: .All }),
+        .ListAvailable => w.packs.pending.push(.List { src: src.clone(), kind: .Available }),
+        .ListEnabled => w.packs.pending.push(.List { src: src.clone(), kind: .Enabled }),
+        .Enable { name, placement, existing } => {
+            let place = match placement {
+                "first" => datapack.Placement.First,
+                "last" => datapack.Placement.Last,
+                "before" => datapack.Placement.Before { existing: existing.clone() },
+                "after" => datapack.Placement.After { existing: existing.clone() },
+                _ => datapack.Placement.Default,
+            }
+            let made: Result<datapack.PackCommandOutcome, commands.Fail> = try { .Ok(datapack.datapack_enable(w.packs.repo, name, place, features)?) } catch { f => .Err(f) }
+            let o = made?
+            return .Ok(w.queue_pack_outcome(src, o))
+        },
+        .Disable { name } => {
+            let made: Result<datapack.PackCommandOutcome, commands.Fail> = try { .Ok(datapack.datapack_disable(w.packs.repo, name, features)?) } catch { f => .Err(f) }
+            let o = made?
+            return .Ok(w.queue_pack_outcome(src, o))
+        },
+        .Create { id, description } => {
+            w.packs.pending.push(.Create { src: src.clone(), id: id.clone(), description: description.clone() })
+            return .Ok(1)
+        },
+    }
+    .Ok(0)
+}
+
+priv fn World.queue_pack_outcome(mut w: World, src: commands.Source, move o: datapack.PackCommandOutcome) -> i32 {
+    for m in o.messages { src.success(mut w, m.text, m.broadcast) }
+    if o.reload is .Some(selection) { w.packs.pending.push(.Reload { src: src.clone(), selection }) }
+    o.result
+}
+
+/// /reload after its "Reloading!" message.
+pub fn World.reload_command(mut w: World, src: commands.Source) {
+    w.packs.pending.push(.ReloadCommand { src: src.clone() })
+}
+
+/// Runs the queued pack work in order (see PendingPackWork).
+pub fn World.finish_pack_commands(mut w: World) needs { std.sys.Fs } {
+    if w.packs.pending.is_empty() { return }
+    let work = std.mem.replace(mut w.packs.pending, [])
+    for job in move work {
+        match job {
+            .List { src, kind } => {
+                let features = w.pack_features()
+                let o = datapack.datapack_list(mut w.packs.repo, kind, features)
+                for line in o.log { w.core.logs.push(line.clone()) }
+                for m in o.messages { src.success(mut w, m.text, m.broadcast) }
+            },
+            .Create { src, id, description } => {
+                let made: Result<datapack.PackCommandOutcome, commands.Fail> = try { .Ok(datapack.datapack_create(std.path.join(w.core.settings.world_dir, "datapacks"), id, description)?) } catch { f => .Err(f) }
+                match made {
+                    .Ok(o) => { for m in o.messages { src.success(mut w, m.text, m.broadcast) } },
+                    .Err(f) => src.failure(mut w, f.message),
+                }
+            },
+            .Reload { src, selection } => {
+                if !w.reload_packs(selection) { src.failure(mut w, commands.tr("commands.reload.failure")) }
+            },
+            .ReloadCommand { src } => {
+                let disabled: Vec<str> = match w.packs.config {
+                    .Some(c) => c.data_packs.disabled.clone(),
+                    .None => [],
+                }
+                let o = datapack.reload_command(mut w.packs.repo, disabled)
+                for line in o.log { w.core.logs.push(line.clone()) }
+                if o.reload is .Some(selection) {
+                    if !w.reload_packs(selection) { src.failure(mut w, commands.tr("commands.reload.failure")) }
+                }
+            },
+        }
+    }
+    w.apply_pending_functions()
+    w.flush_command_packets()
+}
+
+/// MinecraftServer.reloadResources with the packs in `selection`: everything loads first; on a
+/// registry error nothing changes (vanilla logs "Failed to execute reload" and keeps the old
+/// data). Otherwise the selection, the world's configuration, the functions, recipes and
+/// advancements are replaced, and each player's advancements are reloaded from their saved form.
+pub fn World.reload_packs(mut w: World, selection: Vec<str>) -> bool needs { std.sys.Fs } {
+    let packs: Vec<datapack.PackResources> = []
+    for id in selection {
+        if w.packs.repo.index_of(id) is .Some(i) { packs.push(w.packs.repo.available[i].open()) }
+    }
+    let resources = datapack.ResourceManager.new(packs)
+    for l in resources.log { w.core.logs.push(l.clone()) }
+    let data = datapack.load_reloadable_data(mut resources, w.item_schemas, commands.Tree.vanilla(), w.packs.function_level)
+    for l in data.registries.log { w.core.logs.push(l.clone()) }
+    if data.failed() {
+        for l in datapack.registry_error_report(data.registries.errors) { w.core.logs.push(l.clone()) }
+        w.core.logs.push("Failed to execute reload")
+        return false
+    }
+    for l in data.functions.errors { w.core.logs.push(l.clone()) }
+    let (tags, tag_log) = datapack.load_existing_registry_tags(mut resources)
+    for l in tag_log { w.core.logs.push(l.clone()) }
+    w.packs.tags = tags
+    w.packs.repo.set_selected(selection)
+    let packs_config = datapack.selected_config(w.packs.repo)
+    let features = w.pack_features()
+    w.packs.config = .Some(datapack.WorldDataConfiguration { data_packs: packs_config, features })
+    w.packs.pending_functions = .Some(data.functions)
+    // GAP: furnaces and campfires keep the vanilla recipes (#2454).
+    w.gameplay.recipes = data.recipes
+    // PlayerList.saveAll, then the new tree, then PlayerAdvancements.reload from the saved form.
+    let saved: Vec<(u64, str)> = []
+    for i in 0..w.players.len() {
+        let id = w.players[i].entity_id
+        saved.push((id.to_u64(), w.gameplay_advancements(id)))
+    }
+    w.gameplay.set_advancements(data.advancements)
+    for s in saved { w.gameplay.reload_player_advancements(s.0, s.1) }
+    // PlayerList.reloadResources: Update Tags, Update Recipes and the initial recipe book to every
+    // player.
+    let tags_payload = w.update_tags_payload()
+    let recipes_payload = w.update_recipes_payload()
+    for i in 0..w.players.len() {
+        w.players[i].outbox.push(tags_payload.clone())
+        w.players[i].outbox.push(recipes_payload.clone())
+        w.gameplay.send_initial_recipe_book(w.players[i].entity_id.to_u64())
+    }
+    for e in w.gameplay.take_events() {
+        let (target, payload) = event_payload(w.gameplay.items, e)
+        for i in 0..w.players.len() {
+            if target != 0 && w.players[i].entity_id.to_u64() == target { w.players[i].outbox.push(payload.clone()) }
+        }
+    }
+    true
+}
+
+/// The command system takes the function library of a reload once the command has finished.
+pub fn World.apply_pending_functions(mut w: World) {
+    let .Some(lib) = std.mem.replace(mut w.packs.pending_functions, .None) else { return }
+    w.commands.state.functions = lib
+}
+
+priv fn push_var_int_u(mut out: std.bytes.Bytes, v: u64) {
+    let x = v
+    while x >= 0x80 {
+        out.push_byte(((x & 0x7F) | 0x80).to_u8())
+        x >>= 7
+    }
+    out.push_byte(x.to_u8())
+}
+
+priv fn push_tag_string(mut out: std.bytes.Bytes, s: str) {
+    push_var_int_u(mut out, s.len())
+    out.push_str(s)
+}
+
+/// The body of clientbound Update Tags from the tags of the selected packs (the registry order
+/// and format of vanilla.config.push_update_tags).
+pub fn update_tags_body(tags: [datapack.RegistryTags]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_var_int_u(mut out, vanilla.config.tag_registries().len())
+    for r in vanilla.config.tag_registries() {
+        let name = r.name()
+        push_tag_string(mut out, name.clone())
+        let found = for l in tags {
+            if l.registry == name { break Option<Vec<(str, Vec<u32>)>>.Some(l.tags.clone()) }
+        } else { Option<Vec<(str, Vec<u32>)>>.None }
+        let .Some(list) = found else {
+            push_var_int_u(mut out, 0)
+            continue
+        }
+        // The tags of a registry go out in name order (the order of the vanilla table).
+        let ordered = list.clone()
+        for i in 1..ordered.len() {
+            let k = i
+            while k > 0 && ordered[k].0 < ordered[k - 1].0 {
+                ordered.swap(k, k - 1)
+                k -= 1
+            }
+        }
+        push_var_int_u(mut out, ordered.len())
+        for t in ordered {
+            push_tag_string(mut out, t.0.clone())
+            push_var_int_u(mut out, t.1.len())
+            for id in t.1 { push_var_int_u(mut out, id.to_u64()) }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The Update Tags payload in the play state for the loaded tags.
+pub fn World.update_tags_payload(w: World) -> Vec<u8> {
+    let body = update_tags_body(w.packs.tags)
+    let out = std.bytes.Bytes.new()
+    protocol.push_var_u64(mut out, coagulate.packets.out_id(.Play, "update_tags").to_u64())
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
 }

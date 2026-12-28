@@ -60,13 +60,15 @@ Entities and players are `u64` handles that the host chooses (for example the en
 
 ## Implemented commands
 
-seed, list, stop, kill, difficulty, gamemode, defaultgamemode, setblock, fill, forceload, time, weather, gamerule, tick, save-all, save-on, save-off, teleport/tp, op, deop, scoreboard, trigger, team, schedule, function, return, data, tag, random, version, worldborder, kick, ban, ban-ip, banlist, pardon, pardon-ip, whitelist, say, me, msg/tell/w, teammsg/tm, tellraw, title, bossbar, help, setworldspawn, spawnpoint, setidletimeout, effect, experience/xp, ride, rotate, spectate, transfer, summon, damage, playsound, stopsound, give, clear, recipe, advancement, attribute, particle, enchant, swing, dialog, stopwatch, clone, fillbiome, locate, spreadplayers, compute.
+seed, list, stop, kill, difficulty, gamemode, defaultgamemode, setblock, fill, forceload, time, weather, gamerule, tick, save-all, save-on, save-off, teleport/tp, op, deop, scoreboard, trigger, team, schedule, function, return, data, tag, random, version, worldborder, kick, ban, ban-ip, banlist, pardon, pardon-ip, whitelist, say, me, msg/tell/w, teammsg/tm, tellraw, title, bossbar, help, setworldspawn, spawnpoint, setidletimeout, effect, experience/xp, ride, rotate, spectate, transfer, summon, damage, playsound, stopsound, give, clear, recipe, advancement, attribute, particle, enchant, swing, dialog, stopwatch, clone, fillbiome, locate, spreadplayers, compute, waypoint.
 
 execute: as, at, positioned, rotated, facing, align, anchored, in, store (score, block, entity, storage, bossbar), if/unless (block, blocks, data, dimension, entity, function, loaded, score), run.
 
 ## Known gaps (failing parity until fixed)
 
-- Not yet ported: datapack, reload, debug, jfr, perf, fetchprofile (vanilla answers it later, from another thread), place, waypoint.
+- debug, perf and jfr: the commands exist; the profiling Host ops (profiler, metrics, JFR, trace file) have default no-op bodies until the server wires them. perf stop delivers the stopped and report messages during the command, not from the next tick and IO thread as vanilla does.
+- posteffect and waypoint: the commands exist; the server's Host ops are not wired yet (`post_effects`/`add_post_effect`/`remove_post_effect`/`clear_post_effects` and the player file field, and `waypoints`/`waypoint_icon`/`set_waypoint_icon` with the waypoint packets' style and color).
+- Not yet ported: datapack, reload, fetchprofile (vanilla answers it later, from another thread), place.
 - loot: the server keeps no random sequences per world yet (each loot table with a random_sequence starts a fresh sequence); give, insert and replace block wait for gameplay's Inventory.add and Container.canPlaceItem (give adds nothing, every slot accepts), spawn makes no item entity yet; kill sees only the type, position, tags and score holder of the entities.
 - compute, data modify ... compute and execute if predicate: entities in the loot context have only their type, position, tags and score holder (the server's full loot data is not wired yet); clocks and locations are not in the context.
 - item: slots of entities other than players answer nothing until the entities lead's slots exist; item modifiers get no this_entity loot data and no level random yet.

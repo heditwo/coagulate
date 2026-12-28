@@ -13,6 +13,19 @@ pub struct EntityMemory {
     priv sulfur_eruption: Map<i64, i64> = Map.new()
     priv sensors: Map<i64, SensorMemory> = Map.new()
     priv gateways: Map<i64, GatewayMemory> = Map.new()
+    priv conduits: Map<i64, ConduitMemory> = Map.new()
+    priv hearts: Map<i64, Heart> = Map.new()
+    priv brushables: Map<i64, BrushCounters> = Map.new()
+    /// Beehives whose updateShape saw a fire: the release runs right after the shape update,
+    /// where the hosts are in reach (BeehiveBlock.updateShape).
+    priv hive_fire_releases: Vec<(i32, i32, i32)> = []
+    priv vibration_avoided: Vec<i32> = []
+    /// TestBlockEntity.triggered.
+    priv test_triggered: Set<i64> = Set.new()
+    /// TrialSpawnerStateData.displayEntity (whether one exists) and dispensing.
+    priv trial_spawners: Map<i64, TrialSpawnerMemory> = Map.new()
+    /// VaultServerData.lastInsertFailTimestamp.
+    priv vault_fails: Map<i64, i64> = Map.new()
 }
 
 /// The generation of the ticker at a position, or -1 when there is none.
@@ -39,6 +52,12 @@ priv fn peek_block_entity(level: world.Level, x: i32, y: i32, z: i32) -> Option<
 priv fn save_block_entity(mut level: world.Level, x: i32, y: i32, z: i32, data: nbt.Compound) {
     let .Some(be) = level.block_entity(x, y, z) else { return }
     level.put_block_entity(x, y, z, world.BlockEntity { kind: be.kind.clone(), data: data.clone() })
+}
+
+/// A field change of a ticker that vanilla makes without setChanged: the chunk stays saved.
+priv fn store_quietly(mut level: world.Level, x: i32, y: i32, z: i32, data: nbt.Compound) {
+    let .Some(be) = level.block_entity(x, y, z) else { return }
+    level.store_block_entity_quietly(x, y, z, world.BlockEntity { kind: be.kind.clone(), data: data.clone() })
 }
 
 /// Level.sendBlockUpdated with the same state: clients get the block entity update tag.
@@ -242,8 +261,37 @@ pub fn Context.entity_block_analog_output(cx: Context, level: world.Level, state
         .ChiseledBookShelf => .Some(bookshelf_analog_output(level, x, y, z)),
         .Shelf => .Some(shelf_analog_output(cx.items, level, state, x, y, z, dir)),
         .SculkSensor | .CalibratedSculkSensor => .Some(sculk_sensor_analog_output(level, state, x, y, z)),
+        .CreakingHeart => .Some(cx.creaking_heart_analog_output(state, x, y, z)),
         _ => .None,
     }
+}
+
+/// The slot count of the Container block entities that keep BlockEntity.preRemoveSideEffects
+/// (Containers.dropContents), and whether they are RandomizableContainers; 0 for the others.
+priv fn Context.dropped_container(cx: Context, old: u32) -> (u64, bool) {
+    match cx.kind(old) {
+        .Chest | .TrappedChest | .CopperChest | .WeatheringCopperChest | .Barrel => (27, true),
+        .Dispenser | .Dropper | .Crafter => (9, true),
+        .Hopper => (5, true),
+        .BrewingStand => (5, false),
+        _ => (0, false),
+    }
+}
+
+/// LecternBlockEntity.preRemoveSideEffects: the book pops out a quarter block toward the facing.
+priv fn Context.lectern_removed(mut cx: Context, mut level: world.Level, old: u32, x: i32, y: i32, z: i32, data: nbt.Compound) needs { Host } {
+    if prop(old, "has_book") != "true" { return }
+    let .Some(t) = data.get("Book") else { return }
+    let book = saved_stack(cx.items, t.to_owned())
+    let (sx, sz): (f32, f32) = match prop(old, "facing") {
+        "north" => (0.0, -1.0),
+        "south" => (0.0, 1.0),
+        "west" => (-1.0, 0.0),
+        _ => (1.0, 0.0),
+    }
+    let xo: f32 = 0.25 * sx
+    let zo: f32 = 0.25 * sz
+    EntityHost.spawn_item(mut level, x.to_f64() + 0.5 + xo.to_f64(), (y + 1).to_f64(), z.to_f64() + 0.5 + zo.to_f64(), book)
 }
 
 /// LevelChunk.setBlockState when the block entity `be` of `old` goes:
@@ -253,18 +301,39 @@ pub fn Context.block_entity_removed(mut cx: Context, mut level: world.Level, x: 
     let key: i64 = pos_key(x, y, z)
     let _ = cx.entity_memory.bells.remove(key)
     let _ = cx.entity_memory.sign_editors.remove(key)
+    let _ = cx.entity_memory.brushables.remove(key)
+    let _ = cx.entity_memory.test_triggered.remove(key)
+    let _ = cx.entity_memory.trial_spawners.remove(key)
     match cx.kind(old) {
+        .CreakingHeart => if side_effects { cx.creaking_heart_removed(mut level, x, y, z, be.data) },
+        .SculkShrieker => if side_effects { cx.sculk_shrieker_removed(mut level, old, x, y, z, be.data) },
+        .Shelf => if side_effects { drop_contents(mut level, x, y, z, items_of(cx.items, be.data, 3)) },
         .Campfire => if side_effects { drop_contents(mut level, x, y, z, items_of(cx.items, be.data, 4)) },
         .ChiseledBookShelf => if side_effects { drop_contents(mut level, x, y, z, items_of(cx.items, be.data, 6)) },
         .DecoratedPot => if side_effects {
             let items: Vec<nbt.Compound> = if be.data.contains("LootTable") { GameplayHost.removed_container_loot(mut cx, mut level, x, y, z, be.data, 1) } else { [pot_item(cx.items, be.data)] }
             drop_contents(mut level, x, y, z, items)
         },
+        .Lectern => if side_effects { cx.lectern_removed(mut level, old, x, y, z, be.data) },
+        .Furnace | .BlastFurnace | .Smoker => if side_effects {
+            drop_contents(mut level, x, y, z, items_of(cx.items, be.data, 3))
+            GameplayHost.furnace_removed_experience(mut cx, mut level, x, y, z, be.data)
+        },
         .Jukebox => {
             if side_effects { cx.jukebox_removed(mut level, x, y, z, old, be.data) }
             EntityHost.game_event(mut level, "minecraft:jukebox_stop_play", x, y, z, -1)
             level.emit(.Level { event: 1011, x, y, z, data: 0, global: false, except: 0 })
         },
-        _ => {},
+        _ => if side_effects {
+            let (size, randomizable) = cx.dropped_container(old)
+            if size > 0 {
+                let items: Vec<nbt.Compound> = if randomizable && be.data.contains("LootTable") {
+                    GameplayHost.removed_container_loot(mut cx, mut level, x, y, z, be.data, size.to_i32())
+                } else {
+                    items_of(cx.items, be.data, size)
+                }
+                drop_contents(mut level, x, y, z, items)
+            }
+        },
     }
 }

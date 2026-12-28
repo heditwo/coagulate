@@ -4,13 +4,36 @@ from collections import defaultdict
 from itertools import zip_longest
 from random import Random
 
-from harness.diff import parity_advancements, parity_recipe_unlocks
+from harness.diff import parity_advancements, parity_map, parity_recipe_unlocks
 
 
 def partition(group, probe):
     variant = probe["variant"]
+    if group == "recipes" and variant in getattr(parity_map, "RECIPE_VARIANTS", ()):
+        if variant in ("crafting_table", "stonecutter"):
+            from harness.diff import parity_crafting
+            return (variant, ()) if parity_crafting.supported(probe) else None
+        return variant, ()
+    if group == "loot" and variant in getattr(parity_map, "LOOT_VARIANTS", ()):
+        from harness.diff import parity_loot, parity_shearing
+        return (variant, ()) if parity_loot.supported(probe) or parity_shearing.supported(probe) else None
+    if group == "dimensions" and variant in getattr(parity_map, "DIMENSION_VARIANTS", ()):
+        from harness.diff import parity_dimensions
+        return (variant, ()) if parity_dimensions.supported(probe) else None
+    if group == "commands" and variant in getattr(parity_map, "COMMAND_VARIANTS", ()):
+        from harness.diff import parity_commands
+        return (variant, ()) if parity_commands.supported(probe) else None
+    if group == "portals" and variant == getattr(parity_map, "PORTAL_VARIANT", None):
+        return variant, ()
+    if group == "packs" and variant in getattr(parity_map, "PACK_VARIANTS", ()):
+        from harness.diff.parity_packs import PROFILES
+        return (variant, ()) if probe["entry"] in PROFILES else None
     if group == "advancements":
         trigger = probe["entry"]
+        if hasattr(parity_advancements, "parity_adventure") and parity_advancements.parity_adventure.supported(probe):
+            return "adventure", (probe["id"],)
+        if hasattr(parity_advancements, "food_item") and parity_advancements.food_item(probe):
+            return "consume", (probe["id"],)
         if trigger == "minecraft:inventory_changed":
             return "inventory", parity_advancements.required_items(probe)
         if trigger == parity_recipe_unlocks.TRIGGER:
@@ -26,6 +49,32 @@ def partition(group, probe):
     return None
 
 
+def timed_batches(rows, limit):
+    pending = {(row["pos"][0], row["pos"][2]): row for row in rows}
+    if len(pending) != len(rows):
+        raise ValueError("duplicate timed pad")
+    # A teleport covers 32 blocks. Closer pads cannot share a world.
+    offsets = [(x, z) for x in range(-32, 33, 16) for z in range(-32, 33, 16) if max(abs(x), abs(z)) == 32]
+
+    def available(x, z):
+        return (x, z) in pending and all(max(abs(x - a), abs(z - b)) >= 32 for a, b in batch)
+
+    while pending:
+        batch = []
+        for x, z in pending:
+            if not available(x, z):
+                continue
+            batch.append((x, z))
+            for dx, dz in offsets:
+                if len(batch) == limit:
+                    break
+                if available(x + dx, z + dz):
+                    batch.append((x + dx, z + dz))
+            if len(batch) == limit:
+                break
+        yield [pending.pop(pos) for pos in batch]
+
+
 def block_batches(rows, variant):
     limit = 96 if variant == "debug" else 8
     # Keep nearby chunk tickets together. Leave at least one unused pad between active changes.
@@ -33,8 +82,16 @@ def block_batches(rows, variant):
         x, _, z = row["pos"]
         return x >> 8, z >> 8, x >> 6, z >> 6, x, z
 
+    ordered = sorted(rows, key=region)
+    if variant in ("gravity", "water", "update"):
+        yield from timed_batches(ordered, limit)
+        return
     batch = []
-    for row in sorted(rows, key=region):
+    for row in ordered:
+        # These blocks disappear on the unsupported placement pads and can leave ticks or drops.
+        if variant == "placement" and row["entry"] in ("minecraft:fire", "minecraft:redstone_wire"):
+            yield [row]
+            continue
         x, _, z = row["pos"]
         adjacent = variant != "debug" and any(
             max(abs(x - other["pos"][0]), abs(z - other["pos"][2])) < 32 for other in batch)
@@ -46,12 +103,21 @@ def block_batches(rows, variant):
         yield batch
 
 
-def queues(plan, seed=0):
+def queues(plan, seed=0, *, unsupported=None):
     by_input = defaultdict(list)
     for row in plan:
         group = row["group"]
-        key = partition(group, row)
+        try:
+            key = partition(group, row)
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            if group != "advancements":
+                raise
+            if unsupported is not None:
+                unsupported[row["id"]] = f"{type(error).__name__}: {error}"
+            continue
         if key is None:
+            if unsupported is not None:
+                unsupported[row["id"]] = f"no runner for {group}/{row['variant']}"
             continue
         variant, inputs = key
         probe = row.copy()
@@ -66,7 +132,8 @@ def queues(plan, seed=0):
             result[f"{group}/{variant}"].extend(parts)
             continue
         size = 256
-        if group in ("items", "gametests") or variant == "random_tick":
+        if (group in ("items", "gametests", "portals", "packs", "commands", "dimensions", "loot")
+                or variant in ("random_tick", "crafting_table", "stonecutter")):
             size = 1
         elif variant == "recipe_unlock":
             size = 16

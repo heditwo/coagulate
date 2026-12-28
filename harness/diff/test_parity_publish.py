@@ -1,5 +1,7 @@
 """Publication controls for sampled parity results."""
 
+import fcntl
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,23 +28,49 @@ class PublishTest(unittest.TestCase):
         selected, populations = parity_sample.draw(self.plan, 3, 42)
         statuses = {selected[0]["id"]: "pass", selected[1]["id"]: "fail"}
         self.latest, self.sample = parity_sample.report(self.commit, 42, populations, selected, statuses)
+        self.binary = self.run / "source/harness/coagulate/bin/coagulate"
+        self.binary.parent.mkdir(parents=True)
+        self.binary.write_bytes(b"pinned build")
+        self.latest.update(candidate_sha256=hashlib.sha256(self.binary.read_bytes()).hexdigest(),
+                           started_at="1999-01-01T00:00:00+00:00", stop_reason="queues_exhausted",
+                           unsupported=1, verified_rows=2)
 
     def publish(self):
         (self.run / "latest.json").write_text(json.dumps(self.latest))
         (self.run / "sample.json").write_text(json.dumps(self.sample))
         publisher.publish(self.run, self.commit)
 
-    def test_publish_by_owner_and_replace_latest_last(self):
+    def snapshot(self):
+        return {p: p.read_bytes() for p in self.output.glob("*.json")}
+
+    def test_failed_first_write_leaves_no_public_links(self):
+        with patch.object(Path, "write_text", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            publisher.publish_generation(self.home, {"latest.json": self.latest})
+        self.assertEqual(list(self.home.iterdir()), [self.run])
+
+    def test_retry_after_interruption_before_first_public_link(self):
+        with patch.object(publisher, "link_reports", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            self.publish()
+        generation = (self.output / "current").resolve(strict=True)
+        self.assertEqual(self.snapshot(), {})
+        self.publish()
+        self.assertEqual((self.output / "current").resolve(), generation)
+        self.assertEqual({path.name for path in self.snapshot()}, {"failures.json", "sample.json", "latest.json"})
+
+    def test_publish_by_owner_with_readable_links(self):
         order = []
         replace = Path.replace
 
         def record(source, target):
-            order.append(target.name)
-            return replace(source, target)
+            result = replace(source, target)
+            if target.is_symlink():
+                self.assertTrue(target.exists())
+                order.append(target.name)
+            return result
 
         with patch.object(Path, "replace", record):
             self.publish()
-        self.assertEqual(order, ["failures.json", "sample.json", "latest.json"])
+        self.assertEqual(order, ["current", "failures.json", "sample.json", "latest.json"])
         self.ledger.assert_called_once_with(self.home / ".local/share/coagulate/ledger.sqlite", {"Block", "Item"})
         self.assertEqual(json.loads((self.output / "sample.json").read_text()), self.sample)
         self.assertEqual(json.loads((self.output / "failures.json").read_text()),
@@ -52,16 +80,131 @@ class PublishTest(unittest.TestCase):
         self.assertEqual((latest["failed"], latest["missing"]), (2, 1))
         self.assertAlmostEqual(latest["estimate_pct"], 100 * 4 / 9)
 
+    def test_reordered_sample_cannot_reuse_the_seeded_digest(self):
+        self.sample.reverse()
+        with self.assertRaisesRegex(ValueError, "roster"):
+            self.publish()
+        self.ledger.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_status_swap_preserves_totals_but_fails_digest(self):
+        self.sample[0]["status"], self.sample[1]["status"] = "fail", "pass"
+        with self.assertRaisesRegex(ValueError, "sample_sha256"):
+            self.publish()
+        self.assertFalse(self.output.exists())
+
+    def test_publication_requires_the_same_candidate_and_consistent_execution_counts(self):
+        for change in ({"started_at": "2099-01-01T00:00:00+00:00"}, {"stop_reason": "unknown"},
+                       {"unsupported": 2}, {"verified_rows": True}, {"verified_rows": 1}, {"verified_rows": 3}):
+            with self.subTest(change=change), patch.dict(self.latest, change), self.assertRaises(ValueError):
+                self.publish()
+        self.binary.write_bytes(b"different build")
+        with self.assertRaisesRegex(ValueError, "pinned local build"):
+            self.publish()
+        self.assertFalse(self.output.exists())
+
+    def test_interrupted_switch_keeps_complete_previous_generation(self):
+        self.publish()
+        old = self.snapshot()
+        pinned = (self.output / "current").resolve()
+        self.publish()
+        self.assertEqual((self.output / "current").resolve(), pinned)
+        self.sample[1]["status"] = "pass"
+        self.latest.update(sample_sha256=parity_sample.sample_digest(self.sample),
+                           passed=2, failed=1, estimate_pct=round(800 / 9, 8))
+        self.latest["groups"]["blocks"].update(passed=2, failed=0)
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            self.publish()
+        self.latest["at"] = (publisher.datetime.fromisoformat(self.latest["at"])
+                             + publisher.timedelta(seconds=1)).isoformat()
+        with patch.object(Path, "replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            self.publish()
+        self.assertEqual(old, self.snapshot())
+        self.publish()
+        self.assertTrue(all(p.read_bytes() != contents for p, contents in old.items()))
+        self.assertTrue(all((pinned / p.name).read_bytes() == contents for p, contents in old.items()))
+
+    def test_interrupted_migration_defers_links_for_missing_legacy_files(self):
+        replace = Path.replace
+
+        def interrupt(source, target):
+            if target.name == "current":
+                raise OSError("interrupted")
+            return replace(source, target)
+
+        for missing in ("sample.json", "failures.json"):
+            with self.subTest(missing=missing), TemporaryDirectory(dir=self.home) as directory:
+                folder = Path(directory)
+                files = {"sample.json": [], "failures.json": {}, "latest.json": self.latest}
+                legacy = {name: "old" for name in files if name != missing}
+                for name, data in legacy.items():
+                    (folder / name).write_text(data)
+                with patch.object(Path, "replace", interrupt), self.assertRaisesRegex(OSError, "interrupted"):
+                    publisher.publish_generation(folder, files)
+                self.assertEqual({p.name: p.read_text() for p in folder.glob("*.json")}, legacy)
+                publisher.publish_generation(folder, files)
+                self.assertEqual({p.name: json.loads(p.read_text()) for p in folder.glob("*.json")}, files)
+
+    def test_migrate_existing_files(self):
+        self.output.mkdir(parents=True)
+        for name in ("sample.json", "failures.json", "latest.json"):
+            (self.output / name).write_text('{"at":"2000-01-01T00:00:00+00:00"}')
+        self.publish()
+        self.assertEqual(len(self.snapshot()), 3)
+        for path in self.snapshot():
+            self.assertEqual(path.resolve().parent, (self.output / "current").resolve())
+
+    def test_missing_or_stale_alias_cannot_allow_rollback(self):
+        self.publish()
+        generation = (self.output / "current").resolve()
+        for stale in (True, False):
+            alias = self.output / "latest.json"
+            alias.unlink()
+            if stale:
+                alias.write_text('{"at":"1999-01-01T00:00:00+00:00"}')
+            with patch.dict(self.latest, at="2000-01-01T00:00:00+00:00"), self.assertRaisesRegex(ValueError, "newer"):
+                self.publish()
+            self.publish()
+            self.assertEqual(alias.resolve(), generation / "latest.json")
+
+    def test_lock_covers_freshness_check_and_switch(self):
+        self.publish()
+        previous = (self.output / "latest.json").resolve()
+        read, replace = Path.read_text, Path.replace
+        checked = []
+
+        def require_lock(stage):
+            with (self.output / ".publish.lock").open("a") as other, self.assertRaises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            checked.append(stage)
+
+        def reading(path):
+            if path == previous:
+                require_lock("read")
+            return read(path)
+
+        def switching(path, target):
+            if target == self.output / "current":
+                require_lock("switch")
+            return replace(path, target)
+
+        self.latest["at"] = (publisher.datetime.fromisoformat(self.latest["at"])
+                             + publisher.timedelta(seconds=1)).isoformat()
+        with patch.object(Path, "read_text", reading), patch.object(Path, "replace", switching):
+            self.publish()
+        self.assertEqual(checked, ["read", "switch"])
+
     def test_bad_summary_preserves_previous_publication(self):
         self.publish()
-        previous = {p: p.read_bytes() for p in self.output.iterdir()}
+        previous = self.snapshot()
         for change in ({"commit": "deadbeef"}, {"method": "census"}, {"seed": True},
                        {"passed": True}, {"failed": 1}, {"missing": -1}, {"sampled": 4}, {"population": 8},
                        {"groups": {"blocks": self.latest["groups"]["blocks"]}},
-                       {"estimate_pct": 100 / 3}, {"ci95_pct": 101}, {"ci95_pct": 0}):
+                       {"at": "2099-01-01T00:00:00+00:00"}, {"at": "2026-01-01T00:00:00"},
+                       {"ci_method": "census"}, {"estimate_pct": 100 / 3}, {"ci95_pct": 101}, {"ci95_pct": 0}):
             with self.subTest(change=change), patch.dict(self.latest, change), self.assertRaises(ValueError):
                 self.publish()
-        self.assertEqual({p: p.read_bytes() for p in self.output.iterdir()}, previous)
+        self.assertEqual(self.snapshot(), previous)
 
     def test_reject_smaller_draw_even_if_totals_match(self):
         with patch.object(parity_sample, "SAMPLE_SIZE", 4), self.assertRaisesRegex(ValueError, "roster"):
@@ -70,11 +213,11 @@ class PublishTest(unittest.TestCase):
 
     def test_keep_newer_cycle(self):
         self.publish()
-        previous = {p: p.read_bytes() for p in self.output.iterdir()}
+        previous = self.snapshot()
         self.latest["at"] = "2000-01-01T00:00:00+00:00"
         with self.assertRaisesRegex(ValueError, "newer"):
             self.publish()
-        self.assertEqual({p: p.read_bytes() for p in self.output.iterdir()}, previous)
+        self.assertEqual(self.snapshot(), previous)
 
     def test_sample_identity_and_status(self):
         unused = next(row["id"] for row in self.plan if row["id"] not in {s["id"] for s in self.sample})

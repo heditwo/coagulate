@@ -33,18 +33,22 @@ def random_pitch_sounds(folders: list, missing: list | None = None) -> set:
     try:
         for run in folders:
             for definition in sorted(glob.glob(os.path.join(run, "*", "scenario.json"))):
-                with open(definition) as handle:
-                    scenario = json.load(handle)
+                try:
+                    scenario = compare_runs.read_definition(os.path.dirname(definition))
+                except (OSError, ValueError, RecursionError):
+                    if missing is not None:
+                        missing.append(definition + " (invalid scenario)")
+                    continue
                 if scenario.get("negative_control") or scenario.get("capture_only"):
                     continue
-                found |= _scenario_random_pitches(os.path.dirname(definition), missing)
+                found |= _scenario_random_pitches(os.path.dirname(definition), scenario, missing)
     finally:
         canon.DISABLED.clear()
         canon.DISABLED.update(previous)
     return found
 
 
-def _scenario_random_pitches(folder: str, missing: list | None) -> set:
+def _scenario_random_pitches(folder: str, definition: dict, missing: list | None) -> set:
     lanes = []
     for lane in (compare_runs.REFERENCE, compare_runs.CANDIDATE):
         path = os.path.join(folder, lane, "result.json")
@@ -54,10 +58,12 @@ def _scenario_random_pitches(folder: str, missing: list | None) -> set:
             if missing is not None:
                 missing.append(path)
             return set()
-        with open(path) as handle:
-            lanes.append((lane, json.load(handle)))
-    with open(os.path.join(folder, "scenario.json")) as handle:
-        definition = json.load(handle)
+        try:
+            lanes.append((lane, compare_runs.read_result(path, os.path.basename(folder), compare_runs.REFERENCE)))
+        except (OSError, ValueError, RecursionError):
+            if missing is not None:
+                missing.append(path + " (invalid vanilla result)")
+            return set()
     for lane, result in lanes:
         if result.get("error") or plan.check(definition, result.get("steps", [])):
             # A lane that is not exactly the plan pairs steps wrongly: no evidence from this scenario.
@@ -116,9 +122,11 @@ def _compare(job: tuple) -> list:
     canon.DISABLED.update(disabled)
     canon.PROOF_ENABLED.clear()
     canon.PROOF_ENABLED.update(proof_enabled)
-    result = compare_runs.compare_scenario(folder)
-    if result["negative_control"]:
+    result = compare_runs.compare_scenario(folder, self_test=True, skip_capture=True)
+    if result.get("capture_only"):
         return []
+    if result["negative_control"]:
+        return [dict(d, run=run) for d in result["diffs"] if d["kind"] != "expect" and compare_runs._is_failure(d)]
     return [dict(d, run=run) for d in result["diffs"]]
 
 
@@ -143,9 +151,6 @@ def diffs_for(folders: list) -> list:
     jobs = []
     for run in folders:
         for folder in sorted(glob.glob(os.path.join(run, "*", "scenario.json"))):
-            with open(folder) as handle:
-                if json.load(handle).get("capture_only"):
-                    continue
             jobs.append((os.path.dirname(folder), os.path.basename(run), set(canon.DISABLED), set(canon.PROOF_ENABLED)))
     pool = _pool()
     results = pool.map(_compare, jobs) if pool else map(_compare, jobs)

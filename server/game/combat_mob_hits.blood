@@ -1,0 +1,191 @@
+// Mob actions on players: the entity code posts them (entity.Out) and the server applies them to
+// gameplay's player state (Mob.doHurtTarget, LivingEntity.hurtServer on a player, the knockback
+// after it, mob effects from hits, pushes).
+namespace coagulate.game
+
+/// An entity of level `li` as gameplay sees it: a player of the game, an entity in its slot, or
+/// the attacker as it was recorded.
+priv fn World.entity_as_gameplay_source(w: World, li: u64, id: i32, recorded: Option<entity.AttackerInfo>) -> Option<gameplay.SourceEntity> {
+    if w.players.find_index({ q => q.entity_id == id }).is_some() { return w.gameplay.player_source(id.to_u64()) }
+    if w.levels[li].entities.get(id) is .Some(e) { return .Some(source_of_entity(e.to_owned(), w.gameplay.items)) }
+    let .Some(a) = recorded else { return .None }
+    if a.id != id { return .None }
+    .Some(gameplay.SourceEntity { id, kind: entity.type_name(a.type_id), living: a.living })
+}
+
+/// An entity damage source as gameplay's damage source.
+pub fn World.gameplay_damage_source(w: World, li: u64, src: entity.DamageSource) -> gameplay.DamageSource {
+    let causing: Option<gameplay.SourceEntity> = match src.entity {
+        .Some(id) => w.entity_as_gameplay_source(li, id, src.attacker),
+        .None => .None,
+    }
+    let direct: Option<gameplay.SourceEntity> = match src.direct {
+        .Some(id) => w.entity_as_gameplay_source(li, id, .None),
+        .None => .None,
+    }
+    gameplay.DamageSource {
+        kind: "minecraft:${src.kind.type_name()}", direct, causing,
+        position: match src.pos { .Some(p) => .Some((p.x, p.y, p.z)), .None => .None },
+    }
+}
+
+
+priv fn World.player_index_by_entity(w: World, id: i32) -> Option<u64> {
+    for j in 0..w.players.len() {
+        if w.players[j].entity_id == id { return .Some(j) }
+    }
+    .None
+}
+
+/// The server's dead flag follows gameplay's health after a hurt, as after a command hurt.
+priv fn World.sync_dead(mut w: World, j: u64) {
+    let dead = match w.gameplay.players.get_view(gp_id(w, j)) {
+        .Some(p) => p.is_dead(),
+        .None => false,
+    }
+    if dead { w.players[j].dead = true }
+}
+
+/// LivingEntity.knockback on a player, then the motion is sent with the next flush.
+priv fn World.knock_player(mut w: World, gp: u64, power: f64, kx: f64, kz: f64) {
+    let .Some(taken) = w.gameplay.take_player(gp) else { return }
+    let p = taken
+    w.gameplay.knockback(mut p, power, kx, kz)
+    w.gameplay.flush_living(mut p)
+    w.gameplay.put_player(p)
+}
+
+/// Entity.push on a player.
+priv fn World.push_player(mut w: World, gp: u64, d: core.Vec3) {
+    let .Some(taken) = w.gameplay.take_player(gp) else { return }
+    let p = taken
+    p.combat.motion_x += d.x
+    p.combat.motion_y += d.y
+    p.combat.motion_z += d.z
+    p.combat.sync_velocity = true
+    w.gameplay.flush_living(mut p)
+    w.gameplay.put_player(p)
+}
+
+/// One entity output that acts on a player. Gives back the outputs that are not combat's. `failed` holds
+/// the (attacker, player) melee hits of this drain that did not hurt: the entity code posts a hit's
+/// mob effect (Husk, CaveSpider, Bee) after the hit as if it succeeded, and vanilla only applies it
+/// when the hit hurt.
+pub fn World.apply_player_out(mut w: World, li: u64, o: entity.Out, mut failed: Vec<(i32, i32)>, mut deliveries: Vec<(u64, Vec<u8>)>) -> Option<entity.Out> {
+    match o {
+        .PlayerAttacked { player, attacker, kind, amount, knockback, kx, kz } => {
+            let .Some(j) = w.player_index_by_entity(player) else { return .None }
+            let gp = gp_id(w, j)
+            let src = w.gameplay_damage_source(li, entity.DamageSource { kind, entity: .Some(attacker), direct: .Some(attacker) })
+            failed.retain({ f => f != (attacker, player) })
+            if !w.gameplay.hurt(mut w.levels[li].level, gp, src, amount) {
+                failed.push((attacker, player))
+                return .None
+            }
+            w.sync_dead(j)
+            // Mob.causeExtraKnockback.
+            if knockback > 0.0 { w.knock_player(gp, knockback.to_f64(), kx, kz) }
+            // EnchantmentHelper.doPostAttackEffects: thorns and the mob weapon's effects.
+            let effects: Vec<gameplay.TargetEffect> = []
+            if w.levels[li].entities.take(attacker) is .Some(taken) {
+                let m = taken
+                let r = m.random
+                effects = w.gameplay.post_attack_on_player(mut w.levels[li].level, gp, src, mut r)
+                m.random = r
+                w.levels[li].entities.put(m)
+            }
+            w.apply_target_effects(li, effects)
+            .None
+        },
+        .PlayerHurt { player, source, amount, push, resisted } => {
+            let .Some(j) = w.player_index_by_entity(player) else { return .None }
+            let gp = gp_id(w, j)
+            let src = w.gameplay_damage_source(li, source)
+            if !w.gameplay.hurt(mut w.levels[li].level, gp, src, amount) { return .None }
+            w.sync_dead(j)
+            let scale = if resisted { 1.0 - w.gameplay.attribute_value(gp, "minecraft:knockback_resistance") } else { 1.0 }
+            if push.x != 0.0 || push.y != 0.0 || push.z != 0.0 {
+                w.push_player(gp, core.Vec3 { x: push.x * scale, y: push.y * scale, z: push.z * scale })
+            }
+            .None
+        },
+        .PlayerHurtUnlessRecentlyHurt { player, source, amount, ticks } => {
+            let .Some(j) = w.player_index_by_entity(player) else { return .None }
+            let gp = gp_id(w, j)
+            let recent = match w.gameplay.players.get_view(gp) {
+                .Some(p) => p.combat.last_hurt_by_mob_timestamp >= p.combat.tick_count - ticks,
+                .None => true,
+            }
+            if !recent {
+                let src = w.gameplay_damage_source(li, source)
+                let _ = w.gameplay.hurt(mut w.levels[li].level, gp, src, amount)
+                w.sync_dead(j)
+            }
+            .None
+        },
+        .PlayerPushed { player, delta } => {
+            if w.player_index_by_entity(player) is .Some(j) { w.push_player(gp_id(w, j), delta) }
+            .None
+        },
+        .PlayerEffect { player, source, effect, amplifier, duration } => {
+            if failed.contains((source, player)) { return .None }
+            let .Some(j) = w.player_index_by_entity(player) else { return .None }
+            let gp = gp_id(w, j)
+            let name = vanilla.Registry.MOB_EFFECT.entry_name(effect) ?? ""
+            if name.is_empty() { return .None }
+            let .Some(taken) = w.gameplay.take_player(gp) else { return .None }
+            let p = taken
+            let from: Option<u64> = if source != 0 { .Some(source.to_u64()) } else { .None }
+            let _ = w.gameplay.add_player_effect_from(mut p, combat.visible_effect(name, duration, amplifier), from)
+            w.gameplay.flush_living(mut p)
+            w.gameplay.put_player(p)
+            .None
+        },
+        .EffectAroundPlayers { source, pos, radius, effect, display_limit, game_event } => {
+            let affected = w.effect_around_players(li, source, pos, radius, effect, display_limit)
+            // The elder guardian's curse: ClientboundGameEventPacket to each affected player.
+            if game_event is .Some((kind, value)) {
+                for conn in affected { deliveries.push((conn, coagulate.packets.game_event(kind, value))) }
+            }
+            .None
+        },
+        other => .Some(other.clone()),
+    }
+}
+/// MobEffectUtil.addEffectToPlayersAround: survival and adventure players of the level within
+/// `radius` of `pos` get a copy of the effect, unless they have it at a higher amplifier and
+/// for at least `display_limit` more ticks. Answers the connections of the affected players.
+/// Coagulate gaps: teams (isAlliedTo) are not checked, and the game event goes out before the
+/// effect packet, which gameplay sends with its flush.
+priv fn World.effect_around_players(mut w: World, li: u64, source: i32, pos: core.Vec3, radius: f64, effect: entity.EffectInstance, display_limit: i32) -> Vec<u64> {
+    let affected: Vec<u64> = []
+    let name = vanilla.Registry.MOB_EFFECT.entry_name(effect.effect) ?? ""
+    if name.is_empty() { return affected }
+    for j in 0..w.players.len() {
+        if w.players[j].level != li { continue }
+        let dx = w.players[j].x - pos.x
+        let dy = w.players[j].y - pos.y
+        let dz = w.players[j].z - pos.z
+        if dx * dx + dy * dy + dz * dz >= radius * radius { continue }
+        let gp = gp_id(w, j)
+        let .Some(taken) = w.gameplay.take_player(gp) else { continue }
+        let p = taken
+        let survival = p.game_mode == 0 || p.game_mode == 2
+        let wants = match p.effects.find_index({ e => e.id == name }) {
+            .None => true,
+            .Some(k) => {
+                let have = p.effects[k]
+                have.amplifier < effect.amplifier || (have.duration != combat.INFINITE_DURATION && have.duration <= display_limit - 1)
+            },
+        }
+        if survival && wants {
+            let copy = combat.new_effect(name, effect.duration, effect.amplifier, combat.EffectShow { ambient: effect.ambient, particles: effect.visible, icon: effect.show_icon })
+            let from: Option<u64> = if source != 0 { .Some(source.to_u64()) } else { .None }
+            let _ = w.gameplay.add_player_effect_from(mut p, copy, from)
+            affected.push(w.players[j].conn)
+        }
+        w.gameplay.flush_living(mut p)
+        w.gameplay.put_player(p)
+    }
+    affected
+}

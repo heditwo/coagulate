@@ -49,12 +49,24 @@ def ensure_rcon_password():
             handle.write(secrets.token_urlsafe(32))
 
 
+def remaining_time(env, *, cleanup=False):
+    deadline = (env if env is not None else os.environ).get("COAGULATE_CYCLE_DEADLINE")
+    if deadline is None:
+        return None
+    if cleanup:
+        return 120
+    remaining = float(deadline) - time.time()
+    if remaining <= 0:
+        raise TimeoutError("sampling deadline reached")
+    return remaining
+
+
 def compose(*args, check=True, capture=False, env=None, stdin=None):
     ensure_rcon_password()
     command = ["docker", "compose", *args]
     result = subprocess.run(command, cwd=HARNESS, env=env, check=False, text=not capture,
                             stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-                            stderr=subprocess.PIPE, input=stdin)
+                            stderr=subprocess.PIPE, input=stdin, timeout=remaining_time(env, cleanup="down" in args))
     if check and result.returncode != 0:
         error = result.stderr if isinstance(result.stderr, str) else result.stderr.decode(errors="replace")
         raise RuntimeError(f"docker compose {' '.join(args)} failed: {error.strip()[-800:]}")
@@ -98,7 +110,7 @@ def fresh_server(server: str, env) -> None:
     compose("rm", "-sfv", server, env=env)
     if server == "java-ref":
         subprocess.run(["docker", "volume", "rm", "-f", f"{project_name(env)}_java-data"], check=False,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=remaining_time(env))
     compose("up", "-d", "--wait", server, env=env)
 
 
@@ -189,7 +201,8 @@ def collect_traces(out: str, server: str, result: dict, label: str, started: flo
     target.mkdir(parents=True, exist_ok=True)
     start = max(started, result["started"]) if ports else started
     finish = result["finished"] if ports else started
-    deadline = time.monotonic() + TRACE_WAIT
+    remaining = remaining_time(None)
+    deadline = time.monotonic() + (TRACE_WAIT if remaining is None else min(remaining, TRACE_WAIT))
     while ports:
         matches = defaultdict(list)
         for path in glob.glob(os.path.join(folder, "*.jsonl")):
@@ -254,6 +267,8 @@ def run(args) -> int:
 
 
 def run_locked(args, out: str, env: dict) -> int:
+    from harness.diff.compare_runs import read_result
+
     os.makedirs(out, exist_ok=True)
     scenarios = []
     for item in args.scenarios or [os.path.join(HARNESS, "scenarios")]:
@@ -304,9 +319,12 @@ def run_locked(args, out: str, env: dict) -> int:
                 print(f"  runner failed: {error[-600:]}", file=sys.stderr)
                 lane_failed(folder, label, server, f"runner failed (exit {completed.returncode}): {error}", env)
                 continue
-            with open(result_path) as handle:
-                result = json.load(handle)
-            collect_traces(out, server, result, label, lane_started)
+            try:
+                result = read_result(result_path, name, server)
+            except (OSError, ValueError, RecursionError) as error:
+                print(f"  invalid result on {label}: {error}", file=sys.stderr)
+            else:
+                collect_traces(out, server, result, label, lane_started)
             if any("save" in step for step in definition["steps"]):
                 error = copy_world(server, os.path.join(folder, label, "world"), env)
                 if error:
@@ -328,8 +346,8 @@ def run_locked(args, out: str, env: dict) -> int:
     if args.verbose:
         compare.append("--verbose")
     if args.self:
-        compare += ["--known", os.devnull]
-    return subprocess.run(compare, cwd=os.path.dirname(HARNESS)).returncode
+        compare += ["--self", "--known", os.devnull]
+    return subprocess.run(compare, cwd=os.path.dirname(HARNESS), timeout=remaining_time(env)).returncode
 
 
 def main() -> None:

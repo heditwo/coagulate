@@ -57,20 +57,30 @@ pub fn warden_digging_or_emerging(e: Entity) -> bool {
 }
 
 /// `Entity.setPose` with `refreshDimensions`: digging and emerging wardens are 1 block high.
+/// TODO(physics): the free-position fudge of `refreshDimensions` when the box grows is not
+/// modelled.
 pub fn warden_set_pose(mut e: Entity, pose: i32) {
     e.data.set(data_pose(), DataValue.Pose(pose))
-    let full = vanilla.entity.height(e.type_id) ?? 2.9f32
-    let h = if pose == POSE_DIGGING || pose == POSE_EMERGING { 1.0f32 } else { full }
-    if h != e.height {
+    let full_h = vanilla.entity.height(e.type_id) ?? 2.9f32
+    let full_eye = vanilla.entity.eye_height(e.type_id) ?? 2.465f32
+    let low = pose == POSE_DIGGING || pose == POSE_EMERGING
+    let h = if low { 1.0f32 } else { full_h }
+    let eye = if low { 0.85f32 } else { full_eye }
+    if h != e.height || eye != e.eye_height {
         e.height = h
+        e.eye_height = eye
         let p = e.pos
         e.set_pos_v(p)
     }
 }
 
+/// The vibration user captures `getEyeHeight` when it is made, so the listener stays at the
+/// standing eye height while the warden is low.
+priv fn warden_listener_y(e: Entity) -> f64 { (vanilla.entity.eye_height(e.type_id) ?? 2.465f32).to_f64() }
+
 /// The section where the warden's game event listener is.
 pub fn warden_listener_section(e: Entity) -> (i32, i32, i32) {
-    (floor(e.pos.x) >> 4, floor(e.pos.y + e.eye_height.to_f64()) >> 4, floor(e.pos.z) >> 4)
+    (floor(e.pos.x) >> 4, floor(e.pos.y + warden_listener_y(e)) >> 4, floor(e.pos.z) >> 4)
 }
 
 pub fn EntityWorld.init_warden(mut w: EntityWorld, mut e: Entity) {
@@ -116,17 +126,27 @@ pub fn warden_has_memory(e: Entity, name: str) -> bool {
 pub fn warden_attack_target(b: Brain) -> Option<i32> { entity_memory(b, mem("attack_target")) }
 
 /// `Warden.canTargetEntity` for a player or an entity of this level.
-pub fn EntityWorld.warden_can_target_id(w: EntityWorld, id: i32) -> bool {
-    if w.player_by_id(id) is .Some(p) { return !p.creative && !p.spectator && !p.dead }
-    let .Some(o) = w.get(id) else { return false }
-    warden_targetable(o.to_owned())
+/// TODO(world): the world border and teams are not modelled; `PlayerInfo` keeps no temporary
+/// invulnerability ticks.
+pub fn EntityWorld.warden_can_target_id(w: EntityWorld, id: i32) -> bool { w.warden_attacker_targetable(id, .None) }
+
+priv fn EntityWorld.warden_attacker_targetable(w: EntityWorld, id: i32, info: Option<AttackerInfo>) -> bool {
+    if w.player_by_id(id) is .Some(p) { return !p.creative && !p.spectator && !p.dead && p.health > 0.0f32 }
+    match w.get(id) {
+        .Some(o) => warden_targetable(o.to_owned()),
+        .None => match info {
+            // An attacker can be out of the world for its own tick.
+            .Some(a) => a.living && a.type_id != vanilla.id.entity_type.ARMOR_STAND && a.type_id != vanilla.id.entity_type.WARDEN,
+            .None => false,
+        },
+    }
 }
 
 /// `Warden.canTargetEntity` for an entity that is not a player.
 pub fn warden_targetable(o: Entity) -> bool {
     if !o.is_living() || o.is_removed() { return false }
     if o.type_id == vanilla.id.entity_type.ARMOR_STAND || o.type_id == vanilla.id.entity_type.WARDEN { return false }
-    !o.permanently_invulnerable && !o.is_dead_or_dying()
+    !o.permanently_invulnerable && o.invulnerable_time <= 0 && !o.is_dead_or_dying()
 }
 
 pub fn EntityWorld.warden_can_target(w: EntityWorld, e: Entity, t: TargetInfo) -> bool { t.id != e.id && w.warden_can_target_id(t.id) }
@@ -172,26 +192,40 @@ pub fn EntityWorld.warden_top_suspect(w: EntityWorld, e: Entity) -> Option<i32> 
 
 /// `Warden.increaseAngerAt(entity, amount, playSound)` with the brain on the entity.
 pub fn EntityWorld.warden_increase_anger(mut w: EntityWorld, mut e: Entity, target: Option<i32>, amount: i32, play_sound: bool) {
+    w.warden_increase_anger_info(mut e, target, amount, play_sound, .None)
+}
+
+priv fn EntityWorld.warden_increase_anger_info(mut w: EntityWorld, mut e: Entity, target: Option<i32>, amount: i32, play_sound: bool, info: Option<AttackerInfo>) {
     let .Some(br) = std.mem.take(mut e.brain) else { return }
     let b = br
-    w.warden_increase_anger_in(mut e, mut b, target, amount, play_sound)
+    w.warden_increase_anger_info_in(mut e, mut b, target, amount, play_sound, info)
     e.brain = .Some(b)
 }
 
 /// `Warden.increaseAngerAt(entity, amount, playSound)`; `b` is the warden's brain.
 pub fn EntityWorld.warden_increase_anger_in(mut w: EntityWorld, mut e: Entity, mut b: Brain, target: Option<i32>, amount: i32, play_sound: bool) {
+    w.warden_increase_anger_info_in(mut e, mut b, target, amount, play_sound, .None)
+}
+
+priv fn EntityWorld.warden_increase_anger_info_in(mut w: EntityWorld, mut e: Entity, mut b: Brain, target: Option<i32>, amount: i32, play_sound: bool, info: Option<AttackerInfo>) {
     let .Some(id) = target else { return }
-    if e.is_no_ai() || id == e.id || !w.warden_can_target_id(id) { return }
-    let .Some(who) = w.uuid_of_target(id) else { return }
+    if e.is_no_ai() || id == e.id || !w.warden_attacker_targetable(id, info) { return }
+    let (uuid, player) = match w.uuid_of_target(id) {
+        .Some(x) => x,
+        .None => match info {
+            .Some(a) => (a.uuid, a.player || a.type_id == vanilla.id.entity_type.PLAYER),
+            .None => return,
+        },
+    }
     warden_set_dig_cooldown_in(mut b)
     let switch_target = match warden_attack_target(b) {
         .Some(t) => w.player_by_id(t).is_none(),
         .None => true,
     }
     let s = take_warden(mut e)
-    let anger = s.anger.increase(id, who.0, who.1, amount)
+    let anger = s.anger.increase(id, uuid, player, amount)
     put_warden(mut e, s)
-    if who.1 && switch_target && is_angry(anger) { b.memories.erase(mem("attack_target")) }
+    if player && switch_target && is_angry(anger) { b.memories.erase(mem("attack_target")) }
     if play_sound && e.pose() != POSE_ROARING {
         let pitch = boss_voice_pitch(mut e)
         w.boss_sound(e, anger_listening_sound(warden_active_anger(e, b)), 10.0, pitch)
@@ -217,8 +251,8 @@ pub fn warden_set_dig_cooldown(mut e: Entity) {
     e.brain = .Some(b)
 }
 
-/// `WardenAi.setDisturbanceLocation` (the world border test is not modelled); `b` is the
-/// warden's brain.
+/// `WardenAi.setDisturbanceLocation`; `b` is the warden's brain.
+/// TODO(world): the world border test is not modelled.
 pub fn EntityWorld.warden_set_disturbance_in(w: EntityWorld, e: Entity, mut b: Brain, p: core.BlockPos) {
     if w.warden_angry_at(e, b).is_some() || warden_attack_target(b).is_some() { return }
     warden_set_dig_cooldown_in(mut b)
@@ -247,7 +281,7 @@ pub fn warden_set_attack_target(mut b: Brain, id: i32) {
 /// wardens.
 pub fn EntityWorld.warden_pre_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
     w.warden_vibration_tick(mut lvl, mut e)
-    if e.mob.persistence_required { warden_set_dig_cooldown(mut e) }
+    if e.mob.persistence_required || e.vehicle.is_some() || is_leashed(e) { warden_set_dig_cooldown(mut e) }
 }
 
 /// `Warden.customServerAiStep`.
@@ -264,6 +298,8 @@ pub fn EntityWorld.warden_custom_server_ai_step(mut w: EntityWorld, mut lvl: wor
     w.with_warden_brain(mut e, { b => warden_update_activity(mut b) })
 }
 
+/// TODO(entities): `AngerManagement.tick` (warden_anger.blood) iterates suspects in list order
+/// and cannot tell a chunk-unloaded non-player from a removed one.
 priv fn EntityWorld.suspect_status(w: EntityWorld, me: i32, s: AngerSuspect) -> SuspectStatus {
     if s.player {
         if w.player_by_id(s.id).is_none() { return .Unloaded }
@@ -284,32 +320,41 @@ priv fn EntityWorld.loaded_entity_of(w: EntityWorld, u: core.Uuid) -> Option<(i3
 /// `Warden.applyDarknessAround`: darkness for 13 seconds, without particles or ambience.
 pub fn EntityWorld.apply_darkness_around(mut w: EntityWorld, pos: core.Vec3, source: i32, radius: f64) {
     let effect = EffectInstance { effect: vanilla.id.mob_effect.DARKNESS, amplifier: 0, duration: 260, ambient: false, visible: false, show_icon: false }
-    w.out.push(.EffectAroundPlayers { source, pos, radius, effect, display_limit: 200 })
+    w.out.push(.EffectAroundPlayers { source, pos, radius, effect, display_limit: 200, game_event: .None })
 }
 
 /// `Warden.hurtServer`.
 pub fn EntityWorld.warden_hurt(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, src: DamageSource, amount: f32) -> bool {
     let hurt = w.hurt_living_base(mut lvl, mut e, src, amount)
     if e.is_no_ai() || warden_digging_or_emerging(e) { return hurt }
-    w.warden_increase_anger(mut e, src.entity, ANGER_ANGRY + 20, false)
+    let info = w.damage_attacker(src)
+    w.warden_increase_anger_info(mut e, src.entity, ANGER_ANGRY + 20, false, info)
     if warden_has_memory(e, "attack_target") { return hurt }
     let .Some(attacker) = src.entity else { return hurt }
-    let .Some(t) = w.target_info(attacker) else { return hurt }
-    let living = t.is_player || match w.get(attacker) {
+    let living = w.player_by_id(attacker).is_some() || match w.get(attacker) {
         .Some(o) => o.is_living(),
-        .None => false,
+        .None => match info {
+            .Some(a) => a.living,
+            .None => false,
+        },
     }
-    let direct = src.direct.is_none() || src.direct == src.entity
-    if living && (direct || e.pos.distance_to_sqr(t.pos) < 25.0) { w.with_warden_brain(mut e, { b => warden_set_attack_target(mut b, attacker) }) }
+    if !living { return hurt }
+    let close = if src.direct == src.entity { true } else {
+        match w.target_info(attacker) {
+            .Some(t) => e.pos.distance_to_sqr(t.pos) < 25.0,
+            .None => false,
+        }
+    }
+    if close { w.with_warden_brain(mut e, { b => warden_set_attack_target(mut b, attacker) }) }
     hurt
 }
 
-/// `Warden.doHurtTarget` before `Mob.doHurtTarget`. The sonic boom cooldown is set by the
-/// melee behavior, which holds the brain.
+/// `Warden.doHurtTarget` before `Mob.doHurtTarget`.
 pub fn EntityWorld.warden_before_hurt_target(mut w: EntityWorld, mut e: Entity) {
     w.entity_event(e, EVENT_WARDEN_ATTACK)
     let pitch = boss_voice_pitch(mut e)
     w.boss_sound(e, "minecraft:entity.warden.attack_impact", 10.0, pitch)
+    w.with_warden_brain(mut e, { b => b.memories.set_with_ttl(mem("sonic_boom_cooldown"), .Unit, 40) })
 }
 
 /// `Warden.doPush` before `Entity.push`.
@@ -324,6 +369,7 @@ pub fn EntityWorld.warden_touched(mut w: EntityWorld, mut e: Entity, other: i32)
 // ---- Vibrations ----
 
 /// `Warden.VibrationUser.canReceiveVibration`.
+/// TODO(world): the world border test of the event position is not modelled.
 priv fn EntityWorld.warden_can_receive(mut w: EntityWorld, e: Entity, post: GameEventPost) -> bool {
     if e.is_no_ai() || e.is_dead_or_dying() || warden_has_memory(e, "vibration_cooldown") || warden_digging_or_emerging(e) { return false }
     let .Some(g) = w.resolve_emitter(post) else { return true }
@@ -335,7 +381,7 @@ pub fn EntityWorld.warden_handle_game_event(mut w: EntityWorld, mut lvl: world.L
     let s = warden_state_view(e)
     if s.vibration.current.is_some() { return false }
     if !w.valid_vibration(post, "warden_can_listen") { return false }
-    let dest = v3(e.pos.x, e.pos.y + e.eye_height.to_f64(), e.pos.z)
+    let dest = v3(e.pos.x, e.pos.y + warden_listener_y(e), e.pos.z)
     if !w.warden_can_receive(e, post) { return false }
     if blocks.vibration_occluded(lvl, post.pos, dest) { return false }
     let info = w.vibration_info(post, post.pos.distance_to(dest).to_f32())
@@ -348,7 +394,7 @@ pub fn EntityWorld.warden_handle_game_event(mut w: EntityWorld, mut lvl: world.L
 /// `VibrationSystem.Ticker.tick` for a warden.
 pub fn EntityWorld.warden_vibration_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
     let s = take_warden(mut e)
-    let dest = v3(e.pos.x, e.pos.y + e.eye_height.to_f64(), e.pos.z)
+    let dest = v3(e.pos.x, e.pos.y + warden_listener_y(e), e.pos.z)
     let received = w.vibration_ticker(e, mut s.vibration, dest)
     put_warden(mut e, s)
     if received is .Some(v) {
@@ -356,6 +402,21 @@ pub fn EntityWorld.warden_vibration_tick(mut w: EntityWorld, mut lvl: world.Leve
         let source = w.vibration_entity(v)
         let owner = w.vibration_projectile_owner(v)
         w.warden_receive_vibration(mut e, origin, source, owner)
+    }
+}
+
+/// `SculkShriekerBlockEntity.getLastDamagingEntity`.
+priv fn EntityWorld.last_damaging_entity(w: EntityWorld, source: Option<i32>) -> Option<i32> {
+    let .Some(id) = source else { return .None }
+    let .Some(o) = w.get(id) else { return source }
+    let o = o.to_owned()
+    // TODO(entities): block-attached entities keep no lastDamageSource (hanging.blood).
+    if is_block_attached(o) { return source }
+    if !is_armor_stand(o) { return source }
+    if w.game_time.wrapping_sub(o.living.last_damage_stamp) > 40 { return source }
+    match o.living.last_damage {
+        .Some(src) => match src.entity { .Some(d) => .Some(d), .None => source },
+        .None => source,
     }
 }
 
@@ -369,18 +430,23 @@ pub fn EntityWorld.warden_receive_vibration(mut w: EntityWorld, mut e: Entity, o
     let suspicious = origin
     let responsible = source
     if owner is .Some(o) {
-        let .Some(ot) = w.target_info(o) else { return }
-        if e.pos.distance_to_sqr(ot.pos) < 900.0 {
-            if warden_has_memory(e, "recent_projectile") {
-                if w.warden_can_target_id(o) { suspicious = core.BlockPos { x: floor(ot.pos.x), y: floor(ot.pos.y), z: floor(ot.pos.z) } }
-                w.warden_increase_anger(mut e, .Some(o), 35, true)
-            } else {
-                w.warden_increase_anger(mut e, .Some(o), 10, true)
+        let pos: Option<core.Vec3> = match w.target_info(o) {
+            .Some(t) => .Some(t.pos),
+            .None => .None,
+        }
+        if pos is .Some(p) {
+            if e.pos.distance_to_sqr(p) < 900.0 {
+                if warden_has_memory(e, "recent_projectile") {
+                    if w.warden_can_target_id(o) { suspicious = core.BlockPos { x: floor(p.x), y: floor(p.y), z: floor(p.z) } }
+                    w.warden_increase_anger(mut e, .Some(o), 35, true)
+                } else {
+                    w.warden_increase_anger(mut e, .Some(o), 10, true)
+                }
             }
         }
         w.with_warden_brain(mut e, { b => b.memories.set_with_ttl(mem("recent_projectile"), .Unit, 100) })
     } else {
-        // TODO(entities): `getLastDamagingEntity` of block-attached entities and armor stands.
+        responsible = w.last_damaging_entity(source)
         w.warden_increase_anger(mut e, responsible, 35, true)
     }
     if is_angry(warden_anger_now(e)) { return }
@@ -443,8 +509,10 @@ pub fn save_warden(e: Entity, mut c: nbt.Compound) {
 /// `Warden.readAdditionalSaveData`: a new brain from the saved memories, the anger and the
 /// vibration data.
 pub fn EntityWorld.load_warden(mut w: EntityWorld, mut e: Entity, c: nbt.Compound) {
-    let packed = c.get_compound("Brain") ?? nbt.Compound.new()
-    e.brain = .Some(w.warden_brain(mut e, packed.to_owned()))
+    if c.get_compound("Brain") is .Some(packed) {
+        let packed = packed.to_owned()
+        e.brain = .Some(w.warden_brain(mut e, packed))
+    }
     let s = take_warden(mut e)
     let pairs: Vec<(core.Uuid, i32)> = []
     if c.get_compound("anger") is .Some(a) {
