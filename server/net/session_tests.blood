@@ -339,7 +339,7 @@ test "an offline login reaches play" {
     assert events.len() == 3
     assert events[0] is .Play(.Move(m)) && m.x == 1.5 && m.on_ground
     assert events[1] is .Play(.ClientTickEnd)
-    assert events[2] is .Play(.AcceptTeleportation(1))
+    assert events[2] is .Play(.AcceptTeleportAt { id: 1, .. })
 }
 
 test "a client without the core pack gets full registry data" {
@@ -689,4 +689,184 @@ test "legacy request decoding is bounded" (seed: u64, mut t: std.Tape) {
     assert !valid || (tail.len() >= 9 && tail[0] == 0 && tail[1].to_u64() == tail.len() - 2 && tail[2] >= 73)
     data.push_byte(0)
     assert !valid || !(legacy_request(data.view_of()) ?? false)
+}
+
+priv fn feature_offer() -> PackOffer {
+    PackOffer {
+        features: ["minecraft:vanilla", "minecraft:trade_rebalance", "minecraft:redstone_experiments", "minecraft:minecart_improvements"],
+        known: protocol.KnownPacks { packs: [
+            protocol.KnownPack { ns: "minecraft", id: "core", version: "26.4.1" },
+            protocol.KnownPack { ns: "minecraft", id: "trade_rebalance", version: "26.4.1" },
+        ] },
+    }
+}
+
+priv fn offer_body(packs: protocol.KnownPacks) -> Vec<u8> fails { protocol.EncodeError } {
+    let w = protocol.Writer.new()
+    packs.encode(mut w)?
+    w.view_of().to_vec()
+}
+
+test "configuration offers the world's features in Java HashSet order and the selected known packs" {
+    let policy = JoinPolicy { packs: feature_offer() }
+    let s = Session { state: .KnownPacks }
+    let out = std.bytes.Bytes.new()
+    assert push_configuration_start(s, policy, mut out)
+    let want = std.bytes.Bytes.new()
+    let z = s.compression
+    assert push_payload(mut want, coagulate.packets.brand(.Configuration, "vanilla"), z)
+    // Independent Java HashSet order of the four identifiers (table size 16).
+    assert push_payload(mut want, coagulate.packets.update_enabled_features(["minecraft:redstone_experiments", "minecraft:vanilla", "minecraft:trade_rebalance", "minecraft:minecart_improvements"]), z)
+    assert push_payload(mut want, coagulate.packets.select_known_packs([
+        coagulate.packets.KnownPack { pack_namespace: "minecraft", id: "core", version: "26.4.1" },
+        coagulate.packets.KnownPack { pack_namespace: "minecraft", id: "trade_rebalance", version: "26.4.1" },
+    ]), z)
+    assert out.view_of().eq(want.view_of())
+}
+
+test "known registry entries skip their data only when the client accepts the whole offer" {
+    let policy = JoinPolicy { packs: feature_offer() }
+    let accepted = Session { state: .KnownPacks, requested_packs: feature_offer().known }
+    let inbox = std.bytes.Bytes.new()
+    c2s(mut inbox, .Configuration, "select_known_packs", offer_body(policy.packs.known)?, accepted.compression)
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    assert step(mut accepted, mut inbox, policy, mut out, mut events) == .Open
+    assert accepted.known_core && out.view_of().eq(b"KNOWN")
+    let partial = Session { state: .KnownPacks, requested_packs: feature_offer().known }
+    let core_only = std.bytes.Bytes.new()
+    c2s(mut core_only, .Configuration, "select_known_packs", known_packs_body("26.4.1"), partial.compression)
+    out.clear()
+    assert step(mut partial, mut core_only, policy, mut out, mut events) == .Open
+    assert !partial.known_core && out.view_of().eq(b"FULL")
+}
+
+test "the reply is compared with the offer that this connection sent, not a later one" {
+    let s = Session { state: .KnownPacks }
+    let inbox = std.bytes.Bytes.new()
+    c2s(mut inbox, .Configuration, "select_known_packs", known_packs_body("26.4.1"), s.compression)
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    assert step(mut s, mut inbox, JoinPolicy { packs: feature_offer() }, mut out, mut events) == .Open
+    assert s.known_core && out.view_of().eq(b"KNOWN")
+}
+
+test "a code of conduct in the client's language comes after the registries and holds Finish Configuration" {
+    let z = protocol.Compression.with_threshold(256)
+    let finish = std.bytes.Bytes.new()
+    assert push_payload(mut finish, coagulate.packets.finish_configuration(), z)
+    let known = bytes_of(b"KNOWN")
+    known.push_bytes(finish.view_of())
+    let assets = Assets { known, full: bytes_of(b"FULL"), finish_len: finish.len() }
+    let conducts = coagulate.config.CodeOfConducts { texts: [("en_us", "Be nice"), ("de_de", "${coagulate.config.strip_color("Sei \u{a7}cnett")}\nZeile")] }
+    let policy = JoinPolicy { conducts }
+    let s = Session { state: .KnownPacks, compression: z }
+    let inbox = std.bytes.Bytes.new()
+    let german = protocol.Writer.new()
+    german.string("de_de", 16)?
+    german.bytes(client_info_body(6)[6..])
+    c2s(mut inbox, .Configuration, "client_information", german.view_of(), z)
+    c2s(mut inbox, .Configuration, "select_known_packs", known_packs_body("26.4.1"), z)
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    let _ = feed(mut s, mut inbox, StatusInfo { motd: "", max_players: 1, online_players: 0 }, policy, assets, mut out, mut events)
+    assert s.state == .CodeOfConduct
+    let want = bytes_of(b"KNOWN")
+    // Vanilla 26.4.1 in the lab: codeofconduct/de_de.txt "Sei §cnett\r\nZeile" goes out as "Sei nett\nZeile".
+    let packet = protocol.ConfigurationClientbound.CodeOfConduct(protocol.CodeOfConduct { text: "Sei nett\nZeile" })
+    assert push_payload(mut want, packet.payload()?, z)
+    assert out.view_of().eq(want.view_of())
+    out.clear()
+    c2s(mut inbox, .Configuration, "accept_code_of_conduct", [], z)
+    let _ = feed(mut s, mut inbox, StatusInfo { motd: "", max_players: 1, online_players: 0 }, policy, assets, mut out, mut events)
+    assert s.state == .FinishAck && out.view_of().eq(finish.view_of())
+    out.clear()
+    c2s(mut inbox, .Configuration, "accept_code_of_conduct", [], z)
+    assert feed(mut s, mut inbox, StatusInfo { motd: "", max_players: 1, online_players: 0 }, policy, assets, mut out, mut events) == .Finish
+}
+
+test "the code of conduct follows the client language, then en_us, then the first file" {
+    let c = coagulate.config.CodeOfConducts { texts: [("fr_fr", "Soyez gentil"), ("de_de", "Sei nett\nZeile")] }
+    assert c.for_language("DE_DE") == .Some("Sei nett\nZeile")
+    assert c.for_language("es_es") == .Some("Soyez gentil")
+}
+
+priv fn pack_policy(required: bool) -> JoinPolicy {
+    JoinPolicy { resource_pack: .Some(coagulate.config.ResourcePackInfo {
+        id: core.Uuid { hi: 1, lo: 2 }, url: "http://example.com/p.zip", hash: "", required, prompt: .None,
+    }) }
+}
+
+priv fn pack_answer(action: i32) -> Vec<u8> {
+    let w = protocol.Writer.new()
+    w.uuid(core.Uuid { hi: 1, lo: 2 })
+    w.var_int(action)
+    w.view_of().to_vec()
+}
+
+priv fn finish_assets(z: protocol.Compression) -> Assets {
+    let finish = std.bytes.Bytes.new()
+    let _ = push_payload(mut finish, coagulate.packets.finish_configuration(), z)
+    let known = bytes_of(b"KNOWN")
+    known.push_bytes(finish.view_of())
+    Assets { known, full: bytes_of(b"FULL"), finish_len: finish.len() }
+}
+
+test "the server resource pack is a Configuration task that ends on a final answer" {
+    let z = protocol.Compression.with_threshold(256)
+    let policy = pack_policy(true)
+    let assets = finish_assets(z)
+    let info = StatusInfo { motd: "", max_players: 1, online_players: 0 }
+    let s = Session { state: .KnownPacks, compression: z }
+    let inbox = std.bytes.Bytes.new()
+    c2s(mut inbox, .Configuration, "select_known_packs", known_packs_body("26.4.1"), z)
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    let _ = feed(mut s, mut inbox, info, policy, assets, mut out, mut events)
+    let want = bytes_of(b"KNOWN")
+    let .Some(pack) = policy.resource_pack else { assert false; return }
+    assert push_payload(mut want, protocol.ConfigurationClientbound.ResourcePackPush(pack.push()).payload()?, z)
+    assert s.state == .ResourcePack && out.view_of().eq(want.view_of())
+    out.clear()
+    // ACCEPTED (3) and DOWNLOADED (4) are not final.
+    c2s(mut inbox, .Configuration, "resource_pack", pack_answer(3), z)
+    c2s(mut inbox, .Configuration, "resource_pack", pack_answer(4), z)
+    let _ = feed(mut s, mut inbox, info, policy, assets, mut out, mut events)
+    assert s.state == .ResourcePack && out.is_empty()
+    c2s(mut inbox, .Configuration, "resource_pack", pack_answer(0), z)
+    let _ = feed(mut s, mut inbox, info, policy, assets, mut out, mut events)
+    let finish = std.bytes.Bytes.new()
+    assert push_payload(mut finish, coagulate.packets.finish_configuration(), z)
+    assert s.state == .FinishAck && out.view_of().eq(finish.view_of())
+    out.clear()
+    // A final answer with no pack task running is a packet handling error.
+    c2s(mut inbox, .Configuration, "resource_pack", pack_answer(0), z)
+    assert feed(mut s, mut inbox, info, policy, assets, mut out, mut events) == .Finish
+}
+
+test "declining a required pack disconnects in Configuration and Play; an optional pack does not" {
+    let z = protocol.Compression.with_threshold(256)
+    let info = StatusInfo { motd: "", max_players: 1, online_players: 0 }
+    let events: Vec<Event> = []
+    let s = Session { state: .ResourcePack, compression: z, name: "Alex" }
+    let inbox = std.bytes.Bytes.new()
+    c2s(mut inbox, .Configuration, "resource_pack", pack_answer(1), z)
+    let out = std.bytes.Bytes.new()
+    assert feed(mut s, mut inbox, info, pack_policy(true), finish_assets(z), mut out, mut events) == .Finish
+    let want = std.bytes.Bytes.new()
+    assert push_disconnect(mut want, .Configuration, coagulate.game.translated("multiplayer.requiredTexturePrompt.disconnect"), z)
+    assert out.view_of().eq(want.view_of())
+    assert s.info_logs == ["Disconnecting Alex due to resource pack 00000000-0000-0001-0000-000000000002 rejection"]
+    let optional = Session { state: .ResourcePack, compression: z }
+    out.clear()
+    c2s(mut inbox, .Configuration, "resource_pack", pack_answer(1), z)
+    let _ = feed(mut optional, mut inbox, info, pack_policy(false), finish_assets(z), mut out, mut events)
+    assert optional.state == .FinishAck
+    let playing = Session { state: .Play, compression: z }
+    out.clear()
+    c2s(mut inbox, .Play, "resource_pack", pack_answer(1), z)
+    assert feed(mut playing, mut inbox, info, pack_policy(true), finish_assets(z), mut out, mut events) == .Finish
+    want.clear()
+    assert push_disconnect(mut want, .Play, coagulate.game.translated("multiplayer.requiredTexturePrompt.disconnect"), z)
+    assert out.view_of().eq(want.view_of()) && events.is_empty()
 }

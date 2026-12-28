@@ -1,0 +1,242 @@
+// Merchant menus: MerchantMenu, MerchantContainer and MerchantResultSlot.
+namespace gameplay
+
+/// A request of a merchant menu for the entity side of the merchant (pkg/entity/trading.blood).
+@derive(Copy, Eq, Show)
+pub enum MerchantRequest {
+    /// MerchantResultSlot.onTake: the offer's take succeeded (notifyTrade, uses, XP, criterion).
+    TradeTaken { merchant: i32, player: u64, offer: u64 }
+    /// MerchantContainer.updateSellItem: notifyTradeUpdated with the validity of the result.
+    TradeUpdated { merchant: i32, player: u64, valid: bool }
+    /// MerchantMenu.removed: trader.setTradingPlayer(null).
+    Closed { merchant: i32, player: u64 }
+    /// MerchantMenu.playTradeSound of a quick move from the result slot.
+    TradeSound { merchant: i32 }
+}
+
+pub fn Game.queue_merchant(mut g: Game, move r: MerchantRequest) { g.merchant_requests.push(r) }
+
+/// The merchant requests since the last call, in order. The server gives them to the entity side.
+pub fn Game.take_merchant_requests(mut g: Game) -> Vec<MerchantRequest> { std.mem.take(mut g.merchant_requests) }
+
+/// `MerchantOffer` as the Merchant Offers event shows it.
+pub fn merchant_offer_view(sch: component.Schemas, o: MerchantOffer) -> TradeOffer {
+    TradeOffer {
+        buy: ItemCost { item: o.buy.item, count: o.buy.count, components: o.buy.components.clone() },
+        buy_b: match o.buy_b {
+            .Some(b) => .Some(ItemCost { item: b.item, count: b.count, components: b.components.clone() }),
+            .None => .None,
+        },
+        sell: offer_result(sch, o),
+        out_of_stock: o.is_out_of_stock(),
+        uses: o.uses,
+        max_uses: o.max_uses,
+        xp: o.xp,
+        special_price_diff: o.special_price_diff,
+        price_multiplier: o.price_multiplier,
+        demand: o.demand,
+    }
+}
+
+/// MerchantContainer.setItem limitSize: the container's max stack size of 99 and the item's.
+priv fn limit_stack(g: Game, st: component.Stack) -> component.Stack {
+    if st.is_empty() { return component.Stack.empty() }
+    let max = std.num.min(99, item.max_stack_size(g.items, st))
+    if st.count > max { st.with_count(max) } else { st }
+}
+
+/// MerchantMenu: payment 0 and 1, result 2, inventory 3-38.
+priv fn merchant_menu(merchant: i32, offers: Vec<MerchantOffer>, level: i32, xp: i32, show_progress: bool, can_restock: bool) -> Menu {
+    let m = Menu.new(.Merchant, 0)
+    m.input = Vec.filled(2, component.Stack.empty())
+    m.output = [component.Stack.empty()]
+    m.add_slot(.Input, 0, .Plain)
+    m.add_slot(.Input, 1, .Plain)
+    m.add_slot(.Output, 0, .MenuResult)
+    add_standard_inventory(mut m)
+    m.extra.merchant = merchant
+    m.extra.merchant_offers = offers.clone()
+    m.extra.merchant_level = level
+    m.extra.merchant_xp = xp
+    m.extra.show_progress = show_progress
+    m.extra.can_restock = can_restock
+    m
+}
+
+/// Villager.openTradingScreen: opens the menu, then ServerPlayer.sendMerchantOffers.
+pub fn Game.open_merchant(mut g: Game, player: u64, merchant: i32, title: nbt.Tag, offers: Vec<MerchantOffer>, level: i32, xp: i32, show_progress: bool, can_restock: bool) {
+    let .Some(found) = g.take_player(player) else { return }
+    let p = found
+    let m = merchant_menu(merchant, offers, level, xp, show_progress, can_restock)
+    g.open_menu(mut p, m, title)
+    let container = match p.open_menu {
+        .Some(open) => open.container_id,
+        .None => 0,
+    }
+    let stored: Vec<MerchantOffer> = match p.open_menu {
+        .Some(open) => open.extra.merchant_offers.clone(),
+        .None => [],
+    }
+    let views: Vec<TradeOffer> = []
+    for o in stored { views.push(merchant_offer_view(g.items, o)) }
+    g.put_player(p)
+    g.emit(.MerchantOffers { player, container, offers: views, level, xp, show_progress, can_restock })
+}
+
+/// MerchantContainer.updateSellItem: the result of the selected offer and notifyTradeUpdated.
+pub fn Game.merchant_update_sell_item(mut g: Game, mut p: PlayerState, mut m: Menu) {
+    let slot0 = m.input.get_cloned(0) ?? component.Stack.empty()
+    let slot1 = m.input.get_cloned(1) ?? component.Stack.empty()
+    let buy_a = if slot0.is_empty() { slot1.clone() } else { slot0.clone() }
+    m.extra.active_offer = .None
+    if buy_a.is_empty() {
+        if m.output.len() > 0 { m.output[0] = component.Stack.empty() }
+        m.extra.future_xp = 0
+        return
+    }
+    if m.extra.merchant_offers.is_empty() { return }
+    let update = update_sell_item(g.items, m.extra.merchant_offers, slot0, slot1, m.extra.selection_hint)
+    m.extra.active_offer = update.active
+    if m.output.len() > 0 { m.output[0] = limit_stack(g, update.result) }
+    m.extra.future_xp = update.future_xp
+    let valid = !(m.output.get_cloned(0) ?? component.Stack.empty()).is_empty()
+    g.queue_merchant(.TradeUpdated { merchant: m.extra.merchant, player: p.id, valid })
+}
+
+/// MerchantContainer.setItem on a payment slot: limitSize, then updateSellItem.
+priv fn Game.merchant_set_payment(mut g: Game, mut p: PlayerState, mut m: Menu, slot: u64, move st: component.Stack) {
+    let clamped = limit_stack(g, st)
+    if slot < m.input.len() { m.input[slot] = clamped }
+    g.merchant_update_sell_item(mut p, mut m)
+}
+
+/// MerchantResultSlot.checkTakeAchievements: the crafted statistic, removeCount is reset.
+pub fn Game.merchant_check_take_achievements(mut g: Game, mut p: PlayerState, mut m: Menu, carried: component.Stack) {
+    g.award_crafted(mut p, carried, m.remove_count)
+    m.remove_count = 0
+}
+
+/// MerchantResultSlot.onTake: crafted statistic, the offer's take, the trade statistic.
+pub fn Game.merchant_on_take(mut g: Game, mut p: PlayerState, mut m: Menu, taken: component.Stack) {
+    g.merchant_check_take_achievements(mut p, mut m, taken)
+    let .Some(index) = m.extra.active_offer else { return }
+    if index >= m.extra.merchant_offers.len() { return }
+    let offer = m.extra.merchant_offers[index].clone()
+    let buy_a = m.input.get_cloned(0) ?? component.Stack.empty()
+    let buy_b = m.input.get_cloned(1) ?? component.Stack.empty()
+    if offer_take(g.items, offer, mut buy_a, mut buy_b) || offer_take(g.items, offer, mut buy_b, mut buy_a) {
+        g.queue_merchant(.TradeTaken { merchant: m.extra.merchant, player: p.id, offer: index })
+        g.award_stat(mut p, Stat.custom("traded_with_villager"), 1)
+        g.merchant_set_payment(mut p, mut m, 0, buy_a)
+        g.merchant_set_payment(mut p, mut m, 1, buy_b)
+    }
+}
+
+/// MerchantMenu.quickMoveStack.
+pub fn Game.quick_move_merchant(mut g: Game, mut p: PlayerState, mut m: Menu, i: u64) -> component.Stack {
+    let st = g.slot_stack(p, m, i)
+    if st.is_empty() { return component.Stack.empty() }
+    let clicked = st.clone()
+    if i == 2 {
+        if !g.move_to(mut p, mut m, mut st, 3, 39, true) { return component.Stack.empty() }
+        g.on_quick_craft(mut p, mut m, i, st, clicked)
+        g.queue_merchant(.TradeSound { merchant: m.extra.merchant })
+    } else if i != 0 && i != 1 {
+        if i >= 3 && i < 30 {
+            if !g.move_to(mut p, mut m, mut st, 30, 39, false) { return component.Stack.empty() }
+        } else if i >= 30 && i < 39 {
+            if !g.move_to(mut p, mut m, mut st, 3, 30, false) { return component.Stack.empty() }
+        }
+    } else if !g.move_to(mut p, mut m, mut st, 3, 39, false) {
+        return component.Stack.empty()
+    }
+    if st.is_empty() {
+        g.slot_set_by_player_with(mut p, mut m, i, component.Stack.empty(), clicked)
+    } else {
+        g.slot_put(mut p, mut m, i, st.clone())
+    }
+    if st.count == clicked.count { return component.Stack.empty() }
+    g.on_take(mut p, mut m, i, st)
+    clicked
+}
+
+/// MerchantMenu.removed: the payment items go back to the inventory, or drop, then Closed.
+pub fn Game.merchant_removed(mut g: Game, mut p: PlayerState, mut m: Menu) {
+    let a = if m.input.len() > 0 { std.mem.replace(mut m.input[0], component.Stack.empty()) } else { component.Stack.empty() }
+    let b = if m.input.len() > 1 { std.mem.replace(mut m.input[1], component.Stack.empty()) } else { component.Stack.empty() }
+    if !p.is_dead() && !p.disconnected {
+        g.place_back(mut p, a)
+        g.place_back(mut p, b)
+    } else {
+        g.drop_item(mut p, a, false)
+        g.drop_item(mut p, b, false)
+    }
+    g.queue_merchant(.Closed { merchant: m.extra.merchant, player: p.id })
+}
+
+/// ServerGamePacketListenerImpl.handleSelectTrade.
+pub fn Game.select_trade(mut g: Game, player: u64, index: i32) {
+    let .Some(found) = g.take_player(player) else { return }
+    let p = found
+    if p.open_menu.is_some() {
+        if std.mem.replace(mut p.open_menu, .None) is .Some(menu) {
+            let m = menu
+            if m.kind == .Merchant && g.still_valid(p, m) {
+                g.merchant_set_selection_hint(mut p, mut m, index)
+                g.merchant_try_move_items(mut p, mut m, index)
+            }
+            p.open_menu = .Some(m)
+        }
+    }
+    g.put_player(p)
+}
+
+/// MerchantMenu.setSelectionHint.
+pub fn Game.merchant_set_selection_hint(mut g: Game, mut p: PlayerState, mut m: Menu, hint: i32) {
+    m.extra.selection_hint = hint
+    g.merchant_update_sell_item(mut p, mut m)
+}
+
+/// MerchantMenu.tryMoveItems.
+pub fn Game.merchant_try_move_items(mut g: Game, mut p: PlayerState, mut m: Menu, new_trade_index: i32) {
+    if new_trade_index < 0 { return }
+    if new_trade_index.to_u64() >= m.extra.merchant_offers.len() { return }
+    let old_a = m.input.get_cloned(0) ?? component.Stack.empty()
+    if !old_a.is_empty() {
+        if !g.move_to(mut p, mut m, mut old_a, 3, 39, true) { return }
+        g.merchant_set_payment(mut p, mut m, 0, old_a)
+    }
+    let old_b = m.input.get_cloned(1) ?? component.Stack.empty()
+    if !old_b.is_empty() {
+        if !g.move_to(mut p, mut m, mut old_b, 3, 39, true) { return }
+        g.merchant_set_payment(mut p, mut m, 1, old_b)
+    }
+    if (m.input.get_cloned(0) ?? component.Stack.empty()).is_empty() && (m.input.get_cloned(1) ?? component.Stack.empty()).is_empty() {
+        let offer = m.extra.merchant_offers[new_trade_index.to_u64()].clone()
+        g.merchant_move_from_inventory_to_payment_slot(mut p, mut m, 0, offer.buy)
+        match offer.buy_b {
+            .Some(cost_b) => g.merchant_move_from_inventory_to_payment_slot(mut p, mut m, 1, cost_b),
+            .None => {},
+        }
+    }
+}
+
+/// MerchantMenu.moveFromInventoryToPaymentSlot.
+priv fn Game.merchant_move_from_inventory_to_payment_slot(mut g: Game, mut p: PlayerState, mut m: Menu, payment_slot: u64, cost: ItemCost) {
+    for i in 3..39 {
+        let slot = m.slots[i]
+        if slot.store != .Inventory { continue }
+        let inv_item = p.inventory.get(slot.index)
+        if inv_item.is_empty() || !item_cost_test(g.items, cost, inv_item) { continue }
+        let current = m.input.get_cloned(payment_slot) ?? component.Stack.empty()
+        if current.is_empty() || component.same_item_same_components(inv_item, current) {
+            let max = item.max_stack_size(g.items, inv_item)
+            let move_count = std.num.min(max - current.count, inv_item.count)
+            let new_payment = inv_item.with_count(current.count + move_count)
+            let full = new_payment.count >= max
+            p.inventory.set(slot.index, inv_item.with_count(inv_item.count - move_count))
+            g.merchant_set_payment(mut p, mut m, payment_slot, new_payment)
+            if full { break }
+        }
+    }
+}

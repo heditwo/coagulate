@@ -1,10 +1,11 @@
 """Read one tagged entity per probe at each frozen time in a summon batch."""
 
 import json
-import math
 import re
 
 from harness.diff import canon, plan, snbt
+from harness.suite.entity_data import finite_scalar, valid_vector
+from harness.suite.vehicles import captured_labels
 
 TICKS = (0, 1, 4, 20)
 
@@ -60,28 +61,35 @@ def summon(probes):
 
 
 def observations(scenario, owners, result):
-    if result.get("error") or plan.check(scenario, result["steps"]):
+    if result.get("error") or result.get("errors") or plan.check(scenario, result["steps"]):
         raise ValueError("failed or incomplete summon lane")
+    plan.require_flat_prelude(scenario, result["steps"])
+    plan.require_probe_setup(result["steps"])
     base = None
     clocks = iter([0] + [t for tick in TICKS for t in (tick, tick)])
     reads = {}
     identities = {}
     uuid_owners = {}
-    vehicle_labels = {}
+    vehicles = {step["rcon"].split()[1] for step in scenario["steps"]
+                if step.get("rcon", "").startswith("summon ") and step["rcon"].split()[1].endswith(("_boat", "_raft"))}
+    labels = captured_labels(vehicles) if vehicles else {}
     for index, step in enumerate(result["steps"]):
-        if step.get("error"):
+        if step.get("error") or step.get("errors") or (step["kind"] == "save" and step.get("output") != step["expect"]):
             raise ValueError(f"failed step {index}")
         if step["phase"] == "prelude" or step["kind"] != "rcon":
             continue
         command, output = step["input"], step.get("output")
+        if command.startswith("tick step ") and output != f"Stepping {command.split()[-1]} tick(s)":
+            raise ValueError(f"invalid tick step reply at step {index}")
         if command == "tick freeze" and output != "The game is frozen":
             raise ValueError("summon clock did not freeze")
         if command.startswith("summon "):
             prefix = "Summoned new "
             if not isinstance(output, str) or not output.startswith(prefix) or not output[len(prefix):].strip():
                 raise ValueError(f"summon failed at step {index}")
-            if command.split()[1].endswith(("_boat", "_raft")):
-                vehicle_labels[owners[index]] = output.removeprefix(prefix)
+            entry = command.split()[1]
+            if entry in labels and output != prefix + labels[entry]:
+                raise ValueError(f"wrong vehicle label at step {index}")
         if command == "time query gametime":
             clock = plan.game_time(output)
             tick = next(clocks)
@@ -98,7 +106,8 @@ def observations(scenario, owners, result):
         if not isinstance(output, str):
             continue
         label, _, payload = output.partition(canon.ENTITY_DATA)
-        if not label or not payload or label != vehicle_labels.get(owners[index], label):
+        entry = command.split("type=", 1)[1].split(",", 1)[0]
+        if not label.strip() or not payload or label != labels.get(entry, label):
             continue
         try:
             data = snbt.parse(payload)
@@ -107,10 +116,10 @@ def observations(scenario, owners, result):
         tag = command.rsplit("tag=", 1)[1][:-1]
         if not isinstance(data, dict) or data.get("Tags") != [json.dumps(tag)]:
             continue
-        pos, uuid = data.get("Pos"), data.get("UUID")
-        if (not isinstance(pos, list) or len(pos) != 3
-                or not all(isinstance(v, str) and v.endswith(("d", "D")) and math.isfinite(float(v[:-1]))
-                           for v in pos)
+        rotation, uuid = data.get("Rotation"), data.get("UUID")
+        if (not valid_vector(data.get("Pos")) or not valid_vector(data.get("Motion"))
+                or not isinstance(rotation, list) or len(rotation) != 2
+                or not all(finite_scalar(value, "f") for value in rotation)
                 or not isinstance(uuid, tuple) or uuid[0] != "I" or len(uuid[1]) != 4
                 or not all(re.fullmatch(r"-?[0-9]{1,10}", v) and -(1 << 31) <= int(v) < 1 << 31 for v in uuid[1])):
             continue

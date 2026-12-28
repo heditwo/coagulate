@@ -1,0 +1,595 @@
+// FishingHook (vanilla FishingHook): a player's fishing bobber, its cast flight, bobbing and
+// fish bite in water, hooked entities, the fishing loot on retrieve and the rod damage.
+namespace entity
+
+@derive(Copy, Eq, Show)
+pub enum FishHookState { Flying, HookedInEntity, Bobbing }
+
+@derive(Copy, Eq, Show)
+enum OpenWaterType { AboveWater, InsideWater, Invalid }
+
+/// The state of a fishing hook that is not entity data.
+@derive(Copy, Eq, Show)
+pub struct FishingHookState {
+    pub base: ProjectileBase = ProjectileBase {}
+    pub luck: i32 = 0
+    pub lure_speed: i32 = 0
+    /// Mirrors `DATA_BITING` (vanilla `biting`, set in `onSyncedDataUpdated`).
+    pub biting: bool = false
+    pub out_of_water_time: i32 = 0
+    pub life: i32 = 0
+    pub nibble: i32 = 0
+    pub time_until_lured: i32 = 0
+    pub time_until_hooked: i32 = 0
+    pub fish_angle: f32 = 0.0
+    pub open_water: bool = true
+    pub hooked_in: Option<i32> = .None
+    pub current_state: FishHookState = FishHookState.Flying
+    /// Vanilla's `synchronizedRandom`, a separate legacy random seeded at construction.
+    pub sync_random: core.LegacyRandom = core.LegacyRandom.new(0)
+}
+
+pub fn fishing_hook_state(e: Entity) -> FishingHookState {
+    match e.kind {
+        .FishingHook(s) => s,
+        _ => FishingHookState {},
+    }
+}
+
+priv fn set_fishing_hook_state(mut e: Entity, s: FishingHookState) { e.kind = .FishingHook(s) }
+
+/// `Mth.nextFloat(random, min, max)`.
+priv fn next_float_between(mut r: core.LegacyRandom, min: f32, max: f32) -> f32 {
+    if min >= max { return min }
+    r.next_float() * (max - min) + min
+}
+
+priv fn EntityWorld.fishing_player_owner(w: EntityWorld, s: FishingHookState) -> Option<PlayerInfo> {
+    let .Some(u) = s.base.owner else { return .None }
+    w.player_by_uuid(u)
+}
+
+/// `FishingHook.shouldStopFishing`: a live non-spectator owner must hold a fishing rod in either
+/// hand within 32 blocks; else the hook is discarded.
+priv fn EntityWorld.fishing_should_stop(mut w: EntityWorld, mut e: Entity, owner: PlayerInfo) -> bool {
+    if !owner.dead && !owner.spectator {
+        let main_rod = owner.main_hand == vanilla.id.item.FISHING_ROD
+        let off_rod = owner.off_hand == vanilla.id.item.FISHING_ROD
+        if (main_rod || off_rod) && owner.distance_to_sqr(e.pos) <= 1024.0 {
+            return false
+        }
+    }
+    e.discard()
+    true
+}
+
+/// `FishingHook(Player, Level, luck, lureSpeed)` and `Projectile.spawnProjectile`: the hook is
+/// added to the world and its id is returned (0 when the player is not in the level).
+pub fn EntityWorld.cast_fishing_hook(mut w: EntityWorld, mut lvl: world.Level, player_id: i32, luck: i32, lure: i32) -> i32 {
+    let .Some(p) = w.player_by_id(player_id) else { return 0 }
+    let e = w.new_misc_projectile(vanilla.id.entity_type.FISHING_BOBBER) ?? w.new_entity(vanilla.id.entity_type.FISHING_BOBBER)
+    let s = FishingHookState { luck: std.num.max(0, luck), lure_speed: std.num.max(0, lure) }
+    s.base.owner = .Some(p.uuid)
+    s.base.owner_id = p.id
+    let deg = 0.017453292f32
+    let pi = 3.1415927f32
+    let x_rot1 = p.x_rot
+    let y_rot1 = p.y_rot
+    let y_cos = mth_cos((-y_rot1 * deg - pi).to_f64())
+    let y_sin = mth_sin((-y_rot1 * deg - pi).to_f64())
+    let x_cos = -mth_cos((-x_rot1 * deg).to_f64())
+    let x_sin = mth_sin((-x_rot1 * deg).to_f64())
+    let x1 = p.pos.x - y_sin.to_f64() * 0.3
+    let y1 = p.pos.y + p.eye_height.to_f64()
+    let z1 = p.pos.z - y_cos.to_f64() * 0.3
+    e.set_pos(x1, y1, z1)
+    e.set_y_rot(y_rot1)
+    e.set_x_rot(x_rot1)
+    e.set_old_pos_and_rot()
+    e.last_known_position = .None
+    e.set_pos(e.pos.x, e.pos.y, e.pos.z)
+    let clamped = std.f32.clamp(-(x_sin / x_cos), -5.0f32, 5.0f32)
+    let motion = v3((-y_sin).to_f64(), clamped.to_f64(), (-y_cos).to_f64())
+    let dist = motion.length()
+    let mx = 0.6 / dist + e.random.triangle(0.5, 0.0103365)
+    let my = 0.6 / dist + e.random.triangle(0.5, 0.0103365)
+    let mz = 0.6 / dist + e.random.triangle(0.5, 0.0103365)
+    motion = motion.multiply3(mx, my, mz)
+    e.delta = motion
+    e.set_y_rot(atan2_degrees(motion.x, motion.z))
+    e.set_x_rot(atan2_degrees(motion.y, motion.horizontal_distance()))
+    e.y_rot_o = e.y_rot
+    e.x_rot_o = e.x_rot
+    let id = e.id
+    set_fishing_hook_state(mut e, s)
+    w.add(e)
+    id
+}
+
+/// The player's current fishing hook (vanilla `Player.fishing`): the newest live hook owned by
+/// the player in this level.
+pub fn EntityWorld.player_fishing_hook(w: EntityWorld, player_id: i32) -> Option<i32> {
+    let .Some(p) = w.player_by_id(player_id) else { return .None }
+    let n = w.tick_order.len()
+    for i in 0..n {
+        let id = w.tick_order[n - 1 - i]
+        if w.get(id) is .Some(e) {
+            if !e.is_removed() {
+                if e.kind is .FishingHook(s) {
+                    if s.base.owner == .Some(p.uuid) { return .Some(id) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// `FishingHook.onSyncedDataUpdated` for `DATA_BITING`: a bite sets the biting flag and the
+/// downward motion, with a draw from the synchronized random.
+priv fn fishing_set_biting(mut e: Entity, mut s: FishingHookState, v: bool) -> FishingHookState {
+    let field = data_of(e, "DATA_BITING")
+    let old = e.data.boolean(field)
+    e.data.set(field, DataValue.Boolean(v))
+    if old != v {
+        s.biting = v
+        if v {
+            let r = s.sync_random
+            let f = next_float_between(mut r, 0.6f32, 1.0f32)
+            s.sync_random = r
+            let dy = (-0.4f32 * f).to_f64()
+            e.delta = v3(e.delta.x, dy, e.delta.z)
+        }
+    }
+    s
+}
+
+/// `FishingHook.setHookedEntity` and the `DATA_HOOKED_ENTITY` part of `onSyncedDataUpdated`.
+priv fn EntityWorld.fishing_set_hooked_entity(w: EntityWorld, mut e: Entity, mut s: FishingHookState, hooked: Option<i32>) -> FishingHookState {
+    s.hooked_in = hooked
+    let field = data_of(e, "DATA_HOOKED_ENTITY")
+    let value = match hooked {
+        .Some(id) => id + 1,
+        .None => 0,
+    }
+    let old = e.data.int(field)
+    e.data.set(field, DataValue.Int(value))
+    if old != value {
+        let id = e.data.int(field)
+        s.hooked_in = if id > 0 {
+            match w.get(id - 1) {
+                .Some(t) => .Some(t.id),
+                .None => .None,
+            }
+        } else { .None }
+    }
+    s
+}
+
+/// `FishingHook.canHitEntity`: projectiles' rule, plus any live item entity.
+priv fn EntityWorld.fishing_can_hit(w: EntityWorld, source: Entity, target: Entity) -> bool {
+    w.projectile_can_hit(source, target) || (target.is_alive() && target.kind is .Item(_))
+}
+
+priv fn EntityWorld.fishing_entity_hit(w: EntityWorld, source: Entity, from: core.Vec3, to: core.Vec3, area: core.Aabb, margin: f32) -> Option<Hit> {
+    let nearest = std.f64.MAX
+    let result: Option<Hit> = .None
+    for id in w.entities_in(area, source.id) {
+        let .Some(ov) = w.get(id) else { continue }
+        if !w.fishing_can_hit(source, ov) { continue }
+        let bb = ov.bb.inflate_all(margin.to_f64())
+        if bb.clip(from, to) is .Some(loc) {
+            let dd = from.distance_to_sqr(loc)
+            if dd < nearest {
+                nearest = dd
+                result = .Some(.Entity { id, location: loc })
+            }
+        }
+    }
+    if w.dragon_part_hit(source, from, to, area, margin, nearest) is .Some(h) { return .Some(h) }
+    result
+}
+
+/// `FishingHook.checkCollision` and `Projectile.hitTargetOrDeflectSelf`.
+priv fn EntityWorld.fishing_check_collision(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity, mut s: FishingHookState) -> FishingHookState needs { blocks.Host } {
+    let delta = e.delta
+    let from = e.pos
+    let to = from.add(delta)
+    let block_hit = w.clip(mut lvl, from, to, .Collider, .None)
+    if !block_hit.miss { to = block_hit.location }
+    let area = e.bb.expand_towards_v(delta).inflate_all(1.0)
+    let hit: Hit = match w.fishing_entity_hit(e, from, to, area, compute_margin(e)) {
+        .Some(h) => h,
+        .None => .Block(block_hit),
+    }
+    match hit {
+        .Entity { id, location } => {
+            let tt = match w.get(id) {
+                .Some(t) => t.type_id,
+                .None => 0,
+            }
+            if w.deflects_projectile(e, tt) {
+                if id != s.base.last_deflected_by {
+                    deflect_reverse(mut e, 1.0, 1.0, 1.0)
+                    w.deflect_sound(id)
+                    s.base.last_deflected_by = id
+                }
+                return s
+            }
+            s = w.fishing_set_hooked_entity(mut e, mut s, .Some(id))
+            w.projectile_land_game_event(mut lvl, e, .Entity { id, location });
+        },
+        .Block(b) => {
+            if b.miss { return s }
+            let state = block(mut lvl, b.x, b.y, b.z)
+            if is_air(state) { return s }
+            w.projectile_hit_block(mut lvl, mut bcx, e, b)
+            let dist = b.location.distance_to_sqr(e.pos)
+            e.delta = e.delta.normalize().scale(dist)
+            w.projectile_land_game_event(mut lvl, e, .Block(b))
+        },
+    }
+    s
+}
+
+/// `FishingHook.catchingFish` on the server.
+priv fn EntityWorld.fishing_catching_fish(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut s: FishingHookState, bx: i32, by: i32, bz: i32) -> FishingHookState {
+    let fishing_speed: i32 = 1
+    if e.random.next_float() < 0.25f32 && w.fishing_raining_at(mut lvl, bx, by + 1i32, bz) { fishing_speed += 1 }
+    if e.random.next_float() < 0.5f32 && !w.can_see_sky(mut lvl, bx, by + 1i32, bz) { fishing_speed -= 1 }
+    if s.nibble > 0 {
+        s.nibble -= 1
+        if s.nibble <= 0 {
+            s.time_until_lured = 0
+            s.time_until_hooked = 0
+            s = fishing_set_biting(mut e, mut s, false)
+        }
+    } else if s.time_until_hooked > 0 {
+        s.time_until_hooked -= fishing_speed
+        if s.time_until_hooked > 0 {
+            s.fish_angle = s.fish_angle + e.random.triangle(0.0, 9.188).to_f32()
+            let angle = s.fish_angle * 0.017453292f32
+            let angle_sin = mth_sin(angle.to_f64())
+            let angle_cos = mth_cos(angle.to_f64())
+            let fish_x = e.pos.x + (angle_sin * s.time_until_hooked.to_f32() * 0.1f32).to_f64()
+            let fish_y = (floor(e.pos.y).to_f32() + 1.0f32).to_f64()
+            let fish_z = e.pos.z + (angle_cos * s.time_until_hooked.to_f32() * 0.1f32).to_f64()
+            let fx = floor(fish_x)
+            let fy = floor(fish_y - 1.0)
+            let fz = floor(fish_z)
+            if fluid_of(block(mut lvl, fx, fy, fz)) == vanilla.id.fluid.WATER {
+                if e.random.next_float() < 0.15f32 {
+                    w.out.push(.Particles { particle: vanilla.id.particle_type.BUBBLE, pos: v3(fish_x, fish_y - 0.1f32.to_f64(), fish_z), count: 1, delta: v3(angle_sin.to_f64(), 0.1, angle_cos.to_f64()), speed: 0.0, force: false })
+                }
+                let px = angle_sin * 0.04f32
+                let pz = angle_cos * 0.04f32
+                w.out.push(.Particles { particle: vanilla.id.particle_type.FISHING, pos: v3(fish_x, fish_y, fish_z), count: 0, delta: v3(pz.to_f64(), 0.01, (-px).to_f64()), speed: 1.0, force: false })
+                w.out.push(.Particles { particle: vanilla.id.particle_type.FISHING, pos: v3(fish_x, fish_y, fish_z), count: 0, delta: v3((-pz).to_f64(), 0.01, px.to_f64()), speed: 1.0, force: false })
+            }
+        } else {
+            let pitch = 1.0f32 + (e.random.next_float() - e.random.next_float()) * 0.4f32
+            w.entity_sound_at(e, "minecraft:entity.fishing_bobber.splash", 0.25, pitch)
+            let y = e.pos.y + 0.5
+            let count = (1.0f32 + e.width * 20.0f32).to_i32()
+            let width = e.width.to_f64()
+            w.out.push(.Particles { particle: vanilla.id.particle_type.BUBBLE, pos: v3(e.pos.x, y, e.pos.z), count, delta: v3(width, 0.0, width), speed: 0.2f32.to_f64(), force: false })
+            w.out.push(.Particles { particle: vanilla.id.particle_type.FISHING, pos: v3(e.pos.x, y, e.pos.z), count, delta: v3(width, 0.0, width), speed: 0.2f32.to_f64(), force: false })
+            s.nibble = e.random.next_int_bound(21) + 20
+            s = fishing_set_biting(mut e, mut s, true)
+        }
+    } else if s.time_until_lured > 0 {
+        s.time_until_lured -= fishing_speed
+        let tease = 0.15f32
+        if s.time_until_lured < 20 {
+            tease += (20 - s.time_until_lured).to_f32() * 0.05f32
+        } else if s.time_until_lured < 40 {
+            tease += (40 - s.time_until_lured).to_f32() * 0.02f32
+        } else if s.time_until_lured < 60 {
+            tease += (60 - s.time_until_lured).to_f32() * 0.01f32
+        }
+        if e.random.next_float() < tease {
+            let r = e.random
+            let angle0 = next_float_between(mut r, 0.0f32, 360.0f32)
+            let dist = next_float_between(mut r, 25.0f32, 60.0f32)
+            e.random = r
+            let angle = angle0 * 0.017453292f32
+            let sin_angle = mth_sin(angle.to_f64())
+            let cos_angle = mth_cos(angle.to_f64())
+            let fish_x = e.pos.x + (sin_angle * dist).to_f64() * 0.1
+            let fish_y = (floor(e.pos.y).to_f32() + 1.0f32).to_f64()
+            let fish_z = e.pos.z + (cos_angle * dist).to_f64() * 0.1
+            let fx = floor(fish_x)
+            let fy = floor(fish_y - 1.0)
+            let fz = floor(fish_z)
+            if fluid_of(block(mut lvl, fx, fy, fz)) == vanilla.id.fluid.WATER {
+                let count = 2 + e.random.next_int_bound(2)
+                w.out.push(.Particles { particle: vanilla.id.particle_type.SPLASH, pos: v3(fish_x, fish_y, fish_z), count, delta: v3(0.1f32.to_f64(), 0.0, 0.1f32.to_f64()), speed: 0.0, force: false })
+            }
+        }
+        if s.time_until_lured <= 0 {
+            let r = e.random
+            s.fish_angle = next_float_between(mut r, 0.0f32, 360.0f32)
+            s.time_until_hooked = r.next_int_bound(61) + 20
+            e.random = r
+        }
+    } else {
+        let r = e.random
+        s.time_until_lured = r.next_int_bound(501) + 100
+        e.random = r
+        s.time_until_lured = s.time_until_lured - s.lure_speed
+    }
+    s
+}
+
+/// `Level.isRainingAt`: rain, open sky and nothing above in the motion blocking heightmap.
+/// TODO(weather): the biome precipitation (snow and dry biomes).
+priv fn EntityWorld.fishing_raining_at(mut w: EntityWorld, mut lvl: world.Level, x: i32, y: i32, z: i32) -> bool {
+    if !w.env.raining { return false }
+    if !w.can_see_sky(mut lvl, x, y, z) { return false }
+    w.motion_blocking_height(mut lvl, x, z) <= y
+}
+
+priv fn EntityWorld.fishing_open_water_type(mut w: EntityWorld, mut lvl: world.Level, x: i32, y: i32, z: i32) -> OpenWaterType {
+    let state = block(mut lvl, x, y, z)
+    if !is_air(state) && !block_is(state, vanilla.id.block.LILY_PAD) {
+        if fluid_of(state) == vanilla.id.fluid.WATER && fluid_is_source(state) && w.shapes.is_empty(w.collision_shape(state)) {
+            .InsideWater
+        } else {
+            .Invalid
+        }
+    } else {
+        .AboveWater
+    }
+}
+
+/// `FishingHook.getOpenWaterTypeForArea`.
+priv fn EntityWorld.fishing_open_water_area(mut w: EntityWorld, mut lvl: world.Level, x0: i32, y: i32, z0: i32, x1: i32, z1: i32) -> OpenWaterType {
+    let kind: Option<OpenWaterType> = .None
+    for x in x0..x1 + 1 {
+        for z in z0..z1 + 1 {
+            let t = w.fishing_open_water_type(mut lvl, x, y, z)
+            match kind {
+                .None => kind = .Some(t),
+                .Some(k) => if k != t { return .Invalid },
+            }
+        }
+    }
+    match kind {
+        .Some(k) => k,
+        .None => .Invalid,
+    }
+}
+
+/// `FishingHook.calculateOpenWater`.
+priv fn EntityWorld.fishing_calculate_open_water(mut w: EntityWorld, mut lvl: world.Level, bx: i32, by: i32, bz: i32) -> bool {
+    let previous: OpenWaterType = .Invalid
+    for dy in -1i32..3 {
+        let layer = w.fishing_open_water_area(mut lvl, bx - 2, by + dy, bz - 2, bx + 2, bz + 2)
+        match layer {
+            .AboveWater => if previous == .Invalid { return false },
+            .InsideWater => if previous == .AboveWater { return false },
+            .Invalid => return false,
+        }
+        previous = layer
+    }
+    true
+}
+
+/// `FishingHook.tick`.
+pub fn EntityWorld.tick_fishing_hook(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity) needs { blocks.Host } {
+    let s = fishing_hook_state(e)
+    w.projectile_tick(mut lvl, mut e, mut s.base)
+    let .Some(owner) = w.fishing_player_owner(s) else {
+        e.discard()
+        set_fishing_hook_state(mut e, s)
+        return
+    }
+    if w.fishing_should_stop(mut e, owner) {
+        set_fishing_hook_state(mut e, s)
+        return
+    }
+    if e.on_ground {
+        s.life += 1
+        if s.life >= 1200 {
+            e.discard()
+            set_fishing_hook_state(mut e, s)
+            return
+        }
+    } else {
+        s.life = 0
+    }
+    let bx = e.block_x()
+    let by = e.block_y()
+    let bz = e.block_z()
+    let state = block(mut lvl, bx, by, bz)
+    let fluid_water = fluid_of(state) == vanilla.id.fluid.WATER
+    let liquid_height: f32 = if fluid_water { fluid_height(mut lvl, state, bx, by, bz) } else { 0.0f32 }
+    let is_in_water = liquid_height > 0.0f32
+    if s.current_state == .Flying {
+        if s.hooked_in.is_some() {
+            e.delta = ZERO
+            s.current_state = .HookedInEntity
+            set_fishing_hook_state(mut e, s)
+            return
+        }
+        if is_in_water {
+            e.delta = e.delta.multiply3(0.3, 0.2, 0.3)
+            s.current_state = .Bobbing
+            set_fishing_hook_state(mut e, s)
+            return
+        }
+        s = w.fishing_check_collision(mut lvl, mut bcx, mut e, mut s)
+    } else if s.current_state == .HookedInEntity {
+        if s.hooked_in is .Some(tid) {
+            let target_pos: Option<core.Vec3> = match w.get(tid) {
+                .Some(t) => if !t.is_removed() && t.is_alive() {
+                    .Some(v3(t.pos.x, t.pos.y + t.height.to_f64() * 0.8, t.pos.z))
+                } else { .None },
+                .None => .None,
+            }
+            if target_pos is .Some(pos) {
+                e.set_pos(pos.x, pos.y, pos.z)
+            } else {
+                s = w.fishing_set_hooked_entity(mut e, mut s, .None)
+                s.current_state = .Flying
+            }
+        }
+        set_fishing_hook_state(mut e, s)
+        return
+    } else if s.current_state == .Bobbing {
+        let movement = e.delta
+        let force = e.pos.y + movement.y - by.to_f64() - liquid_height.to_f64()
+        if jabs(force) < 0.01 { force += signum(force) * 0.1 }
+        let rf = e.random.next_float()
+        e.delta = v3(movement.x * 0.9, movement.y - force * rf.to_f64() * 0.2, movement.z * 0.9)
+        if s.nibble <= 0 && s.time_until_hooked <= 0 {
+            s.open_water = true
+        } else {
+            s.open_water = s.open_water && s.out_of_water_time < 10 && w.fishing_calculate_open_water(mut lvl, bx, by, bz)
+        }
+        if is_in_water {
+            s.out_of_water_time = std.num.max(0, s.out_of_water_time - 1)
+            if s.biting {
+                let r = s.sync_random
+                r.set_seed(e.uuid.lo.to_i64() ^ w.game_time)
+                let f1 = r.next_float()
+                let f2 = r.next_float()
+                s.sync_random = r
+                add_delta(mut e, v3(0.0, -0.1 * f1.to_f64() * f2.to_f64(), 0.0))
+            }
+            s = w.fishing_catching_fish(mut lvl, mut e, mut s, bx, by, bz)
+        } else {
+            s.out_of_water_time = std.num.min(10, s.out_of_water_time + 1)
+        }
+    }
+    if !fluid_water && !e.on_ground && s.hooked_in.is_none() {
+        add_delta(mut e, v3(0.0, -0.03f32.to_f64(), 0.0))
+    }
+    let delta = e.delta
+    w.move_entity(mut lvl, mut e, .SelfMove, delta)
+    w.apply_effects_from_blocks(mut lvl, mut bcx, mut e)
+    update_rotation(mut e)
+    if s.current_state == .Flying && (e.on_ground || e.horizontal_collision) {
+        e.delta = ZERO
+    }
+    e.delta = e.delta.scale(0.92)
+    e.last_known_position = .None
+    e.set_pos(e.pos.x, e.pos.y, e.pos.z)
+    set_fishing_hook_state(mut e, s)
+}
+
+/// `FishingHook.pullEntity`.
+priv fn EntityWorld.fishing_pull_entity(mut w: EntityWorld, e: Entity, s: FishingHookState, owner: PlayerInfo, mut target: Entity) {
+    let _ = s
+    let delta = v3(owner.pos.x - e.pos.x, owner.pos.y - e.pos.y, owner.pos.z - e.pos.z).scale(0.1)
+    add_delta(mut target, delta)
+}
+
+/// `FishingHook.handleEntityEvent` (event 31 pulls the hooked entity).
+pub fn EntityWorld.fishing_hook_handle_event(mut w: EntityWorld, mut e: Entity, id: i8) {
+    let s = fishing_hook_state(e)
+    if id == 31 && s.hooked_in is .Some(tid) {
+        if w.fishing_player_owner(s) is .Some(owner) {
+            if w.take(tid) is .Some(taken) {
+                let target = taken
+                w.fishing_pull_entity(e, s, owner, mut target)
+                w.put(target)
+            }
+        }
+    }
+    set_fishing_hook_state(mut e, s)
+}
+
+/// `LootContextParamSets.FISHING` roll of `minecraft:gameplay/fishing` for a hook and player.
+priv fn EntityWorld.fishing_loot(mut w: EntityWorld, e: Entity, s: FishingHookState, owner: PlayerInfo, rod: component.Stack) -> Vec<component.Stack> {
+    let table = "minecraft:gameplay/fishing"
+    let sch = w.take_schemas()
+    let sequence = loot.table_random_sequence(table)
+    let random = match sequence {
+        .Some(k) => w.loot_env.sequences.take(k, w.loot_env.world_seed),
+        .None => loot.Random.from_legacy(w.random),
+    }
+    let ctx = loot.Context {
+        origin: .Some(loot.Pos3 { x: e.pos.x, y: e.pos.y, z: e.pos.z }),
+        tool: .Some(rod.clone()),
+        this_entity: .Some(w.loot_info_of(e)),
+        luck: s.luck.to_f32() + owner.luck,
+        random,
+    }
+    let items = loot.get_table_items(sch, table, mut ctx)
+    match sequence {
+        .Some(k) => w.loot_env.sequences.put(k, ctx.random),
+        .None => w.random = ctx.random.legacy,
+    }
+    w.put_schemas(sch)
+    items
+}
+
+priv fn EntityWorld.fire_fishing_rod_hooked(mut w: EntityWorld, player: core.Uuid, rod: component.Stack, hooked: loot.EntityInfo, hooked_item: Option<component.Stack>, items: Vec<component.Stack>) {
+    w.out.push(.PlayerCriterion {
+        player,
+        trigger: "minecraft:fishing_rod_hooked",
+        fired: progress.Fired.FishingRodHooked { rod: rod.clone(), hooked: hooked.clone(), hooked_item: hooked_item.clone(), items: items.clone() },
+    })
+}
+
+/// `FishingHook.retrieve`: returns the rod damage (0 when not retrieved).
+priv fn EntityWorld.fishing_hook_retrieve(mut w: EntityWorld, mut e: Entity, s: FishingHookState, rod: component.Stack) -> i32 {
+    let .Some(owner) = w.fishing_player_owner(s) else { return 0 }
+    if w.fishing_should_stop(mut e, owner) { return 0 }
+    let dmg = 0
+    if s.hooked_in is .Some(tid) {
+        let is_item = match w.get(tid) {
+            .Some(t) => t.kind is .Item(_),
+            .None => false,
+        }
+        if w.take(tid) is .Some(taken) {
+            let target = taken
+            w.fishing_pull_entity(e, s, owner, mut target)
+            let hooked_item: Option<component.Stack> = if target.kind is .Item(_) { .Some(item_stack(target)) } else { .None }
+            let info = w.loot_info_of(target)
+            w.put(target)
+            w.fire_fishing_rod_hooked(owner.uuid, rod, info, hooked_item, [])
+        } else {
+            let info = w.loot_info_of(e)
+            w.fire_fishing_rod_hooked(owner.uuid, rod, info, .None, [])
+        }
+        w.entity_event(e, 31)
+        dmg = if is_item { 3 } else { 5 }
+    } else if s.nibble > 0 {
+        let items = w.fishing_loot(e, s, owner, rod)
+        let info = w.loot_info_of(e)
+        w.fire_fishing_rod_hooked(owner.uuid, rod, info, .None, items)
+        for st in items {
+            let item = w.new_item_at(e.pos.x, e.pos.y, e.pos.z, st.clone())
+            let xa = owner.pos.x - e.pos.x
+            let ya = owner.pos.y - e.pos.y
+            let za = owner.pos.z - e.pos.z
+            let d = std.f64.sqrt(xa * xa + ya * ya + za * za)
+            item.delta = v3(xa * 0.1, ya * 0.1 + std.f64.sqrt(d) * 0.08, za * 0.1)
+            w.add(item)
+            let value = e.random.next_int_bound(6) + 1
+            let orb = w.new_xp_orb_at(v3(owner.pos.x, owner.pos.y + 0.5, owner.pos.z + 0.5), ZERO, value)
+            w.add(orb)
+            if w.tags.has(vanilla.Registry.ITEM, "fishes", st.item) {
+                w.out.push(.PlayerStat(blocks.StatAward { player: owner.id, kind: "custom", key: "minecraft:fish_caught", count: 1 }))
+            }
+        }
+        dmg = 1
+    }
+    if e.on_ground { dmg = 2 }
+    e.discard()
+    dmg
+}
+
+/// `FishingHook.retrieve` through the player's current hook: the rod damage (0 when there is no
+/// hook or the hook stops fishing). The hook is removed on success.
+pub fn EntityWorld.retrieve_fishing_hook(mut w: EntityWorld, mut lvl: world.Level, player_id: i32, rod: component.Stack) -> i32 {
+    let .Some(hid) = w.player_fishing_hook(player_id) else { return 0 }
+    let .Some(taken) = w.take(hid) else { return 0 }
+    let e = taken
+    let s = fishing_hook_state(e)
+    let dmg = w.fishing_hook_retrieve(mut e, s, rod)
+    set_fishing_hook_state(mut e, s)
+    w.put(e)
+    dmg
+}

@@ -127,6 +127,20 @@ class CoverageTests(unittest.TestCase):
             with self.subTest(size=size), self.assertRaises(ValueError):
                 recording.session(b)
 
+    def test_session_names_must_match_java_encoding_and_xml(self):
+        path = self.root / "name.exec"
+        header = bytes.fromhex("01c0c0100710")
+        tail = bytes.fromhex("0000000000000001 0000000000000002 11 123456789abcdef0 000f") + b"net/minecraft/A\x01\x01"
+        def write(name):
+            path.write_bytes(header + len(name).to_bytes(2, "big") + name + tail)
+
+        write(bytes.fromhex("eda0bd edb880"))
+        self.assertEqual(recording.session(path), ("\U0001f600".encode(), 1, 2))
+        for name in (b"", b"\0", b"\xc0\x80", b"\xff", b"\xed\xa0\xbd", b"\xef\xbf\xbe", b"\xf0\x9f\x98\x80"):
+            write(name)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                recording.check_sessions([path])
+
     def test_report_must_cover_the_recorded_sessions(self):
         cases = self.root / "cases"
         cases.mkdir()
@@ -159,7 +173,14 @@ class CoverageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "server total"):
             check_coverage(directory)
         xml.write_text(document)
-        (directory / "summary.json").write_text("{}")
+        path = directory / "summary.json"
+        summary = json.loads(path.read_text())
+        for count in (True, 1.0):
+            summary["classes"]["net.minecraft.A"]["method"]["covered"] = count
+            path.write_text(json.dumps(summary))
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "summary"):
+                check_coverage(directory)
+        path.write_text("{}")
         with self.assertRaisesRegex(ValueError, "summary"):
             check_coverage(directory)
 
@@ -167,6 +188,20 @@ class CoverageTests(unittest.TestCase):
         (self.root / "coverage.xml").write_text('<report><counter type="CLASS" covered="1" missed="0"/></report>')
         with self.assertRaisesRegex(ValueError, "No net.minecraft"):
             report.summarize(self.root)
+
+    def test_publish_rejects_ambiguous_summary_and_invalid_class_counts(self):
+        path = self.root / "summary.json"
+        path.write_text('{"totals": {}, "totals": {}}')
+        with self.assertRaisesRegex(ValueError, "Duplicate field"):
+            report.publish(self.root)
+        counts = {"line": {"covered": 1, "missed": 0}}
+        for name, values in (("example.A", {"line": {"covered": True, "missed": 0}}),
+                             ("other.B", counts), ("example.C", {"branch": counts["line"]})):
+            path.write_text(json.dumps({"totals": counts, "packages": {"example": counts},
+                                        "classes": {name: values}}))
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                report.publish(self.root)
+        self.assertFalse((self.root / "index.html").exists())
 
     def test_partial_lines_and_overloads(self):
         xml = self.root / "coverage.xml"
@@ -183,8 +218,10 @@ class CoverageTests(unittest.TestCase):
           </method>
           <method name="done" desc="()V">
             <counter type="METHOD" covered="1" missed="0"/>
+            <counter type="LINE" covered="1" missed="0"/>
             <counter type="INSTRUCTION" covered="2" missed="0"/>
           </method>
+          <counter type="LINE" covered="2" missed="1"/>
           <counter type="CLASS" covered="1" missed="0"/>
           <counter type="METHOD" covered="2" missed="1"/>
           <counter type="INSTRUCTION" covered="4" missed="5"/></class>
@@ -219,6 +256,18 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual([row["descriptor"] for row in rows], ["(I)V", "()V"])
         self.assertEqual(rows[1]["first_line"], "5")
         original = xml.read_text()
+        line = '<counter type="LINE" covered="2" missed="1"/>'
+        shared = original.replace(line, '<counter type="LINE" covered="1" missed="0"/>')
+        xml.write_text(shared)
+        self.assertEqual(report.summarize(self.root)["line"], {"covered": 1, "missed": 0})
+        for altered in (original.replace(line, "", 1),
+                        original.replace(line, '<counter type="LINE" covered="3" missed="0"/>', 1),
+                        original.replace(line + "</package>", "</package>"),
+                        original.replace(line, '<counter type="LINE" covered="1" missed="1"/>', 1),
+                        original.replace(line, '<counter type="LINE" covered="0" missed="1"/>')):
+            xml.write_text(altered)
+            with self.assertRaisesRegex(ValueError, "Inconsistent JaCoCo counts.*line"):
+                report.report_data(self.root)
         counter = '<counter type="INSTRUCTION" covered="4" missed="5"/>'
         for altered in (original.replace(counter, counter * 2, 1),
                         original.replace('type="METHOD" covered="1"', 'type="METHOD" covered="0"'),

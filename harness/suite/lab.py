@@ -144,7 +144,7 @@ def check_coverage(directory, evidence_version=4):
             raise ValueError(f"Missing or empty coverage report: {name}")
     summary, gaps = report_data(directory, sessions)
     check_gaps(directory, gaps)
-    if read_json((directory / "summary.json").read_text()) != summary:
+    if not same_input(read_json((directory / "summary.json").read_text()), summary):
         raise ValueError("Coverage summary differs from the JaCoCo XML report")
 
 

@@ -1,0 +1,63 @@
+"""Keep stopped-service evidence without granting credit for a failed lane."""
+
+import json
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from harness.diff import parity_lab as lab
+
+
+class ServiceEvidenceTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.container = "a" * 64
+        self.compose = self.enterContext(patch.object(lab.orchestrate, "compose"))
+        self.compose.return_value.stdout = self.container.encode()
+        self.enterContext(patch.object(subprocess, "run", side_effect=self.docker))
+        self.inspect = subprocess.CompletedProcess([], 0, json.dumps({
+            "container": self.container, "image": "sha256:" + "b" * 64,
+            "state": {"Status": "exited", "Running": False, "ExitCode": 137, "OOMKilled": True,
+                      "Health": {"Log": ["irrelevant"]}}}).encode())
+
+    def docker(self, args, **options):
+        self.assertEqual(args[-1], self.container)
+        if args[1] == "container":
+            return self.inspect
+        self.assertEqual(args[1], "logs")
+        options["stdout"].write(b"started\n")
+        options["stderr"].write(b"fatal\n")
+        return subprocess.CompletedProcess(args, 0)
+
+    def test_exit_and_separate_streams(self):
+        lab.capture_service(self.root, "coagulate", {})
+        self.compose.assert_called_once_with("ps", "--all", "-q", "coagulate", capture=True, env={})
+        state = json.loads((self.root / "service.json").read_text())["state"]
+        self.assertEqual(state["ExitCode"], 137)
+        self.assertIs(state["OOMKilled"], True)
+        self.assertNotIn("Health", state)
+        self.assertEqual((self.root / "service.stderr.log").read_bytes(), b"fatal\n")
+        self.assertEqual((self.root / "service.stdout.log").read_bytes(), b"started\n")
+
+    def test_inspect_failure_keeps_logs(self):
+        self.inspect = subprocess.CompletedProcess([], 1, b"", b"inspect failed")
+        lab.capture_service(self.root, "coagulate", {})
+        self.assertFalse((self.root / "service.json").exists())
+        self.assertEqual((self.root / "inspect-error.log").read_bytes(), b"inspect failed")
+        self.assertEqual((self.root / "service.stderr.log").read_bytes(), b"fatal\n")
+
+    def test_stop_before_image_check_still_tears_down(self):
+        scenario = {"name": "debug", "steps": []}
+        with (patch.object(lab, "prepare", return_value=(scenario, {}, None)),
+              patch.object(lab.orchestrate, "lock_project"),
+              patch.object(lab.orchestrate, "run_locked", side_effect=RuntimeError("service stopped")),
+              patch.object(lab, "capture_service", side_effect=[OSError("no logs"), None]) as capture,
+              patch.object(lab.sys, "stderr")):
+            lanes, differences, image = lab.run([], self.root / "batch")
+        self.assertEqual(lanes, {})
+        self.assertIsNone(image)
+        self.assertEqual(differences, [{"kind": "run", "error": "service stopped"}])
+        self.assertEqual([call.args[1] for call in capture.call_args_list], list(lab.orchestrate.SERVERS))
+        self.assertEqual(self.compose.call_args.args, ("--profile", "diff", "down", "-v"))

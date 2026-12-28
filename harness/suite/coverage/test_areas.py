@@ -39,6 +39,12 @@ class AreaCounts(unittest.TestCase):
             area_counts(packages, totals)
 
     def test_invalid_counts(self):
-        for value in (True, -1, 0.5):
-            with self.assertRaises(ValueError):
-                area_counts({"net.minecraft.server": {"method": {"covered": value, "missed": 1}}}, {})
+        valid = {"method": {"covered": 1, "missed": 1}}
+        for invalid in ({}, {"method": None}, {"method": {"covered": 1}},
+                        {"method": {"covered": True, "missed": 1}},
+                        {"method": {"covered": 1, "missed": 1.0}},
+                        {"method": {"covered": -1, "missed": 1}},
+                        valid | {"line": {"covered": 0, "missed": 0}}):
+            for package, totals in ((valid, invalid), (invalid, valid)):
+                with self.subTest(package=package, totals=totals), self.assertRaises(ValueError):
+                    area_counts({"net.minecraft.server": package}, totals)

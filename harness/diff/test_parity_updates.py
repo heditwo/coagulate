@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from harness.diff import parity_lab, parity_map, plan
+from harness.diff.parity_fixtures import flat_steps
 
 SAND = "minecraft:sand"
 AIR = "minecraft:air"
@@ -23,11 +24,11 @@ class UpdateTest(unittest.TestCase):
 
     def lane(self, probe):
         scenario, owners, observe = parity_lab.prepare([probe])
-        steps = plan.expected(scenario)
+        steps = flat_steps(scenario)
         tick = 0
+        joined = False
         for step in steps:
             command = str(step["input"])
-            step["output"] = step.get("expect")
             if command.startswith("tp Probe "):
                 step["output"] = "Teleported Probe to 8.500000, 68.000000, 24.500000"
             if command.startswith("tick step "):
@@ -36,8 +37,17 @@ class UpdateTest(unittest.TestCase):
                 step["output"] = f"The game time is {tick + 23} tick(s)"
             if step["kind"] == "client_block":
                 step["output"] = SAND if tick < 4 else AIR
+            if step["kind"] == "join":
+                joined = True
+            if joined:
                 step["end_game_time"] = f"The game time is {tick + 23} tick(s)"
         return steps, lambda: observe(scenario, owners, {"steps": steps})
+
+    def test_invalid_setup(self):
+        steps, observe = self.lane(self.probe)
+        for step in steps[:len(plan.PRELUDE)]:
+            with patch.dict(step, output="Unknown command"), self.assertRaisesRegex(ValueError, "prelude"):
+                observe()
 
     def test_placement_requires_the_registered_pad_and_setup(self):
         probe = dict(self.probe, variant="placement", id="block/1/placement",
@@ -150,6 +160,30 @@ class UpdateTest(unittest.TestCase):
             last["end_game_time"] = clock
             with self.assertRaisesRegex(ValueError, "wrong client clock"):
                 observe()
+
+    def test_barriers_required_from_join_through_save(self):
+        steps, observe = self.lane(self.probe)
+        joined = next(i for i, step in enumerate(steps) if step["kind"] == "join")
+        for step in steps[joined:]:
+            if step["kind"] == "client_block":
+                continue
+            for clock in (None, "The game time is 023 tick(s)", "The game time is 999 tick(s)"):
+                with self.subTest(step=step["step"], clock=clock), patch.dict(step):
+                    if clock is None:
+                        del step["end_game_time"]
+                    else:
+                        step["end_game_time"] = clock
+                    with self.assertRaisesRegex(ValueError, "barrier outside frozen window"):
+                        observe()
+
+    def test_tick_step_can_be_in_progress_only_until_wait_finishes(self):
+        steps, observe = self.lane(self.probe)
+        index = next(i for i, step in enumerate(steps) if step["input"] == "tick step 16")
+        steps[index]["end_game_time"] = "The game time is 33 tick(s)"
+        self.assertEqual(list(observe()), parity_map.planned_reads(self.probe))
+        steps[index + 1]["end_game_time"] = "The game time is 33 tick(s)"
+        with self.assertRaisesRegex(ValueError, "barrier outside frozen window"):
+            observe()
 
     def test_unknown_or_unloaded_client_state_is_missing(self):
         steps, observe = self.lane(self.probe)

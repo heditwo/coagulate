@@ -84,6 +84,9 @@ class Session:
 
     def write(self, record: dict) -> None:
         with self.lock:
+            if record["type"] == "frame":
+                record["seq"] = self.seq
+                self.seq += 1
             self.out.write(json.dumps(record, separators=(",", ":")) + "\n")
 
     def name_of(self, state: str, direction: str, packet_id: int) -> str:
@@ -98,16 +101,10 @@ class Session:
         except DecodeError as error:
             record.update({"error": str(error), "wire": len(prefix) + len(frame), "raw": frame[:4096].hex()})
             self.errors.append(f"{direction} {state}: {error}")
-            with self.lock:
-                record["seq"] = self.seq
-                self.seq += 1
             self.write(record)
             return
         name = self.name_of(state, direction, packet_id)
         record.update({"id": packet_id, "name": name, "len": len(body), "wire": len(prefix) + len(frame), "hex": body.hex()})
-        with self.lock:
-            record["seq"] = self.seq
-            self.seq += 1
         self.write(record)
         self.advance(direction, state, name, r)
 

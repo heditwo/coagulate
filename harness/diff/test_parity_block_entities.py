@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from harness.diff import parity_block_entities as entities, parity_map, plan
+from harness.diff.parity_fixtures import flat_steps
+from harness.diff import parity_block_entities as entities, parity_map
 
 
 class BlockEntityTest(unittest.TestCase):
@@ -16,10 +17,9 @@ class BlockEntityTest(unittest.TestCase):
 
     def lane(self, reload):
         scenario, owners = entities.scenario([self.probe], reload=reload)
-        result = {"scenario": scenario["name"], "steps": plan.expected(scenario)}
+        result = {"scenario": scenario["name"], "steps": flat_steps(scenario)}
         clock = 102 if reload else 54
         for step in result["steps"]:
-            step["output"] = step.get("expect")
             command = str(step["input"])
             if command.startswith("tick step "):
                 clock += int(command.split()[-1])
@@ -28,6 +28,23 @@ class BlockEntityTest(unittest.TestCase):
             if step["step"] in owners:
                 step["output"] = '8, 65, 8 has the following block data: {x:8,y:65,z:8,id:"minecraft:chest",Items:[]}'
         return result["steps"], lambda: entities.observations(scenario, owners, result)
+
+    def test_bad_prelude(self):
+        steps, observe = self.lane(False)
+        for index in range(5):
+            with patch.dict(steps[index], output="Unknown command"), self.assertRaisesRegex(ValueError, f"step {index}"):
+                observe()
+
+    def test_setup_and_wait_replies_in_each_phase(self):
+        for reload in (False, True):
+            steps, observe = self.lane(reload)
+            for step in steps:
+                if step["kind"] == "wait_ticks" or str(step["input"]).startswith("forceload "):
+                    with patch.dict(step, output="failed"), self.assertRaises(ValueError):
+                        observe()
+                    with patch.dict(step), self.assertRaises(ValueError):
+                        del step["output"]
+                        observe()
 
     def test_reload_never_replaces_the_target(self):
         live, before = self.lane(False)
@@ -105,10 +122,9 @@ class BlockEntityTest(unittest.TestCase):
         diffs, reads = [], {}
         for phase in ("live", "reload"):
             scenario, owners = entities.scenario(probes, reload=phase == "reload")
-            steps = plan.expected(scenario)
+            steps = flat_steps(scenario)
             clock = 100
             for step in steps:
-                step["output"] = step.get("expect")
                 if str(step["input"]).startswith("tick step "):
                     clock += int(step["input"].split()[-1])
                 if step["input"] == "time query gametime":

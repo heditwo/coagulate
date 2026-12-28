@@ -67,6 +67,7 @@ BARRIER_PING = plan.BARRIER_PING
 # the Pong comes after them on the same connection.
 BARRIER_TIMEOUT = 120.0
 RCON_CONNECT_WAIT = 60.0
+SAVE_REPLY_TIMEOUT = 120.0
 
 
 class Rcon:
@@ -122,7 +123,16 @@ class Rcon:
         try:
             # A send that times out may have written part of a frame, so the stream is unusable too.
             request_id = self._send(2, text)
-            reply_id, body = self._receive()
+            if text == "save-all flush":
+                # Vanilla can spend more than 15 seconds flushing a view-distance 10 world.
+                timeout = self.sock.gettimeout()
+                self.sock.settimeout(SAVE_REPLY_TIMEOUT)
+                try:
+                    reply_id, body = self._receive()
+                finally:
+                    self.sock.settimeout(timeout)
+            else:
+                reply_id, body = self._receive()
         except (OSError, ConnectionError) as error:
             self.broken = f"{type(error).__name__}: {error}"
             raise

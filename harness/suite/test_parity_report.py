@@ -74,6 +74,52 @@ class ParityReport(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "inputs"):
                 self.check([original | change])
 
+    def test_cross_file_reordered_partitions_and_duplicates(self):
+        first, second = self.path, self.path.with_name("second.json")
+        first.write_text(json.dumps([self.rows[1]]))
+        second.write_text(json.dumps([self.rows[0]]))
+        report = summarize(self.plan, [first, second])
+        self.assertEqual(report["total"],
+                         {"status": "pass", "planned": 2, "passed": 2, "failed": 0, "missing": 0})
+        self.assertEqual(report["entry"]["minecraft:air"]["passed"], 1)
+        self.assertEqual(report["entry"]["minecraft:void_air"]["passed"], 1)
+        self.assertEqual(report["class"]["AirBlock"]["passed"], 2)
+        self.assertEqual(report["variant"]["debug"]["passed"], 2)
+        second.write_text(json.dumps([self.rows[0], self.rows[1]]))
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            summarize(self.plan, [first, second])
+        second.write_text(json.dumps([self.rows[1]]))
+        first.write_text(json.dumps([self.rows[0] | {"entry": "minecraft:stone"}]))
+        with self.assertRaisesRegex(ValueError, "inputs"):
+            summarize(self.plan, [first, second])
+
+    def test_missing_absent_and_explicit_outcomes_totals(self):
+        first, second = self.plan
+        third = second | {"id": "block/2/debug", "entry": "minecraft:stone", "class": "StoneBlock"}
+        fourth = third | {"id": "block/3/placement", "variant": "placement"}
+        plan = [first, second, third, fourth]
+        self.path.write_text(json.dumps([
+            third | {"status": "missing", "diffs": 0},
+            second | {"status": "fail", "diffs": 3},
+            first | {"status": "pass", "diffs": 0},
+        ]))
+        report = summarize(plan, [self.path])
+        self.assertEqual(report["total"],
+                         {"status": "fail", "planned": 4, "passed": 1, "failed": 1, "missing": 2})
+        self.assertEqual(report["entry"]["minecraft:air"],
+                         {"status": "pass", "planned": 1, "passed": 1, "failed": 0, "missing": 0})
+        self.assertEqual(report["entry"]["minecraft:void_air"],
+                         {"status": "fail", "planned": 1, "passed": 0, "failed": 1, "missing": 0})
+        self.assertEqual(report["entry"]["minecraft:stone"],
+                         {"status": "fail", "planned": 2, "passed": 0, "failed": 0, "missing": 2})
+        self.assertEqual(report["class"]["AirBlock"]["planned"], 2)
+        self.assertEqual(report["class"]["StoneBlock"],
+                         {"status": "fail", "planned": 2, "passed": 0, "failed": 0, "missing": 2})
+        self.assertEqual(report["variant"]["debug"],
+                         {"status": "fail", "planned": 3, "passed": 1, "failed": 1, "missing": 1})
+        self.assertEqual(report["variant"]["placement"],
+                         {"status": "fail", "planned": 1, "passed": 0, "failed": 0, "missing": 1})
+
     def test_bad_roster_and_contradictory_results(self):
         for change in ({"diffs": False}, {"diffs": -1}, {"diffs": 1}, {"status": "fail"},
                        {"status": "skip"}, {"class": "Other"}, {"entry": "stone"},

@@ -6,7 +6,7 @@ namespace entity
 @derive(Copy, Eq, Show)
 pub enum BlockInteraction { Keep, Destroy, DestroyWithDecay, TriggerBlock }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Explosion {
     /// The entity that explodes (0 when there is none); it is not in the world any more.
     pub source: i32 = 0
@@ -21,6 +21,9 @@ pub struct Explosion {
     pub keep_rails: bool = false
     /// A dangerous wither skull: blocks that the wither can break have at most 0.8 resistance.
     pub wither_dangerous: bool = false
+    /// `Explosion.getIndirectSourceEntity` as it was when it exploded: the living source itself,
+    /// the owner of a primed TNT, or the living owner of a projectile.
+    pub cause: Option<AttackerInfo> = .None
     /// The entity type of the source (0 for none), for `ignoreExplosion` of block-attached entities.
     pub source_type: u32 = 0
     pub source_in_water: bool = false
@@ -207,6 +210,29 @@ priv fn ignores_explosion(e: Entity, x: Explosion, mob_griefing: bool) -> bool {
     !affects_blocklike_entities(x, mob_griefing)
 }
 
+/// `DamageSources.explosion(direct, cause)` of the explosion, unless the caller chose a kind:
+/// `player_explosion` when there is both a source and a cause.
+pub fn explosion_damage_source(x: Explosion) -> DamageSource {
+    if x.damage_kind != .Explosion { return DamageSource { kind: x.damage_kind, pos: x.damage_pos } }
+    let direct: Option<i32> = if x.source == 0 { .None } else { .Some(x.source) }
+    let kind: DamageKind = if direct.is_some() && x.cause.is_some() { .PlayerExplosion } else { .Explosion }
+    let entity: Option<i32> = match x.cause {
+        .Some(c) => .Some(c.id),
+        .None => .None,
+    }
+    DamageSource { kind, entity, direct, direct_type: x.source_type, pos: x.damage_pos, attacker: x.cause }
+}
+
+/// The living entity with the uuid (a player or a living entity in the world), as an explosion
+/// cause.
+pub fn EntityWorld.living_cause(w: EntityWorld, u: core.Uuid) -> Option<AttackerInfo> {
+    if w.player_by_uuid(u) is .Some(p) { return .Some(AttackerInfo { id: p.id, uuid: u, type_id: vanilla.id.entity_type.PLAYER, player: true, living: true }) }
+    let .Some(id) = w.find_uuid(u) else { return .None }
+    match w.get(id) {
+        .Some(o) => if o.is_living() { .Some(attacker_info_of(o.to_owned())) } else { .None },
+        .None => .None,
+    }
+}
 /// `ServerExplosion.hurtEntities`.
 priv fn EntityWorld.explosion_hurt_entities(mut w: EntityWorld, mut lvl: world.Level, x: Explosion) {
     if x.radius < 0.00001f32 { return }
@@ -231,7 +257,7 @@ priv fn EntityWorld.explosion_hurt_entities(mut w: EntityWorld, mut lvl: world.L
             if x.damages_entities {
                 let pow = (1.0 - dist) * exposure.to_f64()
                 let damage = ((pow * pow + pow) / 2.0 * 7.0 * drd + 1.0).to_f32()
-                let _ = w.hurt_with_source(mut lvl, mut e, DamageSource { kind: x.damage_kind, pos: x.damage_pos }, damage)
+                let _ = w.hurt_with_source(mut lvl, mut e, explosion_damage_source(x), damage)
             }
             if pushed_by_explosions(e) {
                 let power = (1.0 - dist) * exposure.to_f64() * x.knockback_multiplier.to_f64() * (1.0 - explosion_knockback_resistance(e))
@@ -249,16 +275,82 @@ priv fn EntityWorld.explosion_hurt_entities(mut w: EntityWorld, mut lvl: world.L
     // knockback packet are for the player code.
 }
 
+/// `TntBlock.dropFromExplosion`: false for TNT, true for every other block.
+priv fn drop_from_explosion(state: u32) -> bool {
+    !block_is(state, vanilla.id.block.TNT)
+}
+
+/// `ServerExplosion.canTriggerBlocks`.
+priv fn can_trigger_blocks(w: EntityWorld, x: Explosion) -> bool {
+    if x.interaction != .TriggerBlock { return false }
+    if x.source != 0 && x.source_type == vanilla.id.entity_type.BREEZE_WIND_CHARGE { return w.env.mob_griefing }
+    true
+}
+
+/// The loot facts of the explosion's direct source entity, when it is in the world.
+priv fn EntityWorld.direct_source_loot_info(w: EntityWorld, x: Explosion) -> Option<loot.EntityInfo> {
+    if x.source == 0 { return .None }
+    if w.player_loot.get_view(x.source) is .Some(p) { return .Some(p.to_owned()) }
+    w.loot_info(x.source)
+}
+
+/// `Explosion.getIndirectSourceEntity` as the owner UUID of a new primed TNT.
+priv fn EntityWorld.indirect_source_uuid(w: EntityWorld, x: Explosion) -> Option<core.Uuid> {
+    if x.source == 0 { return .None }
+    let .Some(e) = w.get(x.source) else { return .None }
+    if e.kind is .Tnt(s) { return s.owner }
+    if e.is_living() { return .Some(e.uuid) }
+    match projectile_base(e.to_owned()) {
+        .Some(b) => b.owner,
+        .None => .None,
+    }
+}
+
 /// `TntBlock.wasExploded`: a new primed TNT with a short random fuse.
-priv fn EntityWorld.prime_exploded_tnt(mut w: EntityWorld, x: i32, y: i32, z: i32) {
-    let t = w.new_tnt(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5, .None)
+priv fn EntityWorld.prime_exploded_tnt(mut w: EntityWorld, x: Explosion, bx: i32, by: i32, bz: i32) {
+    if !w.env.tnt_explodes { return }
+    let owner = w.indirect_source_uuid(x)
+    let t = w.new_tnt(bx.to_f64() + 0.5, by.to_f64(), bz.to_f64() + 0.5, owner)
     let fuse = random_short_fuse(tnt_fuse(t), mut w.random)
     set_tnt_fuse(mut t, fuse)
     w.add(t)
 }
 
+/// `BlockBehaviour.onExplosionHit` drops of one block through its loot table.
+priv fn EntityWorld.explosion_block_drops(mut w: EntityWorld, mut lvl: world.Level, x: Explosion, state: u32, p: (i32, i32, i32), mut stacks: Vec<DropCollector>) {
+    let .Some(table) = loot.block_loot_table(block_of(state)) else { return }
+    let be = lvl.block_entity(p.0, p.1, p.2)
+    let origin = loot.Pos3 { x: p.0.to_f64() + 0.5, y: p.1.to_f64() + 0.5, z: p.2.to_f64() + 0.5 }
+    let sequence = loot.table_random_sequence(table)
+    let random = match sequence {
+        .Some(k) => w.loot_env.sequences.take(k, w.loot_env.world_seed),
+        .None => loot.Random.from_legacy(w.random),
+    }
+    let ctx = loot.Context {
+        origin: .Some(origin), tool: .Some(component.Stack.empty()), block_state: .Some(state),
+        this_entity: w.direct_source_loot_info(x),
+        explosion_radius: if x.interaction == .DestroyWithDecay { .Some(x.radius) } else { .None },
+        random,
+    }
+    if be is .Some(b) {
+        ctx.block_entity = .Some(gameplay.block_entity_info(b))
+        ctx.block_entity_components = gameplay.block_entity_components(b)
+        // TODO: the dynamic drops of ShulkerBoxBlock and DecoratedPotBlock (gameplay owns them).
+    }
+    let sch = w.take_schemas()
+    let items = loot.get_table_items(sch, table, mut ctx)
+    w.put_schemas(sch)
+    match sequence {
+        .Some(k) => w.loot_env.sequences.put(k, ctx.random),
+        .None => w.random = ctx.random.legacy,
+    }
+    for st in items {
+        add_or_append_stack(mut stacks, st.clone(), p)
+    }
+}
+
 /// `ServerExplosion.interactWithBlocks`: the positions in level-random order, each block broken.
-priv fn EntityWorld.explosion_blocks(mut w: EntityWorld, mut lvl: world.Level, x: Explosion, positions: Vec<(i32, i32, i32)>) {
+priv fn EntityWorld.explosion_blocks(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, x: Explosion, positions: Vec<(i32, i32, i32)>) needs { blocks.Host } {
     let list = positions.clone()
     let i = list.len()
     while i > 1 {
@@ -270,26 +362,37 @@ priv fn EntityWorld.explosion_blocks(mut w: EntityWorld, mut lvl: world.Level, x
     }
     let air = vanilla.block.default_state(vanilla.id.block.AIR) ?? 0
     let stacks: Vec<DropCollector> = []
+    let can_trigger = can_trigger_blocks(w, x)
     for p in list {
         let state = block(mut lvl, p.0, p.1, p.2)
-        if is_air(state) || x.interaction == .TriggerBlock { continue }
-        let blk = block_of(state)
-        if !block_is(state, vanilla.id.block.TNT) {
-            // TODO: the block loot table from pkg/gameplay (with the explosion radius for
-            // DESTROY_WITH_DECAY, block entity contents and `spawnAfterBreak` experience); for
-            // now a block drops one of its own item.
-            let item = vanilla.block.item(blk) ?? 0
-            if item != 0 { add_or_append_stack(mut stacks, component.Stack.of(item, 1), p) }
+        w.return_random(mut lvl)
+        bcx.explosion_trigger(mut lvl, state, p.0, p.1, p.2, can_trigger)
+        w.borrow_random(lvl)
+        if !is_air(state) && x.interaction != .TriggerBlock {
+            if drop_from_explosion(state) {
+                w.return_random(mut lvl)
+                bcx.infested_spawn_after_break(mut lvl, state, p.0, p.1, p.2, w.env.block_drops)
+                w.borrow_random(lvl)
+                // TODO: the experience of DropExperienceBlock, DropExperienceEntityBlock and SpawnerBlock.
+                w.explosion_block_drops(mut lvl, x, state, p, mut stacks)
+            }
+            w.return_random(mut lvl)
+            let _ = bcx.set(mut lvl, p.0, p.1, p.2, air, blocks.UPDATE_ALL)
+            w.borrow_random(lvl)
+            if block_is(state, vanilla.id.block.TNT) { w.prime_exploded_tnt(x, p.0, p.1, p.2) }
         }
-        // TODO: the neighbor and shape updates of `setBlockAndUpdate`.
-        let _ = lvl.set_block(p.0, p.1, p.2, air, world.UPDATE_ALL)
-        if block_is(state, vanilla.id.block.TNT) { w.prime_exploded_tnt(p.0, p.1, p.2) }
     }
     for c in stacks {
-        let r = w.random
-        let e = w.pop_resource(mut r, c.pos.0, c.pos.1, c.pos.2, c.stack.clone())
-        w.random = r
-        w.add(e)
+        if !c.stack.is_empty() && w.env.block_drops {
+            let r = w.random
+            let e = w.pop_resource(mut r, c.pos.0, c.pos.1, c.pos.2, c.stack.clone())
+            w.random = r
+            w.add(e)
+        } else {
+            let _ = w.random.double_between(-0.25, 0.25)
+            let _ = w.random.double_between(-0.25, 0.25)
+            let _ = w.random.double_between(-0.25, 0.25)
+        }
     }
 }
 
@@ -321,13 +424,15 @@ priv fn add_or_append_stack(mut stacks: Vec<DropCollector>, move stack0: compone
 }
 
 /// `ServerExplosion.createFire`.
-priv fn EntityWorld.explosion_fire(mut w: EntityWorld, mut lvl: world.Level, positions: Vec<(i32, i32, i32)>) {
+priv fn EntityWorld.explosion_fire(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, positions: Vec<(i32, i32, i32)>) needs { blocks.Host } {
     for p in positions {
         if w.random.next_int_bound(3) == 0 && is_air(block(mut lvl, p.0, p.1, p.2)) {
             let below = block(mut lvl, p.0, p.1 - 1, p.2)
             if vanilla.block.flag(below, .SolidRender) {
                 let fire = w.base_fire_state(mut lvl, p.0, p.1, p.2)
-                let _ = lvl.set_block(p.0, p.1, p.2, fire, world.UPDATE_ALL)
+                w.return_random(mut lvl)
+                let _ = bcx.set(mut lvl, p.0, p.1, p.2, fire, blocks.UPDATE_ALL)
+                w.borrow_random(lvl)
             }
         }
     }
@@ -335,12 +440,12 @@ priv fn EntityWorld.explosion_fire(mut w: EntityWorld, mut lvl: world.Level, pos
 
 /// `ServerLevel.explode` with the default particles and sound: runs the explosion and sends
 /// the explode packet to players within 64 blocks. Answers the exploded block count.
-pub fn EntityWorld.explode(mut w: EntityWorld, mut lvl: world.Level, x: Explosion) -> i32 {
+pub fn EntityWorld.explode(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, x: Explosion) -> i32 needs { blocks.Host } {
     w.game_event_by(vanilla.id.game_event.EXPLODE, x.center, if x.source == 0 { .None } else { .Some(x.source) }, .None)
     let to_blow = w.exploded_positions(mut lvl, x)
     w.explosion_hurt_entities(mut lvl, x)
-    if x.interaction != .Keep { w.explosion_blocks(mut lvl, x, to_blow) }
-    if x.fire { w.explosion_fire(mut lvl, to_blow) }
+    if x.interaction != .Keep { w.explosion_blocks(mut lvl, mut bcx, x, to_blow) }
+    if x.fire { w.explosion_fire(mut lvl, mut bcx, to_blow) }
     let count = to_blow.len().to_i32()
     let small = x.radius < 2.0f32 || x.interaction == .Keep
     let particle = if small { x.small_particle } else { x.large_particle }

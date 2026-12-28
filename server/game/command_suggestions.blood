@@ -1,0 +1,79 @@
+// ServerCommandSuggestionsProvider: a player's command suggestion requests. Each connection tick
+// gives one answer; a newer request replaces one that waits, and the replaced one gets no answer.
+namespace coagulate.game
+
+pub struct SuggestionRequests {
+    pending: Option<(i32, str)> = .None
+    budget: bool = false
+    /// A main thread task waits to answer (trySchedule).
+    scheduled: bool = false
+}
+
+/// ServerboundCommandSuggestionPacket, decoded with the player's codec at this moment: a player
+/// who cannot use command blocks gets the chat-only codec, which skips a packet that it cannot read.
+pub fn World.command_suggestion_packet(mut w: World, i: u64, id: i32, body: [u8], mut out: Vec<Outgoing>) {
+    if id.to_u32() != vanilla.packet.play.serverbound.COMMAND_SUGGESTION { return }
+    let pw = protocol.Writer.new()
+    pw.var_int(id)
+    pw.bytes(body)
+    let creative = w.players[i].game_mode == gameplay.CREATIVE
+    let ctx = protocol.PlayContext { infinite_materials: creative, can_use_command_blocks: creative && w.player_op_level(i) >= 2 }
+    let decoded = match try protocol.decode_play_serverbound_prefix(pw.view_of(), w.item_schemas, ctx) {
+        .Ok(d) => d,
+        .Err(protocol.DecodeError.Skipped) => return,
+        .Err(e) => return w.suggestion_decode_failed(i, pw.view_of(), e, mut out),
+    }
+    if decoded.extra_bytes != 0 { return w.suggestion_decode_failed(i, pw.view_of(), .TrailingBytes, mut out) }
+    let .CommandSuggestion(request) = decoded.packet else { return }
+    // Vanilla takes the request on the network thread and answers in a main thread task, so
+    // later requests of the same read replace it before the task runs.
+    let waiting = w.players[i].suggestions.pending.is_some()
+    w.players[i].suggestions.pending = .Some((request.id, request.command.clone()))
+    if !waiting && w.players[i].suggestions.budget { w.players[i].suggestions.scheduled = true }
+}
+
+/// The scheduled answers, when the queued network input is done.
+pub fn World.run_suggestion_tasks(mut w: World, mut out: Vec<Outgoing>) {
+    for i in 0..w.players.len() {
+        if !w.players[i].suggestions.scheduled { continue }
+        w.players[i].suggestions.scheduled = false
+        w.answer_suggestion(i, mut out)
+    }
+}
+
+priv fn World.suggestion_decode_failed(mut w: World, i: u64, payload: [u8], e: protocol.DecodeError, mut out: Vec<Outgoing>) {
+    let .Some(detail) = coagulate.session.decode_detail(.Play, payload, e) else { return }
+    w.kick(w.players[i].conn, coagulate.packets.failure_text("Internal Exception: io.netty.handler.codec.DecoderException: ${detail}"), mut out)
+}
+
+/// The connection tick of player `i` refills the budget and answers the waiting request.
+pub fn World.suggestion_tick(mut w: World, i: u64, mut out: Vec<Outgoing>) {
+    w.players[i].suggestions.budget = true
+    w.answer_suggestion(i, mut out)
+}
+
+priv fn World.answer_suggestion(mut w: World, i: u64, mut out: Vec<Outgoing>) {
+    if !w.players[i].suggestions.budget { return }
+    let .Some((id, command)) = std.mem.take(mut w.players[i].suggestions.pending) else { return }
+    w.players[i].suggestions.budget = false
+    let .Some(src) = commands.player_source(w, w.players[i].entity_id.to_u64()) else { return }
+    let tree = std.mem.replace(mut w.commands.tree, placeholder_tree())
+    let state = std.mem.replace(mut w.commands.state, commands.State {})
+    let found = commands.suggest(w, mut state, tree, src, command)
+    w.commands.tree = tree
+    w.commands.state = state
+    // A provider that failed: vanilla logs it and the request gets no answer.
+    let .Some(s) = found else { return }
+    let matches: Vec<protocol.SuggestionMatch> = []
+    for e in s.items {
+        let tooltip: Option<protocol.Text> = match e.tooltip {
+            .Some(c) => .Some(protocol.Text.from_tag(c.to_tag())),
+            .None => .None,
+        }
+        matches.push(protocol.SuggestionMatch { text: e.text.clone(), tooltip })
+    }
+    let packet = protocol.PlayClientbound.CommandSuggestions(protocol.CommandSuggestions { id, start: s.start.to_i32(), length: s.length.to_i32(), matches })
+    w.players[i].queue_payload("minecraft:command_suggestions", try packet.payload())
+    let own = std.mem.take(mut w.players[i].outbox)
+    out.push(frame_all(w.core, w.players[i].conn, own, w.players[i].failure))
+}

@@ -62,10 +62,29 @@ pub fn World.uniform(mut w: World, min: i64, max: i64) -> i64 {
     w.levels[OVERWORLD].level.rng.int_between_inclusive(min.to_i32(), max.to_i32()).to_i64()
 }
 
-/// The level state that block behaviour reads: difficulty and the game rules it uses.
-// TODO(environment attributes): skyDarken = 15 - SKY_LIGHT_LEVEL of the dimension's timeline and
-// weather (Level.updateSkyBrightness); it stays 0 (full day light) until the timeline data is in.
+/// Level.updateSkyBrightness: 15 minus the dimension's gameplay/sky_light_level. The overworld
+/// reads its day timeline and the weather; the other dimensions read their dimension type
+/// (the_nether: 4, so 11; the_end: the default 15, so 0).
+pub fn World.level_sky_darken(mut w: World, li: u64) -> i32 {
+    if w.levels[li].level.dimension.id is .Overworld {
+        return gameplay.overworld_sky_darken(w.core.clock, w.core.rain_level, w.core.thunder_level)
+    }
+    let attribute = "minecraft:gameplay/sky_light_level"
+    if w.levels[li].sky_light_level.is_none() {
+        w.levels[li].sky_light_level = .Some(env_attribute(w.levels[li].level.dimension.type_name, attribute))
+    }
+    let level: f64 = 15.0
+    // The dimension value: no biome layer applies to sky_light_level.
+    if w.levels[li].sky_light_level is .Some(a) { level = env_value(a, attribute, 4294967295, w.core.clock, false, .None) }
+    (15.0f32 - level.to_f32()).to_i32()
+}
+
+/// The level state that block behaviour reads: difficulty, the game rules it uses, and the sky
+/// darkening for raw brightness.
 priv fn World.sync_block_settings(mut w: World) {
+    for li in 0..w.levels.len() {
+        w.levels[li].blocks.sky_darken = w.level_sky_darken(li)
+    }
     for slot in mut w.levels {
         slot.blocks.difficulty = w.core.settings.difficulty.to_i32()
         slot.blocks.fire_spread_radius = w.core.rules.int("fire_spread_radius_around_player").to_i32()
@@ -397,10 +416,9 @@ pub fn World.flush_changes(mut w: World, li: u64, mut out: Vec<Outgoing>) {
         out.push(o)
     }
     w.dispatch_events(mut out)
+    // The light of this tick's block changes goes out in the same broadcast as the changes.
+    w.run_light(li)
     let lights = w.light_updates(li)
-    for l in lights {
-        send(w.core, mut out, l.0, [l.1.clone()])
-    }
     let changes = w.levels[li].level.take_changes()
     for c in changes {
         w.systems_block_changed(c.x, c.y, c.z, c.old, c.state)
@@ -409,15 +427,16 @@ pub fn World.flush_changes(mut w: World, li: u64, mut out: Vec<Outgoing>) {
             w.levels[li].chunks.eager.push(key)
         }
     }
-    if !changes.is_empty() {
-        w.send_block_changes(li, changes, mut out)
+    if !changes.is_empty() || !lights.is_empty() {
+        w.send_block_changes(li, changes, lights, mut out)
     }
 }
 
-/// ChunkHolder.broadcastChanges: per chunk, the changed sections from the bottom up; a section
-/// with one change gets Block Update, more get Section Blocks Update in ShortOpenHashSet order.
-/// States come from the level at the end of the tick.
-priv fn World.send_block_changes(mut w: World, li: u64, changes: Vec<world.Change>, mut out: Vec<Outgoing>) {
+/// ChunkHolder.broadcastChanges: per chunk, its Light Update first, then the changed sections from
+/// the bottom up; a section with one change gets Block Update, more get Section Blocks Update in
+/// ShortOpenHashSet order. States come from the level at the end of the tick. Chunks with block
+/// changes go first, in the order of their first change, then chunks with only light changes.
+priv fn World.send_block_changes(mut w: World, li: u64, changes: Vec<world.Change>, lights: Vec<(u64, i64, Vec<u8>)>, mut out: Vec<Outgoing>) {
     let chunks: Vec<i64> = []
     let sections: Vec<Vec<(i32, ShortSet)>> = []
     for c in changes {
@@ -443,6 +462,7 @@ priv fn World.send_block_changes(mut w: World, li: u64, changes: Vec<world.Chang
         sections[k][at].1.add(packed)
     }
     let groups: Vec<Vec<world.Change>> = []
+    let group_chunks: Vec<i64> = []
     for k in 0..chunks.len() {
         let sorted = sections[k].clone()
         sorted.sort_by_key { e => e.0 }
@@ -458,25 +478,37 @@ priv fn World.send_block_changes(mut w: World, li: u64, changes: Vec<world.Chang
                 g.push(world.Change { x, y, z, state, old: state, flags: 0 })
             }
             groups.push(g)
+            group_chunks.push(chunks[k])
         }
+    }
+    let order: Vec<i64> = chunks.clone()
+    for l in lights {
+        if !order.contains(l.1) { order.push(l.1) }
     }
     for i in 0..w.players.len() {
         let payloads: Vec<Vec<u8>> = []
-        for g in groups {
-            let first = g[0]
-            if w.players[i].level != li || !w.players[i].sent.contains(world.chunk_key(first.x >> 4, first.z >> 4)) {
-                continue
+        for key in order {
+            for l in lights {
+                if l.0 == w.players[i].conn && l.1 == key { payloads.push(l.2.clone()) }
             }
-            if g.len() == 1 {
-                payloads.push(coagulate.packets.block_update(first.x, first.y, first.z, first.state))
-            } else {
-                payloads.push(coagulate.packets.section_blocks_update(g))
-            }
-            // ChunkHolder.broadcastBlockEntityIfNeeded, in the order of the changes.
-            for c in g {
-                if w.levels[li].level.block_entity(c.x, c.y, c.z) is .Some(be) {
-                    if world.sends_update_packet(be.kind) {
-                        payloads.push(coagulate.packets.block_entity_data(c.x, c.y, c.z, be.kind, world.update_tag(be, c.state)))
+            for gi in 0..groups.len() {
+                if group_chunks[gi] != key { continue }
+                let g = groups[gi]
+                let first = g[0]
+                if w.players[i].level != li || !w.players[i].sent.contains(world.chunk_key(first.x >> 4, first.z >> 4)) {
+                    continue
+                }
+                if g.len() == 1 {
+                    payloads.push(coagulate.packets.block_update(first.x, first.y, first.z, first.state))
+                } else {
+                    payloads.push(coagulate.packets.section_blocks_update(g))
+                }
+                // ChunkHolder.broadcastBlockEntityIfNeeded, in the order of the changes.
+                for c in g {
+                    if w.levels[li].level.block_entity(c.x, c.y, c.z) is .Some(be) {
+                        if world.sends_update_packet(be.kind) {
+                            payloads.push(coagulate.packets.block_entity_data(c.x, c.y, c.z, be.kind, world.update_tag(be, c.state)))
+                        }
                     }
                 }
             }

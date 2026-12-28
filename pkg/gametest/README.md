@@ -47,6 +47,18 @@ Call `Structure.discard_entities` with the IDs of players that the
 test controls. Use `ClearStructure` for the structure box,
 `ClearTest` for the padded box during placement, and
 `Succeeded` to include one extra block on each side.
+Use `Structure.kill_entities` with a class predicate to run normal
+death handling. It selects the targets before any deaths can create
+new drops. Pass `{ _ => true }` to select all eligible entities.
+Use `Walk.sequence` to schedule a navigation request two ticks later.
+The function host calls `Walk.execute` for that action. It calculates
+the path at that tick and uses the rotated target with zero reach.
+Use `Placement.set_facing` to set the world direction. The position
+rotates with the test. The hopper has a separate facing property
+that this helper leaves unchanged.
+Give each active `RedstonePulse` a different clear action.
+`start` places the redstone block and schedules that action.
+Call `clear` when the action is due, even if the block changed.
 
 Use the structure's `absolute_pos` and `absolute_vec` for a block and a
 continuous position, respectively. The relative transforms follow
@@ -135,8 +147,18 @@ The server uses the point of interest storage for `test clearall`,
 count gives a command failure for these four commands. Reset uses the
 saved size, rotation and entity flag. It removes the barriers and
 error markers. It forces each chunk that intersects the structure.
+Clearing removes block ticks and block events inside the box. Fluid
+ticks remain. A run also clears block ticks and events after it
+places the barriers.
 Only the empty template has a placement implementation.
 Use `test runclosest` or `test runthese` to run tests in place.
+The commands `test runthat`, `test resetthat` and `test clearthat`
+use the player's eye and view direction. A spectator camera attached
+to another entity still needs a camera lookup.
+The command `test locate` searches all dimensions within 250 blocks.
+The distance in the reply is horizontal. A different dimension gives
+`N/A`. The command `test pos` uses a ten-block ray from the player.
+It sends the absolute and relative block positions to that player.
 Each test keeps its position and rotation for retries. A run uses the
 template size. A reset keeps the size saved in the instance block.
 Use `TestTicker.command_result` for command dispatch. It distinguishes a
@@ -173,7 +195,7 @@ At the end of the batch it releases all forced chunks in the dimension.
 Other templates need their own placement and block callbacks.
 The server discards non-player entities in the cleared volume. A
 successful test also discards entities up to one block outside the
-structure. The server must still clear scheduled block ticks and block events.
+structure.
 
 Call `Sequence.next` until it returns a wait, a failure, or a terminal
 result. For `Check`, run the assertion. On success, use the result of

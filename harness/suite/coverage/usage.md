@@ -32,9 +32,18 @@ python3 -m unittest discover -s "$coverage" -t . -v
 
 Each file must contain one JaCoCo session and at least one executed probe
 in a Minecraft class. Duplicate session IDs fail the report.
+The reader decodes session IDs from Java modified UTF-8. It rejects IDs
+that cannot appear in XML.
 The XML report must list each recorded session exactly once. During replay
 the suite also compares the saved summary with the XML counters for the
 server, packages and classes.
+
+Methods and nested classes can share source lines. A shared line counts
+as covered if any part covers it. Thus a package can have fewer missed
+lines than one of its classes. Its total line count and its covered line
+count must each be at least as large as the corresponding count for
+each class. The same rules apply to a class and its methods.
+
 The report combines all top-level `*.exec` files in the directory. Use a fresh
 directory for each suite. The script checks the SHA-256 of the inner server JAR
 from `datagen/26.4.1/versions/26.4.1/server-26.4.1.jar` in the cache. If that

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from types import SimpleNamespace
 
 from harness.diff import anvil, orchestrate, parity_advancements, parity_client_entities, parity_updates, plan, worlddiff
@@ -127,6 +128,38 @@ def candidate_image_id(env):
     return image
 
 
+def capture_service(folder, server, env):
+    folder.mkdir(parents=True, exist_ok=True)
+    container = orchestrate.compose("ps", "--all", "-q", server, capture=True, env=env).stdout.decode().strip()
+    if not re.fullmatch(r"[0-9a-f]{12,64}", container):
+        raise ValueError(f"expected one container for {server}")
+    fields = ("Status", "Running", "ExitCode", "OOMKilled", "Error", "StartedAt", "FinishedAt")
+    template = '{"container":{{json .Id}},"image":{{json .Image}},"state":{{json .State}}}'
+    try:
+        state = subprocess.run(["docker", "container", "inspect", "--format", template, container],
+                               capture_output=True, env=env, timeout=15)
+        if state.returncode == 0:
+            info = json.loads(state.stdout)
+            info["state"] = {key: info["state"].get(key) for key in fields}
+            (folder / "service.json").write_text(json.dumps(info, indent=2) + "\n")
+        else:
+            (folder / "inspect-error.log").write_bytes(state.stderr)
+    finally:
+        with (folder / "service.stdout.log").open("wb") as stdout, (folder / "service.stderr.log").open("wb") as stderr:
+            subprocess.run(["docker", "logs", "--tail", "2000", container], stdout=stdout, stderr=stderr,
+                           env=env, timeout=15, check=True)
+
+
+def capture_failures(folder, image, diffs, env):
+    for server in orchestrate.SERVERS:
+        if image is not None and not any(d.get("kind") == "run" and d.get("server", server) == server for d in diffs):
+            continue
+        try:
+            capture_service(folder / server, server, env)
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as error:
+            print(f"Could not save {server} diagnostics: {error}", file=sys.stderr)
+
+
 def prepare(probes):
     from harness.joinkit.decoders import blocks_report
     from harness.diff import parity_gametests, parity_items, parity_summon
@@ -188,6 +221,21 @@ def verify_block_lane(folder, probes, result, server, diffs, reads):
     else:
         verify_save(folder, probes, server, diffs)
         check_lane(probes, server, result, variant)
+
+
+def verify_item_lane(folder, probes, result, server, diffs, reads):
+    from harness.diff import parity_item_save, parity_items
+
+    probe = probes[0]
+    checks = (("item packets", parity_items.verify_packets, (folder, result, reads[probe["id"], "live", 0])),
+              ("saved inventory", parity_item_save.verify_inventory, (folder, probe, reads)),
+              ("saved blocks", verify_save, (folder, probes, server, diffs, reads)))
+    for label, check, args in checks:
+        try:
+            check(*args)
+        except LAB_ERRORS as error:
+            diffs.append({"kind": "run", "server": server, "probe_id": probe["id"],
+                          "error": f"{label}: {error}"})
 
 
 def run(probes, out):
@@ -274,10 +322,7 @@ def run(probes, out):
                     elif name in parity_client_entities.VARIANTS:
                         parity_client_entities.verify_lane(folder, result, probes[0], lanes[server])
                     elif probes[0]["registry"] == "item":
-                        from harness.diff import parity_items
-                        initial = lanes[server][probes[0]["id"], "live", 0]
-                        parity_items.verify_packets(folder, result, initial)
-                        verify_save(folder, probes, server, diffs, lanes[server])
+                        verify_item_lane(folder, probes, result, server, diffs, lanes[server])
                     elif probes[0]["registry"] == "block":
                         verify_block_lane(folder, probes, result, server, diffs, lanes[server])
                     elif name == "summon":
@@ -291,5 +336,8 @@ def run(probes, out):
         except LAB_ERRORS as error:
             diffs.append({"kind": "run", "error": str(error)})
         finally:
-            orchestrate.compose("--profile", "diff", "down", "-v", env=env)
+            try:
+                capture_failures(out / name, image, diffs, env)
+            finally:
+                orchestrate.compose("--profile", "diff", "down", "-v", env=env)
     return lanes, diffs, image

@@ -4,14 +4,15 @@ from datetime import datetime
 from functools import cache
 import re
 
-from harness.diff import plan
+from harness.diff import parity_recipe_unlocks as unlocks, plan
 from harness.diff.parity_client_entities import login_identity
 from harness.joinkit import extra, wire
-from harness.suite import matrix, recipe_map
+from harness.suite import data_map, matrix, recipe_map
 from harness.suite.records import read_json
 from harness.suite.trace import barrier_failure, complete_trace, step_frames
 
 VARIANT = "criterion"
+IMPOSSIBLE = "impossible"
 YES = "Test passed. Count: 1"
 NO = "Test failed"
 
@@ -74,28 +75,63 @@ def select_item(probes, item):
     return selected
 
 
+def join_criterion(probe):
+    from harness.diff import parity_join_award as joining
+    return probe["entry"] == "minecraft:tick" and target(probe) == (joining.NAME, joining.CRITERION)
+
+
 def scenario(probes):
-    groups = {required_items(probe) for probe in probes}
-    if len(groups) != 1 or len({target(p) for p in probes}) != len(probes):
-        raise ValueError("expected distinct criteria for one inventory sequence")
-    items, = groups
+    control = len(probes) == 1 and probes[0]["variant"] == IMPOSSIBLE
+    at_join = len(probes) == 1 and join_criterion(probes[0])
+    recipes = probes and probes[0]["entry"] == unlocks.TRIGGER
+    if at_join:
+        from harness.diff.parity_map import check_inputs
+        check_inputs(probes)
+        items, grants = (), []
+    elif recipes:
+        items = ()
+        grants = unlocks.grant_steps(probes)
+    elif control:
+        from harness.diff.parity_map import check_inputs
+        check_inputs(probes)
+        items = ("minecraft:diamond",)
+    else:
+        groups = {required_items(probe) for probe in probes}
+        if len(groups) != 1 or len({target(p) for p in probes}) != len(probes):
+            raise ValueError("expected distinct criteria for one inventory sequence")
+        items, = groups
+    if not recipes and not at_join:
+        grants = [{"rcon": f"give Probe {items[-1]}"}]
     steps = [{"rcon": "tick freeze", "expect": "The game is frozen"}, {"join": "Probe"}]
     steps.extend({"rcon": f"give Probe {item}"} for item in items[:-1])
     owners = {}
     for tick in (0, 1):
         if tick:
-            steps.extend([{"rcon": f"give Probe {items[-1]}"}, {"rcon": "tick step 1", "expect": "Stepping 1 tick(s)"},
-                          {"wait_ticks": 5}])
+            steps.extend(grants)
+            steps.extend([{"rcon": "tick step 1", "expect": "Stepping 1 tick(s)"}, {"wait_ticks": 5}])
         steps.append({"rcon": "time query gametime"})
         for probe in probes:
             advancement, criterion = target(probe)
             selector = f"@a[name=Probe,advancements={{{advancement}={{{criterion}=true}}}}]"
             owners[len(plan.PRELUDE) + len(steps)] = (probe, tick, "criterion")
-            steps.append({"rcon": f"execute if entity {selector}", "expect": YES if tick else NO})
+            positive = at_join or (tick and not control)
+            steps.append({"rcon": f"execute if entity {selector}", "expect": YES if positive else NO})
+            if at_join:
+                other = selector.replace(f"{criterion}=true", "has_the_recipe=true")
+                steps.append({"rcon": f"execute if entity {other}", "expect": NO})
+                steps.append({"rcon": f"execute if entity {other.replace('=true', '=false')}", "expect": YES})
+            if control:
+                inverse = selector.replace("=true", "=false")
+                steps.append({"rcon": f"execute if entity {inverse}", "expect": YES})
         steps.append({"rcon": "time query gametime"})
     steps.extend([{"leave": "Probe", "expect": "left"},
                   {"save": True, "expect": "Saving the game (this may take a moment!)Saved the game"}])
-    return {"name": "inventory-criteria", "profile": "flat-online", "steps": steps}, owners
+    name = "impossible-criterion" if control else "inventory-criteria"
+    if recipes:
+        name = "recipe-criteria"
+    if at_join:
+        name = "join-criterion"
+    return {"name": name, "profile": "flat-online", "steps": steps}, owners
 
 
 def observations(case, owners, result):
@@ -104,6 +140,8 @@ def observations(case, owners, result):
             or set(result["bots"]) != {"Probe"} or result["bots"]["Probe"]["errors"] != []
             or result["bots"]["Probe"]["disconnect_reason"] is not None or plan.check(case, steps)):
         raise ValueError("invalid advancement lane")
+    plan.require_flat_prelude(case, steps)
+    plan.require_probe_setup(steps)
     reads = {}
     base = None
     clocks = iter((0, 0, 1, 1))
@@ -113,13 +151,8 @@ def observations(case, owners, result):
         if step.get("error") or step.get("errors"):
             raise ValueError(f"failed advancement step {index}")
         if step["phase"] == "prelude":
-            if not plan.valid_prelude_reply(command, output):
-                raise ValueError(f"invalid advancement prelude at step {index}")
-        elif step["kind"] == "join":
-            if (not isinstance(output, dict) or output.get("spawned") is not True
-                    or output.get("whitelist") != "Added Probe to the whitelist"):
-                raise ValueError("failed advancement player join")
-        elif command == "time query gametime":
+            continue
+        if command == "time query gametime":
             clock = plan.game_time(output)
             if clock is None:
                 raise ValueError("missing advancement clock")
@@ -139,16 +172,22 @@ def observations(case, owners, result):
                 raise ValueError("failed item grant")
         elif "expect" in step and output != step["expect"]:
             raise ValueError(f"wrong advancement reply at step {index}")
+    plan.require_frozen_barriers(steps, base)
     return reads
 
 
-def awards(trace, steps, joined, grant):
+def authenticated_profile(trace, steps, joined):
     if not complete_trace(trace, authenticated=True):
         raise ValueError("incomplete advancement trace")
     actions = [{s["kind"]: s["input"]} for s in steps]
     if barrier_failure(trace, actions, "Probe", joined, chat=True) is not None:
         raise ValueError("invalid advancement barriers")
     profile, _ = login_identity(trace)
+    return profile
+
+
+def awards(trace, steps, joined, grant):
+    profile = authenticated_profile(trace, steps, joined)
     awarded = {}
     for index, frame in step_frames(trace, steps, "s2c", {"update_advancements"},
                                     authenticated=True, verify_clientbound=True):
@@ -169,31 +208,86 @@ def awards(trace, steps, joined, grant):
     return profile, awarded
 
 
+@cache
+def advancement_definitions():
+    return dict(data_map.definitions("advancement"))
+
+
+def saved_progress(saved):
+    if not isinstance(saved, dict) or type(saved.get("DataVersion")) is not int or saved["DataVersion"] != 5141:
+        raise ValueError("invalid advancement save version")
+    times = {}
+    for name, entry in saved.items():
+        if name == "DataVersion":
+            continue
+        if (not isinstance(entry, dict) or type(entry.get("done")) is not bool
+                or not isinstance(entry.get("criteria"), dict)):
+            raise ValueError("invalid saved advancement")
+        criteria = entry["criteria"]
+        definition = advancement_definitions().get(name)
+        if definition is None or not criteria.keys() <= definition["criteria"].keys():
+            raise ValueError(f"unknown saved advancement or criterion: {name}")
+        done = all(any(key in criteria for key in group) for group in definition["requirements"])
+        if entry["done"] != done:
+            raise ValueError(f"wrong advancement completion: {name}")
+        for key, stamp in criteria.items():
+            pattern = "%Y-%m-%d %H:%M:%S %z"
+            when = datetime.strptime(stamp, pattern) if isinstance(stamp, str) else None
+            if when is None or when.strftime(pattern) != stamp:
+                raise ValueError("invalid saved award time")
+            times[name, key] = when
+    return times
+
+
 def verify_lane(folder, probes, result, reads, diffs):
     steps = result["steps"]
     joined = next(i for i, s in enumerate(steps) if s["kind"] == "join")
-    grants = [i for i, s in enumerate(steps) if s["kind"] == "rcon" and s["input"].startswith("give ")]
-    if not grants:
+    grants = [i for i, s in enumerate(steps) if s["kind"] == "rcon" and s["input"].startswith(("give ", "recipe give "))]
+    at_join = len(probes) == 1 and join_criterion(probes[0])
+    if not grants and not at_join:
         raise ValueError("missing inventory grant")
-    grant = grants[-1]
+    trace = folder / "traces/Probe.jsonl"
+    recipe_steps = {}
     try:
-        profile, awarded = awards(folder / "traces/Probe.jsonl", steps, joined, grants[0])
+        if at_join:
+            from harness.diff import parity_join_award
+            if grants:
+                raise ValueError("unexpected grant during join probe")
+            profile = authenticated_profile(trace, steps, joined)
+            millis = parity_join_award.verify_packets(trace, steps, joined)
+        else:
+            profile, awarded = awards(trace, steps, joined, grants[0])
+        if probes[0]["entry"] == unlocks.TRIGGER:
+            recipe_steps = {steps[i]["input"].split()[-1]: i for i in grants}
+            unlocks.verify_displays(trace, steps, recipe_steps)
     except wire.DecodeError as error:
         raise ValueError("invalid advancement packet") from error
     saved = read_json((folder / "world/players/advancements" / f"{profile}.json").read_text())
-    if not isinstance(saved, dict) or saved.get("DataVersion") != 5141:
-        raise ValueError("invalid advancement save version")
+    times = saved_progress(saved)
+    if at_join:
+        probe, = probes
+        name, criterion = target(probe)
+        if (set(saved.get(name, {}).get("criteria", {})) != {criterion}
+                or times[name, criterion].timestamp() != millis // 1000
+                or any(reads.get((probe["id"], "live", tick)) is not True for tick in (0, 1))):
+            raise ValueError("inconsistent crafting table join evidence")
+        return
     for probe in probes:
         key = probe["id"]
+        grant = recipe_steps[unlocks.recipe_id(probe)] if recipe_steps else grants[-1]
         name, criterion = target(probe)
-        entry = saved.get(name, {})
-        progress = entry.get("criteria") if isinstance(entry, dict) else None
-        stamp = progress.get(criterion) if isinstance(progress, dict) else None
+        if probe["variant"] == IMPOSSIBLE:
+            if (any(reads.get((key, "live", tick)) is not False for tick in (0, 1))
+                    or (name, criterion) in awarded or name in saved):
+                raise ValueError("impossible criterion was awarded or not observed")
+            name, criterion = "minecraft:story/mine_diamond", "diamond"
+        stamp = saved.get(name, {}).get("criteria", {}).get(criterion)
         index, millis = awarded.get((name, criterion), (None, None))
-        saved_time = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S %z") if isinstance(stamp, str) else None
+        saved_time = times.get((name, criterion))
+        expected = probe["details"]["award"]
         if (index != grant or saved_time is None or saved_time.timestamp() != millis // 1000
-                or reads.get((key, "live", 0)) is not False or reads.get((key, "live", 1)) is not True):
+                or reads.get((key, "live", 0)) is not False or reads.get((key, "live", 1)) is not expected):
             diffs.append({"kind": "run", "server": result["server"], "probe_id": key,
-                          "error": "inconsistent inventory criterion evidence",
+                          "error": "inconsistent advancement criterion evidence",
                           "initial": reads.get((key, "live", 0)), "final": reads.get((key, "live", 1)),
                           "packet_step": index, "packet_millis": millis, "give_step": grant, "saved": stamp})

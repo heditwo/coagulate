@@ -1,0 +1,111 @@
+// The entity requests that act on players (entity.Out variants for a player): gameplay applies
+// them to its player state. flush_entity_out (entity.blood) calls this for each request.
+namespace coagulate.game
+
+/// An entity of level `li` as gameplay sees it: a player of the game, an entity in its slot, or
+/// the attacker as it was recorded.
+priv fn World.entity_as_gameplay_source(w: World, li: u64, id: i32, recorded: Option<entity.AttackerInfo>) -> Option<gameplay.SourceEntity> {
+    if w.players.find_index({ q => q.entity_id == id }).is_some() { return w.gameplay.player_source(id.to_u64()) }
+    if w.levels[li].entities.get(id) is .Some(e) { return .Some(source_of_entity(e.to_owned())) }
+    let .Some(a) = recorded else { return .None }
+    if a.id != id { return .None }
+    .Some(gameplay.SourceEntity { id, kind: entity.type_name(a.type_id), living: a.living })
+}
+
+/// An entity damage source as gameplay's damage source.
+pub fn World.gameplay_damage_source(w: World, li: u64, src: entity.DamageSource) -> gameplay.DamageSource {
+    let causing: Option<gameplay.SourceEntity> = match src.entity {
+        .Some(id) => w.entity_as_gameplay_source(li, id, src.attacker),
+        .None => .None,
+    }
+    let direct: Option<gameplay.SourceEntity> = match src.direct {
+        .Some(id) => w.entity_as_gameplay_source(li, id, .None),
+        .None => .None,
+    }
+    gameplay.DamageSource {
+        kind: "minecraft:${src.kind.type_name()}", direct, causing,
+        position: match src.pos { .Some(p) => .Some((p.x, p.y, p.z)), .None => .None },
+    }
+}
+
+priv fn World.player_entity_index(w: World, id: i32) -> Option<u64> { w.players.find_index({ q => q.entity_id == id }) }
+
+priv fn World.player_uuid_index(w: World, u: core.Uuid) -> Option<u64> { w.players.find_index({ q => q.uuid == u }) }
+
+/// `Player.hurtServer` for an entity request, then `push` (scaled by 1 minus the knockback
+/// resistance when `resisted`) or `knockback` when it hurt.
+priv fn World.entity_hurts_player(mut w: World, li: u64, player: i32, src: gameplay.DamageSource, amount: f32, push: core.Vec3, resisted: bool, knockback: (f32, f64, f64)) {
+    let .Some(i) = w.player_entity_index(player) else { return }
+    let .Some(found) = w.gameplay.take_player(gp_id(w, i)) else { return }
+    let p = found
+    let hurt = w.gameplay.hurt_player(mut w.levels[li].level, mut p, src, amount)
+    if hurt {
+        if knockback.0 > 0.0 { w.gameplay.knockback(mut p, knockback.0.to_f64(), knockback.1, knockback.2) }
+        let scale = if resisted { 1.0 - p.attribute("minecraft:knockback_resistance") } else { 1.0 }
+        if push.x != 0.0 || push.y != 0.0 || push.z != 0.0 {
+            p.combat.motion_x += push.x * scale
+            p.combat.motion_y += push.y * scale
+            p.combat.motion_z += push.z * scale
+        }
+    }
+    w.gameplay.flush_living(mut p)
+    // The server's dead flag follows gameplay's health, as after a command hurt.
+    if p.is_dead() { w.players[i].dead = true }
+    w.gameplay.put_player(p)
+}
+
+/// Applies one entity request for a player. Answers false for a request that is not for a
+/// player.
+/// Coagulate gap: PlayerGiveItem (Player.addItem), PlayerIgnite, PlayerPushed,
+/// PlayerSupportEffects, EffectAroundPlayers and PlayerDismounted have no gameplay operation
+/// yet, so they are dropped here.
+pub fn World.apply_entity_player_out(mut w: World, li: u64, o: entity.Out) -> bool {
+    match o {
+        .PlayerAttacked { player, attacker, kind, amount, knockback, kx, kz } => {
+            let src = w.gameplay_damage_source(li, entity.DamageSource { kind, entity: .Some(attacker), direct: .Some(attacker) })
+            w.entity_hurts_player(li, player, src, amount, entity.ZERO, false, (knockback, kx, kz))
+        },
+        .PlayerHurt { player, source, amount, push, resisted } => {
+            let src = w.gameplay_damage_source(li, source)
+            w.entity_hurts_player(li, player, src, amount, push, resisted, (0.0, 0.0, 0.0))
+        },
+        .PlayerHurtUnlessRecentlyHurt { player, source, amount, ticks } => {
+            let .Some(i) = w.player_entity_index(player) else { return true }
+            let recent = match w.gameplay.players.get_view(gp_id(w, i)) {
+                .Some(v) => v.combat.last_hurt_by_mob_timestamp >= v.combat.tick_count - ticks,
+                .None => true,
+            }
+            if !recent {
+                let src = w.gameplay_damage_source(li, source)
+                w.entity_hurts_player(li, player, src, amount, entity.ZERO, false, (0.0, 0.0, 0.0))
+            }
+        },
+        .PlayerEffect { player, source, effect, amplifier, duration } => {
+            let .Some(i) = w.player_entity_index(player) else { return true }
+            let name = vanilla.Registry.MOB_EFFECT.entry_name(effect) ?? ""
+            let _ = w.gameplay.add_effect_from(gp_id(w, i), name, duration, amplifier, true, .Some(source.to_u64()))
+        },
+        .HeroOfTheVillage { player, amplifier, duration } => {
+            let .Some(i) = w.player_uuid_index(player) else { return true }
+            if w.players[i].game_mode == 3 { return true }
+            let _ = w.gameplay.add_effect(gp_id(w, i), "minecraft:hero_of_the_village", amplifier, duration, false, false)
+        },
+        .PlayerCriterion { player, trigger, fired } => {
+            let .Some(i) = w.player_uuid_index(player) else { return true }
+            w.gameplay.fire_player(gp_id(w, i), trigger, fired)
+        },
+        .PlayerKill { player, victim, victim_info, blow } => {
+            let .Some(i) = w.player_entity_index(player) else { return true }
+            w.gameplay.award_kill_score(gp_id(w, i), victim.to_u64(), victim_info, false, blow)
+        },
+        .PlayerStat(a) => w.gameplay.award_player_stat(a.player.to_u64(), gameplay.Stat.of(a.kind, a.key), a.count),
+        .PlayerGiveItem { .. } => {},
+        .PlayerIgnite { .. } => {},
+        .PlayerPushed { .. } => {},
+        .PlayerSupportEffects { .. } => {},
+        .EffectAroundPlayers { .. } => {},
+        .PlayerDismounted { .. } => {},
+        _ => return false,
+    }
+    true
+}

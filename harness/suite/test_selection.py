@@ -7,6 +7,23 @@ from harness.suite.scenario import compile_case
 
 
 class SelectedCases(unittest.TestCase):
+    def test_experimental_profile_requires_explicit_selection_before_sharding(self):
+        cases = [("review", "first", {}), ("review", "experiment", {"profile": "flat-redstone"}),
+                 ("review", "second", {"profile": "flat-online"}), ("review", "third", {"profile": "flat"})]
+        args = Namespace(tier="fast", area=None, match="*", real_client=False, shards=2, shard=0)
+        with patch.object(suite, "authored", return_value=cases), patch.object(suite, "generated", return_value=[]):
+            self.assertEqual(list(suite.cases(args)), [cases[0], cases[3]])
+            args.shard = 1
+            self.assertEqual(list(suite.cases(args)), [cases[2]])
+            args.shards, args.shard = 1, 0
+            args.match = "experiment"
+            self.assertEqual(list(suite.cases(args)), [])
+            args.match = "*"
+            args.profile = "flat-redstone"
+            self.assertEqual(list(suite.cases(args)), [cases[1]])
+            args.profile = "flat"
+            self.assertEqual(list(suite.cases(args)), [cases[0], cases[3]])
+
     def test_air_uses_an_empty_slot(self):
         for item, action in (("stone", {"hold": ["Probe", "minecraft:stone", 0]}),
                              ("air", {"slot": ["Probe", 0]})):

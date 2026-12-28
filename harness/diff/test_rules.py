@@ -310,6 +310,31 @@ class RuleTest(unittest.TestCase):
         self.same(trace_diffs(base + [set_held(1), difficulty(2), set_held(1)], base + [set_held(1), set_held(1), difficulty(2)]))
         self.differ(trace_diffs(base + [set_held(1), difficulty(2)], base + [difficulty(2), set_held(1)]))
 
+    def test_give_keeps_each_stack_in_order(self):
+        def events(names):
+            return canon.Canonical([canon.Event(0, "s2c", "play", name, payload, i)
+                                    for i, (name, payload) in enumerate(names)])
+
+        def stack(slot):
+            return [("bundle_delimiter", {}), ("add_entity", slot), ("set_entity_data", slot),
+                    ("bundle_delimiter", {}), ("sound", {}), ("container_set_slot", slot)]
+
+        first, second = stack(36), stack(37)
+        tail = [("update_advancements", {}), ("set_entity_data", 36), ("set_entity_data", 37)]
+        original = first + second + tail
+        early = first[:-1] + second[:4] + first[-1:] + second[4:] + tail
+        swapped = original.copy()
+        swapped[5], swapped[11] = swapped[11], swapped[5]
+        for command in ("give Probe stone 65", "/minecraft:give Probe stone 65"):
+            steps = [{"kind": "rcon", "input": command}]
+            ref = events(original)
+            self.same(compare_runs.compare_traces("give", "Probe", ref, events(original), steps))
+            for changed in (early, swapped, original[:-2] + original[-2:][::-1]):
+                differences = compare_runs.compare_traces("give", "Probe", ref, events(changed), steps)
+                self.assertEqual([d["kind"] for d in differences], ["order"])
+        self.same(compare_runs.compare_traces("other", "Probe", events(original), events(early),
+                                              [{"kind": "rcon", "input": "list"}]))
+
     def test_keep_alive_id(self):
         base = session()
         self.same(trace_diffs(base + [keep_alive("s2c", 11), keep_alive("c2s", 11)],
@@ -2288,10 +2313,12 @@ class ParityMapTest(unittest.TestCase):
                 mock.patch.object(lab, "lock_project", return_value=io.StringIO()), \
                 mock.patch.object(lab, "compose"), mock.patch.object(lab, "run_locked", side_effect=capture), \
                 mock.patch.object(parity_lab, "observations", side_effect=observe), \
+                mock.patch.object(parity_lab, "capture_service") as capture_service, \
                 mock.patch("harness.suite.placement_reads.check_lane") as check, \
                 mock.patch.object(parity_lab, "verify_save") as save, \
                 mock.patch.object(parity_lab, "candidate_image_id", side_effect=ValueError("no container")):
             lanes, diffs, image = parity_lab.run([probe], out)
+        self.assertEqual([call.args[1] for call in capture_service.call_args_list], list(lab.SERVERS))
         self.assertIsNone(image)
         self.assertEqual(set(lanes), {"java-ref"})
         self.assertEqual(check.call_args.args[1], "java-ref")
@@ -2310,6 +2337,7 @@ class ParityMapTest(unittest.TestCase):
         with mock.patch.object(decoders, "blocks_report", return_value={"names": {0: "minecraft:air", 1: "minecraft:stone"}}), \
                 mock.patch.object(lab, "lock_project", return_value=io.StringIO()), \
                 mock.patch.object(lab, "compose") as compose, \
+                mock.patch.object(parity_lab, "capture_service"), \
                 mock.patch.object(lab, "run_locked", side_effect=RuntimeError("server failed")) as run:
             lanes, diffs, image = parity_lab.run([probe], Path(self.root) / "lab")
         self.assertIsNone(image)
@@ -2552,6 +2580,23 @@ class RconTest(unittest.TestCase):
             rcon.command("list")
         self.assertEqual(len(rcon.sock.sent), sent)
 
+    def test_save_timeout_only_applies_to_flush_reply(self):
+        from harness.diff import runner
+        for success in (True, False):
+            rcon = self.rcon([self.reply(5, "saved"), self.reply(6, "ok")] if success else [])
+            changes = []
+            rcon.sock.gettimeout = lambda: 15
+            rcon.sock.settimeout = changes.append
+            if success:
+                self.assertEqual(rcon.command("save-all flush"), "saved")
+                self.assertEqual(rcon.command("list"), "ok")
+            else:
+                with self.assertRaises(TimeoutError):
+                    rcon.command("save-all flush")
+                with self.assertRaises(ConnectionError):
+                    rcon.command("list")
+            self.assertEqual(changes, [runner.SAVE_REPLY_TIMEOUT, 15])
+
     def test_timeout_breaks_the_connection(self):
         rcon = self.rcon([])
         with self.assertRaises(TimeoutError):
@@ -2607,13 +2652,18 @@ class CollectTracesTest(unittest.TestCase):
             os.makedirs(folder)
             good = os.path.join(folder, "20261227T000001.000000Z-2.jsonl")
             with open(good, "w") as handle:
-                handle.write(json.dumps({"type": "header", "peer": "1.2.3.4:5000",
-                                         "started": "2026-12-27T00:00:01+00:00"}) + "\n" + '{"type":"end"}\n')
+                for row in ({"type": "header", "peer": "1.2.3.4:5000", "server": "java-ref",
+                             "protocol": 779, "version": "26.4.1", "format": 1,
+                             "started": "2026-12-27T00:00:01+00:00"},
+                            {"type": "frame", "seq": 0, "len": 1, "hex": "00"},
+                            {"type": "end", "frames": 1, "errors": []}):
+                    handle.write(json.dumps(row) + "\n")
             gone = os.path.join(folder, "20261227T000000.000000Z-1.jsonl")
             real_glob = orchestrate.glob.glob
             with mock.patch.object(orchestrate.glob, "glob", lambda pattern: [gone] + real_glob(pattern)), \
                     mock.patch.object(orchestrate, "TRACE_WAIT", 1):
-                orchestrate.collect_traces(out, "java-ref", {"scenario": "s", "bots": {"Alice": {"local_port": 5000}}},
+                orchestrate.collect_traces(out, "java-ref", {"scenario": "s", "started": 0, "finished": 1800000000,
+                                                            "bots": {"Alice": {"local_port": 5000}}},
                                            "java-ref", 0.0)
             self.assertTrue(os.path.isfile(os.path.join(out, "s", "java-ref", "traces", "Alice.jsonl")))
 

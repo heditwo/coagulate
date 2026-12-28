@@ -1,8 +1,13 @@
 """Compare the missed lines in two JaCoCo runs, by package and class."""
 
 import argparse
-import json
 from pathlib import Path
+
+if __name__ == "__main__" and not __package__:
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from harness.suite.records import read_json
 
 
 def line_delta(before, after, key):
@@ -47,8 +52,8 @@ def main():
     parser.add_argument("run", type=Path)
     parser.add_argument("--prefix", default="net.minecraft.world.")
     args = parser.parse_args()
-    reports = [json.loads((d / "summary.json").read_text()) for d in (args.baseline, args.run)]
     try:
+        reports = [read_json((d / "summary.json").read_text()) for d in (args.baseline, args.run)]
         rows = sorted(changes(*reports, args.prefix), reverse=True)
         total = package_delta(*reports, args.prefix)
     except ValueError as error:

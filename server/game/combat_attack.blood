@@ -1,0 +1,227 @@
+// ServerGamePacketListenerImpl.handleAttack and the entity side of Player.attack: the checks on
+// the packet, the target description for gameplay's Game.attack, then the hurt, knockback and
+// sweep hits on entities of the level, and the post-attack effects on them.
+namespace coagulate.game
+
+/// The gameplay view of an entity of a level, as a damage source or attack target.
+pub fn source_of_entity(e: entity.Entity) -> gameplay.SourceEntity {
+    let hand = e.item_in_slot(entity.SLOT_MAINHAND)
+    gameplay.SourceEntity {
+        id: e.id, kind: entity.type_name(e.type_id), x: e.pos.x, y: e.pos.y, z: e.pos.z,
+        living: e.is_living(), name: entity.wither_display_name(e), main_hand: hand.clone(), weapon: hand,
+        motion_x: e.delta.x, motion_z: e.delta.z,
+    }
+}
+
+priv fn is_type(e: entity.Entity, name: str) -> bool { entity.type_name(e.type_id) == name }
+
+priv fn is_arrow(e: entity.Entity) -> bool {
+    is_type(e, "minecraft:arrow") || is_type(e, "minecraft:spectral_arrow") || is_type(e, "minecraft:trident")
+}
+
+/// handleAttack disconnects for an item, an experience orb or an arrow that cannot be attacked.
+priv fn invalid_attack_target(e: entity.Entity) -> bool {
+    if is_type(e, "minecraft:item") || is_type(e, "minecraft:experience_orb") { return true }
+    is_arrow(e) && !combat.entity_type_is(entity.type_name(e.type_id), "minecraft:redirectable_projectile")
+}
+
+/// Entity.isAttackable is false for these; Player.cannotAttack then ignores the attack.
+priv fn not_attackable(e: entity.Entity) -> bool {
+    is_type(e, "minecraft:firework_rocket") || is_type(e, "minecraft:eye_of_ender") || is_type(e, "minecraft:falling_block")
+}
+
+/// BlockAttachedEntity.skipAttackInteraction: a player hit breaks it through hurtOrSimulate(0).
+priv fn breaks_on_attack(e: entity.Entity) -> bool {
+    is_type(e, "minecraft:item_frame") || is_type(e, "minecraft:glow_item_frame") || is_type(e, "minecraft:painting") || is_type(e, "minecraft:leash_knot")
+}
+
+/// The component of the held stack, in codec form.
+priv fn World.held_component(w: World, st: component.Stack, name: str) -> Option<nbt.Tag> {
+    let d = w.gameplay.items.component_by_name(name)?
+    let v = w.gameplay.items.get(st, d.id)?
+    .Some(v.to_owned())
+}
+
+/// Player.isWithinAttackRange(weapon, box, 3.0).
+priv fn World.within_attack_range(w: World, i: u64, weapon: component.Stack, b: core.Aabb) -> bool {
+    let gp = gp_id(w, i)
+    let .Some(p) = w.gameplay.players.get_view(gp) else { return false }
+    let range = match w.held_component(weapon, "minecraft:attack_range") {
+        .Some(t) => combat.attack_range_from_tag(t),
+        .None => combat.default_attack_range(w.gameplay.attribute_value(gp, "minecraft:entity_interaction_range")),
+    }
+    let who = if p.game_mode == gameplay.CREATIVE { combat.Attacker.CreativePlayer } else { combat.Attacker.Player }
+    let d = combat.box_distance_sq(w.players[i].x, w.players[i].y + p.eye_height(), w.players[i].z, b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z)
+    range.in_range(d, who, 3.0)
+}
+
+priv fn player_damage_source(src: gameplay.DamageSource, player_entity: i32) -> entity.DamageSource {
+    entity.DamageSource {
+        kind: entity.damage_kind_of(src.kind) ?? .PlayerAttack,
+        entity: .Some(player_entity),
+        direct: .Some(player_entity),
+    }
+}
+
+/// The attack target of an entity of the level: what it is, its health, height and the living
+/// entities a sweep can reach (players of the level and entities in the box inflated 1, 0.25, 1).
+priv fn World.attack_target_of(w: World, li: u64, attacker: u64, e: entity.Entity) -> gameplay.AttackTarget {
+    let nearby: Vec<gameplay.SourceEntity> = []
+    let sweep_box = e.bb.inflate(1.0, 0.25, 1.0)
+    for id in w.levels[li].entities.entities_in(sweep_box, e.id) {
+        let .Some(n) = w.levels[li].entities.get(id) else { continue }
+        if !n.is_living() || n.is_removed() { continue }
+        if entity.armor_stand_marker(n.to_owned()) { continue }
+        nearby.push(source_of_entity(n.to_owned()))
+    }
+    for j in 0..w.players.len() {
+        if j == attacker || w.players[j].level != li { continue }
+        let .Some(info) = w.levels[li].entities.player_by_id(w.players[j].entity_id) else { continue }
+        let .Some(s) = w.gameplay.player_source(gp_id(w, j)) else { continue }
+        if info.bb.intersects(sweep_box) { nearby.push(s) }
+    }
+    gameplay.AttackTarget {
+        entity: source_of_entity(e), health: if e.is_living() { e.health() } else { 0.0 },
+        height: e.height.to_f64(), attackable: !not_attackable(e), invalid: invalid_attack_target(e), nearby,
+    }
+}
+
+priv fn player_with_entity(w: World, id: i32) -> Option<u64> {
+    for j in 0..w.players.len() {
+        if w.players[j].entity_id == id { return .Some(j) }
+    }
+    .None
+}
+
+/// handleAttack for player `i` and the entity id of the packet.
+pub fn World.entity_attack(mut w: World, i: u64, target_id: i32, mut out: Vec<Outgoing>) {
+    if !w.players[i].loaded { return }
+    let gp = gp_id(w, i)
+    let spectator = match w.gameplay.players.get_view(gp) { .Some(p) => p.is_spectator(), .None => true }
+    if spectator { return }
+    let li = w.players[i].level
+    let slot = w.selected_slot(i)
+    let weapon = w.gameplay.player_slot(gp, slot.to_i32()) ?? component.Stack.empty()
+    w.sync_entity_boxes()
+    // A player target (also the attacker itself): Player.attack runs in gameplay with the hurt of
+    // the victim. The checks run in handleAttack's order: border, reach, piercing weapon, then
+    // the invalid target.
+    if player_with_entity(w, target_id) is .Some(j) {
+        if w.players[j].level != li { return }
+        let .Some(info) = w.levels[li].entities.player_by_id(target_id) else { return }
+        if !w.levels[li].level.border.is_within_bounds(core.floor(info.pos.x).to_f64(), core.floor(info.pos.z).to_f64()) { return }
+        if !w.within_attack_range(i, weapon, info.bb) { return }
+        if w.held_component(weapon, "minecraft:piercing_weapon").is_some() { return }
+        if j == i {
+            w.disconnect_player(i, translated("multiplayer.disconnect.invalid_entity_attacked"), "Attempting to attack an invalid entity")
+            return
+        }
+        let .Some(s) = w.gameplay.player_source(gp_id(w, j)) else { return }
+        let target = gameplay.AttackTarget { entity: s, health: 0.0, height: 1.8 }
+        let _ = w.gameplay.attack(mut w.levels[li].level, gp, target)
+        w.gameplay_flush(mut out)
+        return
+    }
+    let .Some(found) = w.levels[li].entities.get(target_id) else { return }
+    let e = found.to_owned()
+    if e.is_removed() { return }
+    if !w.levels[li].level.border.is_within_bounds(core.floor(e.pos.x).to_f64(), core.floor(e.pos.z).to_f64()) { return }
+    if !w.within_attack_range(i, weapon, e.bb) { return }
+    if w.held_component(weapon, "minecraft:piercing_weapon").is_some() { return }
+    if invalid_attack_target(e) {
+        w.disconnect_player(i, translated("multiplayer.disconnect.invalid_entity_attacked"), "Attempting to attack an invalid entity")
+        return
+    }
+    let me = w.players[i].entity_id
+    w.take_entity_ids(li)
+    if breaks_on_attack(e) {
+        let src = entity.DamageSource { kind: .PlayerAttack, entity: .Some(me), direct: .Some(me) }
+        let _ = w.levels[li].entities.hurt_entity(mut w.levels[li].level, target_id, src, 0.0)
+        w.give_entity_ids(li)
+        w.flush_entity_out(li, mut out)
+        return
+    }
+    let target = w.attack_target_of(li, i, e)
+    let .Some(plan) = w.gameplay.attack(mut w.levels[li].level, gp, target) else {
+        w.give_entity_ids(li)
+        w.gameplay_flush(mut out)
+        return
+    }
+    let src = player_damage_source(plan.hit.source, me)
+    let hurt = w.levels[li].entities.hurt_entity(mut w.levels[li].level, target_id, src, plan.hit.damage)
+    let rng = core.LegacyRandom.new(0)
+    let after: f32 = 0.0
+    if w.levels[li].entities.take(target_id) is .Some(taken) {
+        let t = taken
+        // Player.causeExtraKnockback.
+        if hurt && plan.hit.knockback > 0.0 {
+            let k = plan.hit.knockback.to_f64()
+            if t.is_living() {
+                entity.knockback(mut t, k, plan.hit.dir_x, plan.hit.dir_z)
+            } else {
+                t.delta = t.delta.add(entity.v3(0.0 - plan.hit.dir_x * k, 0.1, 0.0 - plan.hit.dir_z * k))
+                t.needs_sync = true
+            }
+        }
+        after = if t.is_living() { t.health() } else { 0.0 }
+        rng = t.random
+        let outcome = w.gameplay.attack_finish(mut w.levels[li].level, plan, hurt, after, mut rng)
+        t.random = rng
+        w.levels[li].entities.put(t)
+        w.apply_attack_outcome(li, gp, me, outcome)
+    } else {
+        let _ = w.gameplay.attack_finish(mut w.levels[li].level, plan, hurt, after, mut rng)
+    }
+    w.give_entity_ids(li)
+    w.levels[li].entities.publish_boxes(mut w.levels[li].level)
+    w.flush_entity_out(li, mut out)
+    w.gameplay_flush(mut out)
+}
+
+/// The sweep hits and post-attack effects that gameplay gives back for entities of the level.
+priv fn World.apply_attack_outcome(mut w: World, li: u64, gp: u64, me: i32, outcome: gameplay.AttackOutcome) {
+    for hit in outcome.sweep_hits {
+        let src = player_damage_source(hit.source, me)
+        if !w.levels[li].entities.hurt_entity(mut w.levels[li].level, hit.target, src, hit.damage) { continue }
+        let .Some(taken) = w.levels[li].entities.take(hit.target) else { continue }
+        let v = taken
+        entity.knockback(mut v, 0.4f32.to_f64(), hit.dir_x, hit.dir_z)
+        let victim = source_of_entity(v)
+        let r = v.random
+        let effects = w.gameplay.post_attack_on_entity(mut w.levels[li].level, gp, victim, hit.source, mut r)
+        v.random = r
+        w.levels[li].entities.put(v)
+        w.apply_target_effects(li, effects)
+    }
+    w.apply_target_effects(li, outcome.effects)
+}
+
+/// EnchantmentEntityEffect results for entities of the level: mob effects, damage and fire.
+/// TODO(combat): the world-acting effects (explode, summon_entity, apply_impulse, block changes)
+/// through combat.world_actions.
+priv fn World.apply_target_effects(mut w: World, li: u64, effects: Vec<gameplay.TargetEffect>) {
+    for te in effects {
+        match te.effect {
+            .AddEffect { effect } => {
+                let .Some(id) = combat.effect_registry_id(effect.id) else { continue }
+                let .Some(taken) = w.levels[li].entities.take(te.target) else { continue }
+                let t = taken
+                let _ = w.levels[li].entities.add_effect(mut t, entity.EffectInstance { effect: id, amplifier: effect.amplifier, duration: effect.duration, ambient: effect.ambient, visible: effect.show_particles, show_icon: effect.show_icon })
+                w.levels[li].entities.put(t)
+            },
+            .Damage { source, amount } => {
+                let causing: Option<i32> = if source.causing is .Some(c) { .Some(c.id) } else { .None }
+                let direct: Option<i32> = if source.direct is .Some(d) { .Some(d.id) } else { .None }
+                let src = entity.DamageSource { kind: entity.damage_kind_of(source.kind) ?? .Generic, entity: causing, direct: direct }
+                let _ = w.levels[li].entities.hurt_entity(mut w.levels[li].level, te.target, src, amount)
+            },
+            .Ignite { seconds } => {
+                let .Some(taken) = w.levels[li].entities.take(te.target) else { continue }
+                let t = taken
+                entity.ignite_for_ticks(mut t, core.floor_f32(seconds * 20.0))
+                w.levels[li].entities.put(t)
+            },
+            _ => {},
+        }
+    }
+}

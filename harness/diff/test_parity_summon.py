@@ -2,9 +2,11 @@
 
 from copy import deepcopy
 import unittest
+from unittest.mock import patch
 
 from harness.config import render
 from harness.diff import parity_lab, parity_map, plan
+from harness.diff.parity_fixtures import flat_steps
 
 
 class SummonTest(unittest.TestCase):
@@ -17,12 +19,13 @@ class SummonTest(unittest.TestCase):
         self.steps = self.responses(self.scenario)
 
     def responses(self, scenario):
-        steps = plan.expected(scenario)
+        steps = flat_steps(scenario)
         tick = 42
         for step in steps:
             command = str(step["input"])
             if command.startswith("tick step"):
                 tick += int(command.split()[-1])
+                step["output"] = f"Stepping {command.split()[-1]} tick(s)"
             if command == "time query gametime":
                 step["output"] = f"The game time is {tick} tick(s)"
             if command == "tick freeze":
@@ -34,7 +37,8 @@ class SummonTest(unittest.TestCase):
             if command.startswith("data get"):
                 tag = command.rsplit("tag=", 1)[1][:-1]
                 step["output"] = ('Pig has the following entity data: '
-                                  '{Tags:["%s"],Pos:[16.5d,65d,16.5d],UUID:[I;1,2,3,4]}' % tag)
+                                  '{Tags:["%s"],Pos:[16.5d,65d,16.5d],Motion:[0d,0d,0d],'
+                                  'Rotation:[0f,0f],UUID:[I;1,2,3,4]}' % tag)
         return steps
 
     def reads(self):
@@ -46,6 +50,28 @@ class SummonTest(unittest.TestCase):
         self.assertEqual(render.read_overrides(scenario["profile"]),
                          render.read_overrides("flat-online") | {"difficulty": "easy"})
         self.assertIn({"rcon": "gamerule spawn_mobs false", "phase": "prelude"}, plan.steps(scenario))
+
+    def test_invalid_setup(self):
+        for step in self.steps[:len(plan.PRELUDE)]:
+            output = step["output"]
+            step["output"] = "Unknown command"
+            with self.assertRaisesRegex(ValueError, "prelude"):
+                self.reads()
+            step["output"] = output
+        self.steps[-1]["errors"] = ["save failed"]
+        with self.assertRaisesRegex(ValueError, "failed step"):
+            self.reads()
+
+    def test_reject_invalid_setup_step_and_flush_replies(self):
+        for step in self.steps:
+            if step["kind"] in ("wait_ticks", "save") or str(step["input"]).startswith(("forceload ", "tick step ")):
+                output = step.pop("output")
+                with self.assertRaises(ValueError):
+                    self.reads()
+                step["output"] = "Unknown command"
+                with self.assertRaises(ValueError):
+                    self.reads()
+                step["output"] = output
 
     def test_all_four_windows(self):
         self.assertEqual(list(self.reads()), parity_map.planned_reads(self.probe))
@@ -67,6 +93,10 @@ class SummonTest(unittest.TestCase):
     def test_invalid_position_or_uuid_is_missing(self):
         step = self.steps[max(self.owners)]
         original = step["output"]
+        for old, new in (("Motion", "Missing"), ("0d,0d,0d", "0d,0d,0f"), ("0d,0d,0d", "0d,0d"),
+                         ("0f,0f", "1e39f,0f"), ("0f,0f", "0f,0d"), ("Rotation", "Missing")):
+            step["output"] = original.replace(old, new)
+            self.assertEqual(len(self.reads()), 3)
         for coordinate in ("65", "65f", "1e999d", '"65d"', "[]"):
             step["output"] = original.replace("65d", coordinate)
             self.assertEqual(len(self.reads()), 3)
@@ -87,13 +117,17 @@ class SummonTest(unittest.TestCase):
         self.steps[max(self.owners) - 1]["output"] = "Test passed. Count: 2"
         self.assertEqual(len(self.reads()), 3)
 
-    def test_vehicle_label_must_match_the_summon_reply(self):
+    @patch("harness.diff.parity_summon.captured_labels")
+    def test_vehicle_label_must_match_the_summon_reply(self, labels):
         for kind, label in (("acacia_chest_boat", "Acacia Boat with Chest"), ("bamboo_raft", "Bamboo Raft")):
             probe = dict(self.probe, id=f"entity_type/{kind}/summon", entry=f"minecraft:{kind}")
             scenario, owners, observe = parity_lab.prepare([probe])
             steps = self.responses(scenario)
+            labels.return_value = {probe["entry"]: label}
+            with self.assertRaisesRegex(ValueError, "wrong vehicle label"):
+                observe(scenario, owners, {"steps": steps})
             for step in steps:
-                if "output" in step:
+                if isinstance(step.get("output"), str):
                     step["output"] = step["output"].replace("Pig", label)
             reads = observe(scenario, owners, {"steps": steps})
             self.assertEqual(len(reads), 4)

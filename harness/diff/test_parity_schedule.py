@@ -1,0 +1,78 @@
+"""Check parity batch boundaries and queue rotation with synthetic probes."""
+
+import unittest
+
+from harness.diff.parity_schedule import queues, schedule
+
+
+def inventory(name, *items):
+    criterion = {"advancement": "minecraft:story/" + name, "criterion": name,
+                 "conditions": {"items": [{"items": "minecraft:" + item} for item in items]}}
+    return {"group": "advancements", "id": name, "registry": "trigger_type",
+            "entry": "minecraft:inventory_changed", "variant": "criterion",
+            "details": {"ticks": [0, 1], "award": True, "criterion": criterion}}
+
+
+class ParityScheduleTest(unittest.TestCase):
+    def test_debug_batch_limit(self):
+        plan = [{"group": "blocks", "variant": "debug", "id": str(i), "pos": [i * 2, 70, 1]} for i in range(257)]
+        batches = queues(plan)["blocks/debug"]
+        self.assertEqual(sorted(map(len, batches)), [65, 96, 96])
+        self.assertCountEqual([row["id"] for batch in batches for row in batch], [str(i) for i in range(257)])
+        self.assertTrue(all(row["group"] == "blocks" for row in plan))
+
+    def test_timed_pads_keep_a_gap_and_randomize_batch_order(self):
+        plan = [{"group": "blocks", "variant": "water", "id": str(i), "pos": [8, 65, 8 + 16 * i]}
+                for i in [1, 0, *range(2, 96, 2)]]
+        batches = queues(plan, 42)["blocks/water"]
+        self.assertEqual(batches, queues(plan[::-1], 42)["blocks/water"])
+        self.assertNotEqual(batches, queues(plan, 43)["blocks/water"])
+        self.assertCountEqual([p["id"] for batch in batches for p in batch], [p["id"] for p in plan])
+        for batch in batches:
+            self.assertLessEqual(len(batch), 8)
+            for left, right in zip(batch, batch[1:]):
+                self.assertGreaterEqual(right["pos"][2] - left["pos"][2], 32)
+
+    def test_isolated_probes(self):
+        for group, variant in (("items", "air"), ("items", "block"), ("items", "entity"),
+                               ("blocks", "random_tick"), ("gametests", "none")):
+            with self.subTest(group=group, variant=variant):
+                rows = [{"id": name, "variant": variant} for name in ("first", "second")]
+                self.assertEqual(queues([row | {"group": group} for row in rows]),
+                                 {f"{group}/{variant}": [[rows[0]], [rows[1]]]})
+
+    def test_inventory_batches_follow_ordered_grants(self):
+        plan = [inventory("first", "diamond", "stone"),
+                inventory("reversed", "stone", "diamond"),
+                {"group": "advancements", "id": "recipe", "variant": "criterion",
+                 "entry": "minecraft:recipe_unlocked",
+                 "details": {"criterion": {"conditions": {"recipes": "minecraft:diamond_block"}}}},
+                inventory("second", "diamond", "stone"),
+                inventory("single", "diamond")]
+        batches = queues(plan)
+        self.assertEqual({key: [[row["id"] for row in batch] for batch in rows]
+                          for key, rows in batches.items()},
+                         {"advancements/inventory": [["first", "second"], ["reversed"], ["single"]],
+                          "advancements/recipe_unlock": [["recipe"]]})
+
+    def test_unsupported_probes_remain_unscheduled(self):
+        plan = [{"group": "dimensions", "variant": "travel", "id": "travel"},
+                {"group": "advancements", "variant": "criterion", "id": "jump",
+                 "entry": "minecraft:location"},
+                {"group": "advancements", "variant": "criterion", "id": "already_unlocked",
+                 "entry": "minecraft:recipe_unlocked",
+                 "details": {"criterion": {"conditions": {"recipes": "minecraft:crafting_table"}}}}]
+        batches = queues(plan)
+        self.assertEqual(batches, {})
+        self.assertEqual(list(schedule(batches)), [])
+
+    def test_round_robin_covers_each_queue_once(self):
+        batches = {"items/air": [[{"id": name}] for name in ("a", "b", "c")],
+                   "blocks/random_tick": [[{"id": name}] for name in ("d", "e")],
+                   "entities/summon": [[{"id": "f"}]]}
+        actual = [(key, index, batch[0]["id"]) for key, index, batch in schedule(batches)]
+        self.assertEqual(actual, [
+            ("blocks/random_tick", 0, "d"), ("entities/summon", 0, "f"), ("items/air", 0, "a"),
+            ("blocks/random_tick", 1, "e"), ("items/air", 1, "b"),
+            ("items/air", 2, "c"),
+        ])

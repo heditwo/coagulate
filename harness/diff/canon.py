@@ -54,7 +54,8 @@ RULES = {
                            "rotations and data are kept; other entity types are compared exactly.",
     "step_order": "Within one step, packets are compared as a multiset per packet type, plus the order of the first "
                   "packet of each clientbound type; the full interleaving inside a step is not compared, because "
-                  "vanilla interleaves packets from its tick and network threads differently in each run.",
+                  "vanilla interleaves packets from its tick and network threads differently in each run. "
+                  "RCON give keeps repeated clientbound packets in order for each stack.",
     "world_volatile": "Saved chunks: LastUpdate and InhabitedTime (run time) are left out.",
     "bottom_sky_padding": "All-zero SkyLight sections at Y=-5 may move between full, lit overworld chunks. "
                           "Keep the total count and require a zero bottom slice at Y=-4 on both sides.",

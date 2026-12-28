@@ -31,9 +31,9 @@ def scenario(probes):
 
 def observations(case, owners, result):
     if (result.get("error") or result.get("errors") or result.get("bots") != {}
-            or case.get("prelude", plan.PRELUDE) != plan.PRELUDE
             or result.get("scenario") != case["name"] or plan.check(case, result["steps"])):
         raise ValueError("incomplete GameTest lane")
+    plan.require_flat_prelude(case, result["steps"])
     replies, rotation, completion = gametest.start(case["name"])
     base = None
     reads = {}
@@ -42,8 +42,6 @@ def observations(case, owners, result):
         if record.get("error") or record.get("errors") or not isinstance(output, str):
             raise ValueError(f"failed GameTest step {index}")
         if record["phase"] == "prelude":
-            if not plan.valid_prelude_reply(record["input"], output):
-                raise ValueError(f"wrong GameTest prelude reply at step {index}")
             continue
         tick, field = action.get("note", (None, "save"))
         if field == "clock":

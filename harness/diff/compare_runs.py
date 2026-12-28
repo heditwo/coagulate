@@ -221,6 +221,8 @@ def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon
     for step in sorted(by_step):
         label = _step_label(steps, step)
         ref_events, cand_events = by_step[step]
+        give = (0 <= step < len(steps) and steps[step].get("kind") == "rcon"
+                and re.match(r"/?(?:minecraft:)?give\s", str(steps[step].get("input")).lstrip()) is not None)
         groups = collections.defaultdict(lambda: ([], []))
         for side, events in enumerate((ref_events, cand_events)):
             for event in events:
@@ -240,12 +242,16 @@ def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon
                     diffs.append(diff(scenario, "order", key, field="chunk order", player=player, step=label,
                                       cells=[cell("", oa, ob)]))
                 continue
-            ta, tb = [e.text() for e in ea], [e.text() for e in eb]
+            left, right = [e.text() for e in ea], [e.text() for e in eb]
             if name in canon.PERIODIC and canon.on("timestamps"):
-                ta, tb = sorted(set(ta)), sorted(set(tb))
+                ta, tb = sorted(set(left)), sorted(set(right))
             else:
-                ta, tb = sorted(ta), sorted(tb)
+                ta, tb = sorted(left), sorted(right)
             if ta == tb:
+                if give and left != right and name not in canon.PERIODIC and ea[0].dir == "s2c":
+                    cells = [cell(i, x, y, show=True) for i, (x, y) in enumerate(zip(left, right)) if x != y]
+                    diffs.append(diff(scenario, "order", key, field="give packet order", player=player, step=label,
+                                      first_seq=ea[cells[0][0]].seq, cells=cells))
                 continue
             first = (ea or eb)[0]
             if len(ta) != len(tb):
@@ -276,11 +282,16 @@ def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon
                 diffs.append(diff(scenario, "order", "event order", player=player, step=label, field=sa[index],
                                   java=sa[max(0, index - 1):index + 3], coagulate=sb[max(0, index - 1):index + 3],
                                   cells=[cell("", sa, sb)]))
-        order_a = _first_order(ref_events)
-        order_b = _first_order(cand_events)
+        order_a = _client_order(ref_events)
+        order_b = _client_order(cand_events)
+        repeated = give and order_a == order_b
+        if repeated:
+            order_a = _client_order(ref_events, repeated=True)
+            order_b = _client_order(cand_events, repeated=True)
         if order_a != order_b and sorted(order_a) == sorted(order_b):
             index = next(i for i, (x, y) in enumerate(zip(order_a, order_b)) if x != y)
-            diffs.append(diff(scenario, "order", "s2c first-occurrence order", player=player, step=label,
+            key = "s2c give order" if repeated else "s2c first-occurrence order"
+            diffs.append(diff(scenario, "order", key, player=player, step=label,
                               field=order_a[index], java=order_a[max(0, index - 1):index + 3],
                               coagulate=order_b[max(0, index - 1):index + 3], cells=[cell("", order_a, order_b)]))
     return diffs
@@ -337,12 +348,12 @@ def _keyed_chunks(scenario: str, player: str, label: str, key: str, ea: list, eb
             for field_name, items in groups.items() if items]
 
 
-def _first_order(events: list) -> list:
+def _client_order(events: list, *, repeated: bool = False) -> list:
     seen, order = set(), []
     for event in events:
         if event.dir != "s2c" or event.name in canon.PERIODIC or event.name in ("level_chunk_with_light", "light_update"):
             continue
-        if event.key() not in seen:
+        if repeated or event.key() not in seen:
             seen.add(event.key())
             order.append(event.key())
     return order

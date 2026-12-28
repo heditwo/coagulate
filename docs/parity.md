@@ -31,6 +31,6 @@ The orchestrator keeps this file. Status: `missing`, `partial`, `verified` (chec
 | Commands: all vanilla commands, selectors, exact output and errors, permissions | commands | partial |
 | Advancements, recipes unlock, statistics, scoreboards, teams, bossbars | commands, gameplay | missing |
 | Weather, time, game rules, difficulty, world border | server | partial |
-| Data packs, functions, `/reload` | datapack | missing |
+| Data packs, functions, `/reload` | datapack | partial (pack discovery, pack.mcmeta, overlays, zip and folder packs, tags and the function library ported and checked against vanilla lab probes; world packs load at start with load and tick functions, recipes and advancements; open: /reload and /datapack in the live server, other reloadable registries) |
 | Performance at vanilla tick rate under load | harness | partial (harness/load runs the same seeded swarm on both servers; no results yet) |
 | In-game parity test suite: deterministic test mode, interaction scenarios, coverage matrix, vanilla code coverage | testsuite | missing |

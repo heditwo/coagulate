@@ -13,15 +13,18 @@ from .lab import execute, lab, run_folder
 from .matrix import generated
 from .records import read_json
 from .results import EVIDENCE_VERSION, count_observations, failed_evidence, verify
-from .scenario import TIERS, authored, compile_case
+from .scenario import TIERS, authored, compile_case, matches_profile
 
 
 def cases(args):
     index = 0
+    profile = getattr(args, "profile", None)
     stream = authored(args.tier)
     if not args.real_client and not getattr(args, "restart", False):
         stream = itertools.chain(stream, generated(args.tier, args.area))
     for area, name, case in stream:
+        if not matches_profile(case, profile):
+            continue
         if getattr(args, "restart", False) and not case.get("saved_containers"):
             continue
         if (case.get("client") == "vanilla") != args.real_client:
@@ -37,6 +40,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tier", choices=TIERS)
     parser.add_argument("--area")
+    parser.add_argument("--profile", help="Select cases with this profile. Default runs exclude flat-redstone.")
     parser.add_argument("--match", default="*")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--self", action="store_true")

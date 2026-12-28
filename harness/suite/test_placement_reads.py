@@ -52,6 +52,27 @@ class PlacementReads(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_lane(self.rows, "coagulate", self.result)
 
+    def test_collect_only_explicit_placement_failures_after_validating_the_lane(self):
+        rows = [row | {"id": f"probe/{i}"} for i, row in enumerate(self.rows)]
+        failed = {"previous"}
+        self.steps[11].update(output="Test failed", expect="Test passed")
+        with self.assertRaises(ValueError):
+            check_lane(rows, "java-ref", self.result)
+        for index, change in [(5, {"output": "Test failed", "expect": "Test passed"}),
+                              (10, {"output": "Could not set the block"}),
+                              (11, {"expect": "Test failed"}), (11, {"error": "bad input"}),
+                              (12, {"output": "Test failed"}), (12, {"output": "Test failed "}),
+                              (13, {"output": "The game time is 50 tick(s)"}), (14, {"output": ""})]:
+            with self.subTest(index=index, change=change), patch.dict(self.steps[index], change):
+                with self.assertRaises(ValueError):
+                    check_lane(rows, "java-ref", self.result, failed=failed)
+                self.assertEqual(failed, {"previous"})
+        self.assertEqual(check_lane(rows, "java-ref", self.result, failed=failed), "The game time is 49 tick(s)")
+        self.assertEqual(failed, {"previous", "probe/0"})
+        self.steps[12].update(output="Test failed", expect="Test passed")
+        check_lane(rows, "java-ref", self.result, failed=failed)
+        self.assertEqual(failed, {"previous", "probe/0", "probe/1"})
+
     def test_debug_reads_share_one_chunk_and_do_not_write_blocks(self):
         rows = [row | {"pos": [1, 70, z]} for row, z in zip(self.rows, (1, 3))]
         steps = self.steps[:9] + self.steps[11:]

@@ -89,6 +89,7 @@ def scenario(probes):
 def observations(scenario, owners, result):
     if result.get("error") or result.get("errors") or plan.check(scenario, result["steps"]):
         raise ValueError("failed or incomplete block lane")
+    plan.require_flat_prelude(scenario, result["steps"])
     states = set(blocks_report()["names"].values())
     clocks = iter([0] + [t for tick in TICKS for t in (tick, tick)])
     base = None
@@ -125,4 +126,5 @@ def observations(scenario, owners, result):
                 raise ValueError(f"client did not see initial block for {key}")
             if isinstance(output, str) and output in states:
                 reads[key, "live", tick] = output
+    plan.require_frozen_barriers(result["steps"], base)
     return reads

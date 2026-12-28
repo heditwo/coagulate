@@ -3,8 +3,13 @@
 import collections
 import csv
 from html import escape
-import json
 from pathlib import Path
+
+if __name__ == "__main__" and not __package__:
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from harness.suite.records import read_json
 
 
 def owner(name):
@@ -31,17 +36,27 @@ def owner(name):
     return "review"
 
 
+def check_metrics(name, metrics):
+    if not isinstance(metrics, dict) or not metrics:
+        raise ValueError(f"Missing coverage counters for {name}")
+    for metric, counts in metrics.items():
+        if (not isinstance(counts, dict) or counts.keys() != {"covered", "missed"}
+                or any(type(n) is not int or n < 0 for n in counts.values())):
+            raise ValueError(f"Invalid {metric} count for {name}")
+
+
 def area_counts(packages, totals):
+    check_metrics("server", totals)
     areas = {}
     for package, metrics in packages.items():
+        check_metrics(package, metrics)
+        if metrics.keys() != totals.keys():
+            raise ValueError(f"Coverage metrics differ from the server for {package}")
         area = areas.setdefault(owner(package), {})
         for metric, values in metrics.items():
             counter = area.setdefault(metric, {"covered": 0, "missed": 0})
             for key in counter:
-                value = values[key]
-                if type(value) is not int or value < 0:
-                    raise ValueError(f"Invalid {metric} count for {package}")
-                counter[key] += value
+                counter[key] += values[key]
     for metric, values in totals.items():
         for key, total in values.items():
             if sum(area[metric][key] for area in areas.values()) != total:
@@ -60,11 +75,14 @@ def table_row(name, metrics):
 
 
 def publish(folder):
-    summary = json.loads((folder / "summary.json").read_text())
+    summary = read_json((folder / "summary.json").read_text())
     areas = area_counts(summary["packages"], summary["totals"])
     classes = collections.defaultdict(list)
     for name, metrics in sorted(summary["classes"].items()):
         package, _, simple = name.rpartition(".")
+        check_metrics(name, metrics)
+        if package not in summary["packages"] or metrics.keys() != summary["totals"].keys():
+            raise ValueError(f"Invalid coverage class: {name}")
         classes[package].append(table_row(simple, metrics))
     gaps = collections.defaultdict(list)
     with (folder / "gaps.csv").open() as stream:

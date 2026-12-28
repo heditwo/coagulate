@@ -40,6 +40,46 @@ def valid_prelude_reply(command, output):
     return output == f"Game rule {key} is now set to {value}"
 
 
+def require_flat_prelude(scenario, records, *, reload=False):
+    expected = [] if reload else PRELUDE
+    if scenario.get("prelude", PRELUDE) != expected:
+        raise ValueError("incomplete flat prelude")
+    for index, command in enumerate(expected):
+        if index >= len(records) or not valid_prelude_reply(command, records[index].get("output")):
+            raise ValueError(f"invalid flat prelude reply at step {index}")
+
+
+def require_probe_setup(records):
+    for step in records:
+        kind, command, output = step["kind"], step["input"], step.get("output")
+        if kind == "join":
+            valid = (isinstance(output, dict) and output.get("spawned") is True
+                     and output.get("whitelist") == "Added Probe to the whitelist")
+        elif kind == "leave":
+            valid = output == "left"
+        elif kind == "wait_ticks":
+            valid = "output" in step and output is None
+        elif kind == "rcon" and command.startswith("forceload add "):
+            x, z = (int(value) >> 4 for value in command.split()[2:])
+            valid = output == f"Marked chunk [{x}, {z}] in minecraft:overworld to be force loaded"
+        else:
+            continue
+        if not valid:
+            raise ValueError(f"invalid Probe setup reply at step {step['step']}")
+
+
+def require_frozen_barriers(records, origin):
+    joined = next(i for i, step in enumerate(records) if step["kind"] == "join")
+    target = origin
+    for step in records[joined:]:
+        earliest = target
+        if step["kind"] == "rcon" and step["input"].startswith("tick step "):
+            target += int(step["input"].split()[-1])
+        clock = game_time(step.get("end_game_time"))
+        if clock is None or not earliest <= clock <= target:
+            raise ValueError(f"barrier outside frozen window at step {step['step']}")
+
+
 def runs_folder() -> str:
     """Where lab runs write their results. It is under scratch/, which x570-run does not sync: a cache
     sync from another machine during a run would replace trace files that the proxy still writes."""

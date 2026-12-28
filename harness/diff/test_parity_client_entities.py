@@ -4,7 +4,8 @@ import unittest
 from unittest.mock import patch
 from uuid import UUID
 
-from harness.diff import parity_client_entities as client, parity_lab, parity_map, plan, snbt
+from harness.diff.parity_fixtures import flat_steps
+from harness.diff import parity_client_entities as client, parity_lab, parity_map, snbt
 from harness.joinkit.wire import Tag
 from harness.joinkit.wire import encode_varint
 from harness.suite.saved import component_value
@@ -17,31 +18,51 @@ class ClientEntityTest(unittest.TestCase):
                     "details": {"seed": 123456789, "ticks": [0, 1, 4, 20], "tag": "parity_161",
                                 "client": True, "nbt": None}}
         self.data = ('{Pos:[400.5d,65.0d,176.5d],Motion:[0.0d,0.0d,0.0d],Rotation:[0.0f,0.0f],'
-                     'UUID:[I;1,-2,3,4],Tags:["parity_161"],Dimension:"minecraft:overworld"}')
+                     'UUID:[I;1,-2,3,4],Tags:["parity_161"],Dimension:"minecraft:overworld",'
+                     'DataVersion:5141,Inventory:[],playerGameType:1,SelectedItemSlot:0,Health:20.0f}')
         manifest = patch.object(client, "manifest_probes", return_value=[self.row])
         manifest.start()
         self.addCleanup(manifest.stop)
 
     def lane(self):
         scenario, owners, observe = parity_lab.prepare([self.row])
-        steps = plan.expected(scenario)
+        steps = flat_steps(scenario)
+        self.steps = steps
         clock = 120
         for step in steps:
-            step["output"] = step.get("expect")
+            if step["kind"] == "join":
+                step["output"] = {"spawned": True, "whitelist": "Added Probe to the whitelist"}
+            if step["kind"] == "leave":
+                step["output"] = "left"
+            if str(step["input"]).startswith("forceload add "):
+                step["output"] = "Marked chunk [25, 11] in minecraft:overworld to be force loaded"
             if str(step["input"]).startswith("tick step "):
                 clock += int(step["input"].split()[-1])
             if step["input"] == "time query gametime":
                 step["output"] = f"The game time is {clock} tick(s)"
+            step["end_game_time"] = f"The game time is {clock} tick(s)"
             if step["step"] in owners:
-                step["end_game_time"] = f"The game time is {clock} tick(s)"
                 step["output"] = "Probe has the following entity data: " + self.data
         result = {"scenario": scenario["name"], "steps": steps,
                   "bots": {"Probe": {"errors": [], "disconnect_reason": None}}}
         return [steps[i] for i in owners], lambda: observe(scenario, owners, result)
 
+    def test_bad_prelude(self):
+        _, observe = self.lane()
+        for index in range(5):
+            with patch.dict(self.steps[index], output="Unknown command"), self.assertRaisesRegex(ValueError, f"step {index}"):
+                observe()
+
     def test_player_windows(self):
         queries, observe = self.lane()
         self.assertEqual(list(observe()), parity_map.planned_reads(self.row))
+        advance = next(s for s in self.steps if s["input"] == "tick step 16")
+        for clock in (124, 130, 140):
+            with patch.dict(advance, end_game_time=f"The game time is {clock} tick(s)"):
+                observe()
+        for clock in (123, 141):
+            with patch.dict(advance, end_game_time=f"The game time is {clock} tick(s)"), self.assertRaises(ValueError):
+                observe()
         queries[1]["end_game_time"] = queries[0]["end_game_time"]
         with self.assertRaisesRegex(ValueError, "window"):
             observe()
@@ -52,6 +73,14 @@ class ClientEntityTest(unittest.TestCase):
             queries[-1]["output"] = queries[-1]["output"].replace(old, new)
             with self.assertRaises(ValueError):
                 observe()
+
+    def test_live_player_requires_the_expected_dimension_and_state(self):
+        for old, new in (('Dimension:"minecraft:overworld",', ""), ("minecraft:overworld", "minecraft:the_nether"),
+                         ('"minecraft:overworld"', "3"), ("5141", "5141.0d"), ("20.0f", "20")):
+            queries, observe = self.lane()
+            for step in queries:
+                with patch.dict(step, output=step["output"].replace(old, new)), self.assertRaises(ValueError):
+                    observe()
 
     def test_requires_one_original_manifest_row(self):
         for rows in ([], [self.row, self.row], [dict(self.row, pos=[0, 65, 0])],
@@ -64,22 +93,29 @@ class ClientEntityTest(unittest.TestCase):
         profile = UUID(hex="00000001fffffffe0000000300000004")
         saved = component_value(data).value
         saved["Pos"] = Tag("list", [Tag("double", v) for v in (400.5, 65., 176.5)], "double")
+        saved["Motion"] = Tag("list", [Tag("double", 0.)] * 3, "double")
+        saved["Rotation"] = Tag("list", [Tag("float", 0.)] * 2, "float")
+        saved["Health"] = Tag("float", 20.)
         client.check_player(profile, data, saved)
         with self.assertRaisesRegex(ValueError, "login"):
             client.check_player(UUID(int=1), data, saved)
-        for key in ("UUID", "Tags", "Pos", "Dimension"):
+        for key in ("UUID", "Tags", "Pos", "Motion", "Rotation", "Dimension", "DataVersion",
+                    "Inventory", "Health", "playerGameType", "SelectedItemSlot"):
             with self.assertRaisesRegex(ValueError, key):
                 client.check_player(profile, data, saved | {key: Tag("string", "bad")})
 
     def test_hook_must_belong_to_player_and_match_cast(self):
+        import struct
+
         packet = client.decoders.CLIENTBOUND["play"].index("add_entity")
         identity = UUID(hex="00000001fffffffe0000000300000004")
-        steps = [{"kind": "hold"}, {"kind": "use_item"}]
+        steps = [{"kind": "hold"}, {"kind": "use_item"},
+                 {"kind": "rcon", "input": "data get entity @e[type=minecraft:fishing_bobber,limit=1]"}]
 
         def spawn(step=1, owner=7, uuid=identity):
             raw = encode_varint(packet) + encode_varint(8) + uuid.bytes + encode_varint(123)
-            raw += bytes(28) + encode_varint(owner)
-            return step, {"id": packet, "hex": raw.hex()}
+            raw += struct.pack(">3d", 400.5, 65., 176.5) + bytes(4) + encode_varint(owner)
+            return step, {"name": "add_entity", "id": packet, "hex": raw.hex()}
 
         registry = {"minecraft:fishing_bobber": {"protocol_id": 123}}
         with patch.object(client.inventory, "registry_entries", return_value=registry), \

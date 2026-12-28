@@ -3,6 +3,17 @@
 import struct
 
 
+def session_id(data):
+    # Java writeUTF encodes supplementary characters as two UTF-16 surrogates.
+    units = data.decode("utf-8", "surrogatepass")
+    if any(ord(c) > 0xffff for c in units):
+        raise ValueError("Invalid JaCoCo session encoding")
+    text = units.encode("utf-16-be", "surrogatepass").decode("utf-16-be")
+    if not text or any((ord(c) < 32 and c not in "\t\n\r") or c in "\ufffe\uffff" for c in text):
+        raise ValueError("Invalid JaCoCo session identifier for XML")
+    return text.encode("utf-8")
+
+
 def session(path):
     size = path.stat().st_size
     with path.open("rb") as stream:
@@ -26,9 +37,9 @@ def session(path):
 
         if read(6) != bytes.fromhex("01 c0c0 1007 10"):
             raise ValueError(f"Invalid JaCoCo recording header: {path}")
-        identifier = name()
+        identifier = session_id(name())
         start, end = struct.unpack(">qq", read(16))
-        if not identifier or not 0 < start <= end:
+        if not 0 < start <= end:
             raise ValueError(f"Invalid JaCoCo session: {path}")
         executed = False
         while marker := stream.read(1):

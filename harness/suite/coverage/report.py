@@ -61,11 +61,17 @@ def counts(node):
 
 
 def check_parts(name, totals, parts, metrics):
-    # Nested classes and methods can share source lines.
     for metric in metrics:
         for key, total in totals[metric].items():
             if sum(part[metric][key] for part in parts) != total:
                 raise ValueError(f"Inconsistent JaCoCo counts for {name}: {metric}.{key}")
+    # A shared line is covered if any method or nested class covers it.
+    lines = totals["line"]
+    children = [part["line"] for part in parts]
+    if (any(child["covered"] > lines["covered"] or sum(child.values()) > sum(lines.values())
+            for child in children)
+            or any(total > sum(child[key] for child in children) for key, total in lines.items())):
+        raise ValueError(f"Inconsistent JaCoCo counts for {name}: line")
 
 
 def check_execution(name, metrics, kind):

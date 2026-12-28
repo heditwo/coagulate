@@ -386,6 +386,29 @@ ch.onchange=q.oninput=()=>render(new Set()); poll(); setInterval(poll,2000);
 </script></body></html>"""
 
 
+PROGRESS_PAGE = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Coagulate progress</title>
+<style>body{font:15px/1.4 ui-monospace,monospace;background:#111;color:#ddd;margin:16px}h1{font-size:44px;margin:4px 0}.m{color:#888}
+.bar{background:#222;height:14px;border-radius:3px;overflow:hidden;margin:2px 0 8px}.bar i{display:block;height:100%;background:#4c8}
+table{border-collapse:collapse}td{padding:2px 10px 2px 0}svg{background:#181818}</style></head><body>
+<div class="m">Coagulate: vanilla 26.4.1 server parity</div><h1 id="h">…</h1><div class="m" id="src"></div>
+<svg id="g" width="600" height="120"></svg>
+<h3>Measures</h3><table id="t"></table><h3>By area (port ledger)</h3><table id="a"></table>
+<script>
+function bar(p){return `<div class="bar" style="width:240px"><i style="width:${p}%"></i></div>`}
+async function load(){const h=await (await fetch('/api/progress')).json(); if(!h.length) return; const s=h[h.length-1];
+document.getElementById('h').textContent=s.headline_pct+'%';
+document.getElementById('src').textContent=`from the ${s.headline_source} · main ${s.main} · ${s.at} · ${s.blood_lines.toLocaleString()} lines of Blood`;
+const pm=s.parity_map; const rows=[['Port ledger (weighted by vanilla lines)',s.ledger.weighted_pct],['Proven equal to vanilla (lines)',s.ledger.proven_pct],['Parity areas (docs/parity.md)',s.parity_rows.pct]];
+if(pm) rows.push([`Parity map probes passing (${pm.passed}/${pm.planned})`,pm.pct]);
+document.getElementById('t').innerHTML=rows.map(r=>`<tr><td>${r[0]}</td><td>${r[1]}%</td><td>${bar(r[1])}</td></tr>`).join('');
+document.getElementById('a').innerHTML=Object.entries(s.ledger.areas).sort((x,y)=>y[1]-x[1]).map(([k,v])=>`<tr><td>${k}</td><td>${v}%</td><td>${bar(v)}</td></tr>`).join('');
+const g=document.getElementById('g'),W=600,H=120,pts=h.map((x,i)=>[i/(Math.max(1,h.length-1))*W,H-x.headline_pct/100*H]);
+g.innerHTML=`<polyline fill="none" stroke="#4c8" stroke-width="2" points="${pts.map(p=>p.join(',')).join(' ')}"/>`;}
+load(); setInterval(load,60000);
+</script></body></html>"""
+PROGRESS_HISTORY = Path.home() / ".cache/coagulate/orchestrator/progress.jsonl"
+
+
 def cmd_watch(db, args, me):
     """Prints posts as they arrive, like tail -f."""
     last = db.execute("SELECT COALESCE(MAX(id), 0) FROM posts").fetchone()[0] - args.backlog
@@ -431,6 +454,11 @@ def cmd_serve(db, args, me):
                         "SELECT p.*, (SELECT group_concat(agent) FROM notifications n WHERE n.post=p.id AND n.reason='notified') AS notify "
                         "FROM posts p WHERE p.id > ? ORDER BY p.id LIMIT 2000", (after,)).fetchall()
                     self.send(json.dumps([dict(r) for r in rows]).encode(), "application/json")
+                elif url.path == "/api/progress":
+                    lines = PROGRESS_HISTORY.read_text().splitlines() if PROGRESS_HISTORY.exists() else []
+                    self.send(("[" + ",".join(lines[-500:]) + "]").encode(), "application/json")
+                elif url.path == "/progress":
+                    self.send(PROGRESS_PAGE.encode(), "text/html; charset=utf-8")
                 elif url.path == "/api/channels":
                     self.send(json.dumps([r[0] for r in conn.execute("SELECT name FROM channels ORDER BY name")]).encode(), "application/json")
                 else:

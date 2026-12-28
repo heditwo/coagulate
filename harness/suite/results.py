@@ -195,7 +195,7 @@ def count_observations(totals, area, result):
     if area == "_run":
         return
     status = result["status"]
-    counts = {key: result["observations_" + key] for key in ("planned", "compared", "equal")}
+    counts = {key: result.get("observations_" + key) for key in ("planned", "compared", "equal")}
     if (any(type(value) is not int for value in counts.values())
             or not 0 <= counts["equal"] <= counts["compared"] <= counts["planned"]
             or status == "pass" and (not counts["planned"] or counts["equal"] != counts["planned"])):

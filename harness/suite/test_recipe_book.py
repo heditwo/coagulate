@@ -1,10 +1,18 @@
 import unittest
 from unittest.mock import patch
 
-from .recipe_book import book_failure
+from .recipe_book import book_failure, display_entries
 
 
 class RecipeBook(unittest.TestCase):
+    def test_display_entries_keep_opaque_bytes_and_flags_in_id_order(self):
+        source = r'const ENTRY: bytes = b"\x00\xff\x01\x00\x83\x02\x01"'
+        roster = [("minecraft:crafting_table", [1]), ("example:other", [2, 0])]
+        with patch("harness.suite.recipe_book.recipe_displays", return_value=roster), \
+                patch("harness.suite.recipe_book.matrix.generated_tables", return_value=([0, 2, 5, 7],)), \
+                patch("pathlib.Path.read_text", return_value=source):
+            self.assertEqual(display_entries(), [b"\x00\xff\x03", b"\x01\x00\x83\x02", b"\x02\x01\x03"])
+
     def test_round_trip_rejects_wrong_count_missing_or_repeated_packets(self):
         records = [{}] + [
             {"kind": "rcon", "input": f"recipe {verb} Probe *", "output": reply}

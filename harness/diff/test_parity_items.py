@@ -5,7 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from harness.diff import parity_items as items, parity_lab, parity_map, plan
+from harness.diff.parity_fixtures import flat_steps
+from harness.diff import parity_items as items, parity_lab, parity_map
 
 
 class ItemTest(unittest.TestCase):
@@ -21,17 +22,27 @@ class ItemTest(unittest.TestCase):
 
     def lane(self):
         scenario, owners, observe = parity_lab.prepare([self.row])
-        steps = plan.expected(scenario)
+        steps = flat_steps(scenario)
         clock = 77
         for step in steps:
-            step["output"] = step.get("expect")
             command = str(step["input"])
             if command.startswith("tick step "):
                 clock += int(command.split()[-1])
             if command == "time query gametime":
                 step["output"] = f"The game time is {clock} tick(s)"
+            elif command.startswith("forceload add "):
+                x, _, z = self.row["pos"]
+                step["output"] = f"Marked chunk [{x >> 4}, {z >> 4}] in minecraft:overworld to be force loaded"
+            elif step["kind"] == "wait_ticks":
+                step["output"] = None
+            elif step["kind"] == "join":
+                step["output"] = {"whitelist": "Added Probe to the whitelist", "spawned": True}
+            elif command.startswith("fill "):
+                step["output"] = "Successfully filled 35 block(s)"
+            elif step["kind"] == "leave":
+                step["output"] = "left"
+            step["end_game_time"] = f"The game time is {clock} tick(s)"
             if step["step"] in owners:
-                step["end_game_time"] = f"The game time is {clock} tick(s)"
                 _, tick, field = owners[step["step"]]
                 if field == "inventory":
                     step["output"] = 'Probe has the following entity data: [{Slot:0b,id:"minecraft:stone",count:1}]'
@@ -45,6 +56,29 @@ class ItemTest(unittest.TestCase):
                     step["output"] = "minecraft:air" if empty else "minecraft:stone"
         result = {"steps": steps, "bots": {"Probe": {"errors": []}}}
         return steps, lambda: observe(scenario, owners, result)
+
+    def test_bad_prelude(self):
+        steps, observe = self.lane()
+        for index in range(5):
+            with patch.dict(steps[index], output="Unknown command"), self.assertRaisesRegex(ValueError, f"step {index}"):
+                observe()
+
+    @patch.object(items.results, "block_states", return_value={"minecraft:air", "minecraft:stone"})
+    def test_invalid_setup_wait_and_leave_replies(self, _):
+        steps, observe = self.lane()
+        self.assertEqual(len(observe()), 4)
+        force = next(s for s in steps if str(s["input"]).startswith("forceload add "))
+        fill = next(s for s in steps if str(s["input"]).startswith("fill "))
+        join = next(s for s in steps if s["kind"] == "join")
+        leave = next(s for s in steps if s["kind"] == "leave")
+        failures = [(force, "Marked chunk [0, 1] in minecraft:overworld to be force loaded"),
+                    (join, join["output"] | {"spawned": False}),
+                    (join, join["output"] | {"whitelist": "Failed"}),
+                    (fill, "Successfully filled 34 block(s)"), (leave, "Failed")]
+        failures.extend((s, "Failed") for s in steps if s["kind"] == "wait_ticks")
+        for step, reply in failures:
+            with self.subTest(step=step["step"], reply=reply), patch.dict(step, output=reply), self.assertRaises(ValueError):
+                observe()
 
     @patch.object(items.results, "block_states", return_value={"minecraft:air"})
     def test_empty_hand_use(self, _):
@@ -83,6 +117,16 @@ class ItemTest(unittest.TestCase):
             items.verify_packets(Path("."), {"steps": steps, "server": "java-ref"}, initial)
             self.assertEqual(check.call_args.kwargs["target_uuid"], bytes.fromhex("80000000ffffffff000000017fffffff"))
 
+    def test_packet_failure_preserves_both_save_checks(self):
+        reads = {(self.row["id"], "live", 0): {}}
+        errors = []
+        with (patch.object(items, "verify_packets", side_effect=ValueError("incomplete trace")),
+              patch("harness.diff.parity_item_save.verify_inventory", side_effect=ValueError("wrong count")),
+              patch.object(parity_lab, "verify_save", side_effect=OSError("missing chunk"))):
+            parity_lab.verify_item_lane(Path("."), [self.row], {}, "java-ref", errors, reads)
+        self.assertEqual([e["error"] for e in errors], ["item packets: incomplete trace",
+                                                       "saved inventory: wrong count", "saved blocks: missing chunk"])
+
     def test_inventory_and_target_windows(self):
         with patch.object(items.results, "block_states", return_value={"minecraft:air", "minecraft:stone"}):
             steps, observe = self.lane()
@@ -90,6 +134,8 @@ class ItemTest(unittest.TestCase):
             self.assertEqual(list(reads), parity_map.planned_reads(self.row))
             self.assertEqual([r["above"] for r in reads.values()], ["minecraft:air"] + 3 * ["minecraft:stone"])
             action = next(s for s in steps if s["kind"] == "use_on")
+            with patch.dict(action, end_game_time=None), self.assertRaisesRegex(ValueError, "barrier"):
+                observe()
             self.assertEqual(steps[action["step"] + 1]["input"], "tick step 1")
             action["output"] = "failed"
             with self.assertRaises(ValueError):

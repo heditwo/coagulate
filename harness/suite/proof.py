@@ -11,7 +11,7 @@ from .records import read_json
 from .lab import PROJECT, agent_sites, check_coverage
 from .results import (EVIDENCE_VERSION, candidate_lane, comparison, count_observations,
                       observation_output, same_input, verify)
-from .scenario import CONTROL_FIELDS
+from .scenario import CONTROL_FIELDS, matches_profile
 
 
 def observations(folder, scenario, lane, self_test=True):
@@ -33,19 +33,24 @@ def observations(folder, scenario, lane, self_test=True):
 
 def run_rows(folder, version):
     totals = read_json((folder / "parity.json").read_text())
+    if not isinstance(totals, dict) or not all(isinstance(group, dict) for group in totals.values()):
+        raise ValueError("Invalid case totals in parity.json")
     if totals.get("_run"):
         raise ValueError("Missing pass or failed lab run")
     rows = {}
     observations_by_area = {}
     cases_by_area = defaultdict(Counter)
     with (folder / "results.jsonl").open() as stream:
-        for row in map(read_json, stream):
+        for line, row in enumerate(map(read_json, stream), 1):
+            if (not isinstance(row, dict)
+                    or not all(isinstance(row.get(k), str) and re.fullmatch(r"[a-z0-9_-]+", row[k])
+                               for k in ("area", "case"))
+                    or row.get("status") not in ("pass", "fail", "unsupported")):
+                raise ValueError(f"Invalid case result on line {line}")
             key = row["area"] + "--" + row["case"]
             if key in rows:
                 raise ValueError(f"Duplicate case result: {key}")
-            if (not all(re.fullmatch(r"[a-z0-9_-]+", row[k]) for k in ("area", "case"))
-                    or row["area"] == "_run" or key.partition("--")[0] != row["area"]
-                    or row["status"] not in ("pass", "fail", "unsupported")):
+            if row["area"] == "_run" or key.partition("--")[0] != row["area"]:
                 raise ValueError(f"Invalid case result: {key}")
             rows[key] = row
             if version >= 2:
@@ -92,8 +97,18 @@ def check_candidate(folder, options, image_id):
         raise ValueError("Wrong Coagulate image or seed configuration")
 
 
+def read_selection(path):
+    options = read_json(path.read_text())
+    if not isinstance(options, dict):
+        raise ValueError("Run selection must be an object")
+    for key in ("self", "verify_agent", "coverage", "restart", "real_client"):
+        if key in options and type(options[key]) is not bool:
+            raise ValueError(f"Run selection requires a boolean for {key}")
+    return options
+
+
 def check_run(folder, *, candidate_image=None):
-    options = read_json((folder / "selection.json").read_text())
+    options = read_selection(folder / "selection.json")
     version = options.get("evidence_version")
     self_test = candidate_image is None
     if not self_test:
@@ -137,7 +152,7 @@ def _check(folder, rows, self_test=True):
     selection = folder.parent / "selection.json"
     driver = folder / "driver.json"
     current = "evidence_version" in report or driver.exists()
-    options = read_json(selection.read_text()) if selection.exists() or current else {}
+    options = read_selection(selection) if selection.exists() or current else {}
     version = options.get("evidence_version", 1)
     if type(version) is not int or not 1 <= version <= EVIDENCE_VERSION:
         raise ValueError("Unsupported evidence version")
@@ -156,6 +171,8 @@ def _check(folder, rows, self_test=True):
     if current or selection.exists():
         if options.get("self") is not self_test:
             raise ValueError("Wrong comparison mode")
+        if "profile" in options and not matches_profile(scenario, options["profile"]):
+            raise ValueError("The selected profile differs from the requested case")
         written = folder.parent / "cases" / (scenario["name"] + ".json")
         if not same_input(read_json(written.read_text()), scenario):
             raise ValueError("The saved scenario differs from the requested case")

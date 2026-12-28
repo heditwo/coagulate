@@ -1,0 +1,298 @@
+namespace coagulate.config
+
+/// The server resource pack that vanilla sends to clients during configuration.
+@derive(Eq, Show)
+pub struct ResourcePackInfo {
+    pub id: core.Uuid,
+    pub url: str,
+    pub hash: str,
+    pub required: bool,
+    pub prompt: Option<protocol.Text>,
+}
+
+/// The resource pack settings of server.properties and the vanilla warnings for them.
+@derive(Eq, Show)
+pub struct ResourcePackSettings {
+    pub info: Option<ResourcePackInfo>,
+    pub warnings: Vec<str>,
+}
+
+priv const STYLE_KEYS: [str; 11] = [
+    "color", "shadow_color", "bold", "italic", "underlined", "strikethrough", "obfuscated",
+    "click_event", "hover_event", "insertion", "font",
+]
+
+priv fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn valid_sha1(hash: str) -> bool {
+    if hash.len() != 40 {
+        return false
+    }
+    for i in 0..40 {
+        if !is_hex(hash.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Java's Long.parseLong(s, 16) on one group of a UUID: an optional leading plus, then hex
+/// digits, with the signed 64-bit range check. Leading zeros do not count toward the limit.
+priv fn java_hex_long(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    let start: u64 = if text.byte(0) == '+' {
+        if text.len() == 1 {
+            return .None
+        }
+        1
+    } else {
+        0
+    }
+    let v: u64 = 0
+    for i in start..text.len() {
+        let c = text.byte(i)
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10
+        } else {
+            return .None
+        }
+        if v > 0x07FFFFFFFFFFFFFF {
+            return .None
+        }
+        v = v * 16 + d
+    }
+    .Some(v)
+}
+
+/// Java 25's UUID.fromString: five dash-separated groups, each parsed as a signed long and then
+/// masked to its field, with a total length limit of 36.
+priv fn java_uuid_from_string(text: str) -> Option<core.Uuid> {
+    if text.len() > 36 {
+        return .None
+    }
+    let parts = text.split("-")
+    if parts.len() != 5 {
+        return .None
+    }
+    let a = java_hex_long(parts[0].clone())?
+    let b = java_hex_long(parts[1].clone())?
+    let c = java_hex_long(parts[2].clone())?
+    let d = java_hex_long(parts[3].clone())?
+    let e = java_hex_long(parts[4].clone())?
+    let hi = ((a & 0xFFFFFFFF) << 32) | ((b & 0xFFFF) << 16) | (c & 0xFFFF)
+    let lo = ((d & 0xFFFF) << 48) | (e & 0xFFFFFFFFFFFF)
+    .Some(core.Uuid { hi, lo })
+}
+
+/// Java's UUID.nameUUIDFromBytes, version 3 from the MD5 of the UTF-8 bytes.
+priv fn name_uuid_v3(url: str) -> core.Uuid {
+    let h = std.crypto.md5(url)
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8 {
+        hi = (hi << 8) | h[i].to_u64()
+        lo = (lo << 8) | h[i + 8].to_u64()
+    }
+    core.Uuid {
+        hi: (hi & 0xFFFFFFFFFFFF0FFF) | 0x3000,
+        lo: (lo & 0x3FFFFFFFFFFFFFFF) | 0x8000000000000000,
+    }
+}
+
+priv fn is_style_key(key: str) -> bool {
+    if key == "extra" {
+        return true
+    }
+    for k in STYLE_KEYS {
+        if k == key {
+            return true
+        }
+    }
+    false
+}
+
+/// The partial component that vanilla's codec keeps when a record field fails after the
+/// content decoded. The content stays; valid style fields and the valid prefix of extra stay.
+priv fn partial_component(s: component.Schemas, tag: nbt.Tag) -> Option<component.TextComponent> {
+    match tag {
+        .List { items, .. } => {
+            let parts: Vec<component.TextComponent> = []
+            for item in items {
+                match s.text_component(item) {
+                    .Ok(c) => parts.push(c),
+                    .Err(e) => {
+                        if e.partial {
+                            if partial_component(s, item) is .Some(p) {
+                                parts.push(p)
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+            if parts.is_empty() {
+                return .None
+            }
+            let .Some(first) = parts.get_cloned(0) else { return .None }
+            for i in 1..parts.len() {
+                if parts.get_cloned(i) is .Some(c) {
+                    first.extra.push(c)
+                }
+            }
+            .Some(first)
+        },
+        .Compound { value } => {
+            let reduced = nbt.Compound.new()
+            for e in value.entries() {
+                if !is_style_key(e.key) {
+                    reduced.put(e.key, e.value.clone())
+                }
+            }
+            if s.text_component(nbt.Tag.compound(reduced.clone())).is_err() {
+                return .None
+            }
+            let healed = reduced
+            for key in STYLE_KEYS {
+                if value.get(key) is .Some(v) {
+                    let candidate = healed.clone()
+                    candidate.put(key, v.to_owned())
+                    if s.text_component(nbt.Tag.compound(candidate)).is_ok() {
+                        healed.put(key, v.to_owned())
+                    }
+                }
+            }
+            if value.get("extra") is .Some(ev) {
+                if ev.as_list() is .Some(items) {
+                    let kept: Vec<nbt.Tag> = []
+                    for item in items {
+                        match s.text_component(item) {
+                            .Ok(c) => kept.push(s.text_to_tag(c)),
+                            .Err(e) => {
+                                if e.partial {
+                                    if partial_component(s, item) is .Some(p) {
+                                        kept.push(s.text_to_tag(p))
+                                    }
+                                }
+                                break
+                            }
+                        }
+                    }
+                    if !kept.is_empty() {
+                        healed.put("extra", nbt.Tag.list(move kept))
+                    }
+                }
+            }
+            match s.text_component(nbt.Tag.compound(healed)) {
+                .Ok(c) => .Some(c),
+                .Err(_) => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_prompt(prompt: str, mut warnings: Vec<str>) -> Option<protocol.Text> {
+    if prompt.is_empty() {
+        return .None
+    }
+    let tag: nbt.Tag = if prompt.trim().is_empty() {
+        nbt.Tag.End
+    } else {
+        if (try std.json.Value.parse(prompt)).is_err() {
+            warnings.push("Failed to parse resource pack prompt '${prompt}'")
+            return .None
+        }
+        match try component.parse_json_tag(prompt) {
+            .Ok(t) => t,
+            .Err(_) => {
+                warnings.push("Failed to parse resource pack prompt '${prompt}'")
+                return .None
+            },
+        }
+    }
+    let s = component.Schemas.vanilla()
+    match s.text_component(tag) {
+        .Ok(c) => .Some(protocol.Text.from_tag(s.text_to_tag(c))),
+        .Err(e) => {
+            let message = e.message
+            let partial = e.partial
+            warnings.push("Failed to parse resource pack prompt '${prompt}': ${message}")
+            if partial {
+                if partial_component(s, tag) is .Some(c) {
+                    return .Some(protocol.Text.from_tag(s.text_to_tag(c)))
+                }
+            }
+            .None
+        },
+    }
+}
+
+/// The vanilla DedicatedServerProperties resource pack settings read from server.properties.
+pub fn resource_pack_settings(p: coagulate.properties.Properties) -> ResourcePackSettings {
+    let warnings: Vec<str> = []
+    let url: str = p.lookup("resource-pack") ?? ""
+    if url.is_empty() {
+        return ResourcePackSettings { info: .None, warnings }
+    }
+    let sha1: str = p.lookup("resource-pack-sha1") ?? ""
+    let legacy: str = p.lookup("resource-pack-hash") ?? ""
+    let hash: str = if !sha1.is_empty() {
+        if !legacy.is_empty() {
+            warnings.push("resource-pack-hash is deprecated and found along side resource-pack-sha1. resource-pack-hash will be ignored.")
+        }
+        sha1.clone()
+    } else if !legacy.is_empty() {
+        warnings.push("resource-pack-hash is deprecated. Please use resource-pack-sha1 instead.")
+        legacy.clone()
+    } else {
+        ""
+    }
+    if hash.is_empty() {
+        warnings.push("You specified a resource pack without providing a sha1 hash. Pack will be updated on the client only if you change the name of the pack.")
+    } else if !valid_sha1(hash) {
+        warnings.push("Invalid sha1 for resource-pack-sha1")
+    }
+    let prompt_text: str = p.lookup("resource-pack-prompt") ?? ""
+    let prompt = parse_prompt(prompt_text, mut warnings)
+    let id_text: str = p.lookup("resource-pack-id") ?? ""
+    let id: core.Uuid = if id_text.is_empty() {
+        let generated = name_uuid_v3(url)
+        warnings.push("resource-pack-id missing, using default of ${generated.text()}")
+        generated
+    } else {
+        match java_uuid_from_string(id_text) {
+            .Some(parsed) => parsed,
+            .None => {
+                warnings.push("Failed to parse '${id_text}' into UUID")
+                return ResourcePackSettings { info: .None, warnings }
+            }
+        }
+    }
+    let required = match p.lookup("require-resource-pack") {
+        .Some(v) => ascii_lower(v) == "true",
+        .None => false,
+    }
+    ResourcePackSettings {
+        info: .Some(ResourcePackInfo { id, url, hash, required, prompt }),
+        warnings,
+    }
+}
+
+/// The resource_pack_push packet that the configuration task sends.
+pub fn ResourcePackInfo.push(i: ResourcePackInfo) -> protocol.ResourcePackPush {
+    protocol.ResourcePackPush {
+        id: i.id,
+        url: i.url.clone(),
+        hash: i.hash.clone(),
+        required: i.required,
+        prompt: i.prompt.clone(),
+    }
+}

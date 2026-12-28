@@ -140,6 +140,8 @@ def observations(scenario, owners, result, *, diffs=None):
             or plan.check(scenario, result["steps"])):
         raise ValueError("incomplete block entity lane")
     phase = "reload" if scenario["name"].endswith("--reload") else "live"
+    plan.require_flat_prelude(scenario, result["steps"], reload=phase == "reload")
+    plan.require_probe_setup(result["steps"])
     ticks = PISTON_TICKS if scenario["name"].removesuffix("--reload") == "moving_piston" else TICKS
     clocks = iter([0] + [t for tick in ticks for t in (tick, tick)])
     base = None

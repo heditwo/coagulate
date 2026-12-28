@@ -44,6 +44,11 @@ runner times out, the lane fails. The container stops the runner by
 force if it does not exit within ten more seconds.
 The suite uses the flat profile
 unless the case specifies another profile.
+Use `--profile NAME` to select cases that use that profile. This option
+does not change the profile of a case. The suite excludes experimental
+cases with `profile: "flat-redstone"` unless you specify
+`--profile flat-redstone`. The suite applies this filter before it assigns
+cases to shards.
 Use `default` for online mode with mock services or `default-offline` for
 the same world settings offline. An explicit `prelude` list replaces all
 runner prelude commands. Use `[]` to run without them. The suite checks
@@ -650,6 +655,9 @@ cannot pass replay. Runs with the older Ping driver write version 9.
 From evidence version 9, the completion record also contains the SHA-256
 of `selection.json`. Replay rejects a changed tier, area, filter, shard
 or driver option. Keep the original file with the recording.
+Use JSON booleans for `self`, `verify_agent`, `coverage`, `restart` and
+`real_client`. Replay rejects numbers, strings and null values for these
+options even if the digest matches.
 
 From evidence version 8, each real client trace must contain one System
 Chat packet for each step from join until leave. The suite checks the

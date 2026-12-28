@@ -1,5 +1,6 @@
 """Exercise the suite CLI, report reader and verifier with a simulated lab process."""
 
+import hashlib
 import io
 import json
 import subprocess
@@ -179,6 +180,27 @@ class EvidenceControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Wrong scenario"):
             proof.check_run(self.out)
 
+    def test_run_rejects_malformed_totals_and_case_rows(self):
+        self.assertEqual(self.run_case(), 0)
+        totals = self.out / "parity.json"
+        original = totals.read_text()
+        for value in (None, [], {"review": []}):
+            totals.write_text(json.dumps(value))
+            with self.subTest(totals=value), self.assertRaisesRegex(ValueError, "Invalid case totals"):
+                proof.run_rows(self.out, 10)
+        totals.write_text(original)
+        path = self.out / "results.jsonl"
+        row = json.loads(path.read_text())
+        for value in (None, [], {}, {"area": "review"}, {"area": "review", "case": "x"},
+                      row | {"area": False}, row | {"case": []}):
+            path.write_text(json.dumps(value))
+            with self.subTest(row=value), self.assertRaisesRegex(ValueError, "Invalid case result on line 1"):
+                proof.run_rows(self.out, 10)
+        for key in ("observations_planned", "observations_compared", "observations_equal"):
+            path.write_text(json.dumps({k: v for k, v in row.items() if k != key}))
+            with self.subTest(missing=key), self.assertRaisesRegex(ValueError, "Invalid observation counts"):
+                proof.run_rows(self.out, 10)
+
     def test_run_rejects_non_integer_totals(self):
         self.assertEqual(self.run_case(), 0)
         for filename, altered in (("parity.json", {"review": {"pass": True}}),
@@ -213,6 +235,33 @@ class EvidenceControls(unittest.TestCase):
             for verify, path in ((proof.check_run, self.out), (proof.check, self.folder)):
                 with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Run selection"):
                     verify(path)
+
+    def test_selection_flags_require_booleans_even_with_matching_digest(self):
+        self.assertEqual(self.run_case(), 0)
+        selection = self.out / "selection.json"
+        original = json.loads(selection.read_text())
+        completed = self.out / "completed.json"
+        record = json.loads(completed.read_text())
+        for key in ("self", "verify_agent", "coverage", "restart", "real_client"):
+            for value in (0, 1, None, "", []):
+                selection.write_text(json.dumps(original | {key: value}))
+                record["selection_sha256"] = hashlib.sha256(selection.read_bytes()).hexdigest()
+                completed.write_text(json.dumps(record))
+                for verify, path in ((proof.check_run, self.out), (proof.check, self.folder)):
+                    with self.subTest(key=key, value=value, path=path), self.assertRaisesRegex(ValueError, "boolean"):
+                        verify(path)
+
+    def test_profile_filter_cannot_relabel_a_default_case(self):
+        self.assertEqual(self.run_case(), 0)
+        selection = self.out / "selection.json"
+        options = json.loads(selection.read_text())
+        completed = self.out / "completed.json"
+        record = json.loads(completed.read_text())
+        selection.write_text(json.dumps(options | {"profile": "flat-redstone"}))
+        record["selection_sha256"] = hashlib.sha256(selection.read_bytes()).hexdigest()
+        completed.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "selected profile"):
+            proof.check_run(self.out)
 
     def test_old_completion_lists_still_replay(self):
         self.assertEqual(self.run_case(), 0)

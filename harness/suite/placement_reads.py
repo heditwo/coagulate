@@ -45,15 +45,17 @@ def check_batch(folder, rows, image):
             check_lane(rows, lane, result, variant)
 
 
-def check_lane(rows, lane, result, variant="placement"):
+def check_lane(rows, lane, result, variant="placement", *, failed=None):
+    """Collect negative placement assertions only after the entire lane validates."""
     if (variant not in ("placement", "debug") or result.get("server") != lane or result.get("scenario") != variant
             or result.get("error") or result.get("bots") != {}):
         raise ValueError(f"Invalid placement lane: {lane}")
     records = iter(result["steps"])
+    negatives = set()
 
     index = 0
 
-    def take(command, reply, *, phase="steps", kind="rcon"):
+    def take(command, reply, *, phase="steps", kind="rcon", probe=None):
         nonlocal index
         record = next(records, None)
         expected = {"step": index, "phase": phase, "kind": kind, "input": command}
@@ -66,6 +68,13 @@ def check_lane(rows, lane, result, variant="placement"):
             index += 1
             return
         output = record.get("output")
+        if (probe is not None and failed is not None and variant == "placement"
+                and output == "Test failed" and record.get("expect") == "Test passed"):
+            if not isinstance(probe, str) or not probe:
+                raise ValueError(f"{lane} step {index}: invalid probe ID")
+            negatives.add(probe)
+            index += 1
+            return output
         if (not isinstance(output, str) or ("expect" in record and record["expect"] != output)
                 or (reply is None and plan.game_time(output) is None) or (reply is not None and output != reply)):
             raise ValueError(f"{lane} step {index}: invalid reply to {command}")
@@ -97,11 +106,13 @@ def check_lane(rows, lane, result, variant="placement"):
             take(f"setblock {pos} {row['details']['state']}", reply)
     for row in rows:
         pos = " ".join(map(str, row["pos"]))
-        take(f"execute if block {pos} {row['details']['state']}", "Test passed")
+        take(f"execute if block {pos} {row['details']['state']}", "Test passed", probe=row.get("id"))
     take(clock, frozen)
     take(True, "Saving the game (this may take a moment!)Saved the game", kind="save")
     if list(records):
         raise ValueError(f"Unexpected steps in {lane}")
+    if failed is not None:
+        failed.update(negatives)
     return frozen
 
 

@@ -25,6 +25,11 @@ CONDITION = re.compile(r"(?:if|unless) (?:entity \S+|block(?: \S+){4}|blocks(?: 
 VEHICLE_QUERY = re.compile(r"execute as [A-Za-z0-9_]{1,16} on vehicle if entity @s\[tag=[a-zA-Z0-9_-]+\]")
 
 
+def matches_profile(case, requested):
+    actual = case.get("profile", "flat")
+    return actual != "flat-redstone" if requested is None else actual == requested
+
+
 def authored(tier):
     if tier in ("nightly", "exhaustive"):
         yield "entities", vehicles.NAME, vehicles.case()

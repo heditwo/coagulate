@@ -38,17 +38,25 @@ priv fn is_warning(line: str) -> bool {
         || line.starts_with("Unknown or broken")
 }
 
+/// The packs of the server start, loaded before the server binds or writes anything.
+pub struct PackLoad {
+    result: PackStartResult = PackStartResult {}
+    system: PackSystem = PackSystem {}
+    data: Option<datapack.ReloadableData> = .None
+}
+
 /// The pack part of the server start (Main.loadOrCreateConfig, WorldLoader.load): discovery,
-/// selection, then the data of the selected packs. A registry error stops the start, as vanilla
-/// ("Failed to load datapacks, can't proceed with server load").
-pub fn World.datapack_start(mut w: World, start: PackStart) -> PackStartResult needs { std.sys.Fs } {
-    let result = PackStartResult {}
-    let (links, link_log) = datapack.read_allowed_symlinks(std.path.join(w.core.settings.player_dir, "allowed_symlinks.txt"))
-    for l in link_log { result.errors.push(l.clone()) }
-    let repo = datapack.PackRepository.for_server(.None, std.path.join(w.core.settings.world_dir, "datapacks"))
+/// selection, then the data of the selected packs. Vanilla does this before DedicatedServer
+/// starts, so a pack problem stops the start before any player file or socket ("Failed to load
+/// datapacks, can't proceed with server load").
+pub fn load_server_packs(world_dir: str, player_dir: str, start: PackStart) -> PackLoad needs { std.sys.Fs } {
+    let load = PackLoad {}
+    let (links, link_log) = datapack.read_allowed_symlinks(std.path.join(player_dir, "allowed_symlinks.txt"))
+    for l in link_log { load.result.errors.push(l.clone()) }
+    let repo = datapack.PackRepository.for_server(.None, std.path.join(world_dir, "datapacks"))
     repo.links = links
     for l in repo.rediscover() {
-        if is_warning(l) { result.warnings.push(l.clone()) } else { result.log.push(l.clone()) }
+        if is_warning(l) { load.result.warnings.push(l.clone()) } else { load.result.log.push(l.clone()) }
     }
     let new_world = start.existing.is_none()
     let initial = match start.existing {
@@ -57,35 +65,50 @@ pub fn World.datapack_start(mut w: World, start: PackStart) -> PackStartResult n
     }
     let configured = try { datapack.configure_pack_repository(mut repo, initial, datapack.LoadMode { new_world, safe_mode: false })? } catch {
         datapack.ForcedPackError { message, .. } => {
-            result.problem = .Some(message.clone())
-            return result
+            load.result.problem = .Some(message.clone())
+            return load
         },
     }
     for l in configured.log {
-        if is_warning(l) { result.warnings.push(l.clone()) } else { result.log.push(l.clone()) }
+        if is_warning(l) { load.result.warnings.push(l.clone()) } else { load.result.log.push(l.clone()) }
     }
     let packs: Vec<datapack.PackResources> = []
     for id in repo.selected {
         if repo.index_of(id) is .Some(i) { packs.push(repo.available[i].open()) }
     }
     let resources = datapack.ResourceManager.new(packs)
-    for l in resources.log { result.errors.push(l.clone()) }
-    let tree = std.mem.replace(mut w.commands.tree, commands.Tree { arg: [], count: 0, parent: [], fork: [] })
-    let data = datapack.load_reloadable_data(mut resources, w.item_schemas, tree, start.function_level)
-    w.commands.tree = tree
-    for l in data.registries.log { result.errors.push(l.clone()) }
+    for l in resources.log { load.result.errors.push(l.clone()) }
+    let schemas = component.Schemas.vanilla()
+    let _ = schemas.load_defaults()
+    let data = datapack.load_reloadable_data(mut resources, schemas, commands.Tree.vanilla(), start.function_level)
+    for l in data.registries.log { load.result.errors.push(l.clone()) }
     if data.failed() {
-        for l in datapack.registry_error_report(data.registries.errors) { result.errors.push(l.clone()) }
-        result.problem = .Some("Failed to load registries due to errors")
-        return result
+        for l in datapack.registry_error_report(data.registries.errors) { load.result.errors.push(l.clone()) }
+        load.result.problem = .Some("Failed to load registries due to errors")
+        return load
     }
-    for l in data.functions.errors { result.errors.push(l.clone()) }
+    for l in data.functions.errors { load.result.errors.push(l.clone()) }
+    load.system = PackSystem { repo, config: .Some(configured.config), function_level: start.function_level }
+    load.data = .Some(data)
+    load
+}
+
+/// Puts the loaded packs into the world: the functions, recipes and advancements.
+pub fn World.apply_server_packs(mut w: World, move load: PackLoad) {
+    w.packs = load.system
+    let .Some(data) = load.data else { return }
     w.commands.state.functions = data.functions
     // GAP: furnaces and campfires keep the vanilla recipes of the blocks host's BlockData until
     // gameplay gives an op to replace them (#2454).
     w.gameplay.recipes = data.recipes
     w.gameplay.set_advancements(data.advancements)
-    w.packs = PackSystem { repo, config: .Some(configured.config), function_level: start.function_level }
+}
+
+/// Both steps at once, for tests and tools that have a world already.
+pub fn World.datapack_start(mut w: World, start: PackStart) -> PackStartResult needs { std.sys.Fs } {
+    let load = load_server_packs(w.core.settings.world_dir, w.core.settings.player_dir, start)
+    let result = load.result.clone()
+    if result.problem.is_none() { w.apply_server_packs(load) }
     result
 }
 
@@ -96,9 +119,9 @@ pub fn World.datapack_server_tick(mut w: World, runs_normally: bool) {
     let empty = w.commands.state.functions.functions.is_empty()
     if empty && !w.commands.state.functions.post_reload { return }
     let tree = std.mem.replace(mut w.commands.tree, commands.Tree { arg: [], count: 0, parent: [], fork: [] })
-    let state = std.mem.replace(mut w.commands.state, commands.State {})
+    let state = w.take_command_state()
     commands.tick_functions(mut w, mut state, tree)
     w.commands.tree = tree
-    w.commands.state = state
+    w.restore_command_state(state)
     w.flush_command_packets()
 }

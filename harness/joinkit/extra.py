@@ -83,7 +83,15 @@ def update_advancements(r: Reader, w=None) -> dict:
     progress = {}
     for _ in range(r.count(1 << 16)):
         identifier = r.identifier()
-        progress[identifier] = {r.string(): r.optional(r.long) for _ in range(r.count(4096))}
+        if identifier in progress:
+            raise DecodeError(f"duplicate advancement progress: {identifier}")
+        criteria = {}
+        for _ in range(r.count(4096)):
+            criterion = r.string()
+            if criterion in criteria:
+                raise DecodeError(f"duplicate criterion progress: {identifier}/{criterion}")
+            criteria[criterion] = r.optional(r.long)
+        progress[identifier] = criteria
     return {"reset": reset, "added": added, "removed": removed, "progress": progress, "show": r.bool()}
 
 

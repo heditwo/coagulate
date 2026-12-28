@@ -1,0 +1,69 @@
+"""Draw a reproducible stratified sample and count demonstrated passes."""
+
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from math import log, sqrt
+from random import Random
+
+SAMPLE_SIZE = 2500
+
+
+def draw(plan, size, seed):
+    groups = defaultdict(list)
+    seen = set()
+    for row in plan:
+        if row["id"] in seen:
+            raise ValueError(f"duplicate planned probe: {row['id']}")
+        seen.add(row["id"])
+        groups[row["group"]].append(row)
+    populations = {key: len(rows) for key, rows in sorted(groups.items())}
+    allocation = {key: min(2, count) for key, count in populations.items()}
+    size = min(size, len(seen))
+    if not size or size < sum(allocation.values()):
+        raise ValueError("sample too small for all groups")
+    for _ in range(size - sum(allocation.values())):
+        eligible = (key for key in populations if allocation[key] < populations[key])
+        key = max(eligible, key=lambda k: size * populations[k] - allocation[k] * len(seen))
+        allocation[key] += 1
+    random = Random(seed)
+    selected = [row for key, count in allocation.items() for row in random.sample(groups[key], count)]
+    return selected, populations
+
+
+def report(commit, seed, populations, selected, statuses):
+    sample = []
+    counts = defaultdict(Counter)
+    seen = set()
+    for row in selected:
+        key, group = row["id"], row["group"]
+        status = statuses.get(key, "missing")
+        if key in seen or group not in populations or status not in ("pass", "fail", "missing"):
+            raise ValueError(f"invalid sample result: {key}")
+        seen.add(key)
+        counts[group][status] += 1
+        sample.append({"id": key, "group": group, "class": row["class"], "status": status})
+    if statuses.keys() - seen or not populations:
+        raise ValueError("unplanned result or empty population")
+    population = sum(populations.values())
+    groups = {}
+    estimate = bound = 0.0
+    for group, total in populations.items():
+        n = counts[group].total()
+        if not 0 < n <= total:
+            raise ValueError(f"invalid stratum size: {group}")
+        passed = counts[group]["pass"]
+        groups[group] = {"population": total, "sampled": n, "passed": passed, "failed": n - passed,
+                         "missing": counts[group]["missing"]}
+        weight = total / population
+        estimate += weight * passed / n
+        # Hoeffding applies to either the sample sum or its complement without replacement.
+        # Use the smaller bound. A census has no sampling error, even for a tiny group.
+        bound += weight ** 2 * min(n, total - n) / n ** 2
+    passed = sum(g["passed"] for g in groups.values())
+    missing = sum(g["missing"] for g in groups.values())
+    return {"commit": commit, "at": datetime.now(timezone.utc).isoformat(), "method": "sample",
+            "seed": seed, "population": population, "sampled": len(sample), "passed": passed,
+            "failed": len(sample) - passed, "missing": missing, "groups": groups,
+            "estimate_pct": round(100 * estimate, 8),
+            "ci95_pct": min(100, 100 * sqrt(log(40) * bound / 2)),
+            "ci_method": "Stratified Hoeffding bound for sampling error only"}, sample

@@ -74,6 +74,8 @@ def observations(scenario, owners, result):
             or not bot or bot.get("errors") != [] or bot.get("disconnect_reason") is not None
             or plan.check(scenario, steps)):
         raise ValueError("failed or incomplete item lane")
+    plan.require_flat_prelude(scenario, steps)
+    plan.require_probe_setup(steps)
     origin = None
     clocks = iter(t for t in TICKS for _ in range(2))
     hand = next(s for s in scenario["steps"] if "hold" in s or "slot" in s)
@@ -85,6 +87,8 @@ def observations(scenario, owners, result):
             raise ValueError(f"failed item step {index}")
         if row["phase"] == "prelude":
             continue
+        if row["kind"] == "rcon" and row["input"].startswith("fill ") and output != "Successfully filled 35 block(s)":
+            raise ValueError("invalid item platform")
         if row["input"] == "time query gametime":
             tick = next(clocks)
             clock = plan.game_time(output)
@@ -118,6 +122,7 @@ def observations(scenario, owners, result):
             if not isinstance(output, str) or output not in results.block_states() or (tick == 0 and output != initial):
                 raise ValueError("invalid client block observation")
         reads.setdefault((probe["id"], "live", tick), {})[field] = output
+    plan.require_frozen_barriers(steps, origin)
     return reads
 
 

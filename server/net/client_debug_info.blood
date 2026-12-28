@@ -1,0 +1,110 @@
+// ClientDebugInfo: what a client tells about itself in Plugin Messages (brand and mod list). It
+// lives with the connection from Configuration into Play, and a broken rule is a packet handling
+// error (ServerCommonPacketListenerImpl.handleCustomPayload, onPacketError).
+namespace coagulate.session
+
+priv const MAX_MOD_PROPERTIES: u64 = 262144
+priv const STORAGE_QUOTA: i64 = 8388608
+
+pub struct ClientDebugInfo {
+    brand: Option<str> = .None
+    /// "mod property" to value.
+    properties: Map<str, str> = Map.new()
+    quota: i64 = STORAGE_QUOTA
+}
+
+/// A decoded Java `HashMap` in its iteration order: a repeated key keeps its first place and gets
+/// the last value, as `put` does.
+priv fn java_map<V: Clone>(entries: Vec<(core.Identifier, V)>) -> Vec<(core.Identifier, V)> {
+    let unique: Vec<(core.Identifier, V)> = []
+    let index: Map<str, u64> = Map.new()
+    for (k, v) in entries {
+        let text = k.text()
+        if (try index.get(text)) is .Ok(i) {
+            unique.items.set(i, (k.clone(), v.clone()))
+        } else {
+            index.insert(text, unique.len())
+            unique.push((k.clone(), v.clone()))
+        }
+    }
+    // ByteBufCodecs.map makes `new HashMap<>(min(count, 65536))`.
+    let cap: u64 = 1
+    while cap < std.num.min(entries.len(), 65536u64) { cap *= 2 }
+    let order = datapack.java_hash_order([datapack.identifier_hash(e.0.text()) for e in unique], cap)
+    [unique[i].clone() for i in order]
+}
+
+priv fn read_mod_list(data: [u8]) -> Vec<(core.Identifier, Vec<(core.Identifier, str)>)> fails { protocol.DecodeError } {
+    let r = protocol.Reader.new(data)
+    let mods: Vec<(core.Identifier, Vec<(core.Identifier, str)>)> = []
+    for _ in 0..r.length(8192)? {
+        let id = r.identifier()?
+        let props: Vec<(core.Identifier, str)> = []
+        for _ in 0..r.length(32)? {
+            let key = r.identifier()?
+            props.push((key, r.string(128)?))
+        }
+        mods.push((id, java_map(props)))
+    }
+    java_map(mods)
+}
+
+priv fn java_map_text(entries: Vec<(core.Identifier, Vec<(core.Identifier, str)>)>) -> str {
+    let out = "{"
+    for i in 0..entries.len() {
+        if i > 0 { out.push(", ") }
+        out.push("${entries[i].0.text()}=PropertyMap[properties={")
+        let props = entries[i].1
+        for k in 0..props.len() {
+            if k > 0 { out.push(", ") }
+            out.push("${props[k].0.text()}=${props[k].1}")
+        }
+        out.push("}]")
+    }
+    out.push("}")
+    out
+}
+
+priv fn cost(text: str) -> i64 { std.utf16.utf8_to_utf16(text).len().to_i64() }
+
+priv fn id_cost(id: core.Identifier) -> i64 { cost(id.ns) + cost(id.path) }
+
+/// Applies a client Plugin Message. The error is the log text of vanilla's packet handling error
+/// ("Failed to handle packet ..., suppressing error" and the exception).
+pub fn ClientDebugInfo.accept(mut d: ClientDebugInfo, m: protocol.PluginMessage) -> Option<str> {
+    if m.channel.ns != "minecraft" { return .None }
+    if m.channel.path == "brand" {
+        let r = protocol.Reader.new(m.data)
+        let .Ok(brand) = try r.string(32767) else { return .None }
+        let packet = "ServerboundCustomPayloadPacket[payload=BrandPayload[brand=${brand}]]"
+        if d.brand is .Some(old) { return .Some(failure(packet, "Brand already set to ${old}")) }
+        d.brand = .Some(brand)
+        return .None
+    }
+    if m.channel.path != "mod_list" { return .None }
+    let .Ok(mods) = try read_mod_list(m.data) else { return .None }
+    for (id, props) in mods {
+        for (key, value) in props {
+            if d.properties.len() >= MAX_MOD_PROPERTIES { return .Some(mod_list_failure(mods, "Max number of mod properties reached")) }
+            let left = d.quota - id_cost(id) - id_cost(key) - cost(value)
+            if left < 0 { return .Some(mod_list_failure(mods, "Max property storage quota reached")) }
+            d.quota = left
+            let slot = "${id.text()} ${key.text()}"
+            if (try d.properties.get(slot)) is .Ok(old) {
+                let message = "Duplicate mod property: ${id.text()}/${key.text()}, old: ${old}, new: ${value}"
+                d.properties.insert(slot, value.clone())
+                return .Some(mod_list_failure(mods, message))
+            }
+            d.properties.insert(slot, value.clone())
+        }
+    }
+    .None
+}
+
+priv fn mod_list_failure(mods: Vec<(core.Identifier, Vec<(core.Identifier, str)>)>, message: str) -> str {
+    failure("ServerboundCustomPayloadPacket[payload=ModListPayload[entries=${java_map_text(mods)}]]", message)
+}
+
+priv fn failure(packet: str, message: str) -> str {
+    "Failed to handle packet ${packet}, suppressing error\njava.lang.IllegalStateException: ${message}"
+}

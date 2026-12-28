@@ -17,13 +17,65 @@ priv fn pad(v: i64, width: u64) -> str {
 /// "yyyy-MM-dd HH:mm:ss Z" at the zone offset `offset` (seconds), as AdvancementProgress writes
 /// criterion times.
 pub fn advancement_time(ms: i64, offset: i64) -> str {
-    let seconds = if ms >= 0 { ms / 1000 } else { (ms - 999) / 1000 }
-    let dt = std.time.at_offset(std.time.Timestamp { ns: seconds * 1000000000 }, offset)
-    let year = dt.date.year.to_i64()
+    let seconds = floor_div(ms, 1000)
+    // The calendar arithmetic stays in seconds and days: nanoseconds overflow after 2262.
+    let local = seconds + offset
+    let days = floor_div(local, 86400)
+    let of_day = local - days * 86400
+    let (proleptic, month, day) = civil_from_days(days)
+    // yyyy is the year of era: year 0 is 1 BCE, written as 0001 (the pattern has no era).
+    let year = if proleptic <= 0 { 1 - proleptic } else { proleptic }
     let y = if year > 9999 { "+${year}" } else { pad(year, 4) }
     let sign = if offset < 0 { "-" } else { "+" }
     let a = offset.abs()
-    "${y}-${pad(dt.date.month.to_i64(), 2)}-${pad(dt.date.day.to_i64(), 2)} ${pad(dt.time.hour.to_i64(), 2)}:${pad(dt.time.minute.to_i64(), 2)}:${pad(dt.time.second.to_i64(), 2)} ${sign}${pad(a / 3600, 2)}${pad((a % 3600) / 60, 2)}"
+    "${y}-${pad(month, 2)}-${pad(day, 2)} ${pad(of_day / 3600, 2)}:${pad((of_day % 3600) / 60, 2)}:${pad(of_day % 60, 2)} ${sign}${pad(a / 3600, 2)}${pad((a % 3600) / 60, 2)}"
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+/// The proleptic Gregorian date of a day count from 1970-01-01.
+priv fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    (y, m, d)
+}
+
+/// The day count from 1970-01-01 of a proleptic Gregorian date.
+priv fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn is_leap(y: i64) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+
+priv fn month_length(y: i64, m: i64) -> i64 {
+    if m == 2 { return if is_leap(y) { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+
+/// A criterion time as AdvancementProgress reads it.
+@derive(Copy)
+pub enum TimeRead {
+    Millis(i64)
+    /// The pattern does not match: vanilla rejects the whole file.
+    Invalid
+    /// A valid Instant that has no long milliseconds: vanilla keeps it, Coagulate cannot.
+    Unrepresentable
 }
 
 priv fn digits(b: [u8], from: u64, count: u64) -> Option<i64> {
@@ -39,9 +91,17 @@ priv fn digits(b: [u8], from: u64, count: u64) -> Option<i64> {
 
 priv fn expect(b: [u8], at: u64, c: u8) -> bool { at < b.len() && b[at] == c }
 
-/// Parses a criterion time into Unix milliseconds; `.None` when the text does not match the
-/// pattern (vanilla then rejects the whole file).
+/// Parses a criterion time into Unix milliseconds; `.None` when it does not match the pattern
+/// or has no long milliseconds.
 pub fn parse_advancement_time(text: str) -> Option<i64> {
+    match read_advancement_time(text) {
+        .Millis(ms) => .Some(ms),
+        _ => .None,
+    }
+}
+
+/// The criterion time pattern "yyyy-MM-dd HH:mm:ss Z" with ResolverStyle.SMART.
+pub fn read_advancement_time(text: str) -> TimeRead {
     let b = std.bytes.of_str(text)
     let at: u64 = 0
     let signed = expect(b, 0, '+')
@@ -51,38 +111,40 @@ pub fn parse_advancement_time(text: str) -> Option<i64> {
         continue(k + 1)
     }
     // yyyy is YEAR_OF_ERA with SignStyle.EXCEEDS_PAD, parsed strictly: more than 4 digits need
-    // a '+', exactly 4 must not have one; the year of era starts at 1.
-    if year_len < 4 || year_len > 9 || (signed && year_len == 4) || (!signed && year_len > 4) { return .None }
-    let year = digits(b, at, year_len)?
-    if year == 0 { return .None }
+    // a '+', exactly 4 must not have one; the year of era is 1 to 999999999.
+    if year_len < 4 || year_len > 10 || (signed && year_len == 4) || (!signed && year_len > 4) { return .Invalid }
+    let .Some(year) = digits(b, at, year_len) else { return .Invalid }
+    if year == 0 || year > 999999999 { return .Invalid }
     at += year_len
-    if !expect(b, at, '-') { return .None }
-    let month = digits(b, at + 1, 2)?
-    if !expect(b, at + 3, '-') { return .None }
-    let day = digits(b, at + 4, 2)?
-    if !expect(b, at + 6, ' ') { return .None }
-    let hour = digits(b, at + 7, 2)?
-    if !expect(b, at + 9, ':') { return .None }
-    let minute = digits(b, at + 10, 2)?
-    if !expect(b, at + 12, ':') { return .None }
-    let second = digits(b, at + 13, 2)?
-    if !expect(b, at + 15, ' ') { return .None }
+    if !expect(b, at, '-') { return .Invalid }
+    let .Some(month) = digits(b, at + 1, 2) else { return .Invalid }
+    if !expect(b, at + 3, '-') { return .Invalid }
+    let .Some(day) = digits(b, at + 4, 2) else { return .Invalid }
+    if !expect(b, at + 6, ' ') { return .Invalid }
+    let .Some(hour) = digits(b, at + 7, 2) else { return .Invalid }
+    if !expect(b, at + 9, ':') { return .Invalid }
+    let .Some(minute) = digits(b, at + 10, 2) else { return .Invalid }
+    if !expect(b, at + 12, ':') { return .Invalid }
+    let .Some(second) = digits(b, at + 13, 2) else { return .Invalid }
+    if !expect(b, at + 15, ' ') { return .Invalid }
     let negative = expect(b, at + 16, '-')
-    if !negative && !expect(b, at + 16, '+') { return .None }
-    let off_h = digits(b, at + 17, 2)?
-    let off_m = digits(b, at + 19, 2)?
-    if at + 21 != b.len() { return .None }
-    // ResolverStyle.SMART takes 24:00:00 as the next midnight; an offset is at most 18:00.
+    if !negative && !expect(b, at + 16, '+') { return .Invalid }
+    let .Some(off_h) = digits(b, at + 17, 2) else { return .Invalid }
+    let .Some(off_m) = digits(b, at + 19, 2) else { return .Invalid }
+    if at + 21 != b.len() { return .Invalid }
+    // SMART takes 24:00:00 as the next midnight; an offset is at most 18:00.
     let midnight = hour == 24 && minute == 0 && second == 0
-    if month < 1 || month > 12 || day < 1 || day > 31 || (hour > 23 && !midnight) || minute > 59 || second > 59 || off_m > 59 || off_h * 60 + off_m > 18 * 60 { return .None }
-    // ResolverStyle.SMART moves a day past the month's end to its last day.
-    let m = std.time.Month.check(month.to_u8())?
-    let last = std.time.days_in_month(year.to_i32(), m).to_i64()
-    let d = std.time.Day.check((if day > last { last } else { day }).to_u8())?
-    let date = (try std.time.date(year.to_i32(), m, d)).ok()?
+    if month < 1 || month > 12 || day < 1 || day > 31 || (hour > 23 && !midnight) || minute > 59 || second > 59 || off_m > 59 || off_h * 60 + off_m > 18 * 60 { return .Invalid }
+    // SMART moves a day past the month's end to its last day.
+    let last = month_length(year, month)
+    let d = if day > last { last } else { day }
+    // The next midnight after LocalDate.MAX does not exist.
+    if midnight && year == 999999999 && month == 12 && d == 31 { return .Invalid }
     let offset = (off_h * 3600 + off_m * 60) * (if negative { -1 } else { 1 })
-    let seconds = std.time.days_from_civil(date) * 86400 + hour * 3600 + minute * 60 + second - offset
-    .Some(seconds * 1000)
+    let seconds = days_from_civil(year, month, d) * 86400 + hour * 3600 + minute * 60 + second - offset
+    // Instant.toEpochMilli overflows a long outside these seconds.
+    if seconds > 9223372036854775 || seconds < -9223372036854775 { return .Unrepresentable }
+    .Millis(seconds * 1000)
 }
 
 /// A JSON string as Gson writes it, with its HTML-safe escapes.
@@ -117,6 +179,8 @@ pub fn gson_string(s: str) -> str {
 /// PlayerAdvancements.save: the advancements with a done criterion in the order their progress
 /// started, each with its done criteria in HashMap order, then the data version.
 pub fn Game.advancements_json(g: Game, p: PlayerState, zone_offset_seconds: i64) -> str {
+    // Empty text keeps the saved file (the server writes nothing).
+    if p.adv.keep_file { return "" }
     let out = "{"
     let sep = "\n"
     for i in p.adv.order {
@@ -151,7 +215,9 @@ priv struct SavedProgress {
 priv fn bool_like(t: nbt.Tag) -> bool { t.as_i64().is_some() }
 
 /// The file as PlayerAdvancements.Data; `.None` when vanilla's codec would reject it.
-priv fn parse_advancements_file(text: str) -> Option<Vec<SavedProgress>> {
+/// The saved progress, and whether a criterion time had no long milliseconds (that criterion is
+/// left out and the file must not be written over).
+priv fn parse_advancements_file(text: str, mut unrepresentable: bool) -> Option<Vec<SavedProgress>> {
     let tag = (try component.parse_json_tag(text)).ok()?
     let root = tag.as_compound()?
     let out: Vec<SavedProgress> = []
@@ -164,7 +230,14 @@ priv fn parse_advancements_file(text: str) -> Option<Vec<SavedProgress>> {
         if c.get("criteria") is .Some(ct) {
             let cc = ct.as_compound()?
             for x in cc.entries() {
-                let ms = parse_advancement_time(x.value.as_str()?.to_owned())?
+                let ms = match read_advancement_time(x.value.as_str()?.to_owned()) {
+                    .Millis(v) => v,
+                    .Invalid => return .None,
+                    .Unrepresentable => {
+                        unrepresentable = true
+                        continue
+                    },
+                }
                 criteria.push((x.key.clone(), ms))
                 first = if first is .Some(f) { .Some(std.num.min(f, ms)) } else { .Some(ms) }
             }
@@ -219,7 +292,10 @@ priv fn PlayerAdvancements.start_saved(mut pa: PlayerAdvancements, a: Advancemen
 /// Unknown advancements are ignored; a file that vanilla cannot parse gives no progress.
 pub fn Game.load_advancements_json(mut g: Game, mut p: PlayerState, text: str) {
     if !text.is_empty() {
-        if parse_advancements_file(text) is .Some(saved) {
+        let unrepresentable = false
+        let parsed = parse_advancements_file(text, mut unrepresentable)
+        if unrepresentable { p.adv.keep_file = true }
+        if parsed is .Some(saved) {
             let keys: Vec<(bool, i64, u64)> = []
             for k in 0..saved.len() { keys.push((saved[k].first.is_none(), saved[k].first ?? 0, k)) }
             keys.sort()

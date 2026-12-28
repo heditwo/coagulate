@@ -11,6 +11,31 @@ pub struct CommandSystem {
     reply: str = ""
     /// A forceload changed the forced chunks; their tickets update after the command.
     forced_dirty: bool = false
+    /// The state is out with a running command or function (take_command_state).
+    state_out: bool = false
+    /// Score events of gameplay that came while the state was out, in their order.
+    pending_scores: Vec<gameplay.Event> = []
+}
+
+/// Takes the command state out for pkg/commands, which needs the world and the state at once.
+/// Gameplay's score events wait until the state is back.
+pub fn World.take_command_state(mut w: World) -> commands.State {
+    w.commands.state_out = true
+    std.mem.replace(mut w.commands.state, commands.State {})
+}
+
+/// Puts the command state back and applies the score events that came meanwhile (the scoreboard
+/// is the server's one Scoreboard in vanilla, so they count at once), with their packets.
+pub fn World.restore_command_state(mut w: World, move state: commands.State) {
+    w.commands.state = state
+    w.commands.state_out = false
+    for e in std.mem.take(mut w.commands.pending_scores) {
+        for (conn, payload) in w.gameplay_score_deliveries(e) {
+            for k in 0..w.players.len() {
+                if w.players[k].conn == conn { w.players[k].outbox.push(payload.clone()) }
+            }
+        }
+    }
 }
 
 pub fn CommandSystem.new() -> CommandSystem {
@@ -22,9 +47,9 @@ pub fn CommandSystem.new() -> CommandSystem {
 /// that it adds.
 pub fn World.finish_save_command(mut w: World, saved: bool) -> str {
     w.commands.reply = ""
-    let state = std.mem.replace(mut w.commands.state, commands.State {})
+    let state = w.take_command_state()
     commands.finish_save(mut w, mut state, saved)
-    w.commands.state = state
+    w.restore_command_state(state)
     w.commands.reply.clone()
 }
 
@@ -53,10 +78,10 @@ fn World.perform_command_as(mut w: World, src: commands.Source, line: str) {
     w.levels[OVERWORLD].level.game_time = w.core.game_time
     // perform needs the world and the command state at the same time.
     let tree = std.mem.replace(mut w.commands.tree, placeholder_tree())
-    let state = std.mem.replace(mut w.commands.state, commands.State {})
+    let state = w.take_command_state()
     commands.perform(mut w, mut state, tree, src, line)
     w.commands.tree = tree
-    w.commands.state = state
+    w.restore_command_state(state)
     w.flush_command_packets()
     if w.commands.forced_dirty {
         w.commands.forced_dirty = false
@@ -366,6 +391,7 @@ priv fn slot_context(dimension: str, container: loot.SlotOwner, this_entity: Opt
 
 impl commands.Host for World {
     fn discard_test_entities(mut h: World, dimension: str, bounds: core.Aabb) { h.discard_game_test_entities(dimension, bounds) }
+    fn clear_test_ticks(mut h: World, dimension: str, low: core.BlockPos, high: core.BlockPos) { h.clear_game_test_ticks(dimension, low, high) }
     fn run_game_test(mut h: World, ctx: commands.Context, src: commands.Source) -> Result<i32, commands.Fail> { h.execute_test_command(ctx, src) }
     // ---- Messages ----
     fn deliver(mut h: World, to: commands.Origin, msg: commands.Component) {
@@ -527,10 +553,13 @@ impl commands.Host for World {
     }
     fn give(mut h: World, player: u64, prototype: component.Stack, count: i32, max_stack: i32) {
         let _ = max_stack
-        let queued = h.gameplay.drops.len()
-        h.gameplay.give_items(player, prototype, count)
-        h.spawn_command_drops(queued)
-        h.gameplay_flush_to_outboxes()
+        // Each stack's item entity is paired before that stack's sound and slot update.
+        for size in h.gameplay.give_sizes(prototype, count) {
+            let queued = h.gameplay.drops.len()
+            h.gameplay.give_stack(player, prototype, size)
+            h.spawn_command_drops(queued)
+            h.gameplay_flush_to_outboxes()
+        }
     }
     fn clear_items(mut h: World, player: u64, predicate: Option<commands.ItemPredicate>, counting_only: bool, max: i32) -> i32 {
         let matching: Vec<bool> = []
@@ -796,8 +825,7 @@ impl commands.Host for World {
     }
     fn kick_unlisted(mut h: World) { h.kick_unlisted_players() }
     fn heightmap_height(h: World, dimension: str, heightmap: str, x: i32, z: i32) -> Option<i32> {
-        let _ = dimension
-        h.heightmap_height(OVERWORLD, heightmap, x, z)
+        h.heightmap_height(h.level_index(dimension)?, heightmap, x, z)
     }
     fn border(h: World, dimension: str) -> commands.BorderInfo {
         let _ = dimension
@@ -885,6 +913,13 @@ impl commands.Host for World {
         out
     }
 
+    /// MinecraftServer.levelKeys: the levels in the order the server made them.
+    fn dimensions(h: World) -> Vec<str> {
+        let out: Vec<str> = []
+        for l in h.levels { out.push(l.key.clone()) }
+        out
+    }
+
     // ---- Blocks ----
     fn is_loaded(h: World, dimension: str, x: i32, z: i32) -> bool {
         match h.level_index(dimension) {
@@ -967,6 +1002,14 @@ impl commands.Host for World {
         if forced { h.levels[li].forced.push(key) } else { h.levels[li].forced.retain { k => k != key } }
         h.commands.forced_dirty = true
         true
+    }
+    // Coagulate loads a chunk's saved entities in the same step as the chunk, so a full chunk
+    // has its entities; vanilla's asynchronous entity load has no pending state here.
+    fn are_entities_loaded(h: World, dimension: str, cx: i32, cz: i32) -> bool {
+        match h.level_index(dimension) {
+            .Some(li) => h.chunk_loaded(li, cx, cz),
+            .None => false,
+        }
     }
     fn is_entity_ticking(h: World, dimension: str, cx: i32, cz: i32) -> bool {
         match h.level_index(dimension) {

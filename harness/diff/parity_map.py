@@ -154,10 +154,14 @@ def main() -> None:
     parser.add_argument("manifest")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--batch", type=int, default=0)
-    variants = ("debug", "placement", parity_advancements.VARIANT, *parity_updates.VARIANTS, *parity_block_entities.VARIANTS,
+    advancement_variants = (parity_advancements.VARIANT, parity_advancements.IMPOSSIBLE)
+    variants = ("debug", "placement", *advancement_variants, *parity_updates.VARIANTS, *parity_block_entities.VARIANTS,
                 "summon", *parity_client_entities.VARIANTS, *parity_items.VARIANTS, *parity_gametests.VARIANTS)
     parser.add_argument("--variant", choices=variants, default="placement")
-    parser.add_argument("--inventory-item", help="select criteria for one item or tag, e.g. minecraft:diamond or #minecraft:planks")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--inventory-item", help="select criteria for one item or tag, e.g. minecraft:diamond or #minecraft:planks")
+    selection.add_argument("--recipe-unlocks", action="store_true", help="test recipe grants except the crafting table unlocked at join")
+    selection.add_argument("--join-unlock", action="store_true", help="check the crafting table unlock at join")
     parser.add_argument("--size", type=int, choices=range(1, 257), metavar="1..256")
     args = parser.parse_args()
     out = args.out.resolve()
@@ -169,7 +173,7 @@ def main() -> None:
             registry = "item"
         if args.variant in parity_gametests.VARIANTS:
             registry = "test_instance"
-        if args.variant == parity_advancements.VARIANT:
+        if args.variant in advancement_variants:
             registry = "trigger_type"
         isolated = registry in ("item", "test_instance") or args.variant == "random_tick"
         if isolated and args.size not in (None, 1):
@@ -181,6 +185,16 @@ def main() -> None:
             if args.variant != parity_advancements.VARIANT:
                 parser.error("--inventory-item requires --variant criterion")
             selected = parity_advancements.select_item(selected, args.inventory_item)
+        if args.recipe_unlocks:
+            from harness.diff import parity_recipe_unlocks as unlocks
+            if args.variant != parity_advancements.VARIANT:
+                parser.error("--recipe-unlocks requires --variant criterion")
+            selected = [p for p in selected if p["entry"] == unlocks.TRIGGER
+                        and p["details"]["criterion"]["conditions"]["recipes"] != unlocks.FIRST]
+        if args.join_unlock:
+            if args.variant != parity_advancements.VARIANT:
+                parser.error("--join-unlock requires --variant criterion")
+            selected = [p for p in selected if parity_advancements.join_criterion(p)]
         groups = batches(selected, size)
         if not 0 <= args.batch < len(groups):
             parser.error(f"no {args.variant} batch at this index")

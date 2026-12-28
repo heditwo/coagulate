@@ -5,11 +5,13 @@ Runs on the host; uses docker compose in harness/. Standard library only.
 """
 
 import argparse
+from collections import defaultdict
 import datetime
 import fcntl
 import glob
 import json
 import os
+from pathlib import Path
 import secrets
 import shutil
 import subprocess
@@ -20,6 +22,7 @@ import time
 
 from harness.config import render
 from harness.diff import plan
+from harness.suite.records import read_json, same_input
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The proxy writes a trace's end line when both sides have closed; on a loaded machine that can take long.
@@ -101,6 +104,11 @@ def fresh_server(server: str, env) -> None:
 
 def output_folder_problem(out: str) -> str | None:
     """A run writes into a new or empty folder only, so that no result of an earlier run can stay."""
+    # x570-run can replace open trace files with old copies during a cache sync.
+    cache = (Path.home() / ".cache/coagulate").resolve()
+    target = Path(out).resolve()
+    if target.is_relative_to(cache) and not target.is_relative_to(cache / "scratch"):
+        return f"cache sync can overwrite live traces in {out}; use a new folder under {cache / 'scratch'}"
     if os.path.exists(out) and (not os.path.isdir(out) or os.listdir(out)):
         return f"the output folder {out} is not empty; use a new folder"
     return None
@@ -155,40 +163,70 @@ def copy_world(server: str, target: str, env) -> str | None:
     return None
 
 
+def trace_port(path, server, start, finish):
+    with open(path, "rb") as stream:
+        header = read_json(stream.readline())
+    expected = {"type": "header", "server": server, "protocol": 779, "version": "26.4.1", "format": 1}
+    if (not isinstance(header, dict) or not same_input({k: header.get(k) for k in expected}, expected)
+            or not isinstance(header.get("peer"), str) or not isinstance(header.get("started"), str)):
+        return None
+    begun = datetime.datetime.fromisoformat(header["started"])
+    if begun.tzinfo is None or not start <= begun.timestamp() <= finish:
+        return None
+    return header["peer"].rpartition(":")[2]
+
+
 def collect_traces(out: str, server: str, result: dict, label: str, started: float) -> None:
-    """Moves the proxy traces of this run to <server>/traces/<player>.jsonl, matched by client port and by
-    a start time after this lane began (two lanes can use the same proxy and the same port). Traces that
-    stay are moved to proxy-traces/unmatched, so that a later lane never takes them."""
+    """Match one complete trace per bot in the runner's time window. Quarantine all other files."""
+    from harness.suite.trace import complete_trace
+
     folder = os.path.join(out, "proxy-traces", server)
-    ports = {str(bot["local_port"]): name for name, bot in result.get("bots", {}).items() if bot.get("local_port")}
-    target = os.path.join(out, result["scenario"], label, "traces")
-    os.makedirs(target, exist_ok=True)
-    # The proxy writes the end line when both sides have closed; on a loaded machine that can take a while.
-    deadline = time.time() + TRACE_WAIT
-    while ports and time.time() < deadline:
+    ports = defaultdict(list)
+    for name, bot in result.get("bots", {}).items():
+        if bot.get("local_port"):
+            ports[str(bot["local_port"])].append(name)
+    target = Path(out) / result["scenario"] / label / "traces"
+    target.mkdir(parents=True, exist_ok=True)
+    start = max(started, result["started"]) if ports else started
+    finish = result["finished"] if ports else started
+    deadline = time.monotonic() + TRACE_WAIT
+    while ports:
+        matches = defaultdict(list)
         for path in glob.glob(os.path.join(folder, "*.jsonl")):
             try:
-                with open(path) as handle:
-                    lines = handle.readlines()
-            except FileNotFoundError:
-                # The proxy removes the file of a connection without frames (a status probe) after its
-                # end line, so a file that the glob saw can be gone now.
+                port = trace_port(path, server, start, finish)
+            except (FileNotFoundError, ValueError, OverflowError):
                 continue
-            if not lines:
+            if port in ports:
+                matches[port].append(Path(path))
+        for port, names in list(ports.items()):
+            paths = matches[port]
+            if len(names) > 1 or len(paths) > 1:
+                print(f"  ambiguous trace for {names} on {server} port {port}", file=sys.stderr)
+                del ports[port]
                 continue
-            header = json.loads(lines[0])
-            port = header.get("peer", "").rsplit(":", 1)[-1]
-            begun = datetime.datetime.fromisoformat(header.get("started", "1970-01-01T00:00:00+00:00")).timestamp()
-            if port in ports and begun >= started and lines[-1].startswith('{"type":"end"'):
-                try:
-                    shutil.move(path, os.path.join(target, f"{ports[port]}.jsonl"))
-                except FileNotFoundError:
+            if not paths:
+                continue
+            path, = paths
+            try:
+                # A proxy can still be writing the end record after the client disconnects.
+                with path.open("rb") as stream:
+                    stream.seek(max(0, path.stat().st_size - 4096))
+                    tail = stream.readlines()
+                if not tail or read_json(tail[-1]).get("type") != "end":
                     continue
-                ports.pop(port)
-        if ports:
-            time.sleep(0.2)
-    for name in ports.values():
-        print(f"  warning: no trace for {name} on {server}", file=sys.stderr)
+                if complete_trace(path):
+                    shutil.move(path, target / f"{names[0]}.jsonl")
+                else:
+                    print(f"  invalid trace for {names[0]} on {server}", file=sys.stderr)
+                del ports[port]
+            except (FileNotFoundError, ValueError, AttributeError):
+                continue
+        if not ports or time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+    for names in ports.values():
+        print(f"  warning: no trace for {names[0]} on {server}", file=sys.stderr)
     unmatched = os.path.join(out, "proxy-traces", "unmatched")
     for path in glob.glob(os.path.join(folder, "*.jsonl")):
         os.makedirs(unmatched, exist_ok=True)
