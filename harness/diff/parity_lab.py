@@ -8,7 +8,7 @@ import re
 import subprocess
 from types import SimpleNamespace
 
-from harness.diff import anvil, orchestrate, parity_updates, plan, worlddiff
+from harness.diff import anvil, orchestrate, parity_client_entities, parity_updates, plan, worlddiff
 from harness.diff import parity_block_entities as block_entities
 
 PROJECT = "coagulate-parity"
@@ -99,13 +99,22 @@ def verify_save(folder, probes, server, diffs, reads=None):
     saved = {}
     for probe in probes:
         key = probe["id"]
-        state = saved_state(chunks, probe["pos"])
-        saved[key] = state
         tick = probe["details"]["ticks"][-1]
         expected = probe["details"]["state"] if reads is None else reads.get((key, "live", tick))
-        if state is None or state != expected:
-            diffs.append({"kind": "world", "key": "saved block", "probe_id": key, "server": server,
-                          "pos": probe["pos"], "tick": tick, "expected": expected, "actual": state})
+        targets = [(None, probe["pos"], expected)]
+        if probe["registry"] == "item":
+            x, y, z = probe["pos"]
+            targets = [("target", probe["pos"], expected["target"]), ("above", [x, y + 1, z], expected["above"])]
+            saved[key] = {}
+        for field, pos, wanted in targets:
+            state = saved_state(chunks, pos)
+            if field is None:
+                saved[key] = state
+            else:
+                saved[key][field] = state
+            if state is None or state != wanted:
+                diffs.append({"kind": "world", "key": "saved block", "probe_id": key, "server": server,
+                              "pos": pos, "tick": tick, "expected": wanted, "actual": state})
     (folder / "saved-blocks.json").write_text(json.dumps(saved, indent=1))
 
 
@@ -122,7 +131,15 @@ def candidate_image_id(env):
 
 def prepare(probes):
     from harness.joinkit.decoders import blocks_report
-    from harness.diff import parity_summon
+    from harness.diff import parity_items, parity_summon
+
+    if probes and probes[0]["variant"] in parity_client_entities.VARIANTS:
+        scenario, owners = parity_client_entities.scenario(probes)
+        return scenario, owners, parity_client_entities.observations
+
+    if probes and probes[0]["registry"] == "item":
+        scenario, owners = parity_items.scenario(probes)
+        return scenario, owners, parity_items.observations
 
     if probes and probes[0]["variant"] in block_entities.VARIANTS:
         scenario, owners = block_entities.scenario(probes)
@@ -192,19 +209,27 @@ def run(probes, out):
             diffs = report["scenarios"][0]["unknown"]
             if code and not diffs:
                 raise ValueError("comparison failed without differences")
-            readings = {}
-            if name == "summon" or name in parity_updates.VARIANTS:
-                ticks = {p["id"]: iter(p["details"]["ticks"]) for p in probes}
-                for index, step in enumerate(plan.steps(scenario)):
-                    if step.get("rcon", "").startswith("data get entity ") or "client_block" in step:
-                        readings[index] = next(ticks[owners[index]])
-            for d in diffs:
-                match = re.match(r"step (\d+) ", d["key"])
-                if match and int(match[1]) in owners:
-                    owner = owners[int(match[1])]
-                    d["probe_id"] = owner["id"] if name in block_entities.VARIANTS else owner
-                    if int(match[1]) in readings:
-                        d.update(phase="live", tick=readings[int(match[1])])
+            if name in block_entities.VARIANTS:
+                block_entities.assign_reads(diffs, owners, "live")
+            elif probes[0]["registry"] == "item" or name in parity_client_entities.VARIANTS:
+                for d in diffs:
+                    match = re.match(r"step (\d+) ", d["key"])
+                    if match and int(match[1]) in owners:
+                        probe, tick, field = owners[int(match[1])]
+                        d.update(probe_id=probe["id"], phase="live", tick=tick, observation=field)
+            else:
+                readings = {}
+                if name == "summon" or name in parity_updates.VARIANTS:
+                    ticks = {p["id"]: iter(p["details"]["ticks"]) for p in probes}
+                    for index, step in enumerate(plan.steps(scenario)):
+                        if step.get("rcon", "").startswith("data get entity ") or "client_block" in step:
+                            readings[index] = next(ticks[owners[index]])
+                for d in diffs:
+                    match = re.match(r"step (\d+) ", d["key"])
+                    if match and int(match[1]) in owners:
+                        d["probe_id"] = owners[int(match[1])]
+                        if int(match[1]) in readings:
+                            d.update(phase="live", tick=readings[int(match[1])])
             for server in orchestrate.SERVERS:
                 try:
                     folder = out / name / server
@@ -212,7 +237,14 @@ def run(probes, out):
                     if result["server"] != server or result["scenario"] != name:
                         raise ValueError(f"wrong lane for {server}")
                     lanes[server] = observe(scenario, owners, result)
-                    if name in ("placement", "debug"):
+                    if name in parity_client_entities.VARIANTS:
+                        parity_client_entities.verify_lane(folder, result, probes[0], lanes[server])
+                    elif probes[0]["registry"] == "item":
+                        from harness.diff import parity_items
+                        initial = lanes[server][probes[0]["id"], "live", 0]
+                        parity_items.verify_packets(folder, result, initial)
+                        verify_save(folder, probes, server, diffs, lanes[server])
+                    elif name in ("placement", "debug"):
                         verify_save(folder, probes, server, diffs)
                     elif name in parity_updates.VARIANTS:
                         verify_save(folder, probes, server, diffs, lanes[server])

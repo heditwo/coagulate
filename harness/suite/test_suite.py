@@ -32,6 +32,28 @@ class Scenarios(unittest.TestCase):
         silent = json.dumps(pigs["saddle-pig"])
         self.assertIn("NoAI:1b,Silent:1b", silent)
         self.assertEqual(json.dumps(pigs["saddle-pig-audible"]), silent.replace("Silent:1b", "Silent:0b"))
+        delayed = pigs["saddle-pig-delayed"]
+        self.assertEqual(delayed["at"], {"2": pigs["saddle-pig-audible"]["at"]["1"]})
+        self.assertEqual(delayed | {"at": pigs["saddle-pig-audible"]["at"]}, pigs["saddle-pig-audible"])
+
+    def test_rider_spawn_keeps_bob_at_spawn_and_preserves_the_effect_sequence(self):
+        pigs = {name: case for area, name, case in scenario.authored("nightly")
+                if area == "entities" and name.startswith("pig-rider-")}
+        original, spawn = pigs["pig-rider-effects"], pigs["pig-rider-spawn"]
+        self.assertEqual(spawn | {"setup": original["setup"]}, original)
+        self.assertIn("tp Bob ", json.dumps(original["setup"]))
+        self.assertNotIn("tp Bob ", json.dumps(spawn["setup"]))
+        self.assertIn("summon minecraft:pig 5.5 -59 5.5 ", json.dumps(spawn["setup"]))
+        self.assertEqual(spawn["setup"][-1], "ride Alice mount @e[tag=mount,limit=1]")
+        permanent = pigs["pig-rider-infinite"]
+        self.assertEqual(permanent | {"at": spawn["at"]}, spawn)
+        self.assertEqual(json.dumps(permanent["at"]), json.dumps(spawn["at"]).replace(" speed 5 ", " speed infinite "))
+
+    def test_vehicle_query_cannot_run_another_command(self):
+        query = "execute as Alice on vehicle if entity @s[tag=mount]"
+        self.assertTrue(scenario.observation_query(query))
+        for invalid in (query + " run kill @s", query.replace("Alice", "@a"), query.replace("mount", "mount,limit=1")):
+            self.assertFalse(scenario.observation_query(invalid))
 
     def test_authored(self):
         cases = list(scenario.authored("exhaustive"))

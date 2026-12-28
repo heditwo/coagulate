@@ -1,0 +1,648 @@
+// The bee goals (vanilla Bee inner goals) and their dispatch by WrappedGoal.name.
+namespace entity
+
+pub fn bee_goal_flags(g: WrappedGoal) -> u8 {
+    let n = g.name
+    if n == "flying.bee_attack" { return GOAL_MOVE | GOAL_LOOK }
+    if n == "flying.bee_pollinate" || n == "flying.bee_go_to_hive" || n == "flying.bee_go_to_known_flower" || n == "flying.bee_wander" { return GOAL_MOVE }
+    if n == "flying.bee_hurt_by" || n == "flying.bee_become_angry" { return GOAL_TARGET }
+    0
+}
+
+pub fn bee_goal_every_tick(g: WrappedGoal) -> bool { g.name == "flying.bee_attack" || g.name == "flying.bee_pollinate" }
+
+// ---- Attack ----
+
+priv fn EntityWorld.bee_attack_can_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) -> bool {
+    g.kind = .MeleeAttack
+    let ok = w.extra_goal_can_use(mut lvl, mut e, mut g)
+    g.kind = .Custom
+    if !ok { return false }
+    w.is_angry(e) && !bee_has_stung(e)
+}
+
+priv fn EntityWorld.bee_attack_can_continue(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) -> bool {
+    g.kind = .MeleeAttack
+    let ok = w.extra_goal_can_continue(mut lvl, mut e, mut g)
+    g.kind = .Custom
+    if !ok { return false }
+    let .Some(t) = w.mob_target(e) else { return false }
+    if !within_home(e, (floor(t.pos.x), floor(t.pos.y), floor(t.pos.z))) { return false }
+    w.is_angry(e) && !bee_has_stung(e)
+}
+
+priv fn EntityWorld.bee_attack_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) {
+    g.kind = .MeleeAttack
+    w.extra_goal_start(mut lvl, mut e, mut g)
+    g.kind = .Custom
+}
+
+priv fn EntityWorld.bee_attack_stop(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) {
+    g.kind = .MeleeAttack
+    w.extra_goal_stop(mut lvl, mut e, mut g)
+    g.kind = .Custom
+}
+
+priv fn EntityWorld.bee_attack_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) {
+    let .Some(t) = w.mob_target(e) else { return }
+    look_at_with(mut e, t.pos.x, t.eye_y, t.pos.z, 30.0, 30.0)
+    g.time = std.num.max(g.time - 1, 0i32)
+    let sees = g.must_see || w.has_line_of_sight(mut lvl, mut e, t)
+    if sees && g.time <= 0 && (g.pathed == ZERO || t.pos.distance_to_sqr(g.pathed) >= 1.0 || e.random.next_float() < 0.05f32) {
+        g.pathed = t.pos
+        g.time = 4 + e.random.next_int_bound(7)
+        let d = e.pos.distance_to_sqr(t.pos)
+        if d > 1024.0 { g.time += 10 } else if d > 256.0 { g.time += 5 }
+        let p = w.nav_create_path(mut lvl, mut e, (floor(t.pos.x), floor(t.pos.y), floor(t.pos.z)), 0)
+        if !(p.is_some() && w.nav_move_to_path(mut lvl, mut e, p, g.speed)) { g.time += 15 }
+    }
+    g.time2 = std.num.max(g.time2 - 1, 0i32)
+    if g.time2 <= 0 && is_within_melee_range(e, t) && w.has_line_of_sight(mut lvl, mut e, t) {
+        g.time2 = g.interval
+        w.swing_for_attack(mut e, false)
+        let _ = w.bee_do_hurt_target(mut lvl, mut e, t)
+    }
+}
+
+// ---- Enter hive ----
+
+priv fn EntityWorld.bee_enter_hive_can_bee_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) -> bool {
+    let .Some(h) = e.mob.flyer.bee_hive else { return false }
+    if !w.bee_wants_to_enter_hive(mut lvl, e) { return false }
+    if !block_closer_to_center(h, e.pos, BEE_HIVE_CLOSE_ENOUGH_DISTANCE.to_f64()) { return false }
+    if w.bee_hive_block(mut lvl, e).is_some() {
+        if w.bee_hive_has_space(mut lvl, h) { return true }
+        e.mob.flyer.bee_hive = .None
+    }
+    false
+}
+
+priv fn EntityWorld.bee_enter_hive_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let .Some(h) = e.mob.flyer.bee_hive else { return }
+    if w.bee_hive_block(mut lvl, e).is_some() {
+        let _ = w.bee_enter_hive(mut lvl, mut e, h)
+    }
+}
+
+// ---- Validate hive and flower ----
+
+priv fn EntityWorld.bee_validate_hive_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if e.mob.flyer.bee_hive is .Some(h) {
+        if w.bee_loaded(lvl, h) && !w.bee_is_hive_valid(mut lvl, e) {
+            bee_drop_hive(mut e)
+        }
+    }
+    e.mob.flyer.bee_validate_hive_last_tick = w.game_time
+}
+
+priv fn EntityWorld.bee_validate_flower_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if e.mob.flyer.bee_flower is .Some(f) {
+        if w.bee_loaded(lvl, f) && !w.bee_attracts_bees(block(mut lvl, f.x, f.y, f.z)) {
+            bee_drop_flower(mut e)
+        }
+    }
+    e.mob.flyer.bee_validate_flower_last_tick = w.game_time
+}
+
+// ---- Locate hive ----
+
+priv fn EntityWorld.bee_locate_hive_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    e.mob.flyer.hive_cooldown = BEE_COOLDOWN_BEFORE_LOCATING_NEW_HIVE
+    let hives = w.bee_nearby_hives_with_space(mut lvl, e)
+    if hives.is_empty() { return }
+    for p in hives {
+        if !e.mob.flyer.bee_hive_blacklist.contains(p) {
+            e.mob.flyer.bee_hive = .Some(p)
+            return
+        }
+    }
+    e.mob.flyer.bee_hive_blacklist.clear()
+    e.mob.flyer.bee_hive = .Some(hives[0])
+}
+
+priv fn EntityWorld.bee_nearby_hives_with_space(mut w: EntityWorld, mut lvl: world.Level, e: Entity) -> Vec<core.BlockPos> {
+    let here = block_pos_of(e)
+    let kinds: Vec<u32> = [world.poi_type("beehive"), world.poi_type("bee_nest")]
+    let out: Vec<core.BlockPos> = []
+    for r in lvl.poi.in_range(kinds, here, BEE_HIVE_SEARCH_RADIUS, .Any) {
+        if !w.bee_hive_has_space(mut lvl, r.pos) { continue }
+        let d = bee_block_dist_sqr(r.pos, here)
+        let at = out.len()
+        for i in 0..out.len() {
+            if d < bee_block_dist_sqr(out[i], here) {
+                at = i
+                break
+            }
+        }
+        let _ = out.insert(at, r.pos) catch { std.NotFound { .. } => continue }
+    }
+    out
+}
+
+priv fn bee_block_dist_sqr(a: core.BlockPos, b: core.BlockPos) -> f64 {
+    let dx = (a.x - b.x).to_f64()
+    let dy = (a.y - b.y).to_f64()
+    let dz = (a.z - b.z).to_f64()
+    dx * dx + dy * dy + dz * dz
+}
+
+// ---- Go to hive ----
+
+priv fn EntityWorld.bee_go_to_hive_can_bee_use(mut w: EntityWorld, mut lvl: world.Level, e: Entity) -> bool {
+    let .Some(h) = e.mob.flyer.bee_hive else { return false }
+    if bee_is_too_far_away(e, h) { return false }
+    if e.mob.home.is_some() { return false }
+    if !w.bee_wants_to_enter_hive(mut lvl, e) { return false }
+    if w.bee_has_reached_target(e, h) { return false }
+    let state = block(mut lvl, h.x, h.y, h.z)
+    w.tags.has(vanilla.Registry.BLOCK, "beehives", block_of(state))
+}
+
+priv fn EntityWorld.bee_has_reached_target(w: EntityWorld, e: Entity, target: core.BlockPos) -> bool {
+    if bee_closer_than(e, target, 2) { return true }
+    match e.mob.nav.path {
+        .Some(p) => p.target == (target.x, target.y, target.z) && p.reached && p.is_done(),
+        .None => false,
+    }
+}
+
+priv fn EntityWorld.bee_go_to_hive_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) {
+    let _ = w
+    let _ = lvl
+    let _ = g
+    e.mob.flyer.bee_hive_travelling_ticks = 0
+    e.mob.flyer.bee_hive_ticks_stuck = 0
+}
+
+priv fn EntityWorld.bee_go_to_hive_stop(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) {
+    let _ = w
+    let _ = lvl
+    let _ = g
+    e.mob.flyer.bee_hive_travelling_ticks = 0
+    e.mob.flyer.bee_hive_ticks_stuck = 0
+    nav_stop(mut e)
+    e.mob.nav.max_visited_nodes_multiplier = 1.0f32
+}
+
+priv fn EntityWorld.bee_go_to_hive_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let .Some(h) = e.mob.flyer.bee_hive else { return }
+    e.mob.flyer.bee_hive_travelling_ticks += 1
+    if e.mob.flyer.bee_hive_travelling_ticks > reduced_tick_delay(2400) {
+        w.bee_drop_and_blacklist_hive(mut e)
+        return
+    }
+    if nav_is_done(e) {
+        if !bee_closer_than(e, h, BEE_PATHFIND_TO_HIVE_WHEN_CLOSER_THAN) {
+            if bee_is_too_far_away(e, h) {
+                bee_drop_hive(mut e)
+            } else {
+                w.bee_pathfind_randomly_towards(mut lvl, mut e, h)
+            }
+        } else {
+            if !w.bee_pathfind_directly_towards(mut lvl, mut e, h) {
+                w.bee_drop_and_blacklist_hive(mut e)
+            } else {
+                let current = e.mob.nav.path
+                let same = match current {
+                    .Some(c) => match e.mob.flyer.bee_hive_last_path {
+                        .Some(last) => c.same_nodes(last),
+                        .None => false,
+                    },
+                    .None => false,
+                }
+                if same {
+                    e.mob.flyer.bee_hive_ticks_stuck += 1
+                    if e.mob.flyer.bee_hive_ticks_stuck > 60 {
+                        bee_drop_hive(mut e)
+                        e.mob.flyer.bee_hive_ticks_stuck = 0
+                    }
+                } else {
+                    match current {
+                        .Some(c) => e.mob.flyer.bee_hive_last_path = .Some(c.clone()),
+                        .None => e.mob.flyer.bee_hive_last_path = .None,
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn EntityWorld.bee_pathfind_directly_towards(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, target: core.BlockPos) -> bool {
+    let close_enough: i32 = if bee_closer_than(e, target, 3) { 1 } else { 2 }
+    e.mob.nav.max_visited_nodes_multiplier = 10.0f32
+    let p = w.nav_create_path(mut lvl, mut e, (target.x, target.y, target.z), close_enough)
+    let _ = w.nav_move_to_path(mut lvl, mut e, p, 1.0)
+    match e.mob.nav.path {
+        .Some(cur) => cur.reached,
+        .None => false,
+    }
+}
+
+priv fn EntityWorld.bee_drop_and_blacklist_hive(mut w: EntityWorld, mut e: Entity) {
+    let _ = w
+    if e.mob.flyer.bee_hive is .Some(h) {
+        e.mob.flyer.bee_hive_blacklist.push(h)
+        if e.mob.flyer.bee_hive_blacklist.len() > 3 {
+            let _ = e.mob.flyer.bee_hive_blacklist.remove(0) catch { std.NotFound { .. } => return }
+        }
+    }
+    bee_drop_hive(mut e)
+}
+
+// ---- Go to known flower ----
+
+priv fn EntityWorld.bee_go_to_flower_can_bee_use(w: EntityWorld, e: Entity) -> bool {
+    let .Some(f) = e.mob.flyer.bee_flower else { return false }
+    if e.mob.home.is_some() { return false }
+    if !(e.mob.flyer.ticks_without_nectar > BEE_TICKS_BEFORE_GOING_TO_KNOWN_FLOWER) { return false }
+    if bee_closer_than(e, f, 2) { return false }
+    let _ = w
+    true
+}
+
+priv fn EntityWorld.bee_go_to_flower_start(w: EntityWorld, mut e: Entity) {
+    let _ = w
+    e.mob.flyer.bee_flower_travelling_ticks = 0
+}
+
+priv fn EntityWorld.bee_go_to_flower_stop(w: EntityWorld, mut e: Entity) {
+    let _ = w
+    e.mob.flyer.bee_flower_travelling_ticks = 0
+    nav_stop(mut e)
+    e.mob.nav.max_visited_nodes_multiplier = 1.0f32
+}
+
+priv fn EntityWorld.bee_go_to_flower_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let .Some(f) = e.mob.flyer.bee_flower else { return }
+    e.mob.flyer.bee_flower_travelling_ticks += 1
+    if e.mob.flyer.bee_flower_travelling_ticks > reduced_tick_delay(2400) {
+        bee_drop_flower(mut e)
+        return
+    }
+    if nav_is_done(e) {
+        if bee_is_too_far_away(e, f) {
+            bee_drop_flower(mut e)
+        } else {
+            w.bee_pathfind_randomly_towards(mut lvl, mut e, f)
+        }
+    }
+}
+
+// ---- Pollinate ----
+
+priv fn bee_get_offset(mut e: Entity) -> f64 { ((e.random.next_float() * 2.0f32 - 1.0f32) * 0.33333334f32).to_f64() }
+
+priv fn EntityWorld.bee_pollinate_set_wanted(mut w: EntityWorld, mut e: Entity) {
+    let _ = w
+    let .Some(hover) = e.mob.flyer.bee_hover_pos else { return }
+    move_control_set_wanted(mut e, hover.x, hover.y, hover.z, 0.35f32.to_f64())
+}
+
+priv fn EntityWorld.bee_pollinate_can_bee_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) -> bool {
+    if e.mob.flyer.flower_cooldown > 0 { return false }
+    if bee_has_nectar(e) { return false }
+    if w.env.raining { return false }
+    if w.bee_find_nearby_flower(mut lvl, mut e) is .Some(p) {
+        e.mob.flyer.bee_flower = .Some(p)
+        let _ = w.nav_move_to(mut lvl, mut e, p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5, 1.2f32.to_f64())
+        return true
+    }
+    e.mob.flyer.flower_cooldown = e.random.next_int_bound(41) + 20
+    false
+}
+
+priv fn EntityWorld.bee_pollinate_can_continue(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) -> bool {
+    let _ = lvl
+    if !e.mob.flyer.bee_pollinating { return false }
+    if !bee_has_saved_flower_pos(e) { return false }
+    if w.env.raining { return false }
+    if e.mob.flyer.bee_successful_pollinating_ticks > 400 {
+        e.random.next_float() < 0.2f32
+    } else {
+        true
+    }
+}
+
+priv fn EntityWorld.bee_pollinate_start(mut w: EntityWorld, mut e: Entity) {
+    let _ = w
+    e.mob.flyer.bee_successful_pollinating_ticks = 0
+    e.mob.flyer.bee_pollinating_ticks = 0
+    e.mob.flyer.bee_last_sound_tick = 0
+    e.mob.flyer.bee_pollinating = true
+    bee_reset_ticks_without_nectar(mut e)
+}
+
+priv fn EntityWorld.bee_pollinate_stop(mut w: EntityWorld, mut e: Entity) {
+    let _ = w
+    if e.mob.flyer.bee_successful_pollinating_ticks > 400 {
+        bee_set_has_nectar(mut e, true)
+    }
+    e.mob.flyer.bee_pollinating = false
+    e.mob.flyer.bee_saved_nav_path = .None
+    nav_stop(mut e)
+    e.mob.flyer.flower_cooldown = BEE_COOLDOWN_BEFORE_LOCATING_NEW_FLOWER
+}
+
+priv fn EntityWorld.bee_pollinate_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let _ = lvl
+    if !bee_has_saved_flower_pos(e) { return }
+    e.mob.flyer.bee_pollinating_ticks += 1
+    if e.mob.flyer.bee_pollinating_ticks > 600 {
+        bee_drop_flower(mut e)
+        e.mob.flyer.bee_pollinating = false
+        e.mob.flyer.flower_cooldown = BEE_COOLDOWN_BEFORE_LOCATING_NEW_FLOWER
+        bee_restore_saved_nav(mut e)
+        return
+    }
+    let .Some(f) = e.mob.flyer.bee_flower else { return }
+    let flower_pos = v3(f.x.to_f64() + 0.5, f.y.to_f64() + 0.6f32.to_f64(), f.z.to_f64() + 0.5)
+    if flower_pos.distance_to(e.pos) > 1.0 {
+        e.mob.flyer.bee_hover_pos = .Some(flower_pos)
+        w.bee_pollinate_set_wanted(mut e)
+    } else {
+        if e.mob.flyer.bee_hover_pos.is_none() { e.mob.flyer.bee_hover_pos = .Some(flower_pos) }
+        let .Some(hover) = e.mob.flyer.bee_hover_pos else { return }
+        let arrived = e.pos.distance_to(hover) <= 0.1
+        let should_set = true
+        if !arrived && e.mob.flyer.bee_pollinating_ticks > 600 {
+            bee_drop_flower(mut e)
+        } else {
+            if arrived {
+                if e.random.next_int_bound(25) == 0 {
+                    let ox = bee_get_offset(mut e)
+                    let oz = bee_get_offset(mut e)
+                    e.mob.flyer.bee_hover_pos = .Some(v3(flower_pos.x + ox, flower_pos.y, flower_pos.z + oz))
+                    nav_stop(mut e)
+                } else {
+                    should_set = false
+                }
+                look_at(mut e, flower_pos.x, flower_pos.y, flower_pos.z)
+            }
+            if should_set { w.bee_pollinate_set_wanted(mut e) }
+            e.mob.flyer.bee_successful_pollinating_ticks += 1
+            if e.random.next_float() < 0.05f32 && e.mob.flyer.bee_successful_pollinating_ticks > e.mob.flyer.bee_last_sound_tick + 60 {
+                e.mob.flyer.bee_last_sound_tick = e.mob.flyer.bee_successful_pollinating_ticks
+                w.entity_sound_at(e, "minecraft:entity.bee.pollinate", 1.0, 1.0)
+            }
+        }
+    }
+}
+
+// ---- Grow crop ----
+
+priv fn EntityWorld.bee_grow_crop_can_bee_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) -> bool {
+    if bee_get_crops_grown(e) >= BEE_MAX_CROPS_GROWABLE { return false }
+    if e.random.next_float() < 0.3f32 { return false }
+    bee_has_nectar(e) && w.bee_is_hive_valid(mut lvl, e)
+}
+
+// ---- Wander ----
+
+priv fn EntityWorld.bee_wander_can_use(w: EntityWorld, mut e: Entity) -> bool {
+    let _ = w
+    nav_is_done(e) && e.random.next_int_bound(10) == 0
+}
+
+priv fn EntityWorld.bee_wander_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if w.bee_wander_find_pos(mut lvl, mut e) is .Some(p) {
+        let path = w.nav_create_path(mut lvl, mut e, (floor(p.x), floor(p.y), floor(p.z)), 1)
+        let _ = w.nav_move_to_path(mut lvl, mut e, path, 1.0)
+    }
+}
+
+// ---- Target goals ----
+
+priv fn EntityWorld.bee_hurt_by_can_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) -> bool {
+    g.kind = .HurtByTarget
+    let ok = w.extra_goal_can_use(mut lvl, mut e, mut g)
+    g.kind = .Custom
+    ok
+}
+
+priv fn EntityWorld.bee_hurt_by_can_continue(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) -> bool {
+    if !w.is_angry(e) { return false }
+    g.kind = .HurtByTarget
+    let ok = w.extra_goal_can_continue(mut lvl, mut e, mut g)
+    g.kind = .Custom
+    ok
+}
+
+priv fn EntityWorld.bee_hurt_by_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) {
+    let .Some(attacker) = e.living.last_hurt_by_mob else { return }
+    w.set_target(mut e, .Some(attacker))
+    g.other = e.mob.target
+    g.timestamp = e.living.last_hurt_by_mob_timestamp
+    g.unseen_memory = 300
+    if g.alert_others {
+        let within = e.attribute(gameplay.ATTR_FOLLOW_RANGE)
+        let p = e.pos
+        let area = aabb(p.x, p.y, p.z, p.x + 1.0, p.y + 1.0, p.z + 1.0).inflate(within, 10.0, within)
+        if w.target_info(attacker) is .Some(hurt) {
+            for id in w.entities_in(area, e.id) {
+                let .Some(o) = w.take(id) else { continue }
+                let other = o
+                if other.type_id == e.type_id && other.mob.active && other.mob.target.is_none() {
+                    // `BeeHurtByOtherGoal.alertOther`: the original bee must see the attacker.
+                    if w.has_line_of_sight(mut lvl, mut e, hurt) {
+                        w.set_target(mut other, .Some(attacker))
+                    }
+                }
+                w.put(other)
+            }
+        }
+    }
+    g.reach_cache = 0
+    g.reach_cache_time = 0
+    g.unseen_ticks = 0
+}
+
+priv fn EntityWorld.bee_hurt_by_stop(mut w: EntityWorld, mut e: Entity, mut g: WrappedGoal) {
+    let _ = w
+    e.mob.target = .None
+    g.other = .None
+}
+
+priv fn EntityWorld.bee_become_angry_can_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) -> bool {
+    if !(w.is_angry(e) && !bee_has_stung(e)) { return false }
+    if g.interval > 0 && e.random.next_int_bound(g.interval) != 0 { return false }
+    let range = e.attribute(gameplay.ATTR_FOLLOW_RANGE)
+    let c = Targeting { combat: true, range }
+    let at = v3(e.pos.x, e.eye_y(), e.pos.z)
+    let best: Option<TargetInfo> = .None
+    let best_d: f64 = -1.0
+    for i in 0..w.players.len() {
+        let id = w.players[i].id
+        let .Some(t) = w.target_info(id) else { continue }
+        if !w.is_angry_at(e, t) || !w.targeting_test(mut lvl, mut e, c, t) { continue }
+        let d = t.pos.distance_to_sqr(at)
+        if best_d == -1.0 || d < best_d {
+            best_d = d
+            best = .Some(t)
+        }
+    }
+    let .Some(t) = best else { return false }
+    g.other = .Some(t.id)
+    true
+}
+
+priv fn EntityWorld.bee_become_angry_can_continue(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) -> bool {
+    if !(w.is_angry(e) && !bee_has_stung(e)) {
+        g.other = .None
+        return false
+    }
+    if e.mob.target.is_none() {
+        g.other = .None
+        return false
+    }
+    w.target_goal_continue(mut lvl, mut e, mut g)
+}
+
+priv fn EntityWorld.bee_become_angry_start(mut w: EntityWorld, mut e: Entity, mut g: WrappedGoal) {
+    w.set_target(mut e, g.other)
+    g.reach_cache = 0
+    g.reach_cache_time = 0
+    g.unseen_ticks = 0
+}
+
+priv fn EntityWorld.bee_reset_anger_can_use(mut w: EntityWorld, e: Entity, g: WrappedGoal) -> bool {
+    if !w.env.universal_anger { return false }
+    let .Some(id) = e.living.last_hurt_by_mob else { return false }
+    w.player_by_id(id).is_some() && e.living.last_hurt_by_mob_timestamp > g.timestamp
+}
+
+priv fn EntityWorld.bee_reset_anger_start(mut w: EntityWorld, mut e: Entity, mut g: WrappedGoal) {
+    g.timestamp = e.living.last_hurt_by_mob_timestamp
+    w.forget_target_and_refresh_anger(mut e)
+    bee_sync_anger(mut e)
+    let within = e.attribute(gameplay.ATTR_FOLLOW_RANGE)
+    let p = e.pos
+    let area = aabb(p.x, p.y, p.z, p.x + 1.0, p.y + 1.0, p.z + 1.0).inflate(within, 10.0, within)
+    let others = w.entities_in(area, e.id)
+    for id in others {
+        let .Some(o) = w.take(id) else { continue }
+        let other = o
+        if other.type_id == e.type_id && other.mob.active {
+            w.forget_target_and_refresh_anger(mut other)
+            bee_sync_anger(mut other)
+        }
+        w.put(other)
+    }
+}
+
+// ---- Dispatch ----
+
+pub fn EntityWorld.bee_goal_can_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) -> bool {
+    let n = g.name
+    if n == "flying.bee_attack" { return w.bee_attack_can_use(mut lvl, mut e, mut g) }
+    if n == "flying.bee_enter_hive" {
+        let can = w.bee_enter_hive_can_bee_use(mut lvl, mut e)
+        if !can { return false }
+        return !w.is_angry(e)
+    }
+    if n == "flying.bee_validate_hive" {
+        let can = w.game_time > e.mob.flyer.bee_validate_hive_last_tick + e.mob.flyer.bee_validate_hive_cooldown.to_i64()
+        if !can { return false }
+        return !w.is_angry(e)
+    }
+    if n == "flying.bee_validate_flower" {
+        let can = w.game_time > e.mob.flyer.bee_validate_flower_last_tick + e.mob.flyer.bee_validate_flower_cooldown.to_i64()
+        if !can { return false }
+        return !w.is_angry(e)
+    }
+    if n == "flying.bee_pollinate" {
+        let can = w.bee_pollinate_can_bee_use(mut lvl, mut e)
+        if !can { return false }
+        return !w.is_angry(e)
+    }
+    if n == "flying.bee_locate_hive" {
+        let can = e.mob.flyer.hive_cooldown == 0 && !bee_has_hive(e) && w.bee_wants_to_enter_hive(mut lvl, e)
+        if !can { return false }
+        return !w.is_angry(e)
+    }
+    if n == "flying.bee_go_to_hive" {
+        let can = w.bee_go_to_hive_can_bee_use(mut lvl, e)
+        if !can { return false }
+        return !w.is_angry(e)
+    }
+    if n == "flying.bee_go_to_known_flower" {
+        let can = w.bee_go_to_flower_can_bee_use(e)
+        if !can { return false }
+        return !w.is_angry(e)
+    }
+    if n == "flying.bee_grow_crop" {
+        let can = w.bee_grow_crop_can_bee_use(mut lvl, mut e)
+        if !can { return false }
+        return !w.is_angry(e)
+    }
+    if n == "flying.bee_wander" { return w.bee_wander_can_use(mut e) }
+    if n == "flying.bee_hurt_by" { return w.bee_hurt_by_can_use(mut lvl, mut e, mut g) }
+    if n == "flying.bee_become_angry" { return w.bee_become_angry_can_use(mut lvl, mut e, mut g) }
+    if n == "flying.bee_reset_anger" { return w.bee_reset_anger_can_use(e, g) }
+    false
+}
+
+pub fn EntityWorld.bee_goal_can_continue(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) -> bool {
+    let n = g.name
+    if n == "flying.bee_attack" { return w.bee_attack_can_continue(mut lvl, mut e, mut g) }
+    if n == "flying.bee_enter_hive" || n == "flying.bee_validate_hive" || n == "flying.bee_validate_flower" || n == "flying.bee_locate_hive" { return false }
+    if n == "flying.bee_pollinate" {
+        let can = w.bee_pollinate_can_continue(mut lvl, mut e)
+        if !can { return false }
+        return !w.is_angry(e)
+    }
+    if n == "flying.bee_go_to_hive" {
+        let can = w.bee_go_to_hive_can_bee_use(mut lvl, e)
+        if !can { return false }
+        return !w.is_angry(e)
+    }
+    if n == "flying.bee_go_to_known_flower" {
+        let can = w.bee_go_to_flower_can_bee_use(e)
+        if !can { return false }
+        return !w.is_angry(e)
+    }
+    if n == "flying.bee_grow_crop" {
+        let can = w.bee_grow_crop_can_bee_use(mut lvl, mut e)
+        if !can { return false }
+        return !w.is_angry(e)
+    }
+    if n == "flying.bee_wander" { return !nav_is_done(e) }
+    if n == "flying.bee_hurt_by" { return w.bee_hurt_by_can_continue(mut lvl, mut e, mut g) }
+    if n == "flying.bee_become_angry" { return w.bee_become_angry_can_continue(mut lvl, mut e, mut g) }
+    if n == "flying.bee_reset_anger" { return w.bee_reset_anger_can_use(e, g) }
+    false
+}
+
+pub fn EntityWorld.bee_goal_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) {
+    let n = g.name
+    if n == "flying.bee_attack" { w.bee_attack_start(mut lvl, mut e, mut g); return }
+    if n == "flying.bee_enter_hive" { w.bee_enter_hive_start(mut lvl, mut e); return }
+    if n == "flying.bee_validate_hive" { w.bee_validate_hive_start(mut lvl, mut e); return }
+    if n == "flying.bee_validate_flower" { w.bee_validate_flower_start(mut lvl, mut e); return }
+    if n == "flying.bee_pollinate" { w.bee_pollinate_start(mut e); return }
+    if n == "flying.bee_locate_hive" { w.bee_locate_hive_start(mut lvl, mut e); return }
+    if n == "flying.bee_go_to_hive" { w.bee_go_to_hive_start(mut lvl, mut e, mut g); return }
+    if n == "flying.bee_go_to_known_flower" { w.bee_go_to_flower_start(mut e); return }
+    if n == "flying.bee_wander" { w.bee_wander_start(mut lvl, mut e); return }
+    if n == "flying.bee_hurt_by" { w.bee_hurt_by_start(mut lvl, mut e, mut g); return }
+    if n == "flying.bee_become_angry" { w.bee_become_angry_start(mut e, mut g); return }
+    if n == "flying.bee_reset_anger" { w.bee_reset_anger_start(mut e, mut g); return }
+}
+
+pub fn EntityWorld.bee_goal_stop(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) {
+    let n = g.name
+    if n == "flying.bee_attack" { w.bee_attack_stop(mut lvl, mut e, mut g); return }
+    if n == "flying.bee_pollinate" { w.bee_pollinate_stop(mut e); return }
+    if n == "flying.bee_go_to_hive" { w.bee_go_to_hive_stop(mut lvl, mut e, mut g); return }
+    if n == "flying.bee_go_to_known_flower" { w.bee_go_to_flower_stop(mut e); return }
+    if n == "flying.bee_hurt_by" { w.bee_hurt_by_stop(mut e, mut g); return }
+    if n == "flying.bee_become_angry" { w.set_target(mut e, .None); g.other = .None; return }
+}
+
+pub fn EntityWorld.bee_goal_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) {
+    let n = g.name
+    if n == "flying.bee_attack" { w.bee_attack_tick(mut lvl, mut e, mut g); return }
+    if n == "flying.bee_pollinate" { w.bee_pollinate_tick(mut lvl, mut e); return }
+    if n == "flying.bee_go_to_hive" { w.bee_go_to_hive_tick(mut lvl, mut e); return }
+    if n == "flying.bee_go_to_known_flower" { w.bee_go_to_flower_tick(mut lvl, mut e); return }
+    if n == "flying.bee_grow_crop" { w.bee_grow_crop_tick(mut lvl, mut e, g); return }
+}

@@ -90,10 +90,24 @@ def click_windows(path):
     return windows
 
 
-def interaction_targets(path):
+def entity_spawn(raw, world):
+    reader = Reader(raw)
+    if reader.varint() != decoders.CLIENTBOUND["play"].index("add_entity"):
+        raise DecodeError("Wrong spawn packet ID")
+    entity = decoders.add_entity(reader, world)
+    reader.end("add_entity")
+    if not all(map(math.isfinite, world.entities[entity][1])):
+        raise DecodeError("Invalid entity position")
+    identity = Reader(raw)
+    identity.varint()
+    identity.varint()
+    return entity, identity.uuid()
+
+
+def interaction_targets(path, target_uuid=None):
     world = decoders.World()
     targets = {}
-    updates = {"add_entity": decoders.add_entity, "remove_entities": decoders.remove_entities}
+    identities = {}
     with path.open() as stream:
         for frame in map(read_json, stream):
             if frame.get("state") != "play":
@@ -101,15 +115,18 @@ def interaction_targets(path):
             name = frame["name"]
             if frame["dir"] == "s2c" and name == "respawn":
                 world.entities.clear()
+                identities.clear()
                 world.position = None
-            elif frame["dir"] == "s2c" and name in updates:
+            elif frame["dir"] == "s2c" and name == "add_entity":
+                entity, uuid = entity_spawn(bytes.fromhex(frame["hex"]), world)
+                identities[entity] = uuid.bytes
+            elif frame["dir"] == "s2c" and name == "remove_entities":
                 reader = Reader(bytes.fromhex(frame["hex"]))
                 if reader.varint() != decoders.CLIENTBOUND["play"].index(name):
                     raise DecodeError("Wrong entity packet ID")
-                entity = updates[name](reader, world)
+                for entity in decoders.remove_entities(reader, world):
+                    identities.pop(entity, None)
                 reader.end(name)
-                if name == "add_entity" and not all(map(math.isfinite, world.entities[entity][1])):
-                    raise DecodeError("Invalid entity position")
             elif frame["dir"] == "c2s" and name in ("accept_teleportation", "move_player_pos_rot"):
                 reader = Reader(bytes.fromhex(frame["hex"]))
                 if reader.varint() != SB["play", name]:
@@ -130,6 +147,8 @@ def interaction_targets(path):
                     raise DecodeError("Invalid interaction hand or flags")
                 if target not in world.entities or world.position is None:
                     raise DecodeError("Invalid entity interaction")
+                if target_uuid is not None and [eid for eid, uuid in identities.items() if uuid == target_uuid] != [target]:
+                    raise DecodeError("Wrong or ambiguous interaction UUID")
                 reader.end(name)
                 kind = world.entities[target][0]
                 nearest = min((math.dist(world.position, pos), eid)
@@ -195,7 +214,7 @@ def action(frame, windows=None):
     return name, value
 
 
-def missing_actions(path, records, player):
+def missing_actions(path, records, player, *, target_uuid=None):
     expected = {}
     sequence = 0
     for index, row in enumerate(records):
@@ -219,7 +238,7 @@ def missing_actions(path, records, player):
     except DecodeError:
         return [index for index in expected if records[index]["kind"] == "click"]
     try:
-        targets = interaction_targets(path) if "interact" in names else {}
+        targets = interaction_targets(path, target_uuid) if "interact" in names else {}
     except (DecodeError, ValueError, KeyError):
         return [index for index in expected if records[index]["kind"] in ("interact", "attack")]
     unexpected = set()

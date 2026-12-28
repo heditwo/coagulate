@@ -56,6 +56,10 @@ class InventoryInputs(unittest.TestCase):
         near, far = spawn(2, 7, 11), spawn(3, 7, 14)
         hit = frame("play", "c2s", "interact") | {"t": 1.1, "hex": "1a02000000"}
         self.assertEqual(self.failures(position, near, far, hit), [])
+        self.assertEqual(missing_actions(self.path, self.rows, "probe", target_uuid=bytes(16)), [1])
+        self.write_trace(position, near, hit)
+        self.assertEqual(missing_actions(self.path, self.rows, "probe", target_uuid=bytes(16)), [])
+        self.assertEqual(missing_actions(self.path, self.rows, "probe", target_uuid=bytes(range(16))), [1])
         self.assertEqual(self.failures(position, near, far, update("remove_entities", b"\x01\x02"),
                                        hit | {"hex": "1a03000000"}), [])
         for packets in ((near, hit), (position, hit, near), (position, near), (position, near, hit, hit),

@@ -1,4 +1,4 @@
-"""Run one zero-based block or summon batch. Other variants receive no credit."""
+"""Run one zero-based parity batch. Other variants receive no credit."""
 
 import argparse
 from copy import deepcopy
@@ -129,22 +129,27 @@ def batch_report(probes: list, lanes: dict, differences: list) -> dict:
 
 def main() -> None:
     from pathlib import Path
-    from harness.diff import parity_block_entities, parity_lab, parity_updates
+    from harness.diff import parity_block_entities, parity_client_entities, parity_items, parity_lab, parity_updates
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--batch", type=int, default=0)
-    variants = ("debug", "placement", *parity_updates.VARIANTS, *parity_block_entities.VARIANTS, "summon")
+    variants = ("debug", "placement", *parity_updates.VARIANTS, *parity_block_entities.VARIANTS,
+                "summon", *parity_client_entities.VARIANTS, *parity_items.VARIANTS)
     parser.add_argument("--variant", choices=variants, default="placement")
     parser.add_argument("--size", type=int, choices=range(1, 257), metavar="1..256")
     args = parser.parse_args()
     out = args.out.resolve()
     try:
-        registry = "entity_type" if args.variant == "summon" else "block"
+        registry = "entity_type" if args.variant in ("summon", *parity_client_entities.VARIANTS) else "block"
         if args.variant in parity_block_entities.VARIANTS:
             registry = "block_entity_type"
-        size = args.size or (1 if args.variant == "random_tick" else 256)
+        if args.variant in parity_items.VARIANTS:
+            registry = "item"
+            if args.size not in (None, 1):
+                parser.error("item actions require --size 1")
+        size = args.size or (1 if registry == "item" or args.variant == "random_tick" else 256)
         groups = batches([p for p in load_manifest(args.manifest)
                           if p["registry"] == registry and p["variant"] == args.variant], size)
         if not 0 <= args.batch < len(groups):

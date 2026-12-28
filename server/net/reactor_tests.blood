@@ -2,6 +2,8 @@ namespace coagulate
 
 priv const TEST_PORT: u16 = 25731
 priv const TEST_RCON_PORT: u16 = 25732
+priv const NOISE_TEST_PORT: u16 = 25733
+priv const NOISE_TEST_RCON_PORT: u16 = 25734
 
 priv fn connect_local(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_bits(2130706433), port }
@@ -145,19 +147,76 @@ priv fn drive(_unused: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.s
     failures
 }
 
-@timeout(ms: 10000)
-test "default properties refuse both starts before creating an unsupported world" {
+/// Waits until the server answers RCON (a new noise world generates its spawn area first), then
+/// asks for the seed and stops the server.
+priv fn seed_then_stop(rcon_port: u16, expected_seed: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let failures: Vec<str> = []
+    let tries: i32 = 0
+    let opened: Option<std.os.Fd> = loop {
+        if connect_local(rcon_port) is .Some(fd) {
+            break .Some(fd)
+        }
+        if tries == 600 {
+            break .None
+        }
+        tries += 1
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    let .Some(rcon) = opened else {
+        failures.push("connect rcon")
+        return failures
+    }
+    match rcon_call(rcon, 1, coagulate.rcon.TYPE_LOGIN, "pw") {
+        .Some(p) => if p.id != 1 || p.kind != coagulate.rcon.TYPE_AUTH_RESPONSE { failures.push("login reply") },
+        .None => failures.push("no login reply"),
+    }
+    match rcon_call(rcon, 2, coagulate.rcon.TYPE_COMMAND, "seed") {
+        .Some(p) => if p.payload != "Seed: [${expected_seed}]" { failures.push("seed: ${p.payload}") },
+        .None => failures.push("no seed reply"),
+    }
+    match rcon_call(rcon, 3, coagulate.rcon.TYPE_COMMAND, "stop") {
+        .Some(p) => if p.payload != "Stopping the server" { failures.push("stop: ${p.payload}") },
+        .None => failures.push("no stop reply"),
+    }
+    close(move rcon)
+    failures
+}
+
+// Each start builds the noise pipeline and generates the spawn area (a dev build is slow).
+@timeout(ms: 300000)
+test "default properties create a normal world, and the second start keeps its generator file byte for byte" {
     provide { std.sys.Host, std.sys.Threads.Live, coagulate.peer.PeerSys } {
         let dir = "build/default-start-${std.sys.Clock.now()}"
         std.sys.Fs.make_dir_all("build")?
         std.sys.Fs.create_dir(dir)?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
-        for _ in 0..2 {
+        let generator_file: Vec<u8> = []
+        for attempt in 0..2 {
             let c = coagulate.config.from_properties(load_properties("${dir}/server.properties")?)
             assert c.level_type == "minecraft:normal"
             c.level_name = std.path.join(dir, c.level_name)
-            assert serve_in(c, dir) == 1
-            assert !(std.sys.Fs.exists(c.level_name)?)
+            c.level_seed = "12345"
+            c.server_ip = "127.0.0.1"
+            c.server_port = NOISE_TEST_PORT
+            c.enable_rcon = true
+            c.rcon_port = NOISE_TEST_RCON_PORT
+            c.rcon_password = "pw"
+            let spawned = std.sys.Thread.spawn(0u64, std.sys.Thread.Options {}, { move _x => seed_then_stop(NOISE_TEST_RCON_PORT, "12345") })
+            let .Ok(client) = spawned else {
+                assert false
+                return
+            }
+            let status = serve_in(c, dir)
+            let failures = std.sys.Thread.join(move client)
+            assert status == 0
+            assert std.text.join(failures, "; ") == ""
+            assert std.sys.Fs.exists("${c.level_name}/level.dat")?
+            let settings = std.sys.Fs.read("${c.level_name}/data/minecraft/world_gen_settings.dat")?
+            if attempt == 0 {
+                generator_file = settings
+            } else {
+                assert settings == generator_file
+            }
         }
     }
 }

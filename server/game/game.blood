@@ -77,7 +77,6 @@ pub struct Player {
     moved_this_tick: bool = false
     /// Ticks played (play_time and the other time statistics).
     stats_ticks: u64 = 0
-    leave_game: u64 = 0
     teleport_seq: i32 = 0
     dead: bool = false
     /// Packets that commands made for this player, sent on the next tick.
@@ -100,7 +99,7 @@ pub struct Core {
     settings: Settings
     /// The seeds of vanilla's random sources.
     seeds: Seeds = Seeds {}
-    game_time: u64 = 0
+    game_time: i64 = 0
     /// Total ticks of the minecraft:overworld clock (time of day is this modulo 24000).
     clock: i64 = 0
     rules: coagulate.rules.Rules = coagulate.rules.Rules {}
@@ -126,8 +125,6 @@ pub struct Core {
     build_time_text: str = ""
     /// enforce-whitelist: white list changes disconnect players who are not on it.
     enforce_whitelist: bool = false
-    /// Ticks since the level last had players or forced chunks (ServerLevel.emptyTime).
-    empty_time: u64 = 0
     /// Packets that chunk loads and unloads made inside the chunk map (entities that join or
     /// leave); sent with the next flush of the same tick.
     chunk_out: Vec<Outgoing> = []
@@ -138,7 +135,6 @@ pub struct Core {
     /// A save the tick thread must do after the current command: 1 save, 2 save and flush.
     save_request: u8 = 0
     pending_ticking_state: bool = false
-    pending_ticking_step: bool = false
     /// Ticks since the start, also while frozen (vanilla's server tick count).
     server_ticks: u64 = 0
     pending_clock: bool = false
@@ -196,6 +192,8 @@ pub struct World {
     gameplay_failed: Vec<(u64, str)> = []
     /// The world generators by dimension id (server/game/worldgen.blood); empty for flat.
     worldgen: Map<str, worldgen.ChunkPipeline> = Map.new()
+    /// The first world generation failure; the server stops after it (server/game/worldgen.blood).
+    worldgen_failure: Option<str> = .None
     /// The item component schemas, for item stacks on the wire.
     item_schemas: component.Schemas = component.Schemas.vanilla()
     commands: CommandSystem = CommandSystem.new()
@@ -342,13 +340,12 @@ pub fn World.join_saved(mut w: World, conn: u64, joined: coagulate.session.Joine
         pending_teleport: FIRST_TELEPORT_ID, teleport_seq: FIRST_TELEPORT_ID, game_mode: w.core.settings.game_mode, heartbeat: coagulate.session.Heartbeat { sent_ms: now_ms, latency_ms: joined.latency_ms },
         tracking: Tracking.start(x, y, z, 0.0, 0.0),
     }
-    p.stats_ticks = stats_value(save.stats, "minecraft:play_time")
-    p.leave_game = stats_value(save.stats, "minecraft:leave_game")
     if save.state is .Some(s) {
         p.yaw = s.yaw
         p.pitch = s.pitch
         p.game_mode = s.game_mode
         p.on_ground = s.on_ground
+        p.stats_ticks = s.stats_ticks
         p.tracking = Tracking.start(x, y, z, s.yaw, s.pitch)
     }
     let mode = p.game_mode
@@ -383,6 +380,10 @@ pub fn World.join_saved(mut w: World, conn: u64, joined: coagulate.session.Joine
     }
     let random_seed = w.unique_seed()
     w.gameplay_add(entity_id, random_seed, saved_fields, save.advancements, mut payloads)
+    // The ServerPlayer constructor reads the stats file; placeNewPlayer marks every statistic.
+    w.gameplay.load_stats_json(entity_id.to_u64(), save.stats)
+    // ServerLevel.addNewPlayer: onTrackingStart updates the sleeping player list.
+    w.gameplay.update_sleeping_players()
     w.systems_join_scoreboard(mut payloads)
     payloads.push(coagulate.packets.player_position(coagulate.packets.Teleport { id: FIRST_TELEPORT_ID, x, y, z, yaw: yaw0, pitch: pitch0 }))
     payloads.push(coagulate.packets.server_data(s.motd))
@@ -434,6 +435,10 @@ pub fn World.leave(mut w: World, conn: u64, mut out: Vec<Outgoing>) {
 /// World.leave with the reason vanilla logs ("<name> lost connection: <reason>").
 pub fn World.leave_because(mut w: World, conn: u64, reason: str, mut out: Vec<Outgoing>) {
     let .Some(i) = w.index_of(conn) else { return }
+    // ServerPlayer.disconnect: a sleeper leaves the bed before PlayerList.remove.
+    provide { coagulate.game.EntityHost } {
+        w.sleep_disconnect(i, mut out)
+    }
     // PlayerList.remove starts with the packages' clean-up (boss bars) while the player is in the list.
     w.systems_leave(w.players[i].entity_id, mut out)
     let uuid = w.players[i].uuid
@@ -447,11 +452,16 @@ pub fn World.leave_because(mut w: World, conn: u64, reason: str, mut out: Vec<Ou
     // the tab list.
     for g in removed {
         let gone = g
-        gone.leave_game += 1
+        // PlayerList.remove: leave_game, then the save.
+        w.gameplay.award_player_stat(gone.entity_id.to_u64(), gameplay.Stat.custom("leave_game"), 1)
         let fields = w.gameplay_fields(gone.entity_id)
         let advancements = w.gameplay_advancements(gone.entity_id)
+        let stats = w.gameplay.stats_json(gone.entity_id.to_u64())
         w.gameplay_leave(gone.entity_id)
-        let files = w.core.player_files_of(gone, fields, advancements)
+        w.untrack_leaving_player(gone.entity_id)
+        // ServerLevel.removePlayerImmediately: onTrackingEnd updates the sleeping player list.
+        w.gameplay.update_sleeping_players()
+        let files = w.core.player_files_of(gone, fields, advancements, stats)
         for f in move files {
             w.core.files.push(move f)
         }
@@ -522,6 +532,10 @@ pub fn World.sync_level_view(mut w: World) {
 priv fn World.sync_one_level_view(mut w: World, li: u64) {
     w.levels[li].level.sea_level = coagulate.flat.MIN_Y + 1
     w.levels[li].level.weather = world.Weather { rain_level: w.core.rain_level, thunder_level: w.core.thunder_level }
+    w.levels[li].level.clock = w.core.clock
+    let spawning_monsters = w.core.rules.flag("spawn_mobs") && w.core.rules.flag("spawn_monsters")
+    w.levels[li].level.monster_spawn_difficulty = if spawning_monsters { w.core.settings.difficulty.to_i32() } else { 0 }
+    w.levels[li].level.spectators_generate_chunks = w.core.rules.flag("spectators_generate_chunks")
     let spots: Vec<world.PlayerSpot> = []
     for p in w.players {
         if p.level != li { continue }
@@ -559,7 +573,7 @@ pub fn World.play(mut w: World, conn: u64, packet: coagulate.inbound.PlayIn, now
                 if m.has_pos {
                     w.players[i].moved_this_tick = true
                 }
-                if w.players[i].loaded {
+                if w.players[i].loaded && !w.sleeping_move(i, m, mut payloads) {
                     apply_move(w.core, mut w.players[i], m, mut payloads)
                 }
             }
@@ -639,6 +653,8 @@ pub fn World.tick(mut w: World, now_ms: u64, mut out: Vec<Outgoing>) needs { blo
     w.sync_player_tickets()
     w.drain_entity_requests(OVERWORLD, mut out)
     w.flush_changes(OVERWORLD, mut out)
+    // MinecraftServer.tickChildren: the server functions run first, while the game runs normally.
+    w.systems_server_tick(!w.core.frozen || w.core.step_remaining > 0, mut out)
     // A frozen game still serves its connections; only game time stops.
     let advanced = w.advance(mut out)
     w.chunk_tick(OVERWORLD, now_ms.to_i64())
@@ -651,7 +667,7 @@ pub fn World.tick(mut w: World, now_ms: u64, mut out: Vec<Outgoing>) needs { blo
     let sync = w.core.server_ticks % TIME_SYNC_TICKS == 0
     if sync {
         let none: Vec<coagulate.packets.Clock> = []
-        broadcast(w, mut out, coagulate.packets.set_time(w.core.game_time.to_i64(), none))
+        broadcast(w, mut out, coagulate.packets.set_time(w.core.game_time, none))
     }
     w.systems_level_tick(advanced, mut out)
     w.finish_level_tick(OVERWORLD, advanced, mut out)

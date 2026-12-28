@@ -6,7 +6,8 @@ so the entity is saved in the same command that makes it, before any tick. One c
 each of SUMMONS tagged markers, so each type is summoned SUMMONS times, on RUNS servers. Paths
 whose values differ between the summons or between the runs (UUID, random variants, the attribute
 list order) are listed, as vanilla-against-vanilla proof for normalisation; a value that is random
-only rarely can still be missed. The output is Mojang-derived and stays in the cache.
+only rarely can still be missed. The recorded sample of a type is a summon of its most common shape.
+The output is Mojang-derived and stays in the cache.
 
 Runs a JVM: run it on the x570 with `x570-run python3 tools/codegen/extractor/entity_nbt.py`.
 """
@@ -49,7 +50,13 @@ def capture(version, entities):
             paths = set()
             for t in trees[1:]:
                 differing(trees[0], t, "", paths)
-            result[name] = (texts[0], paths, trees[0])
+            # The sample is a summon of the most common shape (its top-level keys, the first such
+            # summon), so that a rare random outcome, such as the strider's jockey (1 in 30 in
+            # Strider.finalizeSpawn), does not become the recorded default by chance.
+            shapes = [tuple(sorted(t.keys())) if isinstance(t, dict) else () for t in trees]
+            common = max(set(shapes), key=lambda s: (shapes.count(s), -shapes.index(s)))
+            pick = shapes.index(common)
+            result[name] = (texts[pick], paths, trees[pick])
     return result
 
 

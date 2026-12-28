@@ -142,6 +142,7 @@ class ParityMap(unittest.TestCase):
             for i, row in enumerate(rows):
                 details = row["details"]
                 self.assertEqual(details["hand"], None if i < 3 else "minecraft:apple")
+                self.assertIs(details["client"], True)
                 self.assertEqual(details["player"], "Probe")
                 self.assertEqual(details["slot"], 0)
                 self.assertEqual(details["target"], (None, "minecraft:stone", "minecraft:pig")[i % 3])

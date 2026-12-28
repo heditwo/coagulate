@@ -16,7 +16,7 @@ from .trees import tree_cases
 EXTRACT_ROOT = CACHE / "extract/26.4.1/by-source"
 EXTRACT_PINS = {
     "f91a28714d4791ac": "e77f80aea4b2998d65e08e12c07ca945dcac209b4b5e3a9aad9f769e3c7fc429",
-    "290cadbb35bc6cb3": "a11fc55451bd392d3daec1d607dc291806ba9e6da7d0fcdf91096f4a37f4153a",
+    "d97eb048ecdad011": "a11fc55451bd392d3daec1d607dc291806ba9e6da7d0fcdf91096f4a37f4153a",
 }
 
 

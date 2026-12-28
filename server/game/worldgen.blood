@@ -1,0 +1,350 @@
+// The world generator in the server: one worldgen.ChunkPipeline per generated dimension, driven
+// by the chunk map's status steps (systems.blood hooks).
+namespace coagulate.game
+
+priv const OVERWORLD_KEY: str = "minecraft:overworld"
+
+priv fn overworld_generator_type(generator: nbt.Compound) -> Option<str> {
+    .Some(generator.get_compound("dimensions")?.get_compound(OVERWORLD_KEY)?.get_compound("generator")?.get_str("type")?.to_owned())
+}
+
+/// The overworld stem of a saved world_gen_settings: `.None` for a flat overworld (the server
+/// keeps its flat template for it). A stem without a generator type is refused, so that a broken
+/// file never falls back to the flat template.
+priv fn saved_noise_stem(generator: nbt.Compound) -> Option<nbt.Compound> fails { worldgen.DataError } {
+    let .Some(kind) = overworld_generator_type(generator) else {
+        fail worldgen.DataError { fault: .BadField, detail: "world_gen_settings has no generator type for ${OVERWORLD_KEY}" }
+    }
+    if kind == "minecraft:flat" { return .None }
+    .Some(generator.get_compound("dimensions")?.get_compound(OVERWORLD_KEY)?.to_owned())
+}
+
+/// Why the start must stop before it writes any file: a generator that neither the flat template
+/// nor pkg/worldgen can make. A saved noise generator is built once here to find out.
+pub fn worldgen_generator_problem(level_type: str, generator: Option<nbt.Compound>, seed: i64) -> Option<str> {
+    let built: Result<bool, worldgen.DataError> = try {
+        match generator {
+            .Some(saved) => match saved_noise_stem(saved)? {
+                .Some(stem) => { let _ = worldgen.ChunkPipeline.from_saved(OVERWORLD_KEY, stem, seed)?; true },
+                .None => true,
+            },
+            .None => if level_type == "minecraft:flat" { true } else { let _ = worldgen.ChunkPipeline.new(level_type, OVERWORLD_KEY, seed)?; true },
+        }
+    }
+    match built {
+        .Err(e) => .Some("the world generator cannot make this world (${e.fault}: ${e.detail})"),
+        .Ok(_) => .None,
+    }
+}
+
+/// Builds the overworld pipeline from the saved generator, or from the level type for a new
+/// world. Answers why the world cannot start, or `.None`.
+pub fn World.worldgen_init(mut w: World) -> Option<str> {
+    let s = w.core.settings
+    let built: Result<Option<worldgen.ChunkPipeline>, worldgen.DataError> = try {
+        match s.generator {
+            .Some(saved) => match saved_noise_stem(saved)? {
+                .Some(stem) => .Some(worldgen.ChunkPipeline.from_saved(OVERWORLD_KEY, stem, s.seed)?),
+                .None => .None,
+            },
+            .None => if s.level_type == "minecraft:flat" { .None } else { .Some(worldgen.ChunkPipeline.new(s.level_type, OVERWORLD_KEY, s.seed)?) },
+        }
+    }
+    match built {
+        .Err(e) => .Some("the world generator cannot make this world (${e.fault}: ${e.detail})"),
+        .Ok(.None) => .None,
+        .Ok(.Some(p)) => {
+            p.set_generate_structures(s.generate_structures)
+            w.worldgen.insert(OVERWORLD_KEY.clone(), move p)
+            w.levels[OVERWORLD].level.template = []
+            .None
+        },
+    }
+}
+
+/// The pipeline's state of a chunk, ready to go into the level: nothing in the level changes
+/// until every step of a generation has succeeded.
+priv struct StagedChunk {
+    cx: i32
+    cz: i32
+    status: u8
+    g: worldgen.GeneratedChunk
+    structures: nbt.Compound
+    /// The generation keys of a proto chunk, saved with it (vanilla's ProtoChunk data).
+    generation: Option<nbt.Compound>
+}
+
+/// Raises chunk (cx, cz) from `before` to `now` in the pipeline and puts the result into the
+/// level: the chunk itself from TERRAIN on, and after FEATURES also the neighbours that the
+/// features wrote into. Answers .NotHandled when the overworld has no pipeline (flat). A failure
+/// changes no chunk of the level, and it stops the server: vanilla reports an exception in chunk
+/// generation as a crash.
+pub fn World.worldgen_generate(mut w: World, cx: i32, cz: i32, before: u8, now: u8) -> Generation {
+    if w.worldgen_failure is .Some(_) { return .Failed }
+    let .Some(held) = w.worldgen.remove(OVERWORLD_KEY) else { return .NotHandled }
+    let p = held
+    let staged: Result<(Vec<StagedChunk>, Option<worldgen.GeneratedChunk>), worldgen.DataError> = try {
+        // Structure entities get finalizeSpawn at vanilla's point in the placement, with the region
+        // random (raise_with).
+        let featured = false
+        let s = before + 1
+        while s <= now {
+            let layer = (s == world.STATUS_FEATURES && now >= world.STATUS_LIGHT) || (s == world.STATUS_LIGHT && before >= world.STATUS_FEATURES)
+            if layer {
+                // LIGHT needs INITIALIZE_LIGHT and SPAWN needs FEATURES of the 3 x 3 (ChunkPyramid),
+                // so a chunk that goes on to LIGHT needs FEATURES of its 3 x 3, also when it has
+                // FEATURES itself already. ChunkGenerationTask.scheduleLayer submits that layer after
+                // the TERRAIN layer, x outer and z inner, and the steps run one at a time in that
+                // order. Vanilla can run one chunk earlier when its own 3 x 3 finishes TERRAIN first;
+                // that depends on worker thread timing (a profiled vanilla run differs from plain runs
+                // in 17 chunks), so Coagulate keeps the submission order.
+                for dx in -1i32..=1 {
+                    for dz in -1i32..=1 { p.raise_with(cx + dx, cz + dz, world.STATUS_FEATURES, { tag, biome, structures, finalize, mut random => w.finalize_structure_entity(tag, biome, structures, finalize, mut random) })? }
+                }
+                featured = true
+            } else if s == world.STATUS_FEATURES {
+                p.raise_with(cx, cz, s, { tag, biome, structures, finalize, mut random => w.finalize_structure_entity(tag, biome, structures, finalize, mut random) })?
+                featured = true
+            } else if s == world.STATUS_SPAWN {
+                // The mobs of SPAWN need the entity package for finalizeSpawn; none are added yet.
+            } else {
+                p.raise_with(cx, cz, s, { tag, biome, structures, finalize, mut random => w.finalize_structure_entity(tag, biome, structures, finalize, mut random) })?
+            }
+            s += 1
+        }
+        let copies: Vec<StagedChunk> = []
+        if now >= world.STATUS_TERRAIN && before < world.STATUS_FULL {
+            copies.push(stage(mut p, cx, cz, now)?)
+        }
+        if featured {
+            // The features of the 3 x 3 write into the chunks up to 2 chunks away.
+            for dx in -2i32..=2 {
+                for dz in -2i32..=2 {
+                    if dx == 0 && dz == 0 { continue }
+                    let status = match w.levels[OVERWORLD].level.chunks.get_view(world.chunk_key(cx + dx, cz + dz)) {
+                        .Some(c) => c.status,
+                        .None => world.STATUS_EMPTY,
+                    }
+                    if status >= world.STATUS_TERRAIN && status < world.STATUS_FULL {
+                        copies.push(stage(mut p, cx + dx, cz + dz, status)?)
+                    }
+                }
+            }
+        }
+        let full: Option<worldgen.GeneratedChunk> = if now >= world.STATUS_FULL { .Some(p.export(cx, cz)?) } else { .None }
+        (copies, full)
+    }
+    match staged {
+        .Err(e) => {
+            w.worldgen.insert(OVERWORLD_KEY.clone(), move p)
+            w.worldgen_fail("World generation failed for chunk ${cx} ${cz}: ${e.fault}: ${e.detail}")
+            .Failed
+        },
+        .Ok((copies, full)) => {
+            for s in move copies { w.worldgen_copy(move s) }
+            if full is .Some(g) {
+                w.worldgen_finish(g, cx, cz, p.saved_structures(cx, cz, world.STATUS_FULL))
+                p.forget(cx, cz)
+            }
+            w.worldgen.insert(OVERWORLD_KEY.clone(), move p)
+            .Generated
+        },
+    }
+}
+
+/// Records the first world generation failure and stops the server. Every later generation
+/// answers .Failed, and saves keep the generation data that each chunk had.
+priv fn World.worldgen_fail(mut w: World, move why: str) {
+    w.core.logs.push(why.clone())
+    if w.worldgen_failure is .None { w.worldgen_failure = .Some(why) }
+    w.core.stopping = true
+}
+
+priv fn stage(mut p: worldgen.ChunkPipeline, cx: i32, cz: i32, status: u8) -> StagedChunk fails { worldgen.DataError } {
+    let g = p.export(cx, cz)?
+    let generation: Option<nbt.Compound> = if status < world.STATUS_FULL { .Some(p.generation_nbt(cx, cz)) } else { .None }
+    StagedChunk { cx, cz, status, g, structures: p.saved_structures(cx, cz, status), generation }
+}
+
+/// Copies the pipeline's state of a chunk into the level chunk: blocks, biomes, block entities
+/// with the data that structure templates give, the structure starts and references, and the
+/// generation keys of a proto chunk at this status.
+priv fn World.worldgen_copy(mut w: World, move s: StagedChunk) {
+    let key = world.chunk_key(s.cx, s.cz)
+    let .Some(stored) = w.levels[OVERWORLD].level.chunks.remove(key) else { return }
+    let c = stored
+    let g = s.g
+    c.sections = g.chunk.sections
+    c.block_entities = g.chunk.block_entities
+    for (x, y, z, tag) in g.block_entity_data {
+        let k = world.block_entity_key(x, y, z)
+        if c.block_entities.remove(k) is .Some(be) {
+            let merged = be
+            if tag.as_compound() is .Some(extra) {
+                for e in extra.entries() { merged.data.put(e.key, e.value.clone()) }
+            }
+            c.block_entities.insert(k, merged)
+        }
+    }
+    // The level keeps live heightmaps (pkg/world/heightmap.blood); the generated blocks replace the
+    // sections at once, so they are primed again from them.
+    c.prime_heightmaps(world.LIVE_HEIGHTMAPS.to_vec(), w.levels[OVERWORLD].level.dimension.min_y, w.levels[OVERWORLD].level.air)
+    c.structures = .Some(s.structures)
+    c.generation = s.generation
+    c.status = s.status
+    c.dirty = true
+    c.version += 1
+    w.levels[OVERWORLD].level.chunks.insert(key, c)
+}
+
+/// The FULL step (ChunkStatusTasks.full and LevelChunk.postProcessGeneration): the generated
+/// ticks go to the level and the marked blocks update their shapes.
+priv fn World.worldgen_finish(mut w: World, move g: worldgen.GeneratedChunk, cx: i32, cz: i32, move structures: nbt.Compound) {
+    for (x, y, z, block) in g.block_ticks { w.levels[OVERWORLD].level.schedule_block_tick(x, y, z, block, 0, 0) }
+    for (x, y, z, fluid) in g.fluid_ticks { w.levels[OVERWORLD].level.schedule_fluid_tick(x, y, z, fluid, 0) }
+    for (x, y, z) in g.post_processing {
+        let state = w.levels[OVERWORLD].level.block_at(x, y, z)
+        let updated = w.levels[OVERWORLD].blocks.update_from_neighbour_shapes(mut w.levels[OVERWORLD].level, state, x, y, z)
+        if updated != state {
+            let _ = w.levels[OVERWORLD].level.set_block(x, y, z, updated, 276)
+        }
+    }
+    let key = world.chunk_key(cx, cz)
+    if w.levels[OVERWORLD].level.chunks.remove(key) is .Some(stored) {
+        let c = stored
+        c.structures = .Some(structures)
+        c.generation = .None
+        w.levels[OVERWORLD].level.chunks.insert(key, c)
+    }
+    // ChunkStatusTasks.full -> postLoadProtoChunk: the proto chunk's entities (template entities,
+    // then the SPAWN mobs, also when they came back from disk) join the level once, as LOAD.
+    let tags: Vec<nbt.Compound> = []
+    for e in g.entities {
+        if e.as_compound() is .Some(tag) { tags.push(tag.to_owned()) }
+    }
+    let out: Vec<Outgoing> = []
+    w.add_world_gen_chunk_entities(tags, mut out)
+    for o in move out { w.core.chunk_out.push(o) }
+}
+
+/// A saved chunk entered the level: its structure starts and references go back to the
+/// pipeline, and a proto chunk continues from its saved state. A saved state that the pipeline
+/// cannot take back stops the server like a failed generation; the chunk stays as it is on disk.
+pub fn World.worldgen_chunk_loaded(mut w: World, cx: i32, cz: i32) {
+    if w.worldgen_failure is .Some(_) { return }
+    let .Some(held) = w.worldgen.remove(OVERWORLD_KEY) else { return }
+    let p = held
+    let problem: Option<str> = try {
+        if w.levels[OVERWORLD].level.chunks.get_view(world.chunk_key(cx, cz)) is .Some(c) {
+            if c.structures is .Some(saved) { p.load_structures(cx, cz, c.status, saved)? }
+            if c.status >= world.STATUS_TERRAIN && c.status < world.STATUS_FULL {
+                p.load_proto(c.to_owned(), c.generation.clone() ?? nbt.Compound.new())?
+            }
+        }
+        .None
+    } catch { worldgen.DataError { fault, detail } => .Some("${fault}: ${detail}") }
+    w.worldgen.insert(OVERWORLD_KEY.clone(), move p)
+    if problem is .Some(why) {
+        w.worldgen_fail("Cannot restore the generation state of chunk ${cx} ${cz}: ${why}")
+    }
+}
+
+/// Before a chunk is written: a proto chunk gets the generation data and the structures that
+/// vanilla saves with it.
+/// After a failure the pipeline can be ahead of the level, so each chunk keeps the data of its
+/// last copy.
+pub fn World.worldgen_before_chunk_write(mut w: World, cx: i32, cz: i32) {
+    if w.worldgen_failure is .Some(_) { return }
+    let .Some(held) = w.worldgen.remove(OVERWORLD_KEY) else { return }
+    let p = held
+    let key = world.chunk_key(cx, cz)
+    if w.levels[OVERWORLD].level.chunks.remove(key) is .Some(stored) {
+        let c = stored
+        if c.status < world.STATUS_FULL {
+            if c.status >= world.STATUS_TERRAIN { c.generation = .Some(p.generation_nbt(cx, cz)) }
+            c.structures = .Some(p.saved_structures(cx, cz, c.status))
+        }
+        w.levels[OVERWORLD].level.chunks.insert(key, c)
+    }
+    w.worldgen.insert(OVERWORLD_KEY.clone(), move p)
+}
+
+/// A chunk left the level: the pipeline drops its proto chunk (the saved copy restores it).
+pub fn World.worldgen_chunk_unloaded(mut w: World, cx: i32, cz: i32) {
+    let .Some(held) = w.worldgen.remove(OVERWORLD_KEY) else { return }
+    let p = held
+    p.forget(cx, cz)
+    w.worldgen.insert(OVERWORLD_KEY.clone(), move p)
+}
+
+/// The block of a chunk at a world position in its columns, void air outside its height.
+priv fn chunk_block(c: world.Chunk, min_y: i32, void_air: u32, x: i32, y: i32, z: i32) -> u32 {
+    if y < min_y { return void_air }
+    let s = ((y - min_y) >> 4).to_u64()
+    if s >= c.sections.len() { return void_air }
+    c.sections[s].blocks.get(world.index_of((x & 15).to_u32(), (y & 15).to_u32(), (z & 15).to_u32()))
+}
+
+/// The highest y in the column that heightmap `kind` counts (ChunkAccess.getHeight), or one
+/// below the chunk.
+priv fn chunk_height(c: world.Chunk, tags: worldgen.BlockTags, min_y: i32, kind: u64, x: i32, z: i32) -> i32 {
+    let y = min_y + (c.sections.len() * 16).to_i32() - 1
+    while y >= min_y {
+        if worldgen.heightmap_opaque(tags, kind, chunk_block(c, min_y, 0, x, y, z)) { return y }
+        y -= 1
+    }
+    min_y - 1
+}
+
+/// MinecraftServer.setInitialSpawn for a new world: the spawn column of the climate, then the
+/// spiral of chunks around it with PlayerSpawnFinder.getSpawnPosInChunk, then the bonus chest.
+pub fn World.worldgen_new_world(mut w: World) {
+    let .Some(held) = w.worldgen.remove(OVERWORLD_KEY) else { return }
+    let p = held
+    let origin: Option<(i32, i32)> = try { .Some(p.spawn_origin_chunk()?) } catch { worldgen.DataError { .. } => .None }
+    let tags = p.data.tags.clone()
+    let spawn_height = p.spawn_height()
+    w.worldgen.insert(OVERWORLD_KEY.clone(), move p)
+    let .Some((ox, oz)) = origin else { return }
+    w.core.spawn_x = ox * 16 + 8
+    w.core.spawn_y = spawn_height
+    w.core.spawn_z = oz * 16 + 8
+    let min_y = w.levels[OVERWORLD].level.dimension.min_y
+    for (dx, dz) in worldgen.initial_spawn_spiral() {
+        let (ccx, ccz) = (ox + dx, oz + dz)
+        w.worldgen_load_full(ccx, ccz)
+        // getSpawnPosInChunk reads only the chunk's own columns.
+        let .Some(chunk) = w.levels[OVERWORLD].level.chunks.get_cloned(world.chunk_key(ccx, ccz)) else { continue }
+        let void_air = w.levels[OVERWORLD].level.void_air
+        let found = worldgen.spawn_pos_in_chunk(ccx, ccz, min_y, false,
+            { (k: u64, x: i32, z: i32) -> i32 => chunk_height(chunk, tags, min_y, k, x, z) },
+            { (x: i32, y: i32, z: i32) -> u32 => chunk_block(chunk, min_y, void_air, x, y, z) })
+        if found is .Some((x, y, z)) {
+            w.core.spawn_x = x
+            w.core.spawn_y = y
+            w.core.spawn_z = z
+            break
+        }
+    }
+    if w.core.settings.bonus_chest {
+        // The feature reads and writes the 3 x 3 chunks around the spawn; vanilla loads them on use.
+        for dx in -1i32..=1 {
+            for dz in -1i32..=1 { w.worldgen_load_full((w.core.spawn_x >> 4) + dx, (w.core.spawn_z >> 4) + dz) }
+        }
+        let random = worldgen.Random.from_core(core.RandomSource.from_legacy(w.levels[OVERWORLD].level.rng))
+        let placed = try { worldgen.place_bonus_chest_at_spawn(mut w.levels[OVERWORLD].level, w.core.spawn_x, w.core.spawn_y, w.core.spawn_z, mut random)? } catch { worldgen.DataError { fault, detail } => {
+            w.core.logs.push("Cannot place the bonus chest: ${fault}: ${detail}")
+            false
+        } }
+        let _ = placed
+        w.levels[OVERWORLD].level.rng = random.to_core().to_legacy() ?? w.levels[OVERWORLD].level.rng
+    }
+}
+
+/// ServerChunkCache.getChunk(FULL) on the main thread: a one-tick UNKNOWN ticket at FULL.
+priv fn World.worldgen_load_full(mut w: World, cx: i32, cz: i32) {
+    if !w.levels[OVERWORLD].chunks.map.is_full(cx, cz) {
+        w.levels[OVERWORLD].chunks.map.add_ticket(world.Ticket { kind: .Unknown, x: cx, z: cz, level: world.LEVEL_FULL, timed: true, ticks_left: 1 })
+        w.apply_tickets(OVERWORLD)
+    }
+}

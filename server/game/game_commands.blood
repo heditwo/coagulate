@@ -125,52 +125,57 @@ pub fn World.advance_weather(mut w: World) {
     }
 }
 
+/// The next tick of a game time or clock: Java's long addition, which wraps at Long.MAX_VALUE.
+@overflow(wrap)
+priv fn java_next_tick(t: i64) -> i64 {
+    t + 1
+}
+
 /// One step of game time, unless the game is frozen (then only while stepping). Answers whether
 /// game time moved.
 pub fn World.advance(mut w: World, mut out: Vec<Outgoing>) -> bool needs { blocks.Host } {
     let run = !w.core.frozen || w.core.step_remaining > 0
+    // TickRateManager.tick: the end of a step sends nothing.
     if w.core.frozen && w.core.step_remaining > 0 {
         w.core.step_remaining -= 1
-        if w.core.step_remaining == 0 {
-            w.core.pending_ticking_step = true
-        }
     }
     if w.core.sprint_remaining > 0 {
         w.core.sprint_remaining -= 1
     }
     if run {
-        w.core.game_time += 1
+        w.core.game_time = java_next_tick(w.core.game_time)
         if w.core.rules.flag("advance_time") {
-            w.core.clock += 1
+            w.core.clock = java_next_tick(w.core.clock)
         }
         // ServerLevel.tick: the world border, then the weather.
         w.levels[OVERWORLD].level.border.tick()
         w.advance_weather()
+    }
+    // ServerLevel.tick: the night skip and the sky brightness come after the weather, also in a
+    // frozen tick.
+    w.sleep_level_tick(run, mut out)
+    if run {
         w.sync_level_view()
         // ServerLevel.tick: scheduled block and fluid ticks, the chunk source, then block events;
         // entities and block entities come after them (World.tick).
-        w.levels[OVERWORLD].level.game_time = w.core.game_time.to_i64()
+        w.levels[OVERWORLD].level.game_time = w.core.game_time
         w.sync_block_settings()
         w.levels[OVERWORLD].blocks.run_block_ticks(mut w.levels[OVERWORLD].level)
         w.levels[OVERWORLD].blocks.run_fluid_ticks(mut w.levels[OVERWORLD].level)
+        w.systems_after_fluid_ticks(mut out)
         w.tick_chunks(OVERWORLD)
         w.levels[OVERWORLD].blocks.run_block_events(mut w.levels[OVERWORLD].level)
+        // ServerLevel.runBlockEvents broadcasts each block event at once, inside the level tick.
+        w.dispatch_events(mut out)
     }
-    // ServerLevel.tick: a level without players or forced chunks stops its entities and block
-    // entities 300 ticks after the last one went.
-    if w.players.len() > 0 || w.levels[OVERWORLD].chunks.map.keeps_active() {
-        w.core.empty_time = 0
-    }
-    if run {
-        w.core.empty_time += 1
-    }
+    w.update_empty_time(OVERWORLD, run)
     w.send_state_changes(mut out)
     run
 }
 
 /// ServerLevel.tick after the entities: block entities, then the light updates of the tick.
 pub fn World.finish_level_tick(mut w: World, li: u64, run: bool, mut out: Vec<Outgoing>) needs { blocks.Host } {
-    if w.level_active() {
+    if w.level_active(li) {
         w.levels[li].blocks.tick_block_entities(mut w.levels[li].level, run)
         // Piston block entities push entities inside their tick (moveCollidedEntities).
         w.drain_entity_requests(li, mut out)
@@ -178,9 +183,21 @@ pub fn World.finish_level_tick(mut w: World, li: u64, run: bool, mut out: Vec<Ou
     w.run_light(li)
 }
 
-/// Entities and block entities tick (ServerLevel's emptyTime below 300).
-pub fn World.level_active(w: World) -> bool {
-    w.core.empty_time < EMPTY_LEVEL_TICKS
+/// ServerLevel.tick: a level without players or forced chunks of its own stops its entities and
+/// block entities 300 ticks after the last one went; each level counts its own emptyTime.
+pub fn World.update_empty_time(mut w: World, li: u64, run: bool) {
+    let has_player = w.players.find_index({ p => p.level == li }).is_some()
+    if has_player || w.levels[li].chunks.map.keeps_active() {
+        w.levels[li].empty_time = 0
+    }
+    if run {
+        w.levels[li].empty_time += 1
+    }
+}
+
+/// Entities and block entities of level li tick (its emptyTime below 300).
+pub fn World.level_active(w: World, li: u64) -> bool {
+    w.levels[li].empty_time < EMPTY_LEVEL_TICKS
 }
 
 pub const EMPTY_LEVEL_TICKS: u64 = 300
@@ -189,7 +206,7 @@ pub const EMPTY_LEVEL_TICKS: u64 = 300
 pub fn World.clock_states(w: World) -> Vec<coagulate.packets.Clock> {
     let rate: f32 = if w.core.rules.flag("advance_time") { 1.0 } else { 0.0 }
     // Clock 1 is minecraft:the_end, which follows the game time; clock 0 is the overworld day.
-    [coagulate.packets.Clock { id: 1, ticks: w.core.game_time.to_i64(), rate }, coagulate.packets.Clock { id: 0, ticks: w.core.clock, rate }]
+    [coagulate.packets.Clock { id: 1, ticks: w.core.game_time, rate }, coagulate.packets.Clock { id: 0, ticks: w.core.clock, rate }]
 }
 
 /// MinecraftServer.onGameRuleChanged: the packets a game rule sends when a command sets it
@@ -202,7 +219,7 @@ pub fn World.rule_changed(mut w: World, name: str, value: i64) {
             "reduced_debug_info" => .Some(coagulate.packets.entity_event(w.players[i].entity_id, if on { 22u8 } else { 23u8 })),
             "limited_crafting" => .Some(coagulate.packets.game_event(12, if on { 1.0 } else { 0.0 })),
             "immediate_respawn" => .Some(coagulate.packets.game_event(11, if on { 1.0 } else { 0.0 })),
-            "advance_time" => .Some(coagulate.packets.set_time(w.core.game_time.to_i64(), w.clock_states())),
+            "advance_time" => .Some(coagulate.packets.set_time(w.core.game_time, w.clock_states())),
             _ => .None,
         }
         per_player.push(packet)
@@ -214,6 +231,15 @@ pub fn World.rule_changed(mut w: World, name: str, value: i64) {
     }
 }
 
+/// ServerTickRateManager.updateStepTicks: Ticking Step to every player at once, with the ticks
+/// still to run (stepGameIfPaused, stopStepping).
+pub fn World.broadcast_ticking_step(mut w: World) {
+    let payload = coagulate.packets.ticking_step(w.core.step_remaining.to_i32())
+    for i in 0..w.players.len() {
+        w.players[i].outbox.push(payload.clone())
+    }
+}
+
 pub fn World.send_state_changes(mut w: World, mut out: Vec<Outgoing>) {
     w.send_disconnects(mut out)
     let payloads: Vec<Vec<u8>> = []
@@ -221,15 +247,11 @@ pub fn World.send_state_changes(mut w: World, mut out: Vec<Outgoing>) {
         w.core.pending_ticking_state = false
         payloads.push(coagulate.packets.ticking_state(w.core.tick_rate.to_f32(), w.core.frozen))
     }
-    if w.core.pending_ticking_step {
-        w.core.pending_ticking_step = false
-        payloads.push(coagulate.packets.ticking_step(w.core.step_remaining.to_i32()))
-    }
     if w.core.pending_clock {
         w.core.pending_clock = false
         let rate: f32 = if w.core.rules.flag("advance_time") { 1.0 } else { 0.0 }
         let clocks: Vec<coagulate.packets.Clock> = [coagulate.packets.Clock { id: 0, ticks: w.core.clock, rate }]
-        payloads.push(coagulate.packets.set_time(w.core.game_time.to_i64(), clocks))
+        payloads.push(coagulate.packets.set_time(w.core.game_time, clocks))
     }
     if w.core.pending_difficulty {
         w.core.pending_difficulty = false

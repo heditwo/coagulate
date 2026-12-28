@@ -11,13 +11,19 @@ from harness.diff import anvil, compare_runs, orchestrate, plan, snbt
 from harness.suite.restart import started
 from harness.suite.saved import block_data, component_value, saved_container
 
-VARIANTS = ("save_reload", "filled")
+VARIANTS = ("save_reload", "filled", "moving_piston")
 TICKS = (0, 1, 4, 20)
+PISTON_TICKS = (0, 1)
+MOVING = "minecraft:moving_piston[facing=east,type=normal]"
+HEAD = "minecraft:piston_head[facing=east,short=false,type=normal]"
+NO_ENTITY = "The target block is not a block entity"
 NAME = re.compile(r"minecraft:[a-z0-9_]+")
 
 
 def scenario(probes, *, reload=False):
     variant = probes[0]["variant"]
+    piston = variant == "moving_piston"
+    ticks = PISTON_TICKS if piston else TICKS
     steps, owners = [], {}
     seen = set()
     prelude = [] if reload else plan.PRELUDE
@@ -29,9 +35,11 @@ def scenario(probes, *, reload=False):
                 or not NAME.fullmatch(probe["entry"]) or not isinstance(block, str) or not NAME.fullmatch(block)
                 or probe["id"] != f"block_entity_type/{probe['entry'].removeprefix('minecraft:')}/{variant}"
                 or details.get("restart") is not True or details.get("client") is not False
-                or details.get("seed") != 123456789 or details.get("ticks") != list(TICKS)
+                or details.get("seed") != 123456789 or details.get("ticks") != list(ticks)
                 or (x % 16, y, z % 16) != (8, 65, 8) or (x, z) in seen):
             raise ValueError(f"invalid block entity probe: {probe['id']}")
+        if piston and (len(probes) != 1 or probe["entry"] != "minecraft:piston" or block != "minecraft:moving_piston"):
+            raise ValueError("moving piston requires a single piston target")
         if variant == "filled":
             if not isinstance(nbt, str) or any(c in nbt for c in "\r\n\0"):
                 raise ValueError("invalid fill data")
@@ -46,8 +54,15 @@ def scenario(probes, *, reload=False):
     if not reload:
         steps.append({"wait_ticks": 40})
     steps.append({"rcon": "tick freeze", "expect": "The game is frozen"})
+    if piston and not reload:
+        x, y, z = probes[0]["pos"]
+        for pos, state in ((x - 1, "piston[facing=east]"), (x - 2, "redstone_block")):
+            steps.append({"rcon": f"setblock {pos} {y} {z} minecraft:{state}",
+                          "expect": f"Changed the block at {pos}, {y}, {z}"})
+        # The piston block entity first exists after the block event runs.
+        steps.extend([{"rcon": "tick step 1", "expect": "Stepping 1 tick(s)"}, {"wait_ticks": 5}])
     steps.append({"rcon": "time query gametime"})
-    if not reload:
+    if not reload and not piston:
         for probe in probes:
             x, y, z = probe["pos"]
             details = probe["details"]
@@ -55,7 +70,7 @@ def scenario(probes, *, reload=False):
                 steps.append({"rcon": f"setblock {x} {height} {z} {state}",
                               "expect": f"Changed the block at {x}, {height}, {z}"})
     previous = 0
-    for tick in TICKS:
+    for tick in ticks:
         if tick:
             delta = tick - previous
             steps.extend([{"rcon": f"tick step {delta}", "expect": f"Stepping {delta} tick(s)"},
@@ -63,13 +78,23 @@ def scenario(probes, *, reload=False):
         steps.append({"rcon": "time query gametime"})
         for probe in probes:
             coords = " ".join(map(str, probe["pos"]))
-            owners[len(prelude) + len(steps)] = probe
+            if piston:
+                steps.append({"rcon": f"execute if block {coords} {HEAD if reload else MOVING}", "expect": "Test passed"})
+            owners[len(prelude) + len(steps)] = (probe, tick)
             steps.append({"rcon": f"data get block {coords}"})
         steps.append({"rcon": "time query gametime"})
         previous = tick
     steps.append({"save": True, "expect": "Saving the game (this may take a moment!)Saved the game"})
     return {"name": variant + ("--reload" if reload else ""), "profile": "flat-online",
             "prelude": prelude, "steps": steps}, owners
+
+
+def assign_reads(diffs, owners, phase):
+    for difference in diffs:
+        match = re.match(r"step (\d+) ", difference["key"])
+        if match and int(match[1]) in owners:
+            probe, tick = owners[int(match[1])]
+            difference.update(probe_id=probe["id"], phase=phase, tick=tick)
 
 
 def includes_fill(data, fill):
@@ -81,12 +106,20 @@ def includes_fill(data, fill):
     return data == fill
 
 
+def piston_data(probe, tick):
+    return dict(zip("xyz", map(str, probe["pos"])), id='"minecraft:piston"', facing="5b",
+                progress=("0.0f", "0.5f")[tick], source="1b", extending="1b", components={},
+                blockState={"id": '"minecraft:piston_head"',
+                            "properties": {"facing": '"east"', "type": '"normal"', "short": '"false"'}})
+
+
 def observations(scenario, owners, result):
     if (result.get("error") or result.get("errors") or result.get("scenario") != scenario["name"]
             or plan.check(scenario, result["steps"])):
         raise ValueError("incomplete block entity lane")
     phase = "reload" if scenario["name"].endswith("--reload") else "live"
-    clocks = iter([0] + [t for tick in TICKS for t in (tick, tick)])
+    ticks = PISTON_TICKS if scenario["name"].removesuffix("--reload") == "moving_piston" else TICKS
+    clocks = iter([0] + [t for tick in ticks for t in (tick, tick)])
     base = None
     reads = {}
     for index, step in enumerate(result["steps"]):
@@ -105,12 +138,24 @@ def observations(scenario, owners, result):
             if int(match[1]) != base + tick:
                 raise ValueError("wrong block entity clock")
         elif index in owners:
-            probe = owners[index]
+            probe, planned_tick = owners[index]
+            if tick != planned_tick:
+                raise ValueError("block entity query outside its tick window")
             if not isinstance(output, str):
                 raise ValueError("missing block entity output")
+            if probe["variant"] == "moving_piston":
+                if phase == "reload":
+                    if output != NO_ENTITY:
+                        raise ValueError("piston block entity remains after restart")
+                    reads[probe["id"], phase, tick] = HEAD
+                    continue
+                if output == NO_ENTITY:
+                    continue
             data = block_data(step)
             if data.get("id") != json.dumps(probe["entry"]):
                 raise ValueError("wrong block entity type")
+            if probe["variant"] == "moving_piston" and data != piston_data(probe, tick):
+                raise ValueError("wrong moving piston data")
             if phase == "live" and tick == 0 and probe["variant"] == "filled":
                 if not includes_fill(data, snbt.parse(probe["details"]["nbt"])):
                     raise ValueError("missing initial block entity contents")
@@ -122,8 +167,22 @@ def verify_save(folder, probes, reads, phase):
     chunks = anvil.read_chunks(folder / "world", typed=True)
     for probe in probes:
         key = probe["id"]
+        if probe["variant"] == "moving_piston":
+            from harness.diff.parity_lab import saved_state
+            state = saved_state(anvil.read_chunks(folder / "world"), probe["pos"])
+            if state != (HEAD if phase == "reload" else MOVING):
+                raise ValueError(f"wrong saved piston state: {state}")
+            if phase == "reload":
+                x, _, z = probe["pos"]
+                records = chunks[x >> 4, z >> 4].value["block_entities"].value
+                if any([record.value[k].value for k in "xyz"] == probe["pos"] for record in records):
+                    raise ValueError("saved piston block entity remains after restart")
+                continue
         saved = saved_container(chunks, tuple(probe["pos"]))
-        live = snbt.parse(reads[key, phase, TICKS[-1]])
+        if probe["variant"] == "moving_piston":
+            live = piston_data(probe, 1)
+        else:
+            live = snbt.parse(reads[key, phase, TICKS[-1]])
         if "keepPacked" in live or component_value(saved) != component_value(live | {"keepPacked": "0b"}):
             raise ValueError(f"{phase} saved block entity differs from final read: {key}")
 
@@ -174,5 +233,6 @@ def reload_batch(probes, out, env, lanes, diffs):
         except (OSError, RuntimeError, ValueError, KeyError, anvil.AnvilError, subprocess.CalledProcessError) as error:
             diffs.append({"kind": "run", "phase": "reload", "server": server, "error": str(error)})
     comparison = compare_runs.compare_scenario(str(folder))
+    assign_reads(comparison["diffs"], owners, "reload")
     (folder / "comparison.json").write_text(json.dumps(comparison, indent=1))
     diffs.extend(comparison["diffs"])

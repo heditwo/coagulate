@@ -12,6 +12,36 @@ from .trace import step_frames
 
 PLAYER = re.compile(r"\s+\S+\s+(\w+)(?:\s|$)")
 SOUND_ID = CLIENTBOUND["play"].index("sound")
+SADDLE_CASES = {"gameplay--saddle-pig", "gameplay--saddle-pig-audible", "gameplay--saddle-pig-delayed"}
+
+
+def sound_event(frame, step):
+    reader = Reader(bytes.fromhex(frame["hex"]))
+    try:
+        if reader.varint() != SOUND_ID:
+            raise DecodeError("Wrong sound packet ID")
+        event = sound(reader)
+        reader.end("sound")
+    except DecodeError as error:
+        raise ValueError(f"Invalid sound at step {step}: {error}") from error
+    return event
+
+
+def saddle_sounds(path, records, name):
+    interaction, = (i for i, row in enumerate(records) if row["kind"] == "interact")
+    seeds = []
+    for step, frame in step_frames(path, records, "s2c", {"sound"}, verify_clientbound=True):
+        event = sound_event(frame, step)
+        if canon.sound_name(event["sound"]) != "minecraft:entity.pig.saddle":
+            continue
+        if (step != interaction or frame["id"] != SOUND_ID or event["source"] != 6
+                or (event["x"], event["y"], event["z"]) != (44, 520, 44)
+                or event["volume"] != 1.0 or event["pitch"] != 1.0):
+            raise ValueError("Incorrect pig saddle sound")
+        seeds.append(event["seed"])
+    if len(seeds) != int(name == "gameplay--saddle-pig-delayed"):
+        raise ValueError("Incorrect pig saddle sound count")
+    return interaction, seeds
 
 
 def command_pitch(command):
@@ -45,14 +75,7 @@ def pitches(folder, records, *, seeds=None):
         for step, frame in step_frames(path, records, "s2c", {"sound"}):
             if step not in targets:
                 continue
-            reader = Reader(bytes.fromhex(frame["hex"]))
-            try:
-                if reader.varint() != SOUND_ID:
-                    raise DecodeError("Wrong sound packet ID")
-                event = sound(reader)
-                reader.end("sound")
-            except DecodeError as error:
-                raise ValueError(f"Invalid sound at step {step}: {error}") from error
+            event = sound_event(frame, step)
             if targets[step] == (canon.sound_name(event["sound"]), player):
                 found[step].append(event["pitch"])
                 if seeds is not None:

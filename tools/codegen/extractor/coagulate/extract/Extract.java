@@ -789,6 +789,11 @@ public final class Extract {
                 javaEnum(w, e[0], e[1]);
             }
             w.endArray();
+            w.name("tropical_fish_common_variants").beginArray();
+            for (net.minecraft.world.entity.animal.fish.TropicalFish.Variant v : net.minecraft.world.entity.animal.fish.TropicalFish.COMMON_VARIANTS) {
+                w.beginArray().value(v.pattern().ordinal()).value(v.baseColor().ordinal()).value(v.patternColor().ordinal()).endArray();
+            }
+            w.endArray();
             w.name("constants").beginArray();
             for (String[] c : CONSTANT_CLASSES) {
                 constants(w, c[0], c[1], c[2]);
@@ -853,6 +858,8 @@ public final class Extract {
         {"horse_markings", "net.minecraft.world.entity.animal.equine.Markings"},
         {"armadillo_state", "net.minecraft.world.entity.animal.armadillo.Armadillo$ArmadilloState"},
         {"copper_golem_state", "net.minecraft.world.entity.animal.golem.CopperGolemState"},
+        {"tropical_fish_pattern", "net.minecraft.world.entity.animal.fish.TropicalFish$Pattern"},
+        {"tropical_fish_base", "net.minecraft.world.entity.animal.fish.TropicalFish$Base"},
     };
 
     /** Classes whose static final number fields are protocol or save values: namespace, class, and the
@@ -906,6 +913,10 @@ public final class Extract {
             if (id != null) {
                 id.setAccessible(true);
                 w.name("id").value((Integer) id.invoke(v));
+            }
+            if (v instanceof net.minecraft.world.entity.animal.fish.TropicalFish.Pattern pattern) {
+                w.name("packed_id").value(pattern.getPackedId());
+                w.name("base").value(pattern.base().name());
             }
             if (v instanceof net.minecraft.world.entity.EquipmentSlot slot) {
                 w.name("index").value(slot.getIndex());

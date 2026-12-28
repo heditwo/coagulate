@@ -1,9 +1,6 @@
 // Vanilla's predicates in codec form: holder sets, MinMaxBounds, ItemPredicate with the data
 // component predicates, EntityPredicate, LocationPredicate, DamageSourcePredicate, BlockPredicate,
 // StatePropertiesPredicate and NbtPredicate.
-//
-// Not supported (the predicate answers false): `effects` in `potion_contents` (the potion
-// registry effects are not in pkg/vanilla yet) and fluid state properties.
 namespace loot
 
 /// The folder of a registry's tags: `minecraft:worldgen/biome` -> `worldgen/biome`.
@@ -298,8 +295,8 @@ pub fn component_predicate(sch: component.Schemas, kind: str, p: nbt.Tag, src: C
         if pc.get("potions") is .Some(set) {
             if potion.is_empty() || !holder_set_contains("minecraft:potion", set, potion) { return false }
         }
-        if pc.get("effects").is_some() { return false }
-        return true
+        let .Some(cp) = pc.get("effects") else { return true }
+        return element_collection(sch, "effect", cp.to_owned(), potion_all_effects(t, potion))
     }
     if kind == "custom_data" {
         let actual: nbt.Tag = if component_of(sch, src, "custom_data") is .Some(t) { nbt_predicate_tag(t) ?? component.empty_compound_tag() } else { component.empty_compound_tag() }
@@ -540,15 +537,12 @@ pub fn location_matches(sch: component.Schemas, pred: nbt.Tag, x: f64, y: f64, z
     }
     if c.get_compound("fluid") is .Some(fp) {
         let .Some(l) = info else { return false }
-        let fluid = vanilla.block.fluid(l.block_state)
         if fp.get("fluids") is .Some(set) {
-            let name = vanilla.Registry.FLUID.entry_name(fluid) ?? "minecraft:empty"
+            let name = vanilla.Registry.FLUID.entry_name(vanilla.block.fluid(l.block_state)) ?? "minecraft:empty"
             if !holder_set_contains("minecraft:fluid", set, name) { return false }
         }
-        // Coagulate gap: fluid state properties; an empty state predicate matches any.
         if fp.get("state") is .Some(sp) {
-            let any = if sp.as_compound() is .Some(sc) { sc.entries().is_empty() } else { false }
-            if !any { return false }
+            if !fluid_state_properties_match(sp, l.block_state) { return false }
         }
     }
     if c.get("can_see_sky") is .Some(v) {
@@ -615,9 +609,12 @@ priv fn slot_range_stacks(e: EntityInfo, range: str) -> Vec<component.Stack> {
         ("weapon.offhand", EQUIP_OFFHAND),
     ]
     let prefix: str = if range.ends_with(".*") { range[0..range.len() - 1].clone() } else { "" }
-    for pair in named {
-        let hit = if prefix.is_empty() { pair.0 == range } else { pair.0.starts_with(prefix) }
-        if hit { out.push(e.equipment.get_cloned(pair.1) ?? component.Stack.empty()) }
+    // Only a LivingEntity provides the equipment slots; other entities return no slot.
+    if e.living {
+        for pair in named {
+            let hit = if prefix.is_empty() { pair.0 == range } else { pair.0.starts_with(prefix) }
+            if hit { out.push(e.equipment.get_cloned(pair.1) ?? component.Stack.empty()) }
+        }
     }
     for s in e.slots {
         let hit = if prefix.is_empty() { s.slot == range } else { s.slot.starts_with(prefix) }
@@ -748,9 +745,26 @@ priv fn entity_sub_predicate(sch: component.Schemas, kind: str, p: nbt.Tag, e: E
         let .Some(cc) = p.as_compound() else { return true }
         for x in cc.entries() {
             let .Some(actual) = e.components.get(with_ns(x.key)) else { return false }
-            if !x.value.equivalent(actual) { return false }
+            // DataComponentExactPredicate compares decoded values: normalize the expected one.
+            let expected: nbt.Tag = if sch.component_by_name(with_ns(x.key)) is .Some(def) {
+                (try sch.normalize(def.node, x.value)).ok() ?? x.value.clone()
+            } else { x.value.clone() }
+            if !expected.equivalent(actual) { return false }
         }
         return true
+    }
+    if kind == "type_specific/lightning" {
+        if e.kind != "minecraft:lightning_bolt" { return false }
+        let .Some(lc) = p.as_compound() else { return true }
+        if lc.get("blocks_set_on_fire") is .Some(b) {
+            if !int_bounds(b, e.type_specific.get_i64("blocks_set_on_fire") ?? 0) { return false }
+        }
+        let .Some(found) = lc.get("entity_struck") else { return true }
+        let struck: nbt.Tag = found.to_owned()
+        for x in e.hit_entities {
+            if entity_matches(sch, struck, x, origin, ctx) { return true }
+        }
+        return false
     }
     if kind == "predicates" {
         let .Some(pc) = p.as_compound() else { return true }
@@ -815,7 +829,7 @@ priv fn entity_sub_predicate(sch: component.Schemas, kind: str, p: nbt.Tag, e: E
     if kind == "type_specific/player" {
         if e.kind != "minecraft:player" { return false }
         let .Some(pc) = p.as_compound() else { return true }
-        return player_predicate(pc.to_owned(), e)
+        return player_predicate(sch, pc.to_owned(), e, ctx)
     }
     false
 }
@@ -843,9 +857,8 @@ pub fn damage_source_matches(sch: component.Schemas, pred: nbt.Tag, origin: Opti
     true
 }
 
-/// PlayerPredicate.matches. Coagulate gap: stats, recipes, advancements, looking_at and input
-/// need facts that the entity info does not carry; a non-empty one does not match.
-priv fn player_predicate(pc: nbt.Compound, e: EntityInfo) -> bool {
+/// PlayerPredicate.matches. stats, recipes and advancements need PlayerFacts.detailed.
+priv fn player_predicate(sch: component.Schemas, pc: nbt.Compound, e: EntityInfo, ctx: Context) -> bool {
     if pc.get("level") is .Some(b) { if !int_bounds(b, e.player.level.to_i64()) { return false } }
     if pc.get_compound("food") is .Some(food) {
         if food.get("level") is .Some(b) { if !int_bounds(b, e.player.food.to_i64()) { return false } }
@@ -857,12 +870,68 @@ priv fn player_predicate(pc: nbt.Compound, e: EntityInfo) -> bool {
         } else { false }
         if !hit { return false }
     }
-    if pc.get_list("stats") is .Some(l) { if !l.is_empty() { return false } }
-    for key in ["recipes", "advancements"] {
-        if pc.get_compound(key) is .Some(m) { if !m.entries().is_empty() { return false } }
+    if pc.get_list("stats") is .Some(l) {
+        if !l.is_empty() && !e.player.detailed { return false }
+        for sm in l {
+            let .Some(sc) = sm.as_compound() else { return false }
+            let kind = with_ns((sc.get_str("type") ?? "").to_owned())
+            let key = with_ns((sc.get_str("stat") ?? "").to_owned())
+            let value: i64 = loop (i: u64 = 0) {
+                if i >= e.player.stats.len() { break 0 }
+                let (k, s, v) = e.player.stats[i]
+                if k == kind && s == key { break v.to_i64() }
+                continue(i + 1)
+            }
+            if sc.get("value") is .Some(b) { if !int_bounds(b, value) { return false } }
+        }
     }
-    if pc.contains("looking_at") { return false }
-    if pc.get_compound("input") is .Some(i) { if !i.entries().is_empty() { return false } }
+    if pc.get_compound("recipes") is .Some(m) {
+        if !m.entries().is_empty() && !e.player.detailed { return false }
+        for r in m.entries() {
+            if e.player.recipes.contains(with_ns(r.key)) != tag_bool(r.value) { return false }
+        }
+    }
+    if pc.get_compound("advancements") is .Some(m) {
+        if !m.entries().is_empty() && !e.player.detailed { return false }
+        for a in m.entries() {
+            let id = with_ns(a.key)
+            let found = loop (i: u64 = 0) {
+                if i >= e.player.advancements.len() { break Option<u64>.None }
+                if e.player.advancements[i].id == id { break .Some(i) }
+                continue(i + 1)
+            }
+            let .Some(i) = found else { return false }
+            let facts = e.player.advancements[i]
+            if a.value.as_compound() is .Some(cm) {
+                for c in cm.entries() {
+                    let done: Option<bool> = loop (k: u64 = 0) {
+                        if k >= facts.criteria.len() { break .None }
+                        if facts.criteria[k].0 == c.key { break .Some(facts.criteria[k].1) }
+                        continue(k + 1)
+                    }
+                    let .Some(d) = done else { return false }
+                    if d != tag_bool(c.value) { return false }
+                }
+            } else if facts.done != tag_bool(a.value) {
+                return false
+            }
+        }
+    }
+    if pc.get("looking_at") is .Some(lp) {
+        let .Some(target) = e.looking_at.get_view(0) else { return false }
+        // EntityPredicate.matches(player, entity): the origin is the player position.
+        if !entity_matches(sch, lp.to_owned(), target, .Some(e.pos), ctx) { return false }
+    }
+    if pc.get_compound("input") is .Some(i) {
+        // InputPredicate: absent keys match.
+        let keys: Vec<(str, u8)> = [("forward", 1), ("backward", 2), ("left", 4), ("right", 8), ("jump", 16), ("sneak", 32), ("sprint", 64)]
+        for (key, bit) in keys {
+            if i.get(key) is .Some(v) {
+                let on = (e.player.input & bit) != 0
+                if on != tag_bool(v) { return false }
+            }
+        }
+    }
     true
 }
 
@@ -908,6 +977,29 @@ priv fn element_collection(sch: component.Schemas, kind: str, pred: nbt.Tag, ele
     true
 }
 
+/// PotionContents.getAllEffects in the MobEffectInstance codec form: the potion's registry
+/// effects, then the custom effects.
+priv fn potion_all_effects(contents: nbt.Tag, potion: str) -> Vec<nbt.Tag> {
+    let out: Vec<nbt.Tag> = []
+    if !potion.is_empty() {
+        if vanilla.Registry.POTION.entry_id(with_ns(potion)) is .Some(id) {
+            for e in vanilla.potion.effects(id) {
+                let c = nbt.Compound.new()
+                c.put_string("id", vanilla.Registry.MOB_EFFECT.entry_name(e.effect) ?? "")
+                c.put_int("amplifier", e.amplifier)
+                c.put_int("duration", e.duration)
+                c.put_bool("ambient", e.ambient)
+                c.put_bool("show_particles", e.visible)
+                out.push(nbt.Tag.compound(c))
+            }
+        }
+    }
+    if contents.as_compound() is .Some(cc) {
+        if cc.get_list("custom_effects") is .Some(list) { for e in list { out.push(e.clone()) } }
+    }
+    out
+}
+
 /// The element predicates of the data component predicates: AttributeModifiersPredicate.
 /// EntryPredicate, FireworkPredicate and the two book PagePredicates.
 priv fn element_matches(sch: component.Schemas, kind: str, pred: nbt.Tag, e: nbt.Tag) -> bool {
@@ -930,6 +1022,29 @@ priv fn element_matches(sch: component.Schemas, kind: str, pred: nbt.Tag, e: nbt
         if p.get_str("slot") is .Some(slot) { if (ec.get_str("slot") ?? "any") != slot { return false } }
         return true
     }
+    if kind == "effect" {
+        // MobEffectsPredicate.test: the entry of the instance's effect, then its bounds.
+        let id = with_ns((ec.get_str("id") ?? "").to_owned())
+        let found: Option<nbt.Tag> = loop (k: u64 = 0) {
+            let entries = p.entries()
+            if k >= entries.len() { break .None }
+            if with_ns(entries[k].key) == id { break .Some(entries[k].value.clone()) }
+            continue(k + 1)
+        }
+        let .Some(ip) = found else { return false }
+        let .Some(ic) = ip.as_compound() else { return true }
+        if ic.get("amplifier") is .Some(b) { if !int_bounds(b, ec.get_i64("amplifier") ?? 0) { return false } }
+        if ic.get("duration") is .Some(b) { if !int_bounds(b, ec.get_i64("duration") ?? 0) { return false } }
+        if ic.get("ambient") is .Some(v) {
+            let actual = if ec.get("ambient") is .Some(x) { tag_bool(x) } else { false }
+            if actual != tag_bool(v) { return false }
+        }
+        if ic.get("visible") is .Some(v) {
+            let actual = if ec.get("show_particles") is .Some(x) { tag_bool(x) } else { true }
+            if actual != tag_bool(v) { return false }
+        }
+        return true
+    }
     if kind == "explosion" {
         if p.get_str("shape") is .Some(shape) { if (ec.get_str("shape") ?? "") != shape { return false } }
         for (want, have) in [("has_twinkle", "has_twinkle"), ("has_trail", "has_trail")] {
@@ -941,4 +1056,55 @@ priv fn element_matches(sch: component.Schemas, kind: str, pred: nbt.Tag, e: nbt
         return true
     }
     false
+}
+
+/// The properties of the fluid state of a block state (FlowingFluid: `source` and `level` 1 to
+/// 8). LiquidBlock maps the block level 0 to the source (level 8), 1 to 7 to the amount 8 minus
+/// the level, and 8 or more to the amount 8; any other block with a fluid has its source. The
+/// empty fluid has no properties.
+priv fn fluid_state_properties(state: u32) -> Vec<(str, str, Vec<str>)> {
+    let fluid = vanilla.Registry.FLUID.entry_name(vanilla.block.fluid(state)) ?? "minecraft:empty"
+    if fluid == "minecraft:empty" { return [] }
+    let block_level = liquid_block_level(state)
+    let source = block_level == 0
+    let amount = if source || block_level >= 8 { 8 } else { 8 - block_level }
+    let levels: Vec<str> = []
+    for i in 1..=8 { levels.push("$i") }
+    [("source", if source { "true" } else { "false" }, ["true", "false"]), ("level", "$amount", levels)]
+}
+
+/// StatePropertiesPredicate.matches on a FluidState.
+priv fn fluid_state_properties_match(props: nbt.Tag, state: u32) -> bool {
+    let .Some(c) = props.as_compound() else { return true }
+    let known = fluid_state_properties(state)
+    for e in c.entries() {
+        let found = loop (i: u64 = 0) {
+            if i >= known.len() { break Option<u64>.None }
+            if known[i].0 == e.key { break .Some(i) }
+            continue(i + 1)
+        }
+        let .Some(i) = found else { return false }
+        let (_, actual, values) = known[i]
+        if e.value.as_str() is .Some(text) {
+            if actual != text { return false }
+            continue
+        }
+        let .Some(range) = e.value.as_compound() else { return false }
+        if range.get_str("min") is .Some(lo) {
+            let .Some(o) = property_order(values, actual, lo) else { return false }
+            if o < 0 { return false }
+        }
+        if range.get_str("max") is .Some(hi) {
+            let .Some(o) = property_order(values, actual, hi) else { return false }
+            if o > 0 { return false }
+        }
+    }
+    true
+}
+
+/// The level of a liquid block (water or lava), else 0.
+priv fn liquid_block_level(state: u32) -> i64 {
+    let name = vanilla.block.name(vanilla.block.block_of(state) ?? 0) ?? ""
+    if name != "minecraft:water" && name != "minecraft:lava" { return 0 }
+    (try std.num.parse_i64(vanilla.block.value(state, "level") ?? "0")).ok() ?? 0
 }

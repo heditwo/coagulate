@@ -2,7 +2,7 @@
 
 Data packs of Minecraft Java Edition 26.4.1: the pack repository, `pack.mcmeta`, and the pack selection of a world. The behaviour follows the vanilla classes in `net.minecraft.server.packs` and `MinecraftServer.configurePackRepository`. Function execution is in `pkg/commands`.
 
-Dependencies: `core`, `nbt`, `component`, `commands`. Caps: none (tests: `.Fs`).
+Dependencies: `core`, `nbt`, `component`, `gameplay`, `commands`. Caps: none (tests: `.Fs`).
 
 ## Use from the server
 
@@ -48,12 +48,16 @@ state.functions = datapack.load_function_library(mut resources, tree, function_p
 | `functions.blood` | `ServerFunctionLibrary.reload` into `commands.FunctionLibrary` |
 | `pack_command.blood` | `DataPackCommand` (list, enable, disable), `ReloadCommand`, `Pack.getChatLink` |
 | `pack_create.blood` | `DataPackCommand.createPack`, `FileUtil` name checks, Gson pretty JSON |
+| `zip.blood` | `ZipFile` central directory (Zip64), stored and deflated entries; `FilePackResources` |
+| `json_files.blood` | `SimpleJsonResourceReloadListener.prepare` up to the codec, `FileToIdConverter` |
+| `symlinks.blood` | `allowed_symlinks.txt` (`PathAllowList`), `DirectoryValidator` |
+| `registry_loader.blood` | `RegistryDataLoader` for pack registries (`ResourceManagerRegistryLoadTask`, the reloadable registries) |
+| `reload_data.blood` | `ReloadableServerResources.loadResources`: registries, recipes, advancements, functions |
 | `javahash.blood` | Java HashMap iteration order |
 | `configure.blood` | `DataPackConfig` (`PackConfig`), `WorldDataConfiguration`, `configurePackRepository` |
 
 ## Gaps
 
-- Zip packs are not read.
+- The "Non [a-z0-9_.-] character in namespace" warnings are not logged.
 - The regex subset has a compile budget and a match step budget; a filter pattern over a budget fails or does not match, where Java has no limit.
-- Symbolic links are refused without the `allowed_symlinks.txt` check.
 - Gson strict mode and std.json can differ on rare inputs (for example duplicate keys).

@@ -24,6 +24,8 @@ pub struct Chunks {
     light_filters: Map<i64, (u64, u64)> = Map.new()
     /// The error lines of the chunk load, for the server log (ChunkMap's load failures).
     load_errors: Vec<str> = []
+    /// The largest decompressed chunk that loads read (pkg/anvil's limit; tests lower it).
+    read_max_bytes: u64 = anvil.DEFAULT_MAX_CHUNK_BYTES
     /// The chunk of each player's loading ticket, by entity id.
     player_tickets: Map<i32, i64> = Map.new()
 }
@@ -179,6 +181,10 @@ priv fn World.write_chunk(mut w: World, li: u64, key: i64) {
     }
     w.levels[li].level.chunks.insert(key, c)
     w.levels[li].chunks.map.wrote(key, copy.status)
+    // LevelChunk ticks as SerializableChunkData packs them, relative to the save's game time.
+    let now = w.core.game_time
+    copy.saved_block_ticks = w.levels[li].level.block_ticks.pack(copy.x, copy.z, now)
+    copy.saved_fluid_ticks = w.levels[li].level.fluid_ticks.pack(copy.x, copy.z, now)
     // The disk copy is what a later load reads back, with vanilla's saved palette order.
     let saved = copy.clone()
     saved.sections = copy.sections.map({ s => s.as_saved() })
@@ -186,9 +192,14 @@ priv fn World.write_chunk(mut w: World, li: u64, key: i64) {
     // The order a later load reads the block entities back in: the order the file lists them.
     let keys: Vec<i64> = copy.block_entities.keys()
     keys.sort()
-    saved.saved_block_entity_order = keys.map({ k => world.block_entity_pos(copy.x, copy.z, k) })
+    let order: Vec<(i32, i32, i32)> = []
+    for k in keys {
+        let pos = world.block_entity_pos(copy.x, copy.z, k)
+        if !copy.pending_block_entities.contains(pos) { order.push(pos) }
+    }
+    saved.saved_block_entity_order = order
     w.levels[li].chunks.disk.insert(key, saved)
-    w.levels[li].chunks.writes.push((copy, w.core.game_time.to_i64()))
+    w.levels[li].chunks.writes.push((copy, w.core.game_time))
 }
 
 /// What a package answers for its region folder data of a chunk at a save or an unload.
@@ -334,8 +345,16 @@ pub fn World.apply_tickets(mut w: World, li: u64) {
         }
         w.levels[li].level.put(chunk)
         if loaded {
-            if w.levels[li].level.chunks.get_view(key) is .Some(c) {
-                w.levels[li].register_loaded_block_entities(c.saved_block_entity_order)
+            let saved: Option<(Vec<(i32, i32, i32)>, Vec<world.SavedTick>, Vec<world.SavedTick>)> = match w.levels[li].level.chunks.get_view(key) {
+                .Some(c) => .Some((c.saved_block_entity_order.clone(), c.saved_block_ticks.clone(), c.saved_fluid_ticks.clone())),
+                .None => .None,
+            }
+            if saved is .Some((order, block_ticks, fluid_ticks)) {
+                w.levels[li].register_loaded_block_entities(order.view_of())
+                // LevelChunk.registerTickContainerInLevel: the saved ticks join the level's.
+                let now = w.core.game_time
+                w.levels[li].level.block_ticks.unpack(block_ticks.view_of(), now)
+                w.levels[li].level.fluid_ticks.unpack(fluid_ticks.view_of(), now)
             }
             w.systems_chunk_loaded(li, x, z)
         }
@@ -354,7 +373,13 @@ pub fn World.apply_tickets(mut w: World, li: u64) {
             .None => world.STATUS_EMPTY,
         }
         // A world generator raises the chunk itself and puts the content into the level.
-        let generated_by_system = now > status_before && w.systems_generate(x, z, status_before, now)
+        let generation = if now > status_before { w.systems_generate(li, x, z, status_before, now) } else { Generation.NotHandled }
+        // A failed generation leaves the chunk as it was: no new status, no save, no light.
+        if generation == .Failed {
+            w.levels[li].chunks.map.generation_failed(key, status_before)
+            continue
+        }
+        let generated_by_system = generation == .Generated
         let .Some(stored) = w.levels[li].level.chunks.remove(key) else { continue }
         let c = stored
         let had = status_before
@@ -509,11 +534,6 @@ priv fn on_tracked_border(p: Player, x: i32, z: i32) -> bool {
     false
 }
 
-/// Whether game logic sees the chunk: a full chunk at level 33 or below.
-pub fn World.chunk_ready(w: World, li: u64, cx: i32, cz: i32) -> bool {
-    w.levels[li].chunks.map.is_full(cx, cz)
-}
-
 /// The chunks in Chebyshev rings around each source, nearest ring first, in the order fastutil's
 /// Long2ByteOpenHashMap iterates them.
 // TODO(parity): vanilla fills these maps in DynamicGraphMinFixedPoint's update order, which can
@@ -547,7 +567,26 @@ priv fn ring_order(sources: Vec<(i32, i32)>, radius: i32) -> Vec<(i32, i32)> {
 /// ServerChunkCache.tickChunks: spawning chunks shuffled with the level random (inhabited time,
 /// thunder), then ServerLevel.tickChunk for each entity-ticking chunk (precipitation draws,
 /// random block ticks).
+/// DistanceManager.getNaturalSpawnChunkCount: the chunks within 8 chunks (Chebyshev) of a player
+/// that the chunk map does not skip (spectators count while spectators_generate_chunks is on).
+pub fn World.natural_spawn_chunk_count(w: World) -> u64 {
+    let near: Set<i64> = Set.new()
+    let spectators = w.core.rules.flag("spectators_generate_chunks")
+    for p in w.players {
+        if p.game_mode == 3 && !spectators { continue }
+        let (pcx, pcz) = (chunk_of(p.x), chunk_of(p.z))
+        for dz in 0..17 {
+            for dx in 0..17 {
+                near.insert(world.chunk_key(pcx + dx.to_i32() - 8, pcz + dz.to_i32() - 8))
+            }
+        }
+    }
+    near.len()
+}
+
 pub fn World.tick_chunks(mut w: World, li: u64) needs { blocks.Host } {
+    // ServerChunkCache.tickChunks: the spawn state of this tick, before the spawning chunks.
+    w.systems_spawn_state(li)
     let speed = w.core.rules.int("random_tick_speed")
     let sources: Vec<(i32, i32)> = []
     for p in w.players {
@@ -560,8 +599,8 @@ pub fn World.tick_chunks(mut w: World, li: u64) needs { blocks.Host } {
         if !w.levels[li].chunks.map.is_block_ticking(x, z) || !w.levels[li].chunks.map.is_full(x, z) {
             continue
         }
-        let cx = (x * 16 + 8).to_f64()
-        let cz = (z * 16 + 8).to_f64()
+        let cx = world.section_to_block(x, 8).to_f64()
+        let cz = world.section_to_block(z, 8).to_f64()
         let near = w.players.find_index({ p => p.game_mode != 3 && p.level == li && (cx - p.x) * (cx - p.x) + (cz - p.z) * (cz - p.z) < 16384.0 })
         if near is .Some(_) {
             spawning.push((x, z))
@@ -588,7 +627,7 @@ pub fn World.tick_chunks(mut w: World, li: u64) needs { blocks.Host } {
             // TODO(entities): lightning bolts and skeleton horse traps (ServerLevel.tickThunder).
             let _ = key
         }
-        // TODO(entities): NaturalSpawner.spawnForChunk.
+        w.systems_spawn_for_chunk(li, x, z)
     }
     let simulating: Vec<(i32, i32)> = []
     let distance = std.num.clamp(w.core.settings.simulation_distance.to_i32(), 2, 32)
@@ -611,11 +650,15 @@ pub fn World.tick_chunks(mut w: World, li: u64) needs { blocks.Host } {
             if w.levels[li].level.rng.next_int_bound(48) == 0 {
                 // TODO(weather): tickPrecipitation (ice, snow and cauldrons); the position still
                 // advances the random tick value as in vanilla.
-                let _ = w.levels[li].level.random.next(x * 16, 0, z * 16)
+                let _ = w.levels[li].level.random.next(world.section_to_block(x, 0), 0, world.section_to_block(z, 0))
             }
         }
         let ticker = w.levels[li].level.random
         w.levels[li].blocks.random_tick_chunk(mut w.levels[li].level, x, z, speed, mut ticker)
         w.levels[li].level.random = ticker
+    }
+    // ServerLevel.tickCustomSpawners after the ticking chunks, while spawn_mobs is on.
+    if w.core.rules.flag("spawn_mobs") {
+        w.systems_custom_spawners(li)
     }
 }

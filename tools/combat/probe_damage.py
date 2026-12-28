@@ -80,7 +80,7 @@ def start_server():
             "server-ip=127.0.0.1",
             "white-list=false",
             "spawn-protection=0",
-            "gamemode=creative",
+            f"gamemode={os.environ.get('COMBAT_GAMEMODE', 'creative')}",
             "difficulty=normal",
             "view-distance=2",
             "simulation-distance=2",
@@ -88,12 +88,16 @@ def start_server():
             "spawn-monsters=false",
             "motd=combat-probe",
             "pause-when-empty-seconds=0",
+            *([f"level-type={os.environ['COMBAT_LEVEL_TYPE']}"] if os.environ.get("COMBAT_LEVEL_TYPE") else []),
             "",
         ])
     )
     log = open(LAB / "server.log", "w")
+    # COMBAT_SERVER=coagulate runs the Coagulate binary with the same properties.
+    binary = os.environ.get("COMBAT_SERVER_BIN")
+    command = [binary] if binary else [java_bin(), "-Xmx1G", "-Xms256M", "-jar", str(JAR), "nogui"]
     proc = subprocess.Popen(
-        [java_bin(), "-Xmx1G", "-Xms256M", "-jar", str(JAR), "nogui"],
+        command,
         cwd=LAB,
         stdout=log,
         stderr=subprocess.STDOUT,
@@ -218,6 +222,20 @@ def run_cases(rcon):
         cmd("data get entity @e[tag=tick,limit=1] active_effects")
         time.sleep(seconds + 1)
         lines.append(f"CASE pig {label}: {cmd('data get entity @e[tag=tick,limit=1] Health')}")
+    cmd("kill @e[tag=tick]")
+    cmd("summon minecraft:husk 0 100 0 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Tags:[\"prot\"]}")
+    cmd("item replace entity @e[tag=prot,limit=1] armor.chest with minecraft:diamond_chestplate[enchantments={\"minecraft:protection\":4}]")
+    before = health_of(cmd("data get entity @e[tag=prot,limit=1] Health"))
+    cmd("damage @e[tag=prot,limit=1] 10 minecraft:mob_attack")
+    after = health_of(cmd("data get entity @e[tag=prot,limit=1] Health"))
+    lines.append(f"CASE protection IV chestplate 10: {before} -> {after} loss={before - after}")
+    time.sleep(2)
+    cmd("item replace entity @e[tag=prot,limit=1] armor.chest with minecraft:diamond_chestplate[enchantments={\"minecraft:fire_protection\":4}]")
+    before = health_of(cmd("data get entity @e[tag=prot,limit=1] Health"))
+    cmd("damage @e[tag=prot,limit=1] 5 minecraft:in_fire")
+    after = health_of(cmd("data get entity @e[tag=prot,limit=1] Health"))
+    lines.append(f"CASE fire protection IV chestplate in_fire 5: {before} -> {after} loss={before - after}")
+    cmd("kill @e[tag=prot]")
     cmd("summon minecraft:zombie 4 100 4 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b}")
     deaths = [
         ("generic", "minecraft:generic", ""),
@@ -249,7 +267,7 @@ def main():
         rcon.close()
         out.write_text(text)
         print(text)
-        log = (LAB / "logs" / "latest.log").read_text(errors="replace")
+        log = (LAB / "server.log").read_text(errors="replace")
         for line in log.splitlines():
             if "Named entity" in line:
                 print("DEATH", line.split("died: ", 1)[-1])

@@ -36,9 +36,34 @@ priv fn strip_zip(name: str) -> str {
     if name.ends_with(".zip") { name[0..name.len() - 4].clone() } else { name.clone() }
 }
 
+/// The regular file that `path` names after following links (at most `std.path.MAX_SYMLINKS`, as the
+/// OS does); a relative target is relative to the link's folder.
+pub fn follow_links(path: str) -> Option<str> needs { std.sys.Fs } {
+    let at = path.clone()
+    for _ in 0..std.path.MAX_SYMLINKS + 1 {
+        let kind: Option<std.sys.FileKind> = try { .Some(std.sys.Fs.lstat(at)?.kind) } catch { std.sys.IoError { .. } => .None }
+        match kind {
+            .Some(.File) => return .Some(at),
+            .Some(.Symlink) => {
+                let target: Option<str> = try { .Some(std.sys.Fs.read_link(at)?) } catch { std.sys.IoError { .. } => .None }
+                let .Some(t) = target else { return .None }
+                at = if t.starts_with("/") { t } else { std.path.join(std.path.parent(at) ?? ".", t) }
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
 /// `FolderRepositorySource.loadPacks` (World) and `BuiltInPackSource.discoverPacksInPath`
 /// (Feature). The world folder is made when it is missing.
 pub fn discover_folder(dir: str, source: PackSource) -> Discovery needs { std.sys.Fs } {
+    discover_folder_with(dir, source, SymlinkPolicy.none())
+}
+
+/// `discover_folder` with the symbolic links that allowed_symlinks.txt allows
+/// (`PackDetector.detectPackResources` with the world's `DirectoryValidator`).
+pub fn discover_folder_with(dir: str, source: PackSource, links: SymlinkPolicy) -> Discovery needs { std.sys.Fs } {
     let packs: Vec<Pack> = []
     let log: Vec<str> = []
     if source == .World {
@@ -54,20 +79,47 @@ pub fn discover_folder(dir: str, source: PackSource) -> Discovery needs { std.sy
         return Discovery { packs, log }
     }
     for e in entries {
-        let path = std.path.join(dir, e.name)
-        match e.kind {
+        let entry_path = std.path.join(dir, e.name)
+        let path = entry_path.clone()
+        let kind = e.kind
+        if kind == .Symlink {
+            let read: Option<str> = try { .Some(std.sys.Fs.read_link(entry_path)?) } catch { std.sys.IoError { .. } => .None }
+            let .Some(target) = read else {
+                log.push("Failed to read properties of '$entry_path', ignoring")
+                continue
+            }
+            if !links.allows(target) {
+                log.push("Ignoring potential pack entry: ${forbidden_message(entry_path, [(entry_path.clone(), target.clone())])}")
+                continue
+            }
+            path = target
+            kind = try { std.sys.Fs.lstat(path)?.kind } catch { std.sys.IoError { .. } => .Other }
+        }
+        if kind == .Dir {
+            let .Some(issues) = forbidden_links_in(path, links) else {
+                log.push("Failed to read properties of '$entry_path', ignoring")
+                continue
+            }
+            if !issues.is_empty() {
+                log.push("Ignoring potential pack entry: ${forbidden_message(path, issues)}")
+                continue
+            }
+        }
+        match kind {
             .Dir => {
                 let meta_path = std.path.join(path, "pack.mcmeta")
-                let is_file = try { std.sys.Fs.lstat(meta_path)?.kind == .File } catch { std.sys.IoError { .. } => false }
+                // Files.isRegularFile follows a link; the walk above has already checked that it is allowed.
+                let resolved = follow_links(meta_path)
+                let is_file = resolved.is_some()
                 if !is_file {
-                    log.push("Found non-pack entry '$path', ignoring")
+                    log.push("Found non-pack entry '$entry_path', ignoring")
                     continue
                 }
                 let (id, title) = match source {
                     .World => ("file/${e.name}", e.name.clone()),
                     _ => (e.name.clone(), e.name.clone()),
                 }
-                let read: Option<str> = try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(meta_path, MAX_META_BYTES)?)) } catch { std.sys.IoError { .. } => .None }
+                let read: Option<str> = try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(resolved ?? meta_path, MAX_META_BYTES)?)) } catch { std.sys.IoError { .. } => .None }
                 let .Some(text) = read else {
                     log.push("Failed to read properties of '$path', ignoring")
                     continue
@@ -87,16 +139,47 @@ pub fn discover_folder(dir: str, source: PackSource) -> Discovery needs { std.sy
                 })
             },
             .File => {
-                if e.name.ends_with(".zip") {
-                    // GAP: zip packs are not read yet.
-                    log.push("Can't open pack archive at $path")
-                } else {
-                    log.push("Found non-pack entry '$path', ignoring")
+                if !path.ends_with(".zip") {
+                    log.push("Found non-pack entry '$entry_path', ignoring")
+                    continue
                 }
-                let _ = strip_zip(e.name)
+                let (id, title) = match source {
+                    .World => ("file/${e.name}", e.name.clone()),
+                    _ => (strip_zip(e.name), strip_zip(e.name)),
+                }
+                let index: Option<Vec<ZipEntryInfo>> = try { .Some(read_zip_index(path)?) } catch { ZipError { .. } => .None }
+                let .Some(entries) = index else {
+                    log.push("Failed to open pack $path")
+                    log.push("Missing metadata in pack $id")
+                    continue
+                }
+                let text: Option<str> = match zip_meta_entry(entries) {
+                    .None => .None,
+                    .Some(m) => {
+                        let read: Option<Vec<u8>> = try { .Some(read_zip_entry(path, m, MAX_META_BYTES)?) } catch { ZipError { .. } => .None }
+                        let .Some(bytes) = read else {
+                            log.push("Failed to read pack $id metadata")
+                            continue
+                        }
+                        .Some(std.text.from_utf8_lossy(bytes))
+                    },
+                }
+                let meta_read = read_pack_meta(id, text, current_format())
+                for line in meta_read.log { log.push(line.clone()) }
+                let .Some(meta) = meta_read.meta else { continue }
+                packs.push(Pack {
+                    id,
+                    title: commands.literal(title),
+                    source,
+                    meta,
+                    required: false,
+                    position: .Top,
+                    fixed_position: false,
+                    root: .Some(path.clone()),
+                    archive: .Some(entries),
+                })
             },
-            .Symlink => log.push("Ignoring potential pack entry: $path"),
-            .Other => log.push("Found non-pack entry '$path', ignoring"),
+            .Symlink | .Other => log.push("Found non-pack entry '$entry_path', ignoring"),
         }
     }
     Discovery { packs, log }
@@ -106,14 +189,18 @@ pub fn discover_folder(dir: str, source: PackSource) -> Discovery needs { std.sy
 /// in `feature_dir` (the `data/minecraft/datapacks` folder of the vanilla jar), then the world
 /// folder.
 pub fn discover_server_packs(feature_dir: Option<str>, world_dir: str) -> Discovery needs { std.sys.Fs } {
+    discover_server_packs_with(feature_dir, world_dir, SymlinkPolicy.none())
+}
+
+pub fn discover_server_packs_with(feature_dir: Option<str>, world_dir: str, links: SymlinkPolicy) -> Discovery needs { std.sys.Fs } {
     let packs: Vec<Pack> = [vanilla_pack()]
     let log: Vec<str> = []
     if feature_dir is .Some(dir) {
-        let found = discover_folder(dir, .Feature)
+        let found = discover_folder_with(dir, .Feature, links)
         for p in move found.packs { packs.push(p) }
         for l in found.log { log.push(l.clone()) }
     }
-    let world = discover_folder(world_dir, .World)
+    let world = discover_folder_with(world_dir, .World, links)
     for p in move world.packs { packs.push(p) }
     for l in world.log { log.push(l.clone()) }
     Discovery { packs, log }

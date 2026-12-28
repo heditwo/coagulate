@@ -103,7 +103,7 @@ def complete_trace(path, *, authenticated=False):
     return False
 
 
-def step_frames(path, records, direction, names, *, authenticated=False):
+def step_frames(path, records, direction, names, *, authenticated=False, verify_clientbound=False):
     starts = [row["start"] for row in records]
     markers = {"ping_request"} if direction == "c2s" else {"pong_response", "system_chat"}
     frames = []
@@ -116,6 +116,14 @@ def step_frames(path, records, direction, names, *, authenticated=False):
                 if authenticated and frame.get("encryption", {}).get("authenticated") is not True:
                     return
                 break
+            if verify_clientbound and frame.get("dir") == "s2c" and frame.get("state") == "play":
+                try:
+                    packet, _ = wire.split_id(bytes.fromhex(frame["hex"]))
+                except wire.DecodeError as error:
+                    raise ValueError("Invalid clientbound packet ID") from error
+                if (type(frame.get("id")) is not int or packet != frame["id"]
+                        or not 0 <= packet < len(CLIENTBOUND["play"]) or CLIENTBOUND["play"][packet] != frame["name"]):
+                    raise ValueError("Wrong clientbound packet identity")
             if (frame.get("dir") == direction and frame.get("state") == "play"
                     and (frame["name"] in names or frame["name"] in markers)):
                 frames.append(frame)

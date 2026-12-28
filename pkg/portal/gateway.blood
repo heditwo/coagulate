@@ -1,0 +1,135 @@
+// TheEndGatewayBlockEntity: where an End gateway sends an entity, and where a new exit gateway
+// goes (findOrCreateValidTeleportPos). The functions read only loaded chunks and give None when
+// they need one that is not loaded; vanilla loads it, so the server must load it first.
+namespace portal
+
+/// ChunkAccess.getHighestFilledSectionIndex == -1: every section of the chunk has only air.
+/// None when the chunk is not loaded.
+pub fn chunk_is_empty(level: world.Level, cx: i32, cz: i32) -> Option<bool> {
+    let .Some(c) = level.chunks.get_view(world.chunk_key(cx, cz)) else { return .None }
+    for s in c.sections {
+        if s.non_air != 0 { return .Some(false) }
+    }
+    .Some(true)
+}
+
+/// TheEndGatewayBlockEntity.getChunk: the chunk of Mth.floor(x / 16), Mth.floor(z / 16).
+priv fn chunk_of_xz(x: f64, z: f64) -> (i32, i32) {
+    (worldgen.floor_i32(x / 16.0), worldgen.floor_i32(z / 16.0))
+}
+
+/// findExitPortalXZPosTentative: from 1024 blocks out along the gateway's direction (from 0, 0),
+/// back by 16 while the chunk there is not empty (at most 16 steps), then out by 16 while it is
+/// empty (at most 16 steps). None when a chunk on the way is not loaded.
+pub fn tentative_exit_xz(level: world.Level, gateway_x: i32, gateway_z: i32) -> Option<(f64, f64)> {
+    let gx = gateway_x.to_f64()
+    let gz = gateway_z.to_f64()
+    // Vec3.normalize: length below 1.0E-5F gives the zero vector.
+    let length = std.f64.sqrt(gx * gx + gz * gz)
+    let small: f32 = 0.00001
+    let (dx, dz): (f64, f64) = if length < small.to_f64() { (0.0, 0.0) } else { (gx / length, gz / length) }
+    let x = dx * 1024.0
+    let z = dz * 1024.0
+    // for (limit = 16; !empty && limit-- > 0; pos -= 16 * dir)
+    let limit: i32 = 16
+    loop {
+        let (cx, cz) = chunk_of_xz(x, z)
+        let .Some(empty) = chunk_is_empty(level, cx, cz) else { return .None }
+        if empty { break }
+        let go = limit > 0
+        limit -= 1
+        if !go { break }
+        x = x + dx * -16.0
+        z = z + dz * -16.0
+    }
+    let limit2: i32 = 16
+    loop {
+        let (cx, cz) = chunk_of_xz(x, z)
+        let .Some(empty) = chunk_is_empty(level, cx, cz) else { return .None }
+        if !empty { break }
+        let go = limit2 > 0
+        limit2 -= 1
+        if !go { break }
+        x = x + dx * 16.0
+        z = z + dz * 16.0
+    }
+    .Some((x, z))
+}
+
+priv fn full_block(state: u32) -> bool { vanilla.block.flag(state, .CollisionFullBlock) }
+
+/// findValidSpawnInChunk: the end stone block between y 30 and the top of the highest filled
+/// section (either may be the lower one) with two blocks above it that are no full collision block, nearest to the center of
+/// 0, 0, 0 (distToCenterSqr; the first one on a tie, in BlockPos.betweenClosed order: x, then y,
+/// then z). None when there is none or the chunk is not loaded.
+pub fn valid_spawn_in_chunk(mut level: world.Level, cx: i32, cz: i32) -> Option<core.BlockPos> {
+    let .Some(c) = level.chunks.get_view(world.chunk_key(cx, cz)) else { return .None }
+    let highest: i32 = loop (i: u64 = c.sections.len()) {
+        if i == 0 { break level.dimension.min_y }
+        if c.sections[i - 1].non_air != 0 { break (level.dimension.min_section() + (i - 1).to_i32()) * 16 }
+        continue(i - 1)
+    }
+    let max_y = highest + 16 - 1
+    let end_stone = vanilla.block_state.END_STONE
+    let best: Option<core.BlockPos> = .None
+    let best_distance: f64 = 0.0
+    // BlockPos.betweenClosed(start, end) sorts the two corners: below y 30 the scan runs up to 30.
+    let low = std.num.min(30i32, max_y)
+    let high = std.num.max(30i32, max_y)
+    for z in cz * 16..=cz * 16 + 15 {
+        for y in low..=high {
+            for x in cx * 16..=cx * 16 + 15 {
+                if level.block_at(x, y, z) != end_stone { continue }
+                if full_block(level.block_at(x, y + 1, z)) || full_block(level.block_at(x, y + 2, z)) { continue }
+                let fx = x.to_f64() + 0.5
+                let fy = y.to_f64() + 0.5
+                let fz = z.to_f64() + 0.5
+                let distance = fx * fx + fy * fy + fz * fz
+                if best.is_none() || distance < best_distance {
+                    best = .Some(core.BlockPos { x, y, z })
+                    best_distance = distance
+                }
+            }
+        }
+    }
+    best
+}
+
+/// findTallestBlock: in the square of radius dist around a position, the highest full collision
+/// block (bedrock only when allow_bedrock; the center column only when allow_bedrock), searched
+/// column by column from the top down to the best height so far; the position itself when there
+/// is none. None when a column is in a chunk that is not loaded.
+pub fn tallest_block(mut level: world.Level, around: core.BlockPos, dist: i32, allow_bedrock: bool) -> Option<core.BlockPos> {
+    let bedrock = vanilla.block_state.BEDROCK
+    let max_y = level.dimension.min_y + level.dimension.height.to_i32() - 1
+    let tallest: Option<core.BlockPos> = .None
+    for xd in -dist..=dist {
+        for zd in -dist..=dist {
+            if xd == 0 && zd == 0 && !allow_bedrock { continue }
+            let x = around.x + xd
+            let z = around.z + zd
+            if !level.has_chunk(x >> 4, z >> 4) { return .None }
+            let floor = match tallest {
+                .Some(t) => t.y,
+                .None => level.dimension.min_y,
+            }
+            let y = max_y
+            while y > floor {
+                let state = level.block_at(x, y, z)
+                if full_block(state) && (allow_bedrock || state != bedrock) {
+                    tallest = .Some(core.BlockPos { x, y, z })
+                    break
+                }
+                y -= 1
+            }
+        }
+    }
+    .Some(tallest ?? around)
+}
+
+/// findExitPosition: where an entity arrives at an exit gateway that is not an exact teleport:
+/// one block above the tallest block (no bedrock) within 5 of two blocks above the gateway.
+pub fn gateway_exit_position(mut level: world.Level, exit_portal: core.BlockPos) -> Option<core.BlockPos> {
+    let .Some(t) = tallest_block(mut level, core.BlockPos { x: exit_portal.x, y: exit_portal.y + 2, z: exit_portal.z }, 5, false) else { return .None }
+    .Some(core.BlockPos { x: t.x, y: t.y + 1, z: t.z })
+}

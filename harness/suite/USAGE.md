@@ -168,8 +168,19 @@ Select the lowest tier that must run this case. Example:
   must return `Test passed. Count: 1` on all four ticks. The empty slot
   exists before the player equips the pig.
   The pig is silent in this control. Use `--match saddle-pig-audible`
-  for the same test with `Silent:0b`. Compare the sound packets separately
-  from the slot replies.
+  for the same test with `Silent:0b`. Both tests equip the pig before
+  its first tick. Use `--match saddle-pig-delayed` to equip the audible
+  pig after one tick. Compare sound packets separately from slot replies.
+  In `pig-rider-effects`, Alice rides the pig and Bob watches. Both clients
+  must see Alice mount. Only Alice must receive the two speed updates and
+  the removal. Replay checks the pig UUID, effect flags, amplifier and
+  packet steps. Live durations remain subject to the full comparison.
+  Use `pig-rider-spawn` to keep Bob at the flat spawn and run the same
+  effect sequence at y = -59. The original case teleports both players.
+  The `pig-rider-infinite` control uses the same spawn setup. It requires
+  duration -1 in both updates and the live data. The timed cases keep
+  all duration differences because mounted entities can tick while the
+  game clock is frozen.
   For `dig` in 26.4.1 use action 0 to start and 3 to stop. Action 1 changes
   the destroy direction. For example: `{"dig":["Probe",4,64,4,3]}`.
   The suite checks the action, block coordinates, top face and positive

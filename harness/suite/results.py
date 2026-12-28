@@ -13,11 +13,12 @@ from .entity_data import entity_vector, living_value, pig_attack_reading, struct
 from .inventory import missing_actions
 from .portals import transfer_failure, transfer_steps
 from .recipe_book import book_failure
+from .rider import rider_failure
 from .saved import (BLOCK_QUERY, PLACED_STACK, RELEASE_ARENA, RELEASE_REPLY, block_data,
                     reloaded, stacks, world_problem)
 from .scenario import (BLOCK_TEST, CONTROL_FIELDS, CONTROL_REPLIES, ENTITY_COUNT, SADDLE_SLOT, SADDLE_TEST,
                        FORCE_QUERY, HARNESS, check_observations, check_players, compile_case, initial_inventories)
-from .sound import command_pitch, pitches
+from .sound import SADDLE_CASES, command_pitch, pitches, saddle_sounds
 from .trace import barrier_failure, client_barrier_failure, complete_trace
 from .trees import check_tree, compare_trees, setup_reply, tree_box
 
@@ -419,6 +420,18 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                     issues.append((index, lane + ".trace"))
                     checked.clear()
                 else:
+                    if scenario["name"] in SADDLE_CASES:
+                        sound_step, values = saddle_sounds(trace, records, scenario["name"])
+                        if values:
+                            seeds[lane][sound_step] = values
+                    if scenario["name"] in ("entities--pig-rider-effects", "entities--pig-rider-spawn",
+                                             "entities--pig-rider-infinite"):
+                        height = 65.0 if scenario["name"] == "entities--pig-rider-effects" else -59.0
+                        failed = rider_failure(trace, records, step["join"], index, spawn_y=height,
+                                               infinite=scenario["name"] == "entities--pig-rider-infinite")
+                        if failed is not None:
+                            issues.append((failed, lane + ".rider_effects"))
+                            checked.clear()
                     if scenario["name"] == "commands--recipe-book":
                         failed = book_failure(trace, records, index)
                         if failed is not None:
@@ -574,6 +587,10 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
         issues.append((len(plan) - 1, "reload.mismatch"))
     if any(0 <= index < offset for index, _ in issues):
         checked.clear()
+    if scenario["name"] == "gameplay--saddle-pig-delayed" and not verify_agent:
+        for index, reference in seeds.get("java-ref", {}).items():
+            if reference != seeds.get(candidate, {}).get(index):
+                issues.append((index, ".sound.seed"))
     for index, reference in sound.get("java-ref", {}).items():
         received = sound.get(candidate, {}).get(index, [])
         if not reference or not received:

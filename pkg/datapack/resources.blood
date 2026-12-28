@@ -9,6 +9,8 @@ pub enum Source {
     /// A file of the built-in pack: `vanilla.data.get(kind, id)`.
     Builtin { kind: str, id: str }
     File { path: str }
+    /// An entry of a zip pack.
+    Zip { file: str, entry: ZipEntryInfo }
 }
 
 pub struct Resource {
@@ -21,6 +23,8 @@ pub struct PackResources {
     pub id: str
     pub root: Option<str>
     pub overlays: Vec<str>
+    /// The entries of a zip pack (`FilePackResources`); `root` is then the zip file.
+    pub archive: Option<Vec<ZipEntryInfo>> = .None
 }
 
 /// Kinds of `vanilla.data` that are reports, not files of the vanilla data pack.
@@ -29,26 +33,61 @@ priv fn report_kind(kind: str) -> bool {
 }
 
 pub fn Pack.open(p: Pack) -> PackResources {
-    PackResources { id: p.id.clone(), root: p.root.clone(), overlays: p.meta.overlays.clone() }
+    PackResources { id: p.id.clone(), root: p.root.clone(), overlays: p.meta.overlays.clone(), archive: p.archive.clone() }
 }
 
 /// The roots that `getResource` searches, in order: the last overlay first, the pack last.
+/// An overlay is one path segment (the OverlayMetadataSection validator), so "." is the pack
+/// itself and ".." the folder that holds the pack, as `Path.resolve` gives in vanilla; nothing
+/// further out can be named. Other names are skipped.
 priv fn PackResources.roots(p: PackResources) -> Vec<str> {
     let .Some(root) = p.root else { return [] }
     let out: Vec<str> = []
     let i = p.overlays.len()
     while i > 0 {
         i -= 1
-        out.push(std.path.join(root, p.overlays[i]))
+        let name = p.overlays[i]
+        if !overlay_directory_ok(name) { continue }
+        out.push(std.path.join(root, name))
     }
     out.push(root.clone())
     out
+}
+
+/// The entry name prefixes of a zip pack, in search order (`FilePackResources.addPrefix`).
+priv fn PackResources.prefixes(p: PackResources) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = p.overlays.len()
+    while i > 0 {
+        i -= 1
+        out.push("${p.overlays[i]}/")
+    }
+    out.push("")
+    out
+}
+
+/// `FilePackResources.extractNamespace`.
+priv fn zip_namespace(prefix: str, name: str) -> str {
+    if !name.starts_with(prefix) { return "" }
+    let rest = name[prefix.len()..name.len()]
+    let d: [u8] = rest
+    let slash = std.bytes.find_byte(d, 0, d.len(), '/')
+    rest[0..slash].clone()
 }
 
 /// `PathPackResources.getNamespaces` over the pack and its overlays; `{minecraft}` for vanilla.
 pub fn PackResources.namespaces(p: PackResources) -> Vec<str> needs { std.sys.Fs } {
     if p.root.is_none() { return ["minecraft"] }
     let out: Vec<str> = []
+    if p.archive is .Some(entries) {
+        for prefix in p.prefixes() {
+            for e in entries {
+                let ns = zip_namespace("${prefix}data/", e.name)
+                if ns.len() > 0 && core.valid_namespace(ns) && !out.contains(ns) { out.push(ns) }
+            }
+        }
+        return out
+    }
     for root in p.roots() {
         let data = std.path.join(root, "data")
         let listed: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(data)?) } catch { std.sys.IoError { .. } => .None }
@@ -76,6 +115,18 @@ pub fn PackResources.get(p: PackResources, ns: str, path: str) -> Option<Source>
     if p.root.is_none() {
         if ns != "minecraft" { return .None }
         return builtin_source(path)
+    }
+    if p.archive is .Some(entries) {
+        let .Some(file) = p.root else { return .None }
+        for prefix in p.prefixes() {
+            let name = "${prefix}data/$ns/$path"
+            let i = entries.len()
+            while i > 0 {
+                i -= 1
+                if entries[i].name == name { return .Some(.Zip { file: file.clone(), entry: entries[i].clone() }) }
+            }
+        }
+        return .None
     }
     for root in p.roots() {
         let file = std.path.join(std.path.join(std.path.join(root, "data"), ns), path)
@@ -131,6 +182,21 @@ pub fn PackResources.list(p: PackResources, ns: str, directory: str) -> Vec<(str
         return out
     }
     let seen: Vec<str> = []
+    if p.archive is .Some(entries) {
+        let .Some(file) = p.root else { return out }
+        for prefix in p.prefixes() {
+            let root = "${prefix}data/$ns/"
+            let start = "$root$directory/"
+            for e in entries {
+                if e.is_dir() || !e.name.starts_with(start) { continue }
+                let path = e.name[root.len()..e.name.len()].clone()
+                if !core.valid_path(path) || seen.contains(path) { continue }
+                seen.push(path.clone())
+                out.push((path, .Zip { file: file.clone(), entry: e.clone() }))
+            }
+        }
+        return out
+    }
     for root in p.roots() {
         let base = std.path.join(std.path.join(std.path.join(root, "data"), ns), directory)
         let files: Vec<(str, str)> = []
@@ -149,6 +215,7 @@ pub fn read_source(s: Source) -> Option<str> needs { std.sys.Fs } {
     match s {
         .Builtin { kind, id } => vanilla.data.get(kind, id),
         .File { path } => try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) } catch { std.sys.IoError { .. } => .None },
+        .Zip { file, entry } => try { .Some(std.text.from_utf8_lossy(read_zip_entry(file, entry, MAX_ZIP_ENTRY)?)) } catch { ZipError { .. } => .None },
     }
 }
 
@@ -171,6 +238,11 @@ pub struct ResourceManager {
 /// The filter of a pack, read from its pack.mcmeta.
 priv fn pack_filter(p: PackResources) -> Option<ResourceFilter> needs { std.sys.Fs } fails { MetaError } {
     let .Some(root) = p.root else { return .None }
+    if p.archive is .Some(entries) {
+        let .Some(e) = zip_meta_entry(entries) else { return .None }
+        let bytes = try { read_zip_entry(root, e, MAX_META_BYTES)? } catch { ZipError { .. } => fail MetaError { detail: "pack.mcmeta" } }
+        return read_filter(std.text.from_utf8_lossy(bytes))?
+    }
     let path = std.path.join(root, "pack.mcmeta")
     let text = try { std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(path, MAX_META_BYTES)?) } catch { std.sys.IoError { .. } => fail MetaError { detail: "pack.mcmeta" } }
     read_filter(text)?

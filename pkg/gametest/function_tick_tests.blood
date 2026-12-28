@@ -1,0 +1,177 @@
+namespace gametest
+
+priv struct FunctionProbe {
+    calls: Vec<(u32, i32)> = []
+    finish: i64
+}
+
+impl FunctionHost for FunctionProbe {
+    fn invoke(mut host: FunctionProbe, action: u32, tick: i32, mut callbacks: Callbacks) -> FunctionResult {
+        host.calls.push((action, tick))
+        match action {
+            1 => {
+                callbacks.at(0, 2)
+                callbacks.at(1, 3)
+                callbacks.after(tick, host.finish, 3)
+                .Continue
+            },
+            2 => {
+                callbacks.after(tick, 1, 4)
+                .Continue
+            },
+            3 => .Succeed,
+            5 => {
+                callbacks.at(1, 3)
+                .Fail(.Unknown("before tick one"))
+            },
+            6 => {
+                callbacks.sequences.push(Sequence { last_tick: tick, events: [
+                    .Wait { assertion: 7, delay: .Exact(2) }, .Execute(8), .Succeed,
+                ] })
+                .Continue
+            },
+            7 => {
+                if tick.to_i64() >= host.finish { return .Continue }
+                .Fail(.AssertionFailure(Assertion { tick, message: commands.literal("still waiting") }))
+            },
+            9 => {
+                callbacks.sequences.push(Sequence { last_tick: tick, events: [.Execute(8)] })
+                .Continue
+            },
+            10 => {
+                callbacks.sequences.push(fail_if(tick, 7, 11))
+                .Continue
+            },
+            11 => .Fail(.AssertionFailure(Assertion { tick, message: commands.tr("test.error.fail") })),
+            12 => {
+                callbacks.sequences.push(Sequence { last_tick: tick, events: [
+                    .During { ticks: 1, action: 8 }, .After { ticks: 1, action: 13 }, .Trigger(14),
+                    .Wait { assertion: 15, delay: .Exact(0) }, .Succeed,
+                ] })
+                .Continue
+            },
+            15 => callbacks.check_condition(14, tick),
+            _ => .Continue,
+        }
+    }
+}
+
+priv fn function_run(action: u32) -> Run fails { InvalidInstance } {
+    let instance = Instance.builtin("always_pass")?
+    instance.setup_ticks = 0
+    instance.max_ticks = 2
+    let id = core.Identifier { ns: "suite", path: "timed" }
+    let functions = TestFunctions {}
+    let ticker = TestTicker {}
+    functions.load(mut ticker, GeneratedTest.single(id, instance, action))?
+    functions.start(ticker, id, 0, no_retries())?
+}
+
+test "start schedules a same tick callback and a replaced deadline" {
+    let run = function_run(1)?
+    let host = FunctionProbe { finish: 2 }
+    assert run.tick_function(mut host, false) == .Idle
+    assert host.calls.is_empty()
+    assert run.tick_function(mut host, true) == .Idle
+    assert host.calls == [(1, 0), (2, 0)]
+    assert run.tick_function(mut host, false) == .Idle
+    assert host.calls[2] == (4, 1)
+    assert run.tick_function(mut host, true) == .Passed(Decision { report: .Passed, rerun: false })
+    assert host.calls[3] == (3, 2)
+    assert run.tick_function(mut host, true) == .Idle
+    assert host.calls.len() == 4
+}
+
+test "a failed start still runs the next tick callback before reporting failure" {
+    let run = function_run(5)?
+    let host = FunctionProbe { finish: 0 }
+    assert run.tick_function(mut host, true) == .Idle
+    assert !run.progress().done && run.progress().failed
+    assert run.tick_function(mut host, true) == .Failed { fault: .Callback, decision: Decision { report: .Failed, rerun: false } }
+    assert host.calls == [(5, 0), (3, 1)]
+    let .Some(error) = run.error() else { assert false; return }
+    assert error.message() == "before tick one"
+}
+
+test "the first overtime tick runs scheduled work before it sets the timeout" {
+    let run = function_run(1)?
+    let host = FunctionProbe { finish: 3 }
+    for _ in 0..3 { assert run.tick_function(mut host, true) == .Idle }
+    assert run.tick_function(mut host, true) == .Failed { fault: .Timeout, decision: Decision { report: .Failed, rerun: false } }
+    assert host.calls[3] == (3, 3)
+    assert run.attempts.successes == 0
+}
+
+test "a sequence retries assertions then executes its remaining work in the same tick" {
+    let run = function_run(6)?
+    let host = FunctionProbe { finish: 2 }
+    for _ in 0..2 {
+        assert run.tick_function(mut host, true) == .Idle
+        assert run.error().is_none()
+    }
+    assert run.tick_function(mut host, true) == .Passed(Decision { report: .Passed, rerun: false })
+    assert host.calls == [(6, 0), (7, 0), (7, 1), (7, 2), (8, 2)]
+}
+
+test "a sequence in overtime preserves the last assertion instead of a generic timeout" {
+    let run = function_run(6)?
+    let host = FunctionProbe { finish: 10 }
+    for _ in 0..4 { assert run.tick_function(mut host, true) == .Idle }
+    let .Some(.AssertionFailure(error)) = run.error() else { assert false; return }
+    assert error.tick == 3 && error.message.plain() == "still waiting"
+    assert run.tick_function(mut host, true) == .Failed { fault: .Callback, decision: Decision { report: .Failed, rerun: false } }
+    let .Some(.AssertionFailure(last)) = run.error() else { assert false; return }
+    assert last.tick == 4
+}
+
+test "completed sequences without a terminal result use the sequence timeout" {
+    let run = function_run(9)?
+    let host = FunctionProbe { finish: 0 }
+    for _ in 0..4 { assert run.tick_function(mut host, true) == .Idle }
+    let .Some(.Timeout(message)) = run.error() else { assert false; return }
+    assert message.plain() == "No sequences finished within 2 ticks"
+    assert host.calls == [(9, 0), (8, 0)]
+}
+
+test "an early successful check records its due tick and stops the sequence" {
+    let run = function_run(6)?
+    let host = FunctionProbe { finish: 1 }
+    for _ in 0..2 { assert run.tick_function(mut host, true) == .Idle }
+    let .Some(.AssertionFailure(error)) = run.error() else { assert false; return }
+    assert error.tick == 1 && error.message.plain() == "Succeeded in an invalid tick: expected 2"
+    assert host.calls == [(6, 0), (7, 0), (7, 1)]
+    assert run.tick_function(mut host, true) == .Failed { fault: .Callback, decision: Decision { report: .Failed, rerun: false } }
+    assert host.calls[3] == (8, 2)
+}
+
+test "fail if records the supplied assertion when the predicate first succeeds" {
+    let run = function_run(10)?
+    let host = FunctionProbe { finish: 1 }
+    assert run.tick_function(mut host, true) == .Idle
+    assert run.error().is_none()
+    assert run.tick_function(mut host, true) == .Idle
+    let .Some(.AssertionFailure(error)) = run.error() else { assert false; return }
+    assert error.tick == 1 && error.message.plain() == "Fail conditions met"
+    assert host.calls == [(10, 0), (7, 0), (7, 1), (11, 1)]
+}
+
+test "during and after release a trigger and success at the second deadline" {
+    let run = function_run(12)?
+    let host = FunctionProbe { finish: 0 }
+    for _ in 0..2 { assert run.tick_function(mut host, true) == .Idle }
+    assert run.tick_function(mut host, true) == .Passed(Decision { report: .Passed, rerun: false })
+    assert host.calls == [(12, 0), (8, 0), (13, 2), (15, 2)]
+}
+
+test "trigger keys are scoped to a run and report the original tick" {
+    let instance = Instance.builtin("always_pass")?
+    let callbacks = instance.callbacks()
+    assert trigger_condition(mut callbacks, 7, 3) is .Continue
+    assert callbacks.check_condition(7, 3) is .Continue
+    let .Fail(.AssertionFailure(wrong)) = callbacks.check_condition(7, 4) else { assert false; return }
+    assert wrong.message.plain() == "Condition already triggered at 3"
+    let .Fail(.Unknown(reason)) = trigger_condition(mut callbacks, 7, 6) else { assert false; return }
+    assert reason == "Condition already triggered at 3"
+    let .Fail(.AssertionFailure(missing)) = instance.callbacks().check_condition(7, 3) else { assert false; return }
+    assert missing.message.plain() == "Condition not triggered"
+}

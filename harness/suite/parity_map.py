@@ -154,7 +154,7 @@ def item_probes(registries, variants):
                    "entity": {"interact": ["Probe", "minecraft:pig"]}}
         for variant in variants:
             yield probe("item", name, row["name"], row["class"], variant, pos, [0, 1, 4, 20],
-                        player="Probe", feet=[x + 0.5, y, z + 2.5], slot=0,
+                        client=True, player="Probe", feet=[x + 0.5, y, z + 2.5], slot=0,
                         hand=None if name == "air" else row["name"], action=actions[variant],
                         target={"air": None, "block": "minecraft:stone", "entity": "minecraft:pig"}[variant])
 

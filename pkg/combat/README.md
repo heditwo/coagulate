@@ -18,9 +18,10 @@ Gameplay and entities pass numbers in. They apply the results to their own state
 | `scale_mob_damage(amount, difficulty)` | Difficulty scale for damage that scales. |
 | `armor_durability_loss(damage)` | Durability loss on hurt armor: `max(1, damage / 4)`. |
 | `damage_type_is(kind, tag)` | Whether a damage type is in a generated damage-type tag. |
-| `EffectList.add`, `remove`, `tick_start`, `tick_end` | Add, remove and tick mob effects. The caller applies the events. |
+| `EffectList.add`, `force_add`, `remove`, `remove_all`, `tick_start`, `tick_end`, `Effect.scaled` | Add, remove and tick mob effects. The caller applies the events. |
 | `can_be_affected(entity_type, id)` | The immune_to entity type tags for seven effects. |
 | `effect_action(id, amplifier, inverted)` | The tick action for one effect. |
+| `instantaneous_action(id, amplifier, scale, inverted, origin)` | applyInstantaneousEffect for splash potions and clouds: scaled heal and harm, indirect magic from an entity. |
 | `should_apply_effect_tick(id, tick_count, amplifier)` | Whether this tick applies that action. |
 | `effect_modifiers(effect)` | Attribute modifiers for that effect and amplifier. |
 | `absorption_on_start(amplifier)` | Absorption hearts when the effect starts: 4 per level. |
@@ -41,6 +42,7 @@ Gameplay and entities pass numbers in. They apply the results to their own state
 | `replace_disk_positions` | The ReplaceDisk block positions in vanilla order. The caller tests the predicate and sets the block. |
 | `enchant_from_provider(sch, stack, provider, special_multiplier, random)` | EnchantmentHelper.enchantItemFromProvider: by_cost, by_cost_with_difficulty, single. |
 | `world_actions(effect, level, target, x, y, z, level_random)` | Plans for the world-acting entity effects: apply_impulse (look quaternion as JOML computes it), explode, summon_entity, replace_block, set_block_properties, run_function. |
+| `sample_float_provider(provider, random)` | FloatProvider in codec form on an entity random (all four types). |
 | `spawn_particles_plan(effect, source, x, y, z, random)` | SpawnParticlesEffect: position, velocity and speed in vanilla draw order. |
 | `knockback_motion` | LivingEntity.knockback: resistance, the random redraw of a zero direction, the ground lift. |
 | `attack_strength_delay`, `attack_strength_scale`, `base_damage_scale` | Player attack charge. |
@@ -50,7 +52,7 @@ Gameplay and entities pass numbers in. They apply the results to their own state
 
 ## Vanilla readings
 
-`tools/combat/probe_damage.py` starts one private vanilla server on the x570 (`x570-run`), reads health, saved effects and named-mob death messages over RCON, and stops the server. The tests marked `lab:` hold those readings.
+`tools/combat/probe_damage.py` starts one private vanilla server on the x570 (`x570-run`), reads health, saved effects and named-mob death messages over RCON, and stops the server. `tools/combat/probe_food.py` does the same with one test client (`harness/joinkit`) for player food and regeneration. The tests marked `lab:` hold those readings.
 
 ## Decisions
 

@@ -1,6 +1,7 @@
 // The world on disk in vanilla 26.4.1's layout, through pkg/anvil: level.dat, the data/minecraft
-// saved data files, and the overworld region files. All calls block, so the tick thread runs
-// them (autosave, save-all, stop) and the start-up code before the tick thread exists.
+// saved data files and the chunk conversion (the region files are in region_files.blood). All
+// calls block, so the tick thread runs them (autosave, save-all, stop) and the start-up code
+// before the tick thread exists.
 namespace coagulate.persist
 
 pub const DATA_VERSION: i32 = 5141
@@ -57,50 +58,65 @@ pub fn block_state_of(state: u32) -> anvil.BlockState {
     out
 }
 
-/// A block state as vanilla's BlockState.CODEC writes it: Name and, when it has some, Properties.
-pub fn block_state_compound(state: u32) -> nbt.Compound {
-    let b = block_state_of(state)
-    let c = nbt.Compound.new()
-    c.put_string("Name", b.name)
-    if !b.properties.is_empty() {
-        let props = nbt.Compound.new()
-        for p in b.properties {
-            props.put_string(p.key, p.value)
-        }
-        c.put("Properties", nbt.Tag.compound(props))
+/// BlockState.CODEC: the block id alone for the block's default state, else the id and every
+/// property.
+pub fn block_state_codec_tag(state: u32) -> nbt.Tag {
+    let block = vanilla.block.block_of(state) ?? 0
+    let name = vanilla.block.name(block) ?? "minecraft:air"
+    if vanilla.block.default_state(block) == .Some(state) {
+        return nbt.Tag.string(name)
     }
-    c
+    let c = nbt.Compound.new()
+    c.put_string("id", name)
+    let props = nbt.Compound.new()
+    for i in 0..vanilla.block.property_count(block) {
+        let .Some(key) = vanilla.block.property_name(block, i) else { continue }
+        let .Some(value) = vanilla.block.value(state, key) else { continue }
+        props.put_string(key, value)
+    }
+    c.put("properties", nbt.Tag.compound(props))
+    nbt.Tag.compound(c)
+}
+
+/// The state that BlockState.CODEC reads: an unknown block is `.None`; missing or unknown
+/// property values keep the default (lenientOptionalFieldOf).
+pub fn state_of_codec_tag(t: nbt.Tag, air: u32) -> Option<u32> {
+    if t.as_str() is .Some(name) {
+        return vanilla.block.default_state(vanilla.block.by_name(name.to_owned())?)
+    }
+    let c = t.as_compound()?
+    let b = anvil.BlockState.new((c.get_str("id")?).to_owned())
+    let state_b = b
+    if c.get_compound("properties") is .Some(props) {
+        for e in props.entries() {
+            if e.value.as_str() is .Some(v) {
+                state_b = state_b.with(e.key, v.to_owned())
+            }
+        }
+    }
+    let .Some(_) = vanilla.block.by_name(state_b.name) else { return .None }
+    .Some(state_of(state_b, air))
 }
 
 /// PistonMovingBlockEntity.saveAdditional: the saved fields of a moving piston (progress is
-/// the previous tick's progress, as vanilla saves progressO).
+/// the previous tick's progress, as vanilla saves progressO), then BlockEntity's components.
 pub fn moving_piston_data(p: world.MovingPiston) -> nbt.Compound {
     let c = nbt.Compound.new()
-    c.put("blockState", nbt.Tag.compound(block_state_compound(p.moved)))
+    c.put("blockState", block_state_codec_tag(p.moved))
     c.put_byte("facing", p.facing.to_i8())
     c.put_float("progress", p.progress_o)
     put_flag(mut c, "extending", p.extending)
     put_flag(mut c, "source", p.source)
+    c.put("components", nbt.Tag.compound(nbt.Compound.new()))
     c
 }
 
 /// PistonMovingBlockEntity.loadAdditional: progressO starts equal to progress; lastTicked is not
 /// saved and stays 0 until the first tick (PistonBaseBlock.checkIfExtend compares it with the
-/// game time).
+/// game time). A state that does not read is DEFAULT_BLOCK_STATE (air).
 pub fn moving_piston_of(data: nbt.Compound, air: u32) -> world.MovingPiston {
-    let moved = match data.get_compound("blockState") {
-        .Some(s) => {
-            let b = anvil.BlockState.new((s.get_str("Name") ?? "minecraft:air").to_owned())
-            let state_b = b
-            if s.get_compound("Properties") is .Some(props) {
-                for e in props.entries() {
-                    if e.value.as_str() is .Some(v) {
-                        state_b = state_b.with(e.key, v.to_owned())
-                    }
-                }
-            }
-            state_of(state_b, air)
-        },
+    let moved = match data.get("blockState") {
+        .Some(t) => state_of_codec_tag(t, air) ?? air,
         .None => air,
     }
     let facing = std.num.clamp(data.get_i64("facing") ?? 0, 0, 5).to_u64()
@@ -220,21 +236,22 @@ pub fn to_anvil(chunk: world.Chunk, dim: world.Dimension, air: u32, game_time: i
         out.sections.push(anvil.Section { y: (min_section + chunk.sections.len().to_i32()).to_i8(), block_states: .None, biomes: .None, block_light: above.0, sky_light: above.1, rest: nbt.Compound.new() })
     }
     if chunk.status < world.STATUS_FULL {
-        // Proto chunks: no heightmaps before the terrain step, and an entities list.
-        // TODO(worldgen): the worldgen heightmaps of terrain, features and initialize_light chunks.
-        out.rest.put("PostProcessing", empty_lists(dim.section_count().to_u32()))
-        out.rest.put("block_ticks", nbt.Tag.empty_list(.Compound))
-        out.rest.put("entities", nbt.Tag.empty_list(.Compound))
-        out.rest.put("fluid_ticks", nbt.Tag.empty_list(.Compound))
+        put_generation_keys(chunk, dim, mut out)
         out.rest.put("structures", nbt.Tag.compound(structures_of(chunk)))
         if chunk.status < world.STATUS_TERRAIN {
             return out
         }
+        if put_generated_proto(chunk, mut out) {
+            return out
+        }
     }
-    // SerializableChunkData.copyOf keeps the heightmaps of ChunkStatus.FULL.heightmapsAfter.
-    for kind in [world.HM_MOTION_BLOCKING, world.HM_MOTION_BLOCKING_NO_LEAVES, world.HM_OCEAN_FLOOR, world.HM_WORLD_SURFACE] {
-        let name = (vanilla.heightmap.by_id(kind) ?? vanilla.heightmap.Type { id: kind, name: "", send_to_client: false, keep_after_worldgen: false }).name
-        out.heightmaps.push(anvil.Heightmap { name, data: chunk.packed_heightmap(kind, dim.min_y, dim.height.to_i32(), air) })
+    if chunk.status < world.STATUS_FULL {
+        put_template_proto_heightmaps(chunk, dim, air, mut out)
+    } else {
+        // SerializableChunkData.copyOf keeps the heightmaps of ChunkStatus.FULL.heightmapsAfter.
+        for kind in [world.HM_MOTION_BLOCKING, world.HM_MOTION_BLOCKING_NO_LEAVES, world.HM_OCEAN_FLOOR, world.HM_WORLD_SURFACE] {
+            out.heightmaps.push(anvil.Heightmap { name: heightmap_name(kind), data: chunk.packed_heightmap(kind, dim.min_y, dim.height.to_i32(), air) })
+        }
     }
     let keys: Vec<i64> = chunk.block_entities.keys()
     keys.sort()
@@ -242,14 +259,15 @@ pub fn to_anvil(chunk: world.Chunk, dim: world.Dimension, air: u32, game_time: i
         if chunk.block_entities.get_view(k) is .Some(be) {
             let y = (k >> 8).to_i32()
             let tag = world.full_tag(be.to_owned(), chunk.x * 16 + (k & 15).to_i32(), y, chunk.z * 16 + ((k >> 4) & 15).to_i32())
-            tag.put_byte("keepPacked", 0)
+            let pos = world.block_entity_pos(chunk.x, chunk.z, k)
+            tag.put_byte("keepPacked", if chunk.pending_block_entities.contains(pos) { 1 } else { 0 })
             out.block_entities.push(tag)
         }
     }
     if chunk.status == world.STATUS_FULL {
         out.rest.put("PostProcessing", empty_lists(dim.section_count().to_u32()))
-        out.rest.put("block_ticks", nbt.Tag.empty_list(.Compound))
-        out.rest.put("fluid_ticks", nbt.Tag.empty_list(.Compound))
+        out.rest.put("block_ticks", saved_ticks_tag(chunk.saved_block_ticks.view_of(), "minecraft:block"))
+        out.rest.put("fluid_ticks", saved_ticks_tag(chunk.saved_fluid_ticks.view_of(), "minecraft:fluid"))
         out.rest.put("structures", nbt.Tag.compound(structures_of(chunk)))
     }
     out
@@ -322,7 +340,7 @@ pub fn from_anvil(c: anvil.Chunk, dim: world.Dimension, air: u32, default_biome:
                         let non_air: u32 = 0
                         for k in 0..world.SECTION_VOLUME {
                             let v = mapped[p.index_at(k)]
-                            if v != air {
+                            if !world.is_air_state(v) {
                                 non_air += 1
                             }
                             values.push(v)
@@ -336,17 +354,26 @@ pub fn from_anvil(c: anvil.Chunk, dim: world.Dimension, air: u32, default_biome:
     }
     let block_entities: Map<i64, world.BlockEntity> = Map.new()
     let saved_order: Vec<(i32, i32, i32)> = []
+    let pending: Vec<(i32, i32, i32)> = []
     for tag in c.block_entities {
         let data = tag.clone()
         let x = data.get_i64("x") ?? 0
         let y = data.get_i64("y") ?? 0
         let z = data.get_i64("z") ?? 0
         let .Some(kind) = data.get_str("id") else { continue }
+        // Pending block entities of a proto chunk stay in Chunk.generation.
+        if kind == "DUMMY" { continue }
         let kind_name = kind.to_owned()
+        let keep_packed = (data.get_i64("keepPacked") ?? 0) != 0
         for key in ["x", "y", "z", "id", "keepPacked"] {
             let _ = data.remove(key)
         }
-        saved_order.push((x.to_i32(), y.to_i32(), z.to_i32()))
+        // SerializableChunkData: a keepPacked entry is a pending block entity, not a live one.
+        if keep_packed {
+            pending.push((x.to_i32(), y.to_i32(), z.to_i32()))
+        } else {
+            saved_order.push((x.to_i32(), y.to_i32(), z.to_i32()))
+        }
         block_entities.insert(world.block_entity_key(x.to_i32(), y.to_i32(), z.to_i32()), world.BlockEntity { kind: kind_name, data })
     }
     let light: Vec<world.SectionLight> = []
@@ -360,7 +387,11 @@ pub fn from_anvil(c: anvil.Chunk, dim: world.Dimension, air: u32, default_biome:
         .Some(saved) => .Some(saved.to_owned()),
         .None => .None,
     }
-    let chunk = world.Chunk { x: c.x, z: c.z, sections, block_entities, status, light_on: c.is_light_on, light, inhabited_time: c.inhabited_time, structures, saved_block_entity_order: saved_order }
+    let generation: Option<nbt.Compound> = if status < world.STATUS_FULL { .Some(generation_of(c)) } else { .None }
+    let chunk = world.Chunk { x: c.x, z: c.z, sections, block_entities, status, light_on: c.is_light_on, light, inhabited_time: c.inhabited_time, structures, generation, saved_block_entity_order: saved_order, pending_block_entities: pending,
+        saved_block_ticks: if status == world.STATUS_FULL { saved_ticks_of(c.rest, "block_ticks", "minecraft:block", c.x, c.z) } else { [] },
+        saved_fluid_ticks: if status == world.STATUS_FULL { saved_ticks_of(c.rest, "fluid_ticks", "minecraft:fluid", c.x, c.z) } else { [] },
+    }
     // SerializableChunkData: every saved heightmap type is set (a wrong length is primed again),
     // then the missing types of ChunkStatus.FULL.heightmapsAfter are primed.
     let missing: Vec<u32> = world.LIVE_HEIGHTMAPS.to_vec()
@@ -379,217 +410,6 @@ pub fn from_anvil(c: anvil.Chunk, dim: world.Dimension, air: u32, default_biome:
     chunk
 }
 
-// ---- Region files ----
-
-priv fn region_path_in(folder: str, cx: i32, cz: i32) -> str {
-    let (rx, rz) = anvil.region_of(cx, cz)
-    std.path.join(folder, anvil.region_file_name(rx, rz))
-}
-
-
-/// The NBT of one chunk in a parsed region file, also when it is in its own c.X.Z.mcc file
-/// (vanilla does that for chunks of 1 MiB or more).
-/// A file that cannot be read fails: the chunk is not absent, and treating it as absent would
-/// let a generated chunk overwrite it later. Bad chunk data is absent, as in vanilla.
-pub fn read_root(dir: str, key: str, r: anvil.Region, cx: i32, cz: i32) -> Option<nbt.Compound> needs { std.sys.Fs } fails { std.sys.IoError } {
-    read_root_in(region_dir(dir, key), r, cx, cz)?
-}
-
-/// read_root for a region file in `folder` (terrain, entities or poi).
-pub fn read_root_in(folder: str, r: anvil.Region, cx: i32, cz: i32) -> Option<nbt.Compound> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let read = try r.read(anvil.chunk_index(cx, cz), anvil.ReadOptions {})
-    if read is .Err(.External { compression }) {
-        let bytes = std.sys.Fs.read(std.path.join(folder, anvil.external_file_name(cx, cz)))?
-        return (try anvil.decode_external(bytes, compression, anvil.ReadOptions {})).ok()
-    }
-    let .Some(.Some(root)) = read.ok() else { return .None }
-    .Some(root)
-}
-
-/// Writes chunks, grouped by region file. Answers how many were written.
-/// The last copy of each chunk, in the order of those last copies.
-pub fn newest_copies(all: [(world.Chunk, i64)]) -> Vec<(world.Chunk, i64)> {
-    let last: Map<i64, u64> = Map.new()
-    for k in 0..all.len() {
-        last.insert(world.chunk_key(all[k].0.x, all[k].0.z), k)
-    }
-    let out: Vec<(world.Chunk, i64)> = []
-    for k in 0..all.len() {
-        if (last.get(world.chunk_key(all[k].0.x, all[k].0.z)) ?? 0) == k {
-            out.push(all[k].clone())
-        }
-    }
-    out
-}
-
-/// A chunk save that did not complete. The region files keep what they had before.
-@derive(Eq, Show)
-pub struct ChunkSaveError {
-    message: str
-}
-
-priv fn io<T>(move r: Result<T, std.sys.IoError>, what: str) -> T fails { ChunkSaveError } {
-    match r {
-        .Ok(v) => v,
-        .Err(e) => fail ChunkSaveError { message: "${what}: ${e}" },
-    }
-}
-
-/// Writes chunk copies (with the game time of each copy) into their region files. A region
-/// that cannot be read or a chunk that cannot be encoded stops the save before that region
-/// file changes; external chunk files that the region no longer uses are removed only after
-/// the region file is written.
-pub fn save_chunks(dir: str, key: str, dim: world.Dimension, all: [(world.Chunk, i64)], air: u32, now_s: u32) -> u64 needs { std.sys.Fs } fails { ChunkSaveError } {
-    // Retried copies and newer copies of the same chunk can be in one batch: only the newest is
-    // written, so an older copy cannot remove an external file that the newest one uses.
-    let roots: Vec<StoredChunk> = []
-    for (c, game_time) in newest_copies(all) {
-        roots.push(StoredChunk { x: c.x, z: c.z, root: .Some(to_anvil(c, dim, air, game_time).to_nbt()) })
-    }
-    save_roots(region_dir(dir, key), roots, now_s)?
-}
-
-/// The smallest and largest region coordinates whose chunk coordinates fit a Java int.
-pub const REGION_MIN: i64 = -67108864
-pub const REGION_MAX: i64 = 67108863
-
-/// The region coordinates of a region file name, only when it is exactly the name that
-/// RegionFileStorage makes for them ("r." + regionX + "." + regionZ + ".mca"): vanilla never
-/// opens any other file, so "r.+1.0.mca" or "r.01.0.mca" are not region files.
-pub fn region_of_file_name(name: str) -> Option<(i64, i64)> {
-    if !name.starts_with("r.") || !name.ends_with(".mca") || name.len() < 8 {
-        return .None
-    }
-    let inner = name[2..name.len() - 4].clone()
-    let parts = inner.split(".")
-    if parts.len() != 2 {
-        return .None
-    }
-    let .Some(rx) = (try std.num.parse_i64(parts[0])).ok() else { return .None }
-    let .Some(rz) = (try std.num.parse_i64(parts[1])).ok() else { return .None }
-    if rx < REGION_MIN || rx > REGION_MAX || rz < REGION_MIN || rz > REGION_MAX {
-        return .None
-    }
-    if anvil.region_file_name(rx.to_i32(), rz.to_i32()) != name {
-        return .None
-    }
-    .Some((rx, rz))
-}
-
-/// Every chunk root in the region files of `folder`, by chunk key. A file that cannot be read
-/// fails; a region file or chunk with bad content is skipped and kept on disk.
-pub fn load_roots(folder: str) -> Map<i64, nbt.Compound> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out: Map<i64, nbt.Compound> = Map.new()
-    if !std.sys.Fs.exists(folder)? {
-        return out
-    }
-    for e in std.sys.Fs.list(folder)? {
-        let name = e.name.clone()
-        let .Some((rx, rz)) = region_of_file_name(name) else { continue }
-        let bytes = std.sys.Fs.read(std.path.join(folder, name))?
-        let .Some(r) = (try anvil.Region.parse(bytes)).ok() else { continue }
-        for index in r.chunks() {
-            let cx = (rx * 32 + (index % 32).to_i64()).to_i32()
-            let cz = (rz * 32 + (index / 32).to_i64()).to_i32()
-            if read_root_in(folder, r, cx, cz)? is .Some(root) {
-                out.insert(world.chunk_key(cx, cz), root)
-            }
-        }
-    }
-    out
-}
-
-/// The NBT of one chunk for a region file; `.None` removes the chunk from the file.
-pub struct StoredChunk {
-    x: i32
-    z: i32
-    root: Option<nbt.Compound>
-}
-
-/// Writes chunk roots into the region files of `folder`, grouped by region file; the last root
-/// of each chunk wins. A region file that cannot be parsed is kept as it is.
-pub fn save_roots(folder: str, all: [StoredChunk], now_s: u32) -> u64 needs { std.sys.Fs } fails { ChunkSaveError } {
-    let last: Map<i64, u64> = Map.new()
-    for k in 0..all.len() {
-        last.insert(world.chunk_key(all[k].x, all[k].z), k)
-    }
-    let chunks: Vec<StoredChunk> = []
-    for k in 0..all.len() {
-        if (last.get(world.chunk_key(all[k].x, all[k].z)) ?? 0) == k {
-            chunks.push(all[k].clone())
-        }
-    }
-    let paths: Vec<str> = []
-    for c in chunks {
-        let p = region_path_in(folder, c.x, c.z)
-        if !paths.contains(p) {
-            paths.push(p)
-        }
-    }
-    let written: u64 = 0
-    for path in paths {
-        let exists = io(try std.sys.Fs.exists(path), path)?
-        let rf = if exists {
-            let bytes = io(try std.sys.Fs.read(path), path)?
-            let parsed = match try anvil.Region.parse(bytes) {
-                .Ok(r) => r,
-                .Err(e) => fail ChunkSaveError { message: "${path} cannot be read (${e}); it is kept as it is" },
-            }
-            // pkg/anvil does not reserve the sectors of entries it cannot read, so a write could
-            // reuse them; the whole file stays as it is until that is fixed.
-            let faults = parsed.faults()
-            if !faults.is_empty() {
-                fail ChunkSaveError { message: "${path} has ${faults.len()} chunk entries that cannot be read; it is kept as it is" }
-            }
-            parsed
-        } else {
-            anvil.Region.new()
-        }
-        let obsolete: Vec<str> = []
-        let changed: u64 = 0
-        for c in chunks {
-            if region_path_in(folder, c.x, c.z) != path {
-                continue
-            }
-            let index = anvil.chunk_index(c.x, c.z)
-            // Removing a chunk that the file does not have changes nothing.
-            if c.root is .None && !rf.has(index) {
-                continue
-            }
-            if changed == 0 && written == 0 {
-                io(try std.sys.Fs.make_dir_all(folder), folder)?
-            }
-            changed += 1
-            let written_or_removed = match c.root {
-                .Some(root) => try rf.write(index, root, .Zlib, now_s),
-                .None => try rf.remove(index),
-            }
-            let result = match written_or_removed {
-                .Ok(r) => r,
-                .Err(e) => fail ChunkSaveError { message: "chunk ${c.x}, ${c.z} cannot be written (${e})" },
-            }
-            let external = std.path.join(folder, anvil.external_file_name(c.x, c.z))
-            if result.external is .Some(bytes) {
-                io(try std.sys.Fs.write_atomic(external, bytes), external)?
-            } else if result.remove_external {
-                obsolete.push(external)
-            }
-            written += 1
-        }
-        // A region file is published only when one of its chunks changed.
-        if changed == 0 {
-            continue
-        }
-        io(try std.sys.Fs.write_atomic(path, rf.bytes()), path)?
-        for external in obsolete {
-            if io(try std.sys.Fs.exists(external), external)? {
-                io(try std.sys.Fs.remove(external), external)?
-            }
-        }
-    }
-    written
-}
-
 // ---- Saved data files ----
 
 /// The saved data file bytes; a compound that cannot be encoded fails, so an empty file never
@@ -604,9 +424,22 @@ priv fn saved_data(move data: nbt.Compound) -> Vec<u8> fails { std.sys.IoError }
     bytes
 }
 
+/// SavedDataStorage.save for one file: the data with DataVersion, gzipped, written atomically.
+pub fn write_saved_data(path: str, move data: nbt.Compound) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = try saved_data(data)
+    let encoded = match bytes {
+        .Ok(b) => b,
+        .Err(e) => fail std.sys.IoError { path: path.clone(), kind: e.kind },
+    }
+    if std.path.parent_view(path) is .Some(parent) {
+        std.sys.Fs.make_dir_all(parent.to_owned())?
+    }
+    std.sys.Fs.write_atomic(path, encoded)?
+}
+
 /// A saved data file of an existing world: `.None` when it is absent; a file that is present
 /// but cannot be read or decoded fails, so the start does not replace it with defaults.
-priv fn existing_saved_data(path: str) -> Option<nbt.Compound> needs { std.sys.Fs } fails { WorldDataError } {
+pub fn read_saved_data(path: str) -> Option<nbt.Compound> needs { std.sys.Fs } fails { WorldDataError } {
     let present = try std.sys.Fs.exists(path)
     let exists = match present {
         .Ok(e) => e,
@@ -920,7 +753,7 @@ priv fn save_chunk_tickets(dir: str, level: LevelTickets) needs { std.sys.Fs } f
 
 /// The forced tickets of a level's chunk_tickets.dat; None when the file does not exist.
 priv fn load_chunk_tickets(dir: str, key: str) -> Option<Vec<i64>> needs { std.sys.Fs } fails { WorldDataError } {
-    let .Some(t) = existing_saved_data(std.path.join(level_data_dir(dir, key), "chunk_tickets.dat"))? else { return .None }
+    let .Some(t) = read_saved_data(std.path.join(level_data_dir(dir, key), "chunk_tickets.dat"))? else { return .None }
     let forced: Vec<i64> = []
     if t.get_list("tickets") is .Some(list) {
         for item in list {
@@ -994,7 +827,7 @@ priv fn border_of(c: nbt.Compound, game_time: i64) -> world.Border fails { World
 /// Writes a saved data file only when it does not exist yet (Coagulate does not change them yet).
 priv fn write_new(path: str, move data: nbt.Compound) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !(std.sys.Fs.exists(path)?) {
-        std.sys.Fs.write_atomic(path, saved_data(data)?)?
+        write_saved_data(path, data)?
     }
 }
 
@@ -1040,14 +873,6 @@ priv fn int_of(c: nbt.Compound, key: str, fallback: i64) -> i64 {
     c.get_i64(key) ?? fallback
 }
 
-/// Reads level.dat and the saved data files. `.None` when the world does not exist yet.
-/// Level.MAX_LEVEL_SIZE: block x and z stay below this in absolute value.
-pub const WORLD_BOUND: i32 = 30000000
-
-priv fn outside_world(v: i32) -> bool {
-    v >= WORLD_BOUND || v <= -WORLD_BOUND
-}
-
 /// level.dat and its backup could not be read: the world must not be replaced by a new one.
 pub struct WorldDataError {
     message: str
@@ -1075,6 +900,7 @@ pub fn WorldInfo.restore_backup(mut info: WorldInfo, dir: str, stamp: str) needs
     }
 }
 
+/// Reads level.dat and the saved data files. `.None` when the world does not exist yet.
 /// Startup must validate the generator before it moves either level file.
 pub fn read_info(dir: str, move defaults: WorldInfo) -> Option<WorldInfo> needs { std.sys.Fs } fails { WorldDataError } {
     let path = std.path.join(dir, "level.dat")
@@ -1098,11 +924,7 @@ pub fn read_info(dir: str, move defaults: WorldInfo) -> Option<WorldInfo> needs 
     }
     info.level_name = level.level_name.clone()
     info.game_time = level.time
-    // Level.isInWorldBounds: a spawn outside the 30 000 000 block world cannot be loaded; the
-    // start stops instead of loading chunks there.
-    if outside_world(level.spawn.x) || outside_world(level.spawn.z) {
-        fail WorldDataError { message: "${path}: the spawn ${level.spawn.x}, ${level.spawn.z} is outside the world" }
-    }
+    // LevelData.RespawnData accepts any int position; the spawn search wraps as Java does.
     info.spawn_x = level.spawn.x
     info.spawn_y = level.spawn.y
     info.spawn_z = level.spawn.z
@@ -1112,7 +934,7 @@ pub fn read_info(dir: str, move defaults: WorldInfo) -> Option<WorldInfo> needs 
     // A saved world must have its generator; without it the world would be rewritten from the
     // current server.properties.
     let gen_path = std.path.join(data_dir(dir), "world_gen_settings.dat")
-    let .Some(gen) = existing_saved_data(gen_path)? else {
+    let .Some(gen) = read_saved_data(gen_path)? else {
         fail WorldDataError { message: "${gen_path} is missing" }
     }
     {
@@ -1161,7 +983,7 @@ pub fn read_info(dir: str, move defaults: WorldInfo) -> Option<WorldInfo> needs 
             info.flat_layers = out
         }
     }
-    if existing_saved_data(std.path.join(data_dir(dir), "game_rules.dat"))? is .Some(rules) {
+    if read_saved_data(std.path.join(data_dir(dir), "game_rules.dat"))? is .Some(rules) {
         for k in 0..info.rules.list.len() {
             let key = "minecraft:${info.rules.list[k].name}"
             if rules.get_i64(key) is .Some(v) {
@@ -1169,19 +991,19 @@ pub fn read_info(dir: str, move defaults: WorldInfo) -> Option<WorldInfo> needs 
             }
         }
     }
-    if existing_saved_data(std.path.join(data_dir(dir), "weather.dat"))? is .Some(w) {
+    if read_saved_data(std.path.join(data_dir(dir), "weather.dat"))? is .Some(w) {
         info.raining = int_of(w, "raining", 0) != 0
         info.thundering = int_of(w, "thundering", 0) != 0
         info.rain_time = int_of(w, "rain_time", 0)
         info.thunder_time = int_of(w, "thunder_time", 0)
         info.clear_time = int_of(w, "clear_weather_time", 0)
     }
-    if existing_saved_data(std.path.join(data_dir(dir), "world_clocks.dat"))? is .Some(c) {
+    if read_saved_data(std.path.join(data_dir(dir), "world_clocks.dat"))? is .Some(c) {
         if c.get_compound("minecraft:overworld") is .Some(ow) {
             info.clock = ow.get_i64("total_ticks") ?? info.clock
         }
     }
-    if existing_saved_data(std.path.join(overworld_data_dir(dir), "world_border.dat"))? is .Some(b) {
+    if read_saved_data(std.path.join(overworld_data_dir(dir), "world_border.dat"))? is .Some(b) {
         info.border = border_of(b, info.game_time)?
     }
     let forced: Vec<LevelTickets> = []

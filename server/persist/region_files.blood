@@ -1,0 +1,260 @@
+// Region files (RegionFileStorage, RegionFile through pkg/anvil): reading chunk roots and writing
+// save batches into the .mca and .mcc files of one folder.
+namespace coagulate.persist
+
+priv fn region_path_in(folder: str, cx: i32, cz: i32) -> str {
+    let (rx, rz) = anvil.region_of(cx, cz)
+    std.path.join(folder, anvil.region_file_name(rx, rz))
+}
+
+
+/// The NBT of one chunk in a parsed region file, also when it is in its own c.X.Z.mcc file
+/// (vanilla does that for chunks of 1 MiB or more).
+/// A file that cannot be read fails: the chunk is not absent, and treating it as absent would
+/// let a generated chunk overwrite it later. Bad chunk data is absent, as in vanilla.
+pub fn read_root(dir: str, key: str, r: anvil.Region, cx: i32, cz: i32, max_bytes: u64 = anvil.DEFAULT_MAX_CHUNK_BYTES) -> Option<nbt.Compound> needs { std.sys.Fs } fails { std.sys.IoError } {
+    read_root_in(region_dir(dir, key), r, cx, cz, max_bytes)?
+}
+
+/// Valid chunk data larger than Coagulate's read limit (vanilla has none): the chunk is there,
+/// so the read fails instead of answering absent, and nothing is written over it.
+priv fn too_large(path: str, cx: i32, cz: i32) -> std.sys.IoError {
+    // EFBIG.
+    std.sys.IoError { path: "${path} (chunk ${cx}, ${cz} is larger than the read limit)", kind: .Other { code: 27 } }
+}
+
+/// read_root for a region file in `folder` (terrain, entities or poi).
+pub fn read_root_in(folder: str, r: anvil.Region, cx: i32, cz: i32, max_bytes: u64 = anvil.DEFAULT_MAX_CHUNK_BYTES) -> Option<nbt.Compound> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let options = anvil.ReadOptions { max_bytes }
+    let read = try r.read(anvil.chunk_index(cx, cz), options)
+    if read is .Err(.External { compression }) {
+        let external = std.path.join(folder, anvil.external_file_name(cx, cz))
+        let bytes = std.sys.Fs.read(external)?
+        let decoded = try anvil.decode_external(bytes, compression, options)
+        if decoded is .Err(.Compression { fault: .TooLarge }) {
+            fail too_large(external, cx, cz)
+        }
+        return decoded.ok()
+    }
+    if read is .Err(.Compression { fault: .TooLarge }) {
+        fail too_large(std.path.join(folder, anvil.region_file_name(cx >> 5, cz >> 5)), cx, cz)
+    }
+    let .Some(.Some(root)) = read.ok() else { return .None }
+    .Some(root)
+}
+
+/// Writes chunks, grouped by region file. Answers how many were written.
+/// The last copy of each chunk, in the order of those last copies.
+pub fn newest_copies(all: [(world.Chunk, i64)]) -> Vec<(world.Chunk, i64)> {
+    let last: Map<i64, u64> = Map.new()
+    for k in 0..all.len() {
+        last.insert(world.chunk_key(all[k].0.x, all[k].0.z), k)
+    }
+    let out: Vec<(world.Chunk, i64)> = []
+    for k in 0..all.len() {
+        if (last.get(world.chunk_key(all[k].0.x, all[k].0.z)) ?? 0) == k {
+            out.push(all[k].clone())
+        }
+    }
+    out
+}
+
+/// A chunk save that did not complete. The region files keep what they had before.
+@derive(Eq, Show)
+pub struct ChunkSaveError {
+    message: str
+}
+
+priv fn io<T>(move r: Result<T, std.sys.IoError>, what: str) -> T fails { ChunkSaveError } {
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail ChunkSaveError { message: "${what}: ${e}" },
+    }
+}
+
+/// Writes chunk copies (with the game time of each copy) into their region files. A region
+/// that cannot be read or a chunk that cannot be encoded stops the save before any file of the
+/// batch changes; external chunk files that the region no longer uses are removed only after
+/// the region file is written.
+pub fn save_chunks(dir: str, key: str, dim: world.Dimension, all: [(world.Chunk, i64)], air: u32, now_s: u32) -> u64 needs { std.sys.Fs } fails { ChunkSaveError } {
+    // Retried copies and newer copies of the same chunk can be in one batch: only the newest is
+    // written, so an older copy cannot remove an external file that the newest one uses.
+    let roots: Vec<StoredChunk> = []
+    for (c, game_time) in newest_copies(all) {
+        roots.push(StoredChunk { x: c.x, z: c.z, root: .Some(to_anvil(c, dim, air, game_time).to_nbt()) })
+    }
+    save_roots(region_dir(dir, key), roots, now_s)?
+}
+
+/// The smallest and largest region coordinates whose chunk coordinates fit a Java int.
+pub const REGION_MIN: i64 = -67108864
+pub const REGION_MAX: i64 = 67108863
+
+/// The region coordinates of a region file name, only when it is exactly the name that
+/// RegionFileStorage makes for them ("r." + regionX + "." + regionZ + ".mca"): vanilla never
+/// opens any other file, so "r.+1.0.mca" or "r.01.0.mca" are not region files.
+pub fn region_of_file_name(name: str) -> Option<(i64, i64)> {
+    if !name.starts_with("r.") || !name.ends_with(".mca") || name.len() < 8 {
+        return .None
+    }
+    let inner = name[2..name.len() - 4].clone()
+    let parts = inner.split(".")
+    if parts.len() != 2 {
+        return .None
+    }
+    let .Some(rx) = (try std.num.parse_i64(parts[0])).ok() else { return .None }
+    let .Some(rz) = (try std.num.parse_i64(parts[1])).ok() else { return .None }
+    if rx < REGION_MIN || rx > REGION_MAX || rz < REGION_MIN || rz > REGION_MAX {
+        return .None
+    }
+    if anvil.region_file_name(rx.to_i32(), rz.to_i32()) != name {
+        return .None
+    }
+    .Some((rx, rz))
+}
+
+/// Every chunk root in the region files of `folder`, by chunk key. A file that cannot be read
+/// fails; a region file or chunk with bad content is skipped and kept on disk.
+pub fn load_roots(folder: str, max_bytes: u64 = anvil.DEFAULT_MAX_CHUNK_BYTES) -> Map<i64, nbt.Compound> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Map<i64, nbt.Compound> = Map.new()
+    if !std.sys.Fs.exists(folder)? {
+        return out
+    }
+    for e in std.sys.Fs.list(folder)? {
+        let name = e.name.clone()
+        let .Some((rx, rz)) = region_of_file_name(name) else { continue }
+        let bytes = std.sys.Fs.read(std.path.join(folder, name))?
+        let .Some(r) = (try anvil.Region.parse(bytes)).ok() else { continue }
+        for index in r.chunks() {
+            let cx = (rx * 32 + (index % 32).to_i64()).to_i32()
+            let cz = (rz * 32 + (index / 32).to_i64()).to_i32()
+            if read_root_in(folder, r, cx, cz, max_bytes)? is .Some(root) {
+                out.insert(world.chunk_key(cx, cz), root)
+            }
+        }
+    }
+    out
+}
+
+/// The NBT of one chunk for a region file; `.None` removes the chunk from the file.
+pub struct StoredChunk {
+    x: i32
+    z: i32
+    root: Option<nbt.Compound>
+}
+
+/// Writes chunk roots into the region files of `folder`, grouped by region file; the last root
+/// of each chunk wins. A region file that cannot be parsed is kept as it is.
+pub fn save_roots(folder: str, all: [StoredChunk], now_s: u32) -> u64 needs { std.sys.Fs } fails { ChunkSaveError } {
+    let last: Map<i64, u64> = Map.new()
+    for k in 0..all.len() {
+        last.insert(world.chunk_key(all[k].x, all[k].z), k)
+    }
+    let chunks: Vec<StoredChunk> = []
+    for k in 0..all.len() {
+        if (last.get(world.chunk_key(all[k].x, all[k].z)) ?? 0) == k {
+            chunks.push(all[k].clone())
+        }
+    }
+    let paths: Vec<str> = []
+    for c in chunks {
+        let p = region_path_in(folder, c.x, c.z)
+        if !paths.contains(p) {
+            paths.push(p)
+        }
+    }
+    // Every region is read and every chunk encoded before any file changes, so a chunk that
+    // cannot be written leaves all files of the batch as they were.
+    let staged: Vec<StagedRegion> = []
+    let written: u64 = 0
+    for path in paths {
+        let exists = io(try std.sys.Fs.exists(path), path)?
+        let rf = if exists {
+            let bytes = io(try std.sys.Fs.read(path), path)?
+            let parsed = match try anvil.Region.parse(bytes) {
+                .Ok(r) => r,
+                .Err(e) => fail ChunkSaveError { message: "${path} cannot be read (${e}); it is kept as it is" },
+            }
+            parsed
+        } else {
+            anvil.Region.new()
+        }
+        let staged_file = StagedRegion { path: path.clone(), file: move rf }
+        for c in chunks {
+            if region_path_in(folder, c.x, c.z) != path {
+                continue
+            }
+            let index = anvil.chunk_index(c.x, c.z)
+            // Removing a chunk that the file does not have changes nothing.
+            if c.root is .None && !staged_file.file.has(index) {
+                continue
+            }
+            staged_file.changed += 1
+            let written_or_removed = match c.root {
+                .Some(root) => try staged_file.file.write(index, root, .Zlib, now_s),
+                .None => try staged_file.file.remove(index),
+            }
+            let result = match written_or_removed {
+                .Ok(r) => r,
+                .Err(e) => fail ChunkSaveError { message: "chunk ${c.x}, ${c.z} cannot be written (${e})" },
+            }
+            let external = std.path.join(folder, anvil.external_file_name(c.x, c.z))
+            if result.external is .Some(bytes) {
+                staged_file.externals.push((external, bytes.clone()))
+            } else if result.remove_external {
+                staged_file.obsolete.push(external)
+            }
+            written += 1
+        }
+        // A region file is published only when one of its chunks changed.
+        if staged_file.changed > 0 {
+            staged.push(move staged_file)
+        }
+    }
+    if !staged.is_empty() {
+        io(try std.sys.Fs.make_dir_all(folder), folder)?
+    }
+    // As RegionFile.write: an external chunk goes to a temporary file first, the region header
+    // next, and the temporary file takes its place last, so a failed write keeps the old copy.
+    let temporaries: Vec<str> = []
+    for staged_file in staged {
+        for (external, bytes) in staged_file.externals {
+            let temporary = "${external}.tmp"
+            if (try std.sys.Fs.write_atomic(temporary, bytes)) is .Err(e) {
+                remove_quietly(temporaries)
+                fail ChunkSaveError { message: "${temporary}: ${e}" }
+            }
+            temporaries.push(temporary)
+            if (try std.sys.Fs.lstat(external)) is .Ok(st) && !(st.kind is .File) {
+                remove_quietly(temporaries)
+                fail ChunkSaveError { message: "${external}: not a regular file" }
+            }
+        }
+    }
+    for staged_file in staged {
+        io(try std.sys.Fs.write_atomic(staged_file.path, staged_file.file.bytes()), staged_file.path)?
+        for (external, _) in staged_file.externals {
+            io(try std.sys.Fs.rename("${external}.tmp", external), external)?
+        }
+        for external in staged_file.obsolete {
+            if io(try std.sys.Fs.exists(external), external)? {
+                io(try std.sys.Fs.remove(external), external)?
+            }
+        }
+    }
+    written
+}
+
+priv fn remove_quietly(paths: [str]) needs { std.sys.Fs } {
+    for p in paths {
+        let _ = try std.sys.Fs.remove(p)
+    }
+}
+/// A region file of a save batch with its chunks applied in memory, before anything is written.
+priv struct StagedRegion {
+    path: str
+    file: anvil.Region
+    changed: u64 = 0
+    externals: Vec<(str, Vec<u8>)> = []
+    obsolete: Vec<str> = []
+}

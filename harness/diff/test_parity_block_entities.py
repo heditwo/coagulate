@@ -37,6 +37,47 @@ class BlockEntityTest(unittest.TestCase):
         self.assertFalse(any(str(s["input"]).startswith("setblock") for s in reload))
         self.assertEqual(list(before() | after()), parity_map.planned_reads(self.probe))
 
+    def test_piston_extension_and_restart(self):
+        self.probe.update(variant="moving_piston", id="block_entity_type/piston/moving_piston",
+                          entry="minecraft:piston")
+        self.probe["details"].update(ticks=[0, 1], block="minecraft:moving_piston")
+        live, before = self.lane(False)
+        reload, after = self.lane(True)
+        self.assertIn("setblock 7 65 8 minecraft:piston[facing=east]", [s["input"] for s in live])
+        self.assertFalse(any(str(s["input"]).startswith("setblock") for s in reload))
+        queries = [s for s in live if s["input"] == "data get block 8 65 8"]
+        for step, progress in zip(queries, ("0.0f", "0.5f"), strict=True):
+            step["output"] = ('8, 65, 8 has the following block data: {x:8,y:65,z:8,id:"minecraft:piston",'
+                              'facing:5b,source:1b,extending:1b,components:{},blockState:{id:"minecraft:piston_head",'
+                              'properties:{short:"false",facing:"east",type:"normal"}},progress:' + progress + '}')
+        with self.assertRaisesRegex(ValueError, "remains"):
+            after()
+        for step in reload:
+            if step["input"] == "data get block 8 65 8":
+                step["output"] = entities.NO_ENTITY
+        self.assertEqual(list(before() | after()), parity_map.planned_reads(self.probe))
+        queries[1]["output"] = queries[0]["output"]
+        with self.assertRaisesRegex(ValueError, "moving piston"):
+            before()
+        queries[1]["output"] = entities.NO_ENTITY
+        self.assertNotIn((self.probe["id"], "live", 1), before())
+
+    def test_query_mismatch_counts_once_in_its_own_phase(self):
+        second = dict(self.probe, id="block_entity_type/barrel/save_reload", entry="minecraft:barrel",
+                      pos=[8, 65, 24], details=dict(self.probe["details"], block="minecraft:barrel"))
+        probes = [self.probe, second]
+        for phase in ("live", "reload"):
+            _, owners = entities.scenario(probes, reload=phase == "reload")
+            index = next(i for i, pair in owners.items() if pair == (second, 4))
+            diffs = [{"kind": "observation", "field": "output", "key": f"step {index} rcon: data get block"}]
+            entities.assign_reads(diffs, owners, phase)
+            reads = {key: "a" for p in probes for key in parity_map.planned_reads(p)}
+            changed = reads.copy()
+            changed[second["id"], phase, 4] = "b"
+            report = parity_map.batch_report(probes, {"java-ref": reads, "coagulate": changed}, diffs)
+            self.assertEqual([r["diffs"] for r in report["parity"]], [0, 1])
+            self.assertEqual(report["unassigned"], [])
+
     def test_wrong_clock_identity_and_coordinate_fail_each_phase(self):
         for reload in (False, True):
             for old, new in (("minecraft:chest", "minecraft:barrel"), ("x:8", "x:9"), ("8, 65", "9, 65")):

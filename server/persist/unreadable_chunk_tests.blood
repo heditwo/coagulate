@@ -45,7 +45,7 @@ test "a saved chunk whose data does not decode is made again, and its edits are 
             assert fresh.save(2000)? > 0
             let _ = fresh.perform_command("forceload remove 0 0")
             fresh.chunk_tick(OVERWORLD, 3000)
-            assert !fresh.chunk_ready(OVERWORLD, 0, 0)
+            assert !fresh.levels[OVERWORLD].chunks.map.is_full(0, 0)
             let _ = fresh.save(4000)?
             assert saved_raw(region_file, 0, 0)? != [1u8, 2u8, 3u8, 4u8]
 
@@ -191,10 +191,11 @@ test "region files with other names never take the place of region 0 in the terr
     }
 }
 
-/// A region image whose chunk 0, 0 entry points at sector 2 (1 sector) with compression id 9.
+/// A region image whose chunk 20, 20 entry (index 660, far from the chunks the tests load) points
+/// at sector 2 (1 sector) with compression id 9.
 priv fn bad_compression_region() -> Vec<u8> {
     let img: Vec<u8> = Vec.filled(3 * 4096, 0)
-    img.put_u32_be(0, (2 << 8) | 1)
+    img.put_u32_be(660 * 4, (2 << 8) | 1)
     img.put_u32_be(2 * 4096, 10)
     img[2 * 4096 + 4] = 9
     for k in 5..14u64 {
@@ -203,7 +204,11 @@ priv fn bad_compression_region() -> Vec<u8> {
     img
 }
 
-test "a region file with an unreadable entry is not written by a neighbour's save, in the terrain and extra stores" {
+priv fn sector_two(bytes: [u8]) -> Vec<u8> {
+    bytes[2 * 4096..3 * 4096].to_vec()
+}
+
+test "a neighbour's save keeps an unreadable entry's header and sectors, in the terrain and extra stores" {
     provide { blocks.Host.Quiet } {
         provide { std.sys.MemFs } {
             let w = unreadable_world()
@@ -214,10 +219,15 @@ test "a region file with an unreadable entry is not written by a neighbour's sav
             let fresh = reloaded()?
             let _ = fresh.perform_command("forceload add 16 0")
             assert fresh.perform_command("setblock 18 -55 2 gold_block").starts_with("Changed")
-            let saved: Option<u64> = try fresh.save(2000)
-            assert saved is .None
-            assert std.sys.Fs.read(terrain)? == bad_compression_region()
-            assert !fresh.levels[OVERWORLD].chunks.writes.is_empty()
+            // RegionFile reserves the sectors of every entry inside the file, whatever it holds.
+            assert fresh.save(2000)? > 0
+            let after = std.sys.Fs.read(terrain)?
+            assert after[660 * 4..661 * 4] == bad_compression_region()[660 * 4..661 * 4]
+            assert sector_two(after.view_of()) == sector_two(bad_compression_region().view_of())
+            assert fresh.levels[OVERWORLD].chunks.writes.is_empty()
+            let again = reloaded()?
+            let _ = again.perform_command("forceload add 16 0")
+            assert again.perform_command("execute if block 18 -55 2 gold_block") == "Test passed"
 
             let entities = coagulate.persist.storage_dir("w", coagulate.persist.OVERWORLD_LEVEL, "entities")
             std.sys.Fs.make_dir_all(entities)?
@@ -226,9 +236,63 @@ test "a region file with an unreadable entry is not written by a neighbour's sav
             let root = nbt.Compound.new()
             root.put_int("DataVersion", 1)
             let neighbour: Vec<coagulate.persist.StoredChunk> = [coagulate.persist.StoredChunk { x: 1, z: 0, root: .Some(root) }]
-            let written: Option<u64> = try coagulate.persist.save_roots(entities, neighbour, 0)
-            assert written is .None
-            assert std.sys.Fs.read(file)? == bad_compression_region()
+            assert coagulate.persist.save_roots(entities, neighbour, 0)? == 1
+            let kept = std.sys.Fs.read(file)?
+            assert kept[660 * 4..661 * 4] == bad_compression_region()[660 * 4..661 * 4]
+            assert sector_two(kept.view_of()) == sector_two(bad_compression_region().view_of())
         }
+    }
+}
+
+test "a valid chunk larger than the read limit stops the load and nothing is written over it" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.MemFs } {
+            let w = unreadable_world()
+            let _ = w.perform_command("forceload add 0 0")
+            assert w.perform_command("setblock 3 -55 4 gold_block").starts_with("Changed")
+            let _ = w.save(1000)?
+            let region_file = std.path.join(coagulate.persist.region_dir("w", coagulate.persist.OVERWORLD_LEVEL), anvil.region_file_name(0, 0))
+            let before = std.sys.Fs.read(region_file)?
+            let fresh = unreadable_world()
+            let .Some(info) = coagulate.persist.load_info("w", fresh.info(), "stamp")? else {
+                assert false
+                return
+            }
+            fresh.apply_info(info)
+            // A read limit below the chunk's size stands for a chunk over the 64 MiB limit.
+            fresh.levels[OVERWORLD].chunks.read_max_bytes = 64
+            assert (try fresh.load_chunks(OVERWORLD)).is_err()
+            assert fresh.levels[OVERWORLD].chunks.disk.is_empty()
+            assert std.sys.Fs.read(region_file)? == before
+            // With the normal limit the chunk loads as it was saved.
+            let again = reloaded()?
+            let _ = again.perform_command("forceload add 0 0")
+            assert again.perform_command("execute if block 3 -55 4 gold_block") == "Test passed"
+        }
+    }
+}
+
+test "a valid external chunk record larger than the read limit fails the extra store load" {
+    provide { std.sys.MemFs } {
+        let folder = coagulate.persist.storage_dir("w", coagulate.persist.OVERWORLD_LEVEL, "entities")
+        std.sys.Fs.make_dir_all(folder)?
+        let root = nbt.Compound.new()
+        root.put_int("DataVersion", 1)
+        let big: Vec<u8> = Vec.filled(1100000, 7u8)
+        root.put("Blob", .ByteArray { value: big })
+        let payload = anvil.encode_payload(root, .None)?
+        let r = anvil.Region.new()
+        let written = r.write_raw(anvil.chunk_index(0, 0), .None, payload.view_of(), 0)?
+        let .Some(external) = written.external else {
+            assert false
+            return
+        }
+        let region_file = std.path.join(folder, anvil.region_file_name(0, 0))
+        let external_file = std.path.join(folder, anvil.external_file_name(0, 0))
+        std.sys.Fs.write_atomic(region_file, r.bytes())?
+        std.sys.Fs.write_atomic(external_file, external.view_of())?
+        assert (try coagulate.persist.load_roots(folder, 4096)).is_err()
+        assert coagulate.persist.load_roots(folder)?.len() == 1
+        assert std.sys.Fs.read(external_file)? == external
     }
 }

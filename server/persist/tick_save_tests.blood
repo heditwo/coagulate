@@ -1,0 +1,138 @@
+namespace coagulate.game
+
+priv fn tick_world() -> World {
+    World.new(Settings { seed: 42, max_players: 20, world_dir: "w", level_name: "w" }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+}
+
+test "pending block and fluid ticks of a full chunk are saved with their delays and run after a restart" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.MemFs } {
+            let w = tick_world()
+            let _ = w.perform_command("forceload add 0 0")
+            assert w.perform_command("setblock 2 -59 3 stone").starts_with("Changed")
+            let stone = vanilla.block.by_name("minecraft:stone") ?? 0
+            let dirt = vanilla.block.by_name("minecraft:dirt") ?? 0
+            let water = match vanilla.Registry.by_name("minecraft:fluid") {
+                .Some(f) => f.entry_id("minecraft:water") ?? 0,
+                .None => 0,
+            }
+            w.core.game_time = 1000
+            w.levels[OVERWORLD].level.game_time = 1000
+            w.levels[OVERWORLD].level.schedule_block_tick(2, -59, 3, stone, 40, 0)
+            w.levels[OVERWORLD].level.schedule_block_tick(5, -59, 5, dirt, 10, -1)
+            w.levels[OVERWORLD].level.schedule_fluid_tick(7, -59, 1, water, 5)
+            let _ = w.save(5000)?
+            let region_file = std.path.join(coagulate.persist.region_dir("w", coagulate.persist.OVERWORLD_LEVEL), anvil.region_file_name(0, 0))
+            let r = anvil.Region.parse(std.sys.Fs.read(region_file)?)?
+            let .Some(root) = coagulate.persist.read_root("w", coagulate.persist.OVERWORLD_LEVEL, r, 0, 0)? else {
+                assert false
+                return
+            }
+            let blocks: Vec<nbt.Tag> = match root.get_list("block_ticks") {
+                .Some(l) => l.to_owned(),
+                .None => [],
+            }
+            assert blocks.len() == 2
+            // The order they were scheduled in, with delays from the save's game time.
+            let (.Some(first), .Some(second)) = (blocks[0].as_compound(), blocks[1].as_compound()) else {
+                assert false
+                return
+            }
+            assert first.get_str("i") == .Some("minecraft:stone") && first.get_i64("t") == .Some(40) && first.get_i64("p") == .Some(0)
+            assert first.get_i64("x") == .Some(2) && first.get_i64("y") == .Some(-59) && first.get_i64("z") == .Some(3)
+            assert second.get_str("i") == .Some("minecraft:dirt") && second.get_i64("t") == .Some(10) && second.get_i64("p") == .Some(-1)
+            let fluids: Vec<nbt.Tag> = match root.get_list("fluid_ticks") {
+                .Some(l) => l.to_owned(),
+                .None => [],
+            }
+            assert fluids.len() == 1
+            assert (fluids[0].as_compound() ?? nbt.Compound.new()).get_str("i") == .Some("minecraft:water")
+
+            let fresh = tick_world()
+            let .Some(info) = coagulate.persist.load_info("w", fresh.info(), "stamp")? else {
+                assert false
+                return
+            }
+            fresh.apply_info(info)
+            let _ = fresh.load_chunks(OVERWORLD)?
+            fresh.sync_forced_tickets(OVERWORLD)
+            let now = fresh.core.game_time
+            let ticks = fresh.levels[OVERWORLD].level.block_ticks.in_chunk(0, 0)
+            assert ticks.len() == 2
+            // The level's run order: dirt (10 ticks) before stone (40 ticks), from the load's time.
+            let due = fresh.levels[OVERWORLD].level.block_ticks.take_due(now + 40, 10)
+            assert due.len() == 2 && due[0].kind == dirt && due[0].trigger == now + 10 && due[1].kind == stone && due[1].trigger == now + 40
+            assert fresh.levels[OVERWORLD].level.fluid_ticks.in_chunk(0, 0).len() == 1
+        }
+    }
+}
+
+priv fn ticks_root(move entries: Vec<nbt.Tag>) -> nbt.Compound {
+    ticks_root_in("block_ticks", move entries)
+}
+
+priv fn ticks_root_in(key: str, move entries: Vec<nbt.Tag>) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.put(key, nbt.Tag.list(entries))
+    c
+}
+
+priv fn tick_entry(name: str, x: i32, z: i32, move t: nbt.Tag, p: i32) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put_string("i", name)
+    c.put_int("x", x)
+    c.put_int("y", -60)
+    c.put_int("z", z)
+    c.put("t", t)
+    c.put_int("p", p)
+    nbt.Tag.compound(move c)
+}
+
+test "saved ticks wrap like Java at the end of the long time and keep only their own chunk" {
+    let stone = vanilla.block.by_name("minecraft:stone") ?? 0
+    let q = world.TickQueue {}
+    let max = 9223372036854775807i64
+    // A delay of 1 at Time Long.MAX_VALUE runs at Long.MIN_VALUE, as vanilla's long add does.
+    let one: Vec<world.SavedTick> = [world.SavedTick { kind: stone, x: 1, y: -60, z: 1, delay: 1, priority: 0 }]
+    q.unpack(one.view_of(), max)
+    let all = q.in_chunk(0, 0)
+    assert all.len() == 1 && all[0].trigger == -9223372036854775807i64 - 1
+    // pack is (int)(trigger - now) with the same wrap, so the delay survives a save.
+    let packed = q.pack(0, 0, max)
+    assert packed.len() == 1 && packed[0].delay == 1
+    // A saved Long delay is read as its int value; ticks of other chunks and unknown types go,
+    // priorities outside -3..3 clamp.
+    let entries: Vec<nbt.Tag> = [
+        tick_entry("minecraft:stone", 2, 3, .Long { value: 4294967301 }, 7),
+        tick_entry("minecraft:stone", 20, 3, .Int { value: 5 }, 0),
+        tick_entry("minecraft:no_such_block", 2, 4, .Int { value: 5 }, 0),
+    ]
+    let saved = coagulate.persist.saved_ticks_of(ticks_root(move entries), "block_ticks", "minecraft:block", 0, 0)
+    assert saved.len() == 1
+    assert saved[0].delay == 5 && saved[0].priority == 3 && saved[0].x == 2
+}
+
+test "saved ticks read float and double fields as Codec.INT does, in block and fluid lists" {
+    let stone = vanilla.block.by_name("minecraft:stone") ?? 0
+    let water = (vanilla.Registry.by_name("minecraft:fluid") ?? { assert false; return }).entry_id("minecraft:water") ?? 0
+    for (key, registry, name, kind) in [("block_ticks", "minecraft:block", "minecraft:stone", stone), ("fluid_ticks", "minecraft:fluid", "minecraft:water", water)] {
+        let c = nbt.Compound.new()
+        c.put_string("i", name)
+        c.put("x", .Double { value: 2.9 })
+        c.put_int("y", -60)
+        c.put("z", .Float { value: 3.5 })
+        c.put("t", .Double { value: 1.5 })
+        c.put("p", .Float { value: 2.0 })
+        let text = nbt.Compound.new()
+        text.put_string("i", name)
+        text.put_int("x", 1)
+        text.put_int("y", -60)
+        text.put_int("z", 1)
+        text.put_string("t", "1")
+        text.put_int("p", 0)
+        let entries: Vec<nbt.Tag> = [nbt.Tag.compound(move c), nbt.Tag.compound(move text)]
+        let saved = coagulate.persist.saved_ticks_of(ticks_root_in(key, move entries), key, registry, 0, 0)
+        assert saved.len() == 1
+        assert saved[0].kind == kind && saved[0].x == 2 && saved[0].z == 3 && saved[0].delay == 1 && saved[0].priority == 2
+    }
+}

@@ -8,13 +8,17 @@ Coagulate uses GPL-2.0-only (`2172ebe`, `LICENSE` and `README.md`). The user app
 
 ## New risks compared with main
 
-- **Conduit deadline (#2026).** Hold `a3cacded`. At game time 9,223,372,036,854,775,800, an active conduit adds 60 before the random delay and exceeds the signed long range. Vanilla wraps. Check saved target retention until the entity host is connected (#2022).
+- **Vault deadline (#2332).** Hold `66e357c2`. The new level ticker calls a helper that adds 20 to game time without wrapping. Check a fresh inactive vault at the signed maximum and read back the deadline.
+- **Reflected fireballs (#2330, #2452, #2530, #2540).** Monsters `c9166a24` makes living targets pickable and passes the projectile type and owner. The ghast-owned test can pass on a miss. Its projectile still overlaps the owner during the first owner check. Start farther away and check the landing event for all three cases. Retain both IDs for ownerless fireballs during integration.
 
-- **ZIP pack bounds (#1952, #1954).** Hold `5a0556d3`. The ZIP64 reader adds to unchecked offsets and counts. Validate record, extra field and entry boundaries before reading. Apply the 16 MiB metadata limit during discovery and filter reads. The 1,096-byte test archive matches probe10 on x570. It uses classic ZIP. Add ZIP64 controls.
 
-- **Composter layers (#1925).** At `c5cd8938`, adding layers uses 64-bit arithmetic. Vanilla adds signed 32-bit values before clamping. A level 1 composter with 2,147,483,647 layers must empty. The candidate fills it and schedules a tick.
+- **Default data (#2287, #2492, #2502).** Blockentity `e73e3842` skips the entire vault because its capture marks one field as variable. The test also removes two stable fields. A new hopper has cooldown −1, not 0. A new trial spawner has no `spawn_data`. Compare all three before the first tick and after one verified tick.
 
-- **Saved bee counter (#1905).** Hold `b255b183`. In `beehives.blood:143`, the saved counter can overflow on the first tick. With both tick fields at the signed maximum, vanilla keeps the bee and wraps the counter to the signed minimum. Add a tick and readback test and decoder property tests.
+- **Conduit target (#2022, #2490).** The hunting stubs retain the target. Verify the UUID and the next short ambient sound when the entity host is connected.
+
+
+
+- **Saved hive occupants (#1905, #2272, #2491, #2500).** Hold `e73e3842`. The tick now keeps both valid bees around an unknown ID. It still deletes a valid `:bee` occupant. Vanilla accepted `:bee`, `bee` and `minecraft:bee` together. Check saved counters 1, 2 and 3. Vanilla also accepts signed byte arrays for `flower_pos`.
 
 
 - **Tracking after teleport (#1751, #1763).** In `client-blocks-5e50974/gravity`, vanilla removes gravel and adds sand at step 37. Coagulate keeps sending gravel and never adds sand. Both saves contain both falling blocks at age 19. At `e79f3f12`, only vehicle movement calls `entity_player_moved`. Wire ordinary movement and teleport, including moves within a chunk (#1818, #1822).
@@ -25,29 +29,32 @@ Coagulate uses GPL-2.0-only (`2172ebe`, `LICENSE` and `README.md`). The user app
 - **Vehicle checks (#1467).** All four tests passed in an export of `b5286f0`. Six independent controls rejected duplicate boat and raft UUIDs at passenger depths 1, 2 and 8.
 - **Saddle packets (#1585).** Both vanilla lanes in `20261228T034724.367477Z` sent the two movement updates at steps 20 and 32. In `20261228T035459.261215Z`, vanilla repeated 20 and 32. Coagulate sent them at 19 and 29. Keep the difference strict. Both candidate runs also sent `840100` instead of `840101` for each step. Server `ae4f10c` broadcasts before decrement (#1125). Verify after integration.
 - **Saddle queries (#1495, #1497).** Main and commands `9bfd81a` omit all nonplayer slots. In `20261228T034024.973648Z`, only vanilla found the equipped saddle at steps 23, 27 and 31. Both vanilla lanes in `20261228T034724.367477Z` found slot 106 on all four ticks. Both found the saddle only on ticks 1–3 (#1510).
-- **Give overflow (#1468, #1558, #1691, #1723).** On `b75b303`, `spawn_command_drops` preserves earlier drops and uses both `World` ID methods. `d526455` corrects the expected item name to Dirt (#1775). Verify the exact owner UUID and reload the stack after disconnect.
 
 - **Team kill scores (#1440, #1455).** Source review at `cc17087` confirms that each score receives its own holder’s display. The regression checks both stale displays and both increments. Air is fixed at 300. Main `51455d09` routes statistic and criterion scores. Team kills, reward functions and failed packet encoding remain open (#222).
 
-- **Flat chunk status after release (#1839).** In `20261228T061817.305100Z`, the candidate saves 70 extra structure starts and advances 108 chunks beyond the vanilla status. All 36 full chunk positions agree. In three vanilla saves, all 493 non-full chunks inside the original 23 × 23 area keep `LastUpdate:2`. All 108 advanced chunks are in that area. The 70 extra chunks are exactly 12 chunks from the origin by Chebyshev distance (#1901).
+- **Flat chunk status after release (#1839).** In `20261228T061817.305100Z`, the candidate saves 70 extra structure starts and advances 108 chunks beyond the vanilla status. All 36 full chunk positions agree. In both `e650da09` cases, the candidate saves 94 extra starts before restart. It advances 204 starts both before and after restart. Both vanilla lanes agree at every position (#2443, #2459). In three vanilla saves, all 493 non-full chunks inside the original 23 × 23 area keep `LastUpdate:2`. All 108 advanced chunks are in that area. The 70 extra chunks are exactly 12 chunks from the origin by Chebyshev distance (#1901).
 
-- **Respawn anchors (#1351, #1389, #1692).** On `b75b303`, the test checks main-hand `Pass` followed by offhand charging and fuel use. `e79f3f12` queues the explosion and applies water resistance at the center. Verify the full interaction.
+- **Respawn anchors (#1351, #1692, #2354, #2355).** Blocks `7e248397` checks zero then one charge. Gameplay checks main-hand `Pass` and offhand fuel use. Main `0fd9de7d` tests the explosion with a supplied water flag. Blocks `f4842c65` checks six water cases through a test host (#2394, #2397). Verify removal and one explosion through the production host.
 - **Torch removal (#1352, #1367, #1408).** Source review at `9d76e36` confirms the test checks the source torch, the expected air block and both light layers in the edited chunk. It includes a glass control. At `78ea64d`, both fixture loads reject unknown palette names and report region and chunk read errors (#1448, source review).
 
 - **Raid files (#1298).** On main, `save_layout` replaces `raids.dat` in every dimension before `systems_save`. An existing raid can be lost even if the later write fails. Keep the existing file until the raid system can save its replacement. Test both dimensions and restart after a failed write.
 
 - **Sign permissions (#781, #1199, #1228, #1233).** `dbd03b0` has no production caller for `Context.sign_use`. The host returns false. Check the red `sign.click_actions_disabled` system chat overlay before the waxed sound. Before connecting the command source, check `allow_op_features`. The sign in the existing test omits this flag. Vanilla handles the click and sends a disabled-action message without running the command. Test the message and the absence of side effects, then verify execution with the flag enabled.
 
-- **Partial region saves (#1180, #1187).** On main, `save_roots` publishes one region before it checks the next. It can also replace external chunks before it finishes encoding the region. Redstone reports that `535f386` reloads two of three apples after a failed second write and restart before retry. Source review confirms the write order. Main includes the `18cd2b1` tests for both transfer directions, unchanged first-region bytes and retry. `fd7fcc1` adds a second external write failure and checks the first hopper before retry. `3b08a1c` checks the first external file bytes before retry (#1554). Server `91e8c38f` stages all regions before writing. The five tests reported in #1843 omit main’s sixth test at line 163. At `f0c54947`, a failed second external write can still leave the first inventory changed (#1661, #1847).
+- **Partial region saves (#1180, #1847, #2175).** Main `a69c7229` includes the late rename tests (#2445, #2513). Redstone reported two or four apples instead of three after restart and a missing external payload. All three retries passed. The blocked second external directory fails before publication. A later region write or external rename can still leave one side changed. A fixed temporary name can overwrite an existing file. Check unique staging, original bytes, restart before retry and both transfer directions.
 
-- **World generation `8583a023` (#1135, #1227, #1231, #1778, #1955).** Hold integration. The committed changes stop startup on generation failure, roll back failed proto promotions and transfer exported entities. A failed FULL restore still loads extras and bypasses rollback. The tick flushes output before checking the stop flag. Shutdown still calls `save_world`. Check the saved terrain, entities and POIs after failure. Vanilla logs and skips unknown structure starts. The level-33 test misses both ticking predicates at level 31. The entity test reads `Status` instead of `status`. Verify mixed starts, passenger links, SPAWN and failed-write retry. The lead reports the snow mismatch fixed. Both restart-order tests now unload first (#2027, #2030).
+- **World generation on main `c24932da` (#1135, #1227, #1231, #1778, #1955, #2293).** Both tick queues load before restoration. The committed changes stop startup on generation failure, roll back failed proto promotions and transfer exported entities. A failed FULL restore still loads extras and bypasses rollback. The tick flushes output before checking the stop flag. Shutdown still calls `save_world`. Check the saved terrain, entities and POIs after failure. Vanilla logs and skips unknown structure starts. The skip is absent from worldgen `db5b7f57`, `782f77e8` and main (#2294). Short structure reference keys disappear when the server rebuilds the reference list (#2297). The level-31 proto test checks both ticking predicates and light filters. Check that a failed restore leaves both queues unchanged. Worldgen `81356624` has the same executable code as main (#2307, #2311). The lead’s five batch lists cover 271 distinct names. The logs show 267 game tests passed and four failed. All 85 persistence tests passed. The entity test requires `status` but checks passenger UUID counts without checking links (#2196). Verify mixed starts, passenger links, SPAWN and failed-write retry. The lead reports the snow mismatch fixed. Both restart-order tests now unload first (#2027, #2030).
 
-- **Saved spawn (#1105, #1851, #2008, #2012).** Keep the load guard. `55b81ecb` wraps the random tick bases, but the wrapped position selects a different chunk or the template. Vanilla reads the original section. Test distinct states on both axes. Neighbor offsets and `block_entity_pos` at server `33d8955c` still need wrapping. Verify join, tickets, ticking and restart.
+- **Saved spawn (#1105, #1851, #2008, #2012).** Keep the load guard. Blocks `6a86bdf5` reads the original section (#2348). Independent arithmetic checks matched all 147,456 offsets across 36 boundary chunk pairs. The regression at `2b955324` checks the scheduled dried ghast tick at both wrapped positions (#2351, #2390, #2393). Neighbor offsets and `block_entity_pos` at server `33d8955c` still need wrapping. Verify join, tickets, ticking and restart.
 
-- **Powered crafter (#2079, #2108).** On main `72663204`, placement under power sets the block flag and schedules a tick. The new block entity still has `triggered:0`. Vanilla copies the flag. Check menu data index 9 before tick four, after restart and after power removal.
-- **Dimension isolation (#1557, #1591, #1593, #1731, #1993, #1994, #2105).** Main `72663204` filters viewers by level. Tracking and ticking still use `OVERWORLD` at two call sites. Entities `4698e2b3` drains the requested level. Tests cover slot 1, initial viewer isolation and cross-level interaction. Before enabling slots, separate the 300-tick activity counters and remove transferred players from old trackers. Check actual packets on transfer and return. Four worldgen calls at `8583a023` need the new level argument.
+- **Score delivery (#2131, #2227, #2236, #2414, #2416).** Main `c801f00a` retains one team score path. Server `97c824dd` duplicates it. Both tests inject the event and check only the killer. Test actual kill credit, the victim’s score and packet order for each viewer. Untracked objectives must send no packets. Set Score encoding errors produce failure records. Check reward functions separately.
+- **Sky light after restart (#2411, #2412, #2446).** Both integrated candidate saves have 390 sky light arrays. Each vanilla save has 391, including one zero array at Y=-5. Keep the count difference strict. Check the order of light initialization.
+- **Bone meal (#2308, #2312, #2481, #2483).** Gameplay `5b43e7bc` checks the first water target before a read can create a template chunk. Vanilla loads the saved neighbor. Test a full water block over a solid floor at (16,-49,0), item consumption and event 1505.
+- **Moving piston restore (#2156, #2174, #2358, #2378).** Server `45299cd8` matches seven vanilla block state encodings and exposes live piston data to commands. Verify completion after a vanilla save. Facing still differs for 209 of 256 signed bytes. Test double progress and byte conversion of flags.
+- **Powered crafter (#2108, #2347, #2352).** Blocks `6a86bdf5` copies the trigger flag on creation. Commands and item placement use the updater. Placement still reads zero power from an open trapped chest (#2391, #2396). Test menu index 9 before tick four, power removal and reload with a zero or missing tag. Both server crafting hooks are empty.
+- **Dimension isolation (#1557, #1591, #1593, #1731, #1993, #1994, #2105).** Main `72663204` filters viewers by level. Tracking and ticking still use `OVERWORLD` at two call sites. Entities `4698e2b3` drains the requested level. Tests cover slot 1, initial viewer isolation and cross-level interaction. At `874ca2e2`, the transfer test checks removal and pairing packets in both directions. Only the remaining viewer gets the old pig’s metadata (#2134, #2271, #2278). Server `3550d12a` removes disconnected viewers from trackers but leaves them in the wither boss bar (#2337, #2339). Require the same tracker and bar to survive with only the second viewer. Verify production transfer separately. Main `d500da6b` has separate counters (#2498, #2503). The production calls still select the overworld. A lone spectator keeps the level active even when `spectators_generate_chunks` is false. Test 300 running ticks, then force a chunk in that level only. Four worldgen calls at `8583a023` need the new level argument.
 
-- **Pack resource paths (#1705, #2038, #2040).** `e1e07915` validates overlay names and tests rejected namespaces and paths. Vanilla probe11 on x570 ran `demo:up` from the pack’s parent directory through the `..` overlay. Verify intermediate directories against vanilla’s symbolic link policy before production use. Add files in rejected overlay roots to test the guard.
+- **Pack resource paths (#1705, #2038, #2040).** `e1e07915` validates overlay names and tests rejected namespaces and paths. Vanilla probe11 on x570 ran `demo:up` from the pack’s parent directory through the `..` overlay. Verify server startup with the link policy (#2318) and a linked metadata filter that hides a lower pack function. Add files in rejected overlay roots to test the guard.
 
 - **Parity map (#1001, #1002).** At `92827e3`, all 147 rule tests passed. Independent checks confirmed that a missing lane marks the batch missing, a missing read affects its own probe, and a position difference fails only the matching probe. At `6354dbe`, the report accepted a synthetic tick 0 pass after I changed the plan to require tick 1 or a reload. It also accepted a different seed or position (#1347). The `f40b01f` runner and `fe3b436` suite passed seven tests and six independent controls. All five changed plans were rejected (#1390).
 
@@ -66,18 +73,34 @@ Coagulate uses GPL-2.0-only (`2172ebe`, `LICENSE` and `README.md`). The user app
 - **Runtime files (#338, #1061).** Main `6b88e30` contains `755b0ba`. Both real starts use the test directory and check all five files. Omit the duplicate path implementation from `de09b49`.
 ## Open findings
 
+- **Saved advancement times (#2587).** Main `49f6ae76` and progress `678b8dc0` can overflow on read or save. Java 25 accepts `+292278994-08-17 07:12:56 +0000` as an instant beyond signed 64-bit milliseconds. Even `2263-01-01` exceeds the writer’s nanosecond range. Test both bounds and preserve the original file on failure. Verified by source and arithmetic.
+
+- **Container inventory writeback (#2563, #2584, #2585, #2590).** On `f373df81`, container and machine saves visit all keys. A pending edit can overwrite a replacement chest or furnace. Test replacement with the same type. With equal coordinates and serials in two levels, saving one level must retain the other level’s pending edit. Verify the production path.
+
+- **Bucket pickup (#2504, #2514).** Blocks `db64b69a` lets any user drain a waterlogged barrier. Vanilla requires a creative player. Both bubble column variants must give a water bucket and change to air.
+
+- **Entity score cleanup (#2096).** Main `c801f00a` has no production caller for `dead_entity_removed`. Verify score and team removal on death of a nonplayer. Unloading a living entity or killing a player must keep both.
+
+- **Command block permissions (#2436, #2546, #2560, #2564).** The gameplay draft shares the UUID lookup with respawn. The test checks both command replies and all three permission levels with explicit sync calls. Verify actual use before and after granting and revoking permissions. Only the operator should receive block entity data.
+
+- **Debug worlds (#2262, #2373).** Worldgen `6adf52e0` implements the block and entity grids. Server startup still runs the normal spawn search. Verify spawn at `(0,80,0)`, debug settings, frozen ticks and entity creation when the server uses the new helpers.
+
+- **Advancement reload (#2370, #2379, #2450, #2458).** Progress `b194a1ee` checks tab clearing, saved progress, one reset flag and no repeated recipe award. Verify the index changes and count all update packets. Save players against the old tree before replacing it.
+
+- **Live tick deadlines (#2353).** Main `0fd9de7d` wraps saved tick deadlines on load. Live block and fluid scheduling still adds the delay without wrapping. Check both at the signed time limit.
+
 | Area | Evidence and required change |
 |---|---|
 | Tree placement (#316, #1084, #1112) | The sapling random tick at `e73a669` calls the generator and saves the updated random state. The hook ignores missing chunks. Check the 3×3 area around the actual feature origin with a saved obstruction and a 2×2 sapling group across a chunk edge. |
 | Portal placement (#492) | Verify a saved obstruction in an unloaded chunk when the server caller loads the portal search area. |
-| Sleeping (#893, #1134, #1846, #1855) | Server `f0c54947` wraps both clocks, runs the sleep hook after weather even when frozen, sends sleep data and wakes players before disconnect saves. Test sleeping movement at and above one block, combined dirty data in one packet, and occupied-bed restart. |
+| Sleeping (#893, #1134, #1846, #1855) | Server `f0c54947` wraps both clocks, runs the sleep hook after weather even when frozen, sends sleep data and wakes players before disconnect saves. At `341ac676`, a second sleeping move can replace a pending teleport ID before confirmation (#2203). Check the exact one-block boundary, combined dirty data and occupied-bed restart. |
 | Spawner minecarts (#966, #1098, #1255, #1261) | Source review at `1926318` confirms the invalid delay fails before the draw and event. All 81 boundary pairs matched in an independent arithmetic check. `9fadfe2` preserves unrelated riders on the initial delay error. `07663ac` limits cleanup and UUID checks to each attempt’s riders (#1275, #1391, source review). The server still logs and continues, and the 32,767 attempt cap remains. |
 | Unloaded beds (#646) | `566232c` reads the respawn block before loading its saved chunk. A flat template can hide a valid bed. Test a distant saved bed and its stand-up neighbours across a chunk boundary. |
 | Item modifiers | Commands `6ebbc07` connects slot reads and writes to the server. The modifier context still lacks the target entity and level random source. |
 | Scoreboard encoding (#636, #689, #692) | Online `302186c` maps all six packet types. Source review confirms the frame order and exact disconnect assertions, including the size error (#611). Online reports 8 of 8 native encoder tests passed. Verify broadcast and join through commands on the combined tree. |
 | Held comparison rules | Three village cases support outer attribute order only. Keep the attribute and real-client cadence rules on hold until the complete proof passes. |
 | Player saves (#1143, #1145, #1177) | Source review: main `6b11078` retains failed writes and blocks stale login. Main includes `b274a71`, which protects the previous player file on autosave and logout. Main includes `66b712b`, which saves statistics and advancements after an encoding error. `03675c1` rejects a truncated player file. Online `e30b2a3` reads both JSON files independently and recovers a missing or damaged primary from `.dat_old` (#1274, #1353, source review). Other statistics can still be lost (#1144). A player warning still fails `save-all`. Vanilla returns the level save result. The oversized string tests a local error. Vanilla NBT writes an empty string for that field. |
-| Container users (#1234, #1237) | Copper weathering checks the current users. Trapped chests use the stored opener count. Check both before and after the five-tick recheck. Main returns zero for container users. At `09f7247`, only inbound actions drain the queue. Test five scheduled ticks without another inbound packet (#1439). |
+| Container users (#1234, #1237) | Copper weathering checks the current users. Trapped chests use the stored opener count. Blocks `f2f0a10f` clears the count on removal and tests the replacement chest’s signal (#2568, #2589). The test sets a default crafter directly. Verify actual placement with the chest open and closed. The gameplay draft sets the count before neighbor updates. Replace the chest before the next refresh. Closing the old menu must leave the new viewer’s count at one. Isolate equal coordinates across levels. Refresh must leave unloaded chunks absent (#2528, #2532, #2558, #2562). Check both before and after the five-tick recheck. Main returns zero for container users. At `09f7247`, only inbound actions drain the queue. Test five scheduled ticks without another inbound packet (#1439). |
 | Player statistics (#222, #1144) | `7d71656` handles requests but reloads only play time and leave count. Saving replaces four different timers with play time and omits other statistics. Server `ae4f10c` loads `PlayerSave.stats` independently of the primary file and captures statistics before gameplay removal (#1441, #1556). Check scoreboard updates and restart. |
 | Command storage (#238, #642, #1090) | `66fc2a0` exposes saved-data helpers and propagates load errors to startup. The hooks still do not read or write command storage. Test two namespaces, final-entry deletion and preservation of unreadable data. |
 | Join replay (#304, #1217) | Source review at `681ba38` confirms both recipe packets and complete player attribute entries. Independent decoding of both captures confirms 3 and 171 bytes and groups `[13,8]` and `[26]`. The test selects one capture. Check malformed entity IDs before filtering. Transfer only the fix onto clean main. |
@@ -103,7 +126,29 @@ Coagulate uses GPL-2.0-only (`2172ebe`, `LICENSE` and `README.md`). The user app
 
 ## Verified changes
 
-- **Pack creation (#1928, #2109, #2111).** At `340e49d5`, the three expected JSON files parse and match the SHA-256 hashes of vanilla probe12. The entity UUID is a list of four integers. The regression checks discovery and compatibility. ZIP bounds remain open (#1954).
+- **Composter layers (#1925, #2516, #2520).** Blocks `111ce338` wraps the signed sum before clamping. All 147 independent arithmetic checks matched. The regression checks the fill level and tick presence. It does not check the 20-tick delay.
+
+- **Conduit deadline (#2026, #2490, #2494).** Blockentity `027c2f15` wraps both additions and draws one bounded delay. All 40 delay values at time 9,223,372,036,854,775,800 give deadlines from 52 to 91 ticks above the minimum signed long.
+
+- **Saved player chunk (#1488, #2218, #2369, #2435, #2443, #2446).** Integrated `e650da09` retains glowstone, sea lantern, light 15 and the desert biome after restart. All 12 first marker readings and 15 command checks passed. Inhabited time increased in both chunks. The SPAWN handoff still needs the biome from the generation region.
+
+- **Linked pack metadata (#2344, #2417, #2421).** Datapack `8fd2c5b1` checks the directory before it follows an allowed link to `pack.mcmeta`. The read limit stays at 16 MiB. The regression tests both policies on the same link.
+
+- **Pack validation (#2324, #2343, #2344).** Datapack `a3305074` checks all directories and rejects the pack if inspection fails. Tests cover a forbidden link 70 directories deep and an injected directory read failure.
+
+- **Fluid predicates (#2288, #2291, #2338, #2340).** Progress `e00611c5` keeps the fluid ID and checks `source` and `level`. The code matches the vanilla probe for all 32 water and lava states. Merge `ff2fe07d` retains the fix.
+
+- **End gateway (#2289, #2292, #2313, #2315).** Codegen `a6a80d44` sorts the search bounds. When only the lowest section is filled, the scan includes y=15 and excludes y=14. Both tests remain in `414b6bf4`.
+
+- **Rider evidence (#2235, #2273, #2280).** Testsuite `31447949` checks complete login and spawn packets. Five tests passed. Independent replay rejected all 18 altered frames and accepted all ten vanilla traces. Both candidate traces still fail at mount step 14.
+
+- **Scaled effects (#2231, #2267, #2276).** Combat `51b61160` copies only the active effect. The test checks scales 0.25 and 1 and preserves the original hidden effect. It checks absence after 30 ticks. Exact expiry at tick 25 is untested.
+
+- **ZIP64 comments (#1954, #2161, #2177, #2221, #2223).** Commit `579267ba` reads the locator by absolute offset. The offset calculation matched the probe13 fixture for all 65,536 comment lengths. Java 25 read both entries at 0, 65,515, 65,516 and 65,535 bytes.
+
+- **Give overflow (#1468, #1558, #1691, #1770, #2181, #2189).** Source review at `fac224e3` confirms a restart test for a full inventory and disconnect before the next tick. It checks one stack of three dirt and the exact owner UUID. Keep the level-specific drop routing from entities `4698e2b3`.
+
+- **Pack creation (#1928, #2109, #2111).** At `340e49d5`, the three expected JSON files parse and match the SHA-256 hashes of vanilla probe12. The entity UUID is a list of four integers. The regression checks discovery and compatibility. Source review cleared the ZIP bounds hold (#1954).
 
 - **Dragon fight decoding (#1821, #1950, #2071, #2076).** Source review at `338a0b79` confirms that `4afcde78` preserves partially used gateway lists and `6ad9ff47` handles long flags and empty crystal arrays. The writer omits both empty lists. Verify an End fight through restart when the server uses this codec.
 
@@ -125,7 +170,7 @@ Coagulate uses GPL-2.0-only (`2172ebe`, `LICENSE` and `README.md`). The user app
 
 - **Empty NBT paths (#1607, #1660).** Source review of `68fbe0e` confirms the parent lookup rejects empty paths before subtraction. Tests check that `set`, `get_or_create` and `insert` preserve the root on failure.
 
-- **Score removal (#1515, #1609, #1651).** Source review of `7984e0e` confirms that score changes and locks use `score_event`. Removal sends a reset without an objective when tracked, then team method 4. The test checks only the packet count.
+- **Score removal (#1515, #1609, #1651, #2467, #2471).** Progress `61506c31` checks the reset owner, absent objective and subsequent team removal with the correct member. With no tracked objectives it checks that the only packet is a team removal.
 
 - **Shared block captures (#1149, #1247).** On `d8c86cb`, all four runner tests and 24 file order checks passed. Of eight simultaneous starts in the same second, only one created a folder. Its plan stayed intact. Replay requires the ordered plan and all observations. The x570 capture `20261228T013221Z` matched 15 names, 779 steps and 130 region files. The full check script still omits the runner tests.
 
@@ -421,6 +466,16 @@ Coagulate uses GPL-2.0-only (`2172ebe`, `LICENSE` and `README.md`). The user app
 - **Other source checks.** Component readers have property tests. Gameplay uses `core.LegacyRandom`. Code generation checks registry captures and restores the backup after a failed replacement.
 
 ## Check status
+
+- **Animals.** The check started at `34083ff3` and ended at `058c63f2` with local edits. Blood passed 2,726 of 2,745 tests. Lint failed. The build rejected a local closure in `aquatic.blood`. That code changed again. Architecture and Python passed with one skip. This run cannot establish readiness.
+
+- **Blocks `fd76b508`.** The system killed `blood test`. Check, lint, build, architecture and Python passed with one Python skip. The run ended with an untracked `zz_scratch_tests.blood` file. It cannot establish readiness.
+
+- **Datapack `36301c3a` to `a3305074`.** The system killed `blood test`. Lint failed. The build, architecture check and Python suites passed with one Python skip. The run ended with local edits to `discover.blood` and `symlinks_tests.blood`. It cannot establish readiness for either revision.
+
+- **Server `a9c1b202`.** The system killed the Blood test process. Architecture and Python passed with one Python skip. The run ended with local edits to `region_files.blood`. It cannot establish readiness.
+
+- **Mixed checks.** Worldgen changed from `8583a023` to `65e06e9b` and ended with local edits. Redstone changed from `2173c08b` to `1c257153`. Blood passed 2,657 of 2,674 and 2,618 of 2,635 tests respectively. Both failed lint. Architecture and Python passed with one Python skip each. Neither check establishes merge readiness.
 
 - **Commands `6bf51083` to `eb017759`.** The revision changed during the check. Blood passed 2,618 of 2,635 tests. Lint failed. Architecture and Python passed with one Python skip. This run cannot establish merge readiness.
 

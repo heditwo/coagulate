@@ -1,0 +1,211 @@
+// Symbolic links in pack folders: LevelStorageSource.parseValidator (allowed_symlinks.txt),
+// PathAllowList and DirectoryValidator.
+namespace datapack
+
+pub enum AllowEntry {
+    /// `Path.toString().startsWith(pattern)`.
+    Prefix(str)
+    /// A glob or regex `PathMatcher`, as a full-match regex.
+    Matcher(Regex)
+}
+
+pub struct SymlinkPolicy {
+    pub entries: Vec<AllowEntry>
+}
+
+/// `NO_SYMLINKS_ALLOWED`.
+pub fn SymlinkPolicy.none() -> SymlinkPolicy {
+    SymlinkPolicy { entries: [] }
+}
+
+pub fn SymlinkPolicy.allows(p: SymlinkPolicy, target: str) -> bool {
+    for e in p.entries {
+        let hit = match e {
+            .Prefix(prefix) => target.starts_with(prefix),
+            .Matcher(r) => r.find(target),
+        }
+        if hit { return true }
+    }
+    false
+}
+
+/// `Globs.toUnixRegexPattern`: `*` within a name, `**` across names, `?`, `[...]` (with `!`),
+/// `{a,b}` and `\` escapes.
+pub fn glob_to_regex(glob: str) -> str fails { RegexError } {
+    let out = "^"
+    let in_group = false
+    let i: u64 = 0
+    let n = glob.len()
+    while i < n {
+        let c = glob.byte(i)
+        i += 1
+        if c == '\\' {
+            if i >= n { fail RegexError { detail: "No character to escape" } }
+            let next = glob.byte(i)
+            i += 1
+            if is_regex_meta(next) || is_glob_meta(next) { out.push("\\") }
+            out.push(glob[i - 1..i])
+        } else if c == '/' {
+            out.push("/")
+        } else if c == '[' {
+            // Java writes [[^/]&&[...]]; a class here cannot hold "/", so a plain class (with "/"
+            // added to a negated one) matches the same names.
+            out.push("[")
+            if i < n && glob.byte(i) == '^' {
+                out.push("\\^")
+                i += 1
+            } else {
+                if i < n && glob.byte(i) == '!' {
+                    out.push("^/")
+                    i += 1
+                }
+                if i < n && glob.byte(i) == '-' {
+                    out.push("-")
+                    i += 1
+                }
+            }
+            let closed = false
+            while i < n {
+                let k = glob.byte(i)
+                i += 1
+                if k == ']' {
+                    closed = true
+                    break
+                }
+                if k == '/' { fail RegexError { detail: "Explicit 'name separator' in class" } }
+                if k == '\\' || k == '[' { out.push("\\") }
+                out.push(glob[i - 1..i])
+            }
+            if !closed { fail RegexError { detail: "Missing ']'" } }
+            out.push("]")
+        } else if c == '{' {
+            if in_group { fail RegexError { detail: "Cannot nest groups" } }
+            out.push("(?:(?:")
+            in_group = true
+        } else if c == '}' {
+            if in_group {
+                out.push("))")
+                in_group = false
+            } else {
+                out.push("}")
+            }
+        } else if c == ',' {
+            out.push(if in_group { ")|(?:" } else { "," })
+        } else if c == '*' {
+            if i < n && glob.byte(i) == '*' {
+                out.push(".*")
+                i += 1
+            } else {
+                out.push("[^/]*")
+            }
+        } else if c == '?' {
+            out.push("[^/]")
+        } else {
+            if is_regex_meta(c) { out.push("\\") }
+            out.push(glob[i - 1..i])
+        }
+    }
+    if in_group { fail RegexError { detail: "Missing '}'" } }
+    out.push("$")
+    out
+}
+
+priv fn is_regex_meta(c: u8) -> bool {
+    c == '.' || c == '^' || c == '$' || c == '+' || c == '{' || c == '[' || c == ']' || c == '|' || c == '(' || c == ')'
+}
+
+priv fn is_glob_meta(c: u8) -> bool {
+    c == '\\' || c == '*' || c == '?' || c == '[' || c == '{'
+}
+
+/// `PathAllowList.ConfigEntry.parse` for each line, then the matchers. `.None` when a line is
+/// invalid ("Failed to parse") or a pattern does not compile ("Failed to compile file pattern
+/// list"); vanilla then allows no symbolic link.
+pub fn parse_allowed_symlinks(text: str) -> Option<SymlinkPolicy> {
+    let entries: Vec<AllowEntry> = []
+    for line in java_lines(text) {
+        if line.trim().len() == 0 || line.starts_with("#") { continue }
+        if !line.starts_with("[") {
+            entries.push(.Prefix(line.clone()))
+            continue
+        }
+        let d: [u8] = line
+        let close = std.bytes.find_byte(d, 1, d.len(), ']')
+        if close >= d.len() { return .None }
+        let kind = line[1..close].clone()
+        let body = line[close + 1..line.len()].clone()
+        if kind == "prefix" {
+            entries.push(.Prefix(body))
+        } else if kind == "glob" {
+            let compiled: Option<Regex> = try { .Some(Regex.compile(glob_to_regex(body)?)?) } catch { RegexError { .. } => .None }
+            let .Some(r) = compiled else { return .None }
+            entries.push(.Matcher(r))
+        } else if kind == "regex" {
+            let compiled: Option<Regex> = try { .Some(Regex.compile("^(?:$body)$")?) } catch { RegexError { .. } => .None }
+            let .Some(r) = compiled else { return .None }
+            entries.push(.Matcher(r))
+        } else {
+            return .None
+        }
+    }
+    .Some(SymlinkPolicy { entries })
+}
+
+/// `LevelStorageSource.parseValidator` of `<server folder>/allowed_symlinks.txt`.
+pub fn read_allowed_symlinks(path: str) -> (SymlinkPolicy, Vec<str>) needs { std.sys.Fs } {
+    let present = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !present { return (SymlinkPolicy.none(), []) }
+    let text: Option<str> = try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read_regular_bounded(path, MAX_META_BYTES)?)) } catch { std.sys.IoError { .. } => .None }
+    let parsed: Option<SymlinkPolicy> = if text is .Some(t) { parse_allowed_symlinks(t) } else { .None }
+    match parsed {
+        .Some(p) => (p, []),
+        .None => (SymlinkPolicy.none(), ["Failed to parse allowed_symlinks.txt, disallowing all symbolic links"]),
+    }
+}
+
+/// `ContentValidationException.getMessage`.
+pub fn forbidden_message(path: str, issues: [(str, str)]) -> str {
+    let list = ""
+    for i in 0..issues.len() {
+        let one = "${issues[i].0}->${issues[i].1}"
+        list = if i == 0 { one } else { "$list, $one" }
+    }
+    "Failed to validate '$path'. Found forbidden symlinks: $list"
+}
+
+/// `DirectoryValidator.validateKnownDirectory`: every symbolic link in the whole tree (links are
+/// not followed) whose target the policy does not allow, in walk order. `.None` when a folder
+/// cannot be listed or a link cannot be read (an IOException in vanilla), so a pack that was not
+/// fully inspected is never accepted.
+pub fn forbidden_links_in(dir: str, links: SymlinkPolicy) -> Option<Vec<(str, str)>> needs { std.sys.Fs } {
+    walk_forbidden_links(dir, links, { at => try { .Some(std.sys.Fs.list(at)?) } catch { std.sys.IoError { .. } => .None } })
+}
+
+priv fn walk_forbidden_links(dir: str, links: SymlinkPolicy, list: str -> Option<Vec<std.sys.DirEntry>>) -> Option<Vec<(str, str)>> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let stack: Vec<str> = [dir.clone()]
+    while stack.len() > 0 {
+        let at = stack[stack.len() - 1].clone()
+        stack.truncate(stack.len() - 1)
+        let .Some(entries) = list(at) else { return .None }
+        let dirs: Vec<str> = []
+        for e in entries {
+            let path = std.path.join(at, e.name)
+            match e.kind {
+                .Symlink => {
+                    let read: Option<str> = try { .Some(std.sys.Fs.read_link(path)?) } catch { std.sys.IoError { .. } => .None }
+                    let .Some(target) = read else { return .None }
+                    if !links.allows(target) { out.push((path, target)) }
+                },
+                .Dir => dirs.push(path),
+                _ => {},
+            }
+        }
+        let k = dirs.len()
+        while k > 0 {
+            k -= 1
+            stack.push(dirs[k].clone())
+        }
+    }
+    .Some(out)
+}

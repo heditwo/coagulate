@@ -22,6 +22,7 @@ FORCE_QUERY = re.compile(r"forceload query (-?[0-9]{1,8}) (-?[0-9]{1,8})")
 LIST_QUERY = re.compile(r"(?:list(?: uuids)?|(?:team|scoreboard players) list(?: \S+)?|scoreboard players get \S+ \S+)")
 DIMENSION_QUERY = re.compile(r"execute in [a-z0-9_./:-]+ (.+)")
 CONDITION = re.compile(r"(?:if|unless) (?:entity \S+|block(?: \S+){4}|blocks(?: \S+){9} (?:all|masked))")
+VEHICLE_QUERY = re.compile(r"execute as [A-Za-z0-9_]{1,16} on vehicle if entity @s\[tag=[a-zA-Z0-9_-]+\]")
 
 
 def authored(tier):
@@ -32,12 +33,31 @@ def authored(tier):
         case = read_json(text)
         if TIERS.index(case.pop("tier")) <= TIERS.index(tier):
             yield path.parent.name, path.stem, case
+            if path.parent.name == "entities" and path.stem == "pig-rider-effects":
+                # Keep the observer at the flat spawn to isolate the second player's teleport.
+                setup = []
+                for step in case["setup"]:
+                    if isinstance(step, str):
+                        if step.startswith("fill "):
+                            continue
+                        step = step.replace("summon minecraft:pig 5.5 65 ", "summon minecraft:pig 5.5 -59 ")
+                    elif "rcon" in step:
+                        if step["rcon"].startswith("tp Bob "):
+                            continue
+                        step = step | {"rcon": step["rcon"].replace("tp Alice 5.5 65 ", "tp Alice 5.5 -59 ")}
+                    setup.append(step)
+                yield "entities", "pig-rider-spawn", case | {"setup": setup}
+                permanent = {tick: [command.replace(" speed 5 ", " speed infinite ") for command in commands]
+                             for tick, commands in case["at"].items()}
+                yield "entities", "pig-rider-infinite", case | {"setup": setup, "at": permanent}
             if path.parent.name == "gameplay" and path.stem == "saddle-pig":
                 if text.count("Silent:1b") != 1:
                     raise ValueError("Missing saddle sound control")
                 audible = read_json(text.replace("Silent:1b", "Silent:0b"))
                 del audible["tier"]
                 yield "gameplay", "saddle-pig-audible", audible
+                # LivingEntity.onEquipItem suppresses the sound before the first entity tick.
+                yield "gameplay", "saddle-pig-delayed", audible | {"at": {"2": audible["at"]["1"]}}
 
 
 def structure(value):
@@ -64,7 +84,7 @@ def initial_inventories(steps):
 
 
 def observation_query(command):
-    if FORCE_QUERY.fullmatch(command):
+    if FORCE_QUERY.fullmatch(command) or VEHICLE_QUERY.fullmatch(command):
         return True
     if (DATA_QUERY.fullmatch(command) or LIST_QUERY.fullmatch(command)
             or SADDLE_TEST.fullmatch(command) or SADDLE_SLOT.fullmatch(command)):

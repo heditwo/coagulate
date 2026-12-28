@@ -10,7 +10,16 @@ one callback ID. Use `GeneratedTest.single` for one test. Call
 `TestFunctions.start` for a registered test. At `RunStep.Invoke`, run the
 callback once. Call `Run.succeed` or `Run.fail_function` when it finishes.
 Read `Run.error` for the original error. The command adapter currently
-executes only the built-in function.
+executes only the built-in function. For a registered function with
+scheduled actions, use `Run.tick_function` in place of `Run.advance`.
+Implement `FunctionHost.invoke` to handle the start and scheduled actions.
+The host can schedule an action for tick zero during the start call.
+Append sequences to `callbacks.sequences`. The runner processes them
+after the scheduled actions. A wait retries an assertion failure until
+overtime. An execute action records a failure immediately. A fail action
+must return `FunctionResult.Fail` with the supplied error. To check a
+sequence trigger, return `callbacks.check_condition(id, tick)` from the
+assertion. Trigger IDs are local to the run.
 
 Use `EntityBuilder.at_block` to spawn at the bottom center of a block.
 For an exact position, set `position` to a relative vector. Use the
@@ -18,11 +27,30 @@ entity world and level for the test dimension. Set `spawn_reason` to
 finalize a mob. Set `free_will` to false to remove goals and brain
 behaviors after the mob enters the world.
 
+Use `Structure.spawn_item` for one item with zero velocity. Supply the
+relative vector without a block center offset. `despawn_items` removes
+live item entities that intersect the expanded block box.
+Call `Structure.discard_entities` with the IDs of players that the
+test controls. Use `ClearStructure` for the structure box and
+`Succeeded` to include one extra block on each side.
+
 Use the structure's `absolute_pos` and `absolute_vec` for a block and a
 continuous position, respectively. The relative transforms follow
 GameTestHelper. A round trip can change the input. Use `assertion_at`
 with a relative block position. `TestBlockData.record_failure` saves the
 full description and marks the absolute position with the original message.
+
+Use `Structure.block_positions` and `BlockPositions.next_pos` to read the
+relative positions in the structure. The x coordinate changes first, then
+y, then z. For `Placement.check_block_region`, supply both corners in
+either order. Use `None` to search the whole structure.
+
+Use the block context and level for the test dimension when you press a
+button, pull a lever or tick a block. `Structure.check_signal` rotates
+the position and uses the supplied world direction.
+For `Structure.tick_precipitation`, supply a relative position to tick
+one column. Use `None` for all columns in the structure. Supply the
+level's biome weather data, rain state and snow accumulation limit.
 
 Use `Instance.resolve_environment` to load an environment before placement.
 For a data pack, use `Environments.register` for each named definition in
@@ -64,12 +92,15 @@ is complete.
 For the built-in empty template, keep one `TestTicker` per server.
 Call `TestTicker.execute` with the command host, source and parsed context
 for `test run`, `test runmultiple`, `test verify`, `test runfailed` or `test stop`.
-Verification runs four batches of 100 copies, one per rotation. It uses
+Verification runs four batches of 100 copies per instance, one per
+rotation. It keeps selection order across dimensions and environments,
+including manual instances. It uses
 ten columns and removes the previous batch before it reuses the grid.
 Call `TestTicker.remember_failure` for each failed instance. Repeated
 failures of one instance count once. `test runfailed true` selects only
 required tests. An empty selection retains the failures. A nonempty
-run clears them. The command adapter can start one distinct instance.
+run clears them. An ordinary run can use several built-in function instances
+in one environment and dimension. Use a single instance for retries.
 Use `TestTicker.find_tests` for the complete selector result before
 manual tests are filtered. Use the level's point of interest storage
 for `test_blocks` and `nearest_test`. For `containing_test` and
@@ -100,8 +131,10 @@ bounds if the inflated block box does.
 
 `Placement.check_container` reads the block entity at the rotated
 position. A single item means one unit across all slots. Other item
-types can be present. An unopened loot table returns `InvalidInstance`
-because the read-only host cannot generate its contents.
+types can be present. Use `Structure.check_live_container` with the
+level and its block memory to open a loot table. The read-only host
+returns `InvalidInstance` when the check requires loot generation.
+Both methods read the current crafter slots without opening its table.
 
 `Placement.check_same_states` takes an inclusive source box and the
 target corner in relative coordinates. It checks X first, then Y, then
@@ -111,8 +144,9 @@ Z. The first mismatch gives the source position and both states.
 require a live match. Each matching entity must pass. The data check
 compares the values before it formats them for the failure message.
 
-Use `Instance.callbacks` for scheduled actions. Call `due` once per
-test tick, after the start function and before sequences. Use the same
+For manual dispatch, use `Instance.callbacks` and call `due` once per
+test tick, after the start function and before sequences.
+`Run.tick_function` does this automatically. Use the same
 action ID to replace a single deadline. Each `each_tick` registration
 runs separately until the tick before the timeout. The host supplies
 the actions. The order of actions with equal deadlines is unverified.

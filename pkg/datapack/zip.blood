@@ -1,0 +1,193 @@
+// Zip pack archives as java.util.zip.ZipFile reads them: the central directory (with Zip64),
+// entries stored or deflated, read through their local headers. Every offset and size comes from
+// the archive, so each range is checked against the file length by subtraction before a read.
+namespace datapack
+
+pub struct ZipError {
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct ZipEntryInfo {
+    pub name: str
+    pub method: u16
+    pub compressed: u64
+    pub size: u64
+    pub offset: u64
+}
+
+pub fn ZipEntryInfo.is_dir(e: ZipEntryInfo) -> bool {
+    e.name.ends_with("/")
+}
+
+/// The largest entry that Coagulate inflates, and the largest central directory it reads.
+pub const MAX_ZIP_ENTRY: u64 = 268435456
+pub const MAX_ZIP_DIRECTORY: u64 = 67108864
+
+priv fn zip_bad(detail: str) -> ZipError {
+    ZipError { detail: detail.clone() }
+}
+
+/// Whether `len` bytes from `at` fit in `size` bytes, without overflow.
+pub fn range_fits(at: u64, len: u64, size: u64) -> bool {
+    at <= size && size - at >= len
+}
+
+priv fn le16(b: [u8], at: u64) -> u64 fails { ZipError } {
+    if !range_fits(at, 2, b.len()) { fail zip_bad("truncated") }
+    b[at].to_u64() | (b[at + 1].to_u64() << 8)
+}
+
+priv fn le32(b: [u8], at: u64) -> u64 fails { ZipError } {
+    if !range_fits(at, 4, b.len()) { fail zip_bad("truncated") }
+    le16(b, at)? | (le16(b, at + 2)? << 16)
+}
+
+priv fn le64(b: [u8], at: u64) -> u64 fails { ZipError } {
+    if !range_fits(at, 8, b.len()) { fail zip_bad("truncated") }
+    le32(b, at)? | (le32(b, at + 4)? << 32)
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { ZipError } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => fail zip_bad("stat") }
+}
+
+/// Reads `len` bytes at `at`; the caller has checked the range against the file length.
+priv fn read_at(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { ZipError } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => fail zip_bad("open") }
+    let got: Option<Vec<u8>> = try { .Some(std.sys.Fs.read_exact_at(fd, at, len)?) } catch { std.sys.IoError { .. } => .None }
+    std.sys.Fs.close_quiet(move fd)
+    let .Some(bytes) = got else { fail zip_bad("read") }
+    bytes
+}
+
+/// The values of the Zip64 extended information field (id 1) of one central directory entry,
+/// read only for the fields that hold 0xFFFFFFFF and only inside that entry's extra data.
+priv fn apply_zip64_extra(cd: [u8], from: u64, to: u64, mut e: ZipEntryInfo) fails { ZipError } {
+    let x = from
+    while x < to && to - x >= 4 {
+        let id = le16(cd, x)?
+        let len = le16(cd, x + 2)?
+        let body = x + 4
+        if !range_fits(body, len, to) { fail zip_bad("invalid CEN header (bad extra field)") }
+        if id == 1 {
+            let p = body
+            let end = body + len
+            if e.size == 0xFFFFFFFF {
+                if !range_fits(p, 8, end) { fail zip_bad("invalid CEN header (bad zip64 extra)") }
+                e.size = le64(cd, p)?
+                p += 8
+            }
+            if e.compressed == 0xFFFFFFFF {
+                if !range_fits(p, 8, end) { fail zip_bad("invalid CEN header (bad zip64 extra)") }
+                e.compressed = le64(cd, p)?
+                p += 8
+            }
+            if e.offset == 0xFFFFFFFF {
+                if !range_fits(p, 8, end) { fail zip_bad("invalid CEN header (bad zip64 extra)") }
+                e.offset = le64(cd, p)?
+            }
+        }
+        x = body + len
+    }
+}
+
+/// The entries of the central directory, in directory order (`ZipFile.entries`).
+pub fn read_zip_index(path: str) -> Vec<ZipEntryInfo> needs { std.sys.Fs } fails { ZipError } {
+    let size = file_size(path)?
+    if size < 22 { fail zip_bad("zip file is empty") }
+    let tail_len = if size < 65557 { size } else { 65557 }
+    let tail_start = size - tail_len
+    let tail = read_at(path, tail_start, tail_len)?
+    let end = loop (i: u64 = tail_len - 21) {
+        if i == 0 { fail zip_bad("zip END header not found") }
+        let at = i - 1
+        if tail[at] == 0x50 && tail[at + 1] == 0x4B && tail[at + 2] == 0x05 && tail[at + 3] == 0x06 {
+            let comment = le16(tail, at + 20)?
+            if range_fits(at + 22, comment, tail_len) { break at }
+        }
+        continue(at)
+    }
+    let end_pos = tail_start + end
+    let count = le16(tail, end + 10)?
+    let cd_size = le32(tail, end + 12)?
+    let cd_offset = le32(tail, end + 16)?
+    if (count == 0xFFFF || cd_size == 0xFFFFFFFF || cd_offset == 0xFFFFFFFF) && end_pos >= 20 {
+        // The locator sits just before the END header, which a long comment can push to the
+        // start of the tail, so read it from the file.
+        let locator = read_at(path, end_pos - 20, 20)?
+        if le32(locator, 0)? == 0x07064B50 {
+            let z64 = le64(locator, 8)?
+            if range_fits(z64, 56, end_pos) {
+                let rec = read_at(path, z64, 56)?
+                if le32(rec, 0)? != 0x06064B50 { fail zip_bad("invalid zip64 END header") }
+                count = le64(rec, 32)?
+                cd_size = le64(rec, 40)?
+                cd_offset = le64(rec, 48)?
+            }
+        }
+    }
+    if cd_size > MAX_ZIP_DIRECTORY || !range_fits(cd_offset, cd_size, end_pos) {
+        fail zip_bad("invalid END header (bad central directory offset)")
+    }
+    let cd = read_at(path, cd_offset, cd_size)?
+    let out: Vec<ZipEntryInfo> = []
+    let at: u64 = 0
+    while at < cd.len() {
+        if out.len() >= count { fail zip_bad("invalid CEN header (bad entry count)") }
+        if le32(cd, at)? != 0x02014B50 { fail zip_bad("invalid CEN header (bad signature)") }
+        let method = le16(cd, at + 10)?
+        let name_len = le16(cd, at + 28)?
+        let extra_len = le16(cd, at + 30)?
+        let comment_len = le16(cd, at + 32)?
+        let name_at = at + 46
+        if !range_fits(name_at, name_len + extra_len + comment_len, cd.len()) { fail zip_bad("invalid CEN header (bad header size)") }
+        let name = try { std.text.from_utf8_slice(cd[name_at..name_at + name_len])? } catch { std.Malformed { .. } => fail zip_bad("invalid CEN header (bad entry name)") }
+        let e = ZipEntryInfo { name, method: method.to_u16(), compressed: le32(cd, at + 20)?, size: le32(cd, at + 24)?, offset: le32(cd, at + 42)? }
+        let extra_at = name_at + name_len
+        apply_zip64_extra(cd, extra_at, extra_at + extra_len, mut e)?
+        out.push(e)
+        at = extra_at + extra_len + comment_len
+    }
+    out
+}
+
+/// The bytes of one entry (`ZipFile.getInputStream`), at most `limit` bytes. A deflated entry
+/// may inflate to more than its stored size, as Java's inflater stream allows; the limit counts
+/// the actual output.
+pub fn read_zip_entry(path: str, e: ZipEntryInfo, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { ZipError } {
+    let size = file_size(path)?
+    if !range_fits(e.offset, 30, size) { fail zip_bad("invalid LOC header (bad offset)") }
+    let local = read_at(path, e.offset, 30)?
+    if le32(local, 0)? != 0x04034B50 { fail zip_bad("invalid LOC header (bad signature)") }
+    let start = e.offset + 30 + le16(local, 26)? + le16(local, 28)?
+    if !range_fits(start, e.compressed, size) { fail zip_bad("invalid LOC header (bad data range)") }
+    match e.method {
+        0 => {
+            if e.compressed > limit { fail zip_bad("entry too large") }
+            read_at(path, start, e.compressed)?
+        },
+        8 => {
+            if e.compressed > MAX_ZIP_ENTRY { fail zip_bad("entry too large") }
+            let data = read_at(path, start, e.compressed)?
+            let options = std.compress.deflate.Options { max_out: limit }
+            let inflated = try { std.compress.deflate.inflate_consumed(data, options, std.compress.deflate.WINDOW)? } catch {
+                std.compress.deflate.Error.OutputTooLarge => fail zip_bad("entry too large"),
+                _ => fail zip_bad("invalid compressed data"),
+            }
+            if inflated.bytes.len() > limit { fail zip_bad("entry too large") }
+            inflated.bytes
+        },
+        _ => fail zip_bad("invalid compression method"),
+    }
+}
+
+/// `ZipFile.getEntry("pack.mcmeta")`: the last entry with the name, as the hash chain finds it.
+pub fn zip_meta_entry(entries: [ZipEntryInfo]) -> Option<ZipEntryInfo> {
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        if entries[i].name == "pack.mcmeta" { return .Some(entries[i].clone()) }
+    }
+    .None
+}
