@@ -9,6 +9,7 @@ import sys
 
 from .client_profile import online
 from .lab import lab, run_folder
+from .records import read_json
 from .trace import complete_trace
 
 HEADER = "index\tunix_ms\tthread\tfactory\tsequence\tseed_hex\tcaller1\tcaller2\tcaller3\n"
@@ -73,7 +74,7 @@ def main():
             subprocess.run([sys.executable, "-m", "harness.diff.orchestrate", scenario,
                             "--servers", "java-ref", "--out", out / "capture"], env=env, check=True)
             lane = out / "capture/seed-join/java-ref"
-            result = json.loads((lane / "result.json").read_text())
+            result = read_json((lane / "result.json").read_text())
             join, = result["steps"]
             if (result.get("error") or result["bots"]["Probe"]["errors"] or join.get("error")
                     or not join["output"]["spawned"]

@@ -1,0 +1,194 @@
+namespace entity
+
+// Mob NBT against vanilla (tools/oracles/entity/living_dumps.py): /summon with fixed NBT and a
+// fixed UUID (no finalizeSpawn), with an optional /data merge entity, then /data get entity.
+// Each case checks the summon in Coagulate against vanilla's output, and vanilla's output loaded
+// and saved again (a round trip, as an entity chunk load and save makes it).
+
+/// `CompoundTag.merge`: compounds merge key by key, other values replace.
+priv fn merged(base: nbt.Compound, patch: nbt.Compound) -> nbt.Compound {
+    let out = base.clone()
+    for en in patch.entries() {
+        let inner: Option<nbt.Compound> = match out.get_compound(en.key) {
+            .Some(old) => match en.value.as_compound() {
+                .Some(p) => .Some(merged(old.to_owned(), p.to_owned())),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        match inner {
+            .Some(m) => out.put(en.key, nbt.Tag.compound(m)),
+            .None => out.put(en.key, en.value.clone()),
+        }
+    }
+    out
+}
+
+priv fn snbt_of(v: std.json.Value, key: str) -> nbt.Compound {
+    let text = field(v, key).as_str() ?? ""
+    if text.is_empty() { return nbt.Compound.new() }
+    (try nbt.parse_snbt_compound(if text.starts_with("{") { text.clone() } else { "{$text}" })).ok() ?? nbt.Compound.new()
+}
+
+/// The attribute list is in the order of a hash map of identity hashes; vanilla marks it as
+/// varying between runs (`attributes (order)`) for some types. For those the expected list takes
+/// the saved order when both hold the same entries.
+priv fn attribute_order_as_saved(got: nbt.Compound, mut want: nbt.Compound, entity: str) {
+    let t = vanilla.Registry.ENTITY_TYPE.entry_id("minecraft:$entity") ?? 0
+    if !vanilla.entity.summoned_nbt_varying(t).contains("attributes (order)") { return }
+    if got.get_list("attributes") is .Some(gl) { want.put("attributes", sorted_attributes(gl.to_owned(), want)) }
+}
+
+/// Top-level keys that vanilla draws at random in the constructor (`summoned_nbt_varying`, such as
+/// the armadillo's `scute_time`) and that the case does not set: vanilla does not repeat them
+/// between two runs, so the saved value is compared with itself.
+priv fn varying_as_saved(got: nbt.Compound, mut want: nbt.Compound, entity: str, input: str) {
+    let t = vanilla.Registry.ENTITY_TYPE.entry_id("minecraft:$entity") ?? 0
+    for path in vanilla.entity.summoned_nbt_varying(t) {
+        if path.contains(".") || path.contains("[") || path.contains(" ") || path == "UUID" || input.contains("$path:") { continue }
+        if got.get(path) is .Some(g) { want.put(path, g.to_owned()) }
+    }
+}
+
+/// The summon (and merge) of one case in a new entity world; the NBT that `/data get` prints.
+priv fn summon_case(v: std.json.Value) -> Option<nbt.Compound> {
+    let w = EntityWorld.new(-64, 384, 9)
+    let input = snbt_of(v, "nbt")
+    input.put_string("id", "minecraft:${field(v, "entity").as_str() ?? ""}")
+    let pos = field(v, "pos")
+    let .Some(root) = w.load_for_summon(input, v3(json_f64(item(pos, 0)), json_f64(item(pos, 1)), json_f64(item(pos, 2)))) else { return .None }
+    let id = root.id
+    w.add_with_passengers(root)
+    let patch = snbt_of(v, "merge")
+    if !patch.is_empty() {
+        let .Some(taken) = w.take(id) else { return .None }
+        let e = taken
+        let uuid = e.uuid
+        let next = merged(w.save_entity_nbt(e), patch)
+        if !w.load_into(mut e, next) { return .None }
+        e.uuid = uuid
+        w.put(e)
+    }
+    let .Some(e) = w.get(id) else { return .None }
+    .Some(w.save_entity_nbt(e))
+}
+
+/// The keys that differ, for the failure message.
+priv fn nbt_diff(got: nbt.Compound, want: nbt.Compound) -> str {
+    let out: Vec<str> = []
+    for en in want.entries() {
+        let same = match got.get(en.key) {
+            .Some(g) => g.equivalent(en.value),
+            .None => false,
+        }
+        if !same { out.push("${en.key}: want ${nbt.to_snbt(en.value)} got ${match got.get(en.key) { .Some(g) => nbt.to_snbt(g), .None => "-" }}") }
+    }
+    for en in got.entries() {
+        if want.get(en.key).is_none() { out.push("extra ${en.key}: ${nbt.to_snbt(en.value)}") }
+    }
+    std.text.join(out, "; ")
+}
+
+/// A flat level (ground top at y -60) over the chunks of the dismount cases, with their blocks.
+priv fn dismount_level(v: std.json.Value) -> world.Level {
+    let lvl = flat_level()
+    let first: i32 = 51
+    let lo: i32 = -1
+    for cx in first..55 {
+        for cz in lo..10 {
+            let _ = lvl.ensure(cx, cz)
+        }
+    }
+    let p = field(v, "pos")
+    let bx = floor(json_f64(item(p, 0)))
+    let bz = floor(json_f64(item(p, 2)))
+    let blocks = field(v, "blocks")
+    for i in 0..blocks.len() {
+        let b = item(blocks, i)
+        let state = vanilla.block.parse_state(item(b, 3).as_str() ?? "") ?? 0
+        let _ = lvl.set_block(bx + (item(b, 0).as_i64() ?? 0).to_i32(), -60 + (item(b, 1).as_i64() ?? 0).to_i32(), bz + (item(b, 2).as_i64() ?? 0).to_i32(), state, 0)
+    }
+    lvl
+}
+
+test "a mob that stops riding goes where vanilla puts it" {
+    provide { std.sys.Host } {
+        let .Some(path) = vector_path("dismount_dumps.jsonl")? else { return }
+        let text = std.sys.Fs.read_text(path)?
+        let failed: Vec<str> = []
+        // Fewer cases than the recorded vectors means that lines were skipped (for example after a rename).
+        let vector_cases: u64 = 0
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            vector_cases += 1
+            let v = std.json.Value.parse(line)?
+            let name = field(v, "case").as_str() ?? ""
+            let want = snbt_of(v, "snbt")
+            let lvl = dismount_level(v)
+            let w = EntityWorld.new(-64, 384, 12)
+            let input = snbt_of(v, "nbt")
+            input.put_string("id", "minecraft:${field(v, "vehicle").as_str() ?? ""}")
+            let p = field(v, "pos")
+            let .Some(vehicle) = w.load_for_summon(input, v3(json_f64(item(p, 0)), json_f64(item(p, 1)), json_f64(item(p, 2)))) else {
+                failed.push("$name: not summoned")
+                continue
+            }
+            let rider_id = vehicle.passengers[0]
+            w.add_with_passengers(vehicle)
+            let .Some(taken) = w.take(rider_id) else { continue }
+            let rider = taken
+            w.stop_riding(mut lvl, mut rider)
+            w.put(rider)
+            let .Some(after) = w.get(rider_id) else { continue }
+            let got = w.save_entity_nbt(after)
+            if !got.equivalent(want) { failed.push("$name: ${nbt_diff(got, want)}") }
+        }
+        assert vector_cases >= 13
+        if !failed.is_empty() { dbg(failed.clone()) }
+        assert failed.is_empty()
+    }
+}
+
+test "mobs that summon and data merge make save the nbt that vanilla saves" {
+    provide { std.sys.Host } {
+        let .Some(path) = vector_path("living_dumps.jsonl")? else { return }
+        let text = std.sys.Fs.read_text(path)?
+        let failed: Vec<str> = []
+        // Fewer cases than the recorded vectors means that lines were skipped (for example after a rename).
+        let vector_cases: u64 = 0
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            vector_cases += 1
+            let v = std.json.Value.parse(line)?
+            let name = field(v, "case").as_str() ?? ""
+            let want = snbt_of(v, "snbt")
+            let entity = field(v, "entity").as_str() ?? ""
+            match summon_case(v) {
+                .Some(got) => {
+                    let w1 = want.clone()
+                    attribute_order_as_saved(got, mut w1, entity)
+                    varying_as_saved(got, mut w1, entity, "${field(v, "nbt").as_str() ?? ""},${field(v, "merge").as_str() ?? ""}")
+                    if !got.equivalent(w1) { failed.push("$name summon: ${nbt_diff(got, w1)}") }
+                },
+                .None => failed.push("$name: not summoned"),
+            }
+            let w = EntityWorld.new(-64, 384, 10)
+            let input = want.clone()
+            input.put_string("id", "minecraft:${field(v, "entity").as_str() ?? ""}")
+            let loaded: Vec<Entity> = []
+            if !w.load_entity_recursive(input, .None, mut loaded) {
+                failed.push("$name: not loaded")
+                continue
+            }
+            let root = loaded[0].id
+            for e in move loaded { w.add(e) }
+            let .Some(e) = w.get(root) else { continue }
+            let again = w.save_entity_nbt(e)
+            attribute_order_as_saved(again, mut want, entity)
+            if !again.equivalent(want) { failed.push("$name round trip: ${nbt_diff(again, want)}") }
+        }
+        assert vector_cases >= 30
+        if !failed.is_empty() { dbg(failed.clone()) }
+        assert failed.is_empty()
+    }
+}

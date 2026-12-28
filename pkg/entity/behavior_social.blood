@@ -1,0 +1,576 @@
+// Social behaviors of villagers (vanilla ShowTradesToPlayer, SetLookAndInteract, InteractWith,
+// GiveGiftToHero, TradeWithVillager, VillagerMakeLove, PlayTagWithOtherKids, JumpOnBed,
+// GoToWantedItem, LookAndFollowTradingPlayerSink, SocializeAtBell) and BehaviorUtils helpers.
+namespace entity
+
+@derive(Copy, Eq, Show)
+pub enum SocialBehavior {
+    ShowTrades
+    SetLookAndInteract { type_id: u32, range: i32 }
+    InteractWith { type_id: u32, range: i32, memory: u32, speed: f32, stop: i32, breed: bool }
+    GiveGift
+    TradeWithVillager
+    MakeLove
+    PlayTag
+    JumpOnBed { speed: f32 }
+    GoToWantedItem { speed: f32, interrupt: bool, max_dist: i32 }
+    FollowTradingPlayer { speed: f32 }
+    SocializeAtBell
+}
+
+/// `BehaviorUtils.throwItem` with the default velocity (0.3) toward a position.
+pub fn EntityWorld.throw_item(mut w: EntityWorld, e: Entity, move st: component.Stack, target: core.Vec3) {
+    let f = 0.3f32.to_f64()
+    w.throw_item_with(e, st, target, v3(f, f, f), f)
+}
+
+/// `BehaviorUtils.throwItem` with a velocity per axis and a hand height below the eyes.
+pub fn EntityWorld.throw_item_with(mut w: EntityWorld, e: Entity, move st: component.Stack, target: core.Vec3, velocity: core.Vec3, hand_offset: f64) {
+    if st.is_empty() { return }
+    let item = w.new_item_at(e.pos.x, e.eye_y() - hand_offset, e.pos.z, st)
+    let st2 = item_state(item)
+    st2.thrower = .Some(e.uuid)
+    item.kind = .Item(st2)
+    let d = target.subtract(e.pos)
+    let len = std.f64.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+    let n = if len < 1.0E-5 { ZERO } else { v3(d.x / len, d.y / len, d.z / len) }
+    item.delta = v3(n.x * velocity.x, n.y * velocity.y, n.z * velocity.z)
+    item_default_pickup_delay(mut item)
+    w.add(item)
+}
+
+/// `BehaviorUtils.targetIsValid`: the memory holds a live, visible entity that passes.
+pub fn EntityWorld.target_is_valid(w: EntityWorld, b: Brain, memory: u32, type_id: u32) -> Option<TargetInfo> {
+    let .Some(id) = entity_memory(b, memory) else { return .None }
+    let .Some(t) = w.target_info(id) else { return .None }
+    if t.type_id != type_id || !t.alive { return .None }
+    let .Some(.Entities(ids)) = b.memories.get(mem("visible_mobs")) else { return .None }
+    if ids.contains(id) { .Some(t) } else { .None }
+}
+
+/// `BehaviorUtils.lockGazeAndWalkToEachOther`.
+pub fn EntityWorld.lock_gaze_and_walk(mut w: EntityWorld, mut e: Entity, mut b: Brain, other: i32, speed: f32, close_enough: i32) {
+    let .Some(t) = w.target_info(other) else { return }
+    look_at_entity(mut b, other)
+    let me = e.id
+    let my_pos = e.pos
+    w.with_brain_of(other, { ob => look_at_entity(mut ob, me) })
+    set_walk_and_look_entity(mut b, other, t.pos, speed, close_enough)
+    w.with_brain_of(other, { ob => set_walk_and_look_entity(mut ob, me, my_pos, speed, close_enough) })
+}
+
+/// Runs a change on the brain of another entity of the world.
+pub fn EntityWorld.with_brain_of(mut w: EntityWorld, id: i32, change: (mut Brain) -> ()) {
+    let .Some(ov) = w.take(id) else { return }
+    let o = ov
+    if std.mem.take(mut o.brain) is .Some(ob) {
+        let bb = ob
+        change(mut bb)
+        o.brain = .Some(bb)
+    }
+    w.put(o)
+}
+
+/// `TradeWithVillager.throwHalfStack`.
+priv fn EntityWorld.throw_half_stack(mut w: EntityWorld, mut e: Entity, pred: u32 -> bool, target: core.Vec3) {
+    let s = take_villager(mut e)
+    let out = component.Stack.empty()
+    for i in 0..s.inventory.len() {
+        let st = s.inventory[i]
+        if st.is_empty() || !pred(st.item) { continue }
+        let max = (vanilla.item.max_stack_size(st.item) ?? 64).to_i32()
+        let n = if st.count > max / 2 { st.count / 2 } else if st.count > 24 { st.count - 24 } else { continue }
+        out = component.Stack.of(st.item, n)
+        out.patch = st.patch.clone()
+        s.inventory[i].count -= n
+        if s.inventory[i].count <= 0 { s.inventory[i] = component.Stack.empty() }
+        break
+    }
+    put_villager(mut e, s)
+    w.throw_item(e, out, target)
+}
+
+/// `GiveGiftToHero`: the gift loot table of the profession.
+priv fn gift_table(e: Entity) -> str {
+    if e.is_baby() { return "minecraft:gameplay/hero_of_the_village/baby_gift" }
+    let p = villager_data(e).profession
+    if !profession_has_job(p) { return "minecraft:gameplay/hero_of_the_village/unemployed_gift" }
+    "minecraft:gameplay/hero_of_the_village/${profession_name(p).replace("minecraft:", "")}_gift"
+}
+
+priv fn EntityWorld.hero_player(w: EntityWorld, b: Brain) -> Option<PlayerInfo> {
+    let .Some(id) = entity_memory(b, mem("nearest_visible_player")) else { return .None }
+    let .Some(p) = w.player_by_id(id) else { return .None }
+    if p.hero_amplifier >= 0 { .Some(p) } else { .None }
+}
+
+/// `JumpOnBed.isJumpable`.
+priv fn EntityWorld.jumpable(mut w: EntityWorld, mut lvl: world.Level, p: core.BlockPos) -> bool { w.tags.has(vanilla.Registry.BLOCK, "villager_babies_can_jump_on_bed", block_of(block(mut lvl, p.x, p.y, p.z))) }
+
+priv fn EntityWorld.on_or_over_bed(mut w: EntityWorld, mut lvl: world.Level, e: Entity) -> bool {
+    let p = block_pos_of(e)
+    w.jumpable(mut lvl, p) || w.jumpable(mut lvl, core.BlockPos { x: p.x, y: p.y - 1, z: p.z })
+}
+
+/// `ShowTradesToPlayer.lookAtTarget`.
+priv fn EntityWorld.show_trades_target(w: EntityWorld, mut b: Brain) -> Option<PlayerInfo> {
+    let .Some(id) = entity_memory(b, mem("interaction_target")) else { return .None }
+    look_at_entity(mut b, id)
+    w.player_by_id(id)
+}
+
+priv fn EntityWorld.show_trades_ok(w: EntityWorld, e: Entity, b: Brain) -> bool {
+    let .Some(id) = entity_memory(b, mem("interaction_target")) else { return false }
+    let .Some(t) = w.target_info(id) else { return false }
+    t.is_player && e.is_alive() && t.alive && !e.is_baby() && e.pos.distance_to_sqr(t.pos) <= 17.0
+}
+
+/// `VillagerMakeLove.isBreedingPossible`.
+priv fn EntityWorld.breeding_possible(w: EntityWorld, e: Entity, b: Brain) -> bool {
+    let .Some(t) = w.target_is_valid(b, mem("breed_target"), vanilla.id.entity_type.VILLAGER) else { return false }
+    let .Some(o) = w.get(t.id) else { return false }
+    villager_can_breed(e) && villager_can_breed(o)
+}
+
+/// `Villager.canBreed`.
+pub fn villager_can_breed(e: Entity) -> bool {
+    let s = villager_state_view(e)
+    s.food_level + food_points(s.inventory) >= 12 && !is_sleeping(e) && e.mob.age == 0
+}
+
+pub fn EntityWorld.social_extra_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: SocialBehavior, time: i64) -> bool {
+    match k {
+        .ShowTrades => w.show_trades_ok(e, b),
+        .GiveGift => {
+            if w.hero_player(b).is_none() { return false }
+            if n.counter > 0 {
+                n.counter -= 1
+                return false
+            }
+            true
+        },
+        .TradeWithVillager => w.target_is_valid(b, mem("interaction_target"), vanilla.id.entity_type.VILLAGER).is_some(),
+        .MakeLove => w.breeding_possible(e, b),
+        .JumpOnBed { .. } => e.is_baby() && (w.on_or_over_bed(mut lvl, e) || b.memories.has(mem("nearest_bed"))),
+        .FollowTradingPlayer { .. } => w.follow_trading_ok(e),
+        _ => true,
+    }
+}
+
+priv fn EntityWorld.follow_trading_ok(w: EntityWorld, e: Entity) -> bool {
+    let .Some(pid) = villager_state_view(e).trading_player else { return false }
+    let .Some(p) = w.player_by_id(pid) else { return false }
+    e.is_alive() && !e.is_in_water() && e.living.hurt_time <= 0 && e.pos.distance_to_sqr(p.pos) <= 16.0
+}
+
+priv fn EntityWorld.follow_trading_player(w: EntityWorld, e: Entity, mut b: Brain, speed: f32) {
+    let .Some(pid) = villager_state_view(e).trading_player else { return }
+    let .Some(p) = w.player_by_id(pid) else { return }
+    walk_to_entity(mut b, pid, p.pos, speed, 2)
+    look_at_entity(mut b, pid)
+}
+
+pub fn EntityWorld.social_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: SocialBehavior, time: i64) {
+    match k {
+        .ShowTrades => {
+            let _ = w.show_trades_target(mut b)
+            n.counter = 0
+            n.counter2 = 0
+            n.counter3 = 40
+        },
+        .GiveGift => {
+            n.flag = false
+            n.stamp = time
+            if w.hero_player(b) is .Some(p) {
+                b.memories.set(mem("interaction_target"), .Entity(p.id))
+                look_at_entity(mut b, p.id)
+            }
+        },
+        .TradeWithVillager => {
+            let .Some(other) = entity_memory(b, mem("interaction_target")) else { return }
+            w.lock_gaze_and_walk(mut e, mut b, other, 0.5, 2)
+            n.item_ids = []
+            if w.get(other) is .Some(o) {
+                let mine = profession_requested_items(villager_data(e).profession)
+                for it in profession_requested_items(villager_data(o).profession) {
+                    if !mine.contains(it) { n.item_ids.push(it) }
+                }
+            }
+        },
+        .MakeLove => {
+            let .Some(other) = entity_memory(b, mem("breed_target")) else { return }
+            w.lock_gaze_and_walk(mut e, mut b, other, 0.5, 2)
+            w.entity_event_id(other, vanilla.entity_event.IN_LOVE_HEARTS)
+            w.entity_event(e, vanilla.entity_event.IN_LOVE_HEARTS)
+            n.stamp = time + (275 + e.random.next_int_bound(50)).to_i64()
+        },
+        .JumpOnBed { speed } => {
+            n.target = match b.memories.get(mem("nearest_bed")) {
+                .Some(.Pos(p)) => .Some(p),
+                _ => .None,
+            }
+            n.counter = 100
+            n.counter2 = 3 + w.random.next_int_bound(4)
+            n.counter3 = 0
+            if n.target is .Some(p) { walk_to_block(mut b, p, speed, 0) }
+        },
+        .FollowTradingPlayer { speed } => w.follow_trading_player(e, mut b, speed),
+        _ => {},
+    }
+}
+
+pub fn EntityWorld.social_can_still_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: SocialBehavior, time: i64) -> bool {
+    match k {
+        .ShowTrades => w.show_trades_ok(e, b) && n.counter3 > 0 && b.memories.has(mem("interaction_target")),
+        .GiveGift => w.hero_player(b).is_some() && !n.flag,
+        .TradeWithVillager => w.target_is_valid(b, mem("interaction_target"), vanilla.id.entity_type.VILLAGER).is_some(),
+        .MakeLove => time <= n.stamp && w.breeding_possible(e, b),
+        .JumpOnBed { .. } => {
+            let .Some(p) = n.target else { return false }
+            let over = w.on_or_over_bed(mut lvl, e)
+            let tired_walking = !over && n.counter <= 0
+            let tired_jumping = over && n.counter2 <= 0
+            e.is_baby() && w.jumpable(mut lvl, p) && !tired_walking && !tired_jumping
+        },
+        .FollowTradingPlayer { .. } => w.follow_trading_ok(e),
+        _ => false,
+    }
+}
+
+pub fn EntityWorld.social_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: SocialBehavior, time: i64) {
+    match k {
+        .ShowTrades => {
+            let .Some(p) = w.show_trades_target(mut b) else { return }
+            let current = component.Stack.of(p.main_hand, if p.main_hand == 0 { 0 } else { 1 })
+            let changed = match n.held {
+                .Some(h) => h.item != current.item,
+                .None => true,
+            }
+            if changed {
+                n.held = .Some(current.clone())
+                n.display = []
+            }
+            if changed && !current.is_empty() {
+                let sch = w.take_schemas()
+                for o in villager_state_view(e).offers ?? [] {
+                    if o.is_out_of_stock() { continue }
+                    let b_item = match o.buy_b {
+                        .Some(c) => c.item,
+                        .None => 0,
+                    }
+                    if current.item == o.buy.item || current.item == b_item { n.display.push(offer_result(sch, o)) }
+                }
+                w.put_schemas(sch)
+                if !n.display.is_empty() {
+                    n.counter3 = 900
+                    e.set_item_slot(SLOT_MAINHAND, n.display[0].clone())
+                    e.set_drop_chance(SLOT_MAINHAND, 0.0)
+                }
+            }
+            if !n.display.is_empty() {
+                if n.display.len() >= 2 {
+                    n.counter += 1
+                    if n.counter >= 40 {
+                        n.counter2 += 1
+                        n.counter = 0
+                        if n.counter2.to_u64() > n.display.len() - 1 { n.counter2 = 0 }
+                        e.set_item_slot(SLOT_MAINHAND, n.display[n.counter2.to_u64()].clone())
+                        e.set_drop_chance(SLOT_MAINHAND, 0.0)
+                    }
+                }
+            } else {
+                e.set_item_slot(SLOT_MAINHAND, component.Stack.empty())
+                e.set_drop_chance(SLOT_MAINHAND, 0.085)
+                n.counter3 = std.num.min(n.counter3, 40)
+            }
+            n.counter3 -= 1
+        },
+        .GiveGift => {
+            let .Some(p) = w.hero_player(b) else { return }
+            look_at_entity(mut b, p.id)
+            if block_closer_than(block_pos_of(e), core.BlockPos { x: floor(p.pos.x), y: floor(p.pos.y), z: floor(p.pos.z) }, 5.0) {
+                if time - n.stamp > 20 {
+                    let table = gift_table(e)
+                    for st in w.entity_loot(table, e.pos, villager_loot_info(e)) { w.throw_item(e, st.clone(), p.pos) }
+                    n.flag = true
+                }
+            } else {
+                set_walk_and_look_entity(mut b, p.id, p.pos, 0.5, 5)
+            }
+        },
+        .TradeWithVillager => {
+            let .Some(other) = entity_memory(b, mem("interaction_target")) else { return }
+            let .Some(o) = w.get(other) else { return }
+            if e.pos.distance_to_sqr(o.pos) > 5.0 { return }
+            let target_pos = o.pos
+            let wants_food = food_points(villager_state_view(o).inventory) < 12
+            w.lock_gaze_and_walk(mut e, mut b, other, 0.5, 2)
+            if w.take(other) is .Some(ov) {
+                let target = ov
+                villager_gossip(mut e, mut target, time)
+                w.put(target)
+                w.spawn_golem_if_needed(mut lvl, e, mut b, time, 5)
+            }
+            let farmer = villager_data(e).profession == profession("farmer")
+            if food_points(villager_state_view(e).inventory) >= 24 && (farmer || wants_food) { w.throw_half_stack(mut e, { it => villager_food(it) > 0 }, target_pos) }
+            if farmer && inventory_count(villager_state_view(e).inventory, vanilla.id.item.WHEAT) > 32 { w.throw_half_stack(mut e, { it => it == vanilla.id.item.WHEAT }, target_pos) }
+            let wanted = n.item_ids.clone()
+            if !wanted.is_empty() {
+                let has = villager_state_view(e).inventory.any { s => !s.is_empty() && wanted.contains(s.item) }
+                if has { w.throw_half_stack(mut e, { it => wanted.contains(it) }, target_pos) }
+            }
+        },
+        .MakeLove => {
+            let .Some(other) = entity_memory(b, mem("breed_target")) else { return }
+            let .Some(o) = w.get(other) else { return }
+            if e.pos.distance_to_sqr(o.pos) > 5.0 { return }
+            w.lock_gaze_and_walk(mut e, mut b, other, 0.5, 2)
+            if time >= n.stamp {
+                villager_eat_and_digest(mut e)
+                if w.take(other) is .Some(ov) {
+                    let target = ov
+                    villager_eat_and_digest(mut target)
+                    w.put(target)
+                }
+                w.villager_give_birth(mut lvl, mut e, other)
+            } else if e.random.next_int_bound(35) == 0 {
+                w.entity_event_id(other, vanilla.entity_event.LOVE_HEARTS)
+                w.entity_event(e, vanilla.entity_event.LOVE_HEARTS)
+            }
+        },
+        .JumpOnBed { .. } => {
+            if !w.on_or_over_bed(mut lvl, e) {
+                n.counter -= 1
+            } else if n.counter3 > 0 {
+                n.counter3 -= 1
+            } else if w.jumpable(mut lvl, block_pos_of(e)) {
+                e.mob.jump = true
+                n.counter2 -= 1
+                n.counter3 = 5
+            }
+        },
+        .FollowTradingPlayer { speed } => w.follow_trading_player(e, mut b, speed),
+        _ => {},
+    }
+}
+
+pub fn EntityWorld.social_stop(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: SocialBehavior, time: i64) {
+    match k {
+        .ShowTrades => {
+            b.memories.erase(mem("interaction_target"))
+            e.set_item_slot(SLOT_MAINHAND, component.Stack.empty())
+            e.set_drop_chance(SLOT_MAINHAND, 0.085)
+            n.held = .None
+        },
+        .GiveGift => {
+            n.counter = 600 + w.random.next_int_bound(6001)
+            b.memories.erase(mem("interaction_target"))
+            b.memories.erase(mem("walk_target"))
+            b.memories.erase(mem("look_target"))
+        },
+        .TradeWithVillager => b.memories.erase(mem("interaction_target")),
+        .MakeLove => b.memories.erase(mem("breed_target")),
+        .JumpOnBed { .. } => {
+            n.target = .None
+            n.counter = 0
+            n.counter2 = 0
+            n.counter3 = 0
+        },
+        .FollowTradingPlayer { .. } => {
+            b.memories.erase(mem("walk_target"))
+            b.memories.erase(mem("look_target"))
+        },
+        _ => {},
+    }
+}
+
+pub fn EntityWorld.social_one_shot(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: SocialBehavior, time: i64) -> bool {
+    match k {
+        .SetLookAndInteract { type_id, range } => {
+            let r = (range * range).to_f64()
+            let me = e.pos
+            let .Some(t) = w.find_visible(b, { t => t.pos.distance_to_sqr(me) <= r && t.type_id == type_id }) else { return false }
+            b.memories.set(mem("interaction_target"), .Entity(t.id))
+            look_at_entity(mut b, t.id)
+            true
+        },
+        .InteractWith { type_id, range, memory, speed, stop, breed } => {
+            if breed && !villager_can_breed(e) { return false }
+            if w.find_visible(b, { t => w.interact_valid(t, type_id, breed) }).is_none() { return false }
+            let r = (range * range).to_f64()
+            let me = e.pos
+            if w.find_visible(b, { t => t.pos.distance_to_sqr(me) <= r && w.interact_valid(t, type_id, breed) }) is .Some(t) {
+                b.memories.set(memory, .Entity(t.id))
+                look_at_entity(mut b, t.id)
+                walk_to_entity(mut b, t.id, t.pos, speed, stop)
+            }
+            true
+        },
+        .PlayTag => {
+            if w.random.next_int_bound(10) != 0 { return false }
+            let .Some(.Entities(friends)) = b.memories.get(mem("visible_villager_babies")) else { return false }
+            let me = e.id
+            let chased_by_friend = friends.any { f => match w.get(f) {
+                .Some(o) => match o.brain {
+                    .Some(ob) => entity_memory(ob, mem("interaction_target")) == .Some(me),
+                    .None => false,
+                },
+                .None => false,
+            } }
+            if chased_by_friend {
+                for _ in 0..10 {
+                    if w.land_random_pos(mut lvl, mut e, 20, 8) is .Some(p) {
+                        if lvl.poi.is_village(core.BlockPos { x: floor(p.x), y: floor(p.y), z: floor(p.z) }) {
+                            walk_to(mut b, p.x, p.y, p.z, 0.6, 0)
+                            break
+                        }
+                    }
+                }
+                return true
+            }
+            let counts: Vec<(i32, i32)> = []
+            for f in friends {
+                let .Some(o) = w.get(f) else { continue }
+                let .Some(ob) = o.brain else { continue }
+                let .Some(t) = entity_memory(ob, mem("interaction_target")) else { continue }
+                let found = false
+                for i in 0..counts.len() {
+                    if counts[i].0 == t {
+                        counts[i].1 += 1
+                        found = true
+                    }
+                }
+                if !found { counts.push((t, 1)) }
+            }
+            // TODO: vanilla iterates a HashMap of entities (identity hash order, not repeated by
+            // vanilla between runs); this keeps the first chased kid in friend order.
+            let chased: Option<i32> = .None
+            let best: i32 = 6
+            for c in counts {
+                if c.1 > 0 && c.1 <= 5 && c.1 < best {
+                    chased = .Some(c.0)
+                    best = c.1
+                }
+            }
+            let target: Option<i32> = match chased {
+                .Some(t) => .Some(t),
+                .None => if friends.is_empty() { .None } else { .Some(friends[0]) },
+            }
+            if target is .Some(kid) {
+                if w.target_info(kid) is .Some(t) {
+                    b.memories.set(mem("interaction_target"), .Entity(kid))
+                    look_at_entity(mut b, kid)
+                    walk_to_entity(mut b, kid, t.pos, 0.6, 1)
+                }
+            }
+            true
+        },
+        .GoToWantedItem { speed, max_dist, .. } => {
+            let .Some(id) = entity_memory(b, mem("nearest_visible_wanted_item")) else { return false }
+            if b.memories.has(mem("item_pickup_cooldown_ticks")) || !(if is_allay(e) { !e.item_in_slot(SLOT_MAINHAND).is_empty() } else { e.mob.can_pick_up_loot }) { return false }
+            let .Some(item) = w.get(id) else { return false }
+            if item.pos.distance_to_sqr(e.pos) >= (max_dist * max_dist).to_f64() { return false }
+            walk_to_entity(mut b, id, item.pos, speed, 0)
+            look_at_entity(mut b, id)
+            true
+        },
+        .SocializeAtBell => {
+            let .Some(g) = global_pos_memory(b, mem("meeting_point")) else { return false }
+            if w.random.next_int_bound(100) != 0 { return false }
+            if !block_closer_to_center(g.pos, e.pos, 4.0) { return false }
+            if w.find_visible(b, { t => t.type_id == vanilla.id.entity_type.VILLAGER }).is_none() { return false }
+            let me = e.pos
+            if w.find_visible(b, { t => t.type_id == vanilla.id.entity_type.VILLAGER && t.pos.distance_to_sqr(me) <= 32.0 }) is .Some(t) {
+                b.memories.set(mem("interaction_target"), .Entity(t.id))
+                look_at_entity(mut b, t.id)
+                walk_to_entity(mut b, t.id, t.pos, 0.3, 1)
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// `Villager.eatAndDigestFood`.
+pub fn villager_eat_and_digest(mut e: Entity) {
+    let s = take_villager(mut e)
+    if s.food_level < 12 {
+        for i in 0..s.inventory.len() {
+            let food = villager_food(s.inventory[i].item)
+            if s.inventory[i].is_empty() || food == 0 { continue }
+            let n = s.inventory[i].count
+            let eaten: i32 = 0
+            let full = false
+            for _ in 0..n {
+                s.food_level += food
+                eaten += 1
+                if s.food_level >= 12 {
+                    full = true
+                    break
+                }
+            }
+            s.inventory[i].count -= eaten
+            if s.inventory[i].count <= 0 { s.inventory[i] = component.Stack.empty() }
+            if full { break }
+        }
+    }
+    s.food_level -= 12
+    put_villager(mut e, s)
+}
+
+/// `VillagerMakeLove.tryToGiveBirth`: a free bed for the child, then the child.
+priv fn EntityWorld.villager_give_birth(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, other: i32) {
+    let center = block_pos_of(e)
+    let bed: Option<core.BlockPos> = .None
+    for r in lvl.poi.in_range([world.poi_type("home")], center, 48, .HasSpace) {
+        if bed.is_some() { break }
+        let path = w.nav_create_path(mut lvl, mut e, (r.pos.x, r.pos.y, r.pos.z), world.poi_valid_range(r.kind))
+        if path is .Some(p) {
+            if p.reached {
+                let _ = lvl.poi.acquire(r.pos)
+                bed = .Some(r.pos)
+            }
+        }
+    }
+    let .Some(home) = bed else {
+        w.entity_event_id(other, vanilla.entity_event.VILLAGER_ANGRY)
+        w.entity_event(e, vanilla.entity_event.VILLAGER_ANGRY)
+        return
+    }
+    let .Some(ov) = w.take(other) else {
+        let _ = lvl.poi.release(home)
+        return
+    }
+    let partner = ov
+    let child = w.villager_offspring(mut lvl, mut e, partner)
+    set_age(mut e, 6000)
+    set_age(mut partner, 6000)
+    w.put(partner)
+    set_age(mut child, -24000)
+    child.set_pos(e.pos.x, e.pos.y, e.pos.z)
+    child.y_rot = 0.0
+    child.x_rot = 0.0
+    child.set_old_pos_and_rot()
+    if std.mem.take(mut child.brain) is .Some(cb) {
+        let cbb = cb
+        cbb.memories.set(mem("home"), global(home))
+        child.brain = .Some(cbb)
+    }
+    w.entity_event(child, vanilla.entity_event.LOVE_HEARTS)
+    w.add(child)
+}
+
+/// The target test of `InteractWith`: the type, and for breeding a partner that can breed.
+priv fn EntityWorld.interact_valid(w: EntityWorld, t: TargetInfo, type_id: u32, breed: bool) -> bool {
+    if t.type_id != type_id { return false }
+    if !breed { return true }
+    match w.get(t.id) {
+        .Some(o) => villager_can_breed(o),
+        .None => false,
+    }
+}
+
+/// `Level.broadcastEntityEvent` for an entity of the world by id.
+pub fn EntityWorld.entity_event_id(mut w: EntityWorld, id: i32, event: i8) {
+    w.out.push(.ToTrackers { entity: id, and_self: true, event: .EntityEvent { id, event } })
+}

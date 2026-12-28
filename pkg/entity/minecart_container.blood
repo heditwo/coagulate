@@ -1,0 +1,246 @@
+// AbstractMinecartContainer (ContainerEntity) of chest and hopper minecarts: the items in their
+// saved form (`Items` of `container_nbt`), the Container access that hoppers use, the drop of the
+// contents on removal, and the item pickup of hopper minecarts (MinecartHopper.suckInItems).
+// TODO(loot): vanilla unpacks the loot table on each item access; a minecart with a loot table
+// reads as empty here and keeps the table.
+namespace entity
+
+pub fn is_container_minecart(e: Entity) -> bool { e.kind is .Minecart(s) && s.container }
+
+/// `getContainerSize`.
+pub fn minecart_container_size(e: Entity) -> i32 { if is_hopper_minecart(e) { 5 } else { 27 } }
+
+/// `ItemStack.getMaxStackSize`: the `max_stack_size` component, else the item default.
+priv fn container_stack_max(st: component.Stack) -> i32 {
+    let kind = vanilla.Registry.DATA_COMPONENT_TYPE.entry_id("max_stack_size") ?? 0
+    for en in st.patch {
+        if en.kind != kind { continue }
+        if en.value is .Some(v) {
+            if codec_int(v.clone()) is .Some(n) { return n }
+        }
+    }
+    (vanilla.item.max_stack_size(st.item) ?? 64).to_i32()
+}
+
+/// `ContainerHelper.loadAllItems` into `size` slots.
+pub fn container_items_of(t: Option<view nbt.Tag>, size: i32) -> Vec<component.Stack> {
+    let out: Vec<component.Stack> = [component.Stack.empty() for _ in 0..size.to_u64()]
+    let .Some(tag) = t else { return out }
+    let .Some(list) = tag.as_list() else { return out }
+    for item in list {
+        let .Some(c) = item.as_compound() else { continue }
+        let slot = input_byte(c.to_owned(), "Slot", 0).to_i32() & 255
+        if slot >= size { continue }
+        let .Some(st) = item_stack_of_tag(item.clone()) else { continue }
+        out[slot.to_u64()] = st
+    }
+    out
+}
+
+/// `ContainerHelper.saveAllItems` (also when empty).
+pub fn container_items_tag(items: [component.Stack]) -> nbt.Tag {
+    let list: Vec<nbt.Tag> = []
+    for i in 0..items.len() {
+        let st = items[i].clone()
+        if st.is_empty() { continue }
+        let t = item_stack_tag(st)
+        let .Some(c) = t.as_compound() else { continue }
+        let withslot = c.to_owned()
+        withslot.put_byte("Slot", i.to_i8())
+        list.push(nbt.Tag.compound(withslot))
+    }
+    if list.is_empty() { nbt.Tag.empty_list(.End) } else { nbt.Tag.list(list) }
+}
+
+/// The items of a container minecart, one stack for each slot.
+pub fn minecart_items(e: Entity) -> Vec<component.Stack> {
+    let .Minecart(s) = e.kind else { return [] }
+    container_items_of(s.container_nbt.get("Items"), minecart_container_size(e))
+}
+
+pub fn set_minecart_items(mut e: Entity, items: [component.Stack]) {
+    let .Minecart(s) = e.kind else { return }
+    let st = s.clone()
+    if st.has_loot_table { return }
+    st.container_nbt.put("Items", container_items_tag(items))
+    e.kind = .Minecart(st)
+}
+
+/// `getItem`.
+pub fn minecart_item(e: Entity, slot: i32) -> component.Stack {
+    let items = minecart_items(e)
+    if slot < 0 || slot.to_u64() >= items.len() { return component.Stack.empty() }
+    items[slot.to_u64()].clone()
+}
+
+/// `setItem` (`setChestVehicleItem`): the stack is cut to its maximum size.
+pub fn set_minecart_item(mut e: Entity, slot: i32, st: component.Stack) {
+    let items = minecart_items(e)
+    if slot < 0 || slot.to_u64() >= items.len() { return }
+    let max = container_stack_max(st)
+    items[slot.to_u64()] = if st.count > max { st.with_count(max) } else { st }
+    set_minecart_items(mut e, items)
+}
+
+/// `removeItem` (`ContainerHelper.removeItem`): up to `count` items split from the slot.
+pub fn remove_minecart_item(mut e: Entity, slot: i32, count: i32) -> component.Stack {
+    let items = minecart_items(e)
+    if slot < 0 || slot.to_u64() >= items.len() || count <= 0 { return component.Stack.empty() }
+    let st = items[slot.to_u64()].clone()
+    if st.is_empty() { return component.Stack.empty() }
+    let n = std.num.min(count, st.count)
+    items[slot.to_u64()] = st.with_count(st.count - n)
+    set_minecart_items(mut e, items)
+    st.with_count(n)
+}
+
+/// `HopperBlockEntity.addItem(from, container, stack, null)` into a container minecart: each slot
+/// in order (`tryMoveInItem`). Answers the rest.
+pub fn add_to_minecart(mut e: Entity, st: component.Stack) -> component.Stack {
+    let items = minecart_items(e)
+    let rest = st.clone()
+    for i in 0..items.len() {
+        if rest.is_empty() { break }
+        let current = items[i].clone()
+        if current.is_empty() {
+            let max = container_stack_max(rest)
+            items[i] = if rest.count > max { rest.with_count(max) } else { rest.clone() }
+            rest = component.Stack.empty()
+        } else if current.count <= container_stack_max(current) && component.same_item_same_components(current, rest) {
+            let n = std.num.min(rest.count, container_stack_max(rest) - current.count)
+            if n > 0 {
+                rest = rest.with_count(rest.count - n)
+                items[i] = current.with_count(current.count + n)
+            }
+        }
+    }
+    set_minecart_items(mut e, items)
+    rest
+}
+
+// ---- Removal ----
+
+/// `chestVehicleRemoved`: a container minecart that is killed or discarded drops its contents
+/// (`Containers.dropContents`), which empties it. Call it after the removal is set.
+pub fn EntityWorld.container_minecart_removed(mut w: EntityWorld, mut e: Entity) {
+    if !is_container_minecart(e) || !w.env.entity_drops { return }
+    let .Some(r) = e.removed else { return }
+    if !r.should_destroy() { return }
+    let items = minecart_items(e)
+    if items.is_empty() { return }
+    for st in items { w.drop_item_stack(e.pos, st) }
+    set_minecart_items(mut e, [])
+}
+
+/// `Containers.dropItemStack`: three draws of the level random for the position (also for an
+/// empty stack), then pieces of 10 to 30 items.
+priv fn EntityWorld.drop_item_stack(mut w: EntityWorld, at: core.Vec3, st: component.Stack) {
+    let size = (vanilla.entity.width(vanilla.id.entity_type.ITEM) ?? 0.25f32).to_f64()
+    let center = 1.0 - size
+    let half = size / 2.0
+    let xo = std.f64.floor(at.x) + w.random.next_double() * center + half
+    let yo = std.f64.floor(at.y) + w.random.next_double() * center
+    let zo = std.f64.floor(at.z) + w.random.next_double() * center + half
+    let rest = st.clone()
+    while !rest.is_empty() {
+        let n = std.num.min(rest.count, w.random.next_int_bound(21) + 10)
+        let piece = rest.with_count(n)
+        rest = rest.with_count(rest.count - n)
+        let item = w.new_item_at(xo, yo, zo, piece)
+        let dx = w.random.triangle(0.0, 0.11485000171139836)
+        let dy = w.random.triangle(0.2, 0.11485000171139836)
+        let dz = w.random.triangle(0.0, 0.11485000171139836)
+        item.delta = v3(dx, dy, dz)
+        w.add(item)
+    }
+}
+
+// ---- Hopper minecart pickup ----
+
+/// The block entity types that are a `Container`, and the composter (`WorldlyContainerHolder`).
+priv fn is_block_container(state: u32) -> bool {
+    let b = block_of(state)
+    if b == vanilla.id.block.COMPOSTER { return true }
+    let kind = world.kind_of(vanilla.Registry.BLOCK.entry_name(b) ?? "") ?? ""
+    let containers: Vec<str> = [
+        "minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel", "minecraft:furnace", "minecraft:blast_furnace",
+        "minecraft:smoker", "minecraft:hopper", "minecraft:dispenser", "minecraft:dropper", "minecraft:brewing_stand",
+        "minecraft:jukebox", "minecraft:chiseled_bookshelf", "minecraft:decorated_pot", "minecraft:crafter",
+        "minecraft:shulker_box", "minecraft:shelf",
+    ]
+    containers.contains(kind)
+}
+
+/// `MinecartHopper.tryConsumeItems` after the minecart tick.
+pub fn EntityWorld.hopper_minecart_consume(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if e.is_removed() || !mc_state(e).hopper_enabled || mc_state(e).has_loot_table { return }
+    let _ = w.hopper_minecart_suck(mut lvl, mut e)
+}
+
+/// `MinecartHopper.suckInItems`.
+priv fn EntityWorld.hopper_minecart_suck(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) -> bool {
+    if w.hopper_suck_from_above(mut lvl, mut e) { return true }
+    for id in w.entities_in(e.bb.inflate(0.25, 0.0, 0.25), e.id) {
+        if w.hopper_take_item_entity(mut e, id) { return true }
+    }
+    false
+}
+
+/// `HopperBlockEntity.suckInItems` for a hopper minecart (not grid aligned, so a full block above
+/// does not stop it).
+priv fn EntityWorld.hopper_suck_from_above(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) -> bool {
+    let x = e.pos.x
+    let y = e.pos.y + 0.5
+    let z = e.pos.z
+    if is_block_container(block(mut lvl, floor(x), floor(y + 1.0), floor(z))) {
+        // TODO(gameplay): HopperBlockEntity takes one item from the block container above; the
+        // block containers belong to gameplay's hopper code.
+        return false
+    }
+    let box = aabb(x - 0.5, y + 0.5, z - 0.5, x + 0.5, y + 1.5, z + 0.5)
+    let sources: Vec<i32> = []
+    for id in w.entities_in(box, e.id) {
+        if w.get(id) is .Some(o) && is_container_minecart(o.to_owned()) && !o.is_removed() { sources.push(id) }
+    }
+    // TODO(entity): chest boats are containers too; their items are not kept yet.
+    if !sources.is_empty() {
+        let pick = sources[w.random.next_int_bound(sources.len().to_i32()).to_u64()]
+        let .Some(source) = w.take(pick) else { return false }
+        let taken = false
+        if !mc_state(source).has_loot_table {
+            for slot in 0..minecart_container_size(source) {
+                let st = minecart_item(source, slot)
+                if st.is_empty() { continue }
+                let one = remove_minecart_item(mut source, slot, 1)
+                if add_to_minecart(mut e, one).is_empty() {
+                    taken = true
+                    break
+                }
+                set_minecart_item(mut source, slot, st)
+            }
+        }
+        w.put(source)
+        return taken
+    }
+    let items_box = aabb(x - 0.5, e.pos.y + 0.6875, z - 0.5, x + 0.5, e.pos.y + 2.0, z + 0.5)
+    for id in w.entities_in(items_box, e.id) {
+        if w.hopper_take_item_entity(mut e, id) { return true }
+    }
+    false
+}
+
+/// `HopperBlockEntity.addItem(container, itemEntity)` for a live item entity: true when the whole
+/// stack went in (the item entity is discarded); a part that went in leaves the rest.
+priv fn EntityWorld.hopper_take_item_entity(mut w: EntityWorld, mut e: Entity, id: i32) -> bool {
+    let .Some(item) = w.take(id) else { return false }
+    if !(item.kind is .Item(_)) || item.is_removed() {
+        w.put(item)
+        return false
+    }
+    let rest = add_to_minecart(mut e, item_stack(item))
+    let all = rest.is_empty()
+    item.data.set(item_data_item(), DataValue.ItemStack(rest))
+    if all { item.discard() }
+    w.put(item)
+    all
+}

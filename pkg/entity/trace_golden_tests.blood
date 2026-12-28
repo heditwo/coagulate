@@ -32,9 +32,11 @@ priv fn json_f64(v: std.json.Value) -> f64 { v.as_f64() ?? std.f64.NAN }
 
 priv fn vec_of(v: std.json.Value) -> core.Vec3 { v3(json_f64(item(v, 0)), json_f64(item(v, 1)), json_f64(item(v, 2))) }
 
-/// Runs one recorded scenario with an entity id of the given residue; answers the first tick
-/// that differs, or the trace length.
-priv fn run_item_scenario(v: std.json.Value, id_residue: i32) -> u64 {
+/// Runs one recorded scenario with vanilla's entity id; answers the first tick that differs, or
+/// the trace length. When vanilla removed the entity before the planned ticks, the entity must be
+/// gone one tick after the trace.
+priv fn run_item_scenario(v: std.json.Value) -> u64 {
+    let bcx = test_blocks()
     let lvl = flat_level()
     let blocks = field(v, "blocks")
     for i in 0..blocks.len() {
@@ -43,7 +45,7 @@ priv fn run_item_scenario(v: std.json.Value, id_residue: i32) -> u64 {
         let _ = lvl.set_block((item(b, 0).as_i64() ?? 0).to_i32(), (item(b, 1).as_i64() ?? 0).to_i32(), (item(b, 2).as_i64() ?? 0).to_i32(), state, 0)
     }
     let w = EntityWorld.new(-64, 384, 1)
-    w.last_id = id_residue + 3
+    w.last_id = (field(v, "entity_id").as_i64() ?? 0).to_i32() - 1
     let kind = field(v, "entity").as_str() ?? "item"
     let type_id = vanilla.Registry.ENTITY_TYPE.entry_id("minecraft:$kind") ?? 0
     let .Some(e) = w.create(type_id) else { return 0 }
@@ -51,14 +53,28 @@ priv fn run_item_scenario(v: std.json.Value, id_residue: i32) -> u64 {
     e.set_pos_v(p)
     e.delta = vec_of(field(v, "motion"))
     if e.kind is .Item(_) {
-        e.data.set(ITEM_DATA_ITEM, DataValue.ItemStack(component.Stack.of(1, 1)))
+        e.data.set(item_data_item(), DataValue.ItemStack(component.Stack.of(1, 1)))
         e.kind = .Item(ItemState { pickup_delay: INFINITE_PICKUP_DELAY, age: INFINITE_LIFETIME })
+    }
+    if e.kind is .FallingBlock(_) {
+        // The only falling block scenario summons sand with Time:1.
+        if (field(v, "nbt").as_str() ?? "") != "BlockState:{Name:\"minecraft:sand\"},Time:1," { return 0 }
+        e.kind = .FallingBlock(FallingBlockState { state: vanilla.block.default_state(vanilla.id.block.SAND) ?? 0, time: 1 })
+    } else if (field(v, "nbt").as_str() ?? "") != "" {
+        let text = field(v, "nbt").as_str() ?? ""
+        let body = if text.ends_with(",") { text[0..text.len() - 1].clone() } else { text.clone() }
+        let .Ok(c) = nbt.parse_snbt_full("{$body}") else { return 0 }
+        let .Some(given) = c.as_compound() else { return 0 }
+        let input = given.to_owned()
+        input.put("Pos", nbt.Tag.list([nbt.Tag.Double { value: p.x }, nbt.Tag.Double { value: p.y }, nbt.Tag.Double { value: p.z }]))
+        input.put("Motion", nbt.Tag.list([nbt.Tag.Double { value: e.delta.x }, nbt.Tag.Double { value: e.delta.y }, nbt.Tag.Double { value: e.delta.z }]))
+        if !w.load_into(mut e, input) { return 0 }
     }
     let id = e.id
     w.add(e)
     let trace = field(v, "trace")
     for t in 0..trace.len() {
-        w.tick_entities(mut lvl)
+        tick_quiet(mut w, mut lvl, mut bcx)
         let want = item(trace, t)
         let .Some(ev) = w.get(id) else { return t }
         let got = ev.to_owned()
@@ -66,12 +82,33 @@ priv fn run_item_scenario(v: std.json.Value, id_residue: i32) -> u64 {
         let wm = vec_of(field(want, "motion"))
         // /data get prints -0.0 as 0.0, so the trace cannot tell the zeros apart.
         if got.pos != wp || got.delta != wm || got.on_ground != (field(want, "on_ground").as_bool() ?? false) {
-            // DEBUG_TRACE
-            if id_residue == 3 { dbg("t=$t got ${got.pos.x} ${got.pos.y} ${got.pos.z} | ${got.delta.x} ${got.delta.y} ${got.delta.z} ${got.on_ground} want ${wp.x} ${wp.y} ${wp.z} | ${wm.x} ${wm.y} ${wm.z}") }
+            dbg("t=$t got ${got.pos.x} ${got.pos.y} ${got.pos.z} | ${got.delta.x} ${got.delta.y} ${got.delta.z} ${got.on_ground} want ${wp.x} ${wp.y} ${wp.z} | ${wm.x} ${wm.y} ${wm.z}")
             return t
         }
     }
+    if trace.len() < (field(v, "ticks").as_i64() ?? 0).to_u64() {
+        tick_quiet(mut w, mut lvl, mut bcx)
+        if w.get(id).is_some() { return trace.len() }
+    }
     trace.len()
+}
+
+priv const TRACE_SCENARIOS: [str; 26] = [
+    "fall_and_slide", "into_wall", "on_ice", "onto_slab", "water_pool", "flowing_water", "fence_top",
+    "boat_drop_water", "boat_slide_ice", "boat_land", "item_falls_on_powder_snow", "falling_sand_on_powder_snow",
+    "item_in_scaffolding_bottom", "item_on_scaffolding_top", "boat_into_wall_water", "cart_straight", "cart_slope",
+    "cart_powered", "cart_off_rail", "high_throw", "furnace_push", "furnace_push_curve", "tnt_activator", "tnt_fall",
+    "tnt_short_fall", "tnt_into_wall",
+]
+
+/// The scenarios whose entity vanilla removes before the planned ticks.
+priv const REMOVED_SCENARIOS: [str; 4] = ["falling_sand_on_powder_snow", "tnt_activator", "tnt_fall", "tnt_into_wall"]
+
+priv fn ends_early(name: str) -> bool {
+    for n in REMOVED_SCENARIOS {
+        if n == name { return true }
+    }
+    false
 }
 
 test "entity physics traces equal vanilla tick by tick" {
@@ -79,18 +116,25 @@ test "entity physics traces equal vanilla tick by tick" {
         let .Some(path) = vector_path("entity_traces.jsonl")? else { return }
         let text = std.sys.Fs.read_text(path)?
         let failed: Vec<str> = []
+        let names: Vec<str> = []
         for line in text.lines() {
             if line.is_empty() { continue }
             let v = std.json.Value.parse(line)?
+            let name = field(v, "name").as_str() ?? ""
+            assert !names.contains(name)
+            names.push(name.clone())
             let n = field(v, "trace").len()
-            let best: u64 = 0
-            for r in 0..4 {
-                best = std.num.max(best, run_item_scenario(v, r.to_i32()))
-            }
-            if best < n {
-                failed.push("${field(v, "name").as_str() ?? ""} differs at tick $best of $n")
+            let ticks = (field(v, "ticks").as_i64() ?? 0).to_u64()
+            // Only a removed entity (a landed falling block, an exploded TNT minecart) ends a trace early.
+            assert n > 0 && n <= ticks && (n == ticks || ends_early(name))
+            assert (field(v, "entity_id").as_i64() ?? 0) > 0
+            let reached = run_item_scenario(v)
+            if reached < n {
+                failed.push("${name} differs at tick ${reached} of ${n}")
             }
         }
+        for want in TRACE_SCENARIOS { assert names.contains(want) }
+        assert names.len() == TRACE_SCENARIOS.len()
         if !failed.is_empty() { dbg(failed.clone()) }
         assert failed.is_empty()
     }

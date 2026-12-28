@@ -94,7 +94,7 @@ priv fn is_horizontal(d: core.Direction) -> bool { !(d == .Up || d == .Down) }
 /// The width and height of the painting variant in blocks.
 pub fn painting_size(e: Entity) -> (i32, i32) {
     let id = match e.data.get(data_of(e, "DATA_PAINTING_VARIANT_ID")) {
-        .Holder { serializer: 34, id: v } => v,
+        .Holder { id: v, .. } => v,
         _ => 0,
     }
     let .Some(reg) = vanilla.Registry.by_name("minecraft:painting_variant") else { return (1, 1) }
@@ -259,7 +259,7 @@ pub fn EntityWorld.tick_block_attached(mut w: EntityWorld, mut lvl: world.Level,
     // TODO: cushions in fluids and fire (`Cushion.tickAtCheckInterval`).
     if !e.is_removed() && !w.block_attached_survives(mut lvl, e) {
         e.discard()
-        w.block_attached_drop(mut e, false)
+        w.block_attached_drop(mut e, .None)
     }
 }
 
@@ -271,81 +271,263 @@ priv fn EntityWorld.hanging_drop_stack(mut w: EntityWorld, e: Entity, move stack
     w.add(item)
 }
 
-/// `dropItem` of the block-attached types (the entity_drops game rule is on).
-pub fn EntityWorld.block_attached_drop(mut w: EntityWorld, mut e: Entity, item_only: bool) {
+/// `Entity.playSound`: the entity's own sound at volume and pitch 1, unless it is silent.
+priv fn EntityWorld.entity_sound(mut w: EntityWorld, e: Entity, sound: str) {
+    if e.is_silent() { return }
+    w.out.push(.Near { x: e.pos.x, y: e.pos.y, z: e.pos.z, range: 16.0, except: 0, event: .Sound { sound: sound_named(sound), source: sound_source("neutral"), pos: e.pos, volume: 1.0, pitch: 1.0, seed: .None } })
+}
+
+priv fn frame_sound(e: Entity, what: str) -> str {
+    if e.type_id == vanilla.id.entity_type.GLOW_ITEM_FRAME { "minecraft:entity.glow_item_frame.$what" } else { "minecraft:entity.item_frame.$what" }
+}
+
+/// An item of the stack with the entity's custom name (`getFrameItemStackWithData`, the painting
+/// drop).
+priv fn with_custom_name(e: Entity, move st: component.Stack) -> component.Stack {
+    let out = st
+    if e.data.get(data_custom_name()) is .OptionalComponent(.Some(name)) {
+        let kind = vanilla.Registry.DATA_COMPONENT_TYPE.entry_id("custom_name") ?? 0
+        out.patch.push(component.PatchEntry { kind, value: .Some(name.clone()) })
+    }
+    out
+}
+
+priv fn EntityWorld.caused_by_creative(w: EntityWorld, causer: Option<i32>) -> bool {
+    let .Some(id) = causer else { return false }
+    match w.player_by_id(id) {
+        .Some(p) => p.creative,
+        .None => false,
+    }
+}
+
+/// The item in a frame (`DATA_ITEM`).
+pub fn item_frame_item(e: Entity) -> component.Stack {
+    match e.data.get(data_of(e, "DATA_ITEM")) {
+        .ItemStack(st) => st,
+        _ => component.Stack.empty(),
+    }
+}
+
+/// `ItemFrame.setItem`: one item of the stack; comparators next to the frame update unless
+/// `update_neighbours` is false.
+pub fn EntityWorld.set_item_frame_item(mut w: EntityWorld, mut e: Entity, move stack: component.Stack, update_neighbours: bool) {
+    let one = if stack.is_empty() { stack } else { stack.with_count(1) }
+    let added = !one.is_empty()
+    e.data.set(data_of(e, "DATA_ITEM"), DataValue.ItemStack(one))
+    let s = hanging_state(e)
+    s.item_nbt = .None
+    set_hanging_state(mut e, s)
+    if added { w.entity_sound(e, frame_sound(e, "add_item")) }
+    if update_neighbours { w.out.push(.OutputSignalChanged { pos: hanging_state(e).block_pos }) }
+}
+
+/// `ItemFrame.setRotation` with the neighbour update.
+pub fn EntityWorld.set_item_frame_rotation(mut w: EntityWorld, mut e: Entity, rotation: i32) {
+    e.data.set(data_of(e, "DATA_ROTATION"), DataValue.Int(rotation % 8))
+    w.out.push(.OutputSignalChanged { pos: hanging_state(e).block_pos })
+}
+
+/// `ItemFrame.getAnalogOutput`: 0 for an empty frame, else the rotation plus 1.
+pub fn item_frame_analog_output(e: Entity) -> i32 {
+    if item_frame_item(e).is_empty() { 0 } else { e.data.int(data_of(e, "DATA_ROTATION")) % 8 + 1 }
+}
+
+/// `ComparatorBlock.getItemFrame` with `getAnalogOutput`: the signal of the only item frame in
+/// the block at (x, y, z) that faces `facing`; None when there is no such frame or more than one.
+pub fn EntityWorld.comparator_item_frame_signal(w: EntityWorld, x: i32, y: i32, z: i32, facing: core.Direction) -> Option<i32> {
+    let bb = aabb(x.to_f64(), y.to_f64(), z.to_f64(), (x + 1).to_f64(), (y + 1).to_f64(), (z + 1).to_f64())
+    let found: Option<i32> = .None
+    let count: u64 = 0
+    for id in w.entities_in(bb, -1) {
+        let .Some(o) = w.get(id) else { continue }
+        if !(o.kind is .ItemFrame(_)) || o.is_removed() || hanging_direction(o.to_owned()) != facing { continue }
+        count += 1
+        found = .Some(item_frame_analog_output(o.to_owned()))
+    }
+    if count == 1 { found } else { .None }
+}
+
+/// `ItemFrame.dropItem(level, causedBy, withFrame)`.
+priv fn EntityWorld.item_frame_drop(mut w: EntityWorld, mut e: Entity, causer: Option<i32>, with_frame: bool) {
+    let s = hanging_state(e)
+    if s.fixed { return }
+    let stack = item_frame_item(e)
+    w.set_item_frame_item(mut e, component.Stack.empty(), true)
+    // TODO(maps): a framed map leaves the map data (`removeFramedMap`).
+    if !w.env.entity_drops || w.caused_by_creative(causer) { return }
+    let y_off: f32 = if hanging_direction(e) == .Down { -0.25 } else { 0.0 }
+    if with_frame {
+        let frame = if e.type_id == vanilla.id.entity_type.GLOW_ITEM_FRAME { vanilla.id.item.GLOW_ITEM_FRAME } else { vanilla.id.item.ITEM_FRAME }
+        w.hanging_drop_stack(e, with_custom_name(e, component.Stack.of(frame, 1)), y_off)
+    }
+    if !stack.is_empty() {
+        if e.random.next_float() < s.drop_chance { w.hanging_drop_stack(e, stack, y_off) }
+    }
+}
+
+/// `dropItem(level, causedBy)` of the block-attached types.
+pub fn EntityWorld.block_attached_drop(mut w: EntityWorld, mut e: Entity, causer: Option<i32>) {
     if e.kind is .ItemFrame(_) {
-        let s = hanging_state(e)
-        if s.fixed { return }
-        let item_field = data_of(e, "DATA_ITEM")
-        let stack = match e.data.get(item_field) {
-            .ItemStack(st) => st,
-            _ => component.Stack.empty(),
-        }
-        e.data.set(item_field, DataValue.ItemStack(component.Stack.empty()))
-        s.item_nbt = .None
-        set_hanging_state(mut e, s)
-        let y_off: f32 = if hanging_direction(e) == .Down { -0.25 } else { 0.0 }
-        if !item_only {
-            let frame = if e.type_id == vanilla.id.entity_type.GLOW_ITEM_FRAME { vanilla.id.item.GLOW_ITEM_FRAME } else { vanilla.id.item.ITEM_FRAME }
-            w.hanging_drop_stack(e, component.Stack.of(frame, 1), y_off)
-        }
-        if stack.count > 0 {
-            if e.random.next_float() < hanging_state(e).drop_chance { w.hanging_drop_stack(e, stack, y_off) }
-        }
+        w.entity_sound(e, frame_sound(e, "break"))
+        w.item_frame_drop(mut e, causer, true)
+        w.entity_game_event_by(e, vanilla.id.game_event.BLOCK_CHANGE, causer)
         return
     }
-    if e.kind is .Painting(_) { w.hanging_drop_stack(e, component.Stack.of(vanilla.id.item.PAINTING, 1), 0.0) }
-    // TODO: the cushion item of the cushion colour and its breaking particles; leash knots only
-    // play a sound.
+    if e.kind is .Painting(_) {
+        if !w.env.entity_drops { return }
+        w.entity_sound(e, "minecraft:entity.painting.break")
+        if !w.caused_by_creative(causer) { w.hanging_drop_stack(e, with_custom_name(e, component.Stack.of(vanilla.id.item.PAINTING, 1)), 0.0) }
+        return
+    }
+    if e.kind is .LeashKnot(_) {
+        w.entity_sound(e, "minecraft:item.lead.untied")
+        return
+    }
+    // TODO: the cushion item of the cushion colour and its breaking particles.
 }
 
 /// `BlockAttachedEntity.hurtServer` and `ItemFrame.hurtServer`.
-pub fn EntityWorld.hurt_block_attached(mut w: EntityWorld, mut e: Entity, kind: DamageKind) -> bool {
-    if e.permanently_invulnerable { return false }
+pub fn EntityWorld.hurt_block_attached(mut w: EntityWorld, mut e: Entity, src: DamageSource) -> bool {
     if e.kind is .ItemFrame(_) {
-        let s = hanging_state(e)
-        if s.fixed { return kind == .GenericKill || kind == .OutOfWorld }
-        let has_item = match e.data.get(data_of(e, "DATA_ITEM")) {
-            .ItemStack(st) => st.count > 0,
-            _ => false,
-        }
-        if kind != .Explosion && has_item {
-            w.block_attached_drop(mut e, true)
-            return true
+        if hanging_state(e).fixed {
+            if !(w.damage_is(src.kind, "bypasses_invulnerability") || w.is_creative_player(src)) { return false }
+        } else {
+            if w.invulnerable_to(e, src) { return false }
+            if !w.damage_is(src.kind, "is_explosion") && !item_frame_item(e).is_empty() {
+                w.item_frame_drop(mut e, src.entity, false)
+                w.entity_game_event_by(e, vanilla.id.game_event.BLOCK_CHANGE, src.entity)
+                w.entity_sound(e, frame_sound(e, "remove_item"))
+                return true
+            }
         }
     }
-    // TODO: mobs do not break these entities without mob griefing (needs the source entity).
+    if w.invulnerable_to(e, src) { return false }
+    if !w.env.mob_griefing && src.entity is .Some(id) && w.is_mob_id(id) { return false }
     if !e.is_removed() {
         e.set_removed(.Killed)
         e.sync_velocity = true
-        w.block_attached_drop(mut e, false)
+        w.block_attached_drop(mut e, src.entity)
     }
     true
 }
 
-/// `ItemFrame.interact` on the server with the player's held item: puts the item in an empty
-/// frame, or turns the item. Answers whether the frame changed.
-pub fn item_frame_interact(mut e: Entity, move held: component.Stack) -> bool {
+/// What a player's use of an entity did: the result, and the stack that replaces the held stack
+/// when it changed. The stack keeps its components, so this is apart from `Interaction`.
+@derive(Eq, Show)
+pub struct PlayerUse {
+    pub result: InteractResult = .Pass
+    pub hand: Option<component.Stack> = .None
+}
+
+/// `ItemFrame.interact` on the server: an empty frame takes one held item, a full frame turns
+/// its item.
+/// TODO(maps): a map that more than 256 frames track gives `Fail`.
+pub fn EntityWorld.item_frame_interact(mut w: EntityWorld, frame_id: i32, p: PlayerInfo, held: component.Stack) -> PlayerUse {
+    let .Some(taken) = w.take(frame_id) else { return PlayerUse {} }
+    let e = taken
+    let r = w.item_frame_use(mut e, p, held)
+    w.put(e)
+    r
+}
+
+priv fn EntityWorld.item_frame_use(mut w: EntityWorld, mut e: Entity, p: PlayerInfo, held: component.Stack) -> PlayerUse {
+    if !(e.kind is .ItemFrame(_)) || hanging_state(e).fixed { return PlayerUse {} }
+    if item_frame_item(e).is_empty() {
+        if held.is_empty() || e.is_removed() { return PlayerUse {} }
+        w.set_item_frame_item(mut e, held.clone(), true)
+        w.entity_game_event_by(e, vanilla.id.game_event.BLOCK_CHANGE, .Some(p.id))
+        if p.creative { return PlayerUse { result: .Success } }
+        let left = if held.count <= 1 { component.Stack.empty() } else { held.with_count(held.count - 1) }
+        return PlayerUse { result: .Success, hand: .Some(left) }
+    }
+    w.entity_sound(e, frame_sound(e, "rotate_item"))
+    let r = e.data.int(data_of(e, "DATA_ROTATION"))
+    w.set_item_frame_rotation(mut e, r + 1)
+    w.entity_game_event_by(e, vanilla.id.game_event.BLOCK_CHANGE, .Some(p.id))
+    PlayerUse { result: .Success }
+}
+
+/// The size of a painting variant from its registry data.
+priv fn painting_variant_size(id: u32) -> (i32, i32) {
+    let .Some(reg) = vanilla.Registry.by_name("minecraft:painting_variant") else { return (1, 1) }
+    let name = reg.entry_name(id) ?? ""
+    let .Some(text) = vanilla.data.get("painting_variant", name) else { return (1, 1) }
+    let v = (try std.json.Value.parse(text)).ok() ?? std.json.Value.from_u64(0)
+    let width = match v.get_view("width") {
+        .Some(x) => (x.as_i64() ?? 1).to_i32(),
+        .None => 1,
+    }
+    let height = match v.get_view("height") {
+        .Some(x) => (x.as_i64() ?? 1).to_i32(),
+        .None => 1,
+    }
+    (width, height)
+}
+
+priv fn set_painting_variant(mut e: Entity, id: u32) {
+    e.data.set(data_of(e, "DATA_PAINTING_VARIANT_ID"), DataValue.Holder { serializer: vanilla_data_serializer(e.type_id, data_of(e, "DATA_PAINTING_VARIANT_ID")), id })
+    let p = hanging_state(e).block_pos
+    hanging_recalculate(mut e, p)
+}
+
+/// `Painting.create` for a player's painting item without a variant: of the `placeable` variants
+/// that fit at the wall, one of the largest at random (from the new painting's random). None when
+/// no variant fits.
+/// TODO(server): `noBorderCollision` (the world border) is not checked.
+pub fn EntityWorld.create_painting(mut w: EntityWorld, mut lvl: world.Level, pos: core.BlockPos, direction: core.Direction) -> Option<Entity> {
+    let .Some(reg) = vanilla.Registry.by_name("minecraft:painting_variant") else { return .None }
+    let .Some(made) = w.new_hanging(vanilla.id.entity_type.PAINTING) else { return .None }
+    let e = made
     let s = hanging_state(e)
-    if s.fixed { return false }
-    let item_field = data_of(e, "DATA_ITEM")
-    let has_item = match e.data.get(item_field) {
-        .ItemStack(st) => st.count > 0,
-        _ => false,
+    s.block_pos = pos
+    set_hanging_state(mut e, s)
+    let variants: Vec<u32> = []
+    if vanilla.config.tag_index(reg, "placeable") is .Some(i) {
+        for v in vanilla.config.tag_entries(reg, i) { variants.push(v) }
     }
-    if !has_item {
-        if held.count <= 0 || e.is_removed() { return false }
-        let one = held
-        one.count = 1
-        e.data.set(item_field, DataValue.ItemStack(one))
-        return true
+    if variants.is_empty() { return .None }
+    set_hanging_direction(mut e, direction)
+    let fitting: Vec<u32> = []
+    for v in variants {
+        set_painting_variant(mut e, v)
+        if w.block_attached_survives(mut lvl, e) { fitting.push(v) }
     }
-    let rot_field = data_of(e, "DATA_ROTATION")
-    e.data.set(rot_field, DataValue.Int((e.data.int(rot_field) + 1) % 8))
-    true
+    if fitting.is_empty() { return .None }
+    let largest: i32 = 0
+    for v in fitting {
+        let size = painting_variant_size(v)
+        largest = std.num.max(largest, size.0 * size.1)
+    }
+    fitting.retain { v => painting_variant_size(v).0 * painting_variant_size(v).1 >= largest }
+    let pick = fitting[e.random.next_int_bound(fitting.len().to_i32()).to_u64()]
+    set_painting_variant(mut e, pick)
+    set_hanging_direction(mut e, direction)
+    .Some(e)
 }
 
-priv const DYE_COLORS: [str; 16] = ["white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray", "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"]
+/// `LeashFenceKnotEntity.getKnot`: the knot at a fence position.
+pub fn EntityWorld.leash_knot_at(w: EntityWorld, pos: core.BlockPos) -> Option<i32> {
+    let bb = aabb(pos.x.to_f64() - 1.0, pos.y.to_f64() - 1.0, pos.z.to_f64() - 1.0, pos.x.to_f64() + 1.0, pos.y.to_f64() + 1.0, pos.z.to_f64() + 1.0)
+    for id in w.entities_in(bb, -1) {
+        let .Some(o) = w.get(id) else { continue }
+        if o.kind is .LeashKnot(_) && hanging_state(o.to_owned()).block_pos == pos { return .Some(id) }
+    }
+    .None
+}
+
+/// `LeashFenceKnotEntity.getOrCreateKnot`: a new knot joins the world.
+pub fn EntityWorld.leash_knot_get_or_create(mut w: EntityWorld, pos: core.BlockPos) -> i32 {
+    if w.leash_knot_at(pos) is .Some(id) { return id }
+    let made = w.new_hanging(vanilla.id.entity_type.LEASH_KNOT) ?? w.new_entity(vanilla.id.entity_type.LEASH_KNOT)
+    let s = hanging_state(made)
+    s.block_pos = pos
+    set_hanging_state(mut made, s)
+    hanging_recalculate(mut made, pos)
+    let id = made.id
+    w.add(made)
+    id
+}
+
 
 /// `addAdditionalSaveData` of the block-attached types; false for other types.
 pub fn save_hanging(e: Entity, mut c: nbt.Compound) -> bool {
@@ -358,7 +540,7 @@ pub fn save_hanging(e: Entity, mut c: nbt.Compound) -> bool {
         c.put_byte("facing", direction_2d(hanging_direction(e)).to_i8())
         c.put("block_pos", pos_tag)
         let id = match e.data.get(data_of(e, "DATA_PAINTING_VARIANT_ID")) {
-            .Holder { serializer: 34, id: v } => v,
+            .Holder { id: v, .. } => v,
             _ => 0,
         }
         let name = match vanilla.Registry.by_name("minecraft:painting_variant") {
@@ -387,10 +569,10 @@ pub fn save_hanging(e: Entity, mut c: nbt.Compound) -> bool {
         c.put_bool("Fixed", s.fixed)
     } else if e.kind is .Cushion(_) {
         let color = match e.data.get(data_of(e, "DATA_COLOR")) {
-            .Enum { serializer: 43, value: v } => v,
+            .Enum { value: v, .. } => v,
             _ => 0,
         }
-        c.put_string("color", DYE_COLORS[std.num.min(std.num.max(color, 0i32), 15i32).to_u64()].clone())
+        c.put_string("color", vanilla.java.dye_color.serialized_name(std.num.min(std.num.max(color, 0i32), 15i32).to_u32()) ?? "white")
     }
     true
 }
@@ -440,19 +622,19 @@ pub fn read_hanging(mut e: Entity, c: nbt.Compound) -> bool {
     if e.kind is .Painting(_) {
         if c.get_str("variant") is .Some(v) {
             if vanilla.Registry.by_name("minecraft:painting_variant") is .Some(reg) {
-                if reg.entry_id(v) is .Some(id) { e.data.set(data_of(e, "DATA_PAINTING_VARIANT_ID"), DataValue.Holder { serializer: 34, id: id }) }
+                if reg.entry_id(v) is .Some(id) {
+                    let field = data_of(e, "DATA_PAINTING_VARIANT_ID")
+                    e.data.set(field, DataValue.Holder { serializer: vanilla_data_serializer(e.type_id, field), id: id })
+                }
             }
         }
         set_hanging_direction(mut e, direction_from_2d(facing_2d ?? 0))
         return true
     }
     if e.kind is .Cushion(_) {
-        let name = c.get_str("color") ?? "white"
-        let idx: i32 = 0
-        for i in 0..16 {
-            if DYE_COLORS[i] == name { idx = i.to_i32() }
-        }
-        e.data.set(data_of(e, "DATA_COLOR"), DataValue.Enum { serializer: 43, value: idx })
+        let idx = (vanilla.java.dye_color.by_serialized_name(c.get_str("color") ?? "white") ?? vanilla.java.dye_color.WHITE).to_i32()
+        let color_field = data_of(e, "DATA_COLOR")
+        e.data.set(color_field, DataValue.Enum { serializer: vanilla_data_serializer(e.type_id, color_field), value: idx })
     }
     true
 }

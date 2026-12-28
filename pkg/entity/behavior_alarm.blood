@@ -1,0 +1,364 @@
+// Panic, rest, doors, bells and raids in the villager brain (vanilla VillagerPanicTrigger,
+// VillagerCalmDown, SetWalkTargetAwayFrom, WakeUp, SleepInBed, InteractWithDoor, ReactToBell,
+// RingBell, SetRaidStatus, ResetRaidStatus, SetHiddenState, LocateHidingPlace,
+// MoveToSkySeeingSpot, CelebrateVillagersSurvivedRaid).
+namespace entity
+
+@derive(Copy, Eq, Show)
+pub enum AlarmBehavior {
+    PanicTrigger
+    CalmDown
+    WalkAwayFrom { memory: u32, speed: f32, distance: i32, interrupt: bool }
+    WakeUp
+    SleepInBed
+    InteractWithDoor
+    ReactToBell
+    RingBell
+    SetRaidStatus
+    ResetRaidStatus
+    SetHiddenState { seconds: i32, close_enough: i32 }
+    LocateHidingPlace { radius: i32, speed: f32, close_enough: i32 }
+    MoveToSkySeeingSpot { speed: f32 }
+    Celebrate
+}
+
+priv fn panicking(b: Brain) -> bool { b.memories.has(mem("hurt_by")) || b.memories.has(mem("nearest_hostile")) }
+
+/// `MoveToSkySeeingSpot.hasNoBlocksAbove`.
+pub fn EntityWorld.no_blocks_above(mut w: EntityWorld, mut lvl: world.Level, e: Entity, p: core.BlockPos) -> bool {
+    w.can_see_sky(mut lvl, p.x, p.y, p.z) && w.heightmap_y(mut lvl, p.x, p.z).to_f64() <= e.pos.y
+}
+
+priv fn EntityWorld.raid_here(w: EntityWorld, e: Entity) -> Option<Raid> { w.raids.raid_at(block_pos_of(e)) }
+
+/// `InteractWithDoor.closeDoorsThatIHaveOpenedOrPassedThrough`.
+pub fn EntityWorld.close_passed_doors(mut w: EntityWorld, mut lvl: world.Level, e: Entity, mut b: Brain, from: Option<(i32, i32, i32)>, to: Option<(i32, i32, i32)>) {
+    let .Some(.GlobalList(doors)) = b.memories.get(mem("doors_to_close")) else { return }
+    let kept: Vec<GlobalPos> = []
+    for g in doors {
+        let p = g.pos
+        let key = (p.x, p.y, p.z)
+        if from == .Some(key) || to == .Some(key) {
+            kept.push(g.clone())
+            continue
+        }
+        if !block_closer_to_center(p, e.pos, 3.0) { continue }
+        let state = block(mut lvl, p.x, p.y, p.z)
+        if !w.is_mob_door(state) || !door_open(state) { continue }
+        if w.other_mobs_coming_through(e, b, p) { continue }
+        w.set_door_open(mut lvl, p, false)
+    }
+    // A list that becomes empty clears the memory, as an empty set does in vanilla.
+    b.memories.set(mem("doors_to_close"), .GlobalList(kept))
+}
+
+/// `InteractWithDoor.areOtherMobsComingThroughDoor`.
+priv fn EntityWorld.other_mobs_coming_through(w: EntityWorld, e: Entity, b: Brain, p: core.BlockPos) -> bool {
+    let .Some(.Entities(ids)) = b.memories.get(mem("mobs")) else { return false }
+    for id in ids {
+        let .Some(o) = w.get(id) else { continue }
+        if o.type_id != e.type_id || !block_closer_to_center(p, o.pos, 2.0) { continue }
+        let .Some(ob) = o.brain else { continue }
+        if !ob.memories.has(mem("path")) { continue }
+        let .Some(path) = o.mob.nav.path else { continue }
+        if path.is_done() || path.next <= 0 { continue }
+        let prev = path.node(path.next - 1)
+        let next = path.next_node()
+        if (prev.x, prev.y, prev.z) == (p.x, p.y, p.z) || (next.x, next.y, next.z) == (p.x, p.y, p.z) { return true }
+    }
+    false
+}
+
+priv fn remember_door(mut b: Brain, p: core.BlockPos) {
+    let list: Vec<GlobalPos> = match b.memories.get(mem("doors_to_close")) {
+        .Some(.GlobalList(l)) => l,
+        _ => [],
+    }
+    if !(list.any { g => g.pos == p }) { list.push(GlobalPos { dimension: "minecraft:overworld", pos: p }) }
+    b.memories.set(mem("doors_to_close"), .GlobalList(list))
+}
+
+pub fn EntityWorld.alarm_extra_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: AlarmBehavior, time: i64) -> bool {
+    match k {
+        .SleepInBed => {
+            if e.vehicle.is_some() { return false }
+            let .Some(g) = global_pos_memory(b, mem("home")) else { return false }
+            if b.memories.get(mem("last_woken")) is .Some(.Long(t)) {
+                let d = w.game_time.wrapping_sub(t)
+                if d > 0 && d < 100 { return false }
+            }
+            let state = block(mut lvl, g.pos.x, g.pos.y, g.pos.z)
+            block_closer_to_center(g.pos, e.pos, 2.0) && w.tags.has(vanilla.Registry.BLOCK, "villagers_can_sleep_on_bed", block_of(state)) && !bed_occupied(state)
+        },
+        .Celebrate => {
+            let p = block_pos_of(e)
+            let .Some(r) = w.raids.raid_at(p) else { return false }
+            n.raid = .Some(r.id)
+            r.is_victory() && w.no_blocks_above(mut lvl, e, p)
+        },
+        _ => true,
+    }
+}
+
+pub fn EntityWorld.alarm_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: AlarmBehavior, time: i64) {
+    match k {
+        .PanicTrigger => {
+            if panicking(b) {
+                if !b.is_active(activity("panic")) {
+                    for m in ["path", "walk_target", "look_target", "breed_target", "interaction_target"] { b.memories.erase(mem(m)) }
+                }
+                b.set_active_if_possible(activity("panic"))
+            }
+        },
+        .SleepInBed => {
+            if time > n.next_ok {
+                if b.memories.has(mem("doors_to_close")) { w.close_passed_doors(mut lvl, e, mut b, .None, .None) }
+                if global_pos_memory(b, mem("home")) is .Some(g) {
+                    if w.start_sleeping(mut lvl, mut e, g.pos) { b.memories.set(mem("last_slept"), .Long(time)) }
+                }
+                b.memories.erase(mem("walk_target"))
+                b.memories.erase(mem("cant_reach_walk_target_since"))
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn EntityWorld.alarm_can_still_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: AlarmBehavior, time: i64) -> bool {
+    match k {
+        .PanicTrigger => panicking(b),
+        .SleepInBed => {
+            let .Some(g) = global_pos_memory(b, mem("home")) else { return false }
+            b.is_active(activity("rest")) && e.pos.y > g.pos.y.to_f64() + 0.4 && block_closer_to_center(g.pos, e.pos, 1.14)
+        },
+        .Celebrate => match n.raid {
+            .Some(id) => match w.raids.get(id) {
+                .Some(r) => !r.is_stopped(),
+                .None => false,
+            },
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn EntityWorld.alarm_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: AlarmBehavior, time: i64) {
+    match k {
+        .PanicTrigger => {
+            if time % 100 == 0 { w.spawn_golem_if_needed(mut lvl, e, mut b, time, 3) }
+        },
+        .Celebrate => {
+            if e.random.next_int_bound(100) == 0 { w.play_entity_sound(mut e, "minecraft:entity.villager.celebrate") }
+            if e.random.next_int_bound(200) == 0 && w.no_blocks_above(mut lvl, e, block_pos_of(e)) {
+                let color = e.random.next_int_bound(16)
+                let flight = e.random.next_int_bound(3)
+                w.launch_celebration_firework(e, color, flight)
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn EntityWorld.alarm_stop(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: AlarmBehavior, time: i64) {
+    match k {
+        .SleepInBed => {
+            if is_sleeping(e) {
+                w.stop_sleeping(mut lvl, mut e)
+                b.memories.set(mem("last_woken"), .Long(w.game_time))
+                n.next_ok = time + 40
+            }
+        },
+        .Celebrate => {
+            n.raid = .None
+            b.update_from_schedule(w.game_time, w.env.day_time)
+        },
+        _ => {},
+    }
+}
+
+pub fn EntityWorld.alarm_one_shot(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: AlarmBehavior, time: i64) -> bool {
+    match k {
+        .CalmDown => {
+            let near_attacker = match entity_memory(b, mem("hurt_by_entity")) {
+                .Some(id) => match w.target_info(id) {
+                    .Some(t) => t.pos.distance_to_sqr(e.pos) <= 36.0,
+                    .None => false,
+                },
+                .None => false,
+            }
+            if !(b.memories.has(mem("hurt_by")) || b.memories.has(mem("nearest_hostile")) || near_attacker) {
+                b.memories.erase(mem("hurt_by"))
+                b.memories.erase(mem("hurt_by_entity"))
+                b.update_from_schedule(w.game_time, w.env.day_time)
+            }
+            true
+        },
+        .WalkAwayFrom { memory, speed, distance, interrupt } => {
+            let current = w.brain_walk_target(b)
+            if current.is_some() && !interrupt { return false }
+            let .Some(id) = entity_memory(b, memory) else { return false }
+            let .Some(t) = w.target_info(id) else { return false }
+            let avoid = t.pos
+            if !(e.pos.distance_to_sqr(avoid) < (distance * distance).to_f64()) { return false }
+            if current is .Some(c) {
+                if c.speed == speed {
+                    let cd = c.target.subtract(e.pos)
+                    let ad = avoid.subtract(e.pos)
+                    if cd.x * ad.x + cd.y * ad.y + cd.z * ad.z < 0.0 { return false }
+                }
+            }
+            for _ in 0..10 {
+                if w.land_pos_away(mut lvl, mut e, 16, 7, avoid) is .Some(p) {
+                    walk_to(mut b, p.x, p.y, p.z, speed, 0)
+                    break
+                }
+            }
+            true
+        },
+        .WakeUp => {
+            if !b.is_active(activity("rest")) && is_sleeping(e) {
+                w.stop_sleeping(mut lvl, mut e)
+                b.memories.set(mem("last_woken"), .Long(w.game_time))
+                return true
+            }
+            false
+        },
+        .InteractWithDoor => {
+            if !b.memories.has(mem("path")) { return false }
+            let .Some(path) = e.mob.nav.path else { return false }
+            if path.next <= 0 || path.is_done() { return false }
+            let next = path.next_node()
+            let nk = (next.x, next.y, next.z)
+            if n.last_node == .Some(nk) {
+                n.counter = 20
+            } else {
+                n.counter -= 1
+                if n.counter > 0 { return false }
+            }
+            n.last_node = .Some(nk)
+            let prev = path.node(path.next - 1)
+            let from = core.BlockPos { x: prev.x, y: prev.y, z: prev.z }
+            let fs = block(mut lvl, from.x, from.y, from.z)
+            let doors = b.memories.has(mem("doors_to_close"))
+            if w.is_mob_door(fs) {
+                if !door_open(fs) { w.set_door_open(mut lvl, from, true) }
+                remember_door(mut b, from)
+                doors = true
+            }
+            let to = core.BlockPos { x: next.x, y: next.y, z: next.z }
+            let ts = block(mut lvl, to.x, to.y, to.z)
+            if w.is_mob_door(ts) && !door_open(ts) {
+                w.set_door_open(mut lvl, to, true)
+                remember_door(mut b, to)
+                doors = true
+            }
+            if doors { w.close_passed_doors(mut lvl, e, mut b, .Some((prev.x, prev.y, prev.z)), .Some(nk)) }
+            true
+        },
+        .ReactToBell => {
+            if !b.memories.has(mem("heard_bell_time")) { return false }
+            if w.raid_here(e).is_none() { b.set_active_if_possible(activity("hide")) }
+            true
+        },
+        .RingBell => {
+            if w.random.next_float() <= 0.95f32 { return false }
+            let .Some(g) = global_pos_memory(b, mem("meeting_point")) else { return false }
+            if block_closer_than(g.pos, block_pos_of(e), 3.0) && block_of(block(mut lvl, g.pos.x, g.pos.y, g.pos.z)) == vanilla.id.block.BELL {
+                // The ringer is detached from the world now and is not in the bell's search.
+                let _ = w.ring_bell(mut lvl, g.pos)
+                if block_closer_to_center(g.pos, e.pos, 32.0) { b.memories.set(mem("heard_bell_time"), .Long(w.game_time)) }
+            }
+            true
+        },
+        .SetRaidStatus => {
+            if w.random.next_int_bound(20) != 0 { return false }
+            if w.raid_here(e) is .Some(r) {
+                let act = if r.groups_spawned > 0 && !r.is_between_waves() { activity("raid") } else { activity("pre_raid") }
+                b.default_activity = act
+                b.set_active_if_possible(act)
+            }
+            true
+        },
+        .ResetRaidStatus => {
+            if w.random.next_int_bound(20) != 0 { return false }
+            let reset = match w.raid_here(e) {
+                .Some(r) => r.is_stopped() || r.is_loss(),
+                .None => true,
+            }
+            if reset {
+                b.default_activity = activity("idle")
+                b.update_from_schedule(w.game_time, w.env.day_time)
+            }
+            true
+        },
+        .SetHiddenState { seconds, close_enough } => {
+            let .Some(.Long(heard)) = b.memories.get(mem("heard_bell_time")) else { return false }
+            let .Some(hide) = global_pos_memory(b, mem("hiding_place")) else { return false }
+            let timed_out = heard + 300 <= time
+            if n.counter <= seconds * 20 && !timed_out {
+                if block_closer_than(hide.pos, block_pos_of(e), close_enough.to_f64()) { n.counter += 1 }
+                return true
+            }
+            b.memories.erase(mem("heard_bell_time"))
+            b.memories.erase(mem("hiding_place"))
+            b.update_from_schedule(w.game_time, w.env.day_time)
+            n.counter = 0
+            true
+        },
+        .LocateHidingPlace { radius, speed, close_enough } => {
+            let here = block_pos_of(e)
+            let found: Option<core.BlockPos> = .None
+            for r in lvl.poi.in_range([world.poi_type("home")], here, close_enough + 1, .Any) {
+                if found.is_none() { found = .Some(r.pos) }
+            }
+            if found is .Some(p) {
+                if !block_closer_to_center(p, e.pos, close_enough.to_f64()) { found = .None }
+            }
+            if found.is_none() {
+                let all = lvl.poi.in_range([world.poi_type("home")], here, radius, .Any)
+                if !all.is_empty() {
+                    // `Util.toShuffledList` with the entity random, then the first one.
+                    let list = all
+                    let i = list.len()
+                    while i > 1 {
+                        let j = e.random.next_int_bound(i.to_i32()).to_u64()
+                        let t = list[i - 1]
+                        list[i - 1] = list[j]
+                        list[j] = t
+                        i -= 1
+                    }
+                    found = .Some(list[0].pos)
+                }
+            }
+            if found.is_none() {
+                if global_pos_memory(b, mem("home")) is .Some(g) { found = .Some(g.pos) }
+            }
+            if found is .Some(p) {
+                for m in ["path", "look_target", "breed_target", "interaction_target"] { b.memories.erase(mem(m)) }
+                b.memories.set(mem("hiding_place"), global(p))
+                if !block_closer_to_center(p, e.pos, close_enough.to_f64()) { walk_to_block(mut b, p, speed, close_enough) }
+            }
+            true
+        },
+        .MoveToSkySeeingSpot { speed } => {
+            let here = block_pos_of(e)
+            if w.can_see_sky(mut lvl, here.x, here.y, here.z) { return false }
+            for _ in 0..10 {
+                let p = core.BlockPos { x: here.x + e.random.next_int_bound(20) - 10, y: here.y + e.random.next_int_bound(6) - 3, z: here.z + e.random.next_int_bound(20) - 10 }
+                if w.no_blocks_above(mut lvl, e, p) {
+                    walk_to(mut b, p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5, speed, 0)
+                    break
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// `CelebrateVillagersSurvivedRaid.tick`: a firework rocket from the villager's eyes.
+priv fn EntityWorld.launch_celebration_firework(mut w: EntityWorld, e: Entity, color: i32, flight: i32) {
+    // TODO: the firework rocket entity with the dye colour's firework tint (BURST shape).
+    let _ = color
+    let _ = flight
+}

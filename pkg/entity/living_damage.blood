@@ -3,17 +3,36 @@ namespace entity
 
 // ---- Damage ----
 
-/// `isInvulnerableToBase`.
-pub fn EntityWorld.invulnerable_to(mut w: EntityWorld, e: Entity, src: DamageSource) -> bool {
+/// `Entity.isInvulnerableToBase`: `isInvulnerable` is the permanent flag or a running
+/// `invulnerableTime`.
+pub fn EntityWorld.invulnerable_to_base(mut w: EntityWorld, e: Entity, src: DamageSource) -> bool {
     if e.is_removed() { return true }
-    if e.permanently_invulnerable && !w.damage_is(src.kind, "bypasses_invulnerability") { return true }
+    if (e.permanently_invulnerable || e.invulnerable_time > 0) && !w.damage_is(src.kind, "bypasses_invulnerability") && !w.is_creative_player(src) { return true }
     if w.damage_is(src.kind, "is_fire") && fire_immune(e) { return true }
     if w.damage_is(src.kind, "is_fall") && w.type_is(e, "fall_damage_immune") { return true }
     false
 }
 
+/// `isInvulnerableTo`: the base rules and the boss overrides.
+pub fn EntityWorld.invulnerable_to(mut w: EntityWorld, e: Entity, src: DamageSource) -> bool {
+    if w.invulnerable_to_base(e, src) { return true }
+    if e.mob.active && is_boss_family(e.type_id) { return w.boss_invulnerable_to(e, src) }
+    if e.mob.active && is_breeze_type(e.type_id) { return w.breeze_invulnerable_to(src) }
+    false
+}
+
+/// `DamageSource.isCreativePlayer`.
+pub fn EntityWorld.is_creative_player(w: EntityWorld, src: DamageSource) -> bool {
+    let .Some(id) = src.entity else { return false }
+    match w.player_by_id(id) {
+        .Some(p) => p.creative,
+        .None => false,
+    }
+}
+
 /// `LivingEntity.hurtServer`. Answers false for entities that are not living.
 pub fn EntityWorld.hurt_living(mut w: EntityWorld, mut e: Entity, src: DamageSource, amount0: f32) -> bool {
+    if is_armor_stand(e) { return w.hurt_armor_stand(mut e, src, amount0) }
     if e.mob.active {
         if w.family_hurt(mut e, src, amount0) is .Some(r) { return r }
     }
@@ -44,12 +63,8 @@ pub fn EntityWorld.hurt_living_base(mut w: EntityWorld, mut e: Entity, src: Dama
         e.living.hurt_duration = 10
         e.living.hurt_time = 10
     }
-    if src.entity is .Some(attacker) {
-        if !w.damage_is(src.kind, "no_anger") && w.is_living_id(attacker) {
-            e.living.last_hurt_by_mob = .Some(attacker)
-            e.living.last_hurt_by_mob_timestamp = e.tick_count
-        }
-    }
+    w.resolve_mob_responsible(mut e, src)
+    w.resolve_player_responsible(mut e, src)
     if full {
         w.out.push(.ToTrackers { entity: e.id, and_self: true, event: .Damage {
             id: e.id, source_type: damage_type_id(src.kind),
@@ -62,16 +77,98 @@ pub fn EntityWorld.hurt_living_base(mut w: EntityWorld, mut e: Entity, src: Dama
     }
     if e.is_dead_or_dying() {
         if full {
-            w.make_sound(mut e)
+            w.make_sound(mut e, death_sound(e))
+            w.play_secondary_hurt_sound(e, src)
         }
         w.die(mut e, src)
     } else if full {
-        if !w.damage_is(src.kind, "no_hurt_sound") { w.make_sound(mut e) }
-        w.on_hurt_sound(mut e)
+        w.play_hurt_sound(mut e, src)
+        w.play_secondary_hurt_sound(e, src)
     }
     e.living.last_damage = .Some(src)
     e.living.last_damage_stamp = w.game_time
     true
+}
+
+/// What damage code needs of the responsible entity of a damage source.
+@derive(Copy, Eq, Show)
+pub struct AttackerInfo {
+    pub id: i32
+    pub uuid: core.Uuid
+    pub type_id: u32
+    pub player: bool = false
+    pub living: bool = false
+    /// A tame animal and its owner (`TamableAnimal.isTame`, `getOwnerReference`).
+    pub tame: bool = false
+    pub owner: Option<core.Uuid> = .None
+}
+
+pub fn attacker_info_of(e: Entity) -> AttackerInfo {
+    let tame = e.mob.active && is_tamable_class(e.type_id) && is_tame(e)
+    AttackerInfo { id: e.id, uuid: e.uuid, type_id: e.type_id, living: e.is_living(), tame, owner: if tame { tame_owner(e) } else { .None } }
+}
+
+/// The responsible entity of a damage source: as recorded, else the player or entity with its id.
+pub fn EntityWorld.damage_attacker(w: EntityWorld, src: DamageSource) -> Option<AttackerInfo> {
+    if src.attacker is .Some(a) { return .Some(a) }
+    let .Some(id) = src.entity else { return .None }
+    if w.player_by_id(id) is .Some(p) { return .Some(AttackerInfo { id, uuid: p.uuid, type_id: vanilla.id.entity_type.PLAYER, player: true, living: true }) }
+    match w.get(id) {
+        .Some(o) => .Some(attacker_info_of(o.to_owned())),
+        .None => .None,
+    }
+}
+
+/// `LivingEntity.resolveMobResponsibleForDamage`.
+priv fn EntityWorld.resolve_mob_responsible(mut w: EntityWorld, mut e: Entity, src: DamageSource) {
+    let .Some(a) = w.damage_attacker(src) else { return }
+    if !a.living || w.damage_is(src.kind, "no_anger") { return }
+    if src.kind == .WindCharge && w.type_is(e, "no_anger_from_wind_charge") { return }
+    e.living.last_hurt_by_mob = .Some(a.id)
+    e.living.last_hurt_by_mob_ref = .Some(a.uuid)
+    e.living.last_hurt_by_mob_timestamp = e.tick_count
+    if is_villager(e) { w.villager_hurt_by(mut e, a.id) }
+}
+
+/// `LivingEntity.resolvePlayerResponsibleForDamage`: a player, or the owner of a tame wolf, is
+/// remembered for 100 ticks (player kills: experience and the killed_by_player loot condition).
+priv fn EntityWorld.resolve_player_responsible(mut w: EntityWorld, mut e: Entity, src: DamageSource) {
+    let .Some(a) = w.damage_attacker(src) else { return }
+    if a.player {
+        e.living.last_hurt_by_player = .Some(a.id)
+        e.living.last_hurt_by_player_ref = .Some(a.uuid)
+        e.living.last_hurt_by_player_memory = 100
+    } else if a.type_id == vanilla.id.entity_type.WOLF && a.tame {
+        match a.owner {
+            .Some(u) => {
+                e.living.last_hurt_by_player = match w.player_by_uuid(u) {
+                    .Some(p) => .Some(p.id),
+                    .None => .None,
+                }
+                e.living.last_hurt_by_player_ref = .Some(u)
+                e.living.last_hurt_by_player_memory = 100
+            },
+            .None => {
+                e.living.last_hurt_by_player = .None
+                e.living.last_hurt_by_player_ref = .None
+                e.living.last_hurt_by_player_memory = 0
+            },
+        }
+    }
+}
+
+/// `LivingEntity.getLastHurtByPlayer`: the remembered player when it is in the level.
+pub fn EntityWorld.last_hurt_by_player(w: EntityWorld, e: Entity) -> Option<PlayerInfo> {
+    let .Some(u) = e.living.last_hurt_by_player_ref else { return .None }
+    w.player_by_uuid(u)
+}
+
+/// True when the entity is a `Mob`.
+pub fn EntityWorld.is_mob_id(w: EntityWorld, id: i32) -> bool {
+    match w.get(id) {
+        .Some(o) => o.mob.active,
+        .None => false,
+    }
 }
 
 pub fn EntityWorld.is_living_id(w: EntityWorld, id: i32) -> bool {
@@ -79,21 +176,6 @@ pub fn EntityWorld.is_living_id(w: EntityWorld, id: i32) -> bool {
         .Some(o) => o.living.active,
         .None => false,
     }
-}
-
-/// `makeSound`: the server picks the pitch with the entity random (`getVoicePitch`).
-pub fn EntityWorld.make_sound(mut w: EntityWorld, mut e: Entity) {
-    if !has_sounds(e) { return }
-    let _ = e.random.next_float()
-    let _ = e.random.next_float()
-}
-
-/// Types without hurt, death or ambient sounds skip the pitch draws.
-pub fn has_sounds(e: Entity) -> bool { true }
-
-/// `Mob.playHurtSound` resets the ambient sound timer.
-pub fn EntityWorld.on_hurt_sound(mut w: EntityWorld, mut e: Entity) {
-    if e.mob.active { e.mob.ambient_sound_time = -ambient_sound_interval(e) }
 }
 
 /// `dealDefaultKnockback`.
@@ -119,6 +201,8 @@ pub fn EntityWorld.default_knockback(mut w: EntityWorld, mut e: Entity, src: Dam
 
 /// `LivingEntity.knockback`.
 pub fn knockback(mut e: Entity, power0: f64, xd0: f64, zd0: f64) {
+    if is_creaking_type(e.type_id) && !creaking_can_move(e) { return }
+    if e.mob.active && !boss_takes_knockback(e) { return }
     let power = power0 * (1.0 - e.attribute(gameplay.ATTR_KNOCKBACK_RESISTANCE))
     if power <= 0.0 { return }
     e.needs_sync = true
@@ -136,6 +220,7 @@ pub fn knockback(mut e: Entity, power0: f64, xd0: f64, zd0: f64) {
 
 /// `actuallyHurt`; armor and enchantment protection are hooks for the gameplay code.
 pub fn EntityWorld.actually_hurt(mut w: EntityWorld, mut e: Entity, src: DamageSource, dmg0: f32) {
+    if e.mob.active && is_animal_brain_family(e.type_id) { w.animal_brain_before_actually_hurt(mut e) }
     if w.invulnerable_to(e, src) { return }
     let dmg = w.damage_after_armor(e, src, dmg0)
     dmg = w.damage_after_magic(e, src, dmg)
@@ -147,7 +232,10 @@ pub fn EntityWorld.actually_hurt(mut w: EntityWorld, mut e: Entity, src: DamageS
         e.set_health(h - left)
         let a2 = e.living.absorption - left
         e.set_absorption(a2)
+        w.entity_game_event(e, vanilla.id.game_event.ENTITY_DAMAGE)
     }
+    if e.mob.active && is_animal_brain_family(e.type_id) { w.animal_brain_after_actually_hurt(mut e, src) }
+    if e.mob.active && is_copper_golem(e) { copper_golem_after_actually_hurt(mut e) }
 }
 
 /// `getDamageAfterArmorAbsorb`. TODO(gameplay): armor items, toughness and `CombatRules`.
@@ -179,20 +267,33 @@ pub fn EntityWorld.damage_after_magic(mut w: EntityWorld, e: Entity, src: Damage
         d = std.f32.max(v / 25.0f32, 0.0)
     }
     if d <= 0.0f32 { return 0.0 }
+    if e.mob.active { d = w.family_damage_after_magic(e, src, d) }
+    d
+}
+
+/// `Witch.getDamageAfterMagicAbsorb`: no damage from itself, 15% from the resisted types.
+pub fn EntityWorld.witch_damage_after_magic(mut w: EntityWorld, e: Entity, src: DamageSource, dmg: f32) -> f32 {
+    let d = dmg
+    if src.entity == .Some(e.id) { d = 0.0 }
+    if w.damage_is(src.kind, "witch_resistant_to") { d *= 0.15f32 }
     d
 }
 
 /// `LivingEntity.die`.
 pub fn EntityWorld.die(mut w: EntityWorld, mut e: Entity, src: DamageSource) {
     if e.is_removed() || e.living.dead { return }
-    e.living.dead = true
+    if e.mob.active && is_animal_brain_family(e.type_id) { w.animal_brain_died(mut e) }
+    if e.mob.active && is_dragon(e) { w.dragon_handle_killing_blow(mut e) } else { e.living.dead = true }
+    w.village_family_died(mut e, src)
+    // TODO(entities): `killedEntity` of the killer (a zombie that converts a villager) skips this.
+    w.entity_game_event(e, vanilla.id.game_event.ENTITY_DIE)
     w.drop_death_loot(mut e, src)
+    if e.mob.active && is_shulker_trader_family(e.type_id) { w.shulker_trader_died(mut e, src) }
+    w.wither_rose_on_death(e)
     w.out.push(.ToTrackers { entity: e.id, and_self: true, event: .EntityEvent { id: e.id, event: EVENT_DEATH } })
-    e.data.set(DATA_POSE, DataValue.Pose(POSE_DYING))
+    e.data.set(data_pose(), DataValue.Pose(POSE_DYING))
 }
 
-/// `dropAllDeathLoot`. TODO(gameplay): loot tables, experience, equipment.
-pub fn EntityWorld.drop_death_loot(mut w: EntityWorld, mut e: Entity, src: DamageSource) {}
 
 /// `tickDeath`.
 pub fn EntityWorld.tick_death(mut w: EntityWorld, mut e: Entity) {
@@ -205,7 +306,23 @@ pub fn EntityWorld.tick_death(mut w: EntityWorld, mut e: Entity) {
 }
 
 /// `Entity.kill` for living entities.
-pub fn EntityWorld.kill_living(mut w: EntityWorld, mut e: Entity) { let _ = w.hurt_living(mut e, DamageSource { kind: .GenericKill }, std.f32.MAX) }
+pub fn EntityWorld.kill_living(mut w: EntityWorld, mut e: Entity) {
+    if e.mob.active && is_dragon(e) {
+        w.dragon_kill(mut e)
+        return
+    }
+    let _ = w.hurt_living(mut e, DamageSource { kind: .GenericKill }, std.f32.MAX)
+}
+
+/// `Entity.kill` with the type overrides.
+pub fn EntityWorld.kill_entity(mut w: EntityWorld, mut e: Entity) {
+    if e.is_living() {
+        w.kill_living(mut e)
+        return
+    }
+    e.set_removed(.Killed)
+    w.entity_game_event(e, vanilla.id.game_event.ENTITY_DIE)
+}
 
 /// `LivingEntity.onBelowWorld`.
 pub fn EntityWorld.on_below_world(mut w: EntityWorld, mut e: Entity) {
@@ -218,24 +335,18 @@ pub fn EntityWorld.on_below_world(mut w: EntityWorld, mut e: Entity) {
 
 // ---- Fall damage ----
 
-/// The `fallOn` damage multiplier of the landing block.
-pub fn EntityWorld.fall_on_multiplier(mut w: EntityWorld, state: u32) -> f32 {
-    let b = block_of(state)
-    if b == vanilla.id.block.HAY_BLOCK || b == vanilla.id.block.HONEY_BLOCK { return 0.2 }
-    if b == vanilla.id.block.SLIME_BLOCK { return 0.0 }
-    if w.tags.has(vanilla.Registry.BLOCK, "beds", b) { return 0.5 }
-    1.0
-}
-
 /// `Entity.checkFallDamage` with the LivingEntity part.
-pub fn EntityWorld.living_fall_check(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, state: u32) {
+pub fn EntityWorld.living_fall_check(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity, state: u32, pos: (i32, i32, i32)) needs { blocks.Host } {
     if e.mob.active && family_ignores_fall(e) { return }
+    if e.mob.active && family_skips_fall_damage(e) {
+        e.fall_distance = 0.0
+        return
+    }
     if !e.on_ground { return }
     if e.fall_distance > 0.0 && e.is_living() {
-        let m = w.fall_on_multiplier(state)
         let d = e.fall_distance
-        let _ = w.cause_fall_damage(mut lvl, mut e, d, m, DamageSource { kind: .Fall })
-        if e.type_id == vanilla.id.entity_type.CREEPER { creeper_after_fall(mut e, d) }
+        w.block_fall_on(mut lvl, mut bcx, mut e, state, pos, d)
+        w.hit_ground_game_event(mut lvl, e, state)
     }
     e.fall_distance = 0.0
 }
@@ -255,9 +366,11 @@ pub fn EntityWorld.cause_fall_damage(mut w: EntityWorld, mut lvl: world.Level, m
     if w.type_is(e, "fall_damage_immune") { return false }
     let power = effective + 0.000001 - e.attribute(gameplay.ATTR_SAFE_FALL_DISTANCE)
     let dmg = lfloor(power * multiplier.to_f64() * e.attribute(gameplay.ATTR_FALL_DAMAGE_MULTIPLIER)).to_i32()
+    dmg -= animal_brain_fall_damage_reduction(e)
     if dmg <= 0 { return false }
     e.living.impulse_grace = 0
     e.living.impulse_pos = .None
+    w.play_fall_sounds(mut lvl, e, dmg)
     let _ = w.hurt_living(mut e, src, dmg.to_f32())
     true
 }
@@ -265,6 +378,8 @@ pub fn EntityWorld.cause_fall_damage(mut w: EntityWorld, mut lvl: world.Level, m
 // ---- Effects ----
 
 priv fn effect_tick_interval(effect: u32, amplifier: i32) -> Option<i32> {
+    // `InstantaneousMobEffect` applies on every tick that it has left (vanilla gives it 1).
+    if effect == vanilla.id.mob_effect.INSTANT_HEALTH || effect == vanilla.id.mob_effect.INSTANT_DAMAGE { return .Some(1) }
     let base: i32 = if effect == vanilla.id.mob_effect.REGENERATION { 50 } else if effect == vanilla.id.mob_effect.POISON { 25 } else if effect == vanilla.id.mob_effect.WITHER { 40 } else { return .None }
     .Some(if amplifier >= 31 { 0 } else { base >> amplifier })
 }
@@ -277,6 +392,15 @@ pub fn EntityWorld.apply_effect_tick(mut w: EntityWorld, mut e: Entity, x: Effec
         if e.health() > 1.0f32 { let _ = w.hurt_living(mut e, DamageSource { kind: .Magic }, 1.0) }
     } else if x.effect == vanilla.id.mob_effect.WITHER {
         let _ = w.hurt_living(mut e, DamageSource { kind: .Wither }, 1.0)
+    } else if x.effect == vanilla.id.mob_effect.INSTANT_HEALTH || x.effect == vanilla.id.mob_effect.INSTANT_DAMAGE {
+        // `HealOrHarmMobEffect.applyEffectTick`: undead mobs swap healing and harming.
+        let harm = x.effect == vanilla.id.mob_effect.INSTANT_DAMAGE
+        let amp = std.num.min(std.num.max(x.amplifier, 0i32), 30i32)
+        if harm == w.type_is(e, "inverted_healing_and_harm") {
+            e.heal(std.num.max(4i32 << amp, 0i32).to_f32())
+        } else {
+            let _ = w.hurt_living(mut e, DamageSource { kind: .Magic }, (6i32 << amp).to_f32())
+        }
     }
     true
 }
@@ -316,6 +440,7 @@ pub fn EntityWorld.tick_effects(mut w: EntityWorld, mut e: Entity) {
 /// `forceAddEffect`/`addEffect` for a new effect or a stronger one.
 pub fn EntityWorld.add_effect(mut w: EntityWorld, mut e: Entity, x: EffectInstance) -> bool {
     if !e.is_living() { return false }
+    if e.mob.active && !boss_accepts_effects(e) { return false }
     for i in 0..e.living.effects.len() {
         if e.living.effects[i].effect == x.effect {
             let old = e.living.effects[i]

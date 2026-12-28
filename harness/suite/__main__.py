@@ -11,6 +11,7 @@ import subprocess
 
 from .lab import execute, lab, run_folder
 from .matrix import generated
+from .records import read_json
 from .results import EVIDENCE_VERSION, count_observations, failed_evidence, verify
 from .scenario import TIERS, authored, compile_case
 
@@ -123,7 +124,7 @@ def mark_failed(folder, result):
         original = folder / "harness-report.json"
         path.replace(original)
         try:
-            report = json.loads(original.read_text())
+            report = read_json(original.read_text())
         except ValueError:
             pass
     if not isinstance(report, dict):

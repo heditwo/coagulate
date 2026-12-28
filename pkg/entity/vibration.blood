@@ -1,0 +1,368 @@
+// Game events and the vibration system on the entity side (vanilla GameEvent.Context,
+// VibrationSystem with its Data, Listener and Ticker, VibrationInfo, VibrationSelector). Block
+// listeners (sculk sensors and shriekers) belong to the block code; it posts game events here
+// for the entity listeners and can use the same vibration data codec.
+namespace entity
+
+/// The notification radius of most vanilla game events.
+pub const GAME_EVENT_RADIUS: i32 = 16
+
+/// `GameEvent.notificationRadius`: 10 for the jukebox events, else 16.
+pub fn game_event_radius(event: u32) -> i32 { if event == game_event("jukebox_play") || event == game_event("jukebox_stop_play") { 10 } else { GAME_EVENT_RADIUS } }
+
+priv fn game_event_registry() -> vanilla.Registry { vanilla.Registry.GAME_EVENT }
+
+/// The registry id of a game event, by its path (such as `step`).
+pub fn game_event(name: str) -> u32 { game_event_registry().entry_id("minecraft:$name") ?? 0 }
+
+pub fn game_event_name(id: u32) -> str { game_event_registry().entry_name(id) ?? "minecraft:step" }
+
+/// A posted game event (`Level.gameEvent` with its `GameEvent.Context`).
+@derive(Copy, Eq, Show)
+pub struct GameEventPost {
+    /// The game event registry id.
+    pub event: u32
+    pub pos: core.Vec3
+    /// The source entity or player, by entity id.
+    pub source: Option<i32> = .None
+    /// The block state the event changed, for `dampens_vibrations`.
+    pub affected_state: Option<u32> = .None
+    /// The source as it was at the post (`emit_game_event` records it); without it, listeners
+    /// look the source id up when they handle the event.
+    pub emitter: Option<GameEventEmitter> = .None
+}
+
+/// `VibrationSystem.getGameEventFrequency`: 0 for an event that has no frequency.
+pub fn game_event_frequency(event: u32) -> i32 { vanilla.game_event.vibration_frequency(event).to_i32() }
+
+/// `VibrationInfo`.
+@derive(Copy, Eq, Show)
+pub struct VibrationInfo {
+    pub event: u32
+    pub distance: f32
+    pub pos: core.Vec3
+    pub source: Option<core.Uuid> = .None
+    pub projectile_owner: Option<core.Uuid> = .None
+    /// The source entity id while the vibration was not saved and loaded.
+    pub entity: Option<i32> = .None
+}
+
+/// `VibrationSelector`: the candidate of one tick and that tick.
+@derive(Copy, Eq, Show)
+pub struct VibrationSelector {
+    pub current: Option<VibrationInfo> = .None
+    pub tick: i64 = -1
+}
+
+/// `VibrationSelector.addCandidate`.
+pub fn VibrationSelector.add_candidate(mut s: VibrationSelector, v: VibrationInfo, time: i64) {
+    let replace = match s.current {
+        .None => true,
+        .Some(prev) => {
+            if time != s.tick {
+                false
+            } else if v.distance < prev.distance {
+                true
+            } else if v.distance > prev.distance {
+                false
+            } else {
+                game_event_frequency(v.event) > game_event_frequency(prev.event)
+            }
+        },
+    }
+    if replace {
+        s.current = .Some(v)
+        s.tick = time
+    }
+}
+
+/// `VibrationSelector.chosenCandidate`.
+pub fn VibrationSelector.chosen(s: VibrationSelector, time: i64) -> Option<VibrationInfo> {
+    let .Some(v) = s.current else { return .None }
+    if s.tick < time { .Some(v) } else { .None }
+}
+
+/// `VibrationSystem.Data`.
+@derive(Copy, Eq, Show)
+pub struct VibrationData {
+    pub current: Option<VibrationInfo> = .None
+    pub travel_time: i32 = 0
+    pub selector: VibrationSelector = VibrationSelector {}
+    pub reload_particle: bool = false
+}
+
+// ---- Codecs ----
+
+priv fn vibration_info_tag(v: VibrationInfo) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put_string("game_event", game_event_name(v.event))
+    c.put_float("distance", v.distance)
+    c.put("pos", nbt.Tag.list([nbt.Tag.Double { value: v.pos.x }, nbt.Tag.Double { value: v.pos.y }, nbt.Tag.Double { value: v.pos.z }]))
+    if v.source is .Some(u) { c.put("source", uuid_tag(u)) }
+    if v.projectile_owner is .Some(u) { c.put("projectile_owner", uuid_tag(u)) }
+    nbt.Tag.compound(c)
+}
+
+priv fn vibration_info_of(t: nbt.Tag) -> Option<VibrationInfo> {
+    let .Some(c) = t.as_compound() else { return .None }
+    let .Some(id) = game_event_registry().entry_id(c.get_str("game_event") ?? "") else { return .None }
+    let .Some(d) = c.get("distance") else { return .None }
+    let .Some(distance) = d.as_f64() else { return .None }
+    if distance < 0.0 { return .None }
+    let .Some(p) = c.get_list("pos") else { return .None }
+    if p.len() != 3 { return .None }
+    let xs: Vec<f64> = []
+    for x in p {
+        let .Some(v) = x.as_f64() else { return .None }
+        xs.push(v)
+    }
+    let v = VibrationInfo { event: id, distance: distance.to_f32(), pos: v3(xs[0], xs[1], xs[2]) }
+    if c.get("source") is .Some(s) { v.source = uuid_of_tag(s.to_owned()) }
+    if c.get("projectile_owner") is .Some(s) { v.projectile_owner = uuid_of_tag(s.to_owned()) }
+    .Some(v)
+}
+
+/// `VibrationSystem.Data.CODEC` (the `listener` tag).
+pub fn vibration_data_tag(d: VibrationData) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    if d.current is .Some(v) { c.put("event", vibration_info_tag(v)) }
+    let s = nbt.Compound.new()
+    if d.selector.current is .Some(v) { s.put("event", vibration_info_tag(v)) }
+    s.put_long("tick", if d.selector.current.is_some() { d.selector.tick } else { -1 })
+    c.put("selector", nbt.Tag.compound(s))
+    c.put_int("event_delay", d.travel_time)
+    c
+}
+
+/// Reads the `listener` tag; `.None` when vanilla's codec fails (the selector is required).
+pub fn vibration_data_of(c: nbt.Compound) -> Option<VibrationData> {
+    let .Some(s) = c.get_compound("selector") else { return .None }
+    let .Some(tick) = s.get_i64("tick") else { return .None }
+    let selector = VibrationSelector {}
+    if s.get("event") is .Some(t) {
+        if vibration_info_of(t.to_owned()) is .Some(v) {
+            selector.current = .Some(v)
+            selector.tick = tick
+        }
+    }
+    let d = VibrationData { selector, reload_particle: true }
+    if c.get("event") is .Some(t) { d.current = vibration_info_of(t.to_owned()) }
+    let delay = c.get_i64("event_delay") ?? 0
+    if delay < 0 { return .None }
+    d.travel_time = delay.to_i32()
+    .Some(d)
+}
+
+// ---- Listening ----
+
+/// `VibrationSystem.Ticker.tick` for a listener at `dest`: the chosen candidate starts to travel
+/// (with its particle), and a vibration that arrived is answered.
+pub fn EntityWorld.vibration_ticker(mut w: EntityWorld, e: Entity, mut d: VibrationData, dest: core.Vec3) -> Option<VibrationInfo> {
+    let y_offset = (dest.y - e.pos.y).to_f32()
+    if d.current.is_none() {
+        if d.selector.chosen(w.game_time) is .Some(v) {
+            d.current = .Some(v)
+            d.travel_time = floor(v.distance.to_f64())
+            w.out.push(.VibrationParticle { origin: v.pos, entity: e.id, y_offset, ticks: d.travel_time })
+            d.selector = VibrationSelector {}
+        }
+    }
+    let .Some(v) = d.current else { return .None }
+    if d.reload_particle {
+        let initial = floor(v.distance.to_f64())
+        let alpha = 1.0 - d.travel_time.to_f64() / initial.to_f64()
+        let at = v3(lerp(alpha, v.pos.x, dest.x), lerp(alpha, v.pos.y, dest.y), lerp(alpha, v.pos.z, dest.z))
+        let near = w.players.any { p => p.distance_to_sqr(at) < 1024.0 }
+        if near {
+            w.out.push(.VibrationParticle { origin: at, entity: e.id, y_offset, ticks: d.travel_time })
+            d.reload_particle = false
+        }
+    }
+    d.travel_time = std.num.max(0i32, d.travel_time - 1)
+    if d.travel_time > 0 { return .None }
+    d.current = .None
+    .Some(v)
+}
+
+/// `Level.isBlockInLine` with a state test: true when a block on the line from `from` to `to`
+/// occludes vibrations.
+priv fn EntityWorld.vibration_block_in_line(mut w: EntityWorld, mut lvl: world.Level, from: core.Vec3, to: core.Vec3) -> bool {
+    if from.same(to) { return false }
+    let to_x = lerp(-0.0000001, to.x, from.x)
+    let to_y = lerp(-0.0000001, to.y, from.y)
+    let to_z = lerp(-0.0000001, to.z, from.z)
+    let from_x = lerp(-0.0000001, from.x, to.x)
+    let from_y = lerp(-0.0000001, from.y, to.y)
+    let from_z = lerp(-0.0000001, from.z, to.z)
+    let cx = floor(from_x)
+    let cy = floor(from_y)
+    let cz = floor(from_z)
+    if w.occludes_vibration(mut lvl, cx, cy, cz) { return true }
+    let dx = to_x - from_x
+    let dy = to_y - from_y
+    let dz = to_z - from_z
+    let sx: i32 = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 }
+    let sy: i32 = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 }
+    let sz: i32 = if dz > 0.0 { 1 } else if dz < 0.0 { -1 } else { 0 }
+    let tdx = if sx == 0 { std.f64.MAX } else { sx.to_f64() / dx }
+    let tdy = if sy == 0 { std.f64.MAX } else { sy.to_f64() / dy }
+    let tdz = if sz == 0 { std.f64.MAX } else { sz.to_f64() / dz }
+    let fx = from_x - lfloor(from_x).to_f64()
+    let fy = from_y - lfloor(from_y).to_f64()
+    let fz = from_z - lfloor(from_z).to_f64()
+    let tx = tdx * (if sx > 0 { 1.0 - fx } else { fx })
+    let ty = tdy * (if sy > 0 { 1.0 - fy } else { fy })
+    let tz = tdz * (if sz > 0 { 1.0 - fz } else { fz })
+    while tx <= 1.0 || ty <= 1.0 || tz <= 1.0 {
+        if tx < ty {
+            if tx < tz {
+                cx += sx
+                tx += tdx
+            } else {
+                cz += sz
+                tz += tdz
+            }
+        } else if ty < tz {
+            cy += sy
+            ty += tdy
+        } else {
+            cz += sz
+            tz += tdz
+        }
+        if w.occludes_vibration(mut lvl, cx, cy, cz) { return true }
+    }
+    false
+}
+
+priv fn EntityWorld.occludes_vibration(mut w: EntityWorld, mut lvl: world.Level, x: i32, y: i32, z: i32) -> bool {
+    w.tags.has(vanilla.Registry.BLOCK, "occludes_vibration_signals", block_of(block(mut lvl, x, y, z)))
+}
+
+/// `VibrationSystem.Listener.isOccluded`: occluded when every nudged line from the source hits
+/// an occluding block.
+pub fn EntityWorld.vibration_occluded(mut w: EntityWorld, mut lvl: world.Level, origin: core.Vec3, dest: core.Vec3) -> bool {
+    let from = v3(floor(origin.x).to_f64() + 0.5, floor(origin.y).to_f64() + 0.5, floor(origin.z).to_f64() + 0.5)
+    let to = v3(floor(dest.x).to_f64() + 0.5, floor(dest.y).to_f64() + 0.5, floor(dest.z).to_f64() + 0.5)
+    let nudge = 0.00001f32.to_f64()
+    let offsets: [(f64, f64, f64); 6] = [(0.0, -nudge, 0.0), (0.0, nudge, 0.0), (0.0, 0.0, -nudge), (0.0, 0.0, nudge), (-nudge, 0.0, 0.0), (nudge, 0.0, 0.0)]
+    for o in offsets {
+        if !w.vibration_block_in_line(mut lvl, from.add3(o.0, o.1, o.2), to) { return false }
+    }
+    true
+}
+
+/// `BlockPos.containing(a).distSqr(BlockPos.containing(b))`.
+priv fn block_dist_sqr(a: core.Vec3, b: core.Vec3) -> f64 {
+    let dx = (floor(a.x) - floor(b.x)).to_f64()
+    let dy = (floor(a.y) - floor(b.y)).to_f64()
+    let dz = (floor(a.z) - floor(b.z)).to_f64()
+    dx * dx + dy * dy + dz * dz
+}
+
+/// `VibrationSystem.User.isValidVibration` with the listenable event tag of the user.
+pub fn EntityWorld.valid_vibration(mut w: EntityWorld, post: GameEventPost, listenable: str) -> bool {
+    if !w.tags.has(game_event_registry(), listenable, post.event) { return false }
+    if w.resolve_emitter(post) is .Some(g) {
+        if g.spectator { return false }
+        if g.sneaking && w.tags.has(game_event_registry(), "ignore_vibrations_sneaking", post.event) { return false }
+        if g.dampens { return false }
+    }
+    match post.affected_state {
+        .Some(s) => !w.tags.has(vanilla.Registry.BLOCK, "dampens_vibrations", block_of(s)),
+        .None => true,
+    }
+}
+
+/// `new VibrationInfo(event, distance, pos, entity)`: the source's UUID and its projectile owner.
+pub fn EntityWorld.vibration_info(mut w: EntityWorld, post: GameEventPost, distance: f32) -> VibrationInfo {
+    let v = VibrationInfo { event: post.event, distance, pos: post.pos, entity: post.source }
+    let .Some(g) = w.resolve_emitter(post) else { return v }
+    v.source = .Some(g.uuid)
+    v.projectile_owner = g.owner
+    v
+}
+
+/// `Projectile.getOwner` as an entity id (players included), when the owner is in the level.
+pub fn EntityWorld.owner_entity_id(w: EntityWorld, b: ProjectileBase) -> Option<i32> {
+    let .Some(u) = b.owner else { return .None }
+    if w.player_by_uuid(u) is .Some(p) { return .Some(p.id) }
+    w.find_uuid(u)
+}
+
+/// `VibrationInfo.getEntity`.
+pub fn EntityWorld.vibration_entity(w: EntityWorld, v: VibrationInfo) -> Option<i32> {
+    if v.entity is .Some(id) {
+        if w.player_by_id(id).is_some() || w.contains(id) { return .Some(id) }
+        return .None
+    }
+    let .Some(u) = v.source else { return .None }
+    if w.player_by_uuid(u) is .Some(p) { return .Some(p.id) }
+    w.find_uuid(u)
+}
+
+/// `VibrationInfo.getProjectileOwner`.
+pub fn EntityWorld.vibration_projectile_owner(w: EntityWorld, v: VibrationInfo) -> Option<i32> {
+    if w.vibration_entity(v) is .Some(id) {
+        if w.get(id) is .Some(o) {
+            if projectile_base(o) is .Some(b) {
+                if w.owner_entity_id(b) is .Some(owner) { return .Some(owner) }
+            }
+        }
+    }
+    let .Some(u) = v.projectile_owner else { return .None }
+    if w.player_by_uuid(u) is .Some(p) { return .Some(p.id) }
+    w.find_uuid(u)
+}
+
+/// An entity listener that a game event reaches (`GameEvent.ListenerInfo` before handling).
+@derive(Copy, Eq, Show)
+pub struct GameEventListener {
+    pub entity: i32
+    /// The listener position (`PositionSource.getPosition`).
+    pub pos: core.Vec3
+    /// The allay's jukebox listener (not its vibration listener).
+    pub jukebox: bool = false
+}
+
+/// The entity listeners in range of a game event, in vanilla's visit order: by section (x, then
+/// z, then y) around the event, then by the order the listeners joined their section.
+/// TODO(server): block listeners of the same sections come in their registration order too; the
+/// dispatcher that owns both lists must interleave them.
+pub fn EntityWorld.game_event_listeners(w: EntityWorld, post: GameEventPost) -> Vec<GameEventListener> {
+    let c = (floor(post.pos.x), floor(post.pos.y), floor(post.pos.z))
+    let r = game_event_radius(post.event)
+    let out: Vec<GameEventListener> = []
+    for sx in (c.0 - r) >> 4..((c.0 + r) >> 4) + 1 {
+        for sz in (c.2 - r) >> 4..((c.2 + r) >> 4) + 1 {
+            for sy in (c.1 - r) >> 4..((c.1 + r) >> 4) + 1 {
+                for id in w.tick_order {
+                    let .Some(o) = w.get(id) else { continue }
+                    if is_allay(o) && !o.is_removed() && warden_listener_section(o) == (sx, sy, sz) { allay_game_event_listeners(o, post, mut out) }
+                    if !is_warden(o) || o.is_removed() { continue }
+                    let home = warden_listener_section(o)
+                    if home != (sx, sy, sz) { continue }
+                    let p = v3(o.pos.x, o.pos.y + o.eye_height.to_f64(), o.pos.z)
+                    if block_dist_sqr(p, post.pos) > (WARDEN_LISTENER_RADIUS * WARDEN_LISTENER_RADIUS).to_f64() { continue }
+                    out.push(GameEventListener { entity: id, pos: p })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `ServerLevel.gameEvent` for the entity listeners: every listener in range handles the event.
+pub fn EntityWorld.post_game_event(mut w: EntityWorld, mut lvl: world.Level, post: GameEventPost) {
+    for l in w.game_event_listeners(post) {
+        let _ = w.deliver_game_event(mut lvl, l, post)
+    }
+}
+
+/// `GameEventListener.handleGameEvent` of one entity listener: true when it took the event.
+pub fn EntityWorld.deliver_game_event(mut w: EntityWorld, mut lvl: world.Level, l: GameEventListener, post: GameEventPost) -> bool {
+    let .Some(taken) = w.take(l.entity) else { return false }
+    let e = taken
+    let took = if is_warden(e) { w.warden_handle_game_event(mut lvl, mut e, post) } else if is_allay(e) { w.allay_handle_game_event(mut lvl, mut e, post, l.jukebox) } else { false }
+    w.put(e)
+    took
+}

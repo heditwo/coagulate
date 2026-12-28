@@ -1,4 +1,4 @@
-"""Check a saved --self run and list identical tick observations."""
+"""Replay vanilla comparisons or a run with a specified Coagulate image."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -7,16 +7,17 @@ import json
 from pathlib import Path
 import re
 
-from .lab import agent_sites, check_coverage
+from .records import read_json
+from .lab import PROJECT, agent_sites, check_coverage
 from .results import (EVIDENCE_VERSION, candidate_lane, comparison, count_observations,
                       observation_output, same_input, verify)
 from .scenario import CONTROL_FIELDS
 
 
-def observations(folder, scenario, lane):
-    records = json.loads((folder / lane / "result.json").read_text())
-    if records["server"] != "java-ref":
-        raise ValueError(f"{lane} did not run vanilla")
+def observations(folder, scenario, lane, self_test=True):
+    records = read_json((folder / lane / "result.json").read_text())
+    if records["server"] != ("java-ref" if self_test else lane):
+        raise ValueError(f"Wrong server for {lane}")
     steps = [s for s in records["steps"] if s["phase"] != "prelude"]
     values = []
     for step, record in zip(scenario["steps"], steps, strict=True):
@@ -31,14 +32,14 @@ def observations(folder, scenario, lane):
 
 
 def run_rows(folder, version):
-    totals = json.loads((folder / "parity.json").read_text())
+    totals = read_json((folder / "parity.json").read_text())
     if totals.get("_run"):
         raise ValueError("Missing pass or failed lab run")
     rows = {}
     observations_by_area = {}
     cases_by_area = defaultdict(Counter)
     with (folder / "results.jsonl").open() as stream:
-        for row in map(json.loads, stream):
+        for row in map(read_json, stream):
             key = row["area"] + "--" + row["case"]
             if key in rows:
                 raise ValueError(f"Duplicate case result: {key}")
@@ -58,12 +59,12 @@ def run_rows(folder, version):
             raise ValueError("Case counts by area differ from the case results")
         if rows.keys() != {p.stem for p in (folder / "cases").glob("*.json")}:
             raise ValueError("Reported cases differ from the requested cases")
-        recorded = json.loads((folder / "observations.json").read_text())
+        recorded = read_json((folder / "observations.json").read_text())
         if (observations_by_area != recorded or any(type(n) is not int for group in recorded.values()
                                                     for by_status in group.values() for n in by_status.values())):
             raise ValueError("Observation counts by area differ from the case results")
         if version >= 7:
-            completed = json.loads((folder / "completed.json").read_text())
+            completed = read_json((folder / "completed.json").read_text())
             if version >= 9:
                 digest = hashlib.sha256((folder / "selection.json").read_bytes()).hexdigest()
                 if not isinstance(completed, dict) or completed.get("selection_sha256") != digest:
@@ -78,10 +79,28 @@ def run_rows(folder, version):
     return rows
 
 
-def check_run(folder):
-    options = json.loads((folder / "selection.json").read_text())
+def check_candidate(folder, options, image_id):
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+        raise ValueError("Supply a complete Coagulate image ID")
+    if options.get("verify_agent") is not False or options.get("self") is not False:
+        raise ValueError("Expected a Coagulate comparison")
+    if (folder / "candidate.txt").read_text().splitlines() != [image_id]:
+        raise ValueError("Wrong Coagulate image ID")
+    service = read_json((folder / "lab.json").read_text())["services"]["coagulate"]
+    if (service.get("image") != (options["image"] or f"{PROJECT}/coagulate:local")
+            or service.get("environment", {}).get("COAGULATE_TEST_SEED") != "1"):
+        raise ValueError("Wrong Coagulate image or seed configuration")
+
+
+def check_run(folder, *, candidate_image=None):
+    options = read_json((folder / "selection.json").read_text())
     version = options.get("evidence_version")
-    if type(version) is not int or not 2 <= version <= EVIDENCE_VERSION or options.get("self") is not True:
+    self_test = candidate_image is None
+    if not self_test:
+        if type(version) is not int or not 10 <= version <= EVIDENCE_VERSION:
+            raise ValueError("Coagulate replay requires evidence version 10 or later")
+        check_candidate(folder, options, candidate_image)
+    elif type(version) is not int or not 2 <= version <= EVIDENCE_VERSION or options.get("self") is not True:
         raise ValueError("Run replay requires vanilla self evidence from version 2 or later")
     rows = run_rows(folder, version)
     if options.get("coverage"):
@@ -90,22 +109,22 @@ def check_run(folder):
     for key, row in rows.items():
         if row["status"] != "pass":
             raise ValueError(f"{key}: recorded {row['status']}")
-        proof = _check(folder / key, rows)
+        proof = _check(folder / key, rows, self_test)
         if proof["scenario"] != key:
             raise ValueError(f"Wrong scenario in {key}")
         area = areas.setdefault(row["area"], {"cases": 0, "ticks": 0, "observations": 0})
         area["cases"] += 1
         area["ticks"] += len(proof["ticks"])
         area["observations"] += sum(tick["observations"] for tick in proof["ticks"])
-    return areas
+    return areas if self_test else {"candidate_image": candidate_image, "areas": areas}
 
 
 def check(folder):
     return _check(folder, None)
 
 
-def _check(folder, rows):
-    report = json.loads((folder / "report.json").read_text())
+def _check(folder, rows, self_test=True):
+    report = read_json((folder / "report.json").read_text())
     if report.get("ok") is not True:
         raise ValueError(f"Failed comparison: {folder}")
     entry, = report["scenarios"]
@@ -113,12 +132,12 @@ def _check(folder, rows):
             or not re.fullmatch(r"[a-z0-9_-]+", entry["scenario"])):
         raise ValueError(f"Wrong scenario in {folder.name}")
     case = folder / entry["scenario"]
-    scenario = json.loads((case / "scenario.json").read_text())
+    scenario = read_json((case / "scenario.json").read_text())
     diffs, passed = comparison(report, scenario["name"])
     selection = folder.parent / "selection.json"
     driver = folder / "driver.json"
     current = "evidence_version" in report or driver.exists()
-    options = json.loads(selection.read_text()) if selection.exists() or current else {}
+    options = read_json(selection.read_text()) if selection.exists() or current else {}
     version = options.get("evidence_version", 1)
     if type(version) is not int or not 1 <= version <= EVIDENCE_VERSION:
         raise ValueError("Unsupported evidence version")
@@ -126,7 +145,7 @@ def _check(folder, rows):
     if type(reported_version) is not int or reported_version != version:
         raise ValueError("The report and selection use different evidence versions")
     if current or "evidence_version" in options:
-        driver_record = json.loads(driver.read_text())
+        driver_record = read_json(driver.read_text())
         exit_code = driver_record["exit_code"]
         if type(exit_code) is not int or exit_code != 0:
             raise ValueError("The scenario driver failed")
@@ -135,18 +154,18 @@ def _check(folder, rows):
             if driver_record.get("barrier") != expected:
                 raise ValueError("Missing or incorrect barrier driver")
     if current or selection.exists():
-        if options.get("self") is not True:
-            raise ValueError("Not a vanilla comparison")
+        if options.get("self") is not self_test:
+            raise ValueError("Wrong comparison mode")
         written = folder.parent / "cases" / (scenario["name"] + ".json")
-        if not same_input(json.loads(written.read_text()), scenario):
+        if not same_input(read_json(written.read_text()), scenario):
             raise ValueError("The saved scenario differs from the requested case")
         if options.get("restart", False) is not scenario.get("restart", False):
             raise ValueError("The restart option differs from the requested case")
         if version >= 3 and options["real_client"] is not (scenario.get("client") == "vanilla"):
             raise ValueError("The client option differs from the requested case")
-        sites = agent_sites(folder, True, options.get("verify_agent", False), options.get("restart", False),
+        sites = agent_sites(folder, self_test, options.get("verify_agent", False), options.get("restart", False),
                             joined=any("join" in step for step in scenario["steps"]))
-        if json.loads((folder / "agent-sites.json").read_text()) != sites:
+        if read_json((folder / "agent-sites.json").read_text()) != sites:
             raise ValueError("Seed agent evidence does not match")
         if version >= 5:
             recorded = "recording_sha256" in driver_record
@@ -162,7 +181,7 @@ def _check(folder, rows):
             raise ValueError("Missing pass or failed lab run")
     elif rows is not None:
         raise ValueError("Missing case driver evidence")
-    result = verify(case, scenario, diffs, int(not passed), True, evidence_version=version,
+    result = verify(case, scenario, diffs, int(not passed), self_test, evidence_version=version,
                     verify_agent=options.get("verify_agent", False))
     if result["status"] != "pass":
         raise ValueError(f"{case} failed at tick {result['tick']}: {result}")
@@ -171,9 +190,9 @@ def _check(folder, rows):
         raise ValueError("The saved counts or status differ from the replay")
     if current and version >= 4:
         for key in ("sound_pitches", "sound_seeds", "tree_blocks"):
-            if not same_input(saved.get(key), json.loads(json.dumps(result.get(key)))):
+            if not same_input(saved.get(key), read_json(json.dumps(result.get(key)))):
                 raise ValueError(f"The saved {key} differ from the replay")
-    left, right = (observations(case, scenario, lane) for lane in ("java-ref", candidate_lane(case)))
+    left, right = (observations(case, scenario, lane, self_test) for lane in ("java-ref", candidate_lane(case)))
     digests = []
     for tick, (a, b) in enumerate(zip(left, right, strict=True)):
         if not a or a != b:
@@ -187,5 +206,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--run", action="store_true", help="Replay every case and print verified totals by area")
+    parser.add_argument("--candidate-image", help="Require this Coagulate image ID for a complete paired run")
     args = parser.parse_args()
-    print(json.dumps(check_run(args.folder) if args.run else check(args.folder), indent=2))
+    if args.candidate_image is not None and not args.run:
+        parser.error("--candidate-image requires --run")
+    result = check_run(args.folder, candidate_image=args.candidate_image) if args.run else check(args.folder)
+    print(json.dumps(result, indent=2))

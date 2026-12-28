@@ -20,6 +20,173 @@ fn edit_book_in(slot: i32, page: str, title: Option<str>) -> coagulate.inbound.P
 
 fn closed_for(out: Vec<Outgoing>, conn: u64) -> bool { out.any { o => o.conn == conn && o.close } }
 
+/// A raw serverbound payload through the client decoding path and World.play.
+fn play_raw(mut w: World, name: str, body: protocol.Writer, now: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    let p = protocol.Writer.new()
+    p.var_int((vanilla.packet.id(.Play, .Serverbound, name) ?? 0).to_i32())
+    p.bytes(body.view_of())
+    let .Ok(packet) = try coagulate.inbound.decode_play(p.view_of()) else { assert false; return }
+    w.play(1, packet, now, mut out)
+}
+
+fn book_body(slot: i32, pages: [str], title: Option<str>) -> protocol.Writer fails { protocol.EncodeError } {
+    let w = protocol.Writer.new()
+    w.var_int(slot)
+    w.var_int(pages.len().to_i32())
+    for page in pages { w.string(page, 8192)? }
+    match title {
+        .None => w.bool(false),
+        .Some(t) => {
+            w.bool(true)
+            w.string(t, 8192)?
+        },
+    }
+    w
+}
+
+fn book_world(mut out: Vec<Outgoing>) -> World needs { blocks.Host } {
+    let w = saved_world()
+    w.join(1, joined("Alex", 4), 0, mut out)
+    w.tick(50, mut out)
+    let id = w.players[0].entity_id.to_u64()
+    let book = w.gameplay.items.item_id("minecraft:writable_book") ?? 0
+    let .Some(found) = w.gameplay.take_player(id) else { return w }
+    let p = found
+    p.inventory.set(0, component.Stack.of(book, 1))
+    p.inventory.set(9, component.Stack.of(book, 1))
+    w.gameplay.put_player(p)
+    out.clear()
+    w
+}
+
+fn slot_of(w: World, slot: u64) -> component.Stack {
+    match w.gameplay.players.get_view(w.players[0].entity_id.to_u64()) {
+        .Some(p) => p.inventory.get(slot),
+        .None => component.Stack.empty(),
+    }
+}
+
+/// The pages of the writable book content, as raw text.
+fn book_pages(w: World, st: component.Stack) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = w.gameplay.items.get(st, vanilla.id.data_component_type.WRITABLE_BOOK_CONTENT) else { return out }
+    let .Some(c) = v.as_compound() else { return out }
+    let .Some(pages) = c.get_list("pages") else { return out }
+    for p in pages {
+        let .Some(pc) = p.as_compound() else { continue }
+        if pc.get_str("raw") is .Some(s) { out.push(s.to_owned()) }
+    }
+    out
+}
+
+/// The saved stack of Alex in an inventory slot after the leave, in codec form without "Slot".
+fn saved_slot_stack(w: World, s: component.Schemas, slot: i64) -> Option<component.Stack> {
+    for (path, bytes) in w.core.files {
+        if !path.contains("players/data/") { continue }
+        let .Some(saved) = read_player(bytes, "", "") else { continue }
+        let .Some(items) = saved.data.get_list("Inventory") else { continue }
+        for it in items {
+            let .Some(c) = it.as_compound() else { continue }
+            if (c.get_i64("Slot") ?? -1) != slot { continue }
+            return (try component.Stack.from_codec(s, it.clone())).ok()
+        }
+    }
+    .None
+}
+
+/// Both books are saved exactly as they were before the refused packet: item, count, components.
+fn books_saved_unchanged(w: World, s: component.Schemas, first: component.Stack, ninth: component.Stack) -> bool {
+    let a = saved_slot_stack(w, s, 0) ?? component.Stack.empty()
+    let b = saved_slot_stack(w, s, 9) ?? component.Stack.empty()
+    component.stacks_match(a, first) && a.count == first.count && component.stacks_match(b, ninth) && b.count == ninth.count
+}
+
+fn slot0(w: World) -> component.Stack {
+    match w.gameplay.players.get_view(w.players[0].entity_id.to_u64()) {
+        .Some(p) => p.inventory.get(0),
+        .None => component.Stack.empty(),
+    }
+}
+
+/// The disconnect reason a connection got, as JSON-like text of its translate arguments.
+fn disconnect_reason(out: Vec<Outgoing>, conn: u64) -> str {
+    for o in out {
+        if o.conn != conn { continue }
+        let at: u64 = 0
+        while at < o.bytes.len() {
+            let split = (try protocol.split_frame(o.bytes[at..])).ok() ?? .NeedMore
+            let .Frame { start, end } = split else { break }
+            let r = protocol.Reader.new(o.bytes[at + start..at + end])
+            at += end
+            let .Some(id) = (try r.var_int()).ok() else { continue }
+            if id != (vanilla.packet.id(.Play, .Clientbound, "disconnect") ?? 0).to_i32() { continue }
+            let .Some(tag) = (try r.nbt(nbt.Options.network())).ok() else { continue }
+            let .Some(c) = tag.as_compound() else { continue }
+            let .Some(with) = c.get_list("with") else { continue }
+            if with.len() == 1 {
+                if with[0].as_str() is .Some(s) { return s.to_owned() }
+            }
+        }
+    }
+    ""
+}
+
+test "raw edit book packets: an edit, a signature, a slot out of reach and a malformed book" {
+    provide { blocks.Host.Quiet } {
+        let out: Vec<Outgoing> = []
+        let w = book_world(mut out)
+        let writable = w.gameplay.items.item_id("minecraft:writable_book") ?? 0
+        let written = w.gameplay.items.item_id("minecraft:written_book") ?? 0
+        play_raw(mut w, "minecraft:edit_book", book_body(0, ["one", "two"], .None)?, 100, mut out)
+        let edited = slot0(w)
+        assert edited.item == writable
+        assert book_pages(w, edited) == ["one", "two"].to_vec()
+        // Slot 9 is not a hotbar slot and not the off hand: the book there does not change.
+        let ninth = slot_of(w, 9)
+        play_raw(mut w, "minecraft:edit_book", book_body(9, ["x"], .Some("T"))?, 150, mut out)
+        assert component.stacks_match(slot_of(w, 9), ninth) && slot_of(w, 9).item == writable
+        assert book_pages(w, slot_of(w, 9)).is_empty()
+        assert component.stacks_match(slot0(w), edited)
+        assert !closed_for(out, 1)
+        play_raw(mut w, "minecraft:edit_book", book_body(0, ["signed"], .Some("Title"))?, 200, mut out)
+        assert slot0(w).item == written
+        assert !closed_for(out, 1)
+    }
+}
+
+test "a book with 101 pages ends the connection with vanilla's reason and changes nothing" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.MemFs } {
+            let out: Vec<Outgoing> = []
+            let w = book_world(mut out)
+            let pages: Vec<str> = []
+            for _ in 0..101 { pages.push("p") }
+            let (first, ninth) = (slot_of(w, 0), slot_of(w, 9))
+            w.core.files.clear()
+            play_raw(mut w, "minecraft:edit_book", book_body(0, pages, .Some("T"))?, 100, mut out)
+            assert closed_for(out, 1)
+            assert disconnect_reason(out, 1) == "Internal Exception: io.netty.handler.codec.DecoderException: Failed to decode packet 'serverbound/minecraft:edit_book'"
+            assert w.players.is_empty()
+            assert books_saved_unchanged(w, w.gameplay.items, first, ninth)
+        }
+    }
+}
+
+test "a title over 32 units ends the connection and the book stays unsigned" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.MemFs } {
+            let out: Vec<Outgoing> = []
+            let w = book_world(mut out)
+            let (first, ninth) = (slot_of(w, 0), slot_of(w, 9))
+            w.core.files.clear()
+            play_raw(mut w, "minecraft:edit_book", book_body(0, ["p"], .Some("0123456789012345678901234567890123"))?, 100, mut out)
+            assert closed_for(out, 1)
+            assert disconnect_reason(out, 1) == "Internal Exception: io.netty.handler.codec.DecoderException: Failed to decode packet 'serverbound/minecraft:edit_book'"
+            assert books_saved_unchanged(w, w.gameplay.items, first, ninth)
+        }
+    }
+}
+
 test "the edit book packet signs the book in the hotbar" {
     provide { blocks.Host.Quiet } {
         let w = view_world()
@@ -56,7 +223,40 @@ test "a gameplay packet with bytes left over ends the connection" {
         w.play(1, gp_in("set_carried_item", move b), 100, mut out)
         assert names_for(out, 1).contains("minecraft:disconnect")
         assert closed_for(out, 1)
+        assert disconnect_reason(out, 1) == "Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: Packet play/serverbound/minecraft:set_carried_item (ServerboundSetCarriedItemPacket) was larger than I expected, found 1 bytes extra whilst reading packet serverbound/minecraft:set_carried_item"
         assert w.players.is_empty()
+    }
+}
+
+test "the reason for bytes left over counts them with one decode" {
+    provide { blocks.Host.Quiet } {
+        let w = view_world()
+        let out: Vec<Outgoing> = []
+        w.join(1, joined("Alex", 4), 0, mut out)
+        w.tick(50, mut out)
+        out.clear()
+        let b = protocol.Writer.new()
+        b.i16(2)
+        for _ in 0..5000 { b.u8(0) }
+        w.play(1, gp_in("set_carried_item", move b), 100, mut out)
+        assert disconnect_reason(out, 1) == "Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: Packet play/serverbound/minecraft:set_carried_item (ServerboundSetCarriedItemPacket) was larger than I expected, found 5000 bytes extra whilst reading packet serverbound/minecraft:set_carried_item"
+    }
+}
+
+test "a player command with one extra byte names one byte extra" {
+    provide { blocks.Host.Quiet } {
+        let w = view_world()
+        let out: Vec<Outgoing> = []
+        w.join(1, joined("Alex", 4), 0, mut out)
+        w.tick(50, mut out)
+        out.clear()
+        let b = protocol.Writer.new()
+        b.var_int(w.players[0].entity_id)
+        b.var_int(2)
+        b.var_int(0)
+        b.u8(9)
+        play_raw(mut w, "minecraft:player_command", b, 100, mut out)
+        assert disconnect_reason(out, 1) == "Internal Exception: io.netty.handler.codec.DecoderException: java.io.IOException: Packet play/serverbound/minecraft:player_command (ServerboundPlayerCommandPacket) was larger than I expected, found 1 bytes extra whilst reading packet serverbound/minecraft:player_command"
     }
 }
 

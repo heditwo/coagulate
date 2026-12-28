@@ -7,10 +7,12 @@ output of /data get entity. Run it with the lab lock:
     flock ~/.cache/coagulate/entity-lab/lab.lock python3 tools/oracles/entity/save_dumps.py
 The output is vanilla behaviour: keep it in ~/.cache/coagulate/entity/vectors/.
 """
-import argparse, json, os, sys
+import argparse, json, os
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from traces import Rcon  # noqa: E402
+if __package__:
+    from .traces import Rcon
+else:
+    from traces import Rcon
 
 CASES = [
     ("falling_block", 'BlockState:{id:"minecraft:anvil",properties:{facing:"east"}},Time:5,DropItem:0b,HurtEntities:1b,FallHurtAmount:2.0f,FallHurtMax:30'),

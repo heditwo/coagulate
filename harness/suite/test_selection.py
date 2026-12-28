@@ -35,6 +35,24 @@ class SelectedCases(unittest.TestCase):
                                   for cmd in placed])
         self.assertLess(case["setup"].index(placed[-1]), case["setup"].index(checks[0]))
 
+    def test_block_report_requires_every_state_in_registry_order(self):
+        tables = ([0, 2, 3], [1, 0], [0, 1, 1], [0], ["lit"], [0, 2], ["true", "false"])
+        on = {"id": 0, "properties": {"lit": "true"}}
+        off = {"id": 1, "properties": {"lit": "false"}, "default": True}
+        air = {"id": 2, "default": True}
+        report = {"lamp": {"states": [on, off]}, "air": {"states": [air]}}
+        blocks = ["lamp", "air"]
+        with patch.object(matrix, "generated_tables", return_value=tables):
+            matrix.check_state_report(report, blocks, 3)
+            for states in ([on], [on, off, off], [on, on], [off, on], [on | {"id": False}, off],
+                           [on, off | {"id": -1}], [on, off | {"default": 1}],
+                           [on | {"properties": off["properties"]}, off]):
+                with self.subTest(states=states), self.assertRaises(ValueError):
+                    matrix.check_state_report(report | {"lamp": {"states": states}}, blocks, 3)
+            for registry, count in ((["air"], 3), (blocks[::-1], 3), (blocks, 4), (blocks + ["air"], 3)):
+                with self.assertRaises(ValueError):
+                    matrix.check_state_report(report, registry, count)
+
     def test_block_masks_need_exact_width_and_values(self):
         state = {"pathfindable": [True, False, True], "heightmap_opaque": [False] * 5 + [True]}
         with patch.object(matrix, "generated_tables", return_value=([5], [32])):

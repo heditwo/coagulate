@@ -2,13 +2,13 @@
 
 from dataclasses import dataclass
 from datetime import datetime
-import json
 import re
 import struct
 import zlib
 
 from harness.diff import anvil, plan, snbt
 from harness.joinkit.wire import DecodeError, Tag
+from .records import read_json
 
 BLOCK_QUERY = re.compile(r"data get block (-?\d+) (-?\d+) (-?\d+)")
 SET_BLOCK = re.compile(r"setblock (-?\d+ -?\d+ -?\d+) [a-z0-9_:]+(?:\[[^\]]*\])?(\{.*\})?(?: (?:replace|destroy|keep|strict))?")
@@ -63,7 +63,7 @@ def component_value(value):
         array = {"B": "byte_array", "I": "int_array", "L": "long_array"}[kind]
         return Tag(array, [int(v.rstrip("bBlL")) for v in values])
     if value.startswith('"'):
-        return Tag("string", json.loads(value))
+        return Tag("string", read_json(value))
     if value in ("true", "false"):
         return Tag("byte", int(value == "true"))
     suffix = value[-1].lower()
@@ -173,13 +173,13 @@ def reload_plan(scenario):
 
 
 def reloaded(folder, scenario, server):
-    restart = json.loads((folder / "restart.json").read_text())
+    restart = read_json((folder / "restart.json").read_text())
     before, after = restart["before"], restart["after"]
     if (not before["container"] or before["container"] != after["container"]
             or datetime.fromisoformat(before["started"]) >= datetime.fromisoformat(after["started"])):
         raise ValueError("No restart of the original container")
     probe = reload_plan(scenario)
-    result = json.loads((folder / "reload/result.json").read_text())
+    result = read_json((folder / "reload/result.json").read_text())
     rows = result["steps"]
     if (result["scenario"] != probe["name"] or result["server"] != server or result.get("error")
             or result.get("errors") or result.get("bots") or plan.check(probe, rows)

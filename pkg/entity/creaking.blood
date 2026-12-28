@@ -1,0 +1,295 @@
+// Creakings (vanilla Creaking and CreakingAi): the freeze while a player looks at them, activation
+// and deactivation, the brain, the controls that stop while frozen, the heart-bound damage rules
+// (the creaking heart is a block entity of pkg/blocks), the tear down and the home NBT.
+namespace entity
+
+/// The creaking behaviors.
+@derive(Copy, Eq, Show)
+pub enum CreakingBehavior { Swim }
+
+pub fn is_creaking_type(t: u32) -> bool { t == vanilla.id.entity_type.CREAKING }
+
+pub fn is_creaking(e: Entity) -> bool { e.type_id == vanilla.id.entity_type.CREAKING }
+
+pub const FINDER_CREAKING: i32 = 1
+pub const CREAKING_ACTIVE: i32 = 1
+pub const CREAKING_CAN_MOVE: i32 = 2
+pub const CREAKING_TARGET_INVALID: i32 = 3
+
+pub fn creaking_can_move(e: Entity) -> bool { e.data.boolean(data_of(e, "CAN_MOVE")) }
+
+pub fn creaking_active(e: Entity) -> bool { e.data.boolean(data_of(e, "IS_ACTIVE")) }
+
+pub fn creaking_tearing_down(e: Entity) -> bool { e.data.boolean(data_of(e, "IS_TEARING_DOWN")) }
+
+/// `Creaking.getHomePos`.
+pub fn creaking_home(e: Entity) -> Option<core.BlockPos> {
+    match e.data.get(data_of(e, "HOME_POS")) {
+        .OptionalBlockPos(p) => p,
+        _ => .None,
+    }
+}
+
+/// `Creaking.setTransient`: the home and the path costs of a heart-bound creaking.
+pub fn creaking_set_transient(mut e: Entity, p: core.BlockPos) {
+    e.data.set(data_of(e, "HOME_POS"), DataValue.OptionalBlockPos(.Some(p)))
+    e.set_malus(.Damaging, 8.0)
+    e.set_malus(.PowderSnow, 8.0)
+    e.set_malus(.Lava, 8.0)
+    e.set_malus(.Fire, 0.0)
+    e.set_malus(.FireInNeighbor, 0.0)
+}
+
+/// The `Creaking` constructor: its own controls, a navigation that floats, no experience.
+pub fn EntityWorld.init_creaking(mut w: EntityWorld, mut e: Entity) {
+    e.mob.monster = true
+    e.mob.xp_reward = 0
+    e.mob.move_kind = MOVE_FAMILY
+    e.mob.look_kind = MOVE_FAMILY
+    e.mob.nav.can_float = true
+    e.brain = .Some(w.creaking_brain(mut e, nbt.Compound.new()))
+}
+
+/// `Creaking.BRAIN_PROVIDER.makeBrain` with `CreakingAi.getActivities`.
+pub fn EntityWorld.creaking_brain(mut w: EntityWorld, mut e: Entity, packed: nbt.Compound) -> Brain {
+    let b = e.make_brain([.NearestLivingEntities, .NearestPlayers], [])
+    b.add_activity(activity("core"), priority_pairs(0, [behavior(.Creaking(.Swim), [], 60, 60), look_at_target_sink(), move_to_target_sink()]), [], [])
+    let wander = run_one([(random_stroll(0.3, 10, 7), 2), (walk_target_from_look_target(0.3, 3), 2), (idle_for(30, 60), 1)], mut w.seed_source)
+    b.add_activity(activity("idle"), priority_pairs(10, [
+        start_attacking(.Family { code: CREAKING_ACTIVE }, FINDER_CREAKING),
+        set_entity_look_target_sometimes(8.0, 30, 60),
+        wander,
+    ]), [], [])
+    b.add_activity(activity("fight"), priority_pairs(10, [
+        walk_to_attack_target(1.0),
+        melee_attack(40, .Family { code: CREAKING_CAN_MOVE }),
+        stop_attacking_if_target_invalid(.Family { code: CREAKING_TARGET_INVALID }),
+    ]), [(mem("attack_target"), .ValuePresent)], [])
+    b.memories.load(packed)
+    b.use_default_activity()
+    b
+}
+
+/// The `Family` conditions and finders of the creaking brain.
+pub fn EntityWorld.creaking_behavior_test(mut w: EntityWorld, e: Entity, b: Brain, code: i32) -> bool {
+    if code == CREAKING_ACTIVE { return creaking_active(e) }
+    if code == CREAKING_CAN_MOVE { return creaking_can_move(e) }
+    if code == CREAKING_TARGET_INVALID {
+        let .Some(id) = entity_memory(b, mem("attack_target")) else { return true }
+        let players: Vec<i32> = match b.memories.get(mem("nearest_visible_targetable_players")) {
+            .Some(.Entities(l)) => l,
+            _ => return true,
+        }
+        let .Some(t) = w.target_info(id) else { return true }
+        return !(t.is_player && players.contains(id) && w.can_attack(e, t))
+    }
+    false
+}
+
+pub fn creaking_attack_target(b: Brain) -> Option<i32> { entity_memory(b, mem("nearest_visible_targetable_player")) }
+
+// ---- Freeze and activation ----
+
+/// `LivingEntity.isLookingAtMe(player, 0.5, false, true, heights)` with the visual block clip.
+priv fn EntityWorld.player_looks_at(mut w: EntityWorld, mut lvl: world.Level, e: Entity, p: PlayerInfo) -> bool {
+    let look = view_vector(p.x_rot, p.y_rot).normalize()
+    let eye = p.eye_position()
+    for h in [e.eye_y(), e.pos.y + 0.5 * e.attribute(gameplay.ATTR_SCALE), (e.eye_y() + e.pos.y) / 2.0] {
+        let dir = v3(e.pos.x - p.pos.x, h - eye.y, e.pos.z - p.pos.z).normalize()
+        let dot = look.x * dir.x + look.y * dir.y + look.z * dir.z
+        if dot > 1.0 - 0.5 {
+            let to = v3(e.pos.x, h, e.pos.z)
+            if !(to.distance_to(eye) > 128.0) && w.clip(mut lvl, eye, to, .Outline, .None).miss { return true }
+        }
+    }
+    false
+}
+
+/// `LivingEntity.PLAYER_NOT_WEARING_DISGUISE_ITEM`.
+priv fn EntityWorld.player_not_disguised(mut w: EntityWorld, p: PlayerInfo) -> bool { p.armor[3] == 0 || !w.item_matches(p.armor[3], "#minecraft:gaze_disguise_equipment") }
+
+/// `Creaking.activate` and `deactivate`.
+priv fn EntityWorld.creaking_set_active(mut w: EntityWorld, mut e: Entity, target: Option<i32>) {
+    if std.mem.take(mut e.brain) is .Some(br) {
+        let b = br
+        match target {
+            .Some(id) => b.memories.set(mem("attack_target"), .Entity(id)),
+            .None => b.memories.erase(mem("attack_target")),
+        }
+        e.brain = .Some(b)
+    }
+    w.entity_game_event(e, vanilla.id.game_event.ENTITY_ACTION)
+    w.nether_make_sound(mut e, if target.is_some() { "minecraft:entity.creaking.activate" } else { "minecraft:entity.creaking.deactivate" })
+    e.data.set(data_of(e, "IS_ACTIVE"), DataValue.Boolean(target.is_some()))
+}
+
+/// `Creaking.checkCanMove`.
+priv fn EntityWorld.creaking_check_can_move(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) -> bool {
+    let ids: Vec<i32> = match e.brain {
+        .Some(b) => match b.memories.get(mem("nearest_players")) {
+            .Some(.Entities(l)) => l,
+            _ => [],
+        },
+        .None => [],
+    }
+    let active = creaking_active(e)
+    if ids.is_empty() {
+        if active { w.creaking_set_active(mut e, .None) }
+        return true
+    }
+    let potential = false
+    for id in ids {
+        let .Some(p) = w.player_by_id(id) else { continue }
+        let .Some(t) = w.target_info(id) else { continue }
+        if !w.can_attack(e, t) { continue }
+        potential = true
+        if (!active || w.player_not_disguised(p)) && w.player_looks_at(mut lvl, e, p) {
+            if active { return false }
+            if p.distance_to_sqr(e.pos) < 144.0 {
+                w.creaking_set_active(mut e, .Some(id))
+                return false
+            }
+        }
+    }
+    if !potential && active { w.creaking_set_active(mut e, .None) }
+    true
+}
+
+/// `Creaking.aiStep` before `Mob.aiStep`: the animation timers and the freeze.
+pub fn EntityWorld.creaking_pre_ai_step(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if e.mob.extra.attack_anim_ticks > 0 { e.mob.extra.attack_anim_ticks -= 1 }
+    if e.mob.extra.invulnerable_anim_ticks > 0 { e.mob.extra.invulnerable_anim_ticks -= 1 }
+    let was = creaking_can_move(e)
+    let now = w.creaking_check_can_move(mut lvl, mut e)
+    if now != was {
+        w.entity_game_event(e, vanilla.id.game_event.ENTITY_ACTION)
+        if now {
+            w.nether_make_sound(mut e, "minecraft:entity.creaking.unfreeze")
+        } else {
+            // `Mob.stopInPlace`.
+            nav_stop(mut e)
+            mob_set_speed(mut e, 0.0)
+            e.living.xxa = 0.0
+            e.living.yya = 0.0
+            e.living.zza = 0.0
+            w.nether_make_sound(mut e, "minecraft:entity.creaking.freeze")
+        }
+    }
+    e.data.set(data_of(e, "CAN_MOVE"), DataValue.Boolean(now))
+}
+
+/// The heart block entity at the home protects this creaking (`CreakingHeartBlockEntity.isProtector`
+/// from its saved `creaking` UUID).
+priv fn creaking_protected(mut lvl: world.Level, e: Entity, home: core.BlockPos) -> bool {
+    let .Some(be) = lvl.block_entity(home.x, home.y, home.z) else { return false }
+    let tag = world.full_tag(be, home.x, home.y, home.z)
+    if (tag.get_str("id") ?? "") != "minecraft:creaking_heart" { return false }
+    input_uuid(tag, "creaking") == .Some(e.uuid)
+}
+
+/// `Creaking.tick` before `Mob.tick`: a heart-bound creaking dies without its heart.
+pub fn EntityWorld.creaking_pre_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let .Some(home) = creaking_home(e) else { return }
+    if !creaking_protected(mut lvl, e, home) { e.set_health(0.0) }
+}
+
+/// `Creaking.customServerAiStep` with `CreakingAi.updateActivity`.
+pub fn EntityWorld.creaking_custom_server_ai_step(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    w.brain_tick(mut lvl, mut e)
+    let moving = creaking_can_move(e)
+    w.with_nether_brain(mut e, { b =>
+        if moving { b.set_first_valid([activity("fight"), activity("idle")]) } else { b.use_default_activity() }
+    })
+    sync_brain_target(mut e)
+}
+
+/// The creaking controls (`CreakingMoveControl`, `CreakingLookControl`): nothing while frozen.
+pub fn EntityWorld.creaking_move_control_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if creaking_can_move(e) { w.standard_move_control_tick(mut lvl, mut e) }
+}
+
+pub fn creaking_look_control_tick(mut e: Entity) {
+    if creaking_can_move(e) { look_control_tick(mut e) }
+}
+
+/// `CreakingJumpControl.tick` while frozen: no jump.
+pub fn creaking_frozen_jump(mut e: Entity) -> bool {
+    if creaking_can_move(e) { return false }
+    e.living.jumping = false
+    true
+}
+
+// ---- Damage ----
+
+/// `Creaking.hurtServer` of a heart-bound creaking: the damage only plays the invulnerability
+/// animation. Answers `None` for a free creaking (the shared damage applies).
+/// TODO(blocks): `CreakingHeartBlockEntity.creakingHurt` (the heart's resin and protection pulse).
+pub fn EntityWorld.creaking_hurt(mut w: EntityWorld, mut e: Entity, src: DamageSource, amount: f32) -> Option<bool> {
+    if creaking_home(e).is_none() || w.damage_is(src.kind, "bypasses_invulnerability") { return .None }
+    if w.invulnerable_to(e, src) || e.mob.extra.invulnerable_anim_ticks > 0 || e.is_dead_or_dying() { return .Some(false) }
+    let player = match src.entity {
+        .Some(id) => w.player_by_id(id).is_some(),
+        .None => false,
+    }
+    let direct_ok = match src.direct {
+        .Some(id) => match w.get(id) {
+            .Some(o) => o.is_living() || is_projectile_kind(o),
+            .None => w.player_by_id(id).is_some(),
+        },
+        .None => false,
+    }
+    if !direct_ok && !player { return .Some(false) }
+    e.mob.extra.invulnerable_anim_ticks = 8
+    w.entity_event(e, vanilla.entity_event.SHAKE)
+    w.entity_game_event(e, vanilla.id.game_event.ENTITY_ACTION)
+    w.play_hurt_sound(mut e, src)
+    .Some(true)
+}
+
+/// The kinds of the `Projectile` class.
+priv fn is_projectile_kind(e: Entity) -> bool { is_throwable(e) || is_arrow(e) || is_hurting(e) || e.kind is .ShulkerBullet(_) || e.kind is .LlamaSpit(_) || e.kind is .Firework(_) || e.kind is .FishingHook(_) }
+
+/// `Creaking.doHurtTarget` before the shared attack: the attack animation event.
+pub fn EntityWorld.creaking_before_hurt_target(mut w: EntityWorld, mut e: Entity) {
+    e.mob.extra.attack_anim_ticks = 15
+    w.entity_event(e, vanilla.entity_event.START_ATTACKING)
+}
+
+/// `Creaking.tickDeath` of a heart-bound creaking that tears down: 45 ticks, then the crumble
+/// particles, the death sound and the removal. True when it handled the tick.
+pub fn EntityWorld.creaking_tick_death(mut w: EntityWorld, mut e: Entity) -> bool {
+    if creaking_home(e).is_none() || !creaking_tearing_down(e) { return false }
+    e.living.death_time += 1
+    if e.living.death_time > 45 && !e.is_removed() {
+        w.nether_make_sound(mut e, "minecraft:entity.creaking.death")
+        e.discard()
+    }
+    true
+}
+
+// ---- NBT ----
+
+/// `Creaking.addAdditionalSaveData`.
+pub fn save_creaking(e: Entity, mut c: nbt.Compound) {
+    if creaking_home(e) is .Some(p) { c.put("home_pos", nbt.Tag.IntArray { value: [p.x, p.y, p.z] }) }
+}
+
+/// `Creaking.readAdditionalSaveData` with the brain from the saved memories.
+pub fn EntityWorld.load_creaking(mut w: EntityWorld, mut e: Entity, c: nbt.Compound) {
+    if c.get_compound("Brain") is .Some(packed) { e.brain = .Some(w.creaking_brain(mut e, packed.to_owned())) }
+    if input_block_pos(c, "home_pos") is .Some(p) { creaking_set_transient(mut e, p) }
+}
+
+// ---- Behaviors ----
+
+pub fn EntityWorld.creaking_extra_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: CreakingBehavior, time: i64) -> bool {
+    creaking_can_move(e) && (e.is_in_water() && fluid_height_of(e, vanilla.id.fluid.WATER) > e.fluid_jump_threshold() || e.is_in_lava())
+}
+
+pub fn EntityWorld.creaking_can_still_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: CreakingBehavior, time: i64) -> bool {
+    creaking_can_move(e) && (e.is_in_water() && fluid_height_of(e, vanilla.id.fluid.WATER) > e.fluid_jump_threshold() || e.is_in_lava())
+}
+
+pub fn EntityWorld.creaking_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: CreakingBehavior, time: i64) {
+    if e.random.next_float() < 0.8f32 { e.mob.jump = true }
+}

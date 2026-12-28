@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 from harness.diff import orchestrate
+from .records import read_json
 from .saved import reload_plan
 
 
@@ -19,7 +20,7 @@ def started(server, env):
 
 
 def restart_after(copy, path):
-    scenario = json.loads(path.read_text())
+    scenario = read_json(path.read_text())
     probe = path.parent / "reload" / path.name
     probe.parent.mkdir(exist_ok=True)
     probe.write_text(json.dumps(reload_plan(scenario)))

@@ -1,8 +1,8 @@
 from pathlib import Path
-import json
 import math
 import re
 
+from .records import read_json
 from .saved import BLOCK_QUERY, RELEASE_ARENA, RESTORE_REPLY, initial_stacks
 from .trees import VARIANTS, tree_case
 
@@ -14,18 +14,16 @@ CONTROL_FIELDS = {"freeze", "arena", "setup", "advance", "action", "finish", "cl
 CONTROL_REPLIES = {"freeze": "The game is frozen", "arena": RESTORE_REPLY, "advance": "Stepping 1 tick(s)"}
 BLOCK_TEST = re.compile(r"execute if block -?\d+ -?\d+ -?\d+ \S+")
 ENTITY_COUNT = re.compile(r"execute if entity @e\[type=(?:minecraft:)?[a-z0-9_]+\]")
-
-
-def unique_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("Duplicate field in the scenario")
-    return fields
+SADDLE_TEST = re.compile(r"execute if items entity @e\[tag=[a-zA-Z0-9_-]+,limit=1\] saddle minecraft:saddle")
+DATA_QUERY = re.compile(r"data get (?:entity|block|storage) \S+(?: \S+)*")
+LIST_QUERY = re.compile(r"(?:list(?: uuids)?|(?:team|scoreboard players) list(?: \S+)?|scoreboard players get \S+ \S+)")
+DIMENSION_QUERY = re.compile(r"execute in [a-z0-9_./:-]+ (.+)")
+CONDITION = re.compile(r"(?:if|unless) (?:entity \S+|block(?: \S+){4}|blocks(?: \S+){9} (?:all|masked))")
 
 
 def authored(tier):
     for path in sorted((HARNESS / "scenarios/suite").glob("*/*.json")):
-        case = json.loads(path.read_text(), object_pairs_hook=unique_fields)
+        case = read_json(path.read_text())
         if TIERS.index(case.pop("tier")) <= TIERS.index(tier):
             yield path.parent.name, path.stem, case
 
@@ -53,6 +51,45 @@ def initial_inventories(steps):
     return placed
 
 
+def observation_query(command):
+    if DATA_QUERY.fullmatch(command) or LIST_QUERY.fullmatch(command) or SADDLE_TEST.fullmatch(command):
+        return True
+    if dimension := DIMENSION_QUERY.fullmatch(command):
+        clause = dimension[1]
+        if clause.startswith("run "):
+            return bool(DATA_QUERY.fullmatch(clause[4:]))
+    elif command.startswith("execute "):
+        clause = command[8:]
+    else:
+        return False
+    return bool(CONDITION.fullmatch(clause))
+
+
+def check_players(steps):
+    joined = set()
+    active = set()
+    for step in steps:
+        kind, = step.keys() - {"note", "settle"}
+        if kind in ("rcon", "sleep", "wait_ticks", "save"):
+            continue
+        value = step[kind]
+        player = value[0] if isinstance(value, list) and value else value
+        if not isinstance(player, str) or not re.fullmatch("[a-zA-Z0-9_]{1,16}", player):
+            raise ValueError(f"Invalid player for {kind}")
+        if kind == "join":
+            if value != player or player in joined:
+                raise ValueError(f"Invalid or repeated join: {player}")
+            active.add(player)
+            joined.add(player)
+        elif player not in active:
+            raise ValueError(f"{kind} needs an active player: {player}")
+        elif kind == "leave":
+            if value != player:
+                raise ValueError("Invalid leave")
+            active.remove(player)
+    return joined
+
+
 def check_observations(steps):
     commands = set()
     for step in steps:
@@ -60,9 +97,11 @@ def check_observations(steps):
         if field in CONTROL_FIELDS:
             continue
         if "rcon" in step:
-            command = step["rcon"].strip()
+            command = step["rcon"]
             if command == "time query gametime":
                 raise ValueError("Use the automatic game clock control")
+            if not observation_query(command):
+                raise ValueError(f"Unsupported observation query: {command}")
         else:
             block = step.get("client_block")
             if (not isinstance(block, list) or len(block) != 4 or not isinstance(block[0], str)
@@ -100,6 +139,7 @@ def compile_case(area, name, case):
             or not (case["observe"][field].startswith("data get entity ")
                     or BLOCK_TEST.fullmatch(case["observe"][field])
                     or ENTITY_COUNT.fullmatch(case["observe"][field])
+                    or SADDLE_TEST.fullmatch(case["observe"][field])
                     or BLOCK_QUERY.fullmatch(case["observe"][field])) for field in changes):
         raise ValueError("require_change needs entity data, an entity count, a block test or a container query")
     if changes and not ticks:
@@ -134,8 +174,6 @@ def compile_case(area, name, case):
         settle = step.get("settle", 0)
         if type(settle) not in (int, float) or settle < 0 or not math.isfinite(settle):
             raise ValueError("Invalid settle time")
-        if "join" in step and not re.fullmatch("[a-zA-Z0-9_]{1,16}", step["join"]):
-            raise ValueError("invalid player name")
         steps.append(dict(step, note=[tick, field]))
 
     emit(0, "freeze", "tick freeze")
@@ -172,6 +210,7 @@ def compile_case(area, name, case):
         emit(0, "clock", "time query gametime")
     for action in case.get("finish", []):
         emit(ticks, "finish", action)
+    check_players(steps)
     initial_inventories(steps)
     profile = case.get("profile", "flat")
     if not re.fullmatch("[a-z0-9-]+", profile):

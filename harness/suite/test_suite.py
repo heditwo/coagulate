@@ -6,6 +6,7 @@ from argparse import Namespace
 from unittest.mock import patch
 
 from harness.suite import entity_inputs, matrix, proof, results, scenario
+from harness.suite.records import read_json
 from harness.suite.scenario import CONTROL_REPLIES
 from harness.suite.__main__ import cases
 from harness.suite.lab import run_folder
@@ -35,6 +36,19 @@ class Scenarios(unittest.TestCase):
             self.assertEqual(sum(s.get("rcon") == "tick step 1" for s in case["steps"]), ticks)
             self.assertFalse(any("expect" in s for s in case["steps"]))
 
+    def test_client_actions_require_an_active_trace_owner(self):
+        join = {"join": "Probe"}
+        leave = {"leave": "Probe"}
+        action = {"interact": ["Probe", "minecraft:pig"]}
+        case = {"ticks": 1, "observe": {"players": "list"}}
+        for setup in ([action], [action, join], [join, leave, action], [join, join],
+                      [join, leave, join], [join, {"slot": ["Other", 0]}], [leave]):
+            with self.assertRaises(ValueError):
+                scenario.compile_case("gameplay", "unbound", case | {"setup": setup})
+        with self.assertRaises(ValueError):
+            scenario.compile_case("gameplay", "unbound", {"ticks": 1, "observe": {
+                "block": {"client_block": ["Probe", 0, 65, 0]}}})
+
     def test_bad_cases(self):
         base = {"ticks": 1, "observe": {"output": "list"}}
         for change in ({"ticks": -1}, {"observe": {}}, {"at": {"2": ["list"]}},
@@ -53,7 +67,7 @@ class Scenarios(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 scenario.compile_case("a", "b", base | change)
         with self.assertRaisesRegex(ValueError, "Duplicate"):
-            json.loads('{"at":{"1":["list"],"1":["say hi"]}}', object_pairs_hook=scenario.unique_fields)
+            read_json('{"at":{"1":["list"],"1":["say hi"]}}')
 
     def test_same_reading_cannot_count_twice(self):
         block = {"client_block": ["Probe", 1, 64, 5]}
@@ -62,6 +76,16 @@ class Scenarios(unittest.TestCase):
                         {"a": {"client_block": ["Probe", 1, True, 5]}}, {"a": {"client_block": []}}):
             with self.subTest(observe=observe), self.assertRaises(ValueError):
                 scenario.compile_case("a", "b", {"ticks": 1, "observe": observe})
+
+    def test_observations_cannot_modify_the_world(self):
+        for command in ("setblock 0 64 0 stone", "execute if entity @a run setblock 0 64 0 stone",
+                        "execute unless entity @e[type=pig] run summon pig",
+                        "execute in minecraft:overworld run kill @e",
+                        "execute if block 0 64 0 stone run tick step 1",
+                        "execute store result score p n run list", "data remove block 0 64 0 Items",
+                        "list\nsummon pig", "time  query gametime", "data get  entity Probe Pos"):
+            with self.subTest(command=command), self.assertRaisesRegex(ValueError, "Unsupported observation"):
+                scenario.compile_case("a", "b", {"ticks": 1, "observe": {"write": command}})
 
     def test_order(self):
         case = scenario.compile_case("a", "b", {"ticks": 1, "at": {"1": ["say hi"]},
@@ -77,6 +101,7 @@ class Scenarios(unittest.TestCase):
 
     def test_runner_options(self):
         base = {"ticks": 1, "observe": {"output": "list"}, "profile": "default-offline",
+                "setup": [{"join": "Probe"}],
                 "at": {"1": [{"dig": ["Probe", 1, 64, 1, 3]}]}}
         compiled = scenario.compile_case("a", "b", base)
         self.assertNotIn("prelude", compiled)
@@ -175,7 +200,7 @@ class Scenarios(unittest.TestCase):
     def test_versioned_extract_only(self):
         with tempfile.TemporaryDirectory() as folder:
             parent = Path(folder)
-            versioned = parent / "by-source" / matrix.EXTRACT_SOURCE
+            versioned = parent / "by-source" / matrix.EXTRACT.name
             versioned.mkdir(parents=True)
             (parent / "blocks.json").write_text('["stale"]')
             stamp = versioned / "stamp-extract.sha256"
@@ -185,7 +210,10 @@ class Scenarios(unittest.TestCase):
                     stamp.write_text("0" * 64)
                     with self.assertRaisesRegex(ValueError, "extractor stamp"):
                         matrix.extract_json(name)
-                    stamp.write_text(matrix.EXTRACT_SOURCE + "0" * 48)
+                    stamp.write_text(matrix.EXTRACT_SOURCE[:16] + "0" * 48)
+                    with self.assertRaisesRegex(ValueError, "extractor stamp"):
+                        matrix.extract_json(name)
+                    stamp.write_text(matrix.EXTRACT_SOURCE)
                     self.assertEqual(matrix.extract_json(name), ["pinned"])
                     (versioned / name).write_text("[]")
                     with self.assertRaisesRegex(ValueError, "No records"):
@@ -471,6 +499,10 @@ class Comparison(unittest.TestCase):
         path.write_text(first + '{"type":"end","frames":1,"errors":[]}\n')
         self.assertTrue(results.complete_trace(path))
         valid = path.read_text()
+        for replacement in ('"seq":2,"seq":0', '"seq":0,"t":NaN', '"seq":0,"t":1e900'):
+            path.write_text(valid.replace('"seq":0', replacement))
+            with self.assertRaises(ValueError):
+                results.complete_trace(path)
         for old, new in [('"seq":0', '"seq":1'), ('"seq":0', '"seq":false'),
                          ('"len":1', '"len":2'), ('"00"', '"zz"'), ('"00"', '"0"'),
                          ('"frames":1', '"frames":true'), (',"errors":[]', '')]:

@@ -8,9 +8,11 @@ starts. Only motion that the AI does not change is deterministic this way. Usage
 The server is LAB_HOST (default x570). Run it under flock ~/.cache/coagulate/entity-lab/lab.lock. It uses x 590..640 only and kills only
 its own tag. The output is vanilla behaviour: keep it in ~/.cache/coagulate/entity/vectors/.
 """
-import argparse, json, os, re, sys, time
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from traces import Rcon, vec
+import argparse, json, os, re, time
+if __package__:
+    from .traces import Rcon, vec
+else:
+    from traces import Rcon, vec
 
 BX, BY, BZ = 600, -60, 0
 TAG = 'mobprobe'

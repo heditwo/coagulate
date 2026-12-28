@@ -1,0 +1,460 @@
+// BaseSpawner on the entity side: the SpawnData codec, and the server tick that makes entities
+// through the load path. The spawner minecart owns one.
+namespace entity
+
+/// `InclusiveRange<Integer>` of a light level.
+@derive(Copy, Eq, Show)
+pub struct LightRange {
+    pub min: i32 = 0
+    pub max: i32 = 15
+}
+
+/// `SpawnData.CustomSpawnRules`.
+@derive(Copy, Eq, Show)
+pub struct CustomSpawnRules {
+    pub block_light: LightRange = LightRange {}
+    pub sky_light: LightRange = LightRange {}
+}
+
+/// `EquipmentTable`: a loot table and the drop chance of each slot that it gives.
+@derive(Eq, Show)
+pub struct EquipmentTable {
+    pub loot_table: str
+    pub drop_chances: Vec<(str, f32)> = []
+}
+
+/// `SpawnData`: the entity to spawn (with its `id`), and the optional custom spawn rules and
+/// equipment table.
+@derive(Eq, Show)
+pub struct SpawnData {
+    pub entity: nbt.Compound = nbt.Compound.new()
+    pub custom_spawn_rules: Option<CustomSpawnRules> = .None
+    pub equipment: Option<EquipmentTable> = .None
+}
+
+/// One entry of `SpawnPotentials` (`Weighted<SpawnData>`).
+@derive(Eq, Show)
+pub struct WeightedSpawnData {
+    pub data: SpawnData
+    pub weight: i32
+}
+
+/// `BaseSpawner`.
+@derive(Eq, Show)
+pub struct BaseSpawner {
+    pub spawn_delay: i32 = 20
+    pub potentials: Vec<WeightedSpawnData> = []
+    pub next: Option<SpawnData> = .None
+    pub min_spawn_delay: i32 = 200
+    pub max_spawn_delay: i32 = 800
+    pub spawn_count: i32 = 4
+    pub max_nearby_entities: i32 = 6
+    pub required_player_range: i32 = 16
+    pub spawn_range: i32 = 4
+}
+
+// ---- Codec ----
+
+
+/// The items of a list or array tag, for `Codec.list` on NBT.
+priv fn collection_items(t: nbt.Tag) -> Option<Vec<nbt.Tag>> {
+    match t {
+        .List { kind, items } => .Some(items.clone()),
+        .IntArray { value } => .Some(value.map { v => nbt.Tag.Int { value: v } }),
+        .ByteArray { value } => .Some(value.map { v => nbt.Tag.Byte { value: v.to_i8() } }),
+        .LongArray { value } => .Some(value.map { v => nbt.Tag.Long { value: v } }),
+        _ => .None,
+    }
+}
+
+/// `Codec.FLOAT` on an NBT number (`Number.floatValue`).
+priv fn codec_float(t: nbt.Tag) -> Option<f32> {
+    match t {
+        .Float { value } => .Some(value),
+        .Double { value } => .Some(value.to_f32()),
+        _ => match t.as_i64() {
+            .Some(n) => .Some(n.to_f32()),
+            .None => .None,
+        },
+    }
+}
+
+/// `InclusiveRange.INT`: a number, a list of two numbers, or `{min_inclusive, max_inclusive}`.
+priv fn light_range_of(t: nbt.Tag) -> Option<LightRange> {
+    if codec_int(t.clone()) is .Some(n) { return .Some(LightRange { min: n, max: n }) }
+    let bounds: Option<(i32, i32)> = match collection_items(t.clone()) {
+        .Some(items) => if items.len() == 2 { match (codec_int(items[0].clone()), codec_int(items[1].clone())) {
+            (.Some(a), .Some(b)) => .Some((a, b)),
+            _ => .None,
+        } } else { .None },
+        .None => match t.as_compound() {
+            .Some(c) => match (c.get("min_inclusive"), c.get("max_inclusive")) {
+                (.Some(a), .Some(b)) => match (codec_int(a.to_owned()), codec_int(b.to_owned())) {
+                    (.Some(x), .Some(y)) => .Some((x, y)),
+                    _ => .None,
+                },
+                _ => .None,
+            },
+            .None => .None,
+        },
+    }
+    let .Some((lo, hi)) = bounds else { return .None }
+    if lo > hi { return .None }
+    .Some(LightRange { min: lo, max: hi })
+}
+
+/// `lightLimit(name)`: lenient (a value that does not decode gives 0 to 15), then the range must
+/// be inside 0 to 15.
+priv fn light_limit_of(c: nbt.Compound, key: str) -> Option<LightRange> {
+    let r: LightRange = match c.get(key) {
+        .Some(t) => light_range_of(t.to_owned()) ?? LightRange {},
+        .None => LightRange {},
+    }
+    if r.min < 0 || r.max > 15 { return .None }
+    .Some(r)
+}
+
+priv fn light_range_tag(r: LightRange) -> nbt.Tag {
+    if r.min == r.max { return nbt.Tag.Int { value: r.min } }
+    nbt.Tag.list([nbt.Tag.Int { value: r.min }, nbt.Tag.Int { value: r.max }])
+}
+
+priv fn custom_spawn_rules_of(c: nbt.Compound) -> Option<CustomSpawnRules> {
+    let .Some(block_light) = light_limit_of(c, "block_light_limit") else { return .None }
+    let .Some(sky_light) = light_limit_of(c, "sky_light_limit") else { return .None }
+    .Some(CustomSpawnRules { block_light, sky_light })
+}
+
+priv fn custom_spawn_rules_tag(r: CustomSpawnRules) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    let full = LightRange {}
+    if r.block_light != full { c.put("block_light_limit", light_range_tag(r.block_light)) }
+    if r.sky_light != full { c.put("sky_light_limit", light_range_tag(r.sky_light)) }
+    nbt.Tag.compound(c)
+}
+
+priv fn is_equipment_slot_name(name: str) -> bool { equipment_slot_of_name(name).is_some() }
+
+/// `EquipmentTable.CODEC`: a float drop chance means every slot. As vanilla reads the partial
+/// result of the codec, drop chances that do not decode are left out.
+priv fn equipment_table_of(c: nbt.Compound) -> Option<EquipmentTable> {
+    let .Some(table) = input_identifier(c, "loot_table") else { return .None }
+    let out = EquipmentTable { loot_table: table }
+    let .Some(dc) = c.get("slot_drop_chances") else { return .Some(out) }
+    if codec_float(dc.to_owned()) is .Some(f) {
+        for i in 0..SLOT_COUNT { out.drop_chances.push((slot_name(i), f)) }
+        return .Some(out)
+    }
+    let .Some(m) = dc.as_compound() else { return .Some(out) }
+    for entry in m.entries() {
+        if !is_equipment_slot_name(entry.key) { continue }
+        let .Some(f) = codec_float(entry.value.clone()) else { continue }
+        out.drop_chances.push((entry.key.clone(), f))
+    }
+    .Some(out)
+}
+
+priv fn equipment_table_tag(e: EquipmentTable) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put_string("loot_table", e.loot_table)
+    if !e.drop_chances.is_empty() {
+        let first = e.drop_chances[0].1
+        let same = e.drop_chances.all { d => d.1 == first }
+        let all_slots = true
+        for i in 0..SLOT_COUNT {
+            let s = slot_name(i)
+            if !(e.drop_chances.any { d => d.0 == s }) { all_slots = false }
+        }
+        if same && all_slots {
+            c.put_float("slot_drop_chances", first)
+        } else {
+            let m = nbt.Compound.new()
+            for d in e.drop_chances { m.put_float(d.0, d.1) }
+            c.put("slot_drop_chances", nbt.Tag.compound(m))
+        }
+    }
+    nbt.Tag.compound(c)
+}
+
+/// `new SpawnData(entityToSpawn, ...)`: a readable `id` is written back in its full form, else
+/// removed.
+priv fn normalized_entity(c: nbt.Compound) -> nbt.Compound {
+    let out = c.clone()
+    match input_identifier(c, "id") {
+        .Some(id) => out.put_string("id", id),
+        .None => { let _ = out.remove("id") },
+    }
+    out
+}
+
+/// `SpawnData.CODEC` decode as vanilla reads it (`resultOrPartial`): `None` without an entity
+/// compound; optional parts that do not decode are left out.
+pub fn spawn_data_of(t: nbt.Tag) -> Option<SpawnData> {
+    let .Some(c) = t.as_compound() else { return .None }
+    let .Some(et) = c.get("entity") else { return .None }
+    let .Some(entity) = et.as_compound() else { return .None }
+    let d = SpawnData { entity: normalized_entity(entity.to_owned()) }
+    if c.get("custom_spawn_rules") is .Some(rt) {
+        if rt.as_compound() is .Some(rc) { d.custom_spawn_rules = custom_spawn_rules_of(rc.to_owned()) }
+    }
+    if c.get("equipment") is .Some(eqt) {
+        if eqt.as_compound() is .Some(ec) { d.equipment = equipment_table_of(ec.to_owned()) }
+    }
+    .Some(d)
+}
+
+pub fn spawn_data_tag(d: SpawnData) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put("entity", nbt.Tag.compound(d.entity.clone()))
+    if d.custom_spawn_rules is .Some(r) { c.put("custom_spawn_rules", custom_spawn_rules_tag(r)) }
+    if d.equipment is .Some(e) { c.put("equipment", equipment_table_tag(e)) }
+    nbt.Tag.compound(c)
+}
+
+/// `SpawnData.LIST_CODEC` decode as vanilla reads it: `None` for a tag that is not a list;
+/// entries that do not decode are left out.
+priv fn spawn_potentials_of(t: nbt.Tag) -> Option<Vec<WeightedSpawnData>> {
+    let .Some(list) = collection_items(t) else { return .None }
+    let out: Vec<WeightedSpawnData> = []
+    let total: i64 = 0
+    for item in list {
+        let .Some(c) = item.as_compound() else { continue }
+        let .Some(dt) = c.get("data") else { continue }
+        let .Some(data) = spawn_data_of(dt.to_owned()) else { continue }
+        let .Some(wt) = c.get("weight") else { continue }
+        let .Some(w) = codec_int(wt.to_owned()) else { continue }
+        if w < 0 { continue }
+        total += w.to_i64()
+        out.push(WeightedSpawnData { data, weight: w })
+    }
+    // WeightedRandom.getTotalWeight throws above Integer.MAX_VALUE.
+    if total > 2147483647 { return .None }
+    .Some(out)
+}
+
+/// `BaseSpawner.load`.
+pub fn base_spawner_of(c: nbt.Compound) -> BaseSpawner {
+    let s = BaseSpawner { spawn_delay: input_short(c, "Delay", 20) }
+    if c.get("SpawnData") is .Some(t) { s.next = spawn_data_of(t.to_owned()) }
+    let potentials: Option<Vec<WeightedSpawnData>> = match c.get("SpawnPotentials") {
+        .Some(t) => spawn_potentials_of(t.to_owned()),
+        .None => .None,
+    }
+    s.potentials = potentials ?? [WeightedSpawnData { data: s.next.clone() ?? SpawnData {}, weight: 1 }]
+    s.min_spawn_delay = input_int(c, "MinSpawnDelay", 200)
+    s.max_spawn_delay = input_int(c, "MaxSpawnDelay", 800)
+    s.spawn_count = input_int(c, "SpawnCount", 4)
+    s.max_nearby_entities = input_int(c, "MaxNearbyEntities", 6)
+    s.required_player_range = input_int(c, "RequiredPlayerRange", 16)
+    s.spawn_range = input_int(c, "SpawnRange", 4)
+    s
+}
+
+/// `BaseSpawner.save`.
+pub fn save_base_spawner(s: BaseSpawner, mut c: nbt.Compound) {
+    c.put_short("Delay", s.spawn_delay.to_i16())
+    c.put_short("MinSpawnDelay", s.min_spawn_delay.to_i16())
+    c.put_short("MaxSpawnDelay", s.max_spawn_delay.to_i16())
+    c.put_short("SpawnCount", s.spawn_count.to_i16())
+    c.put_short("MaxNearbyEntities", s.max_nearby_entities.to_i16())
+    c.put_short("RequiredPlayerRange", s.required_player_range.to_i16())
+    c.put_short("SpawnRange", s.spawn_range.to_i16())
+    if s.next is .Some(d) { c.put("SpawnData", spawn_data_tag(d)) }
+    let list: Vec<nbt.Tag> = []
+    for p in s.potentials {
+        let e = nbt.Compound.new()
+        e.put("data", spawn_data_tag(p.data))
+        e.put_int("weight", p.weight)
+        list.push(nbt.Tag.compound(e))
+    }
+    c.put("SpawnPotentials", if list.is_empty() { nbt.Tag.empty_list(.End) } else { nbt.Tag.list(list) })
+}
+
+// ---- Tick ----
+
+/// `WeightedList.getRandom`: one `nextInt(totalWeight)` draw, none for a list without weight.
+priv fn pick_spawn_potential(ps: Vec<WeightedSpawnData>, mut r: core.LegacyRandom) -> Option<SpawnData> {
+    let total: i32 = 0
+    for p in ps { total += p.weight }
+    if total <= 0 { return .None }
+    let n = r.next_int_bound(total)
+    for p in ps {
+        n -= p.weight
+        if n < 0 { return .Some(p.data.clone()) }
+    }
+    .None
+}
+
+/// `BaseSpawner.getOrCreateNextSpawnData`.
+priv fn EntityWorld.next_spawn_data(mut w: EntityWorld, mut s: BaseSpawner) -> SpawnData {
+    if s.next is .Some(d) { return d.clone() }
+    let r = w.random
+    let d = pick_spawn_potential(s.potentials, mut r) ?? SpawnData {}
+    w.random = r
+    s.next = .Some(d.clone())
+    d
+}
+
+/// `BaseSpawner.delay`: a new delay and spawn data from the level random, then event 1 on the
+/// owner.
+priv fn EntityWorld.spawner_delay(mut w: EntityWorld, mut s: BaseSpawner, owner: i32) fails { SpawnerDelayError } {
+    // Java int arithmetic. A range past Int.MAX_VALUE wraps to a bound <= 0, where vanilla's
+    // nextInt throws before any draw, event or spawn, and the server stops.
+    let bound = s.max_spawn_delay.wrapping_sub(s.min_spawn_delay)
+    if s.max_spawn_delay > s.min_spawn_delay && bound <= 0 { fail SpawnerDelayError { min: s.min_spawn_delay, max: s.max_spawn_delay } }
+    let r = w.random
+    s.spawn_delay = if s.max_spawn_delay <= s.min_spawn_delay { s.min_spawn_delay } else { s.min_spawn_delay.wrapping_add(r.next_int_bound(bound)) }
+    if pick_spawn_potential(s.potentials, mut r) is .Some(d) { s.next = .Some(d) }
+    w.random = r
+    // `BaseSpawner.EVENT_SPAWN`, sent as an entity event of the minecart (not `EntityEvent.JUMP`).
+    w.entity_event_id(owner, 1)
+}
+
+/// `BaseSpawner.delay` with a delay range that wraps past Int.MAX_VALUE: vanilla's
+/// `nextInt` throws "Bound must be positive" here.
+pub struct SpawnerDelayError {
+    pub min: i32
+    pub max: i32
+}
+
+/// Vanilla saves SpawnCount as a short, so every spawner that vanilla wrote tries at most 32767
+/// times per tick. A larger count only comes from edited data, where vanilla's loop runs past the
+/// watchdog; the attempts stop at the short range.
+pub const SPAWN_ATTEMPT_LIMIT: i32 = 32767
+
+pub fn spawn_attempts(count: i32) -> i32 { std.num.clamp(count, 0, SPAWN_ATTEMPT_LIMIT) }
+
+/// `Level.hasNearbyAlivePlayer`.
+priv fn EntityWorld.alive_player_near(w: EntityWorld, at: core.Vec3, range: f64) -> bool {
+    w.players.any { p => !p.spectator && !p.dead && p.distance_to_sqr(at) < range * range }
+}
+
+/// `SpawnData.CustomSpawnRules.isValidPosition`.
+priv fn EntityWorld.custom_rules_ok(mut w: EntityWorld, mut lvl: world.Level, r: CustomSpawnRules, x: i32, y: i32, z: i32) -> bool {
+    let block_light = w.block_light_at(mut lvl, x, y, z)
+    let sky = std.num.max(0, w.sky_light_at(mut lvl, x, y, z) - w.env.sky_darken)
+    block_light >= r.block_light.min && block_light <= r.block_light.max && sky >= r.sky_light.min && sky <= r.sky_light.max
+}
+
+/// `CollisionGetter.noCollision(null, box)`: no block collision and no entity that can be
+/// collided with.
+priv fn EntityWorld.free_spawn_box(mut w: EntityWorld, mut lvl: world.Level, b: core.Aabb) -> bool {
+    if !w.no_block_collision(mut lvl, b) { return false }
+    if b.size() < 0.0000001 { return true }
+    for id in w.entities_in(b.inflate_all(0.0000001), -1) {
+        let .Some(o) = w.get(id) else { continue }
+        if can_be_collided_with(o.to_owned(), o.to_owned()) { return false }
+    }
+    true
+}
+
+/// The vector of a `Vec3.CODEC` tag (three numbers).
+priv fn vec3_of(t: nbt.Tag) -> Option<core.Vec3> {
+    let .Some(items) = collection_items(t) else { return .None }
+    if items.len() != 3 { return .None }
+    let .Some(x) = items[0].as_f64() else { return .None }
+    let .Some(y) = items[1].as_f64() else { return .None }
+    let .Some(z) = items[2].as_f64() else { return .None }
+    .Some(v3(x, y, z))
+}
+
+/// `BaseSpawner.serverTick` at `pos` for the spawner of entity `owner`.
+pub fn EntityWorld.spawner_tick(mut w: EntityWorld, mut lvl: world.Level, mut s: BaseSpawner, pos: core.BlockPos, owner: i32) fails { SpawnerDelayError } {
+    let center = v3(pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+    if !w.alive_player_near(center, s.required_player_range.to_f64()) || !w.env.spawner_blocks { return }
+    if s.spawn_delay == -1 { w.spawner_delay(mut s, owner)? }
+    if s.spawn_delay > 0 {
+        s.spawn_delay -= 1
+        return
+    }
+    let delay = false
+    let data = w.next_spawn_data(mut s)
+    // The type and the given position do not change between attempts.
+    let type_id: Option<u32> = match input_identifier(data.entity, "id") {
+        .Some(id) => vanilla.Registry.ENTITY_TYPE.entry_id(id),
+        .None => .None,
+    }
+    let given: Option<core.Vec3> = match data.entity.get("Pos") {
+        .Some(pt) => vec3_of(pt.to_owned()),
+        .None => .None,
+    }
+    for _ in 0..spawn_attempts(s.spawn_count) {
+        let .Some(t) = type_id else {
+            w.spawner_delay(mut s, owner)?
+            return
+        }
+        let at = match given {
+            .Some(p) => p,
+            .None => {
+                let r = w.random
+                let range = s.spawn_range.to_f64()
+                let x = pos.x.to_f64() + (r.next_double() - r.next_double()) * range + 0.5
+                let y = (pos.y + r.next_int_bound(3) - 1).to_f64()
+                let z = pos.z.to_f64() + (r.next_double() - r.next_double()) * range + 0.5
+                w.random = r
+                v3(x, y, z)
+            },
+        }
+        let scale = vanilla.entity.spawn_dimensions_scale(t) ?? 1.0f32
+        let half = (scale * (vanilla.entity.width(t) ?? 0.0f32) / 2.0f32).to_f64()
+        let height = (scale * (vanilla.entity.height(t) ?? 0.0f32)).to_f64()
+        if !w.free_spawn_box(mut lvl, aabb(at.x - half, at.y, at.z - half, at.x + half, at.y + height, at.z + half)) { continue }
+        let bx = floor(at.x)
+        let by = floor(at.y)
+        let bz = floor(at.z)
+        if data.custom_spawn_rules is .Some(rules) {
+            let friendly = (vanilla.entity.category(t) ?? "") != "monster"
+            if !friendly && w.env.difficulty == DIFFICULTY_PEACEFUL { continue }
+            if !w.custom_rules_ok(mut lvl, rules, bx, by, bz) { continue }
+        } else {
+            let sky_here = w.sky_light_at(mut lvl, bx, by, bz)
+            let block_here = w.block_light_at(mut lvl, bx, by, bz)
+            // TODO(spawning): the spawn rules that `check_spawn_rules_for` does not port yet pass.
+            let rule = w.check_spawn_rules_for(mut lvl, SpawnLight {}, .Spawner, t, bx, by, bz, { _x: i32, _y: i32, _z: i32 => sky_here }, { _x: i32, _y: i32, _z: i32 => block_here })
+            if !(rule ?? true) { continue }
+        }
+        let .Some(loaded) = w.load_for_summon(data.entity, at) else {
+            w.spawner_delay(mut s, owner)?
+            return
+        }
+        let e = loaded
+        let area = aabb(pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64(), (pos.x + 1).to_f64(), (pos.y + 1).to_f64(), (pos.z + 1).to_f64()).inflate_all(s.spawn_range.to_f64())
+        let cls = vanilla.entity.entity_class(e.type_id) ?? ""
+        let near: i32 = 0
+        for oid in w.entities_in(area, -1) {
+            if w.get(oid) is .Some(o) && (vanilla.entity.entity_class(o.type_id) ?? "") == cls { near += 1 }
+        }
+        if near >= s.max_nearby_entities {
+            w.pending_passengers.clear()
+            w.spawner_delay(mut s, owner)?
+            return
+        }
+        let r2 = w.random
+        e.y_rot = r2.next_float() * 360.0f32
+        w.random = r2
+        e.x_rot = 0.0
+        e.set_old_pos_and_rot()
+        if e.mob.active {
+            let rules_ok = data.custom_spawn_rules.is_some() || !is_pathfinder_mob(e) || w.walk_target_value(mut lvl, e, e.block_x(), e.block_y(), e.block_z()) >= 0.0f32
+            if !rules_ok || !w.check_spawn_obstruction(mut lvl, e) {
+                w.pending_passengers.clear()
+                continue
+            }
+            if data.entity.len() == 1 && data.entity.contains("id") { let _ = w.finalize_spawn(mut lvl, mut e, .Spawner, .None) }
+            // TODO(loot): `Mob.equip` with the spawn data's equipment table.
+        }
+        if w.uuid_in_world(e.uuid) || (w.pending_passengers.any { p => w.uuid_in_world(p.uuid) }) {
+            w.pending_passengers.clear()
+            w.spawner_delay(mut s, owner)?
+            return
+        }
+        let spawned = e.id
+        let is_mob = e.mob.active
+        w.add_with_passengers(e)
+        w.level_event(vanilla.level_event.PARTICLES_MOBBLOCK_SPAWN, pos.x, pos.y, pos.z, 0)
+        w.game_event_by(vanilla.id.game_event.ENTITY_PLACE, block_center(core.BlockPos { x: bx, y: by, z: bz }), .Some(spawned), .None)
+        if is_mob { w.entity_event_id(spawned, vanilla.entity_event.SILVERFISH_MERGE_ANIM) }
+        delay = true
+    }
+    if delay { w.spawner_delay(mut s, owner)? }
+}

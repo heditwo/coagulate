@@ -24,4 +24,5 @@ mkdir -p "$classes" "$out"
 run="$cache/entity/oracle-run-$version"
 mkdir -p "$run"
 (cd "$run" && "$java" -Xmx1G -cp "$classes:$cp" coagulate.oracle.Main "$out")
+(cd "$run" && "$java" -Xmx512m -cp "$classes:$cp" coagulate.dragon.DragonOracle "$out/dragon_paths.jsonl")
 echo "vectors in $out"

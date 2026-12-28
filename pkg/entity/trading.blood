@@ -1,0 +1,295 @@
+// Trading with villagers (vanilla Villager.mobInteract, AbstractVillager.notifyTrade,
+// MerchantOffer.satisfiedBy/take, MerchantOffers.getRecipeFor, MerchantContainer.updateSellItem):
+// the server keeps the merchant menu and its slots, and calls these for the merchant side.
+namespace entity
+
+/// One offer as the merchant offers event shows it (`MerchantOffer.STREAM_CODEC` values).
+pub struct TradeOffer {
+    pub buy: ItemCost
+    pub buy_b: Option<ItemCost> = .None
+    pub sell: component.Stack
+    pub out_of_stock: bool
+    pub uses: i32
+    pub max_uses: i32
+    pub xp: i32
+    pub special_price_diff: i32
+    pub price_multiplier: f32
+    pub demand: i32
+}
+
+/// What `Villager.mobInteract` did; `trading` asks the server to open the merchant menu, then to
+/// call `send_trade_offers` with its container id.
+@derive(Copy, Eq, Show)
+pub struct VillagerInteraction {
+    pub result: InteractResult = .Pass
+    pub trading: bool = false
+    /// The villager level for the menu title and progress bar.
+    pub level: i32 = 1
+}
+
+/// `ItemCost.test`: the item and the exact components.
+pub fn item_cost_test(sch: component.Schemas, c: ItemCost, st: component.Stack) -> bool {
+    if st.is_empty() || st.item != c.item { return false }
+    for en in c.components.entries() {
+        let .Some(kind) = loot.component_id(sch, en.key) else { return false }
+        let .Some(have) = sch.get(st, kind) else { return false }
+        let a = nbt.Compound.new()
+        let b = nbt.Compound.new()
+        a.put("v", have.to_owned())
+        b.put("v", en.value.clone())
+        if !a.equivalent(b) { return false }
+    }
+    true
+}
+
+/// `ItemCost.itemStack` with a count.
+pub fn item_cost_stack(sch: component.Schemas, c: ItemCost, count: i32) -> component.Stack {
+    let st = component.Stack.of(c.item, count)
+    for en in c.components.entries() {
+        if loot.component_id(sch, en.key) is .Some(kind) { sch.set(mut st, kind, en.value.clone()) }
+    }
+    st
+}
+
+/// `MerchantOffer.getCostA`, `getCostB` and `assemble`.
+pub fn offer_cost_a(sch: component.Schemas, o: MerchantOffer) -> component.Stack { item_cost_stack(sch, o.buy, o.cost_a_count()) }
+
+pub fn offer_cost_b(sch: component.Schemas, o: MerchantOffer) -> component.Stack {
+    match o.buy_b {
+        .Some(b) => item_cost_stack(sch, b, b.count),
+        .None => component.Stack.empty(),
+    }
+}
+
+pub fn offer_result(sch: component.Schemas, o: MerchantOffer) -> component.Stack {
+    match try component.Stack.from_codec(sch, o.sell) {
+        .Ok(s) => s,
+        .Err(_) => component.Stack.empty(),
+    }
+}
+
+/// `MerchantOffer.satisfiedBy`.
+pub fn offer_satisfied_by(sch: component.Schemas, o: MerchantOffer, a: component.Stack, b: component.Stack) -> bool {
+    if !item_cost_test(sch, o.buy, a) || a.count < o.cost_a_count() { return false }
+    match o.buy_b {
+        .Some(c) => item_cost_test(sch, c, b) && b.count >= c.count,
+        .None => b.is_empty(),
+    }
+}
+
+/// `MerchantOffer.take`: shrinks the payment stacks.
+pub fn offer_take(sch: component.Schemas, o: MerchantOffer, mut a: component.Stack, mut b: component.Stack) -> bool {
+    if !offer_satisfied_by(sch, o, a, b) { return false }
+    a.count -= o.cost_a_count()
+    if o.buy_b is .Some(c) { b.count -= c.count }
+    true
+}
+
+/// `MerchantOffers.getRecipeFor`: an offer index.
+pub fn recipe_for(sch: component.Schemas, offers: Vec<MerchantOffer>, a: component.Stack, b: component.Stack, hint: i32) -> Option<u64> {
+    if hint > 0 && hint.to_u64() < offers.len() {
+        let i = hint.to_u64()
+        return if offer_satisfied_by(sch, offers[i], a, b) { .Some(i) } else { .None }
+    }
+    for i in 0..offers.len() {
+        if offer_satisfied_by(sch, offers[i], a, b) { return .Some(i) }
+    }
+    .None
+}
+
+/// The result of `MerchantContainer.updateSellItem`.
+pub struct SellUpdate {
+    /// The active offer index (it can be out of stock).
+    pub active: Option<u64> = .None
+    pub result: component.Stack = component.Stack.empty()
+    pub future_xp: i32 = 0
+    /// False when both payment slots are empty: vanilla then skips `notifyTradeUpdated`.
+    pub notify: bool = false
+}
+
+/// `MerchantContainer.updateSellItem` for the payment slots and the selected offer.
+pub fn update_sell_item(sch: component.Schemas, offers: Vec<MerchantOffer>, slot0: component.Stack, slot1: component.Stack, hint: i32) -> SellUpdate {
+    let a = if slot0.is_empty() { slot1.clone() } else { slot0.clone() }
+    let b = if slot0.is_empty() { component.Stack.empty() } else { slot1.clone() }
+    if a.is_empty() { return SellUpdate {} }
+    if offers.is_empty() { return SellUpdate { notify: true } }
+    let out = SellUpdate { notify: true }
+    let found = recipe_for(sch, offers, a, b, hint)
+    let usable = match found {
+        .Some(i) => !offers[i].is_out_of_stock(),
+        .None => false,
+    }
+    let pick = if usable { found } else {
+        out.active = found
+        recipe_for(sch, offers, b, a, hint)
+    }
+    if pick is .Some(i) {
+        if !offers[i].is_out_of_stock() {
+            out.active = .Some(i)
+            out.result = offer_result(sch, offers[i])
+            out.future_xp = offers[i].xp
+        }
+    }
+    out
+}
+
+priv fn trade_offer_view(sch: component.Schemas, o: MerchantOffer) -> TradeOffer {
+    TradeOffer {
+        buy: ItemCost { item: o.buy.item, count: o.buy.count, components: o.buy.components.clone() },
+        buy_b: match o.buy_b {
+            .Some(b) => .Some(ItemCost { item: b.item, count: b.count, components: b.components.clone() }),
+            .None => .None,
+        },
+        sell: offer_result(sch, o), out_of_stock: o.is_out_of_stock(), uses: o.uses, max_uses: o.max_uses,
+        xp: o.xp, special_price_diff: o.special_price_diff, price_multiplier: o.price_multiplier, demand: o.demand,
+    }
+}
+
+/// `Entity.makeSound` with a sound event: the pitch comes from the entity random.
+pub fn EntityWorld.play_entity_sound(mut w: EntityWorld, mut e: Entity, sound: str) {
+    let pitch = if e.is_baby() { (e.random.next_float() - e.random.next_float()) * 0.2f32 + 1.5f32 } else { (e.random.next_float() - e.random.next_float()) * 0.2f32 + 1.0f32 }
+    w.out.push(.Near { x: e.pos.x, y: e.pos.y, z: e.pos.z, range: 16.0, except: 0, event: .Sound { sound: sound_named(sound.clone()), source: sound_source("neutral"), pos: e.pos, volume: 1.0, pitch, seed: .None } })
+}
+
+
+/// `Villager.setUnhappy`.
+priv fn EntityWorld.villager_set_unhappy(mut w: EntityWorld, mut e: Entity) {
+    set_unhappy_counter(mut e, 40)
+    w.play_entity_sound(mut e, "minecraft:entity.villager.no")
+}
+
+/// `Villager.mobInteract`. `hero_amplifier` is the player's Hero of the Village amplifier.
+pub fn EntityWorld.villager_interact(mut w: EntityWorld, villager_id: i32, player: PlayerInfo, main_hand: bool, hero_amplifier: Option<i32>) -> VillagerInteraction {
+    let .Some(ev) = w.take(villager_id) else { return VillagerInteraction {} }
+    let e = ev
+    let out = w.villager_interact_with(mut e, player, main_hand, hero_amplifier)
+    w.put(e)
+    out
+}
+
+priv fn EntityWorld.villager_interact_with(mut w: EntityWorld, mut e: Entity, player: PlayerInfo, main_hand: bool, hero_amplifier: Option<i32>) -> VillagerInteraction {
+    if is_wandering_trader(e) { return w.trader_interact(mut e, player) }
+    if !is_villager(e) || !e.is_alive() || villager_state_view(e).trading_player.is_some() || is_sleeping(e) { return VillagerInteraction {} }
+    if e.is_baby() {
+        w.villager_set_unhappy(mut e)
+        return VillagerInteraction { result: .Success }
+    }
+    let no_offers = w.villager_offers(mut e).is_empty()
+    if main_hand && no_offers { w.villager_set_unhappy(mut e) }
+    // TODO(gameplay): the talked_to_villager statistic for the main hand.
+    if no_offers { return VillagerInteraction { result: .Consume } }
+    update_special_prices(mut e, player.uuid, hero_amplifier)
+    let s = take_villager(mut e)
+    s.trading_player = .Some(player.id)
+    s.trading_player_uuid = .Some(player.uuid)
+    s.hero_amplifier = hero_amplifier
+    put_villager(mut e, s)
+    VillagerInteraction { result: .Success, trading: true, level: villager_data(e).level }
+}
+
+/// `Player.sendMerchantOffers` after the menu opened: the trading player gets the offers.
+pub fn EntityWorld.send_trade_offers(mut w: EntityWorld, villager_id: i32, container_id: i32) {
+    let .Some(ev) = w.take(villager_id) else { return }
+    let e = ev
+    let s = take_villager(mut e)
+    s.trading_container = container_id
+    put_villager(mut e, s)
+    w.emit_trade_offers(e)
+    w.put(e)
+}
+
+priv fn EntityWorld.emit_trade_offers(mut w: EntityWorld, e: Entity) {
+    let s = villager_state_view(e)
+    let .Some(player) = s.trading_player else { return }
+    let list: Vec<TradeOffer> = []
+    let sch = w.take_schemas()
+    if s.offers is .Some(offers) {
+        for o in offers { list.push(trade_offer_view(sch, o)) }
+    }
+    w.put_schemas(sch)
+    if list.is_empty() { return }
+    w.out.push(.ToPlayer { player, event: .MerchantOffers { container_id: s.trading_container, offers: list, level: merchant_menu_level(e), xp: s.xp, show_progress: !is_wandering_trader(e), can_restock: !is_wandering_trader(e) } })
+}
+
+/// The current offers of a villager (empty before the first interaction made them).
+pub fn EntityWorld.trade_offers(w: EntityWorld, villager_id: i32) -> Vec<MerchantOffer> {
+    let .Some(e) = w.get(villager_id) else { return [] }
+    match e.villager {
+        .Some(s) => s.offers.clone() ?? [],
+        .None => [],
+    }
+}
+
+/// `AbstractVillager.notifyTradeUpdated`: the yes or no sound when the result slot changes.
+pub fn EntityWorld.villager_trade_updated(mut w: EntityWorld, villager_id: i32, valid_trade: bool) {
+    let .Some(ev) = w.take(villager_id) else { return }
+    let e = ev
+    if e.mob.ambient_sound_time > -ambient_sound_interval(e) + 20 {
+        e.mob.ambient_sound_time = -ambient_sound_interval(e)
+        w.play_entity_sound(mut e, merchant_trade_updated_sound(e, valid_trade))
+    }
+    w.put(e)
+}
+
+/// `MerchantResultSlot.onTake` on the merchant side: when the payment pays for offer `index`
+/// (in either slot order) the stacks shrink and the villager notes the trade
+/// (`notifyTrade`: uses, ambient sound timer, XP, level up, the XP orb). Answers whether the
+/// trade happened.
+pub fn EntityWorld.villager_take_trade(mut w: EntityWorld, mut lvl: world.Level, villager_id: i32, index: u64, mut slot0: component.Stack, mut slot1: component.Stack) -> bool {
+    let .Some(ev) = w.take(villager_id) else { return false }
+    let e = ev
+    let offers = villager_state_view(e).offers ?? []
+    if index >= offers.len() {
+        w.put(e)
+        return false
+    }
+    let o = offers[index].clone()
+    let sch = w.take_schemas()
+    let took = offer_take(sch, o, mut slot0, mut slot1) || offer_take(sch, o, mut slot1, mut slot0)
+    w.put_schemas(sch)
+    if took { w.villager_notify_trade(mut lvl, mut e, index) }
+    w.put(e)
+    took
+}
+
+/// `AbstractVillager.notifyTrade` with `Villager.rewardTradeXp`.
+priv fn EntityWorld.villager_notify_trade(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, index: u64) {
+    let s = take_villager(mut e)
+    let offers = std.mem.take(mut s.offers) ?? []
+    offers[index].uses += 1
+    let o = offers[index].clone()
+    s.offers = .Some(offers)
+    let trader = s.trading_player_uuid ?? core.Uuid { hi: 0, lo: 0 }
+    put_villager(mut e, s)
+    e.mob.ambient_sound_time = -ambient_sound_interval(e)
+    let before = villager_data(e).level
+    let orb = if is_wandering_trader(e) { trader_reward_trade_xp(mut e, o) } else { w.villager_reward_trade_xp(mut e, o, trader) }
+    if villager_data(e).level != before {
+        let st = take_villager(mut e)
+        let hero = st.hero_amplifier
+        put_villager(mut e, st)
+        update_special_prices(mut e, trader, hero)
+        w.emit_trade_offers(e)
+    }
+    if orb > 0 {
+        let x = w.new_xp_orb(mut lvl, v3(e.pos.x, e.pos.y + 0.5, e.pos.z), ZERO, orb)
+        w.add(x)
+    }
+    // TODO(gameplay): the trade advancement trigger and the traded_with_villager statistic.
+}
+
+/// `MerchantMenu.removed` / `setTradingPlayer(null)`: the special prices go back to zero.
+pub fn EntityWorld.villager_stop_trading(mut w: EntityWorld, villager_id: i32) {
+    let .Some(ev) = w.take(villager_id) else { return }
+    let e = ev
+    let s = take_villager(mut e)
+    s.trading_player = .None
+    s.trading_player_uuid = .None
+    if std.mem.take(mut s.offers) is .Some(list) {
+        let offers = list
+        for i in 0..offers.len() { offers[i].special_price_diff = 0 }
+        s.offers = .Some(offers)
+    }
+    put_villager(mut e, s)
+    w.put(e)
+}

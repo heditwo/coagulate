@@ -1,0 +1,201 @@
+// Entity chunks as vanilla EntityStorage saves them: one record per chunk with the entities whose
+// section is in it, in section order, riders inside their vehicle.
+namespace entity
+
+/// What `EntityStorage.storeEntities` does for a chunk.
+pub enum EntityChunkWrite {
+    /// Nothing: the chunk was empty when it was last stored and is still empty.
+    Skip
+    /// `IOWorker.STORE_EMPTY`: the chunk record goes away.
+    Empty
+    /// `{DataVersion, Entities, Position}`.
+    Record(nbt.Compound)
+}
+
+priv fn entity_chunk_key(cx: i32, cz: i32) -> i64 { (cx.to_i64() << 32) | (cz.to_i64() & 0xFFFFFFFF) }
+
+/// The ids of the entities whose section is in chunk (cx, cz), in `EntitySectionStorage` order
+/// (section keys ascending as signed longs, then the order in the section).
+pub fn EntityWorld.entities_in_chunk(w: EntityWorld, cx: i32, cz: i32) -> Vec<i32> {
+    let keys: Vec<i64> = []
+    if w.section_columns.get_view(cx) is .Some(col) {
+        for k in col {
+            if section_key_z(k) == cz { keys.push(k) }
+        }
+    }
+    keys.sort()
+    let out: Vec<i32> = []
+    for k in keys {
+        let .Some(list) = w.sections.get_view(k) else { continue }
+        for id in list {
+            out.push(id)
+        }
+    }
+    out
+}
+
+/// `Entity.saveAsPassenger`: the `id`, then `saveWithoutId` with the riders.
+pub fn EntityWorld.save_with_passengers(w: EntityWorld, e: Entity) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.put_string("id", type_name(e.type_id))
+    for en in move w.save_entity_nbt(e).into_entries() {
+        c.put(en.key, en.value)
+    }
+    c
+}
+
+/// `Entity.saveWithoutId` with its `Passengers` list (riders in order, each with its own riders),
+/// as `/data get entity` prints it. Riders that are not in the entity world (players) are not saved.
+pub fn EntityWorld.save_entity_nbt(w: EntityWorld, e: Entity) -> nbt.Compound {
+    let c = save_without_id(e)
+    let riders: Vec<nbt.Tag> = []
+    for id in e.passengers {
+        if w.get_any(id) is .Some(p) { riders.push(nbt.Tag.compound(w.save_with_passengers(p))) }
+    }
+    if !riders.is_empty() { c.put("Passengers", nbt.Tag.list(riders)) }
+    c
+}
+
+/// `Entity.shouldBeSaved`: a live root entity (riders go with their vehicle, wherever they are),
+/// not a vehicle with exactly one player passenger.
+priv fn EntityWorld.should_be_saved(w: EntityWorld, e: Entity) -> bool {
+    if e.is_removed() || e.vehicle.is_some() { return false }
+    let players = e.passengers.find_index { p => w.players.any { q => q.id == p } }.is_some()
+    !(e.passengers.len() == 1 && players)
+}
+
+/// The root entities of chunk (cx, cz) that are saved (`storeChunkSections`' rootEntitiesToSave).
+pub fn EntityWorld.saved_roots_in_chunk(w: EntityWorld, cx: i32, cz: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for id in w.entities_in_chunk(cx, cz) {
+        if w.get(id) is .Some(e) && w.should_be_saved(e) { out.push(id) }
+    }
+    out
+}
+
+/// `EntityStorage.storeEntities` for chunk (cx, cz) with `storeChunkSections`' root entities:
+/// riders are saved inside their vehicle, also when they stand in another chunk.
+pub fn EntityWorld.entity_chunk_write(mut w: EntityWorld, cx: i32, cz: i32) -> EntityChunkWrite {
+    let key = entity_chunk_key(cx, cz)
+    let ids = w.saved_roots_in_chunk(cx, cz)
+    if ids.is_empty() {
+        if w.empty_entity_chunks.insert(key) { return .Empty }
+        return .Skip
+    }
+    let list: Vec<nbt.Tag> = []
+    for id in ids {
+        let .Some(e) = w.get(id) else { continue }
+        list.push(nbt.Tag.compound(w.save_with_passengers(e)))
+    }
+    let c = nbt.Compound.new()
+    c.put_int("DataVersion", vanilla.DATA_VERSION)
+    c.put("Entities", if list.is_empty() { nbt.Tag.empty_list(.End) } else { nbt.Tag.list(list) })
+    c.put("Position", nbt.Tag.IntArray { value: [cx, cz] })
+    let _ = w.empty_entity_chunks.remove(key)
+    .Record(c)
+}
+
+/// `EntityType.loadEntityRecursive`: the entity, then each rider with its own riders, pushed to
+/// `out` in load order, not yet in the world. A rider rides its vehicle
+/// (`startRiding(vehicle, true, false)`, linked here); a rider that vanilla refuses
+/// (`accepts_passengers`) stays by itself. With `place` (`SummonCommand`'s post-load step),
+/// each entity snaps to that position after its own load. False when the entity does not load.
+pub fn EntityWorld.load_entity_recursive(mut w: EntityWorld, c: nbt.Compound, place: Option<core.Vec3>, mut out: Vec<Entity>) -> bool {
+    let .Some(loaded) = w.load_from_nbt(c) else { return false }
+    let e = loaded
+    if place is .Some(p) {
+        e.set_pos(p.x, p.y, p.z)
+        e.set_old_pos_and_rot()
+    }
+    let vi = out.len()
+    out.push(e)
+    let .Some(riders) = c.get_list("Passengers") else { return true }
+    for t in riders {
+        let .Some(rc) = t.as_compound() else { continue }
+        let ri = out.len()
+        if !w.load_entity_recursive(rc.to_owned(), place, mut out) { continue }
+        if !accepts_passengers(out[vi]) { continue }
+        let vid = out[vi].id
+        let rid = out[ri].id
+        out[ri].data.set(data_pose(), DataValue.Pose(POSE_STANDING))
+        out[ri].vehicle = .Some(vid)
+        out[vi].passengers.push(rid)
+    }
+    true
+}
+
+/// The entity part of `SummonCommand.createEntity`: `loadEntityRecursive` with the `snapTo(pos)`
+/// post-load step. Answers the vehicle, not yet in the world; its riders (those that ride it,
+/// directly or not) wait in `pending_passengers` for `add_with_passengers`. Refused riders are
+/// dropped, as `tryAddFreshEntityWithPassengers` adds only `getSelfAndPassengers`.
+pub fn EntityWorld.load_for_summon(mut w: EntityWorld, c: nbt.Compound, pos: core.Vec3) -> Option<Entity> {
+    let loaded: Vec<Entity> = []
+    if !w.load_entity_recursive(c, .Some(pos), mut loaded) { return .None }
+    let riding: Vec<i32> = [loaded[0].id]
+    let root: Option<Entity> = .None
+    for e in move loaded {
+        if root.is_none() {
+            root = .Some(e)
+            continue
+        }
+        let .Some(v) = e.vehicle else { continue }
+        if !riding.contains(v) { continue }
+        riding.push(e.id)
+        w.pending_passengers.push(e)
+    }
+    root
+}
+
+/// `EntityStorage.loadEntities` for chunk (cx, cz) (`EntityType.loadEntitiesRecursive`): every
+/// loaded entity joins the world, also a rider that its vehicle refused. Answers the ids.
+pub fn EntityWorld.load_entity_chunk(mut w: EntityWorld, cx: i32, cz: i32, tag: nbt.Compound) -> Vec<i32> {
+    let added: Vec<i32> = []
+    let .Some(list) = tag.get_list("Entities") else { return added }
+    if list.is_empty() {
+        let _ = w.empty_entity_chunks.insert(entity_chunk_key(cx, cz))
+        return added
+    }
+    for t in list {
+        let .Some(c) = t.as_compound() else { continue }
+        let loaded: Vec<Entity> = []
+        if !w.load_entity_recursive(c.to_owned(), .None, mut loaded) { continue }
+        // Each loaded entity goes through addEntityUuid on its own: a taken UUID keeps it out of
+        // the world (its vehicle still holds it).
+        for e in move loaded {
+            let id = e.id
+            if w.register(e) { added.push(id) }
+        }
+    }
+    added
+}
+
+/// `PersistentEntitySectionManager.processChunkUnload` for chunk (cx, cz): each saved root entity
+/// of the chunk leaves the world with its riders (`getPassengersAndSelf`, `UNLOADED_TO_CHUNK`),
+/// also riders in another chunk; a rider in this chunk whose vehicle is elsewhere stays until its
+/// vehicle's chunk unloads. Answers the ids. Call it after the chunk's record was taken.
+pub fn EntityWorld.unload_entity_chunk(mut w: EntityWorld, cx: i32, cz: i32) -> Vec<i32> {
+    let gone: Vec<i32> = []
+    for id in w.saved_roots_in_chunk(cx, cz) {
+        w.unload_with_passengers(id, mut gone)
+    }
+    gone
+}
+
+priv fn EntityWorld.unload_with_passengers(mut w: EntityWorld, id: i32, mut gone: Vec<i32>) {
+    if w.detached.get_view(id) is .Some(d) {
+        let riders = d.passengers.clone()
+        let _ = w.detached.remove(id)
+        for r in riders {
+            w.unload_with_passengers(r, mut gone)
+        }
+        return
+    }
+    let .Some(e) = w.take(id) else { return }
+    let riders = e.passengers.clone()
+    e.set_removed(.UnloadedToChunk)
+    w.put(e)
+    gone.push(id)
+    for r in riders {
+        w.unload_with_passengers(r, mut gone)
+    }
+}

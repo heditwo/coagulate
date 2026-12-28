@@ -124,6 +124,40 @@ After the `meta MODE DIMENSION SEED MIN_Y HEIGHT structures|nostructures` line, 
 - `post CX CZ N X,Y,Z ...`: the post-processing positions, section by section, in list order (with the duplicates that vanilla keeps).
 - `ticks CX CZ N X,Y,Z,BLOCK,PRIORITY ...` and `fluidticks CX CZ N X,Y,Z,FLUID,PRIORITY ...`: the scheduled ticks in schedule order.
 - `blockentities CX CZ N X,Y,Z ...`: the block entity positions, sorted by y, z, x.
+## Feature steps oracle
+
+`FeatureStepsOracle.java` runs the vanilla `FEATURES` step (the `Decorator` of `FeatureOracle.java`, with structures) on chunks in an order that you give, in one shared world, as the chunk system does. After each step it writes every chunk of an area that has its terrain.
+
+```sh
+x570-run bash -c 'export PATH=$(dirname $(mise which java)):$PATH; ORACLE_MAIN=FeatureStepsOracle tools/oracles/worldgen/run.sh DIMENSION SEED X0 Z0 X1 Z1 CX CZ [CX CZ ...] [name=TAG]'
+```
+
+- `X0 Z0 X1 Z1`: the area of chunks to write, corners included.
+- `CX CZ ...`: the chunks to decorate, in order.
+
+The output file is `feature-steps-DIMENSION-SEED[-TAG].txt`. The first line is `meta steps DIMENSION SEED MIN_Y HEIGHT structures nbt`. Each step starts with `step N CX CZ`, then the chunk records of the area, in the format of the feature oracle. The tests (`pkg/worldgen/feature_order_tests.blood`) use:
+
+- `name=xmajor`: area `4 -4 8 0`, steps `5 -3 5 -2 5 -1 6 -3 6 -2 6 -1 7 -3 7 -2 7 -1`.
+- `name=jfr`: area `4 -4 8 0`, steps `7 -2 5 -3 5 -2 5 -1 6 -3 6 -2 6 -1 7 -3 7 -1`.
+
+## Proto chunk sample
+
+`proto_sample.py` gives the saved proto chunks of a new vanilla world (seed 12345). Run `capture` on the x570 only.
+
+```sh
+python3 tools/oracles/worldgen/proto_sample.py capture 12345 ~/.cache/coagulate/worldgen-vectors/proto-sample-12345 [--jfr]
+python3 tools/oracles/worldgen/proto_sample.py text ~/.cache/coagulate/worldgen-vectors/proto-sample-12345/region 12345 ~/.cache/coagulate/worldgen-vectors/proto-sample-12345.txt
+```
+
+- `capture` starts a private server as `locate_oracle.py` does, waits for `Done`, runs `save-all flush`, stops the server and copies the overworld region files to `OUT_DIR/region`. With `--jfr`, the server runs with `--jfrProfile`, and `OUT_DIR/steps.txt` gets one line for each `minecraft.ChunkGeneration` event, in start order: `START_NS DURATION_NS CX CZ STATUS THREAD`.
+- `text` writes `meta proto-sample SEED -64 384`, then a `status CX CZ STATUS` line for each saved chunk. For each proto chunk that has heightmaps or `PostProcessing`, it also writes `chunk CX CZ STATUS SECTIONS`, `heightmap TYPE LONGS...` in saved order, and `post SECTION OFFSETS...` for each section that has offsets.
+
+The kept captures in `~/.cache/coagulate/worldgen-vectors/` are:
+
+- `proto-sample-12345/`: a plain start; the region files are directly in the folder. Two more plain starts gave the same chunks.
+- `spawn-order-12345/`: a start with `--jfr` (`region/`, `steps.txt`). Its saved chunks differ from the plain starts in 17 chunks, because the first `FEATURES` step depends on thread timing (see `pkg/worldgen/README.md`, Decisions).
+
+`test_proto_sample.py` has the unit tests.
 ## Spawn chunk oracle
 
 `SpawnChunkOracle.java` gives the ground truth for the `SPAWN` chunk status (`NoiseBasedChunkGenerator.spawnOriginalMobs`, `NaturalSpawner.spawnMobsForChunkGeneration`). It uses the feature oracle to make the 3 × 3 chunks around each target to `FEATURES` (without structures: some structure blocks need registries that the oracle does not bind). Then it lights them as the chunk map does before `SPAWN`: `initializeLight` for the 3 × 3 chunks in one batch, then `lightChunk` for the target. Then it runs the vanilla spawn step on the target.

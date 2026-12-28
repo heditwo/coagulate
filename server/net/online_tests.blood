@@ -28,6 +28,7 @@ test "online login checks proof and identity and switches both streams at Option
     provide { std.sys.Host } {
         let r = auth_reactor()
         let auth = coagulate.online.Auth {}
+        r.policy.check_duplicates = true
         auth.prevent_proxy = true
         let c = auth_conn()
         c.game.state = .Handshaking
@@ -78,6 +79,8 @@ test "online login checks proof and identity and switches both streams at Option
         first.push_bytes(c.inbox.view_of()[0..end - 1])
         c.inbox = first
         assert feed_game(r, mut auth, 9, mut c, mut events) == .Open
+        assert c.game.state == .Login && !c.game.pending_login.is_empty()
+        release_login(mut auth, 9, mut c)
         assert c.game.state == .LoginAck
         let size = c.outbox.len()
         let wire = c.outbox.slice_mut(0, size)
@@ -147,7 +150,7 @@ test "online login rejects unexpected packets without activating a cipher" (seed
     let _ = login_frame(r, mut auth, mut login, seed, mut c, data)
     assert login.streams.is_empty()
 }
-test "online key rotation keeps the session id and pending challenges" {
+test "online key rotation keeps pending challenges" {
     provide { std.sys.Host } {
         let a = coagulate.online.Auth {}
         let first = coagulate.online.Login {}
@@ -159,16 +162,15 @@ test "online key rotation keeps the session id and pending challenges" {
         assert a.challenge(mut first, 1, mut first_out)
         assert a.challenge(mut second, 1000000000, mut second_out)
         assert a.challenge(mut third, 61000000000, mut third_out)
-        assert first.session_id == third.session_id
         assert first.keys[0].public == second.keys[0].public
         assert first.keys[0].public != third.keys[0].public
         assert first.salt != second.salt
         a.logins.insert(1, move first)
         a.logins.insert(2, move second)
         a.remove(1)
-        assert a.session_id == .Some(third.session_id)
+        assert a.logins.contains(2)
         a.remove(2)
-        assert a.session_id.is_none()
+        assert a.logins.is_empty()
     }
 }
 
@@ -203,7 +205,7 @@ test "online authentication emits the vanilla options, compression and signed pr
                 .SetCompression(p) => r.policy.compression_threshold = p.threshold,
                 .Success(p) => {
                     assert p.properties.find_index({ prop => prop.name == "textures" && prop.signature.is_some() }).is_some()
-                    login.session_id = p.session_id
+                    r.policy.session_id = p.session_id
                     let profile = coagulate.online.Profile { uuid: p.uuid, name: p.name.clone(), properties: p.properties.clone() }
                     assert accept_answer(mut login, mut c, Answer { token: 1, profile: .Some(profile), unavailable: false }) == .Open
                     assert login.finish(mut c.game, r.status, r.policy, mut c.outbox) == .Open
@@ -470,4 +472,98 @@ test "an unsolicited login plugin response ends online login before authenticati
     assert feed_game(auth_reactor(), mut auth, 1, mut c, mut events) == .Finish
     assert next_login(mut c.outbox) is .Some(.Disconnect(d)) && d.reason_json == coagulate.session.json_translate("multiplayer.disconnect.unexpected_query_response", [])
     assert auth.pending.is_empty() && auth.preparing.is_empty() && events.is_empty()
+}
+
+test "online and offline Login Finished share a random session UUID across overlapping connections" {
+    provide { std.sys.Host } {
+        let r = auth_reactor()
+        r.policy.compression_threshold = -1
+        assert r.open_game()
+        let id = r.policy.session_id
+        assert id.hi & 0xf000 == 0x4000 && id.lo >> 62 == 2
+        let first = auth_conn()
+        first.game.name = "Alex"
+        first.game.uuid = core.offline_uuid("Alex")
+        let login = coagulate.online.Login {}
+        assert login.finish(mut first.game, r.status, r.policy, mut first.outbox) == .Open
+        assert next_login(mut first.outbox) is .Some(.Success(a)) && a.session_id == id
+        assert r.open_game()
+        r.close_game()
+        r.policy.online_mode = false
+        let other = auth_conn()
+        let events: Vec<coagulate.session.Event> = []
+        assert queue_login(mut other, .Start(protocol.LoginStart { name: "Steve", uuid: core.Uuid.nil() }))
+        let auth = coagulate.online.Auth {}
+        assert feed_game(r, mut auth, 2, mut other, mut events) == .Open
+        assert next_login(mut other.outbox) is .Some(.Success(b)) && b.session_id == id && b.uuid != first.game.uuid
+        r.close_game()
+        assert r.policy.session_id == core.Uuid.nil()
+        assert r.open_game()
+        assert r.policy.session_id != id
+        r.close_game()
+    }
+}
+
+test "player bans precede the whitelist and IP bans precede capacity on both login paths" {
+    let r = auth_reactor()
+    r.policy.access.white_list = true
+    r.status.online_players = r.status.max_players
+    let id = core.offline_uuid("Alex")
+    let ip = "127.0.0.1"
+    r.policy.bans.players.insert(id.text(), coagulate.session.Ban { reason: .Some("No <>&\"") })
+    r.policy.bans.ips.insert(ip.clone(), coagulate.session.Ban { expires_ms: .Some(1000), expiration: "2031-01-02 at 05:00:00 GMT-05:00" })
+    let want = r#"{"translate":"multiplayer.disconnect.banned.reason","with":["No <>&\""]}"#
+    let want_ip = r#"{"translate":"multiplayer.disconnect.banned_ip.reason","with":[{"translate":"multiplayer.disconnect.banned.reason.default"}],"extra":[{"translate":"multiplayer.disconnect.banned_ip.expiration","with":["2031-01-02 at 05:00:00 GMT-05:00"]}]}"#
+    let first = auth_conn()
+    first.game.uuid = id
+    first.game.peer_ip = ip.clone()
+    let login = coagulate.online.Login {}
+    assert login.finish(mut first.game, r.status, r.policy, mut first.outbox) == .Finish
+    assert next_login(mut first.outbox) is .Some(.Disconnect(d)) && d.reason_json == want
+    assert first.outbox.is_empty()
+    r.policy.online_mode = false
+    for step in 0..4 {
+        if step == 1 { r.policy.bans.players = Map.new() }
+        if step == 2 { r.policy.access.allowed.push(id); r.policy.wall_ms = 1000 }
+        if step == 3 { r.policy.wall_ms = 1001 }
+        let c = auth_conn()
+        c.game = coagulate.session.Session {}
+        c.peer_ip = ip.clone()
+        let h = protocol.Handshake { protocol_version: protocol.PROTOCOL_VERSION, server_address: "localhost", server_port: 25565, intent: .Login }
+        assert coagulate.session.push_payload(mut c.inbox, h.payload()?, c.game.compression)
+        assert queue_login(mut c, .Start(protocol.LoginStart { name: "Alex", uuid: core.Uuid.nil() }))
+        let auth = coagulate.online.Auth {}
+        let events: Vec<coagulate.session.Event> = []
+        assert feed_game(r, mut auth, 1, mut c, mut events) == .Finish
+        let expected = [want.clone(), r#"{"translate":"multiplayer.disconnect.not_whitelisted"}"#, want_ip.clone(), r#"{"translate":"multiplayer.disconnect.server_full"}"#]
+        assert next_login(mut c.outbox) is .Some(.Disconnect(reply)) && reply.reason_json == expected[step]
+        assert c.outbox.is_empty() && events.is_empty()
+    }
+}
+
+test "a pipelined login acknowledgement waits for duplicate removal under request pressure" {
+    let r = auth_reactor()
+    r.policy.online_mode = false
+    r.policy.check_duplicates = true
+    let c = auth_conn()
+    let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move requests)
+    assert requests.try_send(.Leave { conn: 1 }).is_ok()
+    assert queue_login(mut c, .Start(protocol.LoginStart { name: "Alex", uuid: core.Uuid.nil() }))
+    assert queue_login(mut c, .Acknowledged)
+    process(mut r, 2, mut c, requests)
+    assert c.waiting && !c.inbox.is_empty() && r.backlog.holds(2)
+    assert next_login(mut c.outbox) is .Some(.SetCompression(_))
+    assert c.outbox.is_empty()
+    assert requests.try_recv() is .Ok(.Leave { conn: 1 })
+    flush_requests(mut r, requests)
+    assert requests.try_recv() is .Ok(.CheckDuplicate { conn: 2, uuid }) && uuid == core.offline_uuid("Alex")
+    release_login(mut r.auth, 2, mut c)
+    assert c.waiting && next_login(mut c.outbox) is .Some(.Success(_))
+    r.conns.insert(2, move c)
+    r.deferred.push_back(.ResumeLogin { conn: 2 })
+    flush_requests(mut r, requests)
+    let .Some(resumed) = r.conns.remove(2) else { assert false; return }
+    assert !resumed.waiting && resumed.inbox.is_empty() && resumed.game.state == .KnownPacks
+    assert !resumed.outbox.is_empty() && r.paused == [2u64]
 }

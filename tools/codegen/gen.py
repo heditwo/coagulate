@@ -19,6 +19,8 @@ from generator.common import check, GenError, REPO, TEMPLATES
 from generator.config import emit_config, emit_dimensions
 from generator.data_pack import emit_data_pack, emit_structure_templates
 from generator.extracted import emit_entity_details, emit_extracted_misc, emit_sound_sets
+from generator.java import emit_java
+from generator.sulfur import emit_sulfur_cube_archetypes
 from generator.files import locked, replace_file
 from generator.harness import write_harness_json
 from generator.items import emit_items, emit_lang, load_lang
@@ -216,6 +218,8 @@ def main():
         "extracted_data.blood": emit_extracted_misc(m, src),
         "entity_data.blood": emit_entity_details(m, src),
         "sound_set_data.blood": emit_sound_sets(m, src),
+        "java_data.blood": emit_java(m, src),
+        "sulfur_cube_archetype_data.blood": emit_sulfur_cube_archetypes(gen_dir, m, src),
         "data_pack_data.blood": emit_data_pack(gen_dir, src, m),
         "structure_template_data.blood": emit_structure_templates(jar, src),
     }

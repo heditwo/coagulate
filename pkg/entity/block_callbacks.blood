@@ -1,0 +1,416 @@
+// The block callbacks that vanilla calls from entity code: Block.stepOn, Block.fallOn,
+// BlockBehaviour.entityInside and BlockState.onProjectileHit, with vanilla's conditions. The
+// entity side answers what the block asks about the entity; block code in pkg/blocks runs with
+// the entity boxes published and the level random handed over (`before_block_code`).
+// Entities here are never players (players live in the server), so the player branches of the
+// conditions (spawn protection, adventure mode) apply only to projectile owners.
+namespace entity
+
+/// `Entity.isSteppingCarefully` (`isShiftKeyDown`).
+pub fn is_stepping_carefully(e: Entity) -> bool { e.shared_flag(FLAG_SHIFT_KEY_DOWN) }
+
+/// `TurtleEggBlock.canDestroyEgg` for an entity of the entity world.
+priv fn EntityWorld.can_destroy_egg(w: EntityWorld, e: Entity) -> bool {
+    if e.type_id == vanilla.id.entity_type.TURTLE || e.type_id == vanilla.id.entity_type.BAT { return false }
+    e.is_living() && w.env.mob_griefing
+}
+
+/// `MinecraftServer.isUnderSpawnProtection` for a player at a block column.
+pub fn EntityWorld.under_spawn_protection(w: EntityWorld, p: PlayerInfo, x: i32, z: i32) -> bool {
+    let sp = w.env.spawn_protection
+    if sp.radius <= 0 || p.op { return false }
+    std.num.max(jabs_i32(x - sp.center.x), jabs_i32(z - sp.center.z)) <= sp.radius
+}
+
+priv fn jabs_i32(v: i32) -> i32 { if v < 0 { -v } else { v } }
+
+/// Runs one block call with the boxes published and the level random handed to the level.
+priv fn EntityWorld.block_call_begin(w: EntityWorld, mut lvl: world.Level, e: Entity) { w.before_block_code(mut lvl, e) }
+
+priv fn EntityWorld.block_call_end(mut w: EntityWorld, lvl: world.Level) { w.borrow_random(lvl) }
+
+// ---- stepOn ----
+
+/// `Block.stepOn` of the block under an entity on the ground (`Entity.applyEffectsFromBlocks`,
+/// `getOnPosLegacy`), before the entity checks the blocks it is inside.
+pub fn EntityWorld.block_step_on(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity, state: u32, x: i32, y: i32, z: i32) needs { blocks.Host } {
+    match bcx.kind(state) {
+        .Magma => {
+            if !is_stepping_carefully(e) && e.is_living() { let _ = w.hurt(mut e, .HotFloor, 1.0) }
+        },
+        .Slime => {
+            let dy = jabs(e.delta.y)
+            if dy < 0.1 && !is_stepping_carefully(e) {
+                let scale = 0.4 + dy * 0.2
+                e.delta = e.delta.multiply3(scale, 1.0, scale)
+            }
+        },
+        .BrittleIce => {
+            let cracks = e.is_living() && !w.type_is(e, "does_not_break_brittle_ice") && w.env.mob_griefing
+            w.block_call_begin(mut lvl, e)
+            bcx.brittle_ice_step_on(mut lvl, state, x, y, z, cracks)
+            w.block_call_end(lvl)
+        },
+        .TurtleEgg => {
+            if !is_stepping_carefully(e) {
+                let can = w.can_destroy_egg(e)
+                w.block_call_begin(mut lvl, e)
+                bcx.turtle_egg_step_on(mut lvl, state, x, y, z, can)
+                w.block_call_end(lvl)
+            }
+        },
+        .RedStoneOre => {
+            if !is_stepping_carefully(e) {
+                w.block_call_begin(mut lvl, e)
+                bcx.redstone_ore_interact(mut lvl, state, x, y, z)
+                w.block_call_end(lvl)
+            }
+        },
+        .SculkSensor | .CalibratedSculkSensor => {
+            // TODO(blocks): `SculkSensorBlock.stepOn` (an active-capable sensor that is not stepped
+            // on by a warden schedules a step vibration from the entity).
+        },
+        // `SculkShriekerBlock.stepOn` answers only players and what players control or shot.
+        _ => {},
+    }
+}
+
+// ---- fallOn ----
+
+/// `Block.fallOn` of the block that an entity lands on, with the overrides of the blocks, then
+/// `causeFallDamage` of the entity with the distance and multiplier that the block gives.
+pub fn EntityWorld.block_fall_on(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity, state: u32, pos: (i32, i32, i32), fall: f64) needs { blocks.Host } {
+    let (x, y, z) = pos
+    let b = block_of(state)
+    match bcx.kind(state) {
+        .Hay => { let _ = w.cause_fall_damage_of(mut lvl, mut e, fall, 0.2, .Fall) },
+        .Honey => {
+            w.entity_sound_at(e, "minecraft:block.honey_block.slide", 1.0, 1.0)
+            w.entity_event(e, vanilla.entity_event.HONEY_JUMP)
+            if w.cause_fall_damage_of(mut lvl, mut e, fall, 0.2, .Fall) && !e.is_silent() {
+                if vanilla.block.sound_type(state) is .Some(st) {
+                    if st.fall_sound is .Some(fs) { w.entity_sound_event(e, fs, st.volume * 0.5f32, st.pitch * 0.75f32) }
+                }
+            }
+        },
+        // `isSuppressingBounce` is the shift key of players only.
+        .Slime => { let _ = w.cause_fall_damage_of(mut lvl, mut e, fall, 0.0, .Fall) },
+        .PowderSnow => {
+            if !(fall < 4.0) && e.is_living() { w.entity_sound_at(e, fall_damage_sound(e, if fall < 7.0 { 0 } else { 5 }), 1.0, 1.0) }
+        },
+        .Farmland => {
+            let trample = e.is_living() && w.env.mob_griefing
+            w.block_call_begin(mut lvl, e)
+            bcx.farmland_fall_on(mut lvl, state, x, y, z, e.id, fall, trample, e.width, e.height)
+            w.block_call_end(lvl)
+            w.base_fall_on(mut lvl, mut e, b, fall)
+        },
+        .TurtleEgg => {
+            if !is_zombie_type(e.type_id) {
+                let can = w.can_destroy_egg(e)
+                w.block_call_begin(mut lvl, e)
+                bcx.turtle_egg_fall_on(mut lvl, state, x, y, z, can)
+                w.block_call_end(lvl)
+            }
+            w.base_fall_on(mut lvl, mut e, b, fall)
+        },
+        .PointedDripstone | .Icicle => {
+            if tip_up(state) && (vanilla.block.value(state, "thickness") ?? "") == "tip" {
+                let _ = w.cause_fall_damage_of(mut lvl, mut e, fall + 2.5, 2.0, .Stalagmite)
+            } else {
+                w.base_fall_on(mut lvl, mut e, b, fall)
+            }
+        },
+        _ => w.base_fall_on(mut lvl, mut e, b, fall),
+    }
+}
+
+/// `Block.fallOn`: the fall distance less the block's fall distance reduction.
+priv fn EntityWorld.base_fall_on(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, b: u32, fall: f64) {
+    let reduction: f32 = if w.tags.has(vanilla.Registry.BLOCK, "beds", b) || b == vanilla.id.block.SHELF_MUSHROOM { 0.5 } else { 0.0 }
+    let _ = w.cause_fall_damage_of(mut lvl, mut e, fall * (1.0f32 - reduction).to_f64(), 1.0, .Fall)
+}
+
+/// `Entity.causeFallDamage` with the type overrides: living entities, creepers (the swell),
+/// falling blocks (they hurt what they land on). Other entities take none.
+/// TODO(entity): `propagateFallToPassengers` of vehicles.
+priv fn EntityWorld.cause_fall_damage_of(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, fall: f64, multiplier: f32, kind: DamageKind) -> bool {
+    if e.is_living() {
+        let hurt = w.cause_fall_damage(mut lvl, mut e, fall, multiplier, DamageSource { kind })
+        if e.type_id == vanilla.id.entity_type.CREEPER { creeper_after_fall(mut e, fall) }
+        return hurt
+    }
+    if e.kind is .FallingBlock(_) { w.falling_block_cause_fall_damage(mut lvl, mut e, fall) }
+    false
+}
+
+// ---- entityInside ----
+
+/// `BlockBehaviour.entityInside` of the blocks whose effect is not redstone or powder snow.
+pub fn EntityWorld.block_entity_inside_more(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity, state: u32, x: i32, y: i32, z: i32, mut c: InsideCollector) needs { blocks.Host } {
+    let b = block_of(state)
+    match bcx.kind(state) {
+        .Fire | .SoulFire => {
+            c.apply(.ClearFreeze)
+            c.apply(.FireIgnite)
+            c.run_after(.FireIgnite, .FireHurt(if b == vanilla.id.block.SOUL_FIRE { 2.0 } else { 1.0 }))
+        },
+        .Campfire => {
+            if (vanilla.block.value(state, "lit") ?? "false") == "true" && e.is_living() {
+                let _ = w.hurt(mut e, .Campfire, if b == vanilla.id.block.SOUL_CAMPFIRE { 2.0 } else { 1.0 })
+            }
+        },
+        .Cactus => { let _ = w.hurt(mut e, .Cactus, 1.0) },
+        .SweetBerryBush => {
+            if e.is_living() && e.type_id != vanilla.id.entity_type.FOX && e.type_id != vanilla.id.entity_type.BEE {
+                make_stuck_in_block(mut e, v3(0.8f32.to_f64(), 0.75, 0.8f32.to_f64()))
+                if (vanilla.block.value(state, "age") ?? "0") != "0" {
+                    let m = e.old_position().subtract(e.pos)
+                    if m.horizontal_distance_sqr() > 0.0 && (jabs(m.x) >= 0.003f32.to_f64() || jabs(m.z) >= 0.003f32.to_f64()) {
+                        let _ = w.hurt(mut e, .SweetBerryBush, 1.0)
+                    }
+                }
+            }
+        },
+        .Web => {
+            let weaving = e.is_living() && e.has_effect(vanilla.id.mob_effect.WEAVING)
+            make_stuck_in_block(mut e, if weaving { v3(0.5, 0.25, 0.5) } else { v3(0.25, 0.05f32.to_f64(), 0.25) })
+        },
+        .WitherRose => {
+            if w.env.difficulty != DIFFICULTY_PEACEFUL && e.is_living() && !w.invulnerable_to_base(e, DamageSource { kind: .Wither }) {
+                let _ = w.add_effect(mut e, EffectInstance { effect: vanilla.id.mob_effect.WITHER, duration: 40 })
+            }
+        },
+        .Eyeblossom => {
+            let attracts = w.tags.has(vanilla.Registry.BLOCK, "bee_attractive", b) && (vanilla.block.value(state, "waterlogged") ?? "false") != "true"
+            if w.env.difficulty != DIFFICULTY_PEACEFUL && e.type_id == vanilla.id.entity_type.BEE && attracts && !e.has_effect(vanilla.id.mob_effect.POISON) {
+                let _ = w.add_effect(mut e, EffectInstance { effect: vanilla.id.mob_effect.POISON, duration: 25 })
+            }
+        },
+        .Crop | .Beetroot | .Carrot | .Potato | .TorchflowerCrop => {
+            if e.type_id == vanilla.id.entity_type.RAVAGER && w.env.mob_griefing {
+                w.block_call_begin(mut lvl, e)
+                let _ = bcx.destroy_block(mut lvl, x, y, z, true, 512)
+                w.block_call_end(lvl)
+            }
+        },
+        .LilyPad => {
+            if e.kind is .Boat(_) {
+                w.block_call_begin(mut lvl, e)
+                let _ = bcx.destroy_block(mut lvl, x, y, z, true, 512)
+                w.block_call_end(lvl)
+            }
+        },
+        .LavaCauldron => {
+            c.apply(.ClearFreeze)
+            c.apply(.LavaIgnite)
+            c.run_after(.LavaIgnite, .LavaHurt)
+        },
+        .LayeredCauldron => {
+            c.run_before(.Extinguish, .CauldronOnFire(x, y, z))
+            c.apply(.Extinguish)
+        },
+        .Button => {
+            if w.tags.has(vanilla.Registry.BLOCK, "wooden_buttons", b) && (vanilla.block.value(state, "powered") ?? "false") != "true" {
+                w.block_call_begin(mut lvl, e)
+                bcx.button_check_pressed(mut lvl, state, x, y, z)
+                w.block_call_end(lvl)
+            }
+        },
+        .BigDripleaf => {
+            w.block_call_begin(mut lvl, e)
+            bcx.dripleaf_entity_inside(mut lvl, state, x, y, z, e.on_ground, e.pos.y)
+            w.block_call_end(lvl)
+        },
+        .Frogspawn => {
+            if e.kind is .FallingBlock(_) {
+                w.block_call_begin(mut lvl, e)
+                bcx.frogspawn_falling_block_inside(mut lvl, x, y, z)
+                w.block_call_end(lvl)
+            }
+        },
+        // TODO(entity): honey block slides, bubble columns, end portals, end gateways and nether
+        // portals; TODO(gameplay): hoppers take item entities (`HopperBlockEntity.entityInside`).
+        _ => {},
+    }
+}
+
+/// `Entity.makeStuckInBlock`.
+pub fn make_stuck_in_block(mut e: Entity, speed: core.Vec3) {
+    e.fall_distance = 0.0
+    e.stuck_speed = speed
+}
+
+/// `BaseFireBlock.fireIgnite` (the FIRE_IGNITE effect) for an entity that is not a player.
+pub fn fire_ignite(mut e: Entity) {
+    if fire_immune(e) { return }
+    if e.remaining_fire_ticks < 0 { e.remaining_fire_ticks += 1 }
+    if e.remaining_fire_ticks >= 0 { ignite_for_ticks(mut e, 160) }
+}
+
+// ---- onProjectileHit ----
+
+/// The owner of a projectile as `Projectile.getOwner` finds it.
+priv enum ProjectileOwner {
+    None
+    Player(PlayerInfo)
+    Entity(i32)
+}
+
+priv fn EntityWorld.owner_of_projectile(w: EntityWorld, e: Entity) -> ProjectileOwner {
+    let .Some(b) = projectile_base(e) else { return .None }
+    let .Some(u) = b.owner else { return .None }
+    if w.player_by_uuid(u) is .Some(p) { return .Player(p) }
+    if w.get(b.owner_id) is .Some(o) && o.uuid == u { return .Entity(b.owner_id) }
+    match w.find_uuid(u) {
+        .Some(id) => .Entity(id),
+        .None => .None,
+    }
+}
+
+/// `Projectile.mayInteract`: a player owner outside spawn protection, no owner, or the
+/// mob_griefing game rule. TODO(world): the world border of `ServerLevel.mayInteract`.
+priv fn EntityWorld.projectile_may_interact(w: EntityWorld, e: Entity, x: i32, z: i32) -> bool {
+    match w.owner_of_projectile(e) {
+        .Player(p) => !w.under_spawn_protection(p, x, z),
+        .None => true,
+        .Entity(_) => w.env.mob_griefing,
+    }
+}
+
+/// `Projectile.mayBreak`: an impact projectile, the projectiles_can_break_blocks game rule and
+/// `ownerCanBreakBlock`. TODO(entity): the `can_break` predicate of the projectile.
+priv fn EntityWorld.projectile_may_break(mut w: EntityWorld, e: Entity) -> bool {
+    if !w.type_is(e, "impact_projectiles") || !w.env.projectiles_can_break_blocks { return false }
+    match w.owner_of_projectile(e) {
+        .Player(p) => p.may_build,
+        .None => !w.env.default_adventure,
+        .Entity(_) => w.env.mob_griefing,
+    }
+}
+
+/// `Projectile.onHitBlock`: `BlockState.onProjectileHit` of the hit block.
+pub fn EntityWorld.projectile_hit_block(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, e: Entity, hit: BlockHit) needs { blocks.Host } {
+    let x = hit.x
+    let y = hit.y
+    let z = hit.z
+    let state = block(mut lvl, x, y, z)
+    match bcx.kind(state) {
+        .Bell => {
+            let source: i32 = match w.owner_of_projectile(e) {
+                .Player(p) => p.id,
+                _ => -1,
+            }
+            w.block_call_begin(mut lvl, e)
+            let _ = bcx.bell_on_hit(mut lvl, state, x, y, z, hit.direction.ordinal().to_u64(), hit.location.y - y.to_f64(), source)
+            w.block_call_end(lvl)
+        },
+        .BigDripleaf => {
+            w.block_call_begin(mut lvl, e)
+            bcx.dripleaf_projectile_hit(mut lvl, state, x, y, z)
+            w.block_call_end(lvl)
+        },
+        .Campfire => {
+            if e.is_on_fire() && w.projectile_may_interact(e, x, z) {
+                w.block_call_begin(mut lvl, e)
+                bcx.campfire_projectile_hit(mut lvl, state, x, y, z)
+                w.block_call_end(lvl)
+            }
+        },
+        .ChorusFlower => {
+            if w.projectile_may_interact(e, x, z) && w.projectile_may_break(e) {
+                w.block_call_begin(mut lvl, e)
+                let _ = bcx.destroy_block(mut lvl, x, y, z, true, 512)
+                w.block_call_end(lvl)
+            }
+        },
+        .PointedDripstone | .Icicle => {
+            let trident = e.type_id == vanilla.id.entity_type.TRIDENT && e.delta.length() > 0.6
+            if w.projectile_may_interact(e, x, z) && w.projectile_may_break(e) && trident {
+                w.block_call_begin(mut lvl, e)
+                let _ = bcx.destroy_block(mut lvl, x, y, z, true, 512)
+                w.block_call_end(lvl)
+            }
+        },
+        .Tnt => {
+            if e.is_on_fire() && w.projectile_may_interact(e, x, z) && w.prime_tnt_block(e, x, y, z) {
+                w.block_call_begin(mut lvl, e)
+                let _ = bcx.remove_block(mut lvl, x, y, z, false)
+                w.block_call_end(lvl)
+            }
+        },
+        .Amethyst | .BuddingAmethyst | .AmethystCluster => {
+            let pitch = 0.5f32 + w.random.next_float() * 1.2f32
+            bcx.play_block_sound(mut lvl, x, y, z, "minecraft:block.amethyst_block.chime", 1.0, pitch, -1)
+        },
+        .DecoratedPot => {
+            let may_break = w.projectile_may_interact(e, x, z) && w.projectile_may_break(e)
+            w.block_call_begin(mut lvl, e)
+            bcx.pot_projectile_hit(mut lvl, state, x, y, z, may_break)
+            w.block_call_end(lvl)
+        },
+        .Target => {
+            let owner: i32 = match w.owner_of_projectile(e) {
+                .Player(p) => p.id,
+                _ => -1,
+            }
+            w.block_call_begin(mut lvl, e)
+            // TODO(gameplay): CriteriaTriggers.TARGET_BLOCK_HIT with the answered strength.
+            let _ = bcx.target_projectile_hit(mut lvl, state, x, y, z, hit.direction.ordinal().to_u64(), hit.location.x, hit.location.y, hit.location.z, is_arrow(e), owner)
+            w.block_call_end(lvl)
+        },
+        .Candle | .CandleCake => {
+            w.block_call_begin(mut lvl, e)
+            bcx.candle_projectile_hit(mut lvl, state, x, y, z, e.is_on_fire())
+            w.block_call_end(lvl)
+        },
+        _ => {},
+    }
+}
+
+/// `TntBlock.prime` with the projectile's living owner: a primed TNT at the block, its sound
+/// and the `prime_fuse` game event. False with the tnt_explodes game rule off.
+/// TODO(entity): an adventure mode owner needs an arrow item that can break the block.
+priv fn EntityWorld.prime_tnt_block(mut w: EntityWorld, e: Entity, x: i32, y: i32, z: i32) -> bool {
+    if !w.env.tnt_explodes { return false }
+    let owner: Option<i32> = match w.owner_of_projectile(e) {
+        .Player(p) => .Some(p.id),
+        .Entity(id) => if w.is_living_id(id) { .Some(id) } else { .None },
+        .None => .None,
+    }
+    let owner_uuid: Option<core.Uuid> = match w.owner_of_projectile(e) {
+        .Player(p) => .Some(p.uuid),
+        .Entity(id) => match w.get(id) {
+            .Some(o) => if o.is_living() { .Some(o.uuid) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let tnt = w.new_tnt(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5, owner_uuid)
+    let at = tnt.pos
+    w.add(tnt)
+    w.out.push(.Near { x: at.x, y: at.y, z: at.z, range: 16.0, except: 0, event: .Sound { sound: sound_named("minecraft:entity.tnt.primed"), source: sound_source("block"), pos: at, volume: 1.0, pitch: 1.0, seed: .None } })
+    w.game_event_by(vanilla.id.game_event.PRIME_FUSE, block_center(core.BlockPos { x, y, z }), owner, .None)
+    true
+}
+
+/// `FireworkRocketEntity.onHitBlock`: the hit block's `entityInside` with no effect applier
+/// (`InsideBlockEffectApplier.NOOP`).
+pub fn EntityWorld.firework_hit_block_inside(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity, hit: BlockHit) needs { blocks.Host } {
+    let state = block(mut lvl, hit.x, hit.y, hit.z)
+    w.redstone_entity_inside(mut lvl, mut bcx, e, state, hit.x, hit.y, hit.z)
+    let dropped = InsideCollector {}
+    w.block_entity_inside_more(mut lvl, mut bcx, mut e, state, hit.x, hit.y, hit.z, mut dropped)
+}
+
+/// The EXTINGUISH runBefore of a layered cauldron: a burning entity that may interact there lowers
+/// the content (`LayeredCauldronBlock.handleEntityOnFireInside`).
+pub fn EntityWorld.cauldron_on_fire(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, e: Entity, x: i32, y: i32, z: i32) needs { blocks.Host } {
+    if !e.is_on_fire() { return }
+    if projectile_base(e).is_some() && !w.projectile_may_interact(e, x, z) { return }
+    let state = block(mut lvl, x, y, z)
+    if bcx.kind(state) != .LayeredCauldron { return }
+    w.block_call_begin(mut lvl, e)
+    bcx.cauldron_entity_on_fire_inside(mut lvl, state, x, y, z)
+    w.block_call_end(lvl)
+}

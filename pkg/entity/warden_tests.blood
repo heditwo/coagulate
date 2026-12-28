@@ -1,0 +1,402 @@
+namespace entity
+
+@overflow(wrap)
+priv fn wrapping_neg(v: u64) -> u64 { 0 - v }
+
+priv fn warden_flat_level() -> world.Level {
+    let lvl = world.Level.new(world.Dimension.overworld())
+    let air = vanilla.block.default_state(vanilla.id.block.AIR) ?? 0
+    let stone = vanilla.block.default_state(vanilla.id.block.STONE) ?? 0
+    let plains = vanilla.Registry.by_name("minecraft:worldgen/biome") ?? vanilla.Registry.BLOCK
+    let biome = plains.entry_id("minecraft:plains") ?? 0
+    let sections: Vec<world.Section> = []
+    for s in 0..24 {
+        if s == 0 {
+            let levels: Vec<u32> = [stone, stone, stone, stone]
+            while levels.len() < 16 { levels.push(air) }
+            sections.push(world.Section { blocks: world.Container.layered(levels, world.Format.blocks()), biomes: world.Container.single(biome), non_air: 1024 })
+        } else {
+            sections.push(world.Section.uniform(air, biome, air))
+        }
+    }
+    lvl.template = sections
+    for cx in -3i32..4 {
+        for cz in -3i32..4 {
+            let _ = lvl.ensure(cx, cz)
+        }
+    }
+    lvl
+}
+
+priv fn warden_step(mut w: EntityWorld, mut lvl: world.Level, n: i32) {
+    let bcx = test_blocks()
+    warden_step_in(mut w, mut lvl, mut bcx, n)
+}
+
+/// `warden_step` with a block context that the caller keeps: making one costs more than a tick.
+priv fn warden_step_in(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, n: i32) {
+    for _ in 0..n {
+        tick_quiet(mut w, mut lvl, mut bcx)
+        w.game_time += 1
+    }
+}
+
+priv fn brain_has(e: Entity, name: str) -> bool { warden_has_memory(e, name) }
+
+test "a warden has the vanilla data, brain and listener" {
+    let w = EntityWorld.new(-64, 384, 1)
+    let e = w.new_mob(vanilla.id.entity_type.WARDEN)
+    assert is_supported_mob(e.type_id)
+    assert vanilla.entity.data_field_count(e.type_id).to_u64() == e.data.items.len()
+    assert e.data.int(data_of(e, "CLIENT_ANGER_LEVEL")) == 0
+    assert e.health() == 500.0f32
+    assert e.mob.xp_reward == 5
+    let .Some(b) = e.brain else {
+        assert false
+        return
+    }
+    assert b.is_active(activity("idle")) && b.is_active(activity("core"))
+    assert b.sensors.len() == 2
+    assert b.memories.is_registered(mem("nearest_attackable")) && b.memories.is_registered(mem("dig_cooldown"))
+    assert boss_remove_when_far_away(e) == .Some(false)
+}
+
+test "anger levels and sounds follow AngerLevel" {
+    assert anger_level(39) == ANGER_CALM && anger_level(40) == ANGER_AGITATED && anger_level(80) == ANGER_ANGRY
+    assert is_angry(80) && !is_angry(79)
+    assert anger_ambient_sound(10) == "minecraft:entity.warden.ambient"
+    assert anger_ambient_sound(90) == "minecraft:entity.warden.angry"
+    assert anger_listening_sound(45) == "minecraft:entity.warden.listening_angry"
+}
+
+test "suspects sort angry first, then players, then by anger" {
+    let u = core.Uuid { hi: 1, lo: 1 }
+    let m = AngerManagement {}
+    assert m.increase(10, u, false, 35) == 35
+    assert m.highest == 35
+    assert m.increase(11, core.Uuid { hi: 1, lo: 2 }, true, 30) == 30
+    assert m.suspects[0].id == 11
+    assert m.highest == 35
+    assert m.increase(10, u, false, 60) == 95
+    assert m.suspects[0].id == 10
+    assert m.active_anger(.None) == 95
+    assert m.active_anger(.Some(11)) == 30
+    assert m.active_anger(.Some(99)) == 0
+    assert m.increase(10, u, false, 100) == MAX_ANGER
+    m.clear(10)
+    assert m.suspects.len() == 1 && m.highest == 30
+}
+
+test "anger waits for unloaded suspects and comes back with them" {
+    let a = core.Uuid { hi: 5, lo: 6 }
+    let m = AngerManagement { conversion_delay: 5 }
+    let _ = m.increase(7, a, true, 50)
+    m.tick({ _s => SuspectStatus.Unloaded }, { _u => .None })
+    assert m.suspects.is_empty()
+    assert m.by_uuid.get(a) == .Some(49)
+    m.tick({ _s => SuspectStatus.Valid }, { _u => .None })
+    assert m.by_uuid.get(a) == .Some(48)
+    // Saved anger adds to new anger at the same entity (without the 150 cap).
+    assert m.increase(8, a, true, 120) == 168
+    assert m.by_uuid.size == 0
+    let n = AngerManagement.from_saved([(a, 20)], 1)
+    n.tick({ _s => SuspectStatus.Valid }, { u => if u == a { .Some((3, false)) } else { .None } })
+    assert n.suspects.len() == 1 && n.suspects[0].id == 3 && n.suspects[0].anger == 19
+    let k = AngerManagement {}
+    let _ = k.increase(4, a, false, 1)
+    k.tick({ _s => SuspectStatus.Valid }, { _u => .None })
+    assert k.suspects.is_empty()
+}
+
+test "the waiting anger keeps the fastutil table order" {
+    let m = UuidIntMap.with_expected(0)
+    for i in 1u64..8 { m.put(core.Uuid { hi: 4660 * i, lo: 654820258320 * i + i }, (i * 10).to_i32()) }
+    let _ = m.remove(core.Uuid { hi: 4660 * 3, lo: 654820258320 * 3 + 3 })
+    let order: Vec<i32> = []
+    for p in m.entries() { order.push(p.1) }
+    assert order == [10, 60, 40, 20, 70, 50]
+    let m2 = UuidIntMap.with_expected(3)
+    for i in 1u64..21 { m2.put(core.Uuid { hi: wrapping_neg(21930 * i), lo: 119 * i * i }, i.to_i32()) }
+    let j: u64 = 2
+    while j <= 20 {
+        let _ = m2.remove(core.Uuid { hi: wrapping_neg(21930 * j), lo: 119 * j * j })
+        j += 3
+    }
+    let order2: Vec<i32> = []
+    for p in m2.entries() { order2.push(p.1) }
+    assert order2 == [12, 10, 9, 13, 16, 19, 4, 1, 6, 7, 3, 15, 18]
+}
+
+test "game event frequencies follow the vibration table" {
+    assert game_event_frequency(game_event("step")) == 1
+    assert game_event_frequency(game_event("projectile_shoot")) == 3
+    assert game_event_frequency(game_event("block_destroy")) == 12
+    assert game_event_frequency(game_event("explode")) == 15
+    assert game_event_frequency(game_event("resonate_9")) == 9
+    assert game_event_frequency(game_event("shriek")) == 0
+}
+
+test "the vibration selector keeps the closest event of a tick" {
+    let s = VibrationSelector {}
+    let far = VibrationInfo { event: game_event("step"), distance: 8.0, pos: ZERO }
+    let near = VibrationInfo { event: game_event("step"), distance: 3.0, pos: ZERO }
+    let loud = VibrationInfo { event: game_event("explode"), distance: 3.0, pos: ZERO }
+    s.add_candidate(far, 10)
+    s.add_candidate(near, 10)
+    assert s.current == .Some(near)
+    s.add_candidate(loud, 10)
+    assert s.current == .Some(loud)
+    s.add_candidate(far, 11)
+    assert s.current == .Some(loud)
+    assert s.chosen(10).is_none()
+    assert s.chosen(11) == .Some(loud)
+}
+
+test "vibration data saves and loads with the vanilla codec" {
+    let v = VibrationInfo { event: game_event("eat"), distance: 4.5, pos: v3(1.5, 2.0, -3.25), source: .Some(core.Uuid { hi: 9, lo: 10 }) }
+    let d = VibrationData { current: .Some(v), travel_time: 3, selector: VibrationSelector { current: .Some(v), tick: 77 } }
+    let c = vibration_data_tag(d)
+    assert c.get_i64("event_delay") == .Some(3)
+    let .Some(back) = vibration_data_of(c) else {
+        assert false
+        return
+    }
+    assert back.travel_time == 3 && back.reload_particle
+    assert back.selector.tick == 77
+    let .Some(cur) = back.current else {
+        assert false
+        return
+    }
+    assert cur.event == v.event && cur.distance == 4.5f32 && cur.pos == v.pos && cur.source == v.source && cur.entity.is_none()
+    let empty = vibration_data_tag(VibrationData {})
+    let .Some(sel) = empty.get_compound("selector") else {
+        assert false
+        return
+    }
+    assert sel.get_i64("tick") == .Some(-1)
+    assert vibration_data_of(nbt.Compound.new()).is_none()
+}
+
+test "a summoned warden emerges, then stands up" {
+    let lvl = warden_flat_level()
+    let w = EntityWorld.new(-64, 384, 1)
+    let .Some(id) = w.try_summon_warden(mut lvl, core.BlockPos { x: 0, y: -61, z: 0 }) else {
+        assert false
+        return
+    }
+    let .Some(made) = w.get(id) else {
+        assert false
+        return
+    }
+    let e = made.to_owned()
+    assert e.pos.y == -60.0
+    assert e.pose() == POSE_EMERGING && e.height == 1.0f32
+    assert jabs(e.pos.x - 0.5) <= 5.0 && jabs(e.pos.z - 0.5) <= 5.0
+    assert brain_has(e, "is_emerging") && brain_has(e, "dig_cooldown")
+    assert w.boss_invulnerable_to(e, DamageSource { kind: .Generic })
+    assert !w.boss_invulnerable_to(e, DamageSource { kind: .GenericKill })
+    warden_step(mut w, mut lvl, 10)
+    let .Some(mid) = w.get(id) else {
+        assert false
+        return
+    }
+    assert mid.pose() == POSE_EMERGING
+    warden_step(mut w, mut lvl, 140)
+    let .Some(after) = w.get(id) else {
+        assert false
+        return
+    }
+    let a = after.to_owned()
+    assert a.pose() != POSE_EMERGING
+    assert a.height == (vanilla.entity.height(a.type_id) ?? 0.0f32)
+    assert !brain_has(a, "is_emerging")
+}
+
+test "a warden without a dig cooldown digs into the ground and goes away" {
+    let lvl = warden_flat_level()
+    let w = EntityWorld.new(-64, 384, 1)
+    let e = w.new_mob(vanilla.id.entity_type.WARDEN)
+    e.set_pos(0.5, -60.0, 0.5)
+    e.on_ground = true
+    let id = e.id
+    w.add(e)
+    warden_step(mut w, mut lvl, 3)
+    let .Some(d) = w.get(id) else {
+        assert false
+        return
+    }
+    assert d.pose() == POSE_DIGGING && d.height == 1.0f32
+    warden_step(mut w, mut lvl, 110)
+    assert w.get(id).is_none()
+}
+
+priv fn warden_with_cooldown(mut w: EntityWorld, x: f64, z: f64) -> Entity {
+    let e = w.new_mob(vanilla.id.entity_type.WARDEN)
+    e.set_pos(x, -60.0, z)
+    e.on_ground = true
+    w.finalize_warden_spawn(mut e, false)
+    e
+}
+
+test "a vibration angers the warden at its source and makes it investigate" {
+    let lvl = warden_flat_level()
+    let w = EntityWorld.new(-64, 384, 1)
+    let e = warden_with_cooldown(mut w, 0.5, 0.5)
+    let wid = e.id
+    w.add(e)
+    let pig = w.new_mob(vanilla.id.entity_type.PIG)
+    pig.set_pos(8.5, -60.0, 0.5)
+    let pid = pig.id
+    w.add(pig)
+    let post = GameEventPost { event: game_event("step"), pos: v3(8.5, -60.0, 0.5), source: .Some(pid) }
+    let listeners = w.game_event_listeners(post)
+    assert listeners.len() == 1 && listeners[0].entity == wid
+    w.post_game_event(mut lvl, post)
+    let .Some(s0) = w.get(wid) else {
+        assert false
+        return
+    }
+    assert warden_state_view(s0.to_owned()).vibration.selector.current.is_some()
+    w.out.clear()
+    warden_step(mut w, mut lvl, 2)
+    let .Some(s1) = w.get(wid) else {
+        assert false
+        return
+    }
+    let v = warden_state_view(s1.to_owned()).vibration
+    assert v.current.is_some()
+    assert (w.out.any { o => o is .VibrationParticle { .. } })
+    warden_step(mut w, mut lvl, 10)
+    let .Some(s2) = w.get(wid) else {
+        assert false
+        return
+    }
+    let st = warden_state_view(s2.to_owned())
+    assert st.vibration.current.is_none()
+    assert st.anger.active_anger(.Some(pid)) > 0
+    assert brain_has(s2.to_owned(), "vibration_cooldown") || brain_has(s2.to_owned(), "disturbance_location")
+}
+
+test "a sneaking player does not make step vibrations, a spectator none" {
+    let w = EntityWorld.new(-64, 384, 1)
+    w.players = [PlayerInfo { id: 900, uuid: core.Uuid { hi: 3, lo: 3 }, pos: v3(4.0, -60.0, 0.0), bb: aabb(3.7, -60.0, -0.3, 4.3, -58.2, 0.3), sneaking: true }]
+    let step = GameEventPost { event: game_event("step"), pos: v3(4.0, -60.0, 0.0), source: .Some(900) }
+    assert !w.valid_vibration(step, "warden_can_listen")
+    let eat = GameEventPost { event: game_event("eat"), pos: v3(4.0, -60.0, 0.0), source: .Some(900) }
+    assert w.valid_vibration(eat, "warden_can_listen")
+    w.players[0].sneaking = false
+    w.players[0].spectator = true
+    assert !w.valid_vibration(eat, "warden_can_listen")
+    let wool = GameEventPost { event: game_event("block_place"), pos: ZERO, affected_state: vanilla.block.default_state(vanilla.id.block.WHITE_WOOL) }
+    assert !w.valid_vibration(wool, "warden_can_listen")
+}
+
+test "a hit makes the warden fight its attacker at once" {
+    let lvl = warden_flat_level()
+    let w = EntityWorld.new(-64, 384, 1)
+    let e = warden_with_cooldown(mut w, 0.5, 0.5)
+    let z = w.new_mob(vanilla.id.entity_type.ZOMBIE)
+    z.set_pos(3.5, -60.0, 0.5)
+    let zid = z.id
+    w.add(z)
+    assert w.hurt_living(mut e, DamageSource { kind: .MobAttack, entity: .Some(zid), direct: .Some(zid) }, 4.0)
+    assert e.health() == 496.0f32
+    let .Some(b) = e.brain else {
+        assert false
+        return
+    }
+    assert entity_memory(b, mem("attack_target")) == .Some(zid)
+    assert b.memories.has(mem("sonic_boom_cooldown"))
+    assert warden_state_view(e).anger.active_anger(.Some(zid)) == ANGER_ANGRY + 20
+    let _ = lvl
+}
+
+test "a sonic boom hurts and pushes its target through walls" {
+    let lvl = warden_flat_level()
+    let w = EntityWorld.new(-64, 384, 1)
+    let e = warden_with_cooldown(mut w, 0.5, 0.5)
+    let wid = e.id
+    let z = w.new_mob(vanilla.id.entity_type.ZOMBIE)
+    z.set_pos(12.5, -60.0, 0.5)
+    z.mob.persistence_required = true
+    let zid = z.id
+    w.add(z)
+    w.warden_increase_anger(mut e, .Some(zid), 100, false)
+    w.with_warden_brain(mut e, { b =>
+        b.memories.set(mem("attack_target"), .Entity(zid))
+    })
+    w.add(e)
+    let booms: i32 = 0
+    let bcx = test_blocks()
+    for _ in 0..80 {
+        w.out.clear()
+        warden_step_in(mut w, mut lvl, mut bcx, 1)
+        if (w.out.any { o => o is .Particles { .. } }) { booms += 1 }
+    }
+    assert booms >= 1
+    let .Some(t) = w.get(zid) else {
+        assert false
+        return
+    }
+    assert t.health() < 20.0f32
+    let _ = wid
+}
+
+test "darkness pulses every 120 ticks for nearby survival players" {
+    let lvl = warden_flat_level()
+    let w = EntityWorld.new(-64, 384, 1)
+    let e = warden_with_cooldown(mut w, 0.5, 0.5)
+    w.add(e)
+    let pulses: i32 = 0
+    let bcx = test_blocks()
+    for _ in 0..240 {
+        w.out.clear()
+        warden_step_in(mut w, mut lvl, mut bcx, 1)
+        for o in w.out {
+            if o is .EffectAroundPlayers { effect, radius, display_limit, .. } {
+                assert effect.effect == vanilla.id.mob_effect.DARKNESS && effect.duration == 260 && radius == 20.0 && display_limit == 200 && !effect.visible
+                pulses += 1
+            }
+        }
+    }
+    assert pulses == 2
+}
+
+test "warden anger, brain and listener save and load" {
+    let w = EntityWorld.new(-64, 384, 1)
+    let e = warden_with_cooldown(mut w, 0.5, 0.5)
+    let target = core.Uuid { hi: 77, lo: 88 }
+    let s = take_warden(mut e)
+    let _ = s.anger.increase(500, target, false, 60)
+    s.anger.by_uuid.put(core.Uuid { hi: 1, lo: 2 }, 12)
+    s.vibration.travel_time = 2
+    put_warden(mut e, s)
+    let c = save_without_id(e)
+    let .Some(a) = c.get_compound("anger") else {
+        assert false
+        return
+    }
+    let .Some(list) = a.get_list("suspects") else {
+        assert false
+        return
+    }
+    assert list.len() == 2
+    assert c.get_compound("listener").is_some()
+    let .Some(brain) = c.get_compound("Brain") else {
+        assert false
+        return
+    }
+    let .Some(mems) = brain.get_compound("memories") else {
+        assert false
+        return
+    }
+    assert mems.get_compound("minecraft:dig_cooldown").is_some()
+    let back = w.new_mob(vanilla.id.entity_type.WARDEN)
+    w.load_warden(mut back, c)
+    let st = warden_state_view(back)
+    assert st.anger.suspects.is_empty()
+    assert st.anger.by_uuid.get(target) == .Some(60)
+    assert st.anger.by_uuid.get(core.Uuid { hi: 1, lo: 2 }) == .Some(12)
+    assert st.vibration.travel_time == 2
+    assert brain_has(back, "dig_cooldown")
+}

@@ -9,6 +9,7 @@ import sys
 from contextlib import contextmanager
 
 from harness.config import render
+from .records import read_json
 from .coverage.recording import check_sessions, session
 from .coverage.report import check_gaps, report_data
 from .results import EVIDENCE_VERSION, comparison, same_input
@@ -36,7 +37,7 @@ def run_folder(stamp):
     finally:
         for report in work.glob("*/report.json"):
             try:
-                data = json.loads(report.read_text())
+                data = read_json(report.read_text())
             except ValueError:
                 continue
             if not isinstance(data, dict):
@@ -134,7 +135,7 @@ def check_coverage(directory, evidence_version=4):
     sessions = check_recordings(directory)
     if evidence_version >= 5:
         for path in directory.glob("*.exec"):
-            driver = json.loads((directory.parent / path.stem / "driver.json").read_text())
+            driver = read_json((directory.parent / path.stem / "driver.json").read_text())
             if driver.get("recording_sha256") != recording_digest(path):
                 raise ValueError(f"JaCoCo recording differs from the dump for {path.stem}")
     for name in ("coverage.xml", "summary.json", "gaps.csv", "index.html"):
@@ -143,7 +144,7 @@ def check_coverage(directory, evidence_version=4):
             raise ValueError(f"Missing or empty coverage report: {name}")
     summary, gaps = report_data(directory, sessions)
     check_gaps(directory, gaps)
-    if json.loads((directory / "summary.json").read_text()) != summary:
+    if read_json((directory / "summary.json").read_text()) != summary:
         raise ValueError("Coverage summary differs from the JaCoCo XML report")
 
 
@@ -159,7 +160,7 @@ def agent_sites(folder, self_test, verify_agent, restart=False, *, joined=False)
             required.issubset(run) and len(set(run)) == len(run) for run in sites.values()):
         raise ValueError(f"Missing seed agent evidence in {folder}")
     if verify_agent:
-        stock, seeded = (json.loads((folder / name).read_text()) for name in ("stock.json", "seeded.json"))
+        stock, seeded = (read_json((folder / name).read_text()) for name in ("stock.json", "seeded.json"))
         if any(opt.startswith("-javaagent:") for opt in stock) or seeded != stock + ["-javaagent:/suite/agent.jar=/evidence"]:
             raise ValueError("Invalid stock or seeded JVM options")
     return sites
@@ -208,10 +209,10 @@ def execute(out, scenario, env, self_test, verify_agent=False, coverage=False):
             driver_record["recording_sha256"] = recording_digest(recording)
             (folder / "driver.json").write_text(json.dumps(driver_record))
     case = folder / scenario["name"]
-    if not same_input(json.loads((case / "scenario.json").read_text()), scenario):
+    if not same_input(read_json((case / "scenario.json").read_text()), scenario):
         raise ValueError("The harness used a different scenario")
     report_path = folder / "report.json"
-    report = json.loads(report_path.read_text())
+    report = read_json(report_path.read_text())
     diffs, passed = comparison(report, scenario["name"])
     if passed and not result.returncode:
         report["evidence_version"] = EVIDENCE_VERSION

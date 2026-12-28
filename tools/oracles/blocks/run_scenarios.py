@@ -14,6 +14,7 @@ Scenario file format (tools/oracles/blocks/scenarios/*.txt), one item per line:
   /command            an RCON command (positions relative to nothing: write absolute coordinates)
   tick N              run N game ticks with /tick step
   observe             save and copy the region files
+The scenarios run in name order (also when files are given); <run>/plan.txt lists their names.
   restart             stop the server (it saves), start it again, wait for the scenario area, and
                       freeze the game again; the chunks then load from the saved files
 The pkg/blocks golden tests replay the same file and compare every observation.
@@ -155,6 +156,33 @@ def run_scenario(lab, path, out_root):
     print(f"{name}: {index} observations")
 
 
+def plan(files):
+    """The scenario files in run order and their names.
+
+    The scenarios share one world, and the golden replay runs them in name order, so a run always
+    uses name order; plan.txt records the names so that the replay can check them.
+    """
+    pairs = sorted((os.path.splitext(os.path.basename(f))[0], os.path.abspath(f)) for f in files)
+    names = [name for name, _ in pairs]
+    if len(set(names)) != len(names):
+        raise SystemExit(f"scenario names must be unique: {names}")
+    return [path for _, path in pairs], names
+
+
+def start_run(out, names):
+    """A new run folder named by the UTC time, with plan.txt. An existing folder is refused: a
+    second run in the same second must not mix its logs into another run under one plan."""
+    run_dir = os.path.join(out, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
+    os.makedirs(out, exist_ok=True)
+    try:
+        os.mkdir(run_dir)
+    except FileExistsError:
+        raise SystemExit(f"run folder {run_dir} exists already: start the run again")
+    with open(os.path.join(run_dir, "plan.txt"), "w") as f:
+        f.write("\n".join(names) + "\n")
+    return run_dir
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("scenarios", nargs="*", help="scenario files (default: all)")
@@ -167,8 +195,8 @@ def main():
         for n in os.listdir(os.path.join(os.path.dirname(__file__), "scenarios"))
         if n.endswith(".txt")
     )
-    files = [os.path.abspath(f) for f in files]
-    run_dir = os.path.join(args.out, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
+    files, names = plan(files)
+    run_dir = start_run(args.out, names)
     lab = Lab(args.project)
     lab.up()
     try:

@@ -731,6 +731,13 @@ class RuleTest(unittest.TestCase):
         self.differ(diffs(29.9, 30.1, steps_b=steps(times=(5, 5, 5, 6, 6))))
         self.differ(diffs(29.9, 30.1, steps_a=steps(commands=("tick freeze", "data get entity Alice Pos", "setblock 1 -60 1 stone",
                                                               "data get entity Alice Pos", "list"))))
+        # Reviewer #933: execute chains can change the world, so their boundaries are not quiet.
+        for chain in ("execute if entity @a run setblock 0 64 0 stone", "execute unless entity @e[type=pig] run summon pig"):
+            self.differ(diffs(29.9, 30.1, steps_a=steps(commands=("tick freeze", "data get entity Alice Pos", chain,
+                                                                  "data get entity Alice Pos", "list"))))
+        # Reviewer #935: equal malformed clocks are not a quiet boundary.
+        for bad in ("", "Unknown or incomplete command, see below for error", "The time is 5"):
+            self.differ(diffs(29.9, 30.1, steps_a=steps(times=(bad, bad, bad, bad, bad))))
         chat = frame("play", "s2c", "game_event", bytes([3]) + struct.pack(">f", 0.0))
         self.differ(diffs(29.9, 30.1, packet=chat))
         canon.PROOF_ENABLED.discard("step_boundary_shift")

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from harness.diff.test_rules import frame, number
-from harness.joinkit.wire import encode_string
+from harness.joinkit.wire import encode_string, offline_uuid
 from harness.suite.chat import chat_inputs
 from harness.suite.client_profile import online
 from harness.suite.real_client import Client, ClientRunner, configure_client_hosts
@@ -58,6 +58,15 @@ class SignedInput(unittest.TestCase):
         for packet, prefix in [(self.message, "09"), (self.command, "08"), (self.session, "0a")]:
             packet["hex"] = prefix + packet["hex"][2:]
 
+    def reply(self, number, index, text, time, chat_type=None):
+        if chat_type is None:
+            chat_type = 2 if text == "waves" else 1
+        name = b"\x0a\x08\x00\x04text\x00\x05probe\x00"
+        body = (bytes([0x43, number]) + offline_uuid("probe").bytes + bytes([index, 1])
+                + bytes(256) + encode_string(text) + bytes(19) + bytes([chat_type]) + name
+                + (b"\x01" + name if chat_type == 4 else b"\x00"))
+        return frame("play", "s2c", "player_chat") | {"hex": body.hex(), "t": time}
+
     def failures(self, *frames, authenticated=True, signed=True):
         records = number(list(frames))
         records[0]["started"] = "1970-01-01T00:00:00+00:00"
@@ -83,7 +92,8 @@ class SignedInput(unittest.TestCase):
             self.assertEqual(self.failures(message | {"hex": bad}, command, signed=False), [0])
 
     def test_require_session_and_authentication(self):
-        self.assertEqual(self.failures(self.session, self.message, self.command), [])
+        self.assertEqual(self.failures(self.session, self.message, self.reply(0, 0, "hello", 1.2),
+                                       self.command, self.reply(1, 1, "waves", 2.2)), [])
         self.assertEqual(self.failures(self.message, self.command), [0, 1])
         self.assertEqual(self.failures(self.session, self.message, self.command, authenticated=False), [0, 1])
         self.assertEqual(self.failures(self.session, self.message, self.command, authenticated="false"), [0, 1])
@@ -95,6 +105,48 @@ class SignedInput(unittest.TestCase):
                 self.assertTrue(self.failures(self.session, self.message, self.command))
             packet["hex"] = raw
 
+    def test_online_unsigned_commands_need_a_packet_but_no_message_index(self):
+        self.rows.insert(1, {"kind": "command", "input": ["probe", "list"], "start": 1.5})
+        command = self.command | {"name": "chat_command", "hex": "07" + encode_string("list").hex(), "t": 1.6}
+        before = (self.session, self.message, self.reply(0, 0, "hello", 1.2))
+        after = (self.command, self.reply(1, 1, "waves", 2.2))
+        self.assertEqual(self.failures(*before, command, *after), [])
+        self.assertEqual(self.failures(*before, *after), [1])
+        self.assertEqual(self.failures(*before, command, command, *after), [1])
+        self.assertEqual(self.failures(*before, command | {"hex": "07" + encode_string("seed").hex()}, *after), [1])
+        self.rows[1] = {"kind": "sleep", "input": 0.5, "start": 1.5}
+        self.assertEqual(self.failures(*before, command, *after), [1])
+
+    def test_signed_delivery_requires_exact_echo_in_order(self):
+        first = self.reply(0, 0, "hello", 1.2)
+        last = self.reply(1, 1, "waves", 2.2)
+        self.assertEqual(self.failures(self.session, self.message, self.command), [0])
+        self.assertEqual(self.failures(self.session, first, self.message, self.command, last), [0])
+        self.assertEqual(self.failures(self.session, self.message, first, self.command), [1])
+        self.assertEqual(self.failures(self.session, self.message, first, self.command, last, last), [1])
+        for offset in (0, 1, 2, 18, 19, 20, 275, 277, 282, 297, 298, 299, 300, 301, -3):
+            raw = bytearray.fromhex(first["hex"])
+            raw[offset] ^= 1
+            bad = first | {"hex": raw.hex()}
+            self.assertEqual(self.failures(self.session, self.message, bad, self.command, last), [0])
+        for bad in (first | {"t": 2.2}, first | {"hex": "43"}, first | {"hex": first["hex"][:-2]}):
+            self.assertEqual(self.failures(self.session, self.message, bad, self.command, last), [0])
+
+    def test_private_message_to_self_requires_both_copies(self):
+        self.rows = [{"kind": "command", "input": ["probe", "msg probe hi"], "start": 1}]
+        raw = b"\x08" + encode_string("msg probe hi") + bytes(16) + b"\x01" + encode_string("message") + bytes(261)
+        command = self.command | {"hex": raw.hex()}
+        sent = self.reply(0, 0, "hi", 2.2, 4)
+        received = self.reply(1, 0, "hi", 2.3, 3)
+        self.assertEqual(self.failures(self.session, command, sent, received), [])
+        self.assertEqual(self.failures(self.session, command, sent), [0])
+        self.assertEqual(self.failures(self.session, command, sent, sent), [0])
+        for bad in (self.reply(0, 0, "hi", 2.2, 3), sent | {"hex": sent["hex"] + "00"},
+                    sent | {"hex": sent["hex"][:-12] + b"other\x00".hex()}):
+            self.assertEqual(self.failures(self.session, command, bad, received), [0])
+        bad = command | {"hex": raw.replace(b"message", b"invalid").hex()}
+        self.assertEqual(self.failures(self.session, bad, sent, received), [0])
+
     def test_join_without_chat_still_needs_authentication(self):
         start = '{"type":"header"}\n{"type":"frame","seq":0,"len":1,"hex":"01"}\n'
         for flag in (None, False, "true", 1, True):
@@ -104,11 +156,16 @@ class SignedInput(unittest.TestCase):
             self.assertEqual(complete_trace(self.path, authenticated=True), flag is True)
 
     def test_unsigned_or_mistimed(self):
+        first = self.reply(0, 0, "hello", 1.2)
+        last = self.reply(1, 1, "waves", 2.2)
+        self.assertTrue(self.failures(self.message, self.session, self.message, first, self.command, last))
+        self.assertTrue(self.failures(self.session, self.message, first, self.command, last, self.message | {"t": 0.5}))
         unsigned = frame("play", "c2s", "chat", encode_string("hello") + bytes(22))
-        self.assertEqual(self.failures(self.session, unsigned, self.command), [0])
+        self.assertEqual(self.failures(self.session, unsigned, self.command, last)[0], 0)
+        self.assertEqual(self.failures(self.session, self.session, self.message, first, self.command, last), [0, 1])
         self.assertEqual(self.failures(self.session, self.message, self.command | {"t": 1.2}), [0, 1])
-        self.assertEqual(self.failures(self.session, self.message, self.command | {"hex": "08"}), [1])
-        self.assertEqual(self.failures(self.session, self.message, self.command | {"name": "chat_command"}), [1])
+        self.assertEqual(self.failures(self.session, self.message, first, self.command | {"hex": "08"}), [1])
+        self.assertEqual(self.failures(self.session, self.message, first, self.command | {"name": "chat_command"}), [1])
 
     def test_chat_and_command_input(self):
         runner = ClientRunner.__new__(ClientRunner)

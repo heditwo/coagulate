@@ -47,7 +47,9 @@ test "compressed play pings preserve order and all 64 bits before a malformed pi
     assert run(mut s, mut inbox, info(), mut out) == .Open
     assert out.view_of().eq(expected.view_of())
     assert push_payload(mut inbox, b"\x26\x00", z)
-    assert run(mut s, mut inbox, info(), mut out) == .Drop
+    assert run(mut s, mut inbox, info(), mut out) == .Finish
+    let failure = coagulate.packets.failure_text("Internal Exception: io.netty.handler.codec.DecoderException: Failed to decode packet 'serverbound/minecraft:ping_request'")
+    assert push_payload(mut expected, coagulate.packets.disconnect(.Play, failure)?, z)
     assert out.view_of().eq(expected.view_of())
 }
 
@@ -146,7 +148,7 @@ test "a partial frame waits for more bytes" {
 test "legacy pings get both legacy forms" {
     let out = std.bytes.Bytes.new()
     let s = Session {}
-    let modern = bytes_of(b"\xfe\x01\xfa")
+    let modern = bytes_of(b"\xfe\x01")
     assert run(mut s, mut modern, info(), mut out) == .Finish
     assert out.view_of()[0] == 0xFF
     assert out.len() == 3 + 2 * 26
@@ -267,7 +269,7 @@ priv fn client_info_body(view: i8) -> Vec<u8> {
 
 test "an offline login reaches play" {
     let s = Session {}
-    let policy = JoinPolicy { session_salt: 7 }
+    let policy = JoinPolicy { session_id: core.Uuid { hi: 7, lo: 8 } }
     let out = std.bytes.Bytes.new()
     let events: Vec<Event> = []
     let inbox = login_handshake(PROTOCOL_VERSION)
@@ -351,19 +353,22 @@ test "a client without the core pack gets full registry data" {
     assert out.view_of().eq(b"FULL")
 }
 
-test "configuration packets out of order drop the client" {
+test "configuration packets out of order send the vanilla packet handler error" {
     let z = protocol.Compression.with_threshold(256)
     let s = Session { state: .KnownPacks, compression: z }
     let inbox = std.bytes.Bytes.new()
     c2s(mut inbox, .Configuration, "finish_configuration", [], z)
     let out = std.bytes.Bytes.new()
     let events: Vec<Event> = []
-    assert step(mut s, mut inbox, JoinPolicy {}, mut out, mut events) == .Drop
-    assert events.is_empty()
+    assert step(mut s, mut inbox, JoinPolicy {}, mut out, mut events) == .Finish
+    let expected = protocol.frame(coagulate.packets.disconnect(.Configuration, coagulate.game.translated("disconnect.packetError"))?, z)?
+    assert out.view_of().eq(expected) && events.is_empty()
+    out.clear()
     let s2 = Session { state: .FinishAck, compression: z }
     let again = std.bytes.Bytes.new()
     c2s(mut again, .Configuration, "select_known_packs", known_packs_body("26.4.1"), z)
-    assert step(mut s2, mut again, JoinPolicy {}, mut out, mut events) == .Drop
+    assert step(mut s2, mut again, JoinPolicy {}, mut out, mut events) == .Finish
+    assert out.view_of().eq(expected) && events.is_empty()
 }
 
 priv fn refused(protocol_version: i32, name: str, policy: JoinPolicy, i: StatusInfo, expected: str) -> bool {
@@ -517,4 +522,171 @@ test "transfer admission precedes version checks and authentication" {
             }
         }
     }
+}
+
+test "configuration keep alive uses compression, checks the challenge and carries latency into play" {
+    for phase in [State.KnownPacks, State.FinishAck] {
+        let s = Session { state: phase, compression: protocol.Compression.with_threshold(1) }
+        s.heartbeat.sent_ms = 10
+        let out = std.bytes.Bytes.new()
+        let events: Vec<Event> = []
+        assert s.configuration_heartbeat(15009, mut out) == .Open && out.is_empty()
+        assert s.configuration_heartbeat(15010, mut out) == .Open
+        let expected = coagulate.packets.keep_alive(.Configuration, 15010)
+        assert out.view_of().eq(protocol.frame(expected, s.compression)?)
+        out.clear()
+        let inbox = std.bytes.Bytes.new()
+        let reply = protocol.ConfigurationServerbound.KeepAlive(protocol.KeepAlive { id: 15010 })
+        assert push_payload(mut inbox, reply.payload()?, s.compression)
+        let policy = JoinPolicy { now_ms: 15030 }
+        assert step(mut s, mut inbox, policy, mut out, mut events) == .Open
+        assert s.heartbeat.latency_ms == 5 && !s.heartbeat.pending && out.is_empty()
+        if phase == .FinishAck {
+            c2s(mut inbox, .Configuration, "finish_configuration", [], s.compression)
+            assert step(mut s, mut inbox, policy, mut out, mut events) == .Open
+            assert events.len() == 1 && events[0] is .Join(player) && player.latency_ms == 5
+        } else {
+            assert push_payload(mut inbox, reply.payload()?, s.compression)
+            assert step(mut s, mut inbox, policy, mut out, mut events) == .Finish
+            let reason = coagulate.packets.disconnect(.Configuration, coagulate.game.translated("disconnect.timeout"))?
+            assert out.view_of().eq(protocol.frame(reason, s.compression)?)
+        }
+    }
+}
+
+test "configuration timeout starts when the server sends its keep alive" {
+    let s = Session { state: .FinishAck }
+    let out = std.bytes.Bytes.new()
+    assert s.configuration_heartbeat(15000, mut out) == .Open
+    out.clear()
+    assert s.configuration_heartbeat(29999, mut out) == .Open && out.is_empty()
+    assert s.configuration_heartbeat(30000, mut out) == .Finish
+    let reason = coagulate.packets.disconnect(.Configuration, coagulate.game.translated("disconnect.timeout"))?
+    assert out.view_of().eq(protocol.frame(reason, s.compression)?)
+}
+
+test "zero and overlong frame prefixes disconnect in the active protocol" {
+    for state in [State.Login, State.LoginAck, State.KnownPacks, State.FinishAck, State.Play] {
+        for zero in [false, true] {
+            let s = Session { state }
+            let out = std.bytes.Bytes.new()
+            let events: Vec<Event> = []
+            let prefix: Vec<u8> = if zero { [0u8] } else { [128u8, 128, 128] }
+            let inbox = bytes_of(prefix)
+            assert step(mut s, mut inbox, JoinPolicy {}, mut out, mut events) == .Finish
+            assert events.is_empty()
+            let why = if zero { "Frame length cannot be zero" } else { "length wider than 21-bit" }
+            let message = "Internal Exception: io.netty.handler.codec.CorruptedFrameException: ${why}"
+            let expected = if state == .Login || state == .LoginAck {
+                coagulate.packets.login_disconnect(json_translate("disconnect.genericReason", [message]))
+            } else {
+                let mode = if state == .Play { vanilla.packet.State.Play } else { vanilla.packet.State.Configuration }
+                coagulate.packets.disconnect(mode, coagulate.packets.failure_text(message))?
+            }
+            assert out.view_of().eq(protocol.frame(expected, s.compression)?)
+        }
+    }
+}
+
+test "configuration decoder failures match vanilla disconnect details" {
+    let cases: Vec<(Vec<u8>, str)> = [
+        ([127u8], "Received unknown packet id 127"),
+        ([4u8], "Failed to decode packet 'serverbound/minecraft:keep_alive'"),
+        ([7u8, 0, 120], "java.io.IOException: Packet configuration/serverbound/minecraft:select_known_packs (ServerboundSelectKnownPacks) was larger than I expected, found 1 bytes extra whilst reading packet serverbound/minecraft:select_known_packs"),
+    ]
+    for (body, detail) in cases {
+        let s = Session { state: .KnownPacks }
+        let inbox = bytes_of(protocol.frame(body, s.compression)?)
+        let out = std.bytes.Bytes.new()
+        let events: Vec<Event> = []
+        assert step(mut s, mut inbox, JoinPolicy {}, mut out, mut events) == .Finish
+        let reason = coagulate.packets.failure_text("Internal Exception: io.netty.handler.codec.DecoderException: ${detail}")
+        assert out.view_of().eq(protocol.frame(coagulate.packets.disconnect(.Configuration, reason)?, s.compression)?)
+        assert events.is_empty()
+    }
+}
+
+test "play rejects unsolicited configuration acknowledgement and malformed chat before dispatch" {
+    let decoder = "io.netty.handler.codec.DecoderException: "
+    let cases: Vec<(Vec<u8>, str)> = [
+        ([16u8], "java.lang.IllegalStateException: Client acknowledged config, but none was requested"),
+        ([127u8], "${decoder}Received unknown packet id 127"),
+        ([6u8], "${decoder}Failed to decode packet 'serverbound/minecraft:chat_ack'"),
+        ([8u8], "${decoder}Failed to decode packet 'serverbound/minecraft:chat_command_signed'"),
+        ([9u8], "${decoder}Failed to decode packet 'serverbound/minecraft:chat'"),
+        ([10u8], "${decoder}Failed to decode packet 'serverbound/minecraft:chat_session_update'"),
+        ([6u8, 0, 120], "${decoder}java.io.IOException: Packet play/serverbound/minecraft:chat_ack (ServerboundChatAckPacket) was larger than I expected, found 1 bytes extra whilst reading packet serverbound/minecraft:chat_ack"),
+    ]
+    for (body, detail) in cases {
+        let s = Session { state: .Play, compression: protocol.Compression.with_threshold(1) }
+        let inbox = bytes_of(protocol.frame(body, s.compression)?)
+        let out = std.bytes.Bytes.new()
+        let events: Vec<Event> = []
+        assert step(mut s, mut inbox, JoinPolicy {}, mut out, mut events) == .Finish
+        let reason = coagulate.packets.failure_text("Internal Exception: ${detail}")
+        assert out.view_of().eq(protocol.frame(coagulate.packets.disconnect(.Play, reason)?, s.compression)?)
+        assert events.is_empty()
+    }
+}
+
+test "status uses the player sample and contact at handshake time" {
+    let current = StatusInfo { motd: "A Minecraft Server", max_players: 20, online_players: 1, contact: "admin@example.com", sample: [(core.Uuid.nil(), "Anonymous Player")] }
+    let expected = r#"{"description":"A Minecraft Server","players":{"max":20,"online":1,"sample":[{"id":"00000000-0000-0000-0000-000000000000","name":"Anonymous Player"}]},"version":{"name":"26.4.1","protocol":779},"contact":"admin@example.com"}"#
+    assert status_json(current) == expected
+    let s = Session {}
+    let inbox = bytes_of(STATUS_HANDSHAKE[..20])
+    let out = std.bytes.Bytes.new()
+    assert run(mut s, mut inbox, current, mut out) == .Open
+    inbox.push_bytes(STATUS_HANDSHAKE[20..])
+    assert run(mut s, mut inbox, info(), mut out) == .Open
+    assert coagulate.client.status_text(out) == .Some(expected)
+    current.secure = true
+    current.sample.clear()
+    assert status_json(current) == r#"{"description":"A Minecraft Server","players":{"max":20,"online":1},"version":{"name":"26.4.1","protocol":779},"enforcesSecureChat":true,"contact":"admin@example.com"}"#
+}
+
+test "legacy host pings require a valid channel, size, version, hostname length and port" {
+    let prefix = b"\xfe\x01\xfa\x00\x0b\x00M\x00C\x00|\x00P\x00i\x00n\x00g\x00H\x00o\x00s\x00t"
+    let cases: Vec<(Vec<u8>, bool)> = [
+        (b"\x00\x09\x49\x00\x01\x00x\x00\x00\xff\xff", true),
+        (b"\x00\x09\x49\x00\x01\x00x\xff\xff\xff\xff", true),
+        (b"\x00\x09\x49\x00\x01\x00x\x00\x01\x00\x00", false),
+        (b"\x00\x09\x48\x00\x01\x00x\x00\x00\x63\xdd", false),
+        (b"\x00\x09\x49\xff\xff\x00x\x00\x00\x63\xdd", false),
+        (b"\x00\x08\x49\x00\x01\x00x\x00\x00\x63\xdd", false),
+    ]
+    for (tail, valid) in cases {
+        let inbox = bytes_of(prefix)
+        inbox.push_bytes(tail)
+        let s = Session {}
+        let out = std.bytes.Bytes.new()
+        let result = run(mut s, mut inbox, info(), mut out)
+        if valid {
+            assert result == .Finish && out.view_of().eq(protocol.LegacyStatus { motd: "coagula" }.encode()?)
+        } else {
+            assert result == .Open && out.is_empty()
+        }
+    }
+}
+
+test "a failed legacy probe returns to modern framing on the same connection" {
+    let s = Session {}
+    let out = std.bytes.Bytes.new()
+    let inbox = bytes_of(b"\xfe\x01\xfa")
+    assert run(mut s, mut inbox, info(), mut out) == .Open && inbox.len() == 3 && out.is_empty()
+    let off = info()
+    off.enable_legacy_status = false
+    let modern = Session {}
+    let ping = bytes_of(b"\xfe")
+    assert run(mut modern, mut ping, off, mut out) == .Open && out.is_empty()
+}
+
+test "legacy request decoding is bounded" (seed: u64, mut t: std.Tape) {
+    let data = bytes_of(b"\xfe\x01\xfa\x00\x0b\x00M\x00C\x00|\x00P\x00i\x00n\x00g\x00H\x00o\x00s\x00t")
+    let tail = t.bytes(128)
+    data.push_bytes(tail)
+    let valid = legacy_request(data.view_of()) ?? false
+    assert !valid || (tail.len() >= 9 && tail[0] == 0 && tail[1].to_u64() == tail.len() - 2 && tail[2] >= 73)
+    data.push_byte(0)
+    assert !valid || !(legacy_request(data.view_of()) ?? false)
 }

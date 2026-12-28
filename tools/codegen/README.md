@@ -107,6 +107,24 @@ The extractor binds the vanilla data pack tags of blocks, fluids and items befor
 
 Shapes are taken for an empty world at the origin, with no entity context: the collision shape is `getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO)`, which is the state cache or `getCollisionShape(..., CollisionContext.empty())`, the same value; blocks with `has_dynamic_shape` (shulker boxes, moving pistons) need their block entity for the real shape.
 
+`spawn_predicate` is the kind of `BlockBehaviour.Properties.isValidSpawn`. Vanilla sets it with lambdas and method references that have no stable name, so the extractor calls the predicate with probe states (stone, air, glowstone) and probe entity types (zombie, ocelot, parrot, polar bear, blaze). It fails on a result pattern that it does not know. `Default` is vanilla's default predicate: the top face of the state is sturdy and its light emission is below 14. The caller evaluates it with its own level.
+
+## Sulfur cube archetypes
+
+`generator/sulfur.py` writes `vanilla.sulfur_cube_archetype` from the data pack files `data/minecraft/sulfur_cube_archetype/*.json` (vanilla `SulfurCubeArchetype`). An archetype is an entry id of the synchronised `sulfur_cube_archetype` registry. Functions: `items_holder_set`, `items` (resolved item ids), `for_item`, `modifiers` (`Modifier`: attribute id, modifier id, amount, `Operation`), `buoyant`, `explosion`, `contact_damage` (the amount stays as its FloatProvider JSON), `knockback`, `sounds` (sound event ids), `location_based_effects_json` (the enchantment effect JSON list).
+
+## Java enums and number constants
+
+`generator/java.py` writes `pkg/vanilla/java_data.blood` from `enums.json`. The extractor lists the classes in `JAVA_ENUMS` and `CONSTANT_CLASSES` (`Extract.java`); add a class there to generate it.
+
+- `vanilla.java.<enum>` for each enum, for example `pose`, `difficulty`, `equipment_slot`, `dye_color`, `panda_gene`, `fox_variant`, `display_billboard`, `item_display_context`: one `pub const` per constant with its ordinal; `count()`, `name(ordinal)`, `by_name(name)`; `serialized_name` and `by_serialized_name` when the enum is `StringRepresentable`; `id` and `by_id` when it has `getId()` or `id()`. `equipment_slot` also has `index` and `slot_type` (an ordinal of `equipment_slot_type`).
+- `vanilla.entity_event` (`EntityEvent`), `vanilla.level_event` (`LevelEvent`): every static final number field, with the Java type (`i8` for `byte`, `i32` for `int`).
+- `vanilla.flag.<class>`: the static final number fields with `FLAG` in the name, for example `vanilla.flag.entity.FLAG_INVISIBLE`, `vanilla.flag.armor_stand.CLIENT_FLAG_MARKER`, `vanilla.flag.mob.MOB_FLAG_NO_AI`.
+
+- `vanilla.game_event.vibration_frequency(event)` (`VibrationSystem.getGameEventFrequency`, 0 for events without one) and `resonance_event(frequency)` (`getResonanceEventByFrequency`, frequencies 1 to 15), with entry ids of the `game_event` registry.
+
+- `vanilla.memory.saved_codec(memory)`: the `SavedCodec` (`Unit`, `Bool`, `Int`, `Long`, `Uuid`, `BlockPos`, `GlobalPos`, `GlobalPosList`, `GlobalPosSet`) of a memory type that vanilla saves in `Brain.Packed`, or None. A memory type keeps only its `ExpirableValue` codec, so the extractor finds the kind as the first sample value that the codec encodes (the unit codec ignores its value, so a plain `Object` tests it first). An unknown codec fails the extraction.
+
 ## Compare with vanilla captures
 
 `capture.py` joins a vanilla server in offline mode and records each packet body (state, direction, id, name, hex body) to JSONL. `compare.py` compares the generated bodies with the captured bodies. The captures are Mojang-derived. They stay in `~/.cache/coagulate/traces/codegen/`.
@@ -256,7 +274,7 @@ The generator derives these from the recipe and advancement data, including the 
 
 - `vanilla.shape`: `kind`, `is_cube`, `first_full`, `last_full`, `full_bits`, `size(shape, axis)`, `coords(shape, axis)`, `coord(shape, axis, i)`, `coords_is_cube_range(shape, axis)`, `is_full(shape, x, y, z)`, `is_block`, `is_empty`, `boxes`. `vanilla.block.collision_shape`, `outline_shape`, `support_shape`. `FULL_CUBE_SHAPE` is `Shapes.block()`, `EMPTY_SHAPE` is `Shapes.empty()`.
 - `vanilla.block` per state: `shape(state, kind)` (`.Collision`, `.Outline`, `.Interaction`, `.Occlusion`, `.Support`), `face_occlusion_shape(state, direction)`, `shape_boxes(id) -> Vec<Aabb>`, `EMPTY_SHAPE`, `FULL_CUBE_SHAPE`, `hardness`, `light_emission`, `light_dampening`, `map_color`, `push_reaction`, `sound_set`, `instrument`, `fluid`, `fluid_amount`, `is_face_sturdy(state, direction, support)`, `flag(state, StateFlag)`. Directions: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east.
-- `vanilla.block` per block: `explosion_resistance`, `friction`, `speed_factor`, `jump_factor`, `burn_odds`, `ignite_odds`, `has_dynamic_shape`, `item`.
+- `vanilla.block` per block: `explosion_resistance`, `friction`, `speed_factor`, `jump_factor`, `burn_odds`, `ignite_odds`, `has_dynamic_shape`, `item`, `spawn_predicate` (`SpawnPredicate`: `Default`, `Never`, `Always`, `OcelotOrParrot`, `PolarBear`, `FireImmune`).
 - `vanilla.item`: `block(item)`, `item_class(item)`, `crafting_remainder(item)`, `default_components_snbt(item)` (the whole default component compound as vanilla `Tag.toString()` writes it: sorted keys, no transient components), `default_component_snbt(item, component_type)` (one value).
 - `vanilla.entity`: `width`, `height`, `eye_height`, `tracking_range`, `update_interval`, `category`, `flag(type, TypeFlag)`, `default_loot_table`, `entity_class`, `data_field_count`, `data_field(type, id) -> DataField`, `data_id(type, field)`, `serializer_name`, `has_attributes`, `default_attributes`, `default_attribute`, `spawn_placement`, `spawn_heightmap`, `summoned_nbt_text(type)` (what vanilla `/data get entity` prints after "<name> has the following entity data: " for an entity that `/summon` just made; see `entity_nbt.json` above), `summoned_nbt_varying(type)` (paths with random values).
 - `vanilla.block_entity`: `default_nbt_text(type)` (what `/data get block` prints for a new block entity of the type after `setblock`; None for the piston), `default_nbt_block(type)` (the block that the capture placed), `default_nbt_varying(type)`. Ids are entry ids of `vanilla.Registry.BLOCK_ENTITY_TYPE`.

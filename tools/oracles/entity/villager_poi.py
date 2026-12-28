@@ -8,10 +8,12 @@ the saved NBT after each step block. Run it with the lab lock:
     flock ~/.cache/coagulate/entity-lab/lab.lock python3 tools/oracles/entity/villager_poi.py
 The output is vanilla behaviour: keep it in ~/.cache/coagulate/entity/vectors/.
 """
-import argparse, json, os, sys, time
+import argparse, json, os, time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from traces import Rcon  # noqa: E402
+if __package__:
+    from .traces import Rcon
+else:
+    from traces import Rcon
 
 X, Y, Z = 300, -60, 0
 

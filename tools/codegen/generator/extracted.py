@@ -101,6 +101,10 @@ def emit_sound_sets(m, src):
     return "".join(out)
 
 
+# The order of vanilla.memory.SavedCodec (templates/extracted.blood).
+MEMORY_CODECS = ["unit", "bool", "int", "long", "uuid", "block_pos", "global_pos", "global_pos_list", "global_pos_set"]
+
+
 def emit_extracted_misc(m, src):
     out = [header(src), "namespace vanilla.item\n\n"]
     items = m.by_name["minecraft:item"]["ids"]
@@ -253,6 +257,18 @@ def emit_extracted_misc(m, src):
     out.append(str_array("TYPE_NAME", [x["name"] for x in hm], 3))
     out.append(int_array("SEND_TO_CLIENT", "u8", [1 if x["send_to_client"] else 0 for x in hm]))
     out.append(int_array("KEEP_AFTER_WORLDGEN", "u8", [1 if x["keep_after_worldgen"] else 0 for x in hm]))
+    mm = m.by_name["minecraft:memory_module_type"]
+    codecs = en["memory_codecs"]
+    check(len(codecs) == len(mm["entries"]), "memory codecs do not cover the memory_module_type registry")
+    check(any(codecs), "no saved memory types")
+    out.append("\nnamespace vanilla.memory\n\n")
+    out.append(int_array("SAVED_CODEC", "u8", [MEMORY_CODECS.index(k) + 1 if k else 0 for k in codecs], 40))
+    ge = m.by_name["minecraft:game_event"]
+    check(len(en["vibration_frequencies"]) == len(ge["entries"]), "vibration frequencies do not cover the game_event registry")
+    check(len(en["resonance_events"]) == 15, "VibrationSystem.RESONANCE_EVENTS is not 15 events")
+    out.append("\nnamespace vanilla.game_event\n\n")
+    out.append(int_array("VIBRATION_FREQUENCY", "u8", en["vibration_frequencies"], 40))
+    out.append(int_array("RESONANCE_EVENT", "u32", [ge["ids"][n] for n in en["resonance_events"]]))
     out.append("\nnamespace vanilla.sound\n\n")
     out.append(str_array("SOURCE_NAME", en["sound_sources"], 6))
     be = {x["type"]: x for x in m.x_block_entity_nbt["types"]}

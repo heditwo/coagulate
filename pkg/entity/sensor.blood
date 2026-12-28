@@ -2,13 +2,14 @@
 namespace entity
 
 @derive(Copy, Eq, Show)
-pub enum SensorKind { NearestLivingEntities, NearestPlayers, HurtBy, VillagerHostiles, VillagerBabies, SecondaryPoi, GolemDetected, NearestBed }
+pub enum SensorKind { NearestLivingEntities, NearestPlayers, NearestItems, NearestBed, HurtBy, VillagerHostiles, VillagerBabies, SecondaryPoi, GolemDetected, WardenEntities, PiglinSpecific, PiglinBruteSpecific, HoglinSpecific, NearestAdult, NearestAdultAnyType, BreezeAttackEntity, Animal(AnimalSensor) }
 
-@derive(Copy, Eq, Show)
 pub struct SensorState {
     pub kind: SensorKind
     pub scan_rate: i32
     pub time_to_tick: i64
+    /// NearestBedSensor: the batch cache of tried positions.
+    pub batch: Vec<(i64, i64)> = []
 }
 
 /// The scan rate of the sensor types (vanilla's constructors).
@@ -16,6 +17,7 @@ pub fn sensor_scan_rate(k: SensorKind) -> i32 {
     match k {
         .GolemDetected => 200,
         .SecondaryPoi => 40,
+        .Animal(k) => animal_sensor_scan_rate(k),
         _ => 20,
     }
 }
@@ -25,29 +27,40 @@ pub fn sensor_requires(k: SensorKind) -> Vec<str> {
     match k {
         .NearestLivingEntities => ["mobs", "visible_mobs"],
         .NearestPlayers => ["nearest_players", "nearest_visible_player", "nearest_visible_targetable_player", "nearest_visible_targetable_players"],
+        .NearestItems => ["nearest_visible_wanted_item"],
+        .NearestBed => ["nearest_bed"],
         .HurtBy => ["hurt_by", "hurt_by_entity"],
-        .VillagerHostiles => ["nearest_hostile"],
+        .VillagerHostiles => ["nearest_hostile", "visible_mobs"],
         .VillagerBabies => ["visible_villager_babies"],
         .SecondaryPoi => ["secondary_job_site"],
         .GolemDetected => ["mobs", "golem_detected_recently"],
-        .NearestBed => ["nearest_bed"],
+        .WardenEntities => ["mobs", "visible_mobs", "nearest_attackable"],
+        .PiglinSpecific => ["visible_mobs", "mobs", "nearest_visible_nemesis", "nearest_targetable_player_not_wearing_gold", "nearest_player_holding_wanted_item", "nearest_visible_huntable_hoglin", "nearest_visible_baby_hoglin", "nearest_visible_adult_piglins", "nearby_adult_piglins", "visible_adult_piglin_count", "visible_adult_hoglin_count", "nearest_repellent"],
+        .PiglinBruteSpecific => ["visible_mobs", "nearest_visible_nemesis", "nearby_adult_piglins"],
+        .HoglinSpecific => ["visible_mobs", "nearest_repellent", "nearest_visible_adult_piglin", "nearest_visible_adult_hoglins", "visible_adult_piglin_count", "visible_adult_hoglin_count"],
+        .NearestAdult => ["nearest_visible_adult", "visible_mobs"],
+        .NearestAdultAnyType => ["nearest_visible_adult", "visible_mobs"],
+        .BreezeAttackEntity => ["mobs", "visible_mobs", "nearest_attackable"],
+        .Animal(k) => animal_sensor_requires(k),
     }
 }
 
 /// `VillagerHostilesSensor.ACCEPTABLE_DISTANCE_FROM_HOSTILES`.
 priv fn hostile_distance(t: u32) -> f32 {
     if t == vanilla.id.entity_type.DROWNED || t == vanilla.id.entity_type.HUSK || t == vanilla.id.entity_type.VEX || t == vanilla.id.entity_type.ZOMBIE || t == vanilla.id.entity_type.ZOMBIE_VILLAGER { return 8.0 }
+    if vanilla.Registry.ENTITY_TYPE.entry_name(t) == .Some("minecraft:frostbite") { return 8.0 }
     if t == vanilla.id.entity_type.EVOKER || t == vanilla.id.entity_type.ILLUSIONER || t == vanilla.id.entity_type.RAVAGER { return 12.0 }
     if t == vanilla.id.entity_type.PILLAGER { return 15.0 }
     if t == vanilla.id.entity_type.VINDICATOR || t == vanilla.id.entity_type.ZOGLIN { return 10.0 }
     -1.0
 }
 
-priv fn sort_by_distance(mut w: EntityWorld, e: Entity, ids: Vec<i32>) -> Vec<i32> {
+/// A stable sort of ids by squared distance to the mob (`Comparator.comparingDouble`).
+priv fn EntityWorld.sort_by_distance(w: EntityWorld, e: Entity, ids: Vec<i32>) -> Vec<i32> {
     let keyed: Vec<(f64, i32)> = []
     for id in ids {
-        let .Some(o) = w.get(id) else { continue }
-        let d = o.pos.distance_to_sqr(e.pos)
+        let .Some(t) = w.target_info(id) else { continue }
+        let d = t.pos.distance_to_sqr(e.pos)
         let at = keyed.len()
         while at > 0 && keyed[at - 1].0 > d { at -= 1 }
         let _ = try keyed.insert(at, (d, id))
@@ -57,87 +70,169 @@ priv fn sort_by_distance(mut w: EntityWorld, e: Entity, ids: Vec<i32>) -> Vec<i3
     out
 }
 
+/// `Sensor.isEntityTargetable` (non-combat conditions at the follow range).
+priv fn EntityWorld.sensor_targetable(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, t: TargetInfo, combat: bool) -> bool {
+    let r = e.attribute(gameplay.ATTR_FOLLOW_RANGE)
+    w.targeting_test(mut lvl, mut e, Targeting { combat, range: r }, t)
+}
+
 /// `Sensor.doTick` by kind.
-pub fn EntityWorld.sensor_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, k: SensorKind) {
-    match k {
+pub fn EntityWorld.sensor_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut s: SensorState) {
+    match s.kind {
         .NearestLivingEntities => {
             let r = e.attribute(gameplay.ATTR_FOLLOW_RANGE)
+            let bb = e.bb.inflate(r, r, r)
             let ids: Vec<i32> = []
-            for id in w.entities_in(e.bb.inflate(r, r, r), e.id) {
+            for id in w.entities_in(bb, e.id) {
                 let .Some(o) = w.get(id) else { continue }
                 if o.is_living() && o.is_alive() { ids.push(id) }
             }
-            let sorted = sort_by_distance(mut w, e, ids)
+            for p in w.players {
+                if !p.dead && p.bb.intersects(bb) { ids.push(p.id) }
+            }
+            let sorted = w.sort_by_distance(e, ids)
+            // TODO: vanilla tests the line of sight lazily, when a behavior asks.
             let visible: Vec<i32> = []
             for id in sorted {
                 let .Some(t) = w.target_info(id) else { continue }
-                if w.targeting_test(mut lvl, mut e, Targeting { combat: false, range: 16.0 }, t) { visible.push(id) }
+                if w.sensor_targetable(mut lvl, mut e, t, false) { visible.push(id) }
             }
             b.memories.set(mem("mobs"), .Entities(sorted))
             b.memories.set(mem("visible_mobs"), .Entities(visible))
         },
         .NearestPlayers => {
-            // TODO: players are `EntityWorld.players`; the memories hold entities of the world.
+            let r = e.attribute(gameplay.ATTR_FOLLOW_RANGE)
             let ids: Vec<i32> = []
             for p in w.players {
-                if !p.spectator && p.distance_to_sqr(e.pos) < 256.0 { ids.push(p.id) }
+                if !p.spectator && p.distance_to_sqr(e.pos) < r * r { ids.push(p.id) }
             }
-            b.memories.set(mem("nearest_players"), .Entities(ids))
+            let sorted = w.sort_by_distance(e, ids)
+            let visible: Vec<i32> = []
+            for id in sorted {
+                let .Some(t) = w.target_info(id) else { continue }
+                if w.sensor_targetable(mut lvl, mut e, t, false) { visible.push(id) }
+            }
+            let attackable: Vec<i32> = []
+            for id in visible {
+                let .Some(t) = w.target_info(id) else { continue }
+                if w.sensor_targetable(mut lvl, mut e, t, true) { attackable.push(id) }
+            }
+            b.memories.set(mem("nearest_players"), .Entities(sorted))
+            if visible.is_empty() { b.memories.erase(mem("nearest_visible_player")) } else { b.memories.set(mem("nearest_visible_player"), .Entity(visible[0])) }
+            if attackable.is_empty() { b.memories.erase(mem("nearest_visible_targetable_player")) } else { b.memories.set(mem("nearest_visible_targetable_player"), .Entity(attackable[0])) }
+            b.memories.set(mem("nearest_visible_targetable_players"), .Entities(attackable))
+        },
+        .NearestItems => {
+            let ids = w.sort_by_distance(e, w.entities_in(e.bb.inflate(32.0, 16.0, 32.0), e.id))
+            let found: Option<i32> = .None
+            for id in ids {
+                let .Some(o) = w.get(id) else { continue }
+                if !(o.kind is .Item(_)) { continue }
+                let stack = item_stack(o)
+                let far = o.pos.distance_to_sqr(e.pos) >= 1024.0
+                if !w.mob_wants_item(e, stack) || far { continue }
+                let .Some(t) = w.target_info(id) else { continue }
+                if !w.has_line_of_sight(mut lvl, mut e, t) { continue }
+                found = .Some(id)
+                break
+            }
+            match found {
+                .Some(id) => b.memories.set(mem("nearest_visible_wanted_item"), .Entity(id)),
+                .None => b.memories.erase(mem("nearest_visible_wanted_item")),
+            }
+        },
+        .NearestBed => {
+            if !e.is_baby() { return }
+            let last = w.game_time + w.random.next_int_bound(20).to_i64()
+            let tried: i32 = 0
+            let pois = w.batch_homes(lvl.poi, mut s.batch, block_pos_of(e), last, mut tried)
+            let path = w.path_to_pois(mut lvl, mut e, pois)
+            let reached = match path {
+                .Some(p) => p.reached,
+                .None => false,
+            }
+            if reached && path is .Some(p) {
+                let t = core.BlockPos { x: p.target.0, y: p.target.1, z: p.target.2 }
+                if lvl.poi.type_at(t).is_some() { b.memories.set(mem("nearest_bed"), .Pos(t)) }
+            } else if tried < 5 {
+                s.batch.retain { c => c.1 >= last }
+            }
         },
         .HurtBy => {
             match e.living.last_damage {
-                .Some(_) => {},
+                .Some(src) => {
+                    b.memories.set(mem("hurt_by"), .Unit)
+                    if src.entity is .Some(id) {
+                        if w.target_info(id) is .Some(_) { b.memories.set(mem("hurt_by_entity"), .Entity(id)) }
+                    }
+                },
                 .None => b.memories.erase(mem("hurt_by")),
             }
-            match e.living.last_hurt_by_mob {
-                .Some(id) => {
-                    if w.get(id).is_some() { b.memories.set(mem("hurt_by_entity"), .Entity(id)) } else { b.memories.erase(mem("hurt_by_entity")) }
-                },
-                .None => b.memories.erase(mem("hurt_by_entity")),
+            if entity_memory(b, mem("hurt_by_entity")) is .Some(id) {
+                let alive = match w.target_info(id) {
+                    .Some(t) => t.alive,
+                    .None => false,
+                }
+                if !alive { b.memories.erase(mem("hurt_by_entity")) }
             }
-            // TODO: the HURT_BY memory holds the damage source object.
         },
         .VillagerHostiles => {
-            let .Some(.Entities(ids)) = b.memories.get(mem("visible_mobs")) else {
-                b.memories.erase(mem("nearest_hostile"))
-                return
+            let me = e.pos
+            let found = w.find_visible(b, { t => hostile_distance(t.type_id) > 0.0f32 && t.pos.distance_to_sqr(me) <= (hostile_distance(t.type_id) * hostile_distance(t.type_id)).to_f64() })
+            match found {
+                .Some(t) => b.memories.set(mem("nearest_hostile"), .Entity(t.id)),
+                .None => b.memories.erase(mem("nearest_hostile")),
             }
-            for id in ids {
-                let .Some(o) = w.get(id) else { continue }
-                let d = hostile_distance(o.type_id)
-                if d > 0.0f32 && o.pos.distance_to_sqr(e.pos) <= (d * d).to_f64() {
-                    b.memories.set(mem("nearest_hostile"), .Entity(id))
-                    return
-                }
-            }
-            b.memories.erase(mem("nearest_hostile"))
         },
         .VillagerBabies => {
-            let .Some(.Entities(ids)) = b.memories.get(mem("visible_mobs")) else { return }
             let babies: Vec<i32> = []
-            for id in ids {
-                let .Some(o) = w.get(id) else { continue }
-                if o.type_id == vanilla.id.entity_type.VILLAGER && o.mob.age < 0 { babies.push(id) }
+            if b.memories.get(mem("visible_mobs")) is .Some(.Entities(ids)) {
+                for id in ids {
+                    let .Some(o) = w.get(id) else { continue }
+                    if is_villager(o) && o.is_baby() { babies.push(id) }
+                }
             }
             b.memories.set(mem("visible_villager_babies"), .Entities(babies))
         },
         .SecondaryPoi => {
-            // TODO: the farmland positions of farmers (SECONDARY_JOB_SITE).
-            let _ = k
+            if !is_villager(e) { return }
+            let farmer = villager_data(e).profession == profession("farmer")
+            let here = block_pos_of(e)
+            let sites: Vec<GlobalPos> = []
+            if farmer {
+                for x in -4i32..5 {
+                    for y in -2i32..3 {
+                        for z in -4i32..5 {
+                            let p = core.BlockPos { x: here.x + x, y: here.y + y, z: here.z + z }
+                            if block_of(block(mut lvl, p.x, p.y, p.z)) == vanilla.id.block.FARMLAND { sites.push(GlobalPos { dimension: "minecraft:overworld", pos: p }) }
+                        }
+                    }
+                }
+            }
+            if sites.is_empty() { b.memories.erase(mem("secondary_job_site")) } else { b.memories.set(mem("secondary_job_site"), .GlobalList(sites)) }
         },
+        .WardenEntities => {
+            let inner = SensorState { kind: .NearestLivingEntities, scan_rate: s.scan_rate, time_to_tick: 0 }
+            w.sensor_tick(mut lvl, mut e, mut b, mut inner)
+            w.warden_nearest_attackable(e, mut b)
+        },
+        .PiglinSpecific | .PiglinBruteSpecific | .HoglinSpecific | .NearestAdult => w.nether_sensor_tick(mut lvl, mut e, mut b, s.kind),
+        .BreezeAttackEntity => {
+            let inner = SensorState { kind: .NearestLivingEntities, scan_rate: s.scan_rate, time_to_tick: 0 }
+            w.sensor_tick(mut lvl, mut e, mut b, mut inner)
+            w.breeze_attack_sensor(mut lvl, mut e, mut b)
+        },
+        .Animal(k) => w.animal_sensor_tick(mut lvl, mut e, mut b, k),
+        .NearestAdultAnyType => w.nearest_adult_any_type_sensor(mut b),
         .GolemDetected => {
             let .Some(.Entities(ids)) = b.memories.get(mem("mobs")) else { return }
             for id in ids {
-                let .Some(o) = w.get(id) else { continue }
-                if o.type_id == vanilla.id.entity_type.IRON_GOLEM {
-                    b.memories.set_with_ttl(mem("golem_detected_recently"), .Bool(true), 600)
+                let .Some(t) = w.target_info(id) else { continue }
+                if t.type_id == vanilla.id.entity_type.IRON_GOLEM {
+                    b.memories.set_with_ttl(mem("golem_detected_recently"), .Bool(true), 599)
                     return
                 }
             }
-        },
-        .NearestBed => {
-            // TODO: `NearestBedSensor` finds a reachable bed POI with a path.
-            let _ = k
         },
     }
 }

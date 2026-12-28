@@ -1,6 +1,7 @@
 """Require a matching Sound packet for each explicit playsound target."""
 
 import re
+import struct
 
 from harness.diff import canon
 from harness.diff.compare_runs import step_commands
@@ -11,6 +12,17 @@ from .trace import step_frames
 
 PLAYER = re.compile(r"\s+\S+\s+(\w+)(?:\s|$)")
 SOUND_ID = CLIENTBOUND["play"].index("sound")
+
+
+def command_pitch(command):
+    match = canon.PLAYSOUND.search(command)
+    args = command[match.end():].split()
+    if len(args) not in (2, 5, 6, 7, 8):
+        raise ValueError("Invalid playsound arguments")
+    value = float(args[6]) if len(args) >= 7 else 1.0
+    if not 0 <= value <= 2:
+        raise ValueError("Invalid playsound pitch")
+    return struct.unpack(">f", struct.pack(">f", value))[0]
 
 
 def pitches(folder, records, *, seeds=None):

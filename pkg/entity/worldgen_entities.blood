@@ -1,0 +1,154 @@
+// The entities that chunk generation makes (vanilla StructureTemplate.placeEntities and
+// NaturalSpawner.spawnMobsForChunkGeneration in a WorldGenRegion, then ChunkStatusTasks.full).
+// During generation vanilla creates each entity, runs `Mob.finalizeSpawn` with the region random
+// (`WorldGenRegion.getRandom`) and the facts of the region at the mob's block, and the proto chunk
+// saves it as NBT (`ProtoChunk.addEntity`). At `FULL` the chunk's saved entities load with
+// `EntitySpawnReason.LOAD` (`addWorldGenChunkEntities`). pkg/worldgen gives the template NBT and
+// the `SPAWN` list; this file makes, finalizes, saves and later loads them.
+namespace entity
+
+/// What `finalizeSpawn` reads from a `WorldGenRegion` at the block of a mob: the dimension, the
+/// biome there, and the structures that have a piece there (`SpawnContext` and the `structure`
+/// spawn condition of variants).
+pub struct GenerationSpot {
+    pub dimension: world.Dimension
+    pub biome: u32
+    /// The identifiers (`minecraft:swamp_hut`) of the structures with a piece at the block.
+    pub structures: Vec<str> = []
+}
+
+/// A level whose every chunk reads as air with the biome of the spot: what the finalize code
+/// asks a level for during generation is the biome at the mob.
+priv fn spot_level(s: GenerationSpot) -> world.Level {
+    let lvl = world.Level.new(s.dimension.clone())
+    let air = vanilla.block.default_state(vanilla.id.block.AIR) ?? 0
+    let sections: Vec<world.Section> = []
+    for _ in 0..s.dimension.section_count() { sections.push(world.Section.uniform(air, s.biome, air)) }
+    lvl.template = sections
+    lvl
+}
+
+/// `finalizeSpawn` on a `WorldGenRegion`: the difficulty has no inhabited time, the variant
+/// conditions see the structures of the spot. Answers the group data for the next mob.
+priv fn EntityWorld.finalize_in_region(mut w: EntityWorld, spot: GenerationSpot, mut mob: Entity, mut r: RandomSource, reason: SpawnReason, group: Option<SpawnGroupData>) -> Option<SpawnGroupData> {
+    let lvl = spot_level(spot)
+    let local_time = w.env.local_time
+    let structures = std.mem.replace(mut w.spawn_structures, spot.structures.clone())
+    w.env.local_time = 0
+    let g = w.finalize_mob_spawn(mut lvl, mut mob, mut r, reason, group)
+    w.env.local_time = local_time
+    w.spawn_structures = structures
+    g
+}
+
+/// `finalizeSpawn` in the region, then `ProtoChunk.addEntity` for what it added: the vehicles
+/// that the finalize put into the level first (a zombie's chicken, a drowned's nautilus), then the
+/// mob, each root with its riders inside (riders are not saved by themselves). Answers the saved
+/// roots in that order and the group data for the next mob.
+/// TODO(spawning): vanilla saves a vehicle when the finalize adds it, so a rider that is the mob
+/// itself is saved in its state at that moment; here it has its final state.
+priv fn EntityWorld.finalize_and_save(mut w: EntityWorld, spot: GenerationSpot, move mob: Entity, mut r: RandomSource, reason: SpawnReason, group: Option<SpawnGroupData>, finalize: bool) -> (Vec<nbt.Compound>, Option<SpawnGroupData>) {
+    let in_world = w.tick_order.len()
+    let pending = w.pending_passengers.len()
+    let g = if finalize { w.finalize_in_region(spot, mut mob, mut r, reason, group) } else { group }
+    let made: Vec<i32> = []
+    while w.tick_order.len() > in_world {
+        let id = w.tick_order[in_world]
+        let .Some(e) = w.forget(id) else { break }
+        made.push(id)
+        w.detached.insert(id, e)
+    }
+    while w.pending_passengers.len() > pending {
+        let .Some(p) = (try w.pending_passengers.pop()).ok() else { break }
+        made.push(p.id)
+        w.detached.insert(p.id, p)
+    }
+    let mob_id = mob.id
+    w.detached.insert(mob_id, mob)
+    let out: Vec<nbt.Compound> = []
+    let roots: Vec<i32> = made.clone()
+    roots.push(mob_id)
+    for id in roots {
+        let .Some(e) = w.detached.get_view(id) else { continue }
+        if e.vehicle.is_none() { out.push(w.save_with_passengers(e.to_owned())) }
+    }
+    for id in made { let _ = w.detached.remove(id) }
+    let _ = w.detached.remove(mob_id)
+    (out, g)
+}
+
+/// One entity of a structure template (`StructureTemplate.placeEntities` with
+/// `createEntityIgnoreException`): the template NBT with its new `Pos` and `Rotation` (and without
+/// `UUID`), as pkg/worldgen gives it. The entity is made from the NBT (`EntitySpawnReason.STRUCTURE`
+/// load), snapped to its position and yaw with the body and head turned the same way, and, when
+/// `finalize` is set and it is a mob, finalized with reason `STRUCTURE` and the region random.
+/// Answers the NBT that the proto chunk keeps (vehicles that the finalize made come first), empty
+/// when vanilla makes no entity from it.
+pub fn EntityWorld.finalize_structure_entity(mut w: EntityWorld, tag: nbt.Compound, spot: GenerationSpot, finalize: bool, mut region_random: worldgen.Random) -> Vec<nbt.Compound> {
+    let input = tag.clone()
+    let _ = input.remove("UUID")
+    let _ = input.remove("Passengers")
+    let .Some(loaded) = w.load_from_nbt(input) else { return [] }
+    let e = loaded
+    e.set_old_pos_and_rot()
+    e.living.y_body_rot = e.y_rot
+    e.y_head_rot = e.y_rot
+    let r = RandomSource.Worldgen(region_random.clone())
+    let is_mob = e.mob.active
+    let (saved, _) = w.finalize_and_save(spot, move e, mut r, .Structure, .None, finalize && is_mob)
+    region_random = r.worldgen_or(region_random)
+    saved
+}
+
+/// The mobs of the `SPAWN` status (`NaturalSpawner.spawnMobsForChunkGeneration` after
+/// `checkSpawnObstruction`): each entry is a creation (an entity id and an entity random seed);
+/// the accepted ones snap to their place with pitch 0, get `finalizeSpawn` with reason
+/// `CHUNK_GENERATION` and the region random (the mobs of one group pass their `SpawnGroupData` on),
+/// and the proto chunk keeps them as NBT. `spot_of` gives the region facts at a mob's block.
+pub fn EntityWorld.finalize_chunk_spawns(mut w: EntityWorld, spawns: Vec<ChunkSpawn>, spot_of: (i32, i32, i32) -> GenerationSpot, mut region_random: worldgen.Random) -> Vec<nbt.Compound> {
+    let out: Vec<nbt.Compound> = []
+    let group: Option<u32> = .None
+    let group_data: Option<SpawnGroupData> = .None
+    let r = RandomSource.Worldgen(region_random.clone())
+    for s in spawns {
+        if group != .Some(s.group) {
+            group = .Some(s.group)
+            group_data = .None
+        }
+        if !is_supported_mob(s.type_id) {
+            // TODO(spawning): the types that `new_mob` cannot make yet.
+            let _ = w.next_id()
+            let _ = w.seed_source.next_long()
+            continue
+        }
+        let mob = w.new_mob(s.type_id)
+        if !s.accepted { continue }
+        mob.set_pos(s.x, s.y, s.z)
+        mob.y_rot = s.yaw
+        mob.x_rot = 0.0
+        mob.set_old_pos_and_rot()
+        let spot = spot_of(floor(s.x), floor(s.y), floor(s.z))
+        let (saved, g) = w.finalize_and_save(spot, move mob, mut r, .ChunkGeneration, group_data, true)
+        group_data = g
+        for t in move saved { out.push(t) }
+    }
+    region_random = r.worldgen_or(region_random)
+    out
+}
+
+/// `ChunkStatusTasks.full` -> `addWorldGenChunkEntities(EntityType.loadEntitiesRecursive(entities,
+/// level, LOAD))`: the entities that generation saved in the proto chunk join the world, in the
+/// order of the list, each with its riders (each through `addEntityUuid`). Answers the ids of
+/// the entities that joined.
+pub fn EntityWorld.add_world_gen_chunk_entities(mut w: EntityWorld, tags: Vec<nbt.Compound>) -> Vec<i32> {
+    let added: Vec<i32> = []
+    for c in tags {
+        let loaded: Vec<Entity> = []
+        if !w.load_entity_recursive(c, .None, mut loaded) { continue }
+        for e in move loaded {
+            let id = e.id
+            if w.register(e) { added.push(id) }
+        }
+    }
+    added
+}

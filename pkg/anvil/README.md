@@ -134,3 +134,4 @@ Cross-check with the harness reader: `harness/diff/worlddiff.py` `compare_worlds
 - No real external `.mcc` chunk from vanilla was tested; the `.mcc` path has unit tests only.
 - Old chunk formats (before 1.18) and old world layouts (before 26.1) are not supported. There is no data fixer.
 - The model does not know default block state properties: a state with no properties means "the default state of this block". The server needs the block registry to resolve it.
+- `level.dat` spawn: `Spawn.from_tag` decodes the `spawn` compound as LevelData.RespawnData.CODEC (dimension identifier, `pos` of exactly three numbers, yaw in [-180, 180], pitch in [-90, 90], all required). Anything that does not decode gives `Spawn.default()` (RespawnData.DEFAULT: overworld 0 0 0, yaw 0, pitch 0), and the load goes on. Other keys in `spawn` are not kept, as vanilla writes only these four.

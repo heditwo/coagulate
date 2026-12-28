@@ -1,0 +1,544 @@
+// Leashes (vanilla Leashable with the Mob, PathfinderMob and AbstractBoat parts): the leash data
+// and its codec, attaching and dropping, the leash tick with the elastic pull and its angular
+// momentum, and the player's use of a lead, of shears and of a leash knot.
+namespace entity
+
+/// Where a saved leash goes (`LeashData.delayedLeashInfo` and the codec form): the holder's UUID
+/// or the position of a fence knot.
+@derive(Copy, Eq, Show)
+pub enum LeashAnchor {
+    Holder(core.Uuid)
+    Knot(core.BlockPos)
+}
+
+/// `Leashable.LeashData`.
+@derive(Copy, Eq, Show)
+pub struct LeashData {
+    /// The holder entity or player (`leashHolder`); none while a loaded leash waits for it.
+    pub holder: Option<i32> = .None
+    /// The saved form: the delayed info, or the holder (its UUID, or its knot position).
+    pub anchor: LeashAnchor
+    pub angular_momentum: f64 = 0.0
+}
+
+pub const LEASH_SNAP_DISTANCE: f64 = 12.0
+pub const LEASH_ELASTIC_DISTANCE: f64 = 6.0
+
+/// Mobs and boats implement `Leashable`.
+pub fn is_leashable(e: Entity) -> bool { e.mob.active || e.kind is .Boat(_) }
+
+pub fn leash_data(e: Entity) -> Option<LeashData> {
+    match e.kind {
+        .Boat(s) => s.leash,
+        _ => if e.mob.active { e.mob.leash } else { .None },
+    }
+}
+
+pub fn set_leash_data(mut e: Entity, d: Option<LeashData>) {
+    if e.kind is .Boat(_) {
+        if e.kind is .Boat(s) {
+            let n = s.clone()
+            n.leash = d
+            e.kind = .Boat(n)
+        }
+        return
+    }
+    if e.mob.active { e.mob.leash = d }
+}
+
+/// `Leashable.isLeashed`.
+pub fn is_leashed(e: Entity) -> bool {
+    match leash_data(e) {
+        .Some(d) => d.holder.is_some(),
+        .None => false,
+    }
+}
+
+pub fn leash_holder(e: Entity) -> Option<i32> {
+    match leash_data(e) {
+        .Some(d) => d.holder,
+        .None => .None,
+    }
+}
+
+// ---- Codec ----
+
+/// `LeashData.CODEC`: `{UUID: [I; ...]}` for a holder, the block position of a knot.
+pub fn leash_tag(d: LeashData) -> nbt.Tag {
+    match d.anchor {
+        .Holder(u) => {
+            let c = nbt.Compound.new()
+            c.put("UUID", uuid_tag(u))
+            nbt.Tag.compound(c)
+        },
+        .Knot(p) => block_pos_nbt(p),
+    }
+}
+
+/// Reads `LeashData.CODEC`; none for a tag of another form.
+pub fn leash_data_of_tag(t: nbt.Tag) -> Option<LeashData> {
+    if t.as_compound() is .Some(lc) {
+        let .Some(u) = input_uuid(lc.to_owned(), "UUID") else { return .None }
+        return .Some(LeashData { anchor: .Holder(u) })
+    }
+    match block_pos_of_nbt(t) {
+        .Some(p) => .Some(LeashData { anchor: .Knot(p) }),
+        .None => .None,
+    }
+}
+
+// ---- Type rules ----
+
+/// `Leashable.canBeLeashed` with the type overrides.
+pub fn EntityWorld.can_be_leashed(mut w: EntityWorld, e: Entity) -> bool {
+    if e.kind is .Boat(_) { return true }
+    if !e.mob.active { return false }
+    let t = e.type_id
+    if t == vanilla.id.entity_type.BAT || t == vanilla.id.entity_type.PANDA || t == vanilla.id.entity_type.TURTLE || t == vanilla.id.entity_type.VILLAGER || t == vanilla.id.entity_type.WANDERING_TRADER { return false }
+    if t == vanilla.id.entity_type.COD || t == vanilla.id.entity_type.SALMON || t == vanilla.id.entity_type.PUFFERFISH || t == vanilla.id.entity_type.TROPICAL_FISH || t == vanilla.id.entity_type.TADPOLE { return false }
+    if t == vanilla.id.entity_type.WOLF { return !w.is_angry(e) }
+    if is_nautilus_type(t) { return w.nautilus_can_be_leashed(e) }
+    if t == vanilla.id.entity_type.DOLPHIN || t == vanilla.id.entity_type.SQUID || t == vanilla.id.entity_type.GLOW_SQUID || t == vanilla.id.entity_type.AXOLOTL || t == vanilla.id.entity_type.HOGLIN || t == vanilla.id.entity_type.ZOGLIN { return true }
+    if t == vanilla.id.entity_type.CAT || t == vanilla.id.entity_type.PARROT { return true }
+    if t == vanilla.id.entity_type.ZOMBIE_HORSE { return horse_is_tamed(e) || e.passengers.is_empty() }
+    (vanilla.entity.category(t) ?? "") != "monster"
+}
+
+/// `Leashable.leashSnapDistance` with the ghast overrides.
+pub fn leash_snap_distance(e: Entity) -> f64 { if e.type_id == vanilla.id.entity_type.HAPPY_GHAST { 16.0 } else { LEASH_SNAP_DISTANCE } }
+
+/// `Leashable.leashElasticDistance` with the ghast overrides.
+pub fn leash_elastic_distance(e: Entity) -> f64 { if e.type_id == vanilla.id.entity_type.HAPPY_GHAST { 10.0 } else { LEASH_ELASTIC_DISTANCE } }
+
+/// `Leashable.supportQuadLeash`.
+priv fn supports_quad_leash(e: Entity) -> bool {
+    let t = e.type_id
+    e.kind is .Boat(_) || is_equine_type(t) || is_llama_type(t) || t == vanilla.id.entity_type.SNIFFER || t == vanilla.id.entity_type.CAMEL
+}
+
+/// `PathfinderMob`: the mobs that walk to their leash holder.
+pub fn is_pathfinder_mob(e: Entity) -> bool {
+    let t = e.type_id
+    e.mob.active && !(t == vanilla.id.entity_type.SLIME || t == vanilla.id.entity_type.MAGMA_CUBE || t == vanilla.id.entity_type.GHAST || t == vanilla.id.entity_type.PHANTOM || t == vanilla.id.entity_type.ENDER_DRAGON || t == vanilla.id.entity_type.BAT)
+}
+
+/// `Entity.canInteractWithLevel` of an entity of the world.
+priv fn interacts_with_level(e: Entity) -> bool { e.is_alive() && !e.is_removed() }
+
+// ---- Holders ----
+
+/// What the leash code needs of a holder (an entity of the world or a player).
+@derive(Eq, Show)
+pub struct LeashHolderView {
+    pub id: i32
+    pub uuid: core.Uuid
+    pub pos: core.Vec3
+    pub bb: core.Aabb
+    pub width: f32
+    pub height: f32
+    pub y_rot: f32
+    /// `getHolderMovement`: zero for a mob without AI, else `getKnownMovement`.
+    pub movement: core.Vec3
+    pub knot: Option<core.BlockPos> = .None
+    pub player: bool = false
+    pub interacts: bool = true
+    /// `Entity.supportQuadLeashAsHolder`.
+    pub quad: bool = false
+}
+
+pub fn EntityWorld.leash_holder_view(w: EntityWorld, id: i32) -> Option<LeashHolderView> {
+    if w.player_by_id(id) is .Some(p) {
+        return .Some(LeashHolderView {
+            id, uuid: p.uuid, pos: p.pos, bb: p.bb, width: 0.6, height: 1.8, y_rot: p.y_rot, movement: p.delta, player: true,
+            interacts: !p.dead && !p.spectator,
+        })
+    }
+    let .Some(o) = w.get(id) else { return .None }
+    let knot: Option<core.BlockPos> = if o.kind is .LeashKnot(_) { .Some(hanging_state(o.to_owned()).block_pos) } else { .None }
+    let movement = if o.mob.active && o.is_no_ai() { ZERO } else { o.delta }
+    let quad = o.type_id == vanilla.id.entity_type.GHAST || o.type_id == vanilla.id.entity_type.HAPPY_GHAST
+    .Some(LeashHolderView { id, uuid: o.uuid, pos: o.pos, bb: o.bb, width: o.width, height: o.height, y_rot: o.y_rot, movement, knot, interacts: interacts_with_level(o.to_owned()), quad })
+}
+
+/// `Leashable.leashDistanceTo`.
+priv fn leash_distance(e: Entity, h: LeashHolderView) -> f64 { h.bb.center().distance_to(e.bb.center()) }
+
+/// `Leashable.canHaveALeashAttachedTo`.
+pub fn EntityWorld.can_have_leash_attached_to(mut w: EntityWorld, e: Entity, h: LeashHolderView) -> bool {
+    if h.id == e.id { return false }
+    if leash_distance(e, h) > leash_snap_distance(e) { return false }
+    w.can_be_leashed(e)
+}
+
+// ---- Attaching and dropping ----
+
+/// `Leashable.setLeashedTo`: the holder replaces the old one, the trackers see the link
+/// (`synch`), and a riding entity dismounts.
+pub fn EntityWorld.set_leashed_to(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, holder: i32, synch: bool) {
+    let .Some(h) = w.leash_holder_view(holder) else { return }
+    w.set_leashed_to_view(mut lvl, mut e, h, synch)
+}
+
+/// `set_leashed_to` with the holder's view (for a holder that is out of its slot).
+pub fn EntityWorld.set_leashed_to_view(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, h: LeashHolderView, synch: bool) {
+    let holder = h.id
+    if holder == e.id { return }
+    let anchor: LeashAnchor = match h.knot {
+        .Some(p) => .Knot(p),
+        .None => .Holder(h.uuid),
+    }
+    let old: Option<i32> = leash_holder(e)
+    let d = leash_data(e) ?? LeashData { anchor }
+    d.holder = .Some(holder)
+    d.anchor = anchor
+    set_leash_data(mut e, .Some(d))
+    if old is .Some(o) {
+        if o != holder { w.notify_leashee_removed(o, e.id) }
+    }
+    if synch { w.out.push(.ToTrackers { entity: e.id, and_self: false, event: .SetEntityLink { entity: e.id, holder } }) }
+    if e.vehicle.is_some() { w.stop_riding(mut lvl, mut e) }
+}
+
+/// `Leashable.dropLeash(entity, sendPacket, dropLead)`; `dropLeash` is (true, true) and
+/// `removeLeash` (true, false).
+pub fn EntityWorld.drop_leash(mut w: EntityWorld, mut e: Entity, send: bool, drop_lead: bool) {
+    let .Some(d) = leash_data(e) else { return }
+    let .Some(holder) = d.holder else { return }
+    set_leash_data(mut e, .None)
+    if e.mob.active { e.mob.home = .None }
+    if drop_lead { w.spawn_at_location(e, component.Stack.of(vanilla.id.item.LEAD, 1), 0.0) }
+    if send { w.out.push(.ToTrackers { entity: e.id, and_self: false, event: .SetEntityLink { entity: e.id, holder: 0 } }) }
+    w.notify_leashee_removed(holder, e.id)
+}
+
+/// `Entity.notifyLeasheeRemoved`: a knot without leashed entities goes away.
+priv fn EntityWorld.notify_leashee_removed(mut w: EntityWorld, holder: i32, leashee: i32) {
+    let .Some(o) = w.get(holder) else { return }
+    if !(o.kind is .LeashKnot(_)) { return }
+    if !w.leashed_to(holder, leashee).is_empty() { return }
+    if w.take(holder) is .Some(k) {
+        let knot = k
+        knot.discard()
+        w.put(knot)
+    }
+}
+
+/// `Leashable.leashableLeashedTo` (and `leashableInArea`): the leashable entities within the
+/// 32-block box around the center of `around` that `holder` holds, in vanilla's query order.
+/// `skip` is an entity that is out of its slot and must not count.
+pub fn EntityWorld.leashed_to_around(w: EntityWorld, center: core.Vec3, holder: i32, skip: i32) -> Vec<i32> {
+    let bb = aabb(center.x - 16.0, center.y - 16.0, center.z - 16.0, center.x + 16.0, center.y + 16.0, center.z + 16.0)
+    let out: Vec<i32> = []
+    for id in w.entities_in(bb, skip) {
+        let .Some(o) = w.get(id) else { continue }
+        if leash_holder(o.to_owned()) == .Some(holder) { out.push(id) }
+    }
+    out
+}
+
+priv fn EntityWorld.leashed_to(w: EntityWorld, holder: i32, skip: i32) -> Vec<i32> {
+    let .Some(h) = w.leash_holder_view(holder) else { return [] }
+    w.leashed_to_around(h.bb.center(), holder, skip)
+}
+
+/// `Mob.startRiding` after a ride began: a leashed mob drops its leash.
+pub fn EntityWorld.leash_after_start_riding(mut w: EntityWorld, mut e: Entity) {
+    if e.mob.active && is_leashed(e) { w.drop_leash(mut e, true, true) }
+}
+
+/// `AbstractBoat.remove`: a destroyed boat drops its leash.
+pub fn EntityWorld.leash_on_remove(mut w: EntityWorld, mut e: Entity) {
+    if e.kind is .Boat(_) && is_leashed(e) {
+        if e.removed is .Some(r) {
+            if r.should_destroy() { w.drop_leash(mut e, true, true) }
+        }
+    }
+}
+
+// ---- Tick ----
+
+/// `Leashable.restoreLeashFromSave`.
+priv fn EntityWorld.restore_leash(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, d: LeashData) {
+    match d.anchor {
+        .Holder(u) => {
+            let found: Option<i32> = match w.player_by_uuid(u) {
+                .Some(p) => .Some(p.id),
+                .None => w.find_uuid(u),
+            }
+            if found is .Some(id) {
+                w.set_leashed_to(mut lvl, mut e, id, true)
+                return
+            }
+        },
+        .Knot(p) => {
+            let knot = w.leash_knot_get_or_create(p)
+            w.set_leashed_to(mut lvl, mut e, knot, true)
+            return
+        },
+    }
+    if e.tick_count > 100 {
+        w.spawn_at_location(e, component.Stack.of(vanilla.id.item.LEAD, 1), 0.0)
+        set_leash_data(mut e, .None)
+    }
+}
+
+/// `Leashable.tickLeash`, at the end of `Entity.baseTick`.
+pub fn EntityWorld.tick_leash(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let .Some(first) = leash_data(e) else { return }
+    if first.holder.is_none() { w.restore_leash(mut lvl, mut e, first) }
+    let .Some(d) = leash_data(e) else { return }
+    let .Some(hid) = d.holder else { return }
+    let view = w.leash_holder_view(hid)
+    let holder_interacts = match view {
+        .Some(h) => h.interacts,
+        .None => false,
+    }
+    if !interacts_with_level(e) || !holder_interacts {
+        w.drop_leash(mut e, true, w.env.entity_drops)
+    }
+    if leash_holder(e) is .None { return }
+    let .Some(h) = view else { return }
+    let distance = leash_distance(e, h)
+    if is_pathfinder_mob(e) {
+        e.mob.home = .Some(((floor(h.pos.x), floor(h.pos.y), floor(h.pos.z)), leash_elastic_distance(e).to_i32() - 1))
+    }
+    if distance > leash_snap_distance(e) {
+        w.out.push(.Near { x: h.pos.x, y: h.pos.y, z: h.pos.z, range: 16.0, except: 0, event: .Sound { sound: sound_named("minecraft:item.lead.break"), source: sound_source("neutral"), pos: h.pos, volume: 1.0, pitch: 1.0, seed: .None } })
+        w.drop_leash(mut e, true, true)
+        if e.mob.active { e.mob.goals.set_flag(GOAL_MOVE, false) }
+    } else if distance > leash_elastic_distance(e) - h.width.to_f64() - e.width.to_f64() && elastic_pull(mut e, h, mut d) {
+        if e.delta.y > -0.5 && e.fall_distance > 1.0 { e.fall_distance = 1.0 }
+        if is_equine_type(e.type_id) && horse_is_eating(e) { land_set_flag(mut e, data_horse_flags(), HORSE_EATING, false) }
+    } else if is_pathfinder_mob(e) && !is_panicking(e) {
+        e.mob.goals.set_flag(GOAL_MOVE, true)
+        let to = e.pos.distance_to(h.pos).to_f32()
+        let step = v3(h.pos.x - e.pos.x, h.pos.y - e.pos.y, h.pos.z - e.pos.z).normalize().scale(std.f32.max(to - 2.0f32, 0.0).to_f64())
+        let _ = w.nav_move_to(mut lvl, mut e, e.pos.x + step.x, e.pos.y + step.y, e.pos.z + step.z, follow_leash_speed(e))
+    }
+    e.y_rot = (e.y_rot.to_f64() - d.angular_momentum).to_f32()
+    d.angular_momentum = d.angular_momentum * w.angular_friction(mut lvl, e).to_f64()
+    if leash_data(e) is .Some(now) {
+        let kept = now
+        kept.angular_momentum = d.angular_momentum
+        set_leash_data(mut e, .Some(kept))
+    }
+}
+
+/// `PathfinderMob.followLeashSpeed` with the llama override.
+priv fn follow_leash_speed(e: Entity) -> f64 { if is_llama_type(e.type_id) { 2.0 } else { 1.0 } }
+
+/// `Leashable.angularFriction`.
+priv fn EntityWorld.angular_friction(mut w: EntityWorld, mut lvl: world.Level, e: Entity) -> f32 {
+    if e.on_ground {
+        let p = w.on_pos(mut lvl, e, 0.500001f32)
+        return friction_of(block(mut lvl, p.0, p.1, p.2)) * 0.91f32
+    }
+    if e.is_in_water() || e.is_in_lava() { 0.8 } else { 0.91 }
+}
+
+/// `Vec3.yRot`.
+priv fn y_rotated(v: core.Vec3, angle: f32) -> core.Vec3 {
+    let c = mth_cos(angle.to_f64()).to_f64()
+    let s = mth_sin(angle.to_f64()).to_f64()
+    v3(v.x * c + v.z * s, v.y, v.z * c - v.x * s)
+}
+
+priv const ENTITY_POINT: core.Vec3 = core.Vec3 { x: 0.0, y: 0.5, z: 0.5 }
+priv const LEASHER_POINT: core.Vec3 = core.Vec3 { x: 0.0, y: 0.5, z: 0.0 }
+priv const QUAD_POINTS: [core.Vec3; 4] = [core.Vec3 { x: -0.5, y: 0.5, z: 0.5 }, core.Vec3 { x: -0.5, y: 0.5, z: -0.5 }, core.Vec3 { x: 0.5, y: 0.5, z: -0.5 }, core.Vec3 { x: 0.5, y: 0.5, z: 0.5 }]
+
+/// `Leashable.checkElasticInteractions`: the spring force and torque of the leash pull. True when
+/// the leash is longer than its slack.
+priv fn elastic_pull(mut e: Entity, h: LeashHolderView, mut d: LeashData) -> bool {
+    let quad = h.quad && supports_quad_leash(e)
+    let entity_points: Vec<core.Vec3> = if quad { QUAD_POINTS.to_vec() } else { [ENTITY_POINT] }
+    let holder_points: Vec<core.Vec3> = if quad { QUAD_POINTS.to_vec() } else { [LEASHER_POINT] }
+    let slack = leash_elastic_distance(e)
+    let own_movement = if e.mob.active && e.is_no_ai() { ZERO } else { e.delta }
+    let yaw = e.y_rot * 0.017453292f32
+    let dims = v3(e.width.to_f64(), e.height.to_f64(), e.width.to_f64())
+    let holder_yaw = h.y_rot * 0.017453292f32
+    let holder_dims = v3(h.width.to_f64(), h.height.to_f64(), h.width.to_f64())
+    let fx: f64 = 0.0
+    let fy: f64 = 0.0
+    let fz: f64 = 0.0
+    let torque: f64 = 0.0
+    let any = false
+    for i in 0..entity_points.len() {
+        let arm = y_rotated(entity_points[i].multiply(dims), -yaw)
+        let at = e.pos.add(arm)
+        let pivot = h.pos.add(y_rotated(holder_points[i].multiply(holder_dims), -holder_yaw))
+        let distance = at.distance_to(pivot)
+        if distance < slack { continue }
+        let disp = pivot.subtract(at).normalize().scale(distance - slack)
+        let t = arm.z * disp.x - arm.x * disp.z
+        if own_movement.dot(disp) >= 0.0 { disp = disp.scale(0.3f32.to_f64()) }
+        fx += disp.x
+        fy += disp.y
+        fz += disp.z
+        torque += t
+        any = true
+    }
+    if !any { return false }
+    let scale = if quad { 0.25 } else { 1.0 }
+    let force = v3(fx, fy, fz).scale(scale)
+    d.angular_momentum = d.angular_momentum + 10.0 * (torque * scale)
+    let relative = h.movement.subtract(e.delta)
+    add_delta(mut e, force.multiply3(0.8, 0.2, 0.8).add(relative.scale(0.11)))
+    true
+}
+
+// ---- Players ----
+
+/// The leash part of `Entity.interact` for a player's use of the entity, before `mobInteract`;
+/// `None` when it passes. `held` is the item in the used hand.
+pub fn EntityWorld.leash_interact(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, p: PlayerInfo, held: u32) -> Option<Interaction> {
+    if p.sneaking && is_leashable(e) && w.can_be_leashed(e) && e.is_alive() && !(e.is_living() && e.is_baby()) {
+        let .Some(here) = w.leash_holder_view_of(e) else { return .None }
+        let any = false
+        for id in w.leashed_to_around(e.bb.center(), p.id, e.id) {
+            let .Some(taken) = w.take(id) else { continue }
+            let m = taken
+            if w.can_have_leash_attached_to(m, here) {
+                w.set_leashed_to_view(mut lvl, mut m, here, true)
+                any = true
+            }
+            w.put(m)
+        }
+        if any {
+            w.game_event_by(vanilla.id.game_event.ENTITY_ACTION, block_center(core.BlockPos { x: e.block_x(), y: e.block_y(), z: e.block_z() }), .Some(p.id), .None)
+            w.entity_sound_at(e, "minecraft:item.lead.tied", 1.0, 1.0)
+            return .Some(Interaction { result: .SuccessServer })
+        }
+    }
+    if held == vanilla.id.item.SHEARS && w.shear_off_leash_connections(mut e, .Some(p.id)) {
+        return .Some(Interaction { result: .Success, damage_tool: 1 })
+    }
+    if !e.is_alive() || !is_leashable(e) { return .None }
+    if leash_holder(e) == .Some(p.id) {
+        w.drop_leash(mut e, true, !p.creative)
+        w.entity_game_event_by(e, vanilla.id.game_event.ENTITY_INTERACT, .Some(p.id))
+        w.entity_sound_at(e, "minecraft:item.lead.untied", 1.0, 1.0)
+        return .Some(Interaction { result: .Success })
+    }
+    let held_by_player = match leash_holder(e) {
+        .Some(h) => w.player_by_id(h).is_some(),
+        .None => false,
+    }
+    if held == vanilla.id.item.LEAD && !held_by_player {
+        let .Some(ph) = w.leash_holder_view(p.id) else { return .None }
+        if w.can_have_leash_attached_to(e, ph) {
+            if is_leashed(e) { w.drop_leash(mut e, true, true) }
+            w.set_leashed_to(mut lvl, mut e, p.id, true)
+            w.entity_sound_at(e, "minecraft:item.lead.tied", 1.0, 1.0)
+            return .Some(Interaction { result: .SuccessServer, consume: 1 })
+        }
+    }
+    .None
+}
+
+/// A holder view of an entity that is out of its slot.
+priv fn EntityWorld.leash_holder_view_of(w: EntityWorld, o: Entity) -> Option<LeashHolderView> {
+    let movement = if o.mob.active && o.is_no_ai() { ZERO } else { o.delta }
+    .Some(LeashHolderView { id: o.id, uuid: o.uuid, pos: o.pos, bb: o.bb, width: o.width, height: o.height, y_rot: o.y_rot, movement, interacts: interacts_with_level(o) })
+}
+
+/// `Entity.shearOffAllLeashConnections`: true when a leash went.
+pub fn EntityWorld.shear_off_leash_connections(mut w: EntityWorld, mut e: Entity, player: Option<i32>) -> bool {
+    let leashees = w.leashed_to_around(e.bb.center(), e.id, e.id)
+    let dropped = !leashees.is_empty()
+    if is_leashed(e) {
+        w.drop_leash(mut e, true, true)
+        dropped = true
+    }
+    for id in leashees {
+        let .Some(taken) = w.take(id) else { continue }
+        let m = taken
+        w.drop_leash(mut m, true, true)
+        w.put(m)
+    }
+    if !dropped { return false }
+    w.entity_game_event_by(e, vanilla.id.game_event.SHEAR, player)
+    let at = block_center(core.BlockPos { x: e.block_x(), y: e.block_y(), z: e.block_z() })
+    let source: u8 = if player.is_some() { sound_source("player") } else { entity_sound_source(e) }
+    w.out.push(.Near { x: at.x, y: at.y, z: at.z, range: 16.0, except: 0, event: .Sound { sound: sound_named("minecraft:item.shears.snip"), source, pos: at, volume: 1.0, pitch: 1.0, seed: .None } })
+    true
+}
+
+
+/// `LeadItem.bindPlayerMobs`: a player uses a lead on a fence. The player's leashed entities
+/// near the fence go to its knot (a new one when there is none).
+pub fn EntityWorld.bind_player_mobs(mut w: EntityWorld, mut lvl: world.Level, p: PlayerInfo, pos: core.BlockPos) -> InteractResult {
+    let mobs = w.leashed_to_around(block_center(pos), p.id, -1)
+    if mobs.is_empty() { return .Pass }
+    let existing = w.leash_knot_at(pos)
+    let knot = existing ?? w.leash_knot_get_or_create(pos)
+    let .Some(kv) = w.leash_holder_view(knot) else { return .Pass }
+    let any = false
+    for id in mobs {
+        let .Some(taken) = w.take(id) else { continue }
+        let m = taken
+        if w.can_have_leash_attached_to(m, kv) {
+            w.set_leashed_to(mut lvl, mut m, knot, true)
+            any = true
+        }
+        w.put(m)
+    }
+    if any {
+        if w.get(knot) is .Some(k) { w.entity_sound_at(k.to_owned(), "minecraft:item.lead.tied", 1.0, 1.0) }
+        w.game_event_by(vanilla.id.game_event.BLOCK_ATTACH, block_center(pos), .Some(p.id), .None)
+        return .SuccessServer
+    }
+    if existing.is_none() {
+        if w.take(knot) is .Some(k) {
+            let gone = k
+            gone.discard()
+            w.put(gone)
+        }
+    }
+    .Pass
+}
+
+/// `LeashFenceKnotEntity.interact` on the server. With shears, the knot's own leash connections
+/// go first (`Entity.interact`).
+pub fn EntityWorld.leash_knot_interact(mut w: EntityWorld, mut lvl: world.Level, knot: i32, p: PlayerInfo, held: u32) -> Interaction {
+    let .Some(taken) = w.take(knot) else { return Interaction {} }
+    let k = taken
+    if held == vanilla.id.item.SHEARS && w.shear_off_leash_connections(mut k, .Some(p.id)) {
+        w.put(k)
+        return Interaction { result: .Success, damage_tool: 1 }
+    }
+    let here = w.leash_holder_view_of(k) ?? LeashHolderView { id: knot, uuid: k.uuid, pos: k.pos, bb: k.bb, width: k.width, height: k.height, y_rot: 0.0, movement: ZERO }
+    here.knot = .Some(hanging_state(k).block_pos)
+    w.put(k)
+    let attached = false
+    for id in w.leashed_to_around(here.bb.center(), p.id, -1) {
+        let .Some(mt) = w.take(id) else { continue }
+        let m = mt
+        if w.can_have_leash_attached_to(m, here) {
+            w.set_leashed_to(mut lvl, mut m, knot, true)
+            attached = true
+        }
+        w.put(m)
+    }
+    let taken_back = false
+    if !attached && !p.sneaking {
+        let .Some(ph) = w.leash_holder_view(p.id) else { return Interaction {} }
+        for id in w.leashed_to_around(here.bb.center(), knot, -1) {
+            let .Some(mt) = w.take(id) else { continue }
+            let m = mt
+            if w.can_have_leash_attached_to(m, ph) {
+                w.set_leashed_to(mut lvl, mut m, p.id, true)
+                taken_back = true
+            }
+            w.put(m)
+        }
+    }
+    if !attached && !taken_back { return Interaction {} }
+    let .Some(kt) = w.take(knot) else { return Interaction { result: .Success } }
+    let kk = kt
+    w.entity_game_event_by(kk, vanilla.id.game_event.BLOCK_ATTACH, .Some(p.id))
+    w.entity_sound_at(kk, "minecraft:item.lead.tied", 1.0, 1.0)
+    w.put(kk)
+    Interaction { result: .Success }
+}

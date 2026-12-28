@@ -1,0 +1,158 @@
+namespace entity
+
+// Boats held by a fence knot against vanilla (leash_traces.py: the saved boat after each
+// `/tick step 1`): the elastic pull with its angular momentum, and the break past 12 blocks.
+
+priv fn leash_keys(c: nbt.Compound) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    for k in ["Pos", "Motion", "Rotation", "OnGround", "leash"] {
+        if c.get(k) is .Some(t) { out.put(k, t.to_owned()) }
+    }
+    out
+}
+
+test "leashed boats follow their knot like vanilla" {
+    let bcx = test_blocks()
+    provide { std.sys.Host } {
+        let .Some(path) = vector_path("leash_traces.jsonl")? else { return }
+        let text = std.sys.Fs.read_text(path)?
+        let failed: Vec<str> = []
+        let cases: u64 = 0
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            cases += 1
+            let v = std.json.Value.parse(line)?
+            let name = field(v, "case").as_str() ?? ""
+            let lvl = flat_level()
+            let blocks = field(v, "blocks")
+            for i in 0..blocks.len() {
+                let b = item(blocks, i)
+                let state = vanilla.block.parse_state(item(b, 3).as_str() ?? "") ?? 0
+                let _ = lvl.set_block((item(b, 0).as_i64() ?? 0).to_i32(), (item(b, 1).as_i64() ?? 0).to_i32(), (item(b, 2).as_i64() ?? 0).to_i32(), state, 0)
+            }
+            let ticks = field(v, "ticks")
+            let first = (try nbt.parse_snbt_compound(item(ticks, 0).as_str() ?? "")).ok() ?? nbt.Compound.new()
+            let w = EntityWorld.new(-64, 384, 1)
+            let input = first.clone()
+            input.put_string("id", "minecraft:oak_boat")
+            let .Some(e) = w.load_from_nbt(input) else {
+                failed.push("$name: not loaded")
+                continue
+            }
+            let id = e.id
+            w.add(e)
+            for i in 1..ticks.len() {
+                tick_quiet(mut w, mut lvl, mut bcx)
+                w.game_time += 1
+                let want = (try nbt.parse_snbt_compound(item(ticks, i).as_str() ?? "")).ok() ?? nbt.Compound.new()
+                let .Some(cur) = w.get(id) else {
+                    failed.push("$name: gone at $i")
+                    break
+                }
+                let a = leash_keys(save_without_id(cur.to_owned()))
+                let b = leash_keys(want)
+                if !a.equivalent(b) {
+                    failed.push("$name tick $i: ${nbt.compound_to_snbt(a)} want ${nbt.compound_to_snbt(b)}")
+                    break
+                }
+            }
+            let dropped = w.tick_order.any { o => match w.get(o) {
+                .Some(x) => x.kind is .Item(_) && item_stack(x.to_owned()).item == vanilla.id.item.LEAD,
+                .None => false,
+            } }
+            if dropped != (field(v, "lead_dropped").as_bool() ?? false) { failed.push("$name: lead dropped $dropped") }
+        }
+        assert cases >= 3
+        if !failed.is_empty() { dbg(failed.clone()) }
+        assert failed.is_empty()
+    }
+}
+
+test "leash data saves and loads as vanilla's codec" {
+    let w = EntityWorld.new(-64, 384, 1)
+    for text in ["{id:\"minecraft:pig\",leash:{UUID:[I;1,2,3,4]}}", "{id:\"minecraft:cow\",leash:[I;5,-60,7]}", "{id:\"minecraft:oak_boat\",leash:[I;-1,2,-3]}"] {
+        let c = (try nbt.parse_snbt_compound(text)).ok() ?? nbt.Compound.new()
+        let .Some(e) = w.load_from_nbt(c) else {
+            assert false
+            return
+        }
+        assert leash_data(e).is_some() && !is_leashed(e)
+        let saved = save_without_id(e)
+        let .Some(l) = saved.get("leash") else {
+            assert false
+            return
+        }
+        let .Some(orig) = c.get("leash") else {
+            assert false
+            return
+        }
+        assert l.to_owned() == orig.to_owned()
+    }
+    let bad = (try nbt.parse_snbt_compound("{id:\"minecraft:pig\",leash:{x:1}}")).ok() ?? nbt.Compound.new()
+    let .Some(p) = w.load_from_nbt(bad) else {
+        assert false
+        return
+    }
+    assert leash_data(p).is_none()
+}
+
+test "a player leashes a cow, ties it to a fence and takes it back" {
+    let lvl = flat_level()
+    let fence = vanilla.block.default_state(vanilla.id.block.OAK_FENCE) ?? 0
+    let _ = lvl.set_block(4, -60, 0, fence, 0)
+    let w = EntityWorld.new(-64, 384, 1)
+    let player = PlayerInfo { id: 900, uuid: core.Uuid { hi: 9, lo: 9 }, pos: v3(2.0, -60.0, 0.5), bb: aabb(1.7, -60.0, 0.2, 2.3, -58.2, 0.8) }
+    w.players = [player]
+    let cow = w.new_mob(vanilla.id.entity_type.COW)
+    cow.set_pos(0.5, -60.0, 0.5)
+    let cid = cow.id
+    w.add(cow)
+    let r = w.interact_living(mut lvl, 900, cid, 0, vanilla.id.item.LEAD)
+    assert r.result == .SuccessServer && r.consume == 1
+    let .Some(c1) = w.get(cid) else {
+        assert false
+        return
+    }
+    assert leash_holder(c1.to_owned()) == .Some(900)
+    let linked = w.out.any { o => match o {
+        .ToTrackers { event: .SetEntityLink { entity, holder }, .. } => entity == cid && holder == 900,
+        _ => false,
+    } }
+    assert linked
+    assert w.bind_player_mobs(mut lvl, player, core.BlockPos { x: 4, y: -60, z: 0 }) == .SuccessServer
+    let .Some(knot) = w.leash_knot_at(core.BlockPos { x: 4, y: -60, z: 0 }) else {
+        assert false
+        return
+    }
+    let .Some(c2) = w.get(cid) else {
+        assert false
+        return
+    }
+    assert leash_holder(c2.to_owned()) == .Some(knot)
+    let saved = save_without_id(c2.to_owned())
+    let .Some(lt) = saved.get("leash") else {
+        assert false
+        return
+    }
+    assert lt.to_owned() == nbt.Tag.IntArray { value: [4, -60, 0] }
+    let back = w.leash_knot_interact(mut lvl, knot, player, 0)
+    assert back.result == .Success
+    let .Some(c3) = w.get(cid) else {
+        assert false
+        return
+    }
+    assert leash_holder(c3.to_owned()) == .Some(900)
+    // The knot goes when the last leash leaves it.
+    assert w.get(knot).is_none()
+    let untie = w.interact_living(mut lvl, 900, cid, 0, 0)
+    assert untie.result == .Success
+    let .Some(c4) = w.get(cid) else {
+        assert false
+        return
+    }
+    assert !is_leashed(c4.to_owned())
+    assert (w.tick_order.any { o => match w.get(o) {
+        .Some(x) => x.kind is .Item(_) && item_stack(x.to_owned()).item == vanilla.id.item.LEAD,
+        .None => false,
+    } })
+}

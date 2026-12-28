@@ -40,6 +40,8 @@ STATE_FLAGS = ["propagates_skylight_down", "use_shape_for_light_occlusion", "sol
                "collision_context_dependent", "fluid_falling"]
 SHAPE_KINDS = ["collision", "outline", "interaction", "occlusion", "support"]
 PUSH_REACTIONS = ["push_pull", "push", "popped", "immoveable", "ignore_entity"]
+# The order of vanilla.block.SpawnPredicate (templates/block_properties.blood).
+SPAWN_PREDICATES = ["default", "never", "always", "ocelot_or_parrot", "polar_bear", "fire_immune"]
 
 
 def emit_block_properties(m, src):
@@ -137,6 +139,9 @@ def emit_block_properties(m, src):
     out.append(int_array("B_BURN_ODDS", "u8", [x["burn_odds"] for x in blk], 40))
     out.append(int_array("B_IGNITE_ODDS", "u8", [x["ignite_odds"] for x in blk], 40))
     out.append(int_array("B_DYNAMIC_SHAPE", "u8", [1 if x["dynamic_shape"] else 0 for x in blk], 40))
+    for x in blk:
+        check(x["spawn_predicate"] in SPAWN_PREDICATES, "unknown spawn predicate " + x["spawn_predicate"])
+    out.append(int_array("B_SPAWN_PREDICATE", "u8", [SPAWN_PREDICATES.index(x["spawn_predicate"]) for x in blk], 40))
     bclasses = sorted({x["class"] for x in blk}, key=sort_key)
     out.append(int_array("B_CLASS", "u16", [bclasses.index(x["class"]) for x in blk]))
     out.append(str_array("BLOCK_CLASS_NAME", bclasses, 4))

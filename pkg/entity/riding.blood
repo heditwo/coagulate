@@ -1,0 +1,160 @@
+// Riding for mobs that ride mobs (vanilla Entity.startRiding/stopRiding, ServerLevel.tickPassenger,
+// Entity.rideTick and positionRider): raid riders on ravagers.
+namespace entity
+
+/// The forced part of `Entity.startRiding` after its checks: the rider leaves its old vehicle,
+/// stands, and joins the passengers (`addPassenger`). Trackers see the new passengers in
+/// `ServerEntity.sendChanges`; the rider moves to its seat in the next ride tick.
+pub fn EntityWorld.start_riding(mut w: EntityWorld, mut lvl: world.Level, rider: i32, mount: i32) {
+    let .Some(rv) = w.take(rider) else { return }
+    let r = rv
+    if r.vehicle.is_some() { w.stop_riding(mut lvl, mut r) }
+    let .Some(mv) = w.take(mount) else {
+        w.put(r)
+        return
+    }
+    let m = mv
+    r.data.set(data_pose(), DataValue.Pose(POSE_STANDING))
+    r.vehicle = .Some(mount)
+    let first = m.passengers.is_empty()
+    if !m.passengers.contains(rider) { m.passengers.push(rider) }
+    if is_happy_ghast(m) && m.mob.active { w.happy_ghast_passenger_added(mut m, first) }
+    w.leash_after_start_riding(mut r)
+    w.put(r)
+    w.put(m)
+}
+
+/// `Entity.startRiding(vehicle, force = true, sendEventAndTriggers)` for two entities of the
+/// world. False when vanilla refuses: the rider rides the vehicle already, the vehicle takes no
+/// passengers or cannot be saved, or the ride would make a loop.
+pub fn EntityWorld.mount(mut w: EntityWorld, mut lvl: world.Level, rider: i32, vehicle: i32) -> bool {
+    let .Some(r) = w.get(rider) else { return false }
+    let .Some(v) = w.get(vehicle) else { return false }
+    if r.vehicle == .Some(vehicle) { return false }
+    if !accepts_passengers(v) { return false }
+    if w.self_and_passengers(rider).contains(vehicle) { return false }
+    let up: Option<i32> = v.vehicle
+    while up is .Some(u) {
+        if u == rider { return false }
+        up = match w.get(u) {
+            .Some(next) => next.vehicle,
+            .None => .None,
+        }
+    }
+    w.start_riding(mut lvl, rider, vehicle)
+    let at = match w.get(vehicle) {
+        .Some(m) => m.pos,
+        .None => ZERO,
+    }
+    w.game_event_by(vanilla.id.game_event.ENTITY_MOUNT, at, .Some(rider), .None)
+    true
+}
+
+/// The vehicle checks of `startRiding` that do not depend on the rider: `couldAcceptPassenger`
+/// (not markers and ominous item spawners) and a type that can be saved.
+pub fn accepts_passengers(v: Entity) -> bool {
+    if v.kind is .Marker || v.kind is .OminousItemSpawner(_) { return false }
+    vanilla.entity.flag(v.type_id, .CanSerialize)
+}
+
+/// `Entity.getSelfAndPassengers`: the entity, then each passenger with its own passengers.
+/// Passengers that are not in the entity world (players) have no passengers here.
+pub fn EntityWorld.self_and_passengers(w: EntityWorld, id: i32) -> Vec<i32> {
+    let out: Vec<i32> = [id]
+    let .Some(e) = w.get(id) else { return out }
+    for p in e.passengers.clone() {
+        for q in w.self_and_passengers(p) { out.push(q) }
+    }
+    out
+}
+
+/// `Entity.stopRiding`, with `LivingEntity.stopRiding`'s `dismountVehicle` for a living rider.
+/// A vehicle that is no longer in the world was removed; the rider then stays at or above its own
+/// feet, as vanilla's removed-vehicle branch with the rider above the vehicle.
+pub fn EntityWorld.stop_riding(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let .Some(mount) = e.vehicle else { return }
+    e.vehicle = .None
+    let .Some(mv) = w.take(mount) else {
+        // TODO(entities): the game event is at the removed vehicle, whose position is gone.
+        w.dismount_game_event(e, e.pos)
+        if e.is_living() {
+            let gone = e.clone()
+            gone.set_removed(.Discarded)
+            w.dismount_vehicle(mut lvl, mut e, gone)
+        }
+        return
+    }
+    let m = mv
+    m.passengers.retain { p => p != e.id }
+    if is_happy_ghast(m) && m.mob.active { w.happy_ghast_passenger_removed(mut m) }
+    w.dismount_game_event(e, m.pos)
+    if e.is_living() { w.dismount_vehicle(mut lvl, mut e, m) }
+    w.put(m)
+}
+
+/// `Entity.ejectPassengers` for a vehicle that is out of the world for its tick: the last
+/// passenger first stops riding.
+pub fn EntityWorld.eject_passengers(mut w: EntityWorld, mut lvl: world.Level, mut v: Entity) {
+    let ids = v.passengers.clone()
+    let i = ids.len()
+    while i > 0 {
+        i -= 1
+        let .Some(p) = w.take(ids[i]) else { continue }
+        let rider = p
+        rider.vehicle = .None
+        v.passengers.retain { q => q != rider.id }
+        w.dismount_game_event(rider, v.pos)
+        if rider.is_living() { w.dismount_vehicle(mut lvl, mut rider, v) }
+        w.put(rider)
+    }
+}
+
+/// The `ENTITY_DISMOUNT` game event of `Entity.removeVehicle`, unless the rider leaves the
+/// level without being destroyed.
+priv fn EntityWorld.dismount_game_event(mut w: EntityWorld, e: Entity, vehicle_pos: core.Vec3) {
+    let destroyed = match e.removed {
+        .None => true,
+        .Some(reason) => reason.should_destroy(),
+    }
+    if destroyed { w.entity_game_event_at(e, vanilla.id.game_event.ENTITY_DISMOUNT, vehicle_pos, .None) }
+}
+
+/// The passenger attachment height of a vehicle above its feet, less the rider's vehicle
+/// attachment (`getPassengerRidingPosition` and `getVehicleAttachmentPoint`).
+priv fn riding_offset(m: Entity, r: Entity) -> f64 {
+    let top: f32 = if m.type_id == vanilla.id.entity_type.RAVAGER { 2.1375 } else { m.height }
+    let rider: f32 = if is_illager_type(r.type_id) { 0.6 } else { 0.0 }
+    (top - rider).to_f64()
+}
+
+/// `Entity.positionRider`.
+pub fn position_rider(m: Entity, mut r: Entity) {
+    if m.type_id == vanilla.id.entity_type.RAVAGER {
+        r.set_pos(m.pos.x, m.pos.y + riding_offset(m, r), m.pos.z)
+        return
+    }
+    r.set_pos_v(rider_position(m, r))
+}
+
+/// `ServerLevel.tickPassenger` for the passengers of a vehicle that just ticked.
+pub fn EntityWorld.tick_passengers(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, vehicle: i32, ids: Vec<i32>) needs { blocks.Host } {
+    for id in ids {
+        let .Some(pv) = w.take(id) else { continue }
+        let p = pv
+        if p.is_removed() || p.vehicle != .Some(vehicle) {
+            w.stop_riding(mut lvl, mut p)
+            w.put(p)
+            continue
+        }
+        common_tick(mut p)
+        p.delta = ZERO
+        w.tick_one(mut lvl, mut bcx, mut p)
+        if w.get(vehicle) is .Some(m) {
+            position_rider(m, mut p)
+            if p.mob.active && m.mob.active { p.living.y_body_rot = m.living.y_body_rot }
+        }
+        let next = p.passengers.clone()
+        w.put(p)
+        if !next.is_empty() { w.tick_passengers(mut lvl, mut bcx, id, next) }
+    }
+}

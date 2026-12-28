@@ -284,6 +284,7 @@ public final class Extract {
                 w.name("jump_factor").value(b.getJumpFactor());
                 w.name("bounce_restitution").value(b.getBounceRestitution());
                 w.name("dynamic_shape").value(b.hasDynamicShape());
+                w.name("spawn_predicate").value(spawnPredicate(b));
                 w.name("offset_type").value(offsetType(b.defaultBlockState()));
                 w.name("max_horizontal_offset").value(protectedFloat(b, "getMaxHorizontalOffset"));
                 w.name("max_vertical_offset").value(protectedFloat(b, "getMaxVerticalOffset"));
@@ -745,6 +746,34 @@ public final class Extract {
                 w.endObject();
             }
             w.endArray();
+            w.name("java_enums").beginArray();
+            for (String[] e : JAVA_ENUMS) {
+                javaEnum(w, e[0], e[1]);
+            }
+            w.endArray();
+            w.name("constants").beginArray();
+            for (String[] c : CONSTANT_CLASSES) {
+                constants(w, c[0], c[1], c[2]);
+            }
+            w.endArray();
+            w.name("memory_codecs").beginArray();
+            for (int id = 0; id < BuiltInRegistries.MEMORY_MODULE_TYPE.size(); id++) {
+                w.value(memoryCodec(BuiltInRegistries.MEMORY_MODULE_TYPE.byId(id)));
+            }
+            w.endArray();
+            w.name("vibration_frequencies").beginArray();
+            for (int id = 0; id < BuiltInRegistries.GAME_EVENT.size(); id++) {
+                net.minecraft.world.level.gameevent.GameEvent e = BuiltInRegistries.GAME_EVENT.byId(id);
+                w.value(net.minecraft.world.level.gameevent.vibrations.VibrationSystem.getGameEventFrequency(
+                    BuiltInRegistries.GAME_EVENT.wrapAsHolder(e)));
+            }
+            w.endArray();
+            w.name("resonance_events").beginArray();
+            for (net.minecraft.resources.ResourceKey<net.minecraft.world.level.gameevent.GameEvent> k
+                    : net.minecraft.world.level.gameevent.vibrations.VibrationSystem.RESONANCE_EVENTS) {
+                w.value(k.identifier().toString());
+            }
+            w.endArray();
             w.name("sound_sources").beginArray();
             for (net.minecraft.sounds.SoundSource t : net.minecraft.sounds.SoundSource.values()) {
                 w.value(t.getName());
@@ -763,6 +792,148 @@ public final class Extract {
             w.endArray();
             w.endObject();
         }
+    }
+
+    /** Vanilla enums that the server sends or saves by ordinal, id or name: the generated namespace and the class. */
+    private static final String[][] JAVA_ENUMS = {
+        {"pose", "net.minecraft.world.entity.Pose"},
+        {"difficulty", "net.minecraft.world.Difficulty"},
+        {"equipment_slot", "net.minecraft.world.entity.EquipmentSlot"},
+        {"equipment_slot_type", "net.minecraft.world.entity.EquipmentSlot$Type"},
+        {"dye_color", "net.minecraft.world.item.DyeColor"},
+        {"item_display_context", "net.minecraft.world.item.ItemDisplayContext"},
+        {"display_billboard", "net.minecraft.world.entity.Display$BillboardConstraints"},
+        {"text_display_align", "net.minecraft.world.entity.Display$TextDisplay$Align"},
+        {"panda_gene", "net.minecraft.world.entity.animal.panda.Panda$Gene"},
+        {"fox_variant", "net.minecraft.world.entity.animal.fox.Fox$Variant"},
+        {"mooshroom_variant", "net.minecraft.world.entity.animal.cow.MushroomCow$Variant"},
+        {"salmon_variant", "net.minecraft.world.entity.animal.fish.Salmon$Variant"},
+        {"axolotl_variant", "net.minecraft.world.entity.animal.axolotl.Axolotl$Variant"},
+        {"llama_variant", "net.minecraft.world.entity.animal.equine.Llama$Variant"},
+        {"parrot_variant", "net.minecraft.world.entity.animal.parrot.Parrot$Variant"},
+        {"horse_variant", "net.minecraft.world.entity.animal.equine.Variant"},
+        {"horse_markings", "net.minecraft.world.entity.animal.equine.Markings"},
+        {"armadillo_state", "net.minecraft.world.entity.animal.armadillo.Armadillo$ArmadilloState"},
+        {"copper_golem_state", "net.minecraft.world.entity.animal.golem.CopperGolemState"},
+    };
+
+    /** Classes whose static final number fields are protocol or save values: namespace, class, and the
+     *  text that a field name must contain (empty for every field). */
+    private static final String[][] CONSTANT_CLASSES = {
+        {"entity_event", "net.minecraft.world.entity.EntityEvent", ""},
+        {"level_event", "net.minecraft.world.level.block.LevelEvent", ""},
+        {"flag.entity", "net.minecraft.world.entity.Entity", "FLAG"},
+        {"flag.living_entity", "net.minecraft.world.entity.LivingEntity", "FLAG"},
+        {"flag.mob", "net.minecraft.world.entity.Mob", "FLAG"},
+        {"flag.armor_stand", "net.minecraft.world.entity.decoration.ArmorStand", "FLAG"},
+        {"flag.text_display", "net.minecraft.world.entity.Display$TextDisplay", "FLAG"},
+        {"flag.bat", "net.minecraft.world.entity.ambient.Bat", "FLAG"},
+        {"flag.bee", "net.minecraft.world.entity.animal.bee.Bee", "FLAG"},
+        {"flag.abstract_horse", "net.minecraft.world.entity.animal.equine.AbstractHorse", "FLAG"},
+        {"flag.fox", "net.minecraft.world.entity.animal.fox.Fox", "FLAG"},
+        {"flag.panda", "net.minecraft.world.entity.animal.panda.Panda", "FLAG"},
+        {"flag.snow_golem", "net.minecraft.world.entity.animal.golem.SnowGolem", "FLAG"},
+        {"flag.vex", "net.minecraft.world.entity.monster.Vex", "FLAG"},
+        {"flag.abstract_arrow", "net.minecraft.world.entity.projectile.arrow.AbstractArrow", "FLAG"},
+        {"flag.player_input", "net.minecraft.world.entity.player.Input", "FLAG"},
+    };
+
+    /** The values of an enum in ordinal order: the Java name, getSerializedName when the enum is
+     *  StringRepresentable, and the int of getId() or id() when it has one. */
+    private static void javaEnum(JsonWriter w, String namespace, String className) throws Exception {
+        Class<?> c = Class.forName(className);
+        java.lang.reflect.Method id = null;
+        for (String m : new String[] {"getId", "id"}) {
+            try {
+                java.lang.reflect.Method found = c.getMethod(m);
+                if (found.getReturnType() == int.class) {
+                    id = found;
+                    break;
+                }
+            } catch (NoSuchMethodException e) {
+                // try the other name
+            }
+        }
+        w.beginObject();
+        w.name("namespace").value(namespace);
+        w.name("class").value(className);
+        w.name("values").beginArray();
+        for (Object v : c.getEnumConstants()) {
+            Enum<?> e = (Enum<?>) v;
+            w.beginObject();
+            w.name("name").value(e.name());
+            if (v instanceof net.minecraft.util.StringRepresentable s) {
+                w.name("serialized").value(s.getSerializedName());
+            }
+            if (id != null) {
+                id.setAccessible(true);
+                w.name("id").value((Integer) id.invoke(v));
+            }
+            if (v instanceof net.minecraft.world.entity.EquipmentSlot slot) {
+                w.name("index").value(slot.getIndex());
+                w.name("type").value(slot.getType().name());
+            }
+            w.endObject();
+        }
+        w.endArray();
+        w.endObject();
+    }
+
+    /** The value codec of a saved memory type, or null when vanilla does not save it. The memory type
+     *  keeps only the ExpirableValue codec, so the kind is the first sample value that it encodes;
+     *  the unit codec ignores its value and is found with a plain Object. An unknown codec fails. */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static String memoryCodec(net.minecraft.world.entity.ai.memory.MemoryModuleType<?> type) {
+        if (type.getCodec().isEmpty()) {
+            return null;
+        }
+        com.mojang.serialization.Codec codec = type.getCodec().get();
+        net.minecraft.core.GlobalPos global = net.minecraft.core.GlobalPos.of(net.minecraft.world.level.Level.OVERWORLD, new BlockPos(1, 2, 3));
+        Object[][] samples = {
+            {"unit", new Object()},
+            {"bool", Boolean.TRUE},
+            {"int", Integer.valueOf(7)},
+            {"long", Long.valueOf(7L)},
+            {"uuid", new java.util.UUID(1L, 2L)},
+            {"block_pos", new BlockPos(1, 2, 3)},
+            {"global_pos", global},
+            {"global_pos_list", List.of(global)},
+            {"global_pos_set", new java.util.HashSet<>(List.of(global))},
+        };
+        for (Object[] s : samples) {
+            try {
+                Object value = net.minecraft.world.entity.ai.memory.ExpirableValue.of(s[1]);
+                if (codec.encodeStart(net.minecraft.nbt.NbtOps.INSTANCE, value).result().isPresent()) {
+                    return (String) s[0];
+                }
+            } catch (ClassCastException e) {
+                // not this kind
+            }
+        }
+        throw new IllegalStateException("unknown memory codec for " + BuiltInRegistries.MEMORY_MODULE_TYPE.getKey(type));
+    }
+
+    private static void constants(JsonWriter w, String namespace, String className, String contains) throws Exception {
+        Class<?> c = Class.forName(className);
+        w.beginObject();
+        w.name("namespace").value(namespace);
+        w.name("class").value(className);
+        w.name("fields").beginArray();
+        for (Field f : c.getDeclaredFields()) {
+            int mod = f.getModifiers();
+            Class<?> t = f.getType();
+            if (!java.lang.reflect.Modifier.isStatic(mod) || !java.lang.reflect.Modifier.isFinal(mod)) continue;
+            if (t != byte.class && t != short.class && t != int.class) continue;
+            if (!f.getName().contains(contains)) continue;
+            f.setAccessible(true);
+            w.beginObject();
+            w.name("name").value(f.getName());
+            w.name("type").value(t.getName());
+            w.name("value").value(((Number) f.get(null)).intValue());
+            w.endObject();
+        }
+        w.endArray();
+        w.endObject();
     }
 
     /** The Registry Data contents as vanilla sends them to a client without known packs:
@@ -869,6 +1040,45 @@ public final class Extract {
             }
         }
         throw new NoSuchMethodException(name);
+    }
+
+    /**
+     * The kind of the block's Properties.isValidSpawn predicate. Vanilla sets it with lambdas and
+     * method references, which have no stable name, so the kind comes from what the predicate gives
+     * for probe states (stone: sturdy, no light; air; glowstone: sturdy, light 15) and probe entity
+     * types (zombie, ocelot, parrot, polar bear, blaze: fire immune). An unknown pattern fails.
+     */
+    private static String spawnPredicate(Block b) throws Exception {
+        Field f = net.minecraft.world.level.block.state.BlockBehaviour.Properties.class.getDeclaredField("isValidSpawn");
+        f.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        net.minecraft.world.level.block.state.BlockBehaviour.StateArgumentPredicate<EntityType<?>> p =
+            (net.minecraft.world.level.block.state.BlockBehaviour.StateArgumentPredicate<EntityType<?>>) f.get(b.properties());
+        BlockState[] states = {
+            net.minecraft.world.level.block.Blocks.STONE.defaultBlockState(),
+            net.minecraft.world.level.block.Blocks.AIR.defaultBlockState(),
+            net.minecraft.world.level.block.Blocks.GLOWSTONE.defaultBlockState(),
+        };
+        EntityType<?>[] types = {
+            net.minecraft.world.entity.EntityTypes.ZOMBIE, net.minecraft.world.entity.EntityTypes.OCELOT,
+            net.minecraft.world.entity.EntityTypes.PARROT, net.minecraft.world.entity.EntityTypes.POLAR_BEAR,
+            net.minecraft.world.entity.EntityTypes.BLAZE,
+        };
+        StringBuilder bits = new StringBuilder();
+        for (BlockState s : states) {
+            for (EntityType<?> t : types) {
+                bits.append(p.test(s, LEVEL, ORIGIN, t) ? '1' : '0');
+            }
+        }
+        switch (bits.toString()) {
+            case "111110000000000": return "default";
+            case "000000000000000": return "never";
+            case "111111111111111": return "always";
+            case "011000110001100": return "ocelot_or_parrot";
+            case "000100001000010": return "polar_bear";
+            case "000010000100001": return "fire_immune";
+            default: throw new IllegalStateException("unknown isValidSpawn predicate " + bits + " for " + BuiltInRegistries.BLOCK.getKey(b));
+        }
     }
 
     private static String offsetType(BlockState s) {

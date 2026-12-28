@@ -4,9 +4,9 @@ Run from the repository root. Use the x570 for every lab run. Use the lab images
 and cached data from the harness setup. Generate the local registry tables with
 `python3 tools/codegen/gen.py --no-extract` when the extractor cache is ready.
 Nightly and exhaustive matrices read `blocks.json` and `entities.json` from
-`~/.cache/coagulate/extract/26.4.1/by-source/5372781f3422e17a/`.
-Earlier codegen versions use `016b1a3d5fbf8a02/` for the same Java
-extractor. Both folders must have the same extractor stamp.
+`~/.cache/coagulate/extract/26.4.1/by-source/73af8fd694edbeaf/`.
+The suite checks the full extractor stamp. It checks the block entity
+captures and the lists of variable fields against the generated tables.
 Fast, restart and real-client runs do not load the generated matrix tables.
 Run `python3 tools/codegen/gen.py` after each merge from `main`. The suite
 checks the source stamp. Before it selects shape or path examples, it checks
@@ -86,6 +86,12 @@ Select the lowest tier that must run this case. Example:
   entity must exist at tick 0. Its tag, position and motion must be present.
   A later disappearance can then be compared with vanilla.
 - Use each command or client block reading once per tick in `observe`.
+  Put commands that change state in `setup`, `at` or `finish`. Use
+  `data get`, `list`, `team list`, `scoreboard players list` or
+  `scoreboard players get` for readings. An `execute` query can end
+  with an `if` or `unless` condition on `block`, `blocks` or `entity`.
+  Use `execute in DIMENSION` before a condition or `run data get`.
+  Separate arguments with one space.
   The suite checks game time automatically. A second field name for the
   same reading fails validation.
 - Use `"require_change":["pos"]` for a movement case where `pos` names a
@@ -135,12 +141,22 @@ Select the lowest tier that must run this case. Example:
   with a finite double value.
 - An object can be a step from `harness/diff/runner.py`. Use
   `{"join":"Probe"}` in setup, then `{"client_block":["Probe",4,64,4]}`
-  to read a block state. Use one join per name. A proxy records packets for
+  to read a block state. Use one join per name. Client actions and readings
+  must occur after that player's join and before leave. A proxy records packets for
   each player. Join registers the name and includes the whitelist reply.
   For `hold`, `slot`, `use_on` and `place`, the suite checks the packets
   in each step against the requested item, hotbar slot and block position.
   A creative placement must set the stack, select its slot and use the
   item on the top face of the block in that order.
+  For `interact`, the suite checks the main hand and target ID against
+  the nearest entity of the requested type in joinkit's spawn records.
+  It drops removed entities and clears the records on respawn.
+  For `attack`, the suite checks the same target ID and requires a
+  `punch` packet after the attack in the same step.
+  The `saddle-pig` case requires both a change in player inventory and
+  a change in the pig's saddle slot. Use `execute if items entity
+  @e[tag=TAG,limit=1] saddle minecraft:saddle` for this slot. The only
+  valid replies are `Test failed` and `Test passed. Count: 1`.
   For `dig` in 26.4.1 use action 0 to start and 3 to stop. Action 1 changes
   the destroy direction. For example: `{"dig":["Probe",4,64,4,3]}`.
   The suite checks the action, block coordinates, top face and positive
@@ -172,16 +188,161 @@ Select the lowest tier that must run this case. Example:
   The `flat` profile runs offline. For joinkit, the suite checks each unsigned
   message and command against the requested text and step. For messages,
   it also checks the timestamp and salt that joinkit derives from the text.
-  The real client
-  types `chat` and `command` through its chat
-  window. For online chat, `/me` and `/msg`, the suite requires an authenticated
+  The real client types `chat` and `command` through its chat window.
+  An unsigned command such as `/list` needs its own packet. It does not
+  increase the signed message index.
+  For online chat, `/me` and `/msg`, the suite requires an authenticated
   trace, a chat session update and the requested text with signature fields
-  in the correct step. The server validates the signatures. Run
+  in the correct step. For each signed input, the suite checks the sender,
+  message indices, text, signature, timestamp and salt in the same step's
+  `player_chat` reply. A private message to the same player needs both
+  copies in order: outgoing, then incoming. The suite checks the sender
+  and target names, chat type, filter and packet length. The server
+  validates the signatures. The suite still compares
+  all packets between lanes. Run
   `x570-run python3 -m harness.suite nightly --real-client --self --match signed-chat`.
   Use `--match flat-online-chat` to test an authenticated join, a signed
   message and a private message on a flat world.
 - Never put expected outputs in a case. An invalid vanilla command, a missing
   trace, a missing result or an unsupported Coagulate command must fail.
+
+## Generate the parity map
+
+Run these commands at the repository root. Keep the output in the cache.
+
+```sh
+out="$HOME/.cache/coagulate/scratch/testsuite/parity"
+mkdir -p "$out"
+python3 -m harness.suite.parity_map blocks > "$out/blocks.jsonl"
+python3 -m harness.suite.parity_map entities > "$out/entities.jsonl"
+python3 -m harness.suite.parity_map block_entities > "$out/block_entities.jsonl"
+python3 -m harness.suite.parity_map items > "$out/items.jsonl"
+python3 -m harness.suite.parity_map recipes > "$out/recipes.jsonl"
+python3 -m harness.suite.parity_map loot > "$out/loot.jsonl"
+python3 -m harness.suite.parity_map advancements > "$out/advancements.jsonl"
+python3 -m harness.suite.parity_map commands > "$out/commands.jsonl"
+python3 -m harness.suite.parity_map dimensions > "$out/dimensions.jsonl"
+python3 -m harness.suite.parity_map portals > "$out/portals.jsonl"
+python3 -m harness.suite.parity_map packs > "$out/packs.jsonl"
+python3 -m harness.suite.parity_map gametests > "$out/gametests.jsonl"
+```
+
+Use `--variant` to select one group of probes. The block variants are
+`debug`, `placement`, `update`, `water`, `gravity` and `random_tick`.
+Read the debug world at the specified coordinates. Use a separate flat
+world for each other variant. The pad coordinates repeat across variants.
+For entities, use `summon` for server commands. The `player` and
+`fishing_bobber` variants need a client.
+
+The `block_entities` group reads the local reference file
+`BlockEntityTypes.java` under `~/.cache/coagulate/decompiled/src` to map
+registry keys to classes. Use the `save_reload` variant for default data
+and `filled` for stored contents. Verify the requested contents before
+ticking. Check the bee and its hive timer, the vault reward queue and
+the item in suspicious sand. Support the sand with a solid block.
+For `moving_piston`, extend a piston into the target position and save
+while it moves. Direct placement creates no block entity. Compare the live
+data, the saved region and the result after restart separately.
+
+Use `items` with `air`, `block` or `entity` for joinkit interactions.
+Stand the player at `feet` on a solid floor. Use an empty selected slot
+for a null hand. Otherwise put one specified item in the selected slot.
+Check the hand and target at tick 0. Send the action before tick 1.
+Check the packet, inventory and target after use. The block target is
+stone. The entity target is a pig on the same pad.
+
+The `recipes` variants name the workstations. Read each input grid in row
+order. Keep empty cells. Apply stack components, prepare any requested
+map in the test world and load the specified fuel. For brewing, the grid
+contains the bottle and reagent in that order. Brewing starts on tick 1.
+Compare the recipe ID, output and remaining stacks. A recipe book entry
+alone cannot prove that a recipe was crafted.
+Use `display_ids` for recipe book selection. The simple pot needs a book
+selection because its four bricks also match the decorated pot recipe.
+The decorated pot probe uses a pottery sherd. For the stonecutter, select
+the menu button for the requested recipe after you insert the input.
+
+The `loot` group lists each built-in table with its context, random
+sequence and explicit nonzero roll seed. Record successful execution
+even for an empty roll. A missing capture fails.
+
+The `advancements` group lists each criterion and its trigger conditions.
+Use the `trigger` variant for registered triggers with no built-in
+criterion. Write the JSON files from `details.pack` under
+`world/datapacks/suite` before startup in an isolated world. Check that
+the server loaded the pack and that the criterion starts incomplete.
+Use an empty hand on a lever for the two block interactions. Use an eye
+of ender in a world with a stronghold in range. For `voluntary_exile`,
+give the player bad omen in a village on normal difficulty. Check that
+raid omen starts and expires after 600 ticks. The `impossible` variant is a
+negative control. Verify that it stays incomplete. A manual grant cannot
+prove trigger execution. For loot, advancements, recipes and dimensions,
+the generator checks each data pack file against the generated registry
+and compares its compact JSON with the bytes in `pkg/vanilla`.
+
+The `commands` group lists executable nodes and redirects. Each row
+specifies a command path, generated arguments and a node number. Use a
+disposable isolated lab server for each command. Some commands stop the
+server, remove players or change permissions. Never run this list on a
+shared server. The `unavailable` probes check rejection of commands that
+the default dedicated server excludes. A parse error for an available
+path is a failed probe, even if both servers give the same error.
+
+Use a separate world for each dimension, portal and pack probe.
+For `dimensions`, select the specified preset and compare the full chunk
+at the probe position, from `min_y` through `min_y + height - 1`.
+For `reload`, save and reopen the same world. The `portals` rows refer to
+the fast suite cases by name. Verify the tagged pig on both sides of the
+portal at each tick. These cases start in the Overworld.
+
+For `packs`, set `initial-enabled-packs` to the listed names in order.
+Check the enabled and available lists and the world feature flags at
+startup, after the reload command or after restart, as specified.
+The vanilla-only case is the default control. Other built-in cases each
+enable one experimental pack.
+
+For world packs, write each string in `files` as UTF-8 relative to
+`world/datapacks` before the first start. Keep invalid metadata unchanged.
+Check `discovered` against the world packs in the enabled and available
+lists. Check the specified log message for rejected metadata. For the two
+load orders, run `commands` at startup and again after reload or restart.
+The first command clears a previous result. The function must write the
+specified `source` to storage each time. Compare both lanes with vanilla,
+including the enabled order in the saved world.
+
+For `gametests`, use a fresh flat world for each rotation. Run the setup
+commands with the clock frozen. Read the test instance block at each
+specified tick. Verify its test ID, rotation and status. A finished test
+with an error message is a failure. A missing block is also a failure.
+Run the same four command cases on two vanilla servers with
+`x570-run python3 -m harness.suite nightly --self --area commands --match 'always-pass-*'`.
+Use `--match always-pass` to check the default rotation without optional
+arguments. The instance block stays cleared through tick 2. It finishes
+on tick 3. In the exhaustive tier, use `--match test-enclosure` to check
+all 25 barrier positions before and after completion. Use
+`--match test-grid` to check nine instances across two rows.
+
+Each line gives one probe ID, registry, entry, class, variant, position
+and details. The details include the world seed and the observation
+ticks relative to the frozen baseline. A block row specifies the full
+state and state ID. An entity row specifies its tag and summon data.
+The generator checks every block state ID, default and property against
+the generated tables. These rows describe planned work. Only paired
+server recordings can establish parity.
+
+Use `python3 -m harness.suite.parity_report blocks RUN/parity.json` to
+summarize the runner results by registry entry, class and variant. For
+separate batches, supply all the files in one command. Select the same
+group and optional `--variant` as the generator. The report checks IDs
+against a new plan. It fails if a probe failed or is missing. A duplicate,
+unexpected or inconsistent row invalidates the report. This command
+summarizes runner decisions. It does not replay the raw evidence.
+
+Use `python3 -m harness.suite.parity_report all RUN1/parity.json RUN2/parity.json`
+to check all groups together. Supply results from each batch once.
+The report counts omitted groups as missing. It adds registry and group
+totals. Entry names include the registry, so an item and a block with
+the same name have separate results. Class totals include every group.
 
 ## Select coverage
 
@@ -408,7 +569,18 @@ The command checks the complete case list and totals. It replays each
 case and prints the verified case, tick and observation counts per area.
 A failure in any case stops the command before it prints totals.
 
-The proof requires two vanilla results and a passing harness comparison.
+By default, the proof requires two vanilla results. To replay a complete
+Coagulate run from evidence version 10 or later, supply the full image ID
+from the build:
+
+~~~sh
+python3 -m harness.suite.proof --run RUN --candidate-image "$IMAGE_ID"
+~~~
+
+The verifier checks the recorded image ID, the image name, the test seed
+and each server identity. Use an independent build record for the expected
+ID. The recording alone cannot authenticate the image. Both modes require
+a passing harness comparison.
 Absolute game time is outside the digest. The verifier checks its increment
 at each tick. Use `nightly --self --match drop-seeds` to test entity UUIDs
 and the motion of dropped items with no explicit UUID in the input.

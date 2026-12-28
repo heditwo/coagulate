@@ -1,6 +1,5 @@
 """Assign action packets to the same steps as the differential comparator."""
 
-import json
 import re
 
 from harness.diff import canon, plan
@@ -8,6 +7,7 @@ from harness.joinkit import wire
 from harness.joinkit.client import SB
 from harness.joinkit.decoders import CLIENTBOUND
 from harness.joinkit.wire import encode_varint
+from .records import read_json
 
 PING = encode_varint(SB["play", "ping_request"])
 PONG = encode_varint(CLIENTBOUND["play"].index("pong_response"))
@@ -18,7 +18,7 @@ def client_barrier_failure(path, steps, player, joined, prefix="suite"):
     end = next((i for i in range(joined, len(steps)) if steps[i].get("leave") == player), len(steps))
     index = joined
     with path.open() as stream:
-        for frame in map(json.loads, stream):
+        for frame in map(read_json, stream):
             if frame.get("state") != "play" or frame.get("name") != "system_chat":
                 continue
             raw = bytes.fromhex(frame["hex"])
@@ -53,7 +53,7 @@ def barrier_failure(path, steps, player, joined, *, chat=False):
             expected.append((index, plan.BARRIER_PING + index, True))
     sent = received = 0
     with path.open() as stream:
-        for frame in map(json.loads, stream):
+        for frame in map(read_json, stream):
             if frame.get("state") != "play" or frame.get("name") not in ("ping_request", "pong_response"):
                 continue
             request = frame["name"] == "ping_request"
@@ -84,11 +84,11 @@ def complete_trace(path, *, authenticated=False):
     if not path.is_file():
         return False
     with path.open("rb") as stream:
-        header = json.loads(next(stream, b"{}"))
+        header = read_json(next(stream, b"{}"))
         if header.get("type") != "header":
             return False
         for count, line in enumerate(stream):
-            frame = json.loads(line)
+            frame = read_json(line)
             if frame.get("type") == "end":
                 return (count > 0 and type(frame.get("frames")) is int and frame["frames"] == count
                         and frame.get("errors") == []
@@ -108,10 +108,10 @@ def step_frames(path, records, direction, names, *, authenticated=False):
     markers = {"ping_request"} if direction == "c2s" else {"pong_response", "system_chat"}
     frames = []
     with path.open() as stream:
-        header = json.loads(next(stream, "{}"))
+        header = read_json(next(stream, "{}"))
         if header.get("type") != "header":
             raise ValueError("Missing trace header")
-        for frame in map(json.loads, stream):
+        for frame in map(read_json, stream):
             if frame.get("type") == "end":
                 if authenticated and frame.get("encryption", {}).get("authenticated") is not True:
                     return

@@ -29,7 +29,7 @@ pub struct Conn {
     rcon: coagulate.rcon.Session = coagulate.rcon.Session {}
     /// Close once the outbox is empty.
     finishing: bool = false
-    /// RCON input waits for the current reply or its deferred continuation.
+    /// Login and RCON input wait for the tick reply or its deferred continuation.
     waiting: bool = false
     watching_writes: bool = false
     /// False while requests of this connection wait in the backlog: the reactor stops reading
@@ -57,6 +57,7 @@ pub struct Settings {
 pub enum Deferred {
     Leave { conn: u64 }
     ResumeRcon { conn: u64 }
+    ResumeLogin { conn: u64 }
 }
 
 pub struct Reactor {
@@ -68,6 +69,7 @@ pub struct Reactor {
     shutting_down: bool = false
     shutdown_pending: bool = false
     stopped: bool = false
+    game_connections: u64 = 0
     accepted: u64 = 0
     refused: u64 = 0
     policy: coagulate.session.JoinPolicy = coagulate.session.JoinPolicy {}
@@ -151,10 +153,31 @@ priv fn interest_of(reads: bool, writes: bool) -> std.sys.Interest {
     if writes { i.with(.Writable) } else { i }
 }
 
+/// ServerConnectionListener shares one UUID until its last game connection closes.
+fn Reactor.open_game(mut r: Reactor) -> bool needs { std.sys.Random } {
+    if r.game_connections == 0 {
+        let bytes = std.sys.Random.bytes(16) ?? return false
+        let reader = protocol.Reader.new(bytes)
+        let id = reader.uuid() ?? return false
+        id.hi = (id.hi & 0xffffffffffff0fff) | 0x4000
+        id.lo = (id.lo & 0x3fffffffffffffff) | 0x8000000000000000
+        r.policy.session_id = id
+    }
+    r.game_connections += 1
+    true
+}
+
+fn Reactor.close_game(mut r: Reactor) {
+    if r.game_connections > 0 { r.game_connections -= 1 }
+    if r.game_connections == 0 { r.policy.session_id = core.Uuid.nil() }
+}
+
 /// Closes the socket. The caller has removed `c` from the table, so this runs once per socket.
-priv fn hang_up(mut poll: std.sys.Poller, mut logs: Vec<(str, str)>, c: Conn) needs { std.sys.Poll, std.sys.Net } {
+priv fn hang_up(mut r: Reactor, mut poll: std.sys.Poller, c: Conn) needs { std.sys.Poll, std.sys.Net } {
     if c.kind == .Rcon {
-        logs.push(("RCON Client /${c.peer_ip} #${c.thread_no}", "Thread RCON Client /${c.peer_ip} shutting down"))
+        r.logs.push(("RCON Client /${c.peer_ip} #${c.thread_no}", "Thread RCON Client /${c.peer_ip} shutting down"))
+    } else {
+        r.close_game()
     }
     std.sys.Poll.deregister(mut poll, c.fd) ?? ()
     close_fd(c.fd)
@@ -225,10 +248,16 @@ fn process(mut r: Reactor, token: u64, mut c: Conn, requests: std.sync.Channel<c
             let auth = std.mem.replace(mut r.auth, coagulate.online.Auth {})
             let outcome = feed_game(r, mut auth, token, mut c, mut events)
             r.auth = auth
+            if outcome == .Open && !c.game.pending_login.is_empty() {
+                c.waiting = r.backlog.send(requests, token, .CheckDuplicate { conn: token, uuid: c.game.uuid })
+                if !c.waiting { c.closed = true }
+                return
+            }
             for e in move events {
                 match e {
                     .Join(found) => {
                         let joined = found
+                        joined.peer_ip = c.peer_ip.clone()
                         joined.address = "/${c.peer_ip}:${c.peer_port}"
                         if r.backlog.send(requests, token, coagulate.tick.Request.Join { conn: token, joined }) {
                             c.joined = true
@@ -283,7 +312,7 @@ priv fn process_rcon(mut r: Reactor, token: u64, mut c: Conn, requests: std.sync
 }
 
 /// Sends what it can, then closes the connection or updates what the queue watches.
-priv fn settle(mut r: Reactor, mut poll: std.sys.Poller, token: u64, move c: Conn) needs { std.sys.Poll, std.sys.Net } {
+fn settle(mut r: Reactor, mut poll: std.sys.Poller, token: u64, move c: Conn) needs { std.sys.Poll, std.sys.Net } {
     let conn = c
     if !conn.game.failed_packet.is_empty() {
         r.packet_errors.push(std.mem.take(mut conn.game.failed_packet))
@@ -300,7 +329,7 @@ priv fn settle(mut r: Reactor, mut poll: std.sys.Poller, token: u64, move c: Con
         if conn.joined {
             r.deferred.push_back(.Leave { conn: token })
         }
-        hang_up(mut poll, mut r.logs, conn)
+        hang_up(mut r, mut poll, conn)
         return
     }
     let wants_writes = conn.finishing || conn.outbox.len() > 0
@@ -323,7 +352,7 @@ priv fn settle(mut r: Reactor, mut poll: std.sys.Poller, token: u64, move c: Con
             if conn.joined {
                 r.deferred.push_back(.Leave { conn: token })
             }
-            hang_up(mut poll, mut r.logs, conn)
+            hang_up(mut r, mut poll, conn)
             return
         }
         if conn.watching_reads && !wants_reads && !conn.finishing && !conn.waiting && !r.shutting_down {
@@ -358,7 +387,46 @@ priv fn on_conn(mut r: Reactor, mut poll: std.sys.Poller, ev: std.sys.PollEvent,
     settle(mut r, mut poll, token, move conn)
 }
 
-priv fn accept_all(mut r: Reactor, mut poll: std.sys.Poller, listener: i32, kind: Kind, now: u64) needs { std.sys.Poll, std.sys.Net, coagulate.peer.PeerSys } {
+fn register_client(mut r: Reactor, mut poll: std.sys.Poller, fd: i32, kind: Kind, now: u64, move address: Option<(str, u16)>) needs { std.sys.Poll, std.sys.Net, std.sys.Random } {
+    if r.conns.len() >= r.settings.max_connections || r.shutting_down {
+        r.refused += 1
+        close_fd(fd)
+        return
+    }
+    let .Some((peer_ip, peer_port)) = address else {
+        r.refused += 1
+        close_fd(fd)
+        return
+    }
+    let token = r.next_token
+    r.next_token += 1
+    let ok = try {
+        std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ok {
+        close_fd(fd)
+        return
+    }
+    if kind == .Game && !r.open_game() {
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        close_fd(fd)
+        return
+    }
+    r.accepted += 1
+    let thread_no = if kind == .Rcon {
+        r.next_thread += 1
+        r.logs.push(("RCON Listener #1", "Thread RCON Client /${peer_ip} started"))
+        r.next_thread - 1
+    } else {
+        0
+    }
+    r.conns.insert(token, Conn { fd, kind, inbox: std.bytes.Bytes.with_capacity(512), outbox: std.bytes.Bytes.new(), last_active: now, peer_ip, peer_port, thread_no })
+}
+
+priv fn accept_all(mut r: Reactor, mut poll: std.sys.Poller, listener: i32, kind: Kind, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Random, coagulate.peer.PeerSys } {
     loop {
         let l = std.os.from_raw(listener)
         let next: Option<std.os.Fd> = try {
@@ -371,37 +439,18 @@ priv fn accept_all(mut r: Reactor, mut poll: std.sys.Poller, listener: i32, kind
             .None => break,
             .Some(client) => {
                 let fd = std.os.into_raw(move client)
-                if r.conns.len() >= r.settings.max_connections || r.shutting_down {
-                    r.refused += 1
-                    close_fd(fd)
-                    continue
-                }
-                let token = r.next_token
-                r.next_token += 1
-                let ok = try {
-                    std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false,
-                }
-                if !ok {
-                    close_fd(fd)
-                    continue
-                }
-                r.accepted += 1
-                let (peer_ip, peer_port) = coagulate.peer.of(fd) ?? ("0.0.0.0", 0u16)
-                let thread_no = if kind == .Rcon {
-                    r.next_thread += 1
-                    r.logs.push(("RCON Listener #1", "Thread RCON Client /${peer_ip} started"))
-                    r.next_thread - 1
-                } else {
-                    0
-                }
-                r.conns.insert(token, Conn { fd, kind, inbox: std.bytes.Bytes.with_capacity(512), outbox: std.bytes.Bytes.new(), last_active: now, peer_ip, peer_port, thread_no })
+                register_client(mut r, mut poll, fd, kind, now, coagulate.peer.of(fd))
                 continue
             },
         }
     }
+}
+
+fn release_login(mut auth: coagulate.online.Auth, conn: u64, mut c: Conn) {
+    let pending = std.mem.take(mut c.game.pending_login)
+    auth.push_game(conn, mut c.outbox, pending)
+    c.game.state = .LoginAck
+    c.waiting = !c.inbox.is_empty()
 }
 
 priv fn on_reply(mut r: Reactor, mut poll: std.sys.Poller, move reply: coagulate.tick.Reply, requests: std.sync.Channel<coagulate.tick.Request>) needs { std.sys.Poll, std.sys.Net } {
@@ -421,8 +470,22 @@ priv fn on_reply(mut r: Reactor, mut poll: std.sys.Poller, move reply: coagulate
             }
             settle(mut r, mut poll, conn, move held)
         },
+        .LoginReady { conn } => {
+            let .Some(c) = r.conns.remove(conn) else { return }
+            if !c.finishing && !r.shutting_down && c.waiting && !c.game.pending_login.is_empty() {
+                release_login(mut r.auth, conn, mut c)
+                if c.waiting { r.deferred.push_back(.ResumeLogin { conn }) }
+            }
+            settle(mut r, mut poll, conn, move c)
+        },
+        .BanChange(change) => r.policy.bans.apply(change),
         .LoginAccess(access) => r.policy.access = access,
+        .Status { secure, sample } => {
+            r.status.secure = secure
+            r.status.sample = sample.clone()
+        },
         .Players { online, max } => {
+            r.status.sample.clear()
             r.status.online_players = online
             r.status.max_players = max
         },
@@ -454,7 +517,9 @@ priv fn drain_replies(mut r: Reactor, mut poll: std.sys.Poller, replies: std.syn
     }
 }
 
-priv fn sweep(mut r: Reactor, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net } {
+fn sweep(mut r: Reactor, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    let challenges: Vec<u64> = []
+    let ms = now / 1000000
     let expired: Vec<u64> = []
     let idle = r.settings.idle_timeout_ns
     let rcon_idle = r.settings.rcon_idle_timeout_ns
@@ -462,7 +527,18 @@ priv fn sweep(mut r: Reactor, mut poll: std.sys.Poller, now: u64) needs { std.sy
         let limit = if c.kind == .Rcon { rcon_idle } else { idle }
         if !c.waiting && now > c.last_active && now - c.last_active > limit {
             expired.push(token)
+        } else if !c.finishing && (c.game.state == .KnownPacks || c.game.state == .FinishAck) && c.game.heartbeat.due(ms) {
+            challenges.push(token)
         }
+    }
+    for token in challenges {
+        let .Some(c) = r.conns.remove(token) else { continue }
+        let out = std.bytes.Bytes.new()
+        let outcome = c.game.configuration_heartbeat(ms, mut out)
+        r.auth.push_game(token, mut c.outbox, out.view_of())
+        c.finishing = outcome == .Finish
+        c.closed = outcome == .Drop
+        settle(mut r, mut poll, token, move c)
     }
     for token in expired {
         if r.conns.remove(token) is .Some(c) {
@@ -470,7 +546,7 @@ priv fn sweep(mut r: Reactor, mut poll: std.sys.Poller, now: u64) needs { std.sy
             if conn.joined {
                 r.deferred.push_back(.Leave { conn: token })
             }
-            hang_up(mut poll, mut r.logs, conn)
+            hang_up(mut r, mut poll, conn)
         }
     }
 }
@@ -501,14 +577,14 @@ fn flush_requests(mut r: Reactor, requests: std.sync.Channel<coagulate.tick.Requ
                     },
                 }
             },
-            .ResumeRcon { conn } => {
+            .ResumeRcon { conn } | .ResumeLogin { conn } => {
                 if !has_read_reserve(r) {
                     r.deferred.push_front(next)
                     return
                 }
                 let .Some(c) = r.conns.remove(conn) else { continue }
                 c.waiting = false
-                process_rcon(mut r, conn, mut c, requests)
+                process(mut r, conn, mut c, requests)
                 if !c.waiting || c.outbox.len() > 0 { r.paused.push(conn) }
                 r.conns.insert(conn, move c)
                 continue
@@ -566,7 +642,7 @@ pub fn close_all(mut r: Reactor, mut poll: std.sys.Poller) needs { std.sys.Poll,
             if conn.outbox.len() > 0 {
                 let _ = flush(mut conn)
             }
-            hang_up(mut poll, mut r.logs, conn)
+            hang_up(mut r, mut poll, conn)
         }
     }
 }
@@ -607,6 +683,7 @@ pub fn run(
     signals: std.sys.SignalWatcher,
     move tick_thread: std.sys.Thread<coagulate.tick.Completion>,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.sys.Random, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, coagulate.peer.PeerSys } {
+    r.policy.check_duplicates = true
     let pool = start_auth(mut poll, r.policy.online_mode, coagulate.online.discovery_override())
     defer stop_auth(move pool)
     defer r.auth.wipe()
@@ -629,6 +706,8 @@ pub fn run(
             begin_shutdown(mut r, requests)
         }
         let now = std.sys.Clock.now()
+        r.policy.now_ms = now / 1000000
+        r.policy.wall_ms = std.time.wall_ns() / 1000000
         for i in 0..events.len() {
             let ev = events[i]
             let raw = ev.token.raw

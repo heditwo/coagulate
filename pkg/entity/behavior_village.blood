@@ -1,6 +1,22 @@
-// Village behaviors (vanilla AcquirePoi, AssignProfessionFromJobSite, ResetProfession,
-// GoToPotentialJobSite) and the villager activity packages (VillagerGoalPackages).
+// Village behaviors: points of interest and professions (vanilla AcquirePoi, AssignProfessionFromJobSite,
+// ResetProfession, GoToPotentialJobSite, PoiCompetitorScan, YieldJobSite) and the walks that keep a
+// villager in its village (SetClosestHomeAsWalkTarget, InsideBrownianWalk, GoToClosestVillage,
+// VillageBoundRandomStroll).
 namespace entity
+
+@derive(Copy, Eq, Show)
+pub enum VillageBehavior {
+    AcquirePoi { filter: PoiFilter, memory: u32, validate: u32, adult_only: bool, event: i8 }
+    AssignProfession
+    ResetProfession
+    GoToPotentialJobSite { speed: f32 }
+    PoiCompetitorScan
+    YieldJobSite { speed: f32 }
+    SetClosestHomeAsWalkTarget { speed: f32 }
+    InsideBrownianWalk { speed: f32 }
+    GoToClosestVillage { speed: f32, close_enough: i32 }
+    VillageBoundStroll { speed: f32, h: i32, v: i32 }
+}
 
 /// The POI types that an `AcquirePoi` looks for.
 @derive(Copy, Eq, Show)
@@ -24,21 +40,85 @@ priv fn RetryMarker.mark(mut m: RetryMarker, mut random: core.LegacyRandom, time
 
 priv fn poi_filter_test(f: PoiFilter, kind: u32) -> bool {
     match f {
-        .Home => kind == poi_type("home"),
-        .Meeting => kind == poi_type("meeting"),
+        .Home => kind == world.poi_type("home"),
+        .Meeting => kind == world.poi_type("meeting"),
         .AcquirableBy(prof) => profession_can_acquire(prof, kind),
     }
 }
 
 /// `VillagerGoalPackages.validateBedPoi`.
-priv fn valid_bed(mut lvl: world.Level, p: core.BlockPos) -> bool {
+priv fn EntityWorld.valid_bed(mut w: EntityWorld, mut lvl: world.Level, p: core.BlockPos) -> bool {
     let state = block(mut lvl, p.x, p.y, p.z)
-    let name = vanilla.block.name(block_of(state)) ?? ""
-    // TODO: the `villagers_can_sleep_on_bed` block tag instead of every bed.
-    name.ends_with("_bed") && (vanilla.block.value(state, "occupied") ?? "false") != "true"
+    w.tags.has(vanilla.Registry.BLOCK, "villagers_can_sleep_on_bed", block_of(state)) && !bed_occupied(state)
 }
 
-priv fn global(p: core.BlockPos) -> MemoryValue { .Global(GlobalPos { dimension: "minecraft:overworld", pos: p }) }
+pub fn global(p: core.BlockPos) -> MemoryValue { .Global(GlobalPos { dimension: "minecraft:overworld", pos: p }) }
+
+priv fn dist_sqr_i(a: core.BlockPos, b: core.BlockPos) -> f64 {
+    let dx = (a.x - b.x).to_f64()
+    let dy = (a.y - b.y).to_f64()
+    let dz = (a.z - b.z).to_f64()
+    dx * dx + dy * dy + dz * dz
+}
+
+/// `Vec3i.hashCode` spread and masked as in a `HashMap` of 16 buckets.
+priv fn block_pos_bucket(p: (i32, i32, i32)) -> u32 {
+    let h = (p.1 + p.2 * 31) * 31 + p.0
+    (h ^ (h.to_u32() >> 16).to_i32()).to_u32() & 15
+}
+
+priv fn node_bucket(p: (i32, i32, i32)) -> u32 {
+    let h = node_hash(p.0, p.1, p.2)
+    (h ^ (h.to_u32() >> 16).to_i32()).to_u32() & 15
+}
+
+priv fn target_bucket(p: (i32, i32, i32), node: bool) -> u32 { if node { node_bucket(p) } else { block_pos_bucket(p) } }
+
+priv fn stable_by_bucket(move list: Vec<(i32, i32, i32)>, node: bool) -> Vec<(i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32)> = []
+    for p in list {
+        let at = out.len()
+        while at > 0 && target_bucket(out[at - 1], node) > target_bucket(p, node) { at -= 1 }
+        let _ = try out.insert(at, p)
+    }
+    out
+}
+
+/// `PathNavigation.createPath(Set<BlockPos>, reachRange)` for a set of POI positions. The targets
+/// keep vanilla's iteration order: the `HashSet<BlockPos>`, then the `HashMap<Target, BlockPos>`.
+pub fn EntityWorld.nav_create_path_to_any(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, targets: Vec<(i32, i32, i32)>, reach: i32) -> Option<Path> {
+    if targets.is_empty() || e.pos.y < w.min_y.to_f64() || !nav_can_update_path(e) { return .None }
+    if e.mob.nav.path is .Some(p) {
+        if !p.is_done() && e.mob.nav.target_pos is .Some(t) {
+            if targets.contains(t) { return .Some(p.clone()) }
+        }
+    }
+    let unique: Vec<(i32, i32, i32)> = []
+    for t in targets {
+        if !unique.contains(t) { unique.push(t) }
+    }
+    let ordered = stable_by_bucket(stable_by_bucket(unique, false), true)
+    let pm = path_mob_of(e)
+    let found = w.find_path(mut lvl, e, move pm, ordered, nav_max_path_length(e), reach, e.mob.nav.max_visited_nodes, e.mob.nav.max_visited_nodes_multiplier)
+    if found is .Some(p) {
+        e.mob.nav.target_pos = .Some(p.target)
+        e.mob.nav.reach_range = reach
+        nav_reset_timeout(mut e)
+    }
+    found
+}
+
+/// `AcquirePoi.findPathToPois`.
+pub fn EntityWorld.path_to_pois(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, pois: Vec<world.PoiRecord>) -> Option<Path> {
+    if pois.is_empty() { return .None }
+    let range: i32 = 1
+    let targets: Vec<(i32, i32, i32)> = []
+    for r in pois {
+        range = std.num.max(range, world.poi_valid_range(r.kind))
+        targets.push((r.pos.x, r.pos.y, r.pos.z))
+    }
+    w.nav_create_path_to_any(mut lvl, mut e, targets, range)
+}
 
 /// The trigger of `AcquirePoi`.
 priv fn EntityWorld.acquire_poi(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, time: i64, filter: PoiFilter, memory: u32, adult_only: bool, event: i8) -> bool {
@@ -50,106 +130,98 @@ priv fn EntityWorld.acquire_poi(mut w: EntityWorld, mut lvl: world.Level, mut e:
     if w.game_time < n.next_start { return false }
     n.next_start = time + 20 + w.random.next_int_bound(20).to_i64()
     n.retries.retain { m => time - m.previous < 400 }
-    let center = core.BlockPos { x: e.block_x(), y: e.block_y(), z: e.block_z() }
-    let found: Vec<PoiRecord> = []
-    for r in w.poi.in_range([], center, 48, .HasSpace) {
-        if poi_filter_test(filter, r.kind) { found.push(r) }
+    let center = block_pos_of(e)
+    let found: Vec<world.PoiRecord> = []
+    for r in lvl.poi.in_range([], center, 48, .HasSpace) {
+        if !poi_filter_test(filter, r.kind) { continue }
+        let cached: Option<u64> = .None
+        for i in 0..n.retries.len() {
+            if n.retries[i].pos == r.pos { cached = .Some(i) }
+        }
+        if cached is .Some(i) {
+            if time < n.retries[i].next { continue }
+            let m = n.retries[i]
+            m.mark(mut w.random, time)
+            n.retries[i] = m
+        }
+        found.push(r)
     }
-    // findAllClosestFirstWithType: a stable sort by the distance to the center.
-    let sorted: Vec<PoiRecord> = []
+    let sorted: Vec<world.PoiRecord> = []
     for r in found {
         let d = dist_sqr_i(r.pos, center)
         let at = sorted.len()
         while at > 0 && dist_sqr_i(sorted[at - 1].pos, center) > d { at -= 1 }
         let _ = try sorted.insert(at, r)
     }
-    let candidates: Vec<PoiRecord> = []
+    let candidates: Vec<world.PoiRecord> = []
     for r in sorted {
         if candidates.len() >= 5 { break }
-        let cached: Option<u64> = .None
-        for i in 0..n.retries.len() {
-            if n.retries[i].pos == r.pos { cached = .Some(i) }
+        if filter == .Home && !w.valid_bed(mut lvl, r.pos) {
+            candidates.push(world.PoiRecord { pos: r.pos, kind: r.kind, free_tickets: -1 })
+            continue
         }
-        let ok = match cached {
-            .None => true,
-            .Some(i) => {
-                if time < n.retries[i].next { false } else {
-                    let m = n.retries[i]
-                    m.mark(mut w.random, time)
-                    n.retries[i] = m
-                    true
-                }
-            },
-        }
-        if !ok { continue }
-        if filter == .Home && !valid_bed(mut lvl, r.pos) { continue }
         candidates.push(r)
     }
-    // TODO: vanilla makes one path to the whole set (`createPath(Set, maxRange)`); this tries
-    // the candidates one by one and keeps the reachable path with the fewest nodes.
-    let best: Option<(core.BlockPos, i32)> = .None
-    for r in candidates {
-        let range = std.num.max(1, poi_valid_range(r.kind))
-        if w.nav_create_path(mut lvl, mut e, (r.pos.x, r.pos.y, r.pos.z), range) is .Some(p) {
-            if p.reached {
-                let better = match best {
-                    .Some(x) => p.count() < x.1,
-                    .None => true,
-                }
-                if better { best = .Some((r.pos, p.count())) }
+    // The bed filter of vanilla runs after `limit(5)`; the marked records only count for the limit.
+    candidates.retain { r => r.free_tickets >= 0 }
+    let path = w.path_to_pois(mut lvl, mut e, candidates)
+    let reached = match path {
+        .Some(p) => p.reached,
+        .None => false,
+    }
+    if reached && path is .Some(p) {
+        let t = core.BlockPos { x: p.target.0, y: p.target.1, z: p.target.2 }
+        if lvl.poi.type_at(t).is_some() {
+            let _ = lvl.poi.acquire(t)
+            b.memories.set(memory, global(t))
+            if event != 0 { w.entity_event(e, event) }
+            n.retries.clear()
+        }
+    } else {
+        for r in candidates {
+            if !(n.retries.any { m => m.pos == r.pos }) {
+                let m = RetryMarker { pos: r.pos, previous: 0, next: 0, delay: 0 }
+                m.mark(mut w.random, time)
+                n.retries.push(m)
             }
         }
-    }
-    match best {
-        .Some(x) => {
-            if w.poi.type_at(x.0).is_some() {
-                let _ = w.poi.acquire(x.0)
-                b.memories.set(memory, global(x.0))
-                if event != 0 { w.entity_event(e, event) }
-                n.retries.clear()
-            }
-        },
-        .None => {
-            for r in candidates {
-                if !(n.retries.any { m => m.pos == r.pos }) {
-                    let m = RetryMarker { pos: r.pos, previous: 0, next: 0, delay: 0 }
-                    m.mark(mut w.random, time)
-                    n.retries.push(m)
-                }
-            }
-        },
     }
     true
 }
 
-priv fn dist_sqr_i(a: core.BlockPos, b: core.BlockPos) -> f64 {
-    let dx = (a.x - b.x).to_f64()
-    let dy = (a.y - b.y).to_f64()
-    let dz = (a.z - b.z).to_f64()
-    dx * dx + dy * dy + dz * dz
+/// `PoiManager.findAllWithType` with a batch cache of positions already tried (NearestBedSensor
+/// and SetClosestHomeAsWalkTarget): at most 4 new positions per scan.
+pub fn EntityWorld.batch_homes(mut w: EntityWorld, poi: world.PoiStorage, mut batch: Vec<(i64, i64)>, center: core.BlockPos, last_update: i64, mut tried: i32) -> Vec<world.PoiRecord> {
+    let out: Vec<world.PoiRecord> = []
+    for r in poi.in_range([world.poi_type("home")], center, 48, .Any) {
+        let key = block_pos_key(r.pos)
+        if (batch.any { c => c.0 == key }) { continue }
+        tried += 1
+        if tried >= 5 { continue }
+        batch.push((key, last_update + 40))
+        out.push(r)
+    }
+    out
 }
 
+pub fn block_pos_key(p: core.BlockPos) -> i64 { ((p.x.to_i64() & 67108863) << 38) | ((p.y.to_i64() & 4095)) | ((p.z.to_i64() & 67108863) << 12) }
+
 /// The triggers of the village one-shot behaviors.
-pub fn EntityWorld.village_one_shot(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, time: i64) -> bool {
-    match n.kind {
-        .AcquirePoi { filter, memory, adult_only, event } => w.acquire_poi(mut lvl, mut e, mut b, mut n, time, filter, memory, adult_only, event),
+pub fn EntityWorld.village_one_shot(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: VillageBehavior, time: i64) -> bool {
+    match k {
+        .AcquirePoi { filter, memory, adult_only, event, .. } => w.acquire_poi(mut lvl, mut e, mut b, mut n, time, filter, memory, adult_only, event),
         .AssignProfession => {
-            let .Some(.Global(g)) = b.memories.get(mem("potential_job_site")) else { return false }
-            let dx = g.pos.x.to_f64() + 0.5 - e.pos.x
-            let dy = g.pos.y.to_f64() + 0.5 - e.pos.y
-            let dz = g.pos.z.to_f64() + 0.5 - e.pos.z
-            if !(dx * dx + dy * dy + dz * dz < 4.0) { return false }
+            let .Some(g) = global_pos_memory(b, mem("potential_job_site")) else { return false }
+            if !block_closer_to_center(g.pos, e.pos, 2.0) { return false }
             b.memories.erase(mem("potential_job_site"))
             b.memories.set(mem("job_site"), .Global(g.clone()))
-            w.entity_event(e, 14)
+            w.entity_event(e, vanilla.entity_event.VILLAGER_HAPPY)
             let d = villager_data(e)
             if d.profession != profession("none") { return true }
-            if w.poi.type_at(g.pos) is .Some(kind) {
+            if lvl.poi.type_at(g.pos) is .Some(kind) {
                 if profession_for_job_site(kind) is .Some(p) {
                     set_villager_data(mut e, VillagerData { kind: d.kind, profession: p, level: d.level })
-                    let vs = take_villager(mut e)
-                    vs.refresh_brain = true
-                    put_villager(mut e, vs)
+                    w.refresh_villager_brain_from(mut lvl, mut e, mut b)
                 }
             }
             true
@@ -158,151 +230,245 @@ pub fn EntityWorld.village_one_shot(mut w: EntityWorld, mut lvl: world.Level, mu
             let d = villager_data(e)
             if profession_has_job(d.profession) && villager_state_view(e).xp == 0 && d.level <= 1 {
                 set_villager_data(mut e, VillagerData { kind: d.kind, profession: profession("none"), level: d.level })
-                let vs = take_villager(mut e)
-                    vs.refresh_brain = true
-                    put_villager(mut e, vs)
+                w.refresh_villager_brain_from(mut lvl, mut e, mut b)
                 return true
             }
             false
+        },
+        .PoiCompetitorScan => {
+            let .Some(g) = global_pos_memory(b, mem("job_site")) else { return false }
+            let .Some(kind) = lvl.poi.type_at(g.pos) else { return true }
+            let .Some(.Entities(ids)) = b.memories.get(mem("mobs")) else { return true }
+            let winner = e.id
+            let winner_xp = villager_state_view(e).xp
+            for id in ids {
+                if id == e.id { continue }
+                let .Some(o) = w.get(id) else { continue }
+                if !is_villager(o) || !o.is_alive() { continue }
+                let .Some(ob) = o.brain else { continue }
+                let .Some(og) = global_pos_memory(ob, mem("job_site")) else { continue }
+                if og.pos != g.pos || !profession_holds_job_site(villager_data(o).profession, kind) { continue }
+                let other_xp = villager_state_view(o).xp
+                // `selectWinner`: the first one wins only with strictly more XP.
+                if winner_xp > other_xp {
+                    w.erase_memory_of(id, mem("job_site"))
+                } else {
+                    if winner == e.id { b.memories.erase(mem("job_site")) } else { w.erase_memory_of(winner, mem("job_site")) }
+                    winner = id
+                    winner_xp = other_xp
+                }
+            }
+            true
+        },
+        .YieldJobSite { speed } => {
+            if e.is_baby() || villager_data(e).profession != profession("none") { return false }
+            let .Some(g) = global_pos_memory(b, mem("potential_job_site")) else { return false }
+            let .Some(kind) = lvl.poi.type_at(g.pos) else { return true }
+            let .Some(.Entities(ids)) = b.memories.get(mem("mobs")) else { return true }
+            for id in ids {
+                if id == e.id { continue }
+                let wants = w.nearby_wants_job_site(mut lvl, id, kind, g.pos)
+                if !wants { continue }
+                b.memories.erase(mem("walk_target"))
+                b.memories.erase(mem("look_target"))
+                b.memories.erase(mem("potential_job_site"))
+                let .Some(ov) = w.take(id) else { break }
+                let o = ov
+                let ob = std.mem.take(mut o.brain) ?? Brain {}
+                if !ob.memories.has(mem("job_site")) { set_walk_and_look_block(mut ob, g.pos, speed, 1) }
+                ob.memories.set(mem("potential_job_site"), global(g.pos))
+                o.brain = .Some(ob)
+                w.put(o)
+                break
+            }
+            true
+        },
+        .SetClosestHomeAsWalkTarget { speed } => {
+            if w.game_time - n.stamp < 20 { return false }
+            let center = block_pos_of(e)
+            let .Some(closest) = lvl.poi.find_closest([world.poi_type("home")], center, 48, .Any) else { return false }
+            if dist_sqr_i(closest.pos, center) <= 4.0 { return false }
+            n.stamp = w.game_time + w.random.next_int_bound(20).to_i64()
+            let tried: i32 = 0
+            let pois = w.batch_homes(lvl.poi, mut n.batch, center, n.stamp, mut tried)
+            let path = w.path_to_pois(mut lvl, mut e, pois)
+            let reached = match path {
+                .Some(p) => p.reached,
+                .None => false,
+            }
+            if reached && path is .Some(p) {
+                let t = core.BlockPos { x: p.target.0, y: p.target.1, z: p.target.2 }
+                if lvl.poi.type_at(t).is_some() { walk_to_block(mut b, t, speed, 1) }
+            } else if tried < 5 {
+                let now = n.stamp
+                n.batch.retain { c => c.1 >= now }
+            }
+            true
+        },
+        .InsideBrownianWalk { speed } => {
+            let here = block_pos_of(e)
+            if w.can_see_sky(mut lvl, here.x, here.y, here.z) { return false }
+            // TODO: vanilla shuffles the 27 positions with `Collections.shuffle` (a random that
+            // vanilla does not repeat between runs); this keeps the cube order.
+            for dx in -1i32..2 {
+                for dy in -1i32..2 {
+                    for dz in -1i32..2 {
+                        let p = core.BlockPos { x: here.x + dx, y: here.y + dy, z: here.z + dz }
+                        if w.can_see_sky(mut lvl, p.x, p.y, p.z) { continue }
+                        if !w.entity_can_stand_on(mut lvl, p) { continue }
+                        if !w.no_collision(mut lvl, e, e.bb) { continue }
+                        walk_to_block(mut b, p, speed, 0)
+                        return true
+                    }
+                }
+            }
+            true
+        },
+        .GoToClosestVillage { speed, close_enough } => {
+            let here = block_pos_of(e)
+            if lvl.poi.is_village(here) { return false }
+            let current = lvl.poi.sections_to_village(here.x >> 4, here.y >> 4, here.z >> 4)
+            let target: Option<core.Vec3> = .None
+            for _ in 0..5 {
+                let poi = lvl.poi
+                let .Some(p) = w.land_random_pos_weighted(mut lvl, mut e, 15, 7, { q => -(poi.sections_to_village(q.x >> 4, q.y >> 4, q.z >> 4)).to_f64() }) else { continue }
+                let s = lvl.poi.sections_to_village(floor(p.x) >> 4, floor(p.y) >> 4, floor(p.z) >> 4)
+                if s < current {
+                    target = .Some(p)
+                    break
+                }
+                if s == current { target = .Some(p) }
+            }
+            if target is .Some(p) { walk_to(mut b, p.x, p.y, p.z, speed, close_enough) }
+            true
+        },
+        .VillageBoundStroll { speed, h, v } => {
+            let here = block_pos_of(e)
+            let p: Option<core.Vec3> = if lvl.poi.is_village(here) { w.land_random_pos(mut lvl, mut e, h, v) } else {
+                let s = (here.x >> 4, here.y >> 4, here.z >> 4)
+                let best = w.section_closest_to_village(lvl.poi, s, 2)
+                if best != s {
+                    w.default_pos_towards(mut lvl, mut e, h, v, v3((best.0 * 16 + 8).to_f64() + 0.5, (best.1 * 16 + 8).to_f64(), (best.2 * 16 + 8).to_f64() + 0.5), 1.5707964)
+                } else {
+                    w.land_random_pos(mut lvl, mut e, h, v)
+                }
+            }
+            match p {
+                .Some(q) => walk_to(mut b, q.x, q.y, q.z, speed, 0),
+                .None => b.memories.erase(mem("walk_target")),
+            }
+            true
         },
         _ => false,
     }
 }
 
-/// `GoToPotentialJobSite.checkExtraStartConditions`.
-pub fn go_to_job_site_can_start(b: Brain) -> bool {
-    match b.active_non_core() {
-        .Some(a) => a == activity("idle") || a == activity("work") || a == activity("play"),
-        .None => true,
+/// `BehaviorUtils.findSectionClosestToVillage`.
+pub fn EntityWorld.section_closest_to_village(w: EntityWorld, poi: world.PoiStorage, s: (i32, i32, i32), radius: i32) -> (i32, i32, i32) {
+    let dist = poi.sections_to_village(s.0, s.1, s.2)
+    let best = s
+    let best_d = dist
+    let found = false
+    for x in s.0 - radius..s.0 + radius + 1 {
+        for y in s.1 - radius..s.1 + radius + 1 {
+            for z in s.2 - radius..s.2 + radius + 1 {
+                let d = poi.sections_to_village(x, y, z)
+                if d < dist && (!found || d < best_d) {
+                    best = (x, y, z)
+                    best_d = d
+                    found = true
+                }
+            }
+        }
+    }
+    best
+}
+
+/// `Level.loadedAndEntityCanStandOn`: the top face of the block is sturdy.
+pub fn EntityWorld.entity_can_stand_on(mut w: EntityWorld, mut lvl: world.Level, p: core.BlockPos) -> bool { vanilla.block.flag(block(mut lvl, p.x, p.y, p.z), .CollisionFullBlock) }
+
+/// `YieldJobSite.nearbyWantsJobsite`.
+priv fn EntityWorld.nearby_wants_job_site(mut w: EntityWorld, mut lvl: world.Level, id: i32, kind: u32, pos: core.BlockPos) -> bool {
+    let .Some(o) = w.get(id) else { return false }
+    if !is_villager(o) || !o.is_alive() { return false }
+    let .Some(ob) = o.brain else { return false }
+    if ob.memories.has(mem("potential_job_site")) { return false }
+    if !profession_holds_job_site(villager_data(o).profession, kind) { return false }
+    match global_pos_memory(ob, mem("job_site")) {
+        .Some(g) => g.pos == pos,
+        .None => {
+            let .Some(ov) = w.take(id) else { return false }
+            let other = ov
+            let path = w.nav_create_path(mut lvl, mut other, (pos.x, pos.y, pos.z), world.poi_valid_range(kind))
+            w.put(other)
+            match path {
+                .Some(p) => p.reached,
+                .None => false,
+            }
+        },
+    }
+}
+
+/// Erases a memory of another entity's brain.
+pub fn EntityWorld.erase_memory_of(mut w: EntityWorld, id: i32, memory: u32) {
+    let .Some(ov) = w.take(id) else { return }
+    let o = ov
+    if std.mem.take(mut o.brain) is .Some(ob) {
+        let bb = ob
+        bb.memories.erase(memory)
+        o.brain = .Some(bb)
+    }
+    w.put(o)
+}
+
+pub fn EntityWorld.village_extra_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: VillageBehavior, time: i64) -> bool {
+    match k {
+        .GoToPotentialJobSite { .. } => match b.active_non_core() {
+            .Some(a) => a == activity("idle") || a == activity("work") || a == activity("play"),
+            .None => true,
+        },
+        _ => true,
+    }
+}
+
+pub fn EntityWorld.village_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: VillageBehavior, time: i64) {}
+
+pub fn EntityWorld.village_can_still_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: VillageBehavior, time: i64) -> bool {
+    match k {
+        .GoToPotentialJobSite { .. } => b.memories.has(mem("potential_job_site")),
+        _ => false,
+    }
+}
+
+pub fn EntityWorld.village_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: VillageBehavior, time: i64) {
+    match k {
+        .GoToPotentialJobSite { speed } => {
+            if global_pos_memory(b, mem("potential_job_site")) is .Some(g) { set_walk_and_look_block(mut b, g.pos, speed, 1) }
+        },
+        _ => {},
+    }
+}
+
+pub fn EntityWorld.village_stop(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: VillageBehavior, time: i64) {
+    match k {
+        .GoToPotentialJobSite { .. } => {
+            if global_pos_memory(b, mem("potential_job_site")) is .Some(g) {
+                if lvl.poi.exists_at(g.pos) { let _ = lvl.poi.release(g.pos) }
+            }
+            b.memories.erase(mem("potential_job_site"))
+        },
+        _ => {},
     }
 }
 
 /// `BehaviorUtils.setWalkAndLookTargetMemories` toward a block.
 pub fn set_walk_and_look_block(mut b: Brain, p: core.BlockPos, speed: f32, close_enough: i32) {
-    let center = v3(p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5)
-    b.memories.set(mem("look_target"), .Look { pos: center, entity: 0 })
-    b.memories.set(mem("walk_target"), .Walk(WalkTarget { target: center, speed, close_enough }))
+    look_at_block(mut b, p)
+    walk_to_block(mut b, p, speed, close_enough)
 }
 
-/// `GoToPotentialJobSite.stop`.
-pub fn EntityWorld.go_to_job_site_stop(mut w: EntityWorld, mut b: Brain) {
-    if b.memories.get(mem("potential_job_site")) is .Some(.Global(g)) {
-        if w.poi.exists_at(g.pos) { let _ = w.poi.release(g.pos) }
-    }
-    b.memories.erase(mem("potential_job_site"))
-}
-
-priv fn p(priority: i32, move n: BehaviorNode) -> (i32, BehaviorNode) { (priority, n) }
-
-priv fn EntityWorld.minimal_look(mut w: EntityWorld) -> (i32, BehaviorNode) {
-    let v = vanilla.id.entity_type.VILLAGER
-    let pl = vanilla.id.entity_type.PLAYER
-    p(5, run_one([
-        (look_target(v, 8.0), 2),
-        (look_target(pl, 8.0), 2),
-        (behavior(.DoNothing, [], 30, 60), 8),
-    ], mut w.seed_source))
-}
-
-priv fn look_target(type_id: u32, dist: f32) -> BehaviorNode { one_shot(.SetEntityLookTarget { type_id, max_dist: dist }, [(mem("look_target"), .ValueAbsent), (mem("visible_mobs"), .ValuePresent)]) }
-
-priv fn schedule_update() -> BehaviorNode { one_shot(.UpdateActivityFromSchedule, []) }
-
-priv fn walk_to_memory(memory: u32, speed: f32, close: i32, too_far: i32, too_long: i32) -> BehaviorNode {
-    one_shot(.SetWalkTargetFromBlockMemory { memory, speed, close_enough: close, too_far, too_long }, [(mem("cant_reach_walk_target_since"), .Registered), (mem("walk_target"), .ValueAbsent), (memory, .ValuePresent)])
-}
-
-priv fn validate_poi(memory: u32) -> BehaviorNode { one_shot(.ValidateNearbyPoi { memory }, [(memory, .ValuePresent)]) }
-
-priv fn move_to_target(min: i32, max: i32) -> BehaviorNode {
-    behavior(.MoveToTargetSink, [(mem("cant_reach_walk_target_since"), .Registered), (mem("path"), .ValueAbsent), (mem("walk_target"), .ValuePresent)], min, max)
-}
-
-/// `VillagerGoalPackages.getCorePackage`. TODO: InteractWithDoor, VillagerPanicTrigger, WakeUp,
-/// ReactToBell, SetRaidStatus, PoiCompetitorScan, LookAndFollowTradingPlayerSink,
-/// GoToWantedItem and YieldJobSite.
-pub fn EntityWorld.villager_core_package(mut w: EntityWorld, prof: u32, speed: f32) -> Vec<(i32, BehaviorNode)> {
-    let job = mem("job_site")
-    let potential = mem("potential_job_site")
-    [
-        p(0, behavior(.Swim { chance: 0.8 }, [], 60, 60)),
-        p(0, behavior(.LookAtTargetSink, [(mem("look_target"), .ValuePresent)], 45, 90)),
-        p(0, validate_poi(job)),
-        p(0, validate_poi(potential)),
-        p(1, move_to_target(150, 250)),
-        p(6, one_shot(.AcquirePoi { filter: .AcquirableBy(prof), memory: potential, adult_only: true, event: 0 }, [(potential, .ValueAbsent), (job, .ValueAbsent)])),
-        p(7, behavior(.GoToPotentialJobSite { speed }, [(potential, .ValuePresent)], 1200, 1200)),
-        p(10, one_shot(.AcquirePoi { filter: .Home, memory: mem("home"), adult_only: false, event: 14 }, [(mem("home"), .ValueAbsent)])),
-        p(10, one_shot(.AcquirePoi { filter: .Meeting, memory: mem("meeting_point"), adult_only: true, event: 14 }, [(mem("meeting_point"), .ValueAbsent)])),
-        p(10, one_shot(.AssignProfession, [(potential, .ValuePresent), (job, .Registered)])),
-        p(10, one_shot(.ResetProfession, [(job, .ValueAbsent)])),
-    ]
-}
-
-/// `getWorkPackage`. TODO: WorkAtPoi, StrollToPoiList, HarvestFarmland, UseBonemeal,
-/// ShowTradesToPlayer, SetLookAndInteract and GiveGiftToHero.
-pub fn EntityWorld.villager_work_package(mut w: EntityWorld, speed: f32) -> Vec<(i32, BehaviorNode)> {
-    let job = mem("job_site")
-    [
-        w.minimal_look(),
-        p(5, run_one([
-            (one_shot(.StrollAroundPoi { memory: job, speed: 0.4, max_dist: 4 }, [(mem("walk_target"), .Registered), (job, .ValuePresent)]), 2),
-            (one_shot(.StrollToPoi { memory: job, speed: 0.4, close_enough: 1, max_dist: 10 }, [(mem("walk_target"), .Registered), (job, .ValuePresent)]), 5),
-        ], mut w.seed_source)),
-        p(2, walk_to_memory(job, speed, 9, 100, 1200)),
-        p(99, schedule_update()),
-    ]
-}
-
-/// `getPlayPackage`. TODO: PlayTagWithOtherKids, InteractWith, VillageBoundRandomStroll,
-/// JumpOnBed.
-pub fn EntityWorld.villager_play_package(mut w: EntityWorld, speed: f32) -> Vec<(i32, BehaviorNode)> {
-    [
-        p(0, move_to_target(80, 120)),
-        w.minimal_look(),
-        p(5, run_one([
-            (one_shot(.SetWalkTargetFromLookTarget { speed, close_enough: 2 }, [(mem("walk_target"), .ValueAbsent), (mem("look_target"), .ValuePresent)]), 1),
-            (behavior(.DoNothing, [], 20, 40), 2),
-        ], mut w.seed_source)),
-        p(99, schedule_update()),
-    ]
-}
-
-/// `getRestPackage`. TODO: SleepInBed, SetClosestHomeAsWalkTarget, InsideBrownianWalk,
-/// GoToClosestVillage.
-pub fn EntityWorld.villager_rest_package(mut w: EntityWorld, speed: f32) -> Vec<(i32, BehaviorNode)> {
-    let home = mem("home")
-    [
-        p(2, walk_to_memory(home, speed, 1, 150, 1200)),
-        p(3, validate_poi(home)),
-        w.minimal_look(),
-        p(99, schedule_update()),
-    ]
-}
-
-/// `getMeetPackage`. TODO: SocializeAtBell, ShowTradesToPlayer, SetLookAndInteract,
-/// GiveGiftToHero, TradeWithVillager.
-pub fn EntityWorld.villager_meet_package(mut w: EntityWorld, speed: f32) -> Vec<(i32, BehaviorNode)> {
-    let meeting = mem("meeting_point")
-    [
-        p(2, one_shot(.StrollAroundPoi { memory: meeting, speed: 0.4, max_dist: 40 }, [(mem("walk_target"), .Registered), (meeting, .ValuePresent)])),
-        p(2, walk_to_memory(meeting, speed, 6, 100, 200)),
-        p(3, validate_poi(meeting)),
-        w.minimal_look(),
-        p(99, schedule_update()),
-    ]
-}
-
-/// `getIdlePackage`. TODO: InteractWith, VillageBoundRandomStroll, JumpOnBed, ShowTradesToPlayer,
-/// SetLookAndInteract, VillagerMakeLove.
-pub fn EntityWorld.villager_idle_package(mut w: EntityWorld, speed: f32) -> Vec<(i32, BehaviorNode)> {
-    [
-        p(2, run_one([
-            (one_shot(.RandomStroll { speed, h: 10, v: 7 }, [(mem("walk_target"), .ValueAbsent)]), 1),
-            (one_shot(.SetWalkTargetFromLookTarget { speed, close_enough: 2 }, [(mem("walk_target"), .ValueAbsent), (mem("look_target"), .ValuePresent)]), 1),
-            (behavior(.DoNothing, [], 30, 60), 1),
-        ], mut w.seed_source)),
-        w.minimal_look(),
-        p(99, schedule_update()),
-    ]
+/// `BehaviorUtils.setWalkAndLookTargetMemories` toward an entity.
+pub fn set_walk_and_look_entity(mut b: Brain, id: i32, pos: core.Vec3, speed: f32, close_enough: i32) {
+    look_at_entity(mut b, id)
+    walk_to_entity(mut b, id, pos, speed, close_enough)
 }

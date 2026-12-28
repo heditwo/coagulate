@@ -1,20 +1,23 @@
 from functools import cache
-import json
 import re
 
 from harness.diff import anvil, compare_runs, snbt
 from harness.diff.plan import PRELUDE
 from harness.joinkit import wire
 from harness.joinkit.decoders import blocks_report
+from . import gametest
+from .records import read_json
 from .chat import chat_inputs
 from .client_profile import online
-from .entity_data import entity_vector, structure_data, tagged_entity_data
+from .entity_data import entity_vector, living_value, structure_data, tagged_entity_data
 from .inventory import missing_actions
 from .portals import transfer_failure, transfer_steps
+from .recipe_book import book_failure
 from .saved import (BLOCK_QUERY, PLACED_STACK, RELEASE_ARENA, RELEASE_REPLY, block_data,
                     reloaded, stacks, world_problem)
-from .scenario import BLOCK_TEST, CONTROL_FIELDS, CONTROL_REPLIES, ENTITY_COUNT, check_observations, initial_inventories
-from .sound import pitches
+from .scenario import (BLOCK_TEST, CONTROL_FIELDS, CONTROL_REPLIES, ENTITY_COUNT, SADDLE_TEST,
+                       check_observations, check_players, initial_inventories)
+from .sound import command_pitch, pitches
 from .trace import barrier_failure, client_barrier_failure, complete_trace
 from .trees import check_tree, compare_trees, setup_reply, tree_box
 
@@ -100,6 +103,10 @@ def has_change(records, indices):
             value = player_inventory(player[1], output)
             if value is None:
                 continue
+        elif SADDLE_TEST.fullmatch(row["input"]):
+            if output not in ("Test failed", "Test passed. Count: 1"):
+                continue
+            value = output
         elif ENTITY_COUNT.fullmatch(row["input"]):
             if not POSITIVE_COUNT.fullmatch(output):
                 continue
@@ -217,6 +224,11 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
     plan = [{"rcon": command, "note": (None, "prelude")} for command in prelude] + scenario["steps"]
     observations = observation_indices(scenario)
     check_observations(scenario["steps"])
+    test_plan = gametest.expected_plan(scenario["name"])
+    if test_plan is not None and not same_input(scenario, test_plan):
+        raise ValueError("Incomplete GameTest setup or observation window")
+    if test_plan is not None:
+        test_replies, rotation = gametest.start(scenario["name"])
     placed = initial_inventories(scenario["steps"])
     if scenario.get("reference_runs", 1) != 1 or any(folder.glob("java-ref-*")):
         raise ValueError("Suite cases require exactly one reference lane")
@@ -230,14 +242,14 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
     trees = {}
     tree_summary = None
     candidate = candidate_lane(folder)
-    players = {step["join"] for step in plan if "join" in step}
+    players = check_players(plan)
     for lane in ("java-ref", candidate):
         path = folder / lane / "result.json"
         if not path.is_file():
             issues.append((-1, lane + ".missing"))
             checked.clear()
             continue
-        result = json.loads(path.read_text())
+        result = read_json(path.read_text())
         records = result["steps"]
         server = "java-ref" if self_test else lane
         if ((evidence_version >= 3 or "client" in result)
@@ -300,6 +312,7 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                     or record.get("phase") != phase or record.get("kind") != kind
                     or not same_input(record.get("input"), step[kind]) or "expect" in record
                     or record.get("error") or record.get("errors")
+                    or (kind in ("attack", "interact") and record.get("output") != "done")
                     or (i in observations and isinstance(record.get("output"), str) and not record["output"].strip())
                     or "output" not in record or (needs_output and record["output"] is None)):
                 issues.append((index, lane + (".missing_observation" if i in observations else ".invalid_step")))
@@ -312,6 +325,18 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
             if i in observations and kind == "client_block" and record["output"] not in block_states():
                 issues.append((index, lane + ".invalid_block_state"))
                 checked.discard(i)
+            if test_plan is not None:
+                if step.get("rcon") in test_replies and record["output"] != test_replies[step["rcon"]]:
+                    issues.append((index, lane + ".test_start"))
+                    checked.clear()
+                if i in observations:
+                    if field.startswith("wall_"):
+                        valid = record["output"] == ("Test passed" if tick < 3 else "Test failed")
+                    else:
+                        valid = gametest.successful_instance(record, tick, rotation)
+                    if not valid:
+                        issues.append((index, lane + ".test_instance"))
+                        checked.discard(i)
             if scenario["profile"] == "village":
                 if i in observations and not structure_data(record["input"], record["output"]):
                     issues.append((index, lane + ".missing_structure_data"))
@@ -335,9 +360,19 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                     and record["output"] != "Test failed" and not POSITIVE_COUNT.fullmatch(record["output"])):
                 issues.append((index, lane + ".invalid_entity_count"))
                 checked.discard(i)
+            if (i in observations and kind == "rcon" and SADDLE_TEST.fullmatch(record["input"])
+                    and record["output"] not in ("Test failed", "Test passed. Count: 1")):
+                issues.append((index, lane + ".invalid_saddle_count"))
+                checked.discard(i)
             if (i in observations and kind == "rcon" and BLOCK_TEST.fullmatch(record["input"])
                     and record["output"] not in ("Test passed", "Test failed")):
                 issues.append((index, lane + ".invalid_block_test"))
+                checked.discard(i)
+            if (i in observations and kind == "rcon" and record["input"].startswith("data get entity ")
+                    and record["input"].endswith((" Health", " HurtTime"))
+                    and (tick == 0 or record["output"] != "No entity was found")
+                    and not living_value(record["input"].rsplit(" ", 1)[1], record["output"])):
+                issues.append((index, lane + ".invalid_living_value"))
                 checked.discard(i)
             if (i in observations and kind == "rcon" and record["input"].startswith("data get entity ")
                     and record["input"].endswith((" Pos", " Motion"))
@@ -360,6 +395,11 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                     issues.append((index, lane + ".trace"))
                     checked.clear()
                 else:
+                    if scenario["name"] == "commands--recipe-book":
+                        failed = book_failure(trace, records, index)
+                        if failed is not None:
+                            issues.append((failed, lane + ".recipe_book"))
+                            checked.clear()
                     for failed in missing_actions(trace, records, step["join"]):
                         issues.append((failed, lane + ".inventory_input"))
                         checked.difference_update(range(failed - offset, len(scenario["steps"])))
@@ -374,7 +414,7 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                             checked.difference_update(range(failed - offset, len(scenario["steps"])))
                     if not real or authenticated:
                         for failed in chat_inputs(trace, records, step["join"], signed=real):
-                            issues.append((failed, lane + (".missing_signed_input" if real else ".missing_chat_input")))
+                            issues.append((failed, lane + (".invalid_signed_chat" if real else ".missing_chat_input")))
                             checked.difference_update(range(failed - offset, len(scenario["steps"])))
             if kind == "rcon" and (target := PLACED_STACK.fullmatch(record["input"])):
                 position = target[1].replace(" ", ", ")
@@ -508,7 +548,9 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
         received = sound.get(candidate, {}).get(index, [])
         if not reference or not received:
             issues.append((index, ".sound.missing"))
-        elif reference != received:
+        elif len(reference) != 1 or len(received) != 1:
+            issues.append((index, ".sound.count"))
+        elif reference != received or reference[0] != command_pitch(lane_records["java-ref"][index]["input"]):
             issues.append((index, ".sound.pitch"))
         elif not verify_agent and seeds["java-ref"][index] != seeds[candidate][index]:
             issues.append((index, ".sound.seed"))

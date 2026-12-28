@@ -1,0 +1,475 @@
+// Sleeping in beds: AbstractBedBlock.useWithoutItem with BedRule, ServerPlayer.startSleepInBed
+// and stopSleepInBed, LivingEntity.startSleeping and stopSleeping, the sleep timer of Player.tick,
+// SleepStatus (ServerLevel.updateSleepingPlayerList) and the sky darkness that BedRule.Rule.WHEN_DARK
+// reads (Level.isDarkOutside).
+namespace gameplay
+
+/// BedRule.Rule.
+@derive(Copy, Eq, Show)
+pub enum SleepRule {
+    Always
+    WhenDark
+    Never
+}
+
+/// BedRule.Rule.test: WHEN_DARK is Level.isDarkOutside.
+pub fn SleepRule.test(r: SleepRule, dark_outside: bool) -> bool {
+    match r {
+        .Always => true,
+        .WhenDark => dark_outside,
+        .Never => false,
+    }
+}
+
+/// BedRule: the value of the environment attribute gameplay/bed_rule (beds) or
+/// gameplay/straw_bed_rule (straw beds).
+@derive(Eq, Show)
+pub struct BedRule {
+    pub can_sleep: SleepRule
+    pub can_set_spawn: SleepRule
+    pub destroy_on_use: bool = false
+    pub destroy_on_leave: bool = false
+    /// The translation key of the error message; empty for none.
+    pub error_message: str = ""
+}
+
+/// BedRule.CAN_SLEEP_WHEN_DARK, DESTROY_ON_USE and DESTROY_ON_LEAVE.
+pub fn can_sleep_when_dark_rule() -> BedRule { BedRule { can_sleep: .WhenDark, can_set_spawn: .Always, error_message: "block.minecraft.bed.no_sleep" } }
+pub fn destroy_on_use_rule() -> BedRule { BedRule { can_sleep: .Never, can_set_spawn: .Never, destroy_on_use: true } }
+pub fn destroy_on_leave_rule() -> BedRule { BedRule { can_sleep: .WhenDark, can_set_spawn: .Never, destroy_on_leave: true, error_message: "block.minecraft.bed.no_sleep" } }
+
+/// AbstractBedBlock.getBedRule: the Nether and the End set DESTROY_ON_USE for both attributes;
+/// the other dimension types use the defaults, CAN_SLEEP_WHEN_DARK for beds and DESTROY_ON_LEAVE
+/// for straw beds.
+pub fn bed_rule(dimension_type: str, state: u32) -> BedRule {
+    if dimension_type == "minecraft:the_nether" || dimension_type == "minecraft:the_end" { return destroy_on_use_rule() }
+    if has_block_class(state, "StrawBedBlock") { destroy_on_leave_rule() } else { can_sleep_when_dark_rule() }
+}
+
+/// The overworld_day timeline's MULTIPLY track of gameplay/sky_light_level: keyframes at 133,
+/// 11867, 13670 and 22330 ticks, linear, repeating every 24000 ticks (KeyframeTrackSampler).
+priv const SKY_KEY_TICKS: [i64; 4] = [133, 11867, 13670, 22330]
+priv const SKY_KEY_VALUES: [f32; 4] = [1.0, 1.0, 0.26666668, 0.26666668]
+priv const DAY_TICKS: i64 = 24000
+
+priv fn mth_lerp(alpha: f32, from: f32, to: f32) -> f32 { from + alpha * (to - from) }
+
+priv fn day_sky_factor(clock_ticks: i64) -> f32 {
+    let t = ((clock_ticks % DAY_TICKS) + DAY_TICKS) % DAY_TICKS
+    // The segments: the last keyframe of the previous day to the first, each pair, and the last
+    // keyframe to the first of the next day.
+    let froms: [i64; 5] = [SKY_KEY_TICKS[3] - DAY_TICKS, SKY_KEY_TICKS[0], SKY_KEY_TICKS[1], SKY_KEY_TICKS[2], SKY_KEY_TICKS[3]]
+    let tos: [i64; 5] = [SKY_KEY_TICKS[0], SKY_KEY_TICKS[1], SKY_KEY_TICKS[2], SKY_KEY_TICKS[3], SKY_KEY_TICKS[0] + DAY_TICKS]
+    let from_values: [f32; 5] = [SKY_KEY_VALUES[3], SKY_KEY_VALUES[0], SKY_KEY_VALUES[1], SKY_KEY_VALUES[2], SKY_KEY_VALUES[3]]
+    let to_values: [f32; 5] = [SKY_KEY_VALUES[0], SKY_KEY_VALUES[1], SKY_KEY_VALUES[2], SKY_KEY_VALUES[3], SKY_KEY_VALUES[0]]
+    let s = loop (k: u64 = 0) {
+        if k >= 4 || t < tos[k] { break k }
+        continue(k + 1)
+    }
+    if t <= froms[s] { return from_values[s] }
+    if t >= tos[s] { return to_values[s] }
+    let alpha = (t - froms[s]).to_f32() / (tos[s] - froms[s]).to_f32()
+    mth_lerp(alpha, from_values[s], to_values[s])
+}
+
+/// Level.updateSkyBrightness in the overworld: 15 minus gameplay/sky_light_level, which is the
+/// default 15 times the timeline factor at the overworld clock, then the weather layers
+/// (WeatherAttributes: an ALPHA_BLEND to 4 with alpha 0.3125 for rain and 0.52734375 for thunder,
+/// each faded in by its level).
+pub fn overworld_sky_darken(clock_ticks: i64, rain_level: f32, thunder_level: f32) -> i32 {
+    let level = 15.0f32 * day_sky_factor(clock_ticks)
+    let rain = rain_level - thunder_level
+    if rain > 0.0f32 { level = mth_lerp(rain, level, mth_lerp(0.3125f32, level, 4.0f32)) }
+    if thunder_level > 0.0f32 { level = mth_lerp(thunder_level, level, mth_lerp(0.52734375f32, level, 4.0f32)) }
+    (15.0f32 - level).to_i32()
+}
+
+/// What the server gives gameplay for sleeping, and SleepStatus.
+pub struct SleepState {
+    /// Level.skyDarken, from the server (overworld_sky_darken at Level.updateSkyBrightness).
+    pub sky_darken: i32 = 0
+    /// The bounding boxes of the monsters near the players that keep them awake
+    /// (Monster.isPreventingPlayerRest), from the server before a use.
+    pub rest_blockers: Vec<core.Aabb> = []
+    /// SleepStatus.activePlayers and sleepingPlayers.
+    pub active_players: i32 = 0
+    pub sleeping_players: i32 = 0
+    /// The centres of the beds that exploded on use (BedBlock.destroyOnUse); the server runs the
+    /// explosions (Level.explode with badRespawnPointExplosion, power 5, fire, BLOCK interaction).
+    pub explosions: Vec<(f64, f64, f64)> = []
+}
+
+/// Level.isDarkOutside for a dimension without fixed time.
+pub fn Game.dark_outside(g: Game) -> bool { g.sleep.sky_darken >= 4 }
+
+/// Player.BedSleepingProblem.
+@derive(Eq, Show)
+pub enum SleepProblem {
+    TooFarAway
+    Obstructed
+    NotSafe
+    Other
+    /// BedRule.asProblem: the rule's error message (empty for none).
+    Rule { message: str }
+}
+
+/// The translation key of the problem's message; empty for none.
+pub fn SleepProblem.message_key(s: SleepProblem) -> str {
+    match s {
+        .TooFarAway => "block.minecraft.bed.too_far_away",
+        .Obstructed => "block.minecraft.bed.obstructed",
+        .NotSafe => "block.minecraft.bed.not_safe",
+        .Other => "",
+        .Rule { message } => message.clone(),
+    }
+}
+
+pub fn PlayerState.is_sleeping(p: PlayerState) -> bool { p.sleeping_pos.is_some() }
+
+/// Player.isSleepingLongEnough.
+pub fn PlayerState.is_sleeping_long_enough(p: PlayerState) -> bool { p.is_sleeping() && p.sleep_counter >= 100 }
+
+priv fn sleep_text(key: str) -> nbt.Tag {
+    let t = nbt.Compound.new()
+    t.put_string("translate", key)
+    nbt.Tag.compound(t)
+}
+
+/// Player.sendOverlayMessage.
+priv fn Game.overlay(mut g: Game, player: u64, text: nbt.Tag) { g.emit(.SystemMessage { player, text: text.clone(), overlay: true }) }
+
+priv fn bed_facing(state: u32) -> str { vanilla.block.value(state, "facing") ?? "north" }
+
+priv fn bed_part(state: u32) -> str { vanilla.block.value(state, "part") ?? "foot" }
+
+priv fn same_block(a: u32, b: u32) -> bool { vanilla.block.block_of(a) == vanilla.block.block_of(b) }
+
+/// AbstractBedBlock.getSleepHeight: the top of the bed's shape; a straw bed's head lies on its
+/// foot.
+pub fn bed_sleep_height(mut level: world.Level, state: u32, x: i32, y: i32, z: i32) -> Option<f64> {
+    if !is_bed_block(state) { return .None }
+    let lying = if has_block_class(state, "StrawBedBlock") && bed_part(state) == "head" {
+        let (fx, fz) = facing_step(bed_facing(state))
+        let foot = level.block_at(x - fx, y, z - fz)
+        if !same_block(foot, state) || bed_part(foot) != "foot" { return .None }
+        foot
+    } else {
+        state
+    }
+    let shape = vanilla.block.outline_shape(lying) ?? vanilla.block.EMPTY_SHAPE
+    if vanilla.shape.is_empty(shape) { return .None }
+    .Some(shape_max_y(shape))
+}
+
+/// AbstractBedBlock.useWithoutItem on the server, for the bed block at x, y, z.
+pub fn Game.use_bed(mut g: Game, mut cx: blocks.Context, mut level: world.Level, mut p: PlayerState, x: i32, y: i32, z: i32, state: u32) -> Interaction needs { blocks.Host } {
+    let part = bed_part(state)
+    let (fx, fz) = facing_step(bed_facing(state))
+    let (ox, oz) = if part == "foot" { (fx, fz) } else { (-fx, -fz) }
+    let other = level.block_at(x + ox, y, z + oz)
+    if !same_block(other, state) || bed_part(other) == part { return .Consume }
+    let (hx, hz) = if part == "head" { (x, z) } else { (x + fx, z + fz) }
+    let head = level.block_at(hx, y, hz)
+    let rule = bed_rule(level.dimension.type_name, state)
+    if rule.destroy_on_use {
+        if !rule.error_message.is_empty() { g.overlay(p.id, sleep_text(rule.error_message)) }
+        g.bed_destroy_on_use(mut cx, mut level, head, hx, y, hz)
+        return .SuccessServer
+    }
+    if vanilla.block.value(head, "occupied") == .Some("true") {
+        // Coagulate gap: no villager sleeps in a bed (pkg/entity), so kickVillagerOutOfBed finds
+        // none and the message always shows.
+        g.overlay(p.id, sleep_text("block.minecraft.bed.occupied"))
+        return .SuccessServer
+    }
+    if g.start_sleep_in_bed(mut cx, mut level, mut p, head, rule, hx, y, hz) is .Some(problem) {
+        let key = problem.message_key()
+        if !key.is_empty() { g.overlay(p.id, sleep_text(key)) }
+    }
+    .SuccessServer
+}
+
+/// BedBlock.destroyOnUse and StrawBedBlock.destroyOnUse for the head at x, y, z.
+priv fn Game.bed_destroy_on_use(mut g: Game, mut cx: blocks.Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { blocks.Host } {
+    if has_block_class(state, "StrawBedBlock") {
+        g.break_straw_bed(mut cx, mut level, x, y, z)
+        return
+    }
+    let _ = cx.remove_block(mut level, x, y, z, false)
+    let (fx, fz) = facing_step(bed_facing(state))
+    if same_block(level.block_at(x - fx, y, z - fz), state) { let _ = cx.remove_block(mut level, x - fx, y, z - fz, false) }
+    g.sleep.explosions.push((x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5))
+}
+
+/// StrawBedBlock.destroyBed.
+priv fn Game.break_straw_bed(mut g: Game, mut cx: blocks.Context, mut level: world.Level, x: i32, y: i32, z: i32) needs { blocks.Host } {
+    if sound_id_of("minecraft:block.straw_bed.break_leave") is .Some(sound) {
+        let seed = g.random.next_long()
+        g.emit_world(.Sound { sound, category: 4, x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5, volume: 1.0, pitch: 1.0, seed, except: 0 })
+    }
+    let _ = cx.set(mut level, x, y, z, level.air, blocks.UPDATE_ALL)
+}
+
+/// ServerPlayer.isReachableBedBlock.
+priv fn PlayerState.bed_reachable(p: PlayerState, x: i32, y: i32, z: i32) -> bool {
+    std.f64.abs(p.x - (x.to_f64() + 0.5)) <= 3.0 && std.f64.abs(p.y - y.to_f64()) <= 2.0 && std.f64.abs(p.z - (z.to_f64() + 0.5)) <= 3.0
+}
+
+/// Player.freeAt.
+priv fn free_at(state: u32) -> bool { !vanilla.block.flag(state, .Suffocating) }
+
+/// The monster check of ServerPlayer.startSleepInBed: a box 8 blocks out and 5 up and down
+/// from the bottom centre of the bed.
+pub fn Game.rest_blocked(g: Game, x: i32, y: i32, z: i32) -> bool {
+    let cx = x.to_f64() + 0.5
+    let cy = y.to_f64()
+    let cz = z.to_f64() + 0.5
+    g.sleep.rest_blockers.any { b => b.intersects6(cx - 8.0, cy - 5.0, cz - 8.0, cx + 8.0, cy + 5.0, cz + 8.0) }
+}
+
+/// ServerPlayer.startSleepInBed for the bed head `state` at x, y, z. None when the player sleeps.
+pub fn Game.start_sleep_in_bed(mut g: Game, mut cx: blocks.Context, mut level: world.Level, mut p: PlayerState, state: u32, rule: BedRule, x: i32, y: i32, z: i32) -> Option<SleepProblem> needs { blocks.Host } {
+    if p.is_sleeping() || p.is_dead() { return .Some(.Other) }
+    let dark = g.dark_outside()
+    let can_sleep = rule.can_sleep.test(dark)
+    let can_set_spawn = rule.can_set_spawn.test(dark)
+    let (fx, fz) = facing_step(bed_facing(state))
+    if !p.bed_reachable(x, y, z) && !p.bed_reachable(x - fx, y, z - fz) { return .Some(.TooFarAway) }
+    if !free_at(level.block_at(x, y + 1, z)) || !free_at(level.block_at(x - fx, y + 1, z - fz)) { return .Some(.Obstructed) }
+    if can_set_spawn { g.set_respawn_of(mut p, .Some(respawn_config(level.dimension.name, x, y, z, p.yaw, p.pitch, false)), true) }
+    if !can_sleep { return .Some(.Rule { message: rule.error_message.clone() }) }
+    if !p.is_creative() && g.rest_blocked(x, y, z) { return .Some(.NotSafe) }
+    let result: Option<SleepProblem> = if g.start_sleeping(mut cx, mut level, mut p, x, y, z) {
+        p.sleep_counter = 0
+        g.award_stat(mut p, Stat.custom(if has_block_class(state, "StrawBedBlock") { "sleep_in_straw_bed" } else { "sleep_in_bed" }), 1)
+        if can_set_spawn { g.trigger_slept_in_bed(mut p) }
+        .None
+    } else {
+        .Some(.Other)
+    }
+    if g.rules.players_sleeping_percentage > 100 { g.overlay(p.id, sleep_text("sleep.not_possible")) }
+    g.update_sleeping_players_with(p)
+    result
+}
+
+/// LivingEntity.startSleeping with ServerPlayer.startSleeping: the player lies on the bed, the
+/// bed is occupied, time_since_rest starts again and the client gets the new position.
+pub fn Game.start_sleeping(mut g: Game, mut cx: blocks.Context, mut level: world.Level, mut p: PlayerState, x: i32, y: i32, z: i32) -> bool needs { blocks.Host } {
+    let state = level.block_at(x, y, z)
+    let .Some(height) = bed_sleep_height(mut level, state, x, y, z) else { return false }
+    p.x = x.to_f64() + 0.5
+    p.y = y.to_f64() + height + 0.125
+    p.z = z.to_f64() + 0.5
+    let _ = cx.set(mut level, x, y, z, vanilla.block.with_value(state, "occupied", "true") ?? state, blocks.UPDATE_ALL)
+    p.sleeping_pos = .Some((x, y, z))
+    p.sleep_data_dirty = true
+    g.reset_stat(mut p, Stat.custom("time_since_rest"))
+    g.emit(.PlayerPosition { player: p.id, x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch })
+    true
+}
+
+/// CriteriaTriggers.SLEPT_IN_BED (a PlayerTrigger).
+pub fn Game.trigger_slept_in_bed(mut g: Game, mut p: PlayerState) {
+    if !p.adv.listeners.contains("minecraft:slept_in_bed") { return }
+    let ctx = g.player_context(p)
+    let schemas = g.items
+    g.trigger(mut p, "minecraft:slept_in_bed") { cr => player_condition_matches(schemas, cr.conditions, ctx) }
+}
+
+/// The arguments of Player.stopSleepInBed: a forced wake-up resets the sleep timer to 0 (else
+/// 100); `update_list` runs ServerLevel.updateSleepingPlayerList.
+@derive(Copy, Eq, Show)
+pub struct WakeUp {
+    pub forceful: bool
+    pub update_list: bool
+}
+
+/// ServerPlayer.stopSleepInBed: the wake-up animation, LivingEntity.stopSleeping, the sleep list,
+/// the sleep timer (0 for a forced wake-up, else 100) and the position to the client.
+pub fn Game.stop_sleep_in_bed(mut g: Game, mut cx: blocks.Context, mut level: world.Level, mut p: PlayerState, wake: WakeUp) needs { blocks.Host } {
+    // ClientboundAnimatePacket.WAKE_UP.
+    if p.is_sleeping() { g.emit(.Animate { player: p.id, entity: p.id.to_i32(), action: 0 }) }
+    g.stop_sleeping(mut cx, mut level, mut p)
+    if wake.update_list { g.update_sleeping_players_with(p) }
+    p.sleep_counter = if wake.forceful { 0 } else { 100 }
+    g.emit(.PlayerPosition { player: p.id, x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch })
+}
+
+/// stop_sleep_in_bed for the player with entity id `player`.
+pub fn Game.wake_player(mut g: Game, mut cx: blocks.Context, mut level: world.Level, player: u64, wake: WakeUp) needs { blocks.Host } {
+    let .Some(found) = g.take_player(player) else { return }
+    let p = found
+    if p.is_sleeping() { g.stop_sleep_in_bed(mut cx, mut level, mut p, wake) }
+    g.put_player(p)
+}
+
+/// LivingEntity.stopSleeping: the bed is free again, a straw bed breaks, and the player stands up
+/// beside the bed (or above it) and looks at it.
+pub fn Game.stop_sleeping(mut g: Game, mut cx: blocks.Context, mut level: world.Level, mut p: PlayerState) needs { blocks.Host } {
+    if p.sleeping_pos is .Some((x, y, z)) {
+        let state = level.block_at(x, y, z)
+        if is_bed_block(state) {
+            let facing = bed_facing(state)
+            let _ = cx.set(mut level, x, y, z, vanilla.block.with_value(state, "occupied", "false") ?? state, blocks.UPDATE_ALL)
+            if bed_rule(level.dimension.type_name, state).destroy_on_leave && has_block_class(state, "StrawBedBlock") { g.break_straw_bed(mut cx, mut level, x, y, z) }
+            let (sx, sy, sz) = bed_stand_up_position(cx, mut level, x, y, z, facing, p.yaw) ?? (x.to_f64() + 0.5, (y + 1).to_f64() + 0.1, z.to_f64() + 0.5)
+            let look = core.Vec3 { x: x.to_f64() + 0.5 - sx, y: y.to_f64() - sy, z: z.to_f64() + 0.5 - sz }.normalize()
+            let pi = std.f64.PI.to_f32().to_f64()
+            p.x = sx
+            p.y = sy
+            p.z = sz
+            p.yaw = core.wrap_degrees_f64(core.mth_atan2(look.z, look.x) * 180.0 / pi - 90.0).to_f32()
+            p.pitch = 0.0
+        }
+    }
+    p.sleeping_pos = .None
+    p.sleep_data_dirty = true
+}
+
+/// LivingEntity.checkBedExists.
+priv fn PlayerState.bed_exists(p: PlayerState, mut level: world.Level) -> bool {
+    let .Some((x, y, z)) = p.sleeping_pos else { return false }
+    bed_sleep_height(mut level, level.block_at(x, y, z), x, y, z).is_some()
+}
+
+/// The start of the player's connection tick: the block change acknowledgement of
+/// ServerGamePacketListenerImpl.tick, then the sleep timer of Player.tick, which wakes the player
+/// when the bed rule no longer lets them sleep, and the check of LivingEntity.tick, which wakes the
+/// player when the bed is gone or the player cannot use the level. The server calls it just before
+/// player_connection_tick. Coagulate gap: vanilla runs the LivingEntity.tick check after the
+/// effect and item use ticks.
+pub fn Game.player_sleep_tick(mut g: Game, mut cx: blocks.Context, mut level: world.Level, id: u64) needs { blocks.Host } {
+    let .Some(found) = g.take_player(id) else { return }
+    let p = found
+    g.send_block_ack(mut p)
+    if p.is_sleeping() {
+        p.sleep_counter = std.num.min(p.sleep_counter + 1, 100)
+        let in_state = level.block_at(p.x.floor().to_i32(), p.y.floor().to_i32(), p.z.floor().to_i32())
+        if is_bed_block(in_state) && !bed_rule(level.dimension.type_name, in_state).can_sleep.test(g.dark_outside()) {
+            g.stop_sleep_in_bed(mut cx, mut level, mut p, WakeUp { forceful: false, update_list: true })
+        }
+    } else if p.sleep_counter > 0 {
+        p.sleep_counter += 1
+        if p.sleep_counter >= 110 { p.sleep_counter = 0 }
+    }
+    if p.is_sleeping() && (p.is_dead() || p.is_spectator() || !p.bed_exists(mut level)) {
+        g.stop_sleep_in_bed(mut cx, mut level, mut p, WakeUp { forceful: true, update_list: true })
+    }
+    g.put_player(p)
+}
+
+/// SleepStatus.sleepersNeeded.
+pub fn SleepState.sleepers_needed(s: SleepState, percentage: i32) -> i32 {
+    let product = java_l2i(s.active_players.to_i64() * percentage.to_i64())
+    std.num.max(1, (product.to_f32() / 100.0f32).to_f64().ceil().to_i32())
+}
+
+/// SleepStatus.areEnoughSleeping and areEnoughDeepSleeping: the night skip of ServerLevel.tick.
+pub fn Game.enough_sleeping(g: Game, percentage: i32) -> bool {
+    let needed = g.sleep.sleepers_needed(percentage)
+    if g.sleep.sleeping_players < needed { return false }
+    let deep = 0i32
+    for id in g.players.keys_view() {
+        if g.players.get_view(id) is .Some(q) {
+            if q.is_sleeping_long_enough() { deep += 1 }
+        }
+    }
+    deep >= needed
+}
+
+/// ServerLevel.wakeUpAllPlayers: SleepStatus.removeAllSleepers, then every sleeping player wakes
+/// up with the full sleep timer.
+pub fn Game.wake_up_all_players(mut g: Game, mut cx: blocks.Context, mut level: world.Level) needs { blocks.Host } {
+    g.sleep.sleeping_players = 0
+    for id in g.player_list(0) { g.wake_player(mut cx, mut level, id, WakeUp { forceful: false, update_list: false }) }
+}
+
+/// ServerLevel.updateSleepingPlayerList while `current` is out of Game.players.
+pub fn Game.update_sleeping_players_with(mut g: Game, current: PlayerState) {
+    g.sleep_list_update(current.id, current.is_spectator(), current.is_sleeping())
+}
+
+/// ServerLevel.updateSleepingPlayerList, as a player joins or leaves the level.
+pub fn Game.update_sleeping_players(mut g: Game) { g.sleep_list_update(0, false, false) }
+
+priv fn Game.sleep_list_update(mut g: Game, current: u64, spectator: bool, sleeping: bool) {
+    let ids = g.player_list(current)
+    if ids.is_empty() { return }
+    let old_active = g.sleep.active_players
+    let old_sleeping = g.sleep.sleeping_players
+    let active = 0i32
+    let asleep = 0i32
+    for id in ids {
+        let (spec, slp) = if id == current {
+            (spectator, sleeping)
+        } else if g.players.get_view(id) is .Some(q) {
+            (q.is_spectator(), q.is_sleeping())
+        } else {
+            (true, false)
+        }
+        if !spec {
+            active += 1
+            if slp { asleep += 1 }
+        }
+    }
+    g.sleep.active_players = active
+    g.sleep.sleeping_players = asleep
+    if (old_sleeping > 0 || asleep > 0) && (old_active != active || old_sleeping != asleep) { g.announce_sleep_status(ids) }
+}
+
+/// ServerLevel.announceSleepStatus on a dedicated server: the action bar message to every player
+/// of the level.
+priv fn Game.announce_sleep_status(mut g: Game, ids: Vec<u64>) {
+    let percentage = g.rules.players_sleeping_percentage
+    if percentage > 100 { return }
+    let needed = g.sleep.sleepers_needed(percentage)
+    let text = if g.sleep.sleeping_players >= needed {
+        sleep_text("sleep.skipping_night")
+    } else {
+        let t = nbt.Compound.new()
+        t.put_string("translate", "sleep.players_sleeping")
+        t.put("with", nbt.Tag.list([.Int { value: g.sleep.sleeping_players }, .Int { value: needed }]))
+        nbt.Tag.compound(t)
+    }
+    for id in ids { g.overlay(id, text) }
+}
+
+/// The pose and sleeping position entity data of the player when they changed since the last
+/// call (ServerEntity.sendDirtyEntityData): the sleeping position, or None for a player who
+/// stands. The outer None means no change.
+pub fn Game.take_sleep_data(mut g: Game, player: u64) -> Option<Option<(i32, i32, i32)>> {
+    let .Some(found) = g.take_player(player) else { return .None }
+    let p = found
+    let out: Option<Option<(i32, i32, i32)>> = if p.sleep_data_dirty { .Some(p.sleeping_pos) } else { .None }
+    p.sleep_data_dirty = false
+    g.put_player(p)
+    out
+}
+
+/// Whether the player's sleep entity data changed since the last take_sleep_data.
+pub fn Game.sleep_data_dirty(g: Game, player: u64) -> bool {
+    if g.players.get_view(player) is .Some(p) { p.sleep_data_dirty } else { false }
+}
+
+/// The sleep fields of the saved player data: LivingEntity's sleeping_pos and Player's SleepTimer.
+pub fn PlayerState.save_sleep(p: PlayerState, mut out: nbt.Compound) {
+    out.put_short("SleepTimer", p.sleep_counter.to_i16())
+    if p.sleeping_pos is .Some((x, y, z)) { out.put("sleeping_pos", .IntArray { value: [x, y, z] }) }
+}
+
+/// ServerPlayer.readAdditionalSaveData: a player saved in a bed stops sleeping at once, with the
+/// forced timer 0. Coagulate gap: vanilla also frees the bed and stands the player up when the
+/// bed's chunk is loaded at that moment; here the bed keeps its occupied value and the player
+/// keeps the saved position.
+pub fn PlayerState.load_sleep(mut p: PlayerState, data: nbt.Compound) {
+    p.sleep_counter = (data.get_i64("SleepTimer") ?? 0).to_i16().to_i32()
+    let saved_in_bed = match data.get("sleeping_pos") {
+        .Some(t) => match t.to_owned() {
+            .IntArray { value } => value.len() == 3,
+            _ => false,
+        },
+        .None => false,
+    }
+    p.sleeping_pos = .None
+    if saved_in_bed { p.sleep_counter = 0 }
+}

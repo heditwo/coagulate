@@ -12,22 +12,45 @@ priv fn World.entity_player_views(w: World) -> Vec<entity.PlayerView> {
     views
 }
 
-/// What entity code knows about the players (targets, orbs, item pickup).
+priv fn stack_item(st: component.Stack) -> u32 { if st.is_empty() { 0 } else { st.item } }
+
+/// What entity code knows about the players (targets, temptation, gaze, orbs, item pickup, witch
+/// potions). Equipment, health, crouching and effects come from the gameplay player state.
 pub fn World.entity_player_info(w: World, i: u64) -> entity.PlayerInfo {
     let p = w.players[i]
-    entity.PlayerInfo {
+    let info = entity.PlayerInfo {
         id: p.entity_id, uuid: p.uuid, pos: entity.v3(p.x, p.y, p.z),
         bb: core.Aabb { min_x: p.x - 0.3, min_y: p.y, min_z: p.z - 0.3, max_x: p.x + 0.3, max_y: p.y + 1.8, max_z: p.z + 0.3 },
         creative: p.game_mode == 1, spectator: p.game_mode == 3, dead: p.dead, x_rot: p.pitch, y_rot: p.yaw,
     }
+    let .Some(gp) = w.gameplay.players.get_view(p.entity_id.to_u64()) else { return info }
+    let inv = gp.inventory
+    info.main_hand = stack_item(inv.get(inv.selected))
+    info.off_hand = stack_item(inv.get(gameplay.SLOT_OFFHAND))
+    info.armor = [stack_item(inv.get(gameplay.SLOT_FEET)), stack_item(inv.get(gameplay.SLOT_LEGS)), stack_item(inv.get(gameplay.SLOT_CHEST)), stack_item(inv.get(gameplay.SLOT_HEAD))]
+    info.health = gp.health
+    info.sneaking = gp.crouching
+    let effects = vanilla.Registry.by_name("minecraft:mob_effect")
+    for e in gp.effects {
+        let .Some(reg) = effects else { break }
+        let .Some(id) = reg.entry_id(e.id) else { continue }
+        if id < 64 { info.effect_mask = info.effect_mask | (1u64 << id.to_u64()) }
+        if id == vanilla.id.mob_effect.INVISIBILITY { info.invisible = true }
+    }
+    info
 }
 
 priv fn World.sync_entity_players(mut w: World) {
-    let infos: Vec<entity.PlayerInfo> = []
-    for i in 0..w.players.len() {
-        infos.push(w.entity_player_info(i))
+    for li in 0..w.levels.len() {
+        let infos: Vec<entity.PlayerInfo> = []
+        for i in 0..w.players.len() {
+            if w.players[i].level == li { infos.push(w.entity_player_info(i)) }
+        }
+        if infos != w.levels[li].entities.players {
+            w.levels[li].entities.players = infos
+            w.levels[li].entities.boxes_dirty = true
+        }
     }
-    w.entities.players = infos
 }
 
 priv fn World.conn_of_entity(w: World, id: i32) -> Option<u64> {
@@ -39,34 +62,45 @@ priv fn World.conn_of_entity(w: World, id: i32) -> Option<u64> {
 
 /// Starts tracking entities that joined the entity world and stops tracking the ones that left
 /// (vanilla ChunkMap.addEntity and removeEntity run when an entity is added or removed).
-priv fn World.sync_entity_tracking(mut w: World, views: Vec<entity.PlayerView>) {
-    for id in std.mem.take(mut w.entities.removed_log) {
-        w.entities.untrack(mut w.entity_tracking, id)
+priv fn World.sync_entity_tracking(mut w: World, li: u64, views: Vec<entity.PlayerView>) {
+    for id in std.mem.take(mut w.levels[li].entities.removed_log) {
+        w.levels[li].entities.untrack(mut w.levels[li].tracking, id)
     }
-    for id in w.entities.tick_order.clone() {
-        if w.entity_tracking.trackers.contains(id) { continue }
-        let .Some(e) = w.entities.take(id) else { continue }
-        w.entities.track(mut w.entity_tracking, e, views)
-        w.entities.put(e)
+    for id in w.levels[li].entities.tick_order.clone() {
+        if w.levels[li].tracking.trackers.contains(id) { continue }
+        let .Some(e) = w.levels[li].entities.take(id) else { continue }
+        w.levels[li].entities.track(mut w.levels[li].tracking, e, views)
+        w.levels[li].entities.put(e)
     }
 }
 
-/// The packet of an entity event, or `None` with a log line when a value does not encode.
-priv fn World.entity_payload(mut w: World, move ev: entity.Event) -> Option<Vec<u8>> {
-    let p = wire_event(w.item_schemas, ev) catch { e => {
+/// The packet of an entity event, or `None` with a log line when a value does not encode. A sound
+/// without a seed draws one from the level's sound seed generator here, in emission order.
+priv fn World.entity_payload(mut w: World, move ev0: entity.Event) -> Option<Vec<u8>> {
+    let ev = match ev0 {
+        .Sound { sound, source, pos, volume, pitch, seed: .None } => entity.Event.Sound { sound, source, pos, volume, pitch, seed: .Some(w.levels[OVERWORLD].level.sound_seeds.next_long()) },
+        other => other,
+    }
+    let p = wire_event(w.gameplay.items, ev) catch { e => {
         w.core.logs.push("Cannot encode an entity packet: ${e.message}")
         return .None
     } }
-    .Some(coagulate.packets.play_out(p))
+    let payload = p.payload_with(w.gameplay.items) catch { e => {
+        w.core.logs.push("Cannot encode an entity packet: ${e}")
+        return .None
+    } }
+    .Some(payload)
 }
 
 /// Sends what entity code produced (entity.Out) to the players.
-priv fn World.flush_entity_out(mut w: World, mut out: Vec<Outgoing>) {
-    for o in std.mem.take(mut w.entities.out) {
+pub fn World.flush_entity_out(mut w: World, li: u64, mut out: Vec<Outgoing>) {
+    // Game events that commands and player actions posted reach the entity listeners in the same tick.
+    w.levels[li].entities.run_pending_game_events(mut w.levels[li].level)
+    for o in std.mem.take(mut w.levels[li].entities.out) {
         match o {
             .ToTrackers { entity, and_self, event } => {
                 let .Some(payload) = w.entity_payload(event.clone()) else { continue }
-                if w.entity_tracking.trackers.get_view(entity) is .Some(tr) {
+                if w.levels[li].tracking.trackers.get_view(entity) is .Some(tr) {
                     for pid in tr.seen_by {
                         if w.conn_of_entity(pid) is .Some(c) { send(w.core, mut out, c, [payload.clone()]) }
                     }
@@ -89,6 +123,9 @@ priv fn World.flush_entity_out(mut w: World, mut out: Vec<Outgoing>) {
                     if dx * dx + dy * dy + dz * dz < range * range { send(w.core, mut out, p.conn, [payload.clone()]) }
                 }
             },
+            .World(ev) => w.levels[li].level.emit(ev),
+            .OutputSignalChanged { pos } => w.levels[li].entities.pending_output_signals.push(pos),
+            .VanillaCrash { entity, reason } => w.core.logs.push("Entity ${entity}: ${reason} (vanilla stops the server here)"),
             _ => {},
         }
     }
@@ -96,80 +133,229 @@ priv fn World.flush_entity_out(mut w: World, mut out: Vec<Outgoing>) {
 
 /// The entity part of the level tick: tracked sections (chunk source tick), the entity loop when
 /// the game is not frozen, then ServerEntity.sendChanges for every tracked entity.
-pub fn World.tick_entities_phase(mut w: World, advanced: bool, mut out: Vec<Outgoing>) {
+/// The level facts that entity code reads: difficulty, game rules, weather and the clock.
+pub fn World.sync_entity_env(mut w: World) {
+    let r = w.core.rules.clone()
+    let env = w.levels[OVERWORLD].entities.env.clone()
+    env.difficulty = w.core.settings.difficulty.to_i32()
+    env.mob_griefing = r.flag("mob_griefing")
+    env.mob_drops = r.flag("mob_drops")
+    env.entity_drops = r.flag("entity_drops")
+    env.block_drops = r.flag("block_drops")
+    env.tnt_explodes = r.flag("tnt_explodes")
+    env.projectiles_can_break_blocks = r.flag("projectiles_can_break_blocks")
+    env.command_blocks = r.flag("command_blocks_work")
+    env.spawner_blocks = r.flag("spawner_blocks_work")
+    env.universal_anger = r.flag("universal_anger")
+    env.forgive_dead_players = r.flag("forgive_dead_players")
+    env.spawning_monsters = r.flag("spawn_monsters")
+    env.max_entity_cramming = r.int("max_entity_cramming").to_i32()
+    env.raining = w.core.raining
+    env.day_time = w.core.clock
+    w.levels[OVERWORLD].entities.env = env
+}
+
+pub fn World.tick_entities_phase(mut w: World, li: u64, advanced: bool, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    w.sync_entity_env()
     // Entities that block ticks spawned this tick join before the entity loop, as with vanilla's
     // addFreshEntity during the block tick.
-    w.drain_entity_requests(mut out)
-    w.entities.take_ids(w.level)
+    w.drain_entity_requests(li, mut out)
+    w.levels[li].take_entity_ids()
     w.sync_entity_players()
     let views = w.entity_player_views()
-    w.sync_entity_tracking(views)
-    w.entities.update_tracked_sections(mut w.entity_tracking, views)
-    w.entities.game_time = w.level.game_time
-    if advanced { w.entities.tick_entities(mut w.level) }
-    w.sync_entity_tracking(views)
-    w.entities.send_changes(mut w.entity_tracking)
-    w.entities.give_ids(mut w.level)
-    w.flush_entity_out(mut out)
+    w.sync_entity_tracking(li, views)
+    w.levels[li].entities.update_tracked_sections(mut w.levels[li].tracking, views)
+    w.levels[li].entities.game_time = w.levels[li].level.game_time
+    if advanced { w.levels[li].entities.tick_entities(mut w.levels[li].level, mut w.levels[li].blocks) }
+    w.levels[li].give_entity_ids()
+    w.levels[li].entities.publish_boxes(mut w.levels[li].level)
+    w.flush_entity_out(li, mut out)
+}
+
+/// After the block entities and their entity pushes (vanilla's entityManager.tick and
+/// ChunkMap's sendEntityChanges): tracking follows the moved entities and their changes go out.
+pub fn World.entity_management(mut w: World, mut out: Vec<Outgoing>) {
+    w.sync_entity_players()
+    w.sync_entity_tracking(OVERWORLD, w.entity_player_views())
+    w.levels[OVERWORLD].entities.send_changes(mut w.levels[OVERWORLD].tracking)
+    w.flush_entity_out(OVERWORLD, mut out)
+}
+
+/// Publishes the entities and the players into the level's entity boxes, so that block code
+/// that runs next sees them (pressure plates, tripwire, detector rails, buttons, comparators).
+/// Call before block code runs outside the entity code.
+pub fn World.sync_entity_boxes(mut w: World) {
+    w.sync_entity_players()
+    w.levels[OVERWORLD].entities.publish_boxes_if_changed(mut w.levels[OVERWORLD].level)
 }
 
 /// Adds an entity made outside the tick (commands, block drops) and starts tracking it.
-pub fn World.add_entity(mut w: World, move e: entity.Entity, mut out: Vec<Outgoing>) {
+pub fn World.add_entity(mut w: World, li: u64, move e: entity.Entity, mut out: Vec<Outgoing>) {
     let views = w.entity_player_views()
     let id = e.id
-    w.entities.add(e)
-    if w.entities.take(id) is .Some(added) {
-        w.entities.track(mut w.entity_tracking, added, views)
-        w.entities.put(added)
+    w.levels[li].entities.add(e)
+    if w.levels[li].entities.take(id) is .Some(added) {
+        w.levels[li].entities.track(mut w.levels[li].tracking, added, views)
+        w.levels[li].entities.put(added)
     }
-    w.flush_entity_out(mut out)
+    w.levels[li].entities.publish_boxes(mut w.levels[li].level)
+    w.flush_entity_out(li, mut out)
 }
 /// The blocks host for a level with entities: entity side effects of block code go into the
 /// level's request queue.
 pub layer EntityHooks: blocks.EntityHost {
     fn drop_resources(mut level: world.Level, x: i32, y: i32, z: i32, state: u32) { level.request_entity(.DropBlock { x, y, z, state }) }
-    fn entities_in(level: world.Level, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64, filter: blocks.EntityFilter) -> u64 { 0 }
-    fn minecart_signal(level: world.Level, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> i32 { 0 }
-    fn item_frame_signal(level: world.Level, x: i32, y: i32, z: i32, dir: u64) -> i32 { -2147483648 }
+    fn entities_in(level: world.Level, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64, filter: blocks.EntityFilter) -> u64 {
+        let n: u64 = 0
+        for b in level.entity_boxes_in(core.aabb(min_x, min_y, min_z, max_x, max_y, max_z)) {
+            let counted = match filter {
+                .Any => !b.ignores_triggers,
+                .Living => b.living && !b.ignores_triggers,
+                .Minecarts => b.minecart,
+            }
+            if counted { n += 1 }
+        }
+        n
+    }
+    fn minecart_signal(level: world.Level, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> i32 {
+        let boxes = level.entity_boxes_in(core.aabb(min_x, min_y, min_z, max_x, max_y, max_z))
+        for b in boxes {
+            if b.command_block { return b.rail_signal }
+        }
+        for b in boxes {
+            if b.rail_signal >= 0 { return b.rail_signal }
+        }
+        0
+    }
+    fn item_frame_signal(level: world.Level, x: i32, y: i32, z: i32, dir: u64) -> i32 { level.item_frame_signal(x, y, z, direction_of(dir)) ?? -2147483648 }
     fn game_event(mut level: world.Level, event: str, x: i32, y: i32, z: i32, source: i32) {}
-    fn arrow_in(level: world.Level, state: u32, x: i32, y: i32, z: i32) -> bool { false }
-    fn piston_entities(mut level: world.Level, x: i32, y: i32, z: i32, m: world.MovingPiston, next: f32) {}
-    fn drop_item_stack(mut level: world.Level, x: f64, y: f64, z: f64, item: nbt.Compound) {}
-    fn spawn_item(mut level: world.Level, x: f64, y: f64, z: f64, item: nbt.Compound) {}
-    fn living_entities(level: world.Level, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> Vec<i32> { [] }
-    fn bell_heard(mut level: world.Level, entities: [i32], x: i32, y: i32, z: i32) {}
-    fn raider_near(level: world.Level, entities: [i32], x: i32, y: i32, z: i32, distance: f64) -> bool { false }
-    fn raiders_glow(mut level: world.Level, entities: [i32], x: i32, y: i32, z: i32) {}
+    fn arrow_in(level: world.Level, state: u32, x: i32, y: i32, z: i32) -> bool {
+        let .Some(bounds) = outline_bounds(state) else { return false }
+        for b in level.entity_boxes_in(bounds.offset(x.to_f64(), y.to_f64(), z.to_f64())) {
+            if b.arrow { return true }
+        }
+        false
+    }
+    fn piston_entities(mut level: world.Level, x: i32, y: i32, z: i32, m: world.MovingPiston, next: f32) {
+        level.request_entity(.PistonMove { x, y, z, moved: m.moved, facing: m.facing, extending: m.extending, source: m.source, progress: m.progress, next })
+    }
+    // Containers.dropItemStack: the random draws happen here, in block code's order; the entities
+    // are made when the requests are drained.
+    fn drop_item_stack(mut level: world.Level, x: f64, y: f64, z: f64, item: nbt.Compound) {
+        let width = (vanilla.entity.width(vanilla.id.entity_type.ITEM) ?? 0.25f32).to_f64()
+        let room = 1.0 - width
+        let half = width / 2.0
+        let px = std.f64.floor(x) + level.rng.next_double() * room + half
+        let py = std.f64.floor(y) + level.rng.next_double() * room
+        let pz = std.f64.floor(z) + level.rng.next_double() * room + half
+        // The stack is a decoded ItemStack in vanilla: at most 99 items, so at most 10 parts.
+        let left = match entity.item_stack_of_tag(nbt.Tag.compound(item.clone())) {
+            .Some(st) => st.count,
+            .None => 0,
+        }
+        while left > 0 {
+            let part = std.num.min(left, level.rng.next_int_bound(21) + 10)
+            left -= part
+            let piece = item.clone()
+            piece.put_int("count", part)
+            let dx = level.rng.triangle(0.0, 0.11485000171139836)
+            let dy = level.rng.triangle(0.2, 0.11485000171139836)
+            let dz = level.rng.triangle(0.0, 0.11485000171139836)
+            level.request_entity(.DropItemPart { x: px, y: py, z: pz, item: piece, dx, dy, dz })
+        }
+    }
+    fn spawn_item(mut level: world.Level, x: f64, y: f64, z: f64, item: nbt.Compound) { level.request_entity(.SpawnItem { x, y, z, item: item.clone() }) }
+    fn living_entities(level: world.Level, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> Vec<i32> {
+        let out: Vec<i32> = []
+        for b in level.entity_boxes_in(core.aabb(min_x, min_y, min_z, max_x, max_y, max_z)) {
+            if b.living { out.push(b.id) }
+        }
+        out
+    }
+    fn bell_heard(mut level: world.Level, entities: [i32], x: i32, y: i32, z: i32) { level.request_entity(.BellHeard { ids: entities.to_vec(), x, y, z }) }
+    fn raider_near(level: world.Level, entities: [i32], x: i32, y: i32, z: i32, distance: f64) -> bool {
+        let cx = x.to_f64() + 0.5
+        let cy = y.to_f64() + 0.5
+        let cz = z.to_f64() + 0.5
+        for b in level.entity_boxes {
+            if !entity.is_raider_type(b.type_id) || !(entities.any { id => id == b.id }) { continue }
+            // Entity.position(): the feet, at the bottom center of the box.
+            let fx = (b.bounds.min_x + b.bounds.max_x) / 2.0
+            let fz = (b.bounds.min_z + b.bounds.max_z) / 2.0
+            let dx = fx - cx
+            let dy = b.bounds.min_y - cy
+            let dz = fz - cz
+            if dx * dx + dy * dy + dz * dz < distance * distance { return true }
+        }
+        false
+    }
+    fn raiders_glow(mut level: world.Level, entities: [i32], x: i32, y: i32, z: i32) { level.request_entity(.RaidersGlow { ids: entities.to_vec(), x, y, z }) }
     fn spawn_falling_block(mut level: world.Level, x: i32, y: i32, z: i32, state: u32, drops: bool, hurts: bool) { level.request_entity(.FallingBlock { x, y, z, state, drops, hurts }) }
-    fn spawn_hatchling(mut level: world.Level, entity: str, x: f64, y: f64, z: f64, yaw: f32, hx: i32, hy: i32, hz: i32) {}
+    // The yaw is drawn here, in block code's order; finalizeSpawn runs when the request drains.
+    fn spawn_portal_piglin(mut level: world.Level, x: i32, y: i32, z: i32) {
+        let yaw = core.wrap_degrees(level.rng.next_float() * 360.0f32)
+        level.request_entity(.SpawnPortalPiglin { x, y, z, yaw })
+    }
+    fn spawn_hatchling(mut level: world.Level, entity: str, x: f64, y: f64, z: f64, yaw: f32, hx: i32, hy: i32, hz: i32) {
+        level.request_entity(.SpawnHatchling { entity: entity.clone(), x, y, z, yaw, hx, hy, hz })
+    }
+    fn spawn_golem(mut level: world.Level, entity_type: str, x: f64, y: f64, z: f64, yaw: f32, player_created: bool, weather_state: i32) {}
     fn prime_tnt(mut level: world.Level, x: i32, y: i32, z: i32) { level.request_entity(.PrimeTnt { x, y, z }) }
     fn push_entities_up(mut level: world.Level, x: i32, y: i32, z: i32, old: u32, new: u32) {}
 }
 
 pub bundle EntityHost = { EntityHooks, GameplayHooks, WorldHooks }
 
-/// Runs the entity requests that block code queued: block drops (one block item per block until
-/// loot tables are wired) and primed TNT.
-pub fn World.drain_entity_requests(mut w: World, mut out: Vec<Outgoing>) {
-    let requests = w.level.take_entity_requests()
+priv fn direction_of(d: u64) -> core.Direction {
+    match d {
+        0 => .Down,
+        1 => .Up,
+        2 => .North,
+        3 => .South,
+        4 => .West,
+        _ => .East,
+    }
+}
+
+/// `VoxelShape.bounds` of the outline shape of a state; none for an empty shape.
+priv fn outline_bounds(state: u32) -> Option<core.Aabb> {
+    let parts = vanilla.block.shape_boxes(vanilla.block.outline_shape(state) ?? 0)
+    if parts.is_empty() { return .None }
+    let b = core.aabb(parts[0].min_x, parts[0].min_y, parts[0].min_z, parts[0].max_x, parts[0].max_y, parts[0].max_z)
+    for part in parts {
+        b = b.minmax(core.aabb(part.min_x, part.min_y, part.min_z, part.max_x, part.max_y, part.max_z))
+    }
+    .Some(b)
+}
+
+/// Runs the entity requests that block code queued: block drops (`Block.dropResources`: the block's
+/// loot table with no tool and no breaker), falling blocks, primed TNT and piston pushes. Entity
+/// code can queue more (a pushed entity presses a plate); they run in the same drain.
+pub fn World.drain_entity_requests(mut w: World, li: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    w.apply_output_signals()
+    while !w.levels[li].level.entity_requests.is_empty() { w.drain_entity_requests_once(mut out) }
+    w.apply_output_signals()
+}
+
+priv fn World.drain_entity_requests_once(mut w: World, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    let requests = w.levels[OVERWORLD].level.take_entity_requests()
     if requests.is_empty() { return }
-    w.entities.take_ids(w.level)
+    w.levels[OVERWORLD].take_entity_ids()
     for r in requests {
         match r {
             .DropBlock { x, y, z, state } => {
                 if w.core.rules.flag("block_drops") {
-                    let block = vanilla.block.block_of(state) ?? 0
-                    let item = vanilla.block.item(block) ?? 0
-                    if item != 0 {
-                        let r = w.entities.random
-                        let e = w.entities.pop_resource(mut r, x, y, z, component.Stack.of(item, 1))
-                        w.entities.random = r
-                        w.add_entity(e, mut out)
+                    for st in w.gameplay.block_loot(x, y, z, state, .None, component.Stack.empty(), .None) {
+                        if st.is_empty() { continue }
+                        let r = w.levels[OVERWORLD].entities.random
+                        let e = w.levels[OVERWORLD].entities.pop_resource(mut r, x, y, z, st.clone())
+                        w.levels[OVERWORLD].entities.random = r
+                        w.add_entity(OVERWORLD, e, mut out)
                     }
                 }
             },
             .FallingBlock { x, y, z, state, drops, hurts } => {
-                let e = w.entities.new_falling_block(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5, state)
+                let e = w.levels[OVERWORLD].entities.new_falling_block(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5, state)
                 let s = entity.falling_block_state(e)
                 s.drop_item = drops
                 if hurts {
@@ -178,13 +364,250 @@ pub fn World.drain_entity_requests(mut w: World, mut out: Vec<Outgoing>) {
                     s.fall_damage_max = 40
                 }
                 e.kind = .FallingBlock(s)
-                w.add_entity(e, mut out)
+                w.add_entity(OVERWORLD, e, mut out)
             },
             .PrimeTnt { x, y, z } => {
-                let e = w.entities.new_tnt(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5, .None)
-                w.add_entity(e, mut out)
+                let e = w.levels[OVERWORLD].entities.new_tnt(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5, .None)
+                w.add_entity(OVERWORLD, e, mut out)
             },
+            .PistonMove { x, y, z, moved, facing, extending, source, progress, next } => {
+                w.sync_entity_players()
+                w.levels[OVERWORLD].entities.game_time = w.levels[OVERWORLD].level.game_time
+                w.levels[OVERWORLD].entities.piston_move(mut w.levels[OVERWORLD].level, mut w.levels[OVERWORLD].blocks, entity.PistonBlock { x, y, z, moved, facing, extending, source, progress }, next)
+                w.levels[OVERWORLD].entities.publish_boxes(mut w.levels[OVERWORLD].level)
+            },
+            .DropItemPart { x, y, z, item, dx, dy, dz } => {
+                let .Some(st) = entity.item_stack_of_tag(nbt.Tag.compound(item.clone())) else { continue }
+                let e = w.levels[OVERWORLD].entities.new_item_at(x, y, z, st)
+                e.delta = entity.v3(dx, dy, dz)
+                w.add_entity(OVERWORLD, e, mut out)
+            },
+            .SpawnItem { x, y, z, item } => {
+                let .Some(st) = entity.item_stack_of_tag(nbt.Tag.compound(item.clone())) else { continue }
+                let e = w.levels[OVERWORLD].entities.new_item_at(x, y, z, st)
+                entity.item_default_pickup_delay(mut e)
+                w.add_entity(OVERWORLD, e, mut out)
+            },
+            .SpawnHatchling { entity: name, x, y, z, yaw, hx, hy, hz } => {
+                let .Some(t) = vanilla.Registry.ENTITY_TYPE.entry_id(name) else { continue }
+                let .Some(made) = w.levels[OVERWORLD].entities.create(t) else { continue }
+                let e = made
+                e.set_pos(x, y, z)
+                e.y_rot = yaw
+                e.x_rot = 0.0
+                e.set_old_pos_and_rot()
+                if t == vanilla.id.entity_type.TURTLE {
+                    entity.set_age(mut e, -24000)
+                    e.mob.water.home_pos = (hx, hy, hz)
+                } else if t == vanilla.id.entity_type.SNIFFER {
+                    entity.set_age(mut e, -24000)
+                } else if t == vanilla.id.entity_type.TADPOLE {
+                    e.mob.persistence_required = true
+                }
+                w.add_entity(OVERWORLD, e, mut out)
+            },
+            .SpawnPortalPiglin { x, y, z, yaw } => {
+                let p = w.levels[OVERWORLD].entities.new_mob(vanilla.id.entity_type.ZOMBIFIED_PIGLIN)
+                p.set_pos(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5)
+                p.y_rot = yaw
+                p.x_rot = 0.0
+                p.set_old_pos_and_rot()
+                p.y_head_rot = yaw
+                p.living.y_body_rot = yaw
+                let _ = w.levels[OVERWORLD].entities.finalize_spawn(mut w.levels[OVERWORLD].level, mut p, entity.SpawnReason.Structure, .None)
+                // Entity.setPortalCooldown: 300 ticks when no player rides first.
+                p.portal_cooldown = 300
+                if p.vehicle is .Some(v) {
+                    if w.levels[OVERWORLD].entities.take(v) is .Some(found) {
+                        let vehicle = found
+                        vehicle.portal_cooldown = 300
+                        w.levels[OVERWORLD].entities.put(vehicle)
+                    }
+                }
+                let id = p.id
+                w.levels[OVERWORLD].entities.add_with_passengers(p)
+                if w.levels[OVERWORLD].entities.take(id) is .Some(added) {
+                    let a = added
+                    w.levels[OVERWORLD].entities.play_ambient_sound(mut a)
+                    w.levels[OVERWORLD].entities.put(a)
+                }
+            },
+            .BellHeard { ids, x, y, z } => {
+                w.levels[OVERWORLD].entities.game_time = w.levels[OVERWORLD].level.game_time
+                w.levels[OVERWORLD].entities.bell_heard_by(ids, x, y, z)
+            },
+            .RaidersGlow { ids, x, y, z } => w.levels[OVERWORLD].entities.raiders_glow(ids, x, y, z),
         }
     }
-    w.entities.give_ids(mut w.level)
+    w.levels[OVERWORLD].give_entity_ids()
+    w.levels[OVERWORLD].entities.publish_boxes(mut w.levels[OVERWORLD].level)
+    w.flush_entity_out(OVERWORLD, mut out)
+}
+
+priv fn World.player_index_of_entity(w: World, id: i32) -> Option<u64> {
+    for i in 0..w.players.len() {
+        if w.players[i].entity_id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Item entities and orbs that gameplay asked for (player drops, Block.popResource,
+/// Block.popExperience). Call after every gameplay call that can drop.
+pub fn World.take_gameplay_drops(mut w: World, mut out: Vec<Outgoing>) {
+    let drops = std.mem.take(mut w.gameplay.drops)
+    let block_drops = std.mem.take(mut w.gameplay.block_drops)
+    let xp = std.mem.take(mut w.gameplay.block_xp)
+    if drops.is_empty() && block_drops.is_empty() && xp.is_empty() { return }
+    w.levels[OVERWORLD].take_entity_ids()
+    for d in drops {
+        let .Some(i) = w.player_index_of_entity(d.player.to_i32()) else { continue }
+        let p = w.entity_player_info(i)
+        let style: entity.DropStyle = if d.randomly { .Scattered } else if d.thrown { .Thrown } else { .Aimed }
+        if w.levels[OVERWORLD].entities.player_drop(p, d.stack.clone(), style) is .Some(found) {
+            let e = found
+            if d.fake { entity.make_fake_item(mut e) } else if d.targeted { entity.target_item_to(mut e, p.uuid) }
+            w.add_entity(OVERWORLD, e, mut out)
+        }
+    }
+    for b in block_drops {
+        let r = w.levels[OVERWORLD].entities.random
+        let e = w.levels[OVERWORLD].entities.pop_resource(mut r, b.x, b.y, b.z, b.stack.clone())
+        w.levels[OVERWORLD].entities.random = r
+        w.add_entity(OVERWORLD, e, mut out)
+    }
+    for x in xp {
+        w.levels[OVERWORLD].entities.award_xp(mut w.levels[OVERWORLD].level, entity.v3(x.x.to_f64() + 0.5, x.y.to_f64() + 0.5, x.z.to_f64() + 0.5), x.amount)
+    }
+    w.levels[OVERWORLD].give_entity_ids()
+    w.levels[OVERWORLD].entities.publish_boxes(mut w.levels[OVERWORLD].level)
+    w.flush_entity_out(OVERWORLD, mut out)
+}
+
+/// Player.aiStep's touch of item entities for player i (in its connection tick).
+pub fn World.entity_player_touch(mut w: World, i: u64, mut out: Vec<Outgoing>) {
+    let p = w.entity_player_info(i)
+    for id in w.levels[OVERWORLD].entities.touched_by_player(p) {
+        if w.levels[OVERWORLD].entities.xp_orb_offer(id) is .Some(value) {
+            if w.gameplay.xp_orb_touch(p.id.to_u64(), value).taken { w.levels[OVERWORLD].entities.xp_orb_taken(id, p.id) }
+            continue
+        }
+        let .Some(offer) = w.levels[OVERWORLD].entities.item_offer(id, p.uuid) else { continue }
+        let count = offer.count
+        let rest = w.gameplay.pickup(p.id.to_u64(), offer)
+        if rest.count < count || rest.is_empty() { w.levels[OVERWORLD].entities.item_picked_up(id, p.id, count, rest) }
+    }
+    w.levels[OVERWORLD].entities.publish_boxes(mut w.levels[OVERWORLD].level)
+    w.flush_entity_out(OVERWORLD, mut out)
+}
+
+/// A structure template entity during the FEATURES step of a chunk (`StructureTemplate.placeEntities`):
+/// `tag` is the template NBT with its new position and rotation, `biome` the biome at its block and
+/// `structures` the structures with a piece there, `region_random` the random of the generation
+/// region (`WorldGenRegion.getRandom`). The world generator calls this at the place in the
+/// placement where vanilla does. Answers the NBT for the proto chunk's entity list.
+pub fn World.finalize_structure_entity(mut w: World, tag: nbt.Compound, biome: u32, structures: Vec<str>, finalize: bool, mut region_random: worldgen.Random) -> Vec<nbt.Compound> {
+    w.levels[OVERWORLD].take_entity_ids()
+    let spot = entity.GenerationSpot { dimension: w.levels[OVERWORLD].level.dimension.clone(), biome, structures: structures.clone() }
+    let out = w.levels[OVERWORLD].entities.finalize_structure_entity(tag, spot, finalize, mut region_random)
+    w.levels[OVERWORLD].give_entity_ids()
+    out
+}
+
+/// The SPAWN step of a chunk on the entity side: `spawns` is what the world generator's
+/// `spawnOriginalMobs` gives (none for the flat generator), `region_random` the random of the
+/// generation region (Xoroshiro128++ in the overworld, legacy in the nether and the End). Vanilla
+/// keeps the mobs in the proto chunk: answers their NBT for the chunk's entity list.
+pub fn World.finalize_original_mobs(mut w: World, spawns: Vec<entity.ChunkSpawn>, mut region_random: worldgen.Random) -> Vec<nbt.Compound> {
+    if spawns.is_empty() { return [] }
+    w.levels[OVERWORLD].take_entity_ids()
+    let dim = w.levels[OVERWORLD].level.dimension.clone()
+    let biomes: Vec<((i32, i32, i32), u32)> = []
+    for s in spawns {
+        let at = (entity.floor(s.x), entity.floor(s.y), entity.floor(s.z))
+        biomes.push((at, w.levels[OVERWORLD].level.biome_at(at.0, at.1, at.2)))
+    }
+    let out = w.levels[OVERWORLD].entities.finalize_chunk_spawns(spawns, { x, y, z =>
+        let biome: u32 = 0
+        for b in biomes {
+            if b.0 == (x, y, z) { biome = b.1 }
+        }
+        entity.GenerationSpot { dimension: dim.clone(), biome }
+    }, mut region_random)
+    w.levels[OVERWORLD].give_entity_ids()
+    out
+}
+
+/// The FULL step of a generated chunk (`ChunkStatusTasks.full` -> `addWorldGenChunkEntities`):
+/// the proto chunk's entity list (structure entities, then the SPAWN mobs) loads with reason
+/// `LOAD`; the entities join the world and players start to track them.
+pub fn World.add_world_gen_chunk_entities(mut w: World, tags: Vec<nbt.Compound>, mut out: Vec<Outgoing>) {
+    if tags.is_empty() { return }
+    w.levels[OVERWORLD].take_entity_ids()
+    let ids = w.levels[OVERWORLD].entities.add_world_gen_chunk_entities(tags)
+    w.levels[OVERWORLD].give_entity_ids()
+    let views = w.entity_player_views()
+    for id in ids {
+        let .Some(e) = w.levels[OVERWORLD].entities.take(id) else { continue }
+        w.levels[OVERWORLD].entities.track(mut w.levels[OVERWORLD].tracking, e, views)
+        w.levels[OVERWORLD].entities.put(e)
+    }
+    w.levels[OVERWORLD].entities.publish_boxes(mut w.levels[OVERWORLD].level)
+    w.flush_entity_out(OVERWORLD, mut out)
+}
+
+/// The entity chunk record of (cx, cz) for the entities region folder.
+pub fn World.entity_chunk_write(mut w: World, cx: i32, cz: i32) -> entity.EntityChunkWrite { w.levels[OVERWORLD].entities.entity_chunk_write(cx, cz) }
+
+/// The entities and poi region data of chunk (cx, cz) at a save or unload (systems_chunk_extra).
+pub fn World.entity_chunk_extra(mut w: World, kind: str, cx: i32, cz: i32) -> ChunkExtra {
+    if kind == "entities" {
+        return match w.entity_chunk_write(cx, cz) {
+            .Skip => .Unchanged,
+            .Empty => .Remove,
+            .Record(root) => .Write(root),
+        }
+    }
+    if kind == "poi" && w.levels[OVERWORLD].level.poi_dirty_chunks().contains((cx, cz)) { return .Write(w.levels[OVERWORLD].level.poi_chunk_tag(cx, cz)) }
+    .Unchanged
+}
+
+/// Saved entities or poi data of a chunk that enters the level (systems_load_chunk_extra).
+pub fn World.load_entity_chunk_extra(mut w: World, kind: str, cx: i32, cz: i32, root: nbt.Compound, mut out: Vec<Outgoing>) {
+    if kind == "entities" { w.load_entity_chunk(cx, cz, root, mut out) } else if kind == "poi" { w.levels[OVERWORLD].level.load_poi_chunk(cx, cz, root) }
+}
+
+/// Loads a saved entity chunk: the entities join the world and players start to track them.
+pub fn World.load_entity_chunk(mut w: World, cx: i32, cz: i32, tag: nbt.Compound, mut out: Vec<Outgoing>) {
+    w.levels[OVERWORLD].take_entity_ids()
+    let ids = w.levels[OVERWORLD].entities.load_entity_chunk(cx, cz, tag)
+    w.levels[OVERWORLD].give_entity_ids()
+    let views = w.entity_player_views()
+    for id in ids {
+        let .Some(e) = w.levels[OVERWORLD].entities.take(id) else { continue }
+        w.levels[OVERWORLD].entities.track(mut w.levels[OVERWORLD].tracking, e, views)
+        w.levels[OVERWORLD].entities.put(e)
+    }
+    w.levels[OVERWORLD].entities.publish_boxes(mut w.levels[OVERWORLD].level)
+    w.flush_entity_out(OVERWORLD, mut out)
+}
+
+/// Item frames that changed item or rotation: `level.updateNeighbourForOutputSignal(pos,
+/// Blocks.AIR)`. Entity output can come where block code cannot run, so the updates wait for the
+/// next point with the blocks host (the entity phase, the request drain at the start of a tick);
+/// comparators react with a scheduled tick, so nothing reads them in between.
+pub fn World.apply_output_signals(mut w: World) needs { blocks.Host } {
+    let air = vanilla.block.by_name("minecraft:air") ?? 0
+    for p in std.mem.take(mut w.levels[OVERWORLD].entities.pending_output_signals) {
+        w.levels[OVERWORLD].blocks.update_neighbour_for_output_signal(mut w.levels[OVERWORLD].level, p.x, p.y, p.z, air)
+    }
+}
+
+/// A chunk unloads: its entities leave the world once (players stop tracking them) after the
+/// server stored the chunk's entity record.
+pub fn World.unload_entity_chunk(mut w: World, cx: i32, cz: i32, mut out: Vec<Outgoing>) {
+    let _ = w.levels[OVERWORLD].entities.unload_entity_chunk(cx, cz)
+    let views = w.entity_player_views()
+    w.sync_entity_tracking(OVERWORLD, views)
+    w.levels[OVERWORLD].entities.publish_boxes(mut w.levels[OVERWORLD].level)
+    w.flush_entity_out(OVERWORLD, mut out)
 }

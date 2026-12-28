@@ -149,22 +149,23 @@ def paths(a, b, prefix: str = "", limit: int = 3) -> list:
     return [(prefix or "value", a, b)]
 
 
-READ_ONLY_COMMANDS = ("data get ", "time query ", "execute if ", "execute unless ", "list", "seed", "tick query",
-                      "scoreboard players get ")
+READ_ONLY_COMMANDS = ("data get ", "time query ", "list", "seed", "tick query", "scoreboard players get ")
 TRACKER_PACKETS = {"move_entity_pos", "move_entity_pos_rot", "move_entity_rot", "rotate_head", "entity_position_sync",
                    "set_entity_motion"}
 
 
 def _quiet_boundary(steps: list, k: int) -> bool:
-    """The boundary after step k is between two read-only RCON steps and no game tick passed from the end
-    of step k - 1 to the end of step k + 1 (the game is frozen or no time passed)."""
+    """The boundary after step k is between two RCON steps that only read (no execute chain: 'execute ...
+    run' can change the world) and no game tick passed from the end of step k - 1 to the end of step k + 1
+    (the game is frozen or no time passed)."""
     if k < 1 or k + 1 >= len(steps):
         return False
     pair = steps[k:k + 2]
-    if any(s.get("kind") != "rcon" or not str(s.get("input", "")).startswith(READ_ONLY_COMMANDS) for s in pair):
+    if any(s.get("kind") != "rcon" or " run " in str(s.get("input", ""))
+           or not str(s.get("input", "")).strip().startswith(READ_ONLY_COMMANDS) for s in pair):
         return False
     times = [s.get("end_game_time") for s in steps[k - 1:k + 2]]
-    return None not in times and len(set(times)) == 1
+    return all(isinstance(t, str) and GAME_TIME.fullmatch(t) for t in times) and len(set(times)) == 1
 
 
 def shift_tracker_events(ref: canon.Canonical, cand: canon.Canonical, ref_steps: list, cand_steps: list) -> None:

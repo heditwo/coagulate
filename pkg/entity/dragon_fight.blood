@@ -1,0 +1,833 @@
+// The entity side of the dragon fight (vanilla EnderDragonFight and DragonRespawnStage). The
+// server keeps the fight in the level data (`ender_dragon_fight`), gives the facts that need
+// chunks and block entities, and does the block requests (`Out.DragonFight`).
+namespace entity
+
+/// `DragonRespawnStage`.
+@derive(Copy, Eq, Show)
+pub enum RespawnStage { Start, PreparingToSummonPillars, SummoningPillars, SummoningDragon, End }
+
+pub fn RespawnStage.name(s: RespawnStage) -> str {
+    match s {
+        .Start => "start",
+        .PreparingToSummonPillars => "preparing_to_summon_pillars",
+        .SummoningPillars => "summoning_pillars",
+        .SummoningDragon => "summoning_dragon",
+        .End => "end",
+    }
+}
+
+pub fn respawn_stage_of(name: str) -> Option<RespawnStage> {
+    if name == "start" { return .Some(.Start) }
+    if name == "preparing_to_summon_pillars" { return .Some(.PreparingToSummonPillars) }
+    if name == "summoning_pillars" { return .Some(.SummoningPillars) }
+    if name == "summoning_dragon" { return .Some(.SummoningDragon) }
+    if name == "end" { return .Some(.End) }
+    .None
+}
+
+/// `EndSpikeFeature.EndSpike`.
+@derive(Copy, Eq, Show)
+pub struct EndSpike {
+    pub center_x: i32
+    pub center_z: i32
+    pub radius: i32
+    pub height: i32
+    pub guarded: bool
+}
+
+/// `getTopBoundingBox`: the spike column from `DimensionType.MIN_Y` to `MAX_Y`.
+pub fn EndSpike.top_box(s: EndSpike) -> core.Aabb {
+    aabb((s.center_x - s.radius).to_f64(), -2032.0, (s.center_z - s.radius).to_f64(), (s.center_x + s.radius).to_f64(), 2031.0, (s.center_z + s.radius).to_f64())
+}
+
+/// `EndSpikeFeature.getSpikesForLevel`.
+pub fn end_spikes_for_seed(seed: i64) -> Vec<EndSpike> {
+    let r = core.LegacyRandom.new(seed)
+    let key = r.next_long() & 65535
+    let sizes: Vec<i32> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let sr = core.LegacyRandom.new(key)
+    let i = sizes.len()
+    while i > 1 {
+        let to = sr.next_int_bound(i.to_i32()).to_u64()
+        let t = sizes[i - 1]
+        sizes[i - 1] = sizes[to]
+        sizes[to] = t
+        i -= 1
+    }
+    let out: Vec<EndSpike> = []
+    for k in 0..10 {
+        let a = 2.0 * (-std.f64.PI + (std.f64.PI / 10.0) * k.to_f64())
+        let size = sizes[k]
+        out.push(EndSpike {
+            center_x: std.f64.floor(42.0 * std.f64.cos(a)).to_i32(), center_z: std.f64.floor(42.0 * std.f64.sin(a)).to_i32(),
+            radius: 2 + size / 3, height: 76 + size * 3, guarded: size == 1 || size == 2,
+        })
+    }
+    out
+}
+
+/// What the fight asks the server and the block code to do, in order.
+@derive(Copy)
+pub enum FightRequest {
+    /// The `DRAGON` chunk ticket at chunk (0, 0) with radius 9: added when players see the bar,
+    /// removed when nobody does.
+    ChunkTicket { add: bool }
+    /// `EndPodiumFeature(active).place(level, generator, RandomSource.create(), pos)` (the
+    /// `end_podium_active` or `end_podium_inactive` configured feature), then
+    /// `waitForLightBeforeSending` for the chunk of `pos` with radius 1.
+    ExitPortal { pos: core.BlockPos, active: bool }
+    /// The `end_gateway_delayed` configured feature (`EndGatewayFeature` with
+    /// `EndGatewayConfiguration.delayedExitSearch()`) at `pos` with `RandomSource.create()`. The
+    /// fight already sent level event 3000.
+    Gateway { pos: core.BlockPos }
+    /// `setBlockAndUpdate` of `minecraft:dragon_egg` at the `MOTION_BLOCKING` heightmap position of
+    /// the podium column, after the exit portal of the same kill.
+    DragonEgg { x: i32, z: i32 }
+    /// The block part of `EndSpikeFeature.placeSpike` for this spike: obsidian, air above y 65,
+    /// iron bars when guarded, then the bedrock under the crystal and fire at the crystal (the
+    /// level random draw of the crystal rotation included). The fight already removed the
+    /// blocks around the top, made the explosion and added the crystal.
+    Spike { spike: EndSpike }
+}
+
+/// An end crystal that was destroyed while it ran its damage code.
+@derive(Eq, Show)
+pub struct DestroyedCrystal {
+    pub id: i32
+    pub pos: core.BlockPos
+    pub source: DamageSource
+    /// It was one of the respawn crystals while the respawn sequence ran.
+    pub respawn: bool
+}
+
+/// `EnderDragonFight`.
+pub struct DragonFight {
+    pub needs_state_scanning: bool = true
+    pub dragon_killed: bool = false
+    pub previously_killed: bool = false
+    pub respawn_stage: Option<RespawnStage> = .None
+    pub respawn_time: i32 = 0
+    pub dragon_uuid: Option<core.Uuid> = .None
+    pub exit_portal: Option<core.BlockPos> = .None
+    pub gateways: Vec<i32> = []
+    pub respawn_crystals: Vec<core.Uuid> = []
+    pub origin: core.BlockPos = core.BlockPos { x: 0, y: 0, z: 0 }
+    pub ticks_since_dragon_seen: i32 = 0
+    pub alive_crystals: i32 = 0
+    pub ticks_since_crystals_scanned: i32 = 0
+    pub ticks_since_last_player_scan: i32 = 21
+    pub bar: BossBar = BossBar { uuid: core.Uuid { hi: 0, lo: 0 }, name: nbt.Tag.End, progress: 1.0, color: 0, overlay: 0, flags: 6 }
+    /// The spikes of the level (`EndSpikeFeature.getSpikesForLevel`).
+    pub spikes: Vec<EndSpike> = []
+    /// Set by the server each tick: the chunks of `isArenaLoaded` are loaded and block-ticking.
+    pub arena_loaded: bool = true
+    /// Set by the server: the positions of the end portal and end gateway block entities
+    /// (`TheEndPortalBlockEntity`) in the chunks from -8 to 8 around chunk (0, 0) and around the
+    /// origin chunk, in chunk order (x, then z).
+    pub portal_block_entities: Vec<core.BlockPos> = []
+    /// Dragons that `kill` removed since the last fight tick.
+    pub pending_kills: Vec<core.Uuid> = []
+    /// End crystals that were destroyed, for `onCrystalDestroyed`.
+    pub pending_crystals: Vec<DestroyedCrystal> = []
+}
+
+/// `EnderDragonFight.init`: the bar (its UUID from the level random) and, for a new fight, the
+/// gateway order shuffled with the world seed.
+pub fn EntityWorld.init_dragon_fight(mut w: EntityWorld, move f: DragonFight, seed: i64) {
+    let fight = f
+    let name = nbt.Compound.new()
+    name.put_string("translate", "entity.minecraft.ender_dragon")
+    fight.bar = BossBar { uuid: w.random.insecure_uuid(), name: nbt.Tag.compound(name), progress: 1.0, color: 0, overlay: 0, flags: 6 }
+    if fight.gateways.is_empty() {
+        let list: Vec<i32> = []
+        for i in 0..20 { list.push(i.to_i32()) }
+        let r = core.LegacyRandom.new(seed)
+        let i = list.len()
+        while i > 1 {
+            let to = r.next_int_bound(i.to_i32()).to_u64()
+            let t = list[i - 1]
+            list[i - 1] = list[to]
+            list[to] = t
+            i -= 1
+        }
+        fight.gateways = list
+    }
+    if fight.spikes.is_empty() { fight.spikes = end_spikes_for_seed(seed) }
+    w.dragon_fight = .Some(fight)
+}
+
+// ---- Codec ----
+
+/// `EnderDragonFight.CODEC` (the `data` of `ender_dragon_fight`).
+pub fn save_dragon_fight(f: DragonFight) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.put_bool("needs_state_scanning", f.needs_state_scanning)
+    c.put_bool("dragon_killed", f.dragon_killed)
+    c.put_bool("previously_killed", f.previously_killed)
+    if f.respawn_stage is .Some(s) { c.put_string("respawn_stage", s.name()) }
+    c.put_int("respawn_time", f.respawn_time)
+    if f.dragon_uuid is .Some(u) { c.put("dragon_uuid", uuid_tag(u)) }
+    if f.exit_portal is .Some(p) { c.put("exit_portal_location", nbt.Tag.IntArray { value: [p.x, p.y, p.z] }) }
+    if !f.gateways.is_empty() { c.put("gateways", nbt.Tag.IntArray { value: f.gateways.clone() }) }
+    if !f.respawn_crystals.is_empty() {
+        let list: Vec<nbt.Tag> = []
+        for u in f.respawn_crystals { list.push(uuid_tag(u)) }
+        c.put("respawn_crystals", nbt.Tag.list(list))
+    }
+    c
+}
+
+priv fn fight_bool(c: nbt.Compound, key: str, d: bool) -> bool {
+    match c.get_i64(key) {
+        .Some(v) => v != 0,
+        .None => d,
+    }
+}
+
+/// The ints of an int array or of a list of ints (`Codec.list(Codec.INT)` reads both).
+priv fn fight_ints(t: nbt.Tag) -> Option<Vec<i32>> {
+    match t {
+        .IntArray { value } => .Some(value.clone()),
+        .List { items, .. } => {
+            let out: Vec<i32> = []
+            for x in items {
+                let .Some(v) = x.as_i64() else { return .None }
+                out.push(v.to_i32())
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+/// Reads `EnderDragonFight.CODEC`. The lenient fields fall back to their defaults when they are
+/// not valid.
+pub fn load_dragon_fight(c: nbt.Compound) -> DragonFight {
+    let f = DragonFight {}
+    f.needs_state_scanning = fight_bool(c, "needs_state_scanning", true)
+    f.dragon_killed = fight_bool(c, "dragon_killed", false)
+    f.previously_killed = fight_bool(c, "previously_killed", false)
+    f.respawn_stage = match c.get_str("respawn_stage") {
+        .Some(s) => respawn_stage_of(s.to_owned()),
+        .None => .None,
+    }
+    f.respawn_time = (c.get_i64("respawn_time") ?? 0).to_i32()
+    f.dragon_uuid = match c.get("dragon_uuid") {
+        .Some(t) => uuid_of_tag(t.to_owned()),
+        .None => .None,
+    }
+    if c.get("exit_portal_location") is .Some(t) {
+        if fight_ints(t.to_owned()) is .Some(v) {
+            if v.len() == 3 { f.exit_portal = .Some(core.BlockPos { x: v[0], y: v[1], z: v[2] }) }
+        }
+    }
+    if c.get("gateways") is .Some(t) { f.gateways = fight_ints(t.to_owned()) ?? [] }
+    if c.get_list("respawn_crystals") is .Some(list) {
+        for t in list {
+            if uuid_of_tag(t) is .Some(u) { f.respawn_crystals.push(u) }
+        }
+    }
+    f
+}
+
+// ---- Tick ----
+
+priv fn EntityWorld.fight_request(mut w: EntityWorld, move r: FightRequest) { w.out.push(.DragonFight(r)) }
+
+/// `EnderDragonFight.tick`; the level runs it before the entities.
+pub fn EntityWorld.tick_dragon_fight(mut w: EntityWorld, mut lvl: world.Level) {
+    let .Some(f) = std.mem.replace(mut w.dragon_fight, .None) else { return }
+    let fight = f
+    for u in std.mem.take(mut fight.pending_kills) { w.fight_dragon_killed(mut lvl, mut fight, u) }
+    w.fight_tick(mut lvl, mut fight)
+    w.dragon_fight = .Some(fight)
+}
+
+priv fn EntityWorld.fight_tick(mut w: EntityWorld, mut lvl: world.Level, mut f: DragonFight) {
+    w.boss_set_visible(mut f.bar, !f.dragon_killed)
+    f.ticks_since_last_player_scan += 1
+    if f.ticks_since_last_player_scan >= 20 {
+        w.fight_update_players(mut f)
+        f.ticks_since_last_player_scan = 0
+    }
+    if f.bar.players.is_empty() {
+        w.fight_request(.ChunkTicket { add: false })
+        return
+    }
+    w.fight_request(.ChunkTicket { add: true })
+    if !f.arena_loaded { return }
+    if f.needs_state_scanning {
+        w.fight_scan_state(mut lvl, mut f)
+        f.needs_state_scanning = false
+    }
+    if f.respawn_stage is .Some(stage) {
+        let crystals = w.fight_respawn_crystal_ids(f)
+        if crystals.is_empty() {
+            w.fight_abort_respawn(mut lvl, mut f)
+            return
+        }
+        let time = f.respawn_time
+        f.respawn_time += 1
+        w.respawn_stage_tick(mut lvl, mut f, stage, crystals, time)
+    }
+    if !f.dragon_killed {
+        f.ticks_since_dragon_seen += 1
+        if f.dragon_uuid.is_none() || f.ticks_since_dragon_seen >= 1200 {
+            w.fight_find_or_create_dragon(mut lvl, mut f)
+            f.ticks_since_dragon_seen = 0
+        }
+        f.ticks_since_crystals_scanned += 1
+        if f.ticks_since_crystals_scanned >= 100 {
+            w.fight_update_crystal_count(mut f)
+            f.ticks_since_crystals_scanned = 0
+        }
+    }
+}
+
+/// `updatePlayers`: the living players within 192 blocks of the spawn point of the dragon see
+/// the bar.
+priv fn EntityWorld.fight_update_players(mut w: EntityWorld, mut f: DragonFight) {
+    let c = v3(f.origin.x.to_f64(), (128 + f.origin.y).to_f64(), f.origin.z.to_f64())
+    let valid: Vec<i32> = []
+    for p in w.players {
+        if !p.dead && p.distance_to_sqr(c) <= 192.0 * 192.0 { valid.push(p.id) }
+    }
+    for id in valid { w.boss_add_player(mut f.bar, id) }
+    for id in f.bar.players.clone() {
+        if !valid.contains(id) { w.boss_remove_player(mut f.bar, id) }
+    }
+}
+
+/// `level.getDragons()`: the living ender dragons.
+pub fn EntityWorld.fight_dragons(w: EntityWorld) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for id in w.tick_order {
+        let .Some(e) = w.get(id) else { continue }
+        if is_dragon(e) && e.mob.active && e.is_alive() { out.push(id) }
+    }
+    out
+}
+
+/// `scanState`: whether the dragon was killed before, from the exit portal; a dragon without a
+/// portal goes.
+priv fn EntityWorld.fight_scan_state(mut w: EntityWorld, mut lvl: world.Level, mut f: DragonFight) {
+    let active = w.fight_has_active_exit_portal(f)
+    if active {
+        f.previously_killed = true
+    } else {
+        f.previously_killed = false
+        if !w.fight_find_exit_portal(mut lvl, mut f) { w.fight_spawn_exit_portal(mut lvl, mut f, false) }
+    }
+    let dragons = w.fight_dragons()
+    if dragons.is_empty() {
+        f.dragon_killed = true
+    } else {
+        let id = dragons[0]
+        f.dragon_uuid = match w.get(id) {
+            .Some(e) => .Some(e.uuid),
+            .None => .None,
+        }
+        f.dragon_killed = false
+        if !active {
+            if w.take(id) is .Some(t) {
+                let e = t
+                e.discard()
+                w.put(e)
+            }
+            f.dragon_uuid = .None
+        }
+    }
+    if !f.previously_killed && f.dragon_killed { f.dragon_killed = false }
+}
+
+/// `hasActiveExitPortal`: an end portal or end gateway block entity in the chunks from -8 to 8.
+priv fn EntityWorld.fight_has_active_exit_portal(w: EntityWorld, f: DragonFight) -> bool {
+    for p in f.portal_block_entities {
+        let cx = p.x >> 4
+        let cz = p.z >> 4
+        if cx >= -8 && cx <= 8 && cz >= -8 && cz <= 8 { return true }
+    }
+    false
+}
+
+priv fn EntityWorld.fight_find_or_create_dragon(mut w: EntityWorld, mut lvl: world.Level, mut f: DragonFight) {
+    let dragons = w.fight_dragons()
+    if dragons.is_empty() {
+        w.fight_create_dragon(mut lvl, mut f)
+        return
+    }
+    if w.get(dragons[0]) is .Some(e) { f.dragon_uuid = .Some(e.uuid) }
+}
+
+/// `createNewDragon`: a dragon in the holding pattern at y 128 above the origin, with a random
+/// yaw from the level random.
+priv fn EntityWorld.fight_create_dragon(mut w: EntityWorld, mut lvl: world.Level, mut f: DragonFight) {
+    let _ = lvl.has_chunk(f.origin.x >> 4, f.origin.z >> 4)
+    let e = w.new_mob(vanilla.id.entity_type.ENDER_DRAGON)
+    let d = take_dragon(mut e)
+    d.fight_linked = true
+    d.fight_origin = f.origin
+    w.dragon_set_phase(mut e, mut d, DRAGON_HOLDING_PATTERN)
+    put_dragon(mut e, d)
+    let yaw = w.random.next_float() * 360.0f32
+    e.set_pos(f.origin.x.to_f64(), (128 + f.origin.y).to_f64(), f.origin.z.to_f64())
+    e.y_rot = yaw
+    e.x_rot = 0.0
+    e.set_old_pos_and_rot()
+    f.dragon_uuid = .Some(e.uuid)
+    w.add(e)
+}
+
+/// `updateDragon`: the bar shows the dragon health and name.
+pub fn EntityWorld.fight_update_dragon(mut w: EntityWorld, e: Entity) {
+    let .Some(f) = std.mem.replace(mut w.dragon_fight, .None) else { return }
+    let fight = f
+    if fight.dragon_uuid == .Some(e.uuid) {
+        w.boss_set_progress(mut fight.bar, e.health() / e.max_health())
+        fight.ticks_since_dragon_seen = 0
+        if e.data.get(data_custom_name()) is .OptionalComponent(.Some(name)) { w.boss_set_name(mut fight.bar, dragon_display_name(e, name)) }
+    }
+    w.dragon_fight = .Some(fight)
+}
+
+/// `Entity.getDisplayName` without a team: the custom name with the entity hover event and the
+/// UUID as insertion.
+priv fn dragon_display_name(e: Entity, name: nbt.Tag) -> nbt.Tag {
+    let c = match name.as_compound() {
+        .Some(x) => x.to_owned(),
+        .None => {
+            let t = nbt.Compound.new()
+            t.put_string("text", name.as_str() ?? "")
+            t
+        },
+    }
+    let hover = nbt.Compound.new()
+    hover.put_string("action", "show_entity")
+    hover.put_string("id", "minecraft:ender_dragon")
+    hover.put("uuid", uuid_tag(e.uuid))
+    hover.put("name", name.clone())
+    c.put("hover_event", nbt.Tag.compound(hover))
+    c.put_string("insertion", uuid_string(e.uuid))
+    nbt.Tag.compound(c)
+}
+
+/// `updateCrystalCount`: the crystals on top of the spikes.
+priv fn EntityWorld.fight_update_crystal_count(mut w: EntityWorld, mut f: DragonFight) {
+    f.ticks_since_crystals_scanned = 0
+    f.alive_crystals = 0
+    for s in f.spikes {
+        for id in w.entities_in(s.top_box(), 0) {
+            if w.get(id) is .Some(c) {
+                if c.kind is .EndCrystal(_) { f.alive_crystals += 1 }
+            }
+        }
+    }
+}
+
+/// `setDragonKilled` from `tickDeath`.
+pub fn EntityWorld.fight_set_dragon_killed(mut w: EntityWorld, mut lvl: world.Level, uuid: core.Uuid) {
+    let .Some(f) = std.mem.replace(mut w.dragon_fight, .None) else { return }
+    let fight = f
+    w.fight_dragon_killed(mut lvl, mut fight, uuid)
+    w.dragon_fight = .Some(fight)
+}
+
+/// `setDragonKilled`: the exit portal opens, a gateway appears and the first kill leaves the egg.
+priv fn EntityWorld.fight_dragon_killed(mut w: EntityWorld, mut lvl: world.Level, mut f: DragonFight, uuid: core.Uuid) {
+    if f.dragon_uuid != .Some(uuid) { return }
+    w.boss_set_progress(mut f.bar, 0.0)
+    w.boss_set_visible(mut f.bar, false)
+    w.fight_spawn_exit_portal(mut lvl, mut f, true)
+    w.fight_spawn_new_gateway(mut f)
+    if !f.previously_killed { w.fight_request(.DragonEgg { x: f.origin.x, z: f.origin.z }) }
+    f.previously_killed = true
+    f.dragon_killed = true
+}
+
+/// `spawnNewGateway`: the last gateway of the shuffled list, on the ring of radius 96 at y 75.
+pub fn EntityWorld.fight_spawn_new_gateway(mut w: EntityWorld, mut f: DragonFight) {
+    if f.gateways.is_empty() { return }
+    let last = f.gateways.len() - 1
+    let g = f.gateways[last]
+    f.gateways.truncate(last)
+    let a = 2.0 * (-std.f64.PI + (std.f64.PI / 20.0) * g.to_f64())
+    let x = std.f64.floor(96.0 * std.f64.cos(a)).to_i32()
+    let z = std.f64.floor(96.0 * std.f64.sin(a)).to_i32()
+    w.level_event(vanilla.level_event.ANIMATION_END_GATEWAY_SPAWN, x, 75, z, 0)
+    w.fight_request(.Gateway { pos: core.BlockPos { x, y: 75, z } })
+}
+
+/// `spawnExitPortal`: the portal goes on the first block under the podium column that is not
+/// bedrock (not lower than y 63).
+priv fn EntityWorld.fight_spawn_exit_portal(mut w: EntityWorld, mut lvl: world.Level, mut f: DragonFight, active: bool) {
+    if f.exit_portal.is_none() {
+        let top = w.podium_height_pos(mut lvl, f.origin, true)
+        let y = top.y - 1
+        while block_is(block(mut lvl, top.x, y, top.z), vanilla.id.block.BEDROCK) && y > 63 { y -= 1 }
+        y = std.num.max(w.min_y + 1, y)
+        f.exit_portal = .Some(core.BlockPos { x: top.x, y, z: top.z })
+    }
+    let .Some(p) = f.exit_portal else { return }
+    w.fight_request(.ExitPortal { pos: p, active })
+}
+
+// ---- The exit portal pattern ----
+
+/// The bedrock cells of the exit portal `BlockPattern`: (right, down, forwards).
+pub fn exit_portal_cells() -> Vec<(i32, i32, i32)> {
+    let aisles: [[str; 7]; 5] = [
+        ["       ", "       ", "       ", "   #   ", "       ", "       ", "       "],
+        ["       ", "       ", "       ", "   #   ", "       ", "       ", "       "],
+        ["       ", "       ", "       ", "   #   ", "       ", "       ", "       "],
+        ["  ###  ", " #   # ", "#     #", "#  #  #", "#     #", " #   # ", "  ###  "],
+        ["       ", "  ###  ", " ##### ", " ##### ", " ##### ", "  ###  ", "       "],
+    ]
+    let out: Vec<(i32, i32, i32)> = []
+    for z in 0..5 {
+        for y in 0..7 {
+            let row = aisles[z][y]
+            for x in 0..7 {
+                if row.byte(x) == 35u8 { out.push((x.to_i32(), y.to_i32(), z.to_i32())) }
+            }
+        }
+    }
+    out
+}
+
+/// A found pattern (`BlockPatternMatch`).
+@derive(Copy, Eq, Show)
+pub struct PortalMatch {
+    pub origin: core.BlockPos
+    pub forwards: u64
+    pub up: u64
+}
+
+/// `BlockPattern.translateAndRotate`.
+pub fn PortalMatch.at(m: PortalMatch, right: i32, down: i32, fwd: i32) -> core.BlockPos {
+    let f = DIRECTION_STEPS[m.forwards]
+    let u = DIRECTION_STEPS[m.up]
+    let r = (f.1 * u.2 - f.2 * u.1, f.2 * u.0 - f.0 * u.2, f.0 * u.1 - f.1 * u.0)
+    core.BlockPos {
+        x: m.origin.x + u.0 * -down + r.0 * right + f.0 * fwd,
+        y: m.origin.y + u.1 * -down + r.1 * right + f.1 * fwd,
+        z: m.origin.z + u.2 * -down + r.2 * right + f.2 * fwd,
+    }
+}
+
+/// `exitPortalPattern.find(level, pos)`.
+pub fn find_exit_portal_pattern(mut lvl: world.Level, pos: core.BlockPos) -> Option<PortalMatch> {
+    let cells = exit_portal_cells()
+    for dz in 0..7 {
+        for dy in 0..7 {
+            for dx in 0..7 {
+                let origin = core.BlockPos { x: pos.x + dx.to_i32(), y: pos.y + dy.to_i32(), z: pos.z + dz.to_i32() }
+                for fi in 0..6 {
+                    for ui in 0..6 {
+                        if ui == fi || ui == (fi ^ 1) { continue }
+                        let m = PortalMatch { origin, forwards: fi, up: ui }
+                        let ok = true
+                        for c in cells {
+                            let p = m.at(c.0, c.1, c.2)
+                            if !block_is(block(mut lvl, p.x, p.y, p.z), vanilla.id.block.BEDROCK) {
+                                ok = false
+                                break
+                            }
+                        }
+                        if ok { return .Some(m) }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// `findExitPortal`: from the portal block entities around the origin, then down the podium
+/// column; it keeps the first location it finds.
+priv fn EntityWorld.fight_find_exit_portal_match(mut w: EntityWorld, mut lvl: world.Level, mut f: DragonFight) -> Option<PortalMatch> {
+    let ocx = f.origin.x >> 4
+    let ocz = f.origin.z >> 4
+    for p in f.portal_block_entities {
+        let cx = p.x >> 4
+        let cz = p.z >> 4
+        if cx < ocx - 8 || cx > ocx + 8 || cz < ocz - 8 || cz > ocz + 8 { continue }
+        if find_exit_portal_pattern(mut lvl, p) is .Some(m) {
+            if f.exit_portal.is_none() { f.exit_portal = .Some(m.at(3, 3, 3)) }
+            return .Some(m)
+        }
+    }
+    let max_y = w.heightmap_motion_y(mut lvl, f.origin.x, f.origin.z, false)
+    let y = max_y
+    while y >= w.min_y {
+        if find_exit_portal_pattern(mut lvl, core.BlockPos { x: f.origin.x, y, z: f.origin.z }) is .Some(m) {
+            if f.exit_portal.is_none() { f.exit_portal = .Some(m.at(3, 3, 3)) }
+            return .Some(m)
+        }
+        y -= 1
+    }
+    .None
+}
+
+pub fn EntityWorld.fight_find_exit_portal(mut w: EntityWorld, mut lvl: world.Level, mut f: DragonFight) -> bool { w.fight_find_exit_portal_match(mut lvl, mut f).is_some() }
+
+// ---- Crystals ----
+
+priv fn EntityWorld.set_beam_target(mut w: EntityWorld, id: i32, target: Option<core.BlockPos>) {
+    let .Some(t) = w.take(id) else { return }
+    let c = t
+    c.data.set(data_of(c, "DATA_BEAM_TARGET"), DataValue.OptionalBlockPos(target))
+    w.put(c)
+}
+
+/// The respawn crystals that still exist (`EntityReference.getEntity`).
+priv fn EntityWorld.fight_respawn_crystal_ids(w: EntityWorld, f: DragonFight) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for u in f.respawn_crystals {
+        let .Some(id) = w.find_uuid(u) else { continue }
+        if w.get(id) is .Some(c) {
+            if c.kind is .EndCrystal(_) && !c.is_removed() { out.push(id) }
+        }
+    }
+    out
+}
+
+/// `resetSpikeCrystals`: the crystals on the spikes lose their invulnerability and beam.
+priv fn EntityWorld.fight_reset_spike_crystals(mut w: EntityWorld, f: DragonFight) {
+    for s in f.spikes {
+        for id in w.entities_in(s.top_box(), 0) {
+            let .Some(t) = w.take(id) else { continue }
+            let c = t
+            if c.kind is .EndCrystal(_) {
+                c.permanently_invulnerable = false
+                c.data.set(data_of(c, "DATA_BEAM_TARGET"), DataValue.OptionalBlockPos(.None))
+            }
+            w.put(c)
+        }
+    }
+}
+
+priv fn EntityWorld.fight_abort_respawn(mut w: EntityWorld, mut lvl: world.Level, mut f: DragonFight) {
+    f.respawn_stage = .None
+    f.respawn_time = 0
+    w.fight_reset_spike_crystals(f)
+    w.fight_spawn_exit_portal(mut lvl, mut f, true)
+}
+
+/// `setRespawnStage`: the end stage makes the new dragon.
+priv fn EntityWorld.fight_set_respawn_stage(mut w: EntityWorld, mut lvl: world.Level, mut f: DragonFight, stage: RespawnStage) {
+    if f.respawn_stage.is_none() { return }
+    f.respawn_time = 0
+    if stage == .End {
+        f.respawn_stage = .None
+        f.dragon_killed = false
+        w.fight_create_dragon(mut lvl, mut f)
+    } else {
+        f.respawn_stage = .Some(stage)
+    }
+}
+
+/// `DragonRespawnStage.tick`.
+priv fn EntityWorld.respawn_stage_tick(mut w: EntityWorld, mut lvl: world.Level, mut f: DragonFight, stage: RespawnStage, crystals: Vec<i32>, time: i32) {
+    let beam = core.BlockPos { x: 0, y: 128, z: 0 }
+    match stage {
+        .Start => {
+            for id in crystals { w.set_beam_target(id, .Some(beam)) }
+            w.fight_set_respawn_stage(mut lvl, mut f, .PreparingToSummonPillars)
+        },
+        .PreparingToSummonPillars => {
+            if time < 100 {
+                if time == 0 || time == 50 || time == 51 || time == 52 || time >= 95 { w.level_event(vanilla.level_event.ANIMATION_DRAGON_SUMMON_ROAR, 0, 128, 0, 0) }
+            } else {
+                w.fight_set_respawn_stage(mut lvl, mut f, .SummoningPillars)
+            }
+        },
+        .SummoningPillars => {
+            let start = time % 40 == 0
+            let end = time % 40 == 39
+            if !(start || end) { return }
+            let index = (time / 40).to_u64()
+            if index < f.spikes.len() {
+                let s = f.spikes[index]
+                if start {
+                    for id in crystals { w.set_beam_target(id, .Some(core.BlockPos { x: s.center_x, y: s.height + 1, z: s.center_z })) }
+                } else {
+                    w.fight_resummon_spike(mut lvl, s)
+                }
+            } else if start {
+                w.fight_set_respawn_stage(mut lvl, mut f, .SummoningDragon)
+            }
+        },
+        .SummoningDragon => {
+            if time >= 100 {
+                w.fight_set_respawn_stage(mut lvl, mut f, .End)
+                w.fight_reset_spike_crystals(f)
+                for id in crystals {
+                    w.set_beam_target(id, .None)
+                    let .Some(t) = w.take(id) else { continue }
+                    let c = t
+                    let _ = w.explode(mut lvl, Explosion { source: c.id, source_is_silent: c.is_silent(), center: c.pos, radius: 6.0, interaction: .Keep, source_type: c.type_id, source_in_water: c.is_in_water() })
+                    c.discard()
+                    w.put(c)
+                }
+            } else if time >= 80 {
+                w.level_event(vanilla.level_event.ANIMATION_DRAGON_SUMMON_ROAR, 0, 128, 0, 0)
+            } else if time == 0 {
+                for id in crystals { w.set_beam_target(id, .Some(beam)) }
+            } else if time < 5 {
+                w.level_event(vanilla.level_event.ANIMATION_DRAGON_SUMMON_ROAR, 0, 128, 0, 0)
+            }
+        },
+        .End => {},
+    }
+}
+
+/// The end of a pillar beam: the blocks around the top go, an explosion of power 5, then the
+/// spike comes back with an invulnerable crystal that points at (0, 128, 0).
+priv fn EntityWorld.fight_resummon_spike(mut w: EntityWorld, mut lvl: world.Level, s: EndSpike) {
+    for z in s.center_z - 10..s.center_z + 11 {
+        for y in s.height - 10..s.height + 11 {
+            for x in s.center_x - 10..s.center_x + 11 {
+                let state = block(mut lvl, x, y, z)
+                if !is_air(state) { let _ = lvl.set_block(x, y, z, fluid_legacy_block(state), world.UPDATE_ALL) }
+            }
+        }
+    }
+    // TODO(server): `.Destroy` when the block_explosion_drop_decay game rule is off.
+    let interaction: BlockInteraction = .DestroyWithDecay
+    let center = v3((s.center_x.to_f32() + 0.5f32).to_f64(), s.height.to_f64(), (s.center_z.to_f32() + 0.5f32).to_f64())
+    let _ = w.explode(mut lvl, Explosion { center, radius: 5.0, interaction })
+    w.fight_request(.Spike { spike: s })
+    let .Some(c) = w.new_effect_entity(vanilla.id.entity_type.END_CRYSTAL) else { return }
+    let crystal = c
+    crystal.data.set(data_of(crystal, "DATA_BEAM_TARGET"), DataValue.OptionalBlockPos(.Some(core.BlockPos { x: 0, y: 128, z: 0 })))
+    crystal.permanently_invulnerable = true
+    let r = core.LegacyRandom.new(w.seed_source.next_long())
+    crystal.set_pos(s.center_x.to_f64() + 0.5, (s.height + 1).to_f64(), s.center_z.to_f64() + 0.5)
+    crystal.y_rot = r.next_float() * 360.0f32
+    crystal.set_old_pos_and_rot()
+    w.add(crystal)
+}
+
+/// `tryRespawn` (an end crystal placed on the exit portal): with a crystal on each of the four
+/// sides of the portal, the respawn sequence starts.
+pub fn EntityWorld.fight_try_respawn(mut w: EntityWorld, mut lvl: world.Level) {
+    let .Some(f) = std.mem.replace(mut w.dragon_fight, .None) else { return }
+    let fight = f
+    w.fight_try_respawn_with(mut lvl, mut fight)
+    w.dragon_fight = .Some(fight)
+}
+
+priv fn EntityWorld.fight_try_respawn_with(mut w: EntityWorld, mut lvl: world.Level, mut f: DragonFight) {
+    if !f.dragon_killed || f.respawn_stage.is_some() { return }
+    if f.exit_portal.is_none() {
+        if !w.fight_find_exit_portal(mut lvl, mut f) { w.fight_spawn_exit_portal(mut lvl, mut f, true) }
+    }
+    let .Some(loc) = f.exit_portal else { return }
+    let center = core.BlockPos { x: loc.x, y: loc.y + 1, z: loc.z }
+    let crystals: Vec<i32> = []
+    let sides: [(i32, i32); 4] = [(0, -3), (3, 0), (0, 3), (-3, 0)]
+    for s in sides {
+        let x = center.x + s.0
+        let z = center.z + s.1
+        let found: Vec<i32> = []
+        for id in w.entities_in(core.Aabb.from_block(x, center.y, z), 0) {
+            if w.get(id) is .Some(c) {
+                if c.kind is .EndCrystal(_) { found.push(id) }
+            }
+        }
+        if found.is_empty() { return }
+        for id in found { crystals.push(id) }
+    }
+    w.fight_respawn_dragon(mut lvl, mut f, crystals)
+}
+
+/// `respawnDragon`: the old exit portal becomes end stone, an inactive portal comes back and the
+/// sequence starts.
+priv fn EntityWorld.fight_respawn_dragon(mut w: EntityWorld, mut lvl: world.Level, mut f: DragonFight, crystals: Vec<i32>) {
+    if !f.dragon_killed || f.respawn_stage.is_some() { return }
+    let end_stone = vanilla.block.default_state(vanilla.id.block.END_STONE) ?? 0
+    loop {
+        let .Some(m) = w.fight_find_exit_portal_match(mut lvl, mut f) else { break }
+        for x in 0..7 {
+            for y in 0..7 {
+                for z in 0..5 {
+                    let p = m.at(x.to_i32(), y.to_i32(), z.to_i32())
+                    let s = block(mut lvl, p.x, p.y, p.z)
+                    if block_is(s, vanilla.id.block.BEDROCK) || block_is(s, vanilla.id.block.END_PORTAL) { let _ = lvl.set_block(p.x, p.y, p.z, end_stone, world.UPDATE_ALL) }
+                }
+            }
+        }
+    }
+    f.respawn_stage = .Some(.Start)
+    f.respawn_time = 0
+    w.fight_spawn_exit_portal(mut lvl, mut f, false)
+    f.respawn_crystals = []
+    for id in crystals {
+        if w.get(id) is .Some(c) { f.respawn_crystals.push(c.uuid) }
+    }
+}
+
+/// `EndCrystal.onDestroyedBy`: queued while the crystal runs its damage code, then
+/// `fight_process_crystals` runs `EnderDragonFight.onCrystalDestroyed`.
+pub fn EntityWorld.end_crystal_destroyed(mut w: EntityWorld, e: Entity, src: DamageSource) {
+    let .Some(f) = std.mem.replace(mut w.dragon_fight, .None) else { return }
+    let fight = f
+    let respawn = fight.respawn_stage.is_some() && fight.respawn_crystals.contains(e.uuid)
+    fight.pending_crystals.push(DestroyedCrystal { id: e.id, pos: core.BlockPos { x: e.block_x(), y: e.block_y(), z: e.block_z() }, source: src, respawn })
+    w.dragon_fight = .Some(fight)
+}
+
+/// `onCrystalDestroyed` for the queued crystals: a respawn crystal stops the respawn; else the
+/// crystal count updates and the dragon reacts.
+pub fn EntityWorld.fight_process_crystals(mut w: EntityWorld, mut lvl: world.Level) {
+    let .Some(f) = std.mem.replace(mut w.dragon_fight, .None) else { return }
+    let first = f
+    let list = std.mem.take(mut first.pending_crystals)
+    w.dragon_fight = .Some(first)
+    for x in list {
+        let .Some(g) = std.mem.replace(mut w.dragon_fight, .None) else { return }
+        let fight = g
+        if x.respawn && fight.respawn_stage.is_some() {
+            w.fight_abort_respawn(mut lvl, mut fight)
+            w.dragon_fight = .Some(fight)
+            continue
+        }
+        w.fight_update_crystal_count(mut fight)
+        let dragon_uuid = fight.dragon_uuid
+        w.dragon_fight = .Some(fight)
+        let .Some(u) = dragon_uuid else { continue }
+        let .Some(id) = w.find_uuid(u) else { continue }
+        let .Some(t) = w.take(id) else { continue }
+        let dragon = t
+        if is_dragon(dragon) && dragon.mob.active { w.dragon_on_crystal_destroyed(mut lvl, mut dragon, x.id, x.pos, x.source) }
+        w.put(dragon)
+    }
+}
+
+/// `UUID.toString`.
+pub fn uuid_string(u: core.Uuid) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push("-") }
+        let v = if i < 16 { u.hi } else { u.lo }
+        let shift = (15 - (i % 16)) * 4
+        let n = ((v >> shift) & 15)
+        out.push(digits[n..n + 1])
+    }
+    out
+}
+
+/// `EndCrystal.tick` in a level with a dragon fight: the crystal keeps a fire block at its
+/// position.
+pub fn EntityWorld.end_crystal_fight_tick(mut w: EntityWorld, mut lvl: world.Level, e: Entity) {
+    if w.dragon_fight.is_none() { return }
+    let x = e.block_x()
+    let y = e.block_y()
+    let z = e.block_z()
+    if is_air(block(mut lvl, x, y, z)) {
+        let fire = w.base_fire_state(mut lvl, x, y, z)
+        let _ = lvl.set_block(x, y, z, fire, world.UPDATE_ALL)
+    }
+}

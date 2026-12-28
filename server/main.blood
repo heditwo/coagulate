@@ -195,6 +195,10 @@ pub fn read_world_start(c: coagulate.config.Config, seed: i64, flat_settings: co
 
 /// Runs the server with `c` until it stops. Answers the process exit status.
 pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.sys.Random, std.sys.Fs, coagulate.peer.PeerSys } {
+    serve_in(c, "")
+}
+
+fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.sys.Random, std.sys.Fs, coagulate.peer.PeerSys } {
     let .Some(ip) = coagulate.client.parse_ipv4(if c.server_ip.is_empty() { "0.0.0.0" } else { c.server_ip }) else {
         log("server-ip must be an IPv4 address: ${c.server_ip}")
         return 1
@@ -231,9 +235,13 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
     log_info("Starting minecraft server version ${minecraft_version()}")
     log_info("Loading properties")
     log_info("Default game type: ${coagulate.config.ascii_upper(coagulate.game.game_mode_word(c.game_mode))}")
-    let files = try coagulate.serverfiles.ensure_files()
+    let files = try coagulate.serverfiles.ensure_files(player_dir)
     if files is .Err(e) {
         log("Cannot write the player list files: ${e}")
+    }
+    let .Some(bans) = coagulate.game.load_bans(player_dir) else {
+        log("Cannot read banned-players.json or banned-ips.json. Check both files before you start the server.")
+        return 1
     }
     let flat = coagulate.flat.World.new(saved_flat)
     // Signals are blocked before the tick thread starts, so that thread inherits the mask.
@@ -313,7 +321,7 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
         },
         seed: info.seed, max_players: c.max_players, view_distance: c.view_distance, simulation_distance: c.simulation_distance,
         difficulty: c.difficulty, game_mode: c.game_mode, hardcore: c.hardcore, motd: c.motd.clone(), compression,
-        level_name: info.level_name.clone(), world_dir: world_dir.clone(), ops_path: "ops.json", flat_layers: info.flat_layers.clone(), flat_biome: info.flat_biome.clone(),
+        level_name: info.level_name.clone(), world_dir: world_dir.clone(), player_dir: player_dir.clone(), ops_path: coagulate.serverfiles.path(player_dir, coagulate.serverfiles.OPS), flat_layers: info.flat_layers.clone(), flat_biome: info.flat_biome.clone(),
         level_type: info.level_type.clone(), generate_structures: info.generate_structures, bonus_chest: info.bonus_chest,
         generator: info.generator.clone(),
     }, flat, seeds)
@@ -323,10 +331,12 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
         waker.release()
         return 1
     }
-    let ops_text = std.sys.Fs.read("ops.json") ?? []
+    let ops_text = std.sys.Fs.read(world.core.settings.ops_path) ?? []
+    world.core.ban_sequence = bans.players.len() + bans.ips.len()
+    world.core.bans = bans.clone()
     world.core.ops = coagulate.game.parse_ops(std.bytes.to_str(ops_text) ?? "")
-    world.core.usercache = coagulate.game.parse_usercache(std.bytes.to_str(std.sys.Fs.read(coagulate.serverfiles.USERCACHE) ?? []) ?? "")
-    world.core.whitelist = coagulate.game.parse_whitelist(std.bytes.to_str(std.sys.Fs.read(coagulate.serverfiles.WHITELIST) ?? []) ?? "")
+    world.core.usercache = coagulate.game.parse_usercache(std.bytes.to_str(std.sys.Fs.read(coagulate.serverfiles.path(player_dir, coagulate.serverfiles.USERCACHE)) ?? []) ?? "")
+    world.core.whitelist = coagulate.game.parse_whitelist(std.bytes.to_str(std.sys.Fs.read(coagulate.serverfiles.path(player_dir, coagulate.serverfiles.WHITELIST)) ?? []) ?? "")
     world.core.white_list = c.white_list
     world.core.enforce_whitelist = c.enforce_whitelist
     world.core.build_time_text = local_date_text(vanilla.BUILD_TIME_EPOCH_SECONDS)
@@ -343,16 +353,16 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
     if existing {
         world.apply_info(info)
         world.systems_load(world_dir)
-        let read = try world.load_chunks()
+        let read = try world.load_chunks(coagulate.game.OVERWORLD)
         if read is .Err(std.sys.IoError { path, kind }) {
             log("Cannot read the saved chunks (${path}: ${kind}); the server stops so that it does not overwrite them")
             waker.release()
             return 1
         }
-        for line in move std.mem.take(mut world.chunks.load_errors) {
+        for line in move std.mem.take(mut world.levels[coagulate.game.OVERWORLD].chunks.load_errors) {
             coagulate.log.error("Server thread", line)
         }
-        world.sync_forced_tickets()
+        world.sync_forced_tickets(coagulate.game.OVERWORLD)
     } else {
         world.request_spawn_chunk()
         log_info("Selecting global world spawn...")
@@ -366,7 +376,7 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
             return 1
         }
     }
-    log_info("Loading ${world.persistent_chunk_count()} persistent chunks...")
+    log_info("Loading ${world.persistent_chunk_count(coagulate.game.OVERWORLD)} persistent chunks...")
     log_info("Preparing spawn area: 100%")
     log_info("Time elapsed: ${(std.sys.Clock.now() - prepare) / 1000000} ms")
     let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(REQUEST_QUEUE)
@@ -374,7 +384,9 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
     let replies: std.sync.Channel<coagulate.tick.Reply> = std.sync.Channel.new(REPLY_QUEUE)
     defer std.sync.Channel.release(move replies)
     let access = world.core.login_access()
+    let secure = world.chat.settings.secure()
     let link = coagulate.tick.Link {
+        status: coagulate.tick.StatusCache { hide_players: c.hide_online_players, random: core.LegacyRandom.new(random_seed()), secure },
         requests: requests.with_receiver { rx => rx.share() },
         replies: replies.sink(),
         waker: waker,
@@ -405,10 +417,10 @@ pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.
             idle_timeout_ns: c.idle_timeout_ms * 1000000,
             rcon_idle_timeout_ns: c.rcon_idle_timeout_ms * 1000000,
         },
-        status: coagulate.session.StatusInfo { motd: c.motd.clone(), max_players: c.max_players, online_players: 0, enable_status: c.enable_status },
+        status: coagulate.session.StatusInfo { motd: c.motd.clone(), max_players: c.max_players, online_players: 0, enable_status: c.enable_status, enable_legacy_status: c.enable_legacy_status, secure, contact: c.status_contact.clone() },
         policy: coagulate.session.JoinPolicy {
-            online_mode: c.online_mode, accepts_transfers: c.accepts_transfers, compression_threshold: c.compression_threshold, session_salt: seed.to_u64() ^ random_seed().to_u64(),
-            access,
+            online_mode: c.online_mode, accepts_transfers: c.accepts_transfers, compression_threshold: c.compression_threshold,
+            access, bans,
         },
         assets,
     }

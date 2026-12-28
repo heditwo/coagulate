@@ -1,0 +1,493 @@
+// Allays (vanilla Allay, AllayAi, GoAndGiveItemsToTarget, StayCloseToTarget): the item it holds
+// and collects, the liked player and note block, the vibration and jukebox listeners, dancing,
+// copying with amethyst, the brain and the saved fields.
+namespace entity
+
+/// The state of an allay that is not entity data.
+pub struct AllayState {
+    /// `Allay.inventory` (one slot).
+    pub inventory: Vec<component.Stack> = [component.Stack.empty()]
+    pub jukebox: Option<core.BlockPos> = .None
+    pub duplication_cooldown: i64 = 0
+    pub vibration: VibrationData = VibrationData {}
+}
+
+/// The behaviors of the allay brain.
+@derive(Copy, Eq, Show)
+pub enum AllayBehavior {
+    /// `GoAndGiveItemsToTarget` toward the item deposit position.
+    GiveItems { speed: f32 }
+    /// `StayCloseToTarget` near the item deposit position while it sees no wanted item.
+    StayClose { close_enough: i32, too_far: i32, speed: f32 }
+}
+
+pub fn is_allay(e: Entity) -> bool { e.type_id == vanilla.id.entity_type.ALLAY }
+
+pub fn allay_state(e: Entity) -> AllayState { e.allay.clone() ?? AllayState {} }
+
+pub fn set_allay_state(mut e: Entity, move s: AllayState) { e.allay = .Some(s) }
+
+pub fn allay_dancing(e: Entity) -> bool { e.data.boolean(data_of(e, "DATA_DANCING")) }
+
+pub fn allay_can_duplicate(e: Entity) -> bool { e.data.boolean(data_of(e, "DATA_CAN_DUPLICATE")) }
+
+/// `setDancing`: not when panicking (a panicking allay stops dancing).
+pub fn set_allay_dancing(mut e: Entity, v: bool) {
+    if !is_effective_ai(e) || v && allay_panicking(e) { return }
+    e.data.set(data_of(e, "DATA_DANCING"), DataValue.Boolean(v))
+}
+
+priv fn allay_panicking(e: Entity) -> bool {
+    match e.brain {
+        .Some(b) => b.memories.has(mem("is_panicking")),
+        .None => false,
+    }
+}
+
+/// `setDuplicationCooldown` with the `DATA_CAN_DUPLICATE` flag.
+pub fn set_allay_duplication_cooldown(mut e: Entity, v: i64) {
+    let s = allay_state(e)
+    s.duplication_cooldown = v
+    set_allay_state(mut e, s)
+    e.data.set(data_of(e, "DATA_CAN_DUPLICATE"), DataValue.Boolean(v == 0))
+}
+
+/// The constructor: `FlyingMoveControl(20, true)`, a flying navigation without doors that floats,
+/// and the brain.
+pub fn EntityWorld.init_allay(mut w: EntityWorld, mut e: Entity) {
+    e.mob.move_kind = MOVE_FLYING
+    e.mob.nav.kind = NAV_FLYING
+    e.mob.nav.can_open_doors = false
+    e.mob.nav.can_float = true
+    e.mob.nav.required_path_length = 48.0
+    set_allay_state(mut e, AllayState {})
+    e.brain = .Some(w.allay_brain(mut e, nbt.Compound.new()))
+}
+
+/// `travel`: `travelFlying` at the mob speed in air and 0.02 in fluids.
+pub fn EntityWorld.allay_travel(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, input: core.Vec3) -> bool {
+    let drag: f64 = std.f64.INFINITY
+    for f in e.fluids {
+        if f.height > 0.0 {
+            let d: f32 = if f.fluid == vanilla.id.fluid.LAVA { 0.5 } else { 0.8 }
+            if d.to_f64() < drag { drag = d.to_f64() }
+        }
+    }
+    let in_fluid = drag != std.f64.INFINITY
+    e.move_relative(if in_fluid { 0.02 } else { e.living.speed }, input)
+    let d = e.delta
+    w.move_entity(mut lvl, mut e, .SelfMove, d)
+    e.delta = e.delta.scale(if in_fluid { drag } else { 0.91f32.to_f64() })
+    true
+}
+
+// ---- Brain ----
+
+/// `AllayAi.getActivities` in a brain with the allay sensors.
+pub fn EntityWorld.allay_brain(mut w: EntityWorld, mut e: Entity, packed: nbt.Compound) -> Brain {
+    let b = e.make_brain([.NearestLivingEntities, .NearestPlayers, .HurtBy, .NearestItems], ["liked_player", "liked_noteblock", "liked_noteblock_cooldown_ticks"])
+    b.add_activity(activity("core"), priority_pairs(0, [
+        swim_behavior(0.8),
+        animal_panic(2.5, false),
+        look_at_target_sink(),
+        move_to_target_sink(),
+        count_down_cooldown("liked_noteblock_cooldown_ticks"),
+        count_down_cooldown("item_pickup_cooldown_ticks"),
+    ]), [], [])
+    let wander = run_one([(random_fly(1.0), 2), (walk_target_from_look_target(1.0, 3), 2), (idle_for(30, 60), 1)], mut w.seed_source)
+    b.add_activity(activity("idle"), priority_pairs(0, [
+        one_shot(.Social(.GoToWantedItem { speed: 1.75, interrupt: true, max_dist: 32 }), [(mem("look_target"), .Registered), (mem("walk_target"), .Registered), (mem("nearest_visible_wanted_item"), .ValuePresent), (mem("item_pickup_cooldown_ticks"), .Registered)]),
+        behavior(.Allay(.GiveItems { speed: 2.25 }), [(mem("look_target"), .Registered), (mem("walk_target"), .Registered), (mem("item_pickup_cooldown_ticks"), .Registered)], 20, 20),
+        one_shot(.Allay(.StayClose { close_enough: 4, too_far: 16, speed: 2.25 }), [(mem("look_target"), .Registered), (mem("walk_target"), .Registered)]),
+        set_entity_look_target_sometimes(6.0, 30, 60),
+        wander,
+    ]), [], [])
+    b.memories.load(packed)
+    b.use_default_activity()
+    b
+}
+
+pub fn EntityWorld.allay_custom_server_ai_step(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    w.brain_tick(mut lvl, mut e)
+    if std.mem.take(mut e.brain) is .Some(br) {
+        let b = br
+        b.set_first_valid([activity("idle")])
+        e.brain = .Some(b)
+    }
+}
+
+/// The deposit position (`getItemDepositPosition`): above the liked note block while it is
+/// liked and still a note block in reach, else the liked player in survival or creative within 64
+/// blocks. A note block that no longer counts is forgotten.
+priv fn EntityWorld.allay_deposit_target(mut w: EntityWorld, mut lvl: world.Level, e: Entity, mut b: Brain) -> Option<(core.Vec3, i32)> {
+    if global_pos_memory(b, mem("liked_noteblock")) is .Some(g) {
+        let here = core.BlockPos { x: e.block_x(), y: e.block_y(), z: e.block_z() }
+        if g.dimension == w.env.dimension && chessboard(g.pos, here) <= 1024 && block_is(block(mut lvl, g.pos.x, g.pos.y, g.pos.z), vanilla.id.block.NOTE_BLOCK) && b.memories.has(mem("liked_noteblock_cooldown_ticks")) {
+            return .Some((v3(g.pos.x.to_f64() + 0.5, g.pos.y.to_f64() + 1.5, g.pos.z.to_f64() + 0.5), 0))
+        }
+        b.memories.erase(mem("liked_noteblock"))
+    }
+    let .Some(p) = w.allay_liked_player(e, b) else { return .None }
+    .Some((p.eye_position(), p.id))
+}
+
+priv fn chessboard(a: core.BlockPos, b: core.BlockPos) -> i32 { std.num.max(std.num.max(iabs(a.x - b.x), iabs(a.y - b.y)), iabs(a.z - b.z)) }
+
+/// `AllayAi.getLikedPlayer`. TODO(server): vanilla also needs survival or creative mode; players
+/// in adventure mode count here.
+pub fn EntityWorld.allay_liked_player(w: EntityWorld, e: Entity, b: Brain) -> Option<PlayerInfo> {
+    let .Some(.Uuid(u)) = b.memories.get(mem("liked_player")) else { return .None }
+    for p in w.players {
+        if p.uuid == u && !p.spectator && p.distance_to_sqr(e.pos) < 4096.0 { return .Some(p) }
+    }
+    .None
+}
+
+priv fn allay_walk_toward(mut b: Brain, t: (core.Vec3, i32), speed: f32, close_enough: i32) {
+    if t.1 != 0 {
+        set_walk_and_look_entity(mut b, t.1, t.0, speed, close_enough)
+    } else {
+        set_walk_and_look_block(mut b, core.BlockPos { x: floor(t.0.x), y: floor(t.0.y), z: floor(t.0.z) }, speed, close_enough)
+    }
+}
+
+pub fn EntityWorld.allay_extra_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: AllayBehavior, time: i64) -> bool {
+    match k {
+        .GiveItems { .. } => !inventory_is_empty(allay_state(e).inventory) && w.allay_deposit_target(mut lvl, e, mut b).is_some(),
+        _ => true,
+    }
+}
+
+pub fn EntityWorld.allay_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: AllayBehavior, time: i64) {
+    let .GiveItems { speed } = k else { return }
+    if w.allay_deposit_target(mut lvl, e, mut b) is .Some(t) { allay_walk_toward(mut b, t, speed, 3) }
+}
+
+pub fn EntityWorld.allay_can_still_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: AllayBehavior, time: i64) -> bool {
+    w.allay_extra_start(mut lvl, mut e, mut b, mut n, k, time)
+}
+
+/// `GoAndGiveItemsToTarget.tick`: within 3 blocks of the eyes, one item goes to the target and the
+/// pickup cools down for 60 ticks.
+pub fn EntityWorld.allay_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: AllayBehavior, time: i64) {
+    let .GiveItems { .. } = k else { return }
+    let .Some(t) = w.allay_deposit_target(mut lvl, e, mut b) else { return }
+    if t.0.distance_to(v3(e.pos.x, e.eye_y(), e.pos.z)) < 3.0 {
+        w.allay_throw_item(mut e, t.0)
+        b.memories.set(mem("item_pickup_cooldown_ticks"), .Int(60))
+    }
+}
+
+pub fn EntityWorld.allay_stop(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: AllayBehavior, time: i64) {}
+
+/// `StayCloseToTarget`: walk to the deposit target when it is 16 blocks or more away.
+pub fn EntityWorld.allay_one_shot(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: AllayBehavior, time: i64) -> bool {
+    let .StayClose { close_enough, too_far, speed } = k else { return false }
+    let .Some(t) = w.allay_deposit_target(mut lvl, e, mut b) else { return false }
+    if b.memories.has(mem("nearest_visible_wanted_item")) { return false }
+    if closer_than(e.pos, t.0, too_far.to_f64()) { return false }
+    allay_walk_toward(mut b, t, speed, close_enough)
+    true
+}
+
+/// `AllayAi.throwItem`: one item of the inventory toward the target, with a throw sound on some
+/// ticks (the level random).
+priv fn EntityWorld.allay_throw_item(mut w: EntityWorld, mut e: Entity, target: core.Vec3) {
+    let s = allay_state(e)
+    let st = s.inventory[0].clone()
+    if st.is_empty() { return }
+    let one = st.clone()
+    one.count = 1
+    let rest = st.clone()
+    rest.count = st.count - 1
+    s.inventory[0] = if rest.count <= 0 { component.Stack.empty() } else { rest }
+    set_allay_state(mut e, s)
+    w.throw_item_with(e, one, target.add3(0.0, 1.0, 0.0), v3(0.2f32.to_f64(), 0.3f32.to_f64(), 0.2f32.to_f64()), 0.2f32.to_f64())
+    if w.game_time % 7 == 0 && w.random.next_double() < 0.9 {
+        let pitches: [f32; 16] = [0.5625, 0.625, 0.75, 0.9375, 1.0, 1.0, 1.125, 1.25, 1.5, 1.875, 2.0, 2.25, 2.5, 3.0, 3.75, 4.0]
+        let pitch = pitches[w.random.next_int_bound(16).to_u64()]
+        w.entity_sound_at(e, "minecraft:entity.allay.item_thrown", 1.0, pitch)
+    }
+}
+
+priv fn inventory_is_empty(inv: Vec<component.Stack>) -> bool { inv.all { s => s.is_empty() } }
+
+// ---- Items ----
+
+/// `canPickUpLoot`: an allay that holds an item and has no pickup cooldown.
+pub fn allay_can_pick_up_loot(e: Entity) -> bool {
+    let cooldown = match e.brain {
+        .Some(b) => b.memories.has(mem("item_pickup_cooldown_ticks")),
+        .None => false,
+    }
+    !cooldown && !e.item_in_slot(SLOT_MAINHAND).is_empty()
+}
+
+/// `wantsToPickUp`: the item it holds (the same potion for potions), with mob griefing and room.
+pub fn EntityWorld.allay_wants_item(mut w: EntityWorld, e: Entity, st: component.Stack) -> bool {
+    let held = e.item_in_slot(SLOT_MAINHAND)
+    !held.is_empty() && w.env.mob_griefing && inventory_can_add(allay_state(e).inventory, st) && w.allay_same_item(held, st)
+}
+
+/// `allayConsidersItemEqual`: the same item and the same potion contents.
+priv fn EntityWorld.allay_same_item(mut w: EntityWorld, a: component.Stack, b: component.Stack) -> bool {
+    if a.item != b.item { return false }
+    let kind = vanilla.Registry.DATA_COMPONENT_TYPE.entry_id("potion_contents") ?? 0
+    let sch = w.take_schemas()
+    let pa = match sch.get(a, kind) {
+        .Some(t) => nbt.to_snbt(t),
+        .None => "",
+    }
+    let pb = match sch.get(b, kind) {
+        .Some(t) => nbt.to_snbt(t),
+        .None => "",
+    }
+    w.put_schemas(sch)
+    pa == pb
+}
+
+/// `Mob.aiStep` pickup with `InventoryCarrier.pickUpItem` (reach 1, 1, 1).
+pub fn EntityWorld.allay_pick_up_loot(mut w: EntityWorld, mut e: Entity) {
+    if !allay_can_pick_up_loot(e) { return }
+    let area = e.bb.inflate(1.0, 1.0, 1.0)
+    for id in w.entities_in(area, e.id) {
+        let .Some(o) = w.take(id) else { continue }
+        let item = o
+        if item.kind is .Item(st) {
+            let stack = item_stack(item)
+            if !item.is_removed() && !stack.is_empty() && st.pickup_delay <= 0 && w.allay_wants_item(e, stack) {
+                let s = allay_state(e)
+                let count = stack.count
+                let rest = inventory_add(mut s.inventory, stack.clone())
+                set_allay_state(mut e, s)
+                w.out.push(.ToTrackers { entity: item.id, and_self: false, event: .TakeItem { item: item.id, collector: e.id, amount: count - rest.count } })
+                if rest.is_empty() { item.discard() } else { item.data.set(item_data_item(), DataValue.ItemStack(rest)) }
+            }
+        }
+        w.put(item)
+    }
+}
+
+/// `dropEquipment` additions: the inventory, then the held item.
+pub fn EntityWorld.allay_drop_items(mut w: EntityWorld, mut e: Entity) {
+    let s = allay_state(e)
+    for st in s.inventory {
+        if !st.is_empty() { w.spawn_at_location(e, st.clone(), 0.0) }
+    }
+    s.inventory = [component.Stack.empty()]
+    set_allay_state(mut e, s)
+    let held = e.item_in_slot(SLOT_MAINHAND)
+    if !held.is_empty() {
+        w.spawn_at_location(e, held, 0.0)
+        e.set_item_slot(SLOT_MAINHAND, component.Stack.empty())
+    }
+}
+
+// ---- Interaction ----
+
+/// `mobInteract`: amethyst copies a dancing allay; an empty allay takes one item and likes the
+/// player; an empty hand takes the item back with the inventory thrown out.
+pub fn EntityWorld.allay_interact(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, p: PlayerInfo, held: u32, hand: i32) -> Option<Interaction> {
+    let in_hand = e.item_in_slot(SLOT_MAINHAND)
+    let use_one: i32 = if p.creative { 0 } else { 1 }
+    if allay_dancing(e) && w.item_matches(held, "#minecraft:duplicates_allays") && allay_can_duplicate(e) {
+        w.allay_duplicate(mut lvl, mut e)
+        w.entity_event(e, vanilla.entity_event.IN_LOVE_HEARTS)
+        w.out.push(.Near { x: e.pos.x, y: e.pos.y, z: e.pos.z, range: 32.0, except: p.id, event: .Sound { sound: sound_named("minecraft:block.amethyst_block.chime"), source: entity_sound_source(e), pos: e.pos, volume: 2.0, pitch: 1.0, seed: .None } })
+        return .Some(Interaction { result: .Success, consume: use_one })
+    }
+    if in_hand.is_empty() && held != 0 {
+        e.set_item_slot(SLOT_MAINHAND, component.Stack.of(held, 1))
+        w.out.push(.Near { x: e.pos.x, y: e.pos.y, z: e.pos.z, range: 32.0, except: p.id, event: .Sound { sound: sound_named("minecraft:entity.allay.item_given"), source: entity_sound_source(e), pos: e.pos, volume: 2.0, pitch: 1.0, seed: .None } })
+        if std.mem.take(mut e.brain) is .Some(br) {
+            let b = br
+            b.memories.set(mem("liked_player"), .Uuid(p.uuid))
+            e.brain = .Some(b)
+        }
+        return .Some(Interaction { result: .Success, consume: use_one })
+    }
+    if !in_hand.is_empty() && hand == 0 && held == 0 {
+        e.set_item_slot(SLOT_MAINHAND, component.Stack.empty())
+        w.out.push(.Near { x: e.pos.x, y: e.pos.y, z: e.pos.z, range: 32.0, except: p.id, event: .Sound { sound: sound_named("minecraft:entity.allay.item_taken"), source: entity_sound_source(e), pos: e.pos, volume: 2.0, pitch: 1.0, seed: .None } })
+        let _ = w.swing(mut e, false, SwingAnimation {}, false)
+        let s = allay_state(e)
+        for st in s.inventory {
+            if !st.is_empty() { w.throw_item(e, st.clone(), e.pos) }
+        }
+        s.inventory = [component.Stack.empty()]
+        set_allay_state(mut e, s)
+        if std.mem.take(mut e.brain) is .Some(br) {
+            let b = br
+            b.memories.erase(mem("liked_player"))
+            e.brain = .Some(b)
+        }
+        w.out.push(.PlayerGiveItem { player: p.id, stack: in_hand })
+        return .Some(Interaction { result: .Success })
+    }
+    .None
+}
+
+/// `duplicateAllay`: a persistent copy at the same place; both wait 6000 ticks to copy again.
+priv fn EntityWorld.allay_duplicate(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let copy = w.new_mob(vanilla.id.entity_type.ALLAY)
+    copy.set_pos_v(e.pos)
+    copy.set_old_pos_and_rot()
+    copy.mob.persistence_required = true
+    set_allay_duplication_cooldown(mut copy, 6000)
+    set_allay_duplication_cooldown(mut e, 6000)
+    w.add(copy)
+}
+
+/// `hurtServer`: the liked player cannot hurt it.
+pub fn allay_ignores_damage(e: Entity, src: DamageSource) -> bool {
+    let .Some(a) = src.attacker else { return false }
+    let .Some(b) = e.brain else { return false }
+    let .Some(.Uuid(u)) = b.memories.get(mem("liked_player")) else { return false }
+    a.uuid == u
+}
+
+// ---- Ticks ----
+
+/// `Allay.tick` on the server after `super.tick`: the vibration ticker, and a panicking allay
+/// stops dancing.
+pub fn EntityWorld.allay_post_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let s = allay_state(e)
+    let dest = v3(e.pos.x, e.eye_y(), e.pos.z)
+    let received = w.vibration_ticker(e, mut s.vibration, dest)
+    set_allay_state(mut e, s)
+    if received is .Some(v) {
+        if v.event == game_event("note_block_play") { w.allay_hear_noteblock(mut e, core.BlockPos { x: floor(v.pos.x), y: floor(v.pos.y), z: floor(v.pos.z) }) }
+    }
+    if allay_panicking(e) { set_allay_dancing(mut e, false) }
+}
+
+/// `Allay.aiStep` after `super.aiStep`: healing every 10 ticks, the end of a dance away from the
+/// jukebox, and the duplication cooldown.
+pub fn EntityWorld.allay_after_ai_step(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if e.is_alive() && e.tick_count % 10 == 0 { e.heal_naturally(1.0) }
+    if allay_dancing(e) && w.allay_should_stop_dancing(mut lvl, e) && e.tick_count % 20 == 0 {
+        set_allay_dancing(mut e, false)
+        let s = allay_state(e)
+        s.jukebox = .None
+        set_allay_state(mut e, s)
+    }
+    let c = allay_state(e).duplication_cooldown
+    if c > 0 { set_allay_duplication_cooldown(mut e, c - 1) }
+}
+
+priv fn EntityWorld.allay_should_stop_dancing(mut w: EntityWorld, mut lvl: world.Level, e: Entity) -> bool {
+    let .Some(j) = allay_state(e).jukebox else { return true }
+    !closer_to_center((j.x, j.y, j.z), e.pos, 10.0) || !block_is(block(mut lvl, j.x, j.y, j.z), vanilla.id.block.JUKEBOX)
+}
+
+/// `AllayAi.hearNoteblock`.
+priv fn EntityWorld.allay_hear_noteblock(mut w: EntityWorld, mut e: Entity, pos: core.BlockPos) {
+    let .Some(br) = std.mem.take(mut e.brain) else { return }
+    let b = br
+    let g = GlobalPos { dimension: w.env.dimension.clone(), pos }
+    match global_pos_memory(b, mem("liked_noteblock")) {
+        .None => {
+            b.memories.set(mem("liked_noteblock"), .Global(g))
+            b.memories.set(mem("liked_noteblock_cooldown_ticks"), .Int(600))
+        },
+        .Some(old) => {
+            if old == g { b.memories.set(mem("liked_noteblock_cooldown_ticks"), .Int(600)) }
+        },
+    }
+    e.brain = .Some(b)
+}
+
+// ---- Game event listeners ----
+
+/// The two listeners of an allay at its eyes: the vibration listener (16 blocks) and the jukebox
+/// listener (10 blocks), in this order.
+pub fn allay_game_event_listeners(e: Entity, post: GameEventPost, mut out: Vec<GameEventListener>) {
+    let p = v3(e.pos.x, e.eye_y(), e.pos.z)
+    let dx = floor(p.x) - floor(post.pos.x)
+    let dy = floor(p.y) - floor(post.pos.y)
+    let dz = floor(p.z) - floor(post.pos.z)
+    let d = (dx * dx + dy * dy + dz * dz).to_f64()
+    if d <= 256.0 { out.push(GameEventListener { entity: e.id, pos: p }) }
+    if d <= 100.0 { out.push(GameEventListener { entity: e.id, pos: p, jukebox: true }) }
+}
+
+/// `handleGameEvent` of the allay listeners.
+pub fn EntityWorld.allay_handle_game_event(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, post: GameEventPost, jukebox: bool) -> bool {
+    if jukebox {
+        let at = core.BlockPos { x: floor(post.pos.x), y: floor(post.pos.y), z: floor(post.pos.z) }
+        if post.event == game_event("jukebox_play") {
+            if !allay_dancing(e) {
+                let s = allay_state(e)
+                s.jukebox = .Some(at)
+                set_allay_state(mut e, s)
+                set_allay_dancing(mut e, true)
+            }
+            return true
+        }
+        if post.event == game_event("jukebox_stop_play") {
+            let s = allay_state(e)
+            if s.jukebox.is_none() || s.jukebox == .Some(at) {
+                s.jukebox = .None
+                set_allay_state(mut e, s)
+                set_allay_dancing(mut e, false)
+            }
+            return true
+        }
+        return false
+    }
+    let s = allay_state(e)
+    if s.vibration.current.is_some() || !w.valid_vibration(post, "allay_can_listen") { return false }
+    let dest = v3(e.pos.x, e.eye_y(), e.pos.z)
+    if !w.allay_can_receive(e, post) || w.vibration_occluded(mut lvl, post.pos, dest) { return false }
+    let info = w.vibration_info(post, post.pos.distance_to(dest).to_f32())
+    s.vibration.selector.add_candidate(info, w.game_time)
+    set_allay_state(mut e, s)
+    true
+}
+
+/// `VibrationUser.canReceiveVibration`: any position, or only the liked note block.
+priv fn EntityWorld.allay_can_receive(mut w: EntityWorld, e: Entity, post: GameEventPost) -> bool {
+    if e.is_no_ai() { return false }
+    let .Some(b) = e.brain else { return true }
+    let .Some(g) = global_pos_memory(b, mem("liked_noteblock")) else { return true }
+    let at = core.BlockPos { x: floor(post.pos.x), y: floor(post.pos.y), z: floor(post.pos.z) }
+    let here = core.BlockPos { x: e.block_x(), y: e.block_y(), z: e.block_z() }
+    g.dimension == w.env.dimension && chessboard(g.pos, here) <= 1024 && g.pos == at
+}
+
+// ---- NBT ----
+
+/// `addAdditionalSaveData`: `CanPickUpLoot` is the allay's `canPickUpLoot()`, then the inventory,
+/// the vibration listener and the duplication cooldown.
+pub fn save_allay(e: Entity, mut c: nbt.Compound) {
+    c.put_bool("CanPickUpLoot", allay_can_pick_up_loot(e))
+    let s = allay_state(e)
+    c.put("Inventory", inventory_tag(s.inventory))
+    c.put("listener", nbt.Tag.compound(vibration_data_tag(s.vibration)))
+    c.put_long("DuplicationCooldown", s.duplication_cooldown)
+}
+
+/// `readAdditionalSaveData`: the brain again from the saved memories, then the allay fields.
+pub fn EntityWorld.load_allay(mut w: EntityWorld, mut e: Entity, c: nbt.Compound) {
+    let packed = match c.get_compound("Brain") {
+        .Some(p) => p.to_owned(),
+        .None => nbt.Compound.new(),
+    }
+    e.brain = .Some(w.allay_brain(mut e, packed))
+    let s = allay_state(e)
+    s.inventory = match c.get("Inventory") {
+        .Some(t) => {
+            let inv = inventory_of(t.to_owned())
+            let one = [component.Stack.empty()]
+            if !inv.is_empty() { one[0] = inv[0].clone() }
+            one
+        },
+        .None => [component.Stack.empty()],
+    }
+    s.vibration = match c.get_compound("listener") {
+        .Some(l) => vibration_data_of(l.to_owned()) ?? VibrationData {},
+        .None => VibrationData {},
+    }
+    set_allay_state(mut e, s)
+    set_allay_duplication_cooldown(mut e, input_int(c, "DuplicationCooldown", 0).to_i64())
+}

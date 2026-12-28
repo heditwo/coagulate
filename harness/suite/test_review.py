@@ -8,7 +8,7 @@ from harness.diff.test_rules import number, sound
 from harness.diff.plan import BARRIER_PING
 from harness.suite.results import EVIDENCE_VERSION, verify
 from harness.suite.scenario import CONTROL_REPLIES, authored, compile_case
-from harness.suite.sound import pitches
+from harness.suite.sound import command_pitch, pitches
 from harness.suite.trace import barrier_failure, client_barrier_failure
 
 
@@ -241,6 +241,19 @@ class ReviewCases(unittest.TestCase):
         index = self.starts[2, "action"]
         self.assertEqual(result["sound_pitches"]["java-ref"][index], [0.5])
         self.assertNotEqual(result["sound_pitches"]["coagulate"][index], [0.5])
+
+    def test_matching_wrong_command_pitch_fails(self):
+        for lane in ("java-ref", "coagulate"):
+            self.lane(lane, [1.0, 1.0])
+        result = self.compare()
+        self.assertEqual((result["status"], result["tick"]), ("fail", 2))
+        self.assertTrue(result["field"].endswith(".sound.pitch"))
+        prefix = "execute at Probe run playsound example master Probe"
+        self.assertEqual(command_pitch(prefix), 1.0)
+        self.assertEqual(command_pitch(prefix + " ~ ~ ~ 2 0.8 0.1"), 0.800000011920929)
+        for bad in ("2.1", "-1", "nan"):
+            with self.assertRaises(ValueError):
+                command_pitch(prefix + " ~ ~ ~ 1 " + bad)
 
     def test_missing_sound_in_both_lanes(self):
         self.lane("java-ref", [1.0])

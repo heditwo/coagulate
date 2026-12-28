@@ -75,9 +75,9 @@ class EvidenceControls(unittest.TestCase):
         change(data)
         path.write_text(json.dumps(data))
 
-    def run_case(self, *, empty=False, extra=()):
+    def run_case(self, *, empty=False, extra=(), self_test=True):
         args = Namespace(coverage=self.coverage, image=None, real_client=False, verify_agent=False)
-        args.self = True
+        args.self = self_test
         selected = [] if empty else [("review", "evidence", self.spec), *extra]
         with patch.object(suite, "lab", self.lab), patch("harness.suite.lab.subprocess.run", self.driver), \
                 redirect_stdout(io.StringIO()):
@@ -117,11 +117,50 @@ class EvidenceControls(unittest.TestCase):
         self.assertEqual(lab.lane_seconds(scenario), 319)
         self.assertEqual(lab.lane_seconds(scenario | {"client": "vanilla"}), 619)
 
+    def test_candidate_replay_requires_image_seed_and_distinct_servers(self):
+        image = "sha256:" + "1" * 64
+
+        def candidate():
+            (self.evidence / "sites-coagulate.txt").unlink()
+            self.change_lane("coagulate", lambda data: data.update(server="coagulate"))
+
+        self.corrupt = candidate
+        self.assertEqual(self.run_case(self_test=False), 0)
+        (self.out / "candidate.txt").write_text(image + "\n")
+        service = {"image": f"{lab.PROJECT}/coagulate:local", "environment": {"COAGULATE_TEST_SEED": "1"}}
+        config = self.out / "lab.json"
+        config.write_text(json.dumps({"services": {"coagulate": service}}))
+        result = proof.check_run(self.out, candidate_image=image)
+        self.assertEqual(result["candidate_image"], image)
+        self.assertEqual(result["areas"]["review"]["observations"], 2)
+        for wrong in (None, "sha256:1", "sha256:" + "2" * 64):
+            with self.assertRaises(ValueError):
+                proof.check_run(self.out, candidate_image=wrong)
+        for change in ({"environment": {}}, {"image": "other"}):
+            config.write_text(json.dumps({"services": {"coagulate": service | change}}))
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                proof.check_run(self.out, candidate_image=image)
+        config.write_text(json.dumps({"services": {"coagulate": service}}))
+        self.change_lane("coagulate", lambda data: data.update(server="java-ref"))
+        with self.assertRaisesRegex(ValueError, "wrong_result"):
+            proof.check_run(self.out, candidate_image=image)
+
     def test_complete(self):
         self.assertEqual(self.run_case(), 0)
         self.assertEqual([t["observations"] for t in proof.check(self.folder)["ticks"]], [1, 1])
         counts = json.loads((self.out / "observations.json").read_text())
         self.assertEqual(counts, {"review": {"pass": {"planned": 2, "compared": 2, "equal": 2}}})
+
+    def test_duplicate_evidence_fields_cannot_hide_a_failure(self):
+        self.assertEqual(self.run_case(), 0)
+        for path, key, value in ((self.out / "results.jsonl", "status", '"fail"'),
+                                 (self.folder / "report.json", "ok", "false"),
+                                 (self.folder / "driver.json", "exit_code", "1")):
+            original = path.read_text()
+            path.write_text(original.replace("{", '{"' + key + '":' + value + ',', 1))
+            with self.assertRaisesRegex(ValueError, "Duplicate field"):
+                proof.check_run(self.out)
+            path.write_text(original)
 
     def test_whole_run_checks_each_case(self):
         extra = [("review", "second", self.spec), ("blocks", "third", self.spec | {"ticks": 2})]

@@ -1,0 +1,351 @@
+namespace entity
+
+// Armor stands, display entities, interactions and decoration entities against vanilla
+// (tools/oracles/entity/display_dumps.py): saved NBT after /summon, armor stand damage rules,
+// and armor stand physics tick by tick.
+
+/// The NBT that /summon loads; None when pkg/nbt cannot read the text (heterogeneous lists).
+priv fn summon_compound(kind: str, nbt_text: str, pos: core.Vec3) -> Option<nbt.Compound> {
+    let c = nbt.Compound.new()
+    c.put_string("id", "minecraft:$kind")
+    c.put("Pos", nbt.Tag.list([nbt.Tag.Double { value: pos.x }, nbt.Tag.Double { value: pos.y }, nbt.Tag.Double { value: pos.z }]))
+    let text = if nbt_text.ends_with(",") { nbt_text[0..nbt_text.len() - 1].clone() } else { nbt_text.clone() }
+    let .Some(given) = (try nbt.parse_snbt_compound("{$text}")).ok() else { return .None }
+    for en in given.entries() {
+        c.put(en.key, en.value.clone())
+    }
+    .Some(c)
+}
+
+/// The types whose /summon input the test loads. The block-attached types take their position
+/// from the attachment, so the test loads vanilla's output for them instead. That is not done for
+/// the other types: vanilla itself does not save the same NBT again for every one of them (the
+/// quaternion codec normalizes once more).
+priv fn summon_input_modelled(kind: str) -> bool {
+    kind == "armor_stand" || kind.ends_with("_display") || kind == "interaction" || kind == "end_crystal"
+}
+
+test "armor stand, display, interaction and decoration nbt equals what vanilla saves" {
+    provide { std.sys.Host } {
+        let .Some(path) = vector_path("display_dumps.jsonl")? else { return }
+        let text = std.sys.Fs.read_text(path)?
+        let failed: Vec<str> = []
+        let cases: u64 = 0
+        let w = EntityWorld.new(-64, 384, 3)
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            let v = std.json.Value.parse(line)?
+            cases += 1
+            let kind = field(v, "entity").as_str() ?? ""
+            let given = field(v, "nbt").as_str() ?? ""
+            let want = without_uuid((try nbt.parse_snbt_compound(field(v, "snbt").as_str() ?? "")).ok() ?? nbt.Compound.new())
+            if !summon_input_modelled(kind) {
+                let again = nbt.Compound.new()
+                again.put_string("id", "minecraft:$kind")
+                for en in want.entries() {
+                    again.put(en.key, en.value.clone())
+                }
+                match w.load_from_nbt(again) {
+                    .Some(e) => {
+                        let got = without_uuid(save_without_id(e))
+                        if !got.equivalent(want) { failed.push("reload $kind {$given}: ${nbt.compound_to_snbt(got)} want ${nbt.compound_to_snbt(want)}") }
+                    },
+                    .None => failed.push("reload $kind: not loaded"),
+                }
+                continue
+            }
+            let .Some(input) = summon_compound(kind, given, v3(780.5, -58.0, 0.5)) else {
+                // TODO(nbt): heterogeneous SNBT lists; vanilla wraps the elements as {"": value}.
+                dbg("skipped $kind {$given}: pkg/nbt does not read it")
+                continue
+            }
+            input.put("Tags", nbt.Tag.list([nbt.Tag.string("dprobe")]))
+            match w.load_from_nbt(input) {
+                .Some(e) => {
+                    let got = without_uuid(save_without_id(e))
+                    if !got.equivalent(want) { failed.push("summon $kind {$given}: ${nbt.compound_to_snbt(got)} want ${nbt.compound_to_snbt(want)}") }
+                },
+                .None => failed.push("summon $kind: not loaded"),
+            }
+        }
+        if !failed.is_empty() { dbg(failed.clone()) }
+        assert failed.is_empty()
+        assert cases >= 34
+    }
+}
+
+priv fn display_level() -> world.Level {
+    let lvl = flat_level()
+    let first: i32 = 47
+    for cx in first..50 {
+        let lo: i32 = -2
+        for cz in lo..2 {
+            let _ = lvl.ensure(cx, cz)
+        }
+    }
+    lvl
+}
+
+/// The items that are new since the last call (vanilla kills them after it reads them), as
+/// sorted "id count" lines.
+priv fn take_new_items(mut w: EntityWorld) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in w.tick_order.clone() {
+        let .Some(e) = w.take(id) else { continue }
+        let it = e
+        if it.kind is .Item(_) && !it.is_removed() {
+            let st = item_stack(it)
+            out.push("${vanilla.Registry.ITEM.entry_name(st.item) ?? ""} ${st.count}")
+            it.discard()
+        }
+        w.put(it)
+    }
+    out.sort()
+    out
+}
+
+priv fn json_items(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let x = item(v, i)
+        out.push("${item(x, 0).as_str() ?? ""} ${item(x, 1).as_i64() ?? 0}")
+    }
+    out.sort()
+    out
+}
+
+/// Runs one damage case; answers a description of the first step that differs.
+priv fn run_damage_case(v: std.json.Value) -> Option<str> {
+    let bcx = test_blocks()
+    let name = field(v, "name").as_str() ?? ""
+    let steps = field(v, "steps")
+    for i in 0..steps.len() {
+        let st = item(steps, i)
+        if item(st, 0).as_str() == .Some("damage") && damage_kind_of(item(st, 2).as_str() ?? "").is_none() { return .None }
+    }
+    let lvl = display_level()
+    let w = EntityWorld.new(-64, 384, 1)
+    w.game_time = 1000
+    let .Some(input) = summon_compound("armor_stand", field(v, "nbt").as_str() ?? "", v3(780.5, -60.0, 0.5)) else { return .Some("$name: nbt") }
+    input.put_bool("NoGravity", true)
+    let .Some(e) = w.load_from_nbt(input) else { return .Some("$name: not loaded") }
+    let id = e.id
+    w.add(e)
+    for _ in 0..10 {
+        tick_quiet(mut w, mut lvl, mut bcx)
+        w.game_time += 1
+    }
+    let results = field(v, "results")
+    for i in 0..steps.len() {
+        let st = item(steps, i)
+        if item(st, 0).as_str() == .Some("damage") {
+            let kind = damage_kind_of(item(st, 2).as_str() ?? "") ?? .Generic
+            if w.take(id) is .Some(taken) {
+                let t = taken
+                let _ = w.hurt(mut t, kind, (item(st, 1).as_f64() ?? 0.0).to_f32())
+                w.put(t)
+            }
+        } else {
+            for _ in 0..(item(st, 1).as_i64() ?? 0) {
+                tick_quiet(mut w, mut lvl, mut bcx)
+                w.game_time += 1
+            }
+        }
+        let want = item(results, i)
+        let present = match w.get(id) {
+            .Some(o) => !o.is_removed(),
+            .None => false,
+        }
+        let items = take_new_items(mut w)
+        let want_items = json_items(field(want, "items"))
+        if present != (field(want, "present").as_bool() ?? false) || items != want_items { return .Some("$name step $i: present $present items $items want $want_items") }
+        if !present { continue }
+        let .Some(o) = w.get(id) else { continue }
+        let got = o.to_owned()
+        let hp = (field(want, "health").as_f64() ?? 0.0).to_f32()
+        let fire = (field(want, "fire").as_f64() ?? 0.0).to_i32()
+        if got.health() != hp || got.remaining_fire_ticks != fire { return .Some("$name step $i: health ${got.health()} fire ${got.remaining_fire_ticks} want $hp $fire") }
+    }
+    .None
+}
+
+test "armor stand damage rules equal vanilla" {
+    provide { std.sys.Host } {
+        let .Some(path) = vector_path("armor_stand_damage.jsonl")? else { return }
+        let text = std.sys.Fs.read_text(path)?
+        let failed: Vec<str> = []
+        let cases: u64 = 0
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            cases += 1
+            let v = std.json.Value.parse(line)?
+            if run_damage_case(v) is .Some(f) { failed.push(f) }
+        }
+        assert cases >= 14
+        if !failed.is_empty() { dbg(failed.clone()) }
+        assert failed.is_empty()
+    }
+}
+
+/// Runs one armor stand trace; answers the first tick that differs, or the trace length.
+priv fn run_stand_trace(v: std.json.Value) -> u64 {
+    let bcx = test_blocks()
+    let lvl = display_level()
+    let base = field(v, "base")
+    let bx = (item(base, 0).as_i64() ?? 0).to_i32()
+    let by = (item(base, 1).as_i64() ?? 0).to_i32()
+    let bz = (item(base, 2).as_i64() ?? 0).to_i32()
+    let blocks = field(v, "blocks")
+    for i in 0..blocks.len() {
+        let b = item(blocks, i)
+        let state = vanilla.block.parse_state(item(b, 3).as_str() ?? "") ?? 0
+        let _ = lvl.set_block(bx + (item(b, 0).as_i64() ?? 0).to_i32(), by + (item(b, 1).as_i64() ?? 0).to_i32(), bz + (item(b, 2).as_i64() ?? 0).to_i32(), state, 0)
+    }
+    let w = EntityWorld.new(-64, 384, 1)
+    let start = field(v, "start")
+    let .Some(input) = summon_compound("armor_stand", field(v, "nbt").as_str() ?? "", vec_of(field(start, "pos"))) else { return 0 }
+    let m = vec_of(field(start, "motion"))
+    input.put("Motion", nbt.Tag.list([nbt.Tag.Double { value: m.x }, nbt.Tag.Double { value: m.y }, nbt.Tag.Double { value: m.z }]))
+    let .Some(e) = w.load_from_nbt(input) else { return 0 }
+    let id = e.id
+    w.add(e)
+    let trace = field(v, "trace")
+    for t in 0..trace.len() {
+        tick_quiet(mut w, mut lvl, mut bcx)
+        w.game_time += 1
+        let want = item(trace, t)
+        let .Some(ev) = w.get(id) else { return t }
+        let got = ev.to_owned()
+        let wp = vec_of(field(want, "pos"))
+        let wm = vec_of(field(want, "motion"))
+        if got.pos != wp || got.delta != wm || got.on_ground != (field(want, "on_ground").as_bool() ?? false) {
+            dbg("${field(v, "name").as_str() ?? ""} t=$t got ${got.pos.x} ${got.pos.y} ${got.pos.z} | ${got.delta.x} ${got.delta.y} ${got.delta.z} ${got.on_ground} want ${wp.x} ${wp.y} ${wp.z} | ${wm.x} ${wm.y} ${wm.z}")
+            return t
+        }
+    }
+    trace.len()
+}
+
+test "armor stand physics traces equal vanilla tick by tick" {
+    provide { std.sys.Host } {
+        let .Some(path) = vector_path("armor_stand_traces.jsonl")? else { return }
+        let text = std.sys.Fs.read_text(path)?
+        let failed: Vec<str> = []
+        let cases: u64 = 0
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            cases += 1
+            let v = std.json.Value.parse(line)?
+            let n = field(v, "trace").len()
+            if n == 0 { failed.push("${field(v, "name").as_str() ?? ""}: empty trace") }
+            let got = run_stand_trace(v)
+            if got < n { failed.push("${field(v, "name").as_str() ?? ""} differs at tick $got of $n") }
+        }
+        assert cases >= 7
+        if !failed.is_empty() { dbg(failed.clone()) }
+        assert failed.is_empty()
+    }
+}
+
+test "armor stand interaction swaps items by the clicked part" {
+    let w = EntityWorld.new(-64, 384, 1)
+    let e = w.new_armor_stand()
+    e.set_item_slot(SLOT_HEAD, component.Stack.of(vanilla.id.item.IRON_HELMET, 1))
+    let id = e.id
+    w.add(e)
+    let p = PlayerInfo { id: 1000, uuid: core.Uuid { hi: 1, lo: 2 }, pos: v3(0.0, 0.0, 0.0), bb: aabb(0.0, 0.0, 0.0, 0.6, 1.8, 0.6) }
+    let r = w.armor_stand_interact(id, p, component.Stack.empty(), v3(0.0, 1.7, 0.0))
+    assert r.result == .SuccessServer
+    assert r.hand == .Some(component.Stack.of(vanilla.id.item.IRON_HELMET, 1))
+    let stick = w.armor_stand_interact(id, p, component.Stack.of(vanilla.id.item.STICK, 4), v3(0.0, 1.0, 0.0))
+    assert stick.result == .Fail
+    let .Some(stand) = w.take(id) else { return }
+    let s = stand
+    set_armor_stand_flag(mut s, ARMOR_STAND_SHOW_ARMS, true)
+    w.put(s)
+    let held = w.armor_stand_interact(id, p, component.Stack.of(vanilla.id.item.STICK, 4), v3(0.0, 1.0, 0.0))
+    assert held.result == .SuccessServer
+    assert held.hand == .Some(component.Stack.of(vanilla.id.item.STICK, 3))
+}
+
+test "matrix transformations decompose as vanilla" {
+    let t = transformation_of_matrix([2.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+    assert t.translation == Vec3f { x: 0.0, y: 1.0, z: 0.0 }
+    assert t.left_rotation == Quatf { x: 0.7071068, y: 0.0, z: 0.0, w: 0.7071068 }
+    assert t.scale == Vec3f { x: 2.0, y: 3.0000005, z: 1.0000001 }
+}
+
+test "interaction entities record attacks and uses" {
+    let w = EntityWorld.new(-64, 384, 1)
+    w.game_time = 77
+    let made = w.new_simple_entity(vanilla.id.entity_type.INTERACTION)
+    assert made.is_some()
+    let e = made ?? w.new_entity(vanilla.id.entity_type.INTERACTION)
+    let id = e.id
+    w.add(e)
+    let u = core.Uuid { hi: 5, lo: 6 }
+    assert w.interaction_attacked(id, u)
+    assert w.interaction_used(id, u) == .Consume
+    let got = w.take(id) ?? w.new_entity(vanilla.id.entity_type.MARKER)
+    let saved = save_without_id(got)
+    assert saved.get_compound("attack").is_some()
+    assert (saved.get_compound("interaction") ?? nbt.Compound.new()).get_i64("timestamp") == .Some(77)
+}
+
+priv fn stone_wall(mut lvl: world.Level, x0: i32, y0: i32, z: i32, w: i32, h: i32) {
+    let stone = vanilla.block.default_state(vanilla.id.block.STONE) ?? 0
+    for x in x0..x0 + w {
+        for y in y0..y0 + h {
+            let _ = lvl.set_block(x, y, z, stone, 0)
+        }
+    }
+}
+
+test "a placed painting takes one of the largest variants that fit" {
+    let lvl = display_level()
+    stone_wall(mut lvl, 780, -59, 0, 4, 4)
+    let w = EntityWorld.new(-64, 384, 1)
+    let .Some(p) = w.create_painting(mut lvl, core.BlockPos { x: 781, y: -58, z: 1 }, .South) else {
+        assert false
+        return
+    }
+    let size = painting_size(p)
+    assert size.0 * size.1 == 16
+    assert w.block_attached_survives(mut lvl, p)
+    let small = display_level()
+    stone_wall(mut small, 780, -59, 0, 1, 1)
+    let .Some(q) = w.create_painting(mut small, core.BlockPos { x: 780, y: -59, z: 1 }, .South) else {
+        assert false
+        return
+    }
+    assert painting_size(q) == (1, 1)
+    assert w.create_painting(mut display_level(), core.BlockPos { x: 780, y: -58, z: 1 }, .South).is_none()
+}
+
+test "item frames give comparator signals by rotation" {
+    let lvl = display_level()
+    stone_wall(mut lvl, 780, -59, 0, 1, 1)
+    let w = EntityWorld.new(-64, 384, 1)
+    let made = w.new_hanging(vanilla.id.entity_type.ITEM_FRAME)
+    assert made.is_some()
+    let f = made ?? w.new_entity(vanilla.id.entity_type.ITEM_FRAME)
+    f.set_pos(780.5, -58.5, 1.5)
+    set_hanging_direction(mut f, .South)
+    let id = f.id
+    w.add(f)
+    assert w.comparator_item_frame_signal(780, -59, 1, .South) == .Some(0)
+    assert w.comparator_item_frame_signal(780, -59, 1, .North).is_none()
+    let p = PlayerInfo { id: 1000, uuid: core.Uuid { hi: 1, lo: 2 }, pos: v3(0.0, 0.0, 0.0), bb: aabb(0.0, 0.0, 0.0, 0.6, 1.8, 0.6) }
+    let put = w.item_frame_interact(id, p, component.Stack.of(vanilla.id.item.STONE, 5))
+    assert put.hand == .Some(component.Stack.of(vanilla.id.item.STONE, 4))
+    assert w.comparator_item_frame_signal(780, -59, 1, .South) == .Some(1)
+    let _ = w.item_frame_interact(id, p, component.Stack.empty())
+    assert w.comparator_item_frame_signal(780, -59, 1, .South) == .Some(2)
+    let signals: u64 = 0
+    for o in w.out {
+        if o is .OutputSignalChanged { .. } { signals += 1 }
+    }
+    assert signals == 2
+    assert w.hurt_entity(id, DamageSource { kind: .PlayerAttack, entity: .Some(1000) }, 1.0)
+    assert w.comparator_item_frame_signal(780, -59, 1, .South) == .Some(0)
+}

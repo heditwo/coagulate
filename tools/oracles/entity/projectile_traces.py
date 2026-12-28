@@ -7,10 +7,12 @@ tag their entities "plab". Run it with the lab lock:
     flock ~/.cache/coagulate/entity-lab/lab.lock python3 projectile_traces.py
 The output is vanilla behaviour: keep it in ~/.cache/coagulate/entity/vectors/.
 """
-import argparse, json, os, sys, time
+import argparse, json, os, time
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from traces import Rcon, vec  # noqa: E402
+if __package__:
+    from .traces import Rcon, vec
+else:
+    from traces import Rcon, vec
 
 X = 300
 

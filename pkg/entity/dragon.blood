@@ -1,0 +1,832 @@
+// The ender dragon (vanilla EnderDragon, EnderDragonPart, DragonFlightHistory and
+// EnderDragonPhaseManager). The phases are in dragon_phases.blood, the node graph in
+// dragon_path.blood and the fight in dragon_fight.blood.
+namespace entity
+
+/// `EnderDragonPhase` ids.
+pub const DRAGON_HOLDING_PATTERN: i32 = 0
+pub const DRAGON_STRAFE_PLAYER: i32 = 1
+pub const DRAGON_LANDING_APPROACH: i32 = 2
+pub const DRAGON_LANDING: i32 = 3
+pub const DRAGON_TAKEOFF: i32 = 4
+pub const DRAGON_SITTING_FLAMING: i32 = 5
+pub const DRAGON_SITTING_SCANNING: i32 = 6
+pub const DRAGON_SITTING_ATTACKING: i32 = 7
+pub const DRAGON_CHARGING_PLAYER: i32 = 8
+pub const DRAGON_DYING: i32 = 9
+pub const DRAGON_HOVERING: i32 = 10
+
+/// `(float) Math.PI`.
+pub fn pi_f32() -> f32 { std.f64.PI.to_f32() }
+
+/// `(float) (Math.PI / 180.0)`.
+pub fn deg_rad() -> f32 { (std.f64.PI / 180.0).to_f32() }
+
+/// The indices of `EnderDragon.subEntities`.
+pub const DRAGON_HEAD: u64 = 0
+pub const DRAGON_NECK: u64 = 1
+pub const DRAGON_BODY: u64 = 2
+pub const DRAGON_TAIL1: u64 = 3
+pub const DRAGON_TAIL2: u64 = 4
+pub const DRAGON_TAIL3: u64 = 5
+pub const DRAGON_WING1: u64 = 6
+pub const DRAGON_WING2: u64 = 7
+
+/// One `EnderDragonPart`: a hitbox entity that is not in the entity storage.
+@derive(Copy, Eq, Show)
+pub struct DragonPart {
+    pub id: i32
+    pub width: f32
+    pub height: f32
+    pub pos: core.Vec3 = ZERO
+}
+
+/// `EntityDimensions.makeBoundingBox` at the part position.
+pub fn DragonPart.bb(p: DragonPart) -> core.Aabb {
+    let w = (p.width / 2.0f32).to_f64()
+    aabb(p.pos.x - w, p.pos.y, p.pos.z - w, p.pos.x + w, p.pos.y + p.height.to_f64(), p.pos.z + w)
+}
+
+/// `DragonFlightHistory`: the last 64 (y, yRot) samples.
+pub struct FlightHistory {
+    pub ys: Vec<f64> = Vec.filled(64, 0.0)
+    pub rots: Vec<f32> = Vec.filled(64, 0.0f32)
+    pub head: i32 = -1
+}
+
+pub fn FlightHistory.record(mut h: FlightHistory, y: f64, y_rot: f32) {
+    if h.head < 0 {
+        h.ys = Vec.filled(64, y)
+        h.rots = Vec.filled(64, y_rot)
+    }
+    h.head += 1
+    if h.head == 64 { h.head = 0 }
+    h.ys[h.head.to_u64()] = y
+    h.rots[h.head.to_u64()] = y_rot
+}
+
+priv fn FlightHistory.index(h: FlightHistory, delay: i32) -> u64 { ((h.head - delay) & 63).to_u64() }
+
+pub fn FlightHistory.y(h: FlightHistory, delay: i32) -> f64 { h.ys[h.index(delay)] }
+
+pub fn FlightHistory.rot(h: FlightHistory, delay: i32) -> f32 { h.rots[h.index(delay)] }
+
+/// The fields of `EnderDragon` and of its cached phase instances.
+pub struct DragonState {
+    pub phase: i32 = DRAGON_HOVERING
+    pub parts: Vec<DragonPart> = []
+    pub history: FlightHistory = FlightHistory {}
+    pub o_flap_time: f32 = 0.0
+    pub flap_time: f32 = 0.0
+    pub in_wall: bool = false
+    pub death_time: i32 = 0
+    pub y_rot_a: f32 = 0.0
+    pub nearest_crystal: Option<i32> = .None
+    /// `dragonFight` is set: the level fight has this dragon's UUID.
+    pub fight_linked: bool = false
+    pub fight_origin: core.BlockPos = core.BlockPos { x: 0, y: 0, z: 0 }
+    pub growl_time: i32 = 100
+    pub sitting_damage_received: f32 = 0.0
+    pub graph: DragonGraph = DragonGraph {}
+    pub holding: HoldingPhase = HoldingPhase {}
+    pub strafe: StrafePhase = StrafePhase {}
+    pub approach: ApproachPhase = ApproachPhase {}
+    pub landing: Option<core.Vec3> = .None
+    pub takeoff: TakeoffPhase = TakeoffPhase {}
+    pub flaming: FlamingPhase = FlamingPhase {}
+    pub scanning_time: i32 = 0
+    pub attacking_ticks: i32 = 0
+    pub charge: ChargePhase = ChargePhase {}
+    pub dying: DyingPhase = DyingPhase {}
+    pub hover: Option<core.Vec3> = .None
+}
+
+/// Takes the dragon state out of the entity; `put_dragon` returns it.
+pub fn take_dragon(mut e: Entity) -> DragonState {
+    let b = std.mem.replace(mut e.boss, .None)
+    match b {
+        .Some(.Dragon(s)) => s,
+        _ => DragonState {},
+    }
+}
+
+pub fn put_dragon(mut e: Entity, move s: DragonState) { e.boss = .Some(.Dragon(s)) }
+
+pub fn dragon_phase(e: Entity) -> i32 {
+    match e.boss {
+        .Some(.Dragon(s)) => s.phase,
+        _ => DRAGON_HOVERING,
+    }
+}
+
+pub fn dragon_parts(e: Entity) -> Vec<DragonPart> {
+    match e.boss {
+        .Some(.Dragon(s)) => s.parts.clone(),
+        _ => [],
+    }
+}
+
+/// `DragonPhaseInstance.isSitting`.
+pub fn dragon_phase_sitting(phase: i32) -> bool {
+    phase == DRAGON_SITTING_FLAMING || phase == DRAGON_SITTING_SCANNING || phase == DRAGON_SITTING_ATTACKING || phase == DRAGON_HOVERING
+}
+
+/// The `EnderDragon` constructor after `Mob`: eight parts that take the next entity ids, full
+/// health, no physics and the phase manager in the hover phase.
+pub fn EntityWorld.init_dragon(mut w: EntityWorld, mut e: Entity) {
+    let sizes: [(f32, f32); 8] = [(1.0f32, 1.0f32), (3.0f32, 3.0f32), (5.0f32, 3.0f32), (2.0f32, 2.0f32), (2.0f32, 2.0f32), (2.0f32, 2.0f32), (4.0f32, 2.0f32), (4.0f32, 2.0f32)]
+    let d = DragonState {}
+    for s in sizes {
+        d.parts.push(DragonPart { id: w.next_id(), width: s.0, height: s.1 })
+    }
+    let max = e.max_health()
+    e.set_health(max)
+    e.no_physics = true
+    e.mob.xp_reward = 0
+    e.data.set(data_of(e, "DATA_PHASE"), DataValue.Int(DRAGON_HOVERING))
+    put_dragon(mut e, d)
+}
+
+/// `EnderDragonPhaseManager.setPhase`: `end` of the old phase, `DATA_PHASE`, `begin` of the new
+/// phase.
+pub fn EntityWorld.dragon_set_phase(mut w: EntityWorld, mut e: Entity, mut d: DragonState, phase: i32) {
+    if phase == d.phase { return }
+    w.dragon_phase_end(mut d)
+    d.phase = phase
+    e.data.set(data_of(e, "DATA_PHASE"), DataValue.Int(phase))
+    dragon_phase_begin(mut d)
+}
+
+/// `EnderDragonPhase.getById`.
+pub fn dragon_phase_by_id(id: i64) -> i32 { if id >= 0 && id <= 10 { id.to_i32() } else { DRAGON_HOLDING_PATTERN } }
+
+/// The fight of the level when this dragon belongs to it.
+pub fn EntityWorld.dragon_fight_of(w: EntityWorld, d: DragonState) -> Option<DragonFight> {
+    if !d.fight_linked { return .None }
+    match w.dragon_fight {
+        .Some(f) => .Some(f.clone()),
+        .None => .None,
+    }
+}
+
+/// `dragonFight.aliveCrystals()`, or none without a fight.
+pub fn EntityWorld.dragon_alive_crystals(w: EntityWorld, d: DragonState) -> Option<i32> {
+    if !d.fight_linked { return .None }
+    match w.dragon_fight {
+        .Some(f) => .Some(f.alive_crystals),
+        .None => .None,
+    }
+}
+
+// ---- aiStep ----
+
+/// `EnderDragon.aiStep`: it replaces `LivingEntity.aiStep`.
+pub fn EntityWorld.dragon_ai_step(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity) needs { blocks.Host } {
+    let d = take_dragon(mut e)
+    w.dragon_step(mut lvl, mut bcx, mut e, mut d)
+    put_dragon(mut e, d)
+}
+
+priv fn EntityWorld.dragon_step(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity, mut d: DragonState) needs { blocks.Host } {
+    // `processFlappingMovement` only sends the FLAP game event, and vibrations do not exist yet.
+    if !d.fight_linked {
+        if w.dragon_fight is .Some(f) {
+            if f.dragon_uuid == .Some(e.uuid) { d.fight_linked = true }
+        }
+    }
+    d.o_flap_time = d.flap_time
+    if e.is_dead_or_dying() {
+        // The explosion particle offsets: the server draws them but does not send them.
+        let _ = e.random.next_float()
+        let _ = e.random.next_float()
+        let _ = e.random.next_float()
+        return
+    }
+    w.dragon_check_crystals(mut e, mut d)
+    let m = e.delta
+    let flap_speed = 0.2f32 / (m.horizontal_distance().to_f32() * 10.0f32 + 1.0f32)
+    flap_speed *= std.f64.pow(2.0, m.y).to_f32()
+    if dragon_phase_sitting(d.phase) {
+        d.flap_time += 0.1f32
+    } else if d.in_wall {
+        d.flap_time += flap_speed * 0.5f32
+    } else {
+        d.flap_time += flap_speed
+    }
+    e.y_rot = wrap_degrees(e.y_rot)
+    if e.is_no_ai() {
+        d.flap_time = 0.5
+        return
+    }
+    d.history.record(e.pos.y, e.y_rot)
+    let before = d.phase
+    w.dragon_phase_tick(mut lvl, mut e, mut d)
+    if d.phase != before { w.dragon_phase_tick(mut lvl, mut e, mut d) }
+    if dragon_fly_target(d) is .Some(target) { w.dragon_fly_towards(mut lvl, mut e, mut d, target) }
+    w.apply_effects_from_blocks(mut lvl, mut bcx, mut e)
+    e.living.y_body_rot = e.y_rot
+    let tilt = (d.history.y(5) - d.history.y(10)).to_f32() * 10.0f32 * deg_rad()
+    let cc_tilt = mth_cos(tilt.to_f64())
+    let ss_tilt = mth_sin(tilt.to_f64())
+    let rot1 = e.y_rot * deg_rad()
+    let ss1 = mth_sin(rot1.to_f64())
+    let cc1 = mth_cos(rot1.to_f64())
+    dragon_tick_part(e, mut d, DRAGON_BODY, (ss1 * 0.5f32).to_f64(), 0.0, (-cc1 * 0.5f32).to_f64())
+    dragon_tick_part(e, mut d, DRAGON_WING1, (cc1 * 4.5f32).to_f64(), 2.0, (ss1 * 4.5f32).to_f64())
+    dragon_tick_part(e, mut d, DRAGON_WING2, (cc1 * -4.5f32).to_f64(), 2.0, (ss1 * -4.5f32).to_f64())
+    if e.living.hurt_time <= 0 {
+        let wing1 = d.parts[DRAGON_WING1].bb().inflate(4.0, 2.0, 4.0).offset(0.0, -2.0, 0.0)
+        let wing2 = d.parts[DRAGON_WING2].bb().inflate(4.0, 2.0, 4.0).offset(0.0, -2.0, 0.0)
+        w.dragon_wing_knockback(mut e, d, wing1)
+        w.dragon_wing_knockback(mut e, d, wing2)
+        w.dragon_bite(mut e, d.parts[DRAGON_HEAD].bb().inflate_all(1.0))
+        w.dragon_bite(mut e, d.parts[DRAGON_NECK].bb().inflate_all(1.0))
+    }
+    let ss2 = mth_sin((e.y_rot * deg_rad() - d.y_rot_a * 0.01f32).to_f64())
+    let cc2 = mth_cos((e.y_rot * deg_rad() - d.y_rot_a * 0.01f32).to_f64())
+    let y_offset = dragon_head_y_offset(d)
+    dragon_tick_part(e, mut d, DRAGON_HEAD, (ss2 * 6.5f32 * cc_tilt).to_f64(), (y_offset + ss_tilt * 6.5f32).to_f64(), (-cc2 * 6.5f32 * cc_tilt).to_f64())
+    dragon_tick_part(e, mut d, DRAGON_NECK, (ss2 * 5.5f32 * cc_tilt).to_f64(), (y_offset + ss_tilt * 5.5f32).to_f64(), (-cc2 * 5.5f32 * cc_tilt).to_f64())
+    let p1_y = d.history.y(5)
+    let p1_rot = d.history.rot(5)
+    for i in 0..3 {
+        let delay = 12 + i.to_i32() * 2
+        let p0_y = d.history.y(delay)
+        let p0_rot = d.history.rot(delay)
+        let rot = e.y_rot * deg_rad() + wrap_degrees_f64((p0_rot - p1_rot).to_f64()).to_f32() * deg_rad()
+        let ss = mth_sin(rot.to_f64())
+        let cc = mth_cos(rot.to_f64())
+        let dd = (i.to_i32() + 1).to_f32() * 2.0f32
+        let x = (-(ss1 * 1.5f32 + ss * dd) * cc_tilt).to_f64()
+        let y = p0_y - p1_y - ((dd + 1.5f32) * ss_tilt).to_f64() + 1.5
+        let z = ((cc1 * 1.5f32 + cc * dd) * cc_tilt).to_f64()
+        dragon_tick_part(e, mut d, DRAGON_TAIL1 + i, x, y, z)
+    }
+    let head_wall = w.dragon_check_walls(mut lvl, mut e, d.parts[DRAGON_HEAD].bb())
+    let neck_wall = w.dragon_check_walls(mut lvl, mut e, d.parts[DRAGON_NECK].bb())
+    let body_wall = w.dragon_check_walls(mut lvl, mut e, d.parts[DRAGON_BODY].bb())
+    d.in_wall = head_wall || neck_wall || body_wall
+    if d.fight_linked { w.fight_update_dragon(e) }
+}
+
+/// The steering of `aiStep` towards the fly target of the phase.
+priv fn EntityWorld.dragon_fly_towards(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut d: DragonState, target: core.Vec3) {
+    let xdd = target.x - e.pos.x
+    let ydd = target.y - e.pos.y
+    let zdd = target.z - e.pos.z
+    let dist_to_target = xdd * xdd + ydd * ydd + zdd * zdd
+    let max = dragon_fly_speed(d)
+    let horizontal = std.f64.sqrt(xdd * xdd + zdd * zdd)
+    if horizontal > 0.0 { ydd = jclamp(ydd / horizontal, (-max).to_f64(), max.to_f64()) }
+    add_delta(mut e, v3(0.0, ydd * 0.1, 0.0))
+    e.y_rot = wrap_degrees(e.y_rot)
+    let aim = target.subtract(e.pos).normalize()
+    let dir = v3(mth_sin((e.y_rot * deg_rad()).to_f64()).to_f64(), e.delta.y, (-mth_cos((e.y_rot * deg_rad()).to_f64())).to_f64()).normalize()
+    let dot = std.f32.max((dir.dot(aim).to_f32() + 0.5f32) / 1.5f32, 0.0f32)
+    if jabs(xdd) > 0.00001f32.to_f64() || jabs(zdd) > 0.00001f32.to_f64() {
+        let raw = wrap_degrees(180.0f32 - mth_atan2(xdd, zdd).to_f32() * (180.0f32 / pi_f32()) - e.y_rot)
+        let y_rot_d = if raw < -50.0f32 { -50.0f32 } else if raw > 50.0f32 { 50.0f32 } else { raw }
+        d.y_rot_a *= 0.8f32
+        d.y_rot_a = d.y_rot_a + y_rot_d * dragon_turn_speed(e, d)
+        e.y_rot = e.y_rot + d.y_rot_a * 0.1f32
+    }
+    let span = (2.0 / (dist_to_target + 1.0)).to_f32()
+    e.move_relative(0.06f32 * (dot * span + (1.0f32 - span)), v3(0.0, 0.0, -1.0))
+    if d.in_wall {
+        let step = e.delta.scale(0.8f32.to_f64())
+        w.move_entity(mut lvl, mut e, .SelfMove, step)
+    } else {
+        let step = e.delta
+        w.move_entity(mut lvl, mut e, .SelfMove, step)
+    }
+    let actual = e.delta.normalize()
+    let slide = 0.8 + 0.15 * (actual.dot(dir) + 1.0) / 2.0
+    e.delta = e.delta.multiply3(slide, 0.91f32.to_f64(), slide)
+}
+
+priv fn dragon_tick_part(e: Entity, mut d: DragonState, part: u64, x: f64, y: f64, z: f64) {
+    d.parts[part].pos = v3(e.pos.x + x, e.pos.y + y, e.pos.z + z)
+}
+
+/// `getHeadYOffset`.
+priv fn dragon_head_y_offset(d: DragonState) -> f32 {
+    if dragon_phase_sitting(d.phase) { return -1.0 }
+    (d.history.y(5) - d.history.y(0)).to_f32()
+}
+
+/// `checkCrystals`: one health per 10 ticks from the nearest crystal; a new search 1 time in 10.
+priv fn EntityWorld.dragon_check_crystals(mut w: EntityWorld, mut e: Entity, mut d: DragonState) {
+    if d.nearest_crystal is .Some(id) {
+        let alive = match w.get(id) {
+            .Some(c) => !c.is_removed(),
+            .None => false,
+        }
+        if !alive {
+            d.nearest_crystal = .None
+        } else if e.tick_count % 10 == 0 && e.health() < e.max_health() {
+            let h = e.health()
+            e.set_health(h + 1.0f32)
+        }
+    }
+    if e.random.next_int_bound(10) == 0 {
+        let nearest: Option<i32> = .None
+        let distance = std.f64.MAX
+        for id in w.entities_in(e.bb.inflate_all(32.0), e.id) {
+            let .Some(c) = w.get(id) else { continue }
+            if !(c.kind is .EndCrystal(_)) { continue }
+            let dist = c.pos.distance_to_sqr(e.pos)
+            if dist < distance {
+                distance = dist
+                nearest = .Some(id)
+            }
+        }
+        d.nearest_crystal = nearest
+    }
+}
+
+/// `EntitySelector.NO_CREATIVE_OR_SPECTATOR` over the players.
+priv fn EntityWorld.dragon_players_in(w: EntityWorld, bb: core.Aabb) -> Vec<PlayerInfo> {
+    let out: Vec<PlayerInfo> = []
+    for p in w.players {
+        if !p.spectator && !p.creative && p.bb.intersects(bb) { out.push(p) }
+    }
+    out
+}
+
+/// `knockBack`: the wings push living entities away from the body, and hurt them when the dragon
+/// does not sit.
+priv fn EntityWorld.dragon_wing_knockback(mut w: EntityWorld, mut e: Entity, d: DragonState, area: core.Aabb) {
+    let body = d.parts[DRAGON_BODY].bb()
+    let xm = (body.min_x + body.max_x) / 2.0
+    let zm = (body.min_z + body.max_z) / 2.0
+    let sitting = dragon_phase_sitting(d.phase)
+    let src = DamageSource { kind: .MobAttack, entity: .Some(e.id), direct: .Some(e.id) }
+    for id in w.entities_in(area, e.id) {
+        let .Some(t) = w.take(id) else { continue }
+        let target = t
+        if target.is_living() {
+            let xd = target.pos.x - xm
+            let zd = target.pos.z - zm
+            let dd = jmax(xd * xd + zd * zd, 0.1)
+            push_velocity(mut target, xd / dd * 4.0, 0.2f32.to_f64(), zd / dd * 4.0)
+            if !sitting && target.living.last_hurt_by_mob_timestamp < target.tick_count - 2 {
+                let _ = w.hurt_living(mut target, src, 5.0)
+            }
+        }
+        w.put(target)
+    }
+    for p in w.dragon_players_in(area) {
+        let xd = p.pos.x - xm
+        let zd = p.pos.z - zm
+        let dd = jmax(xd * xd + zd * zd, 0.1)
+        w.out.push(.PlayerPushed { player: p.id, delta: v3(xd / dd * 4.0, 0.2f32.to_f64(), zd / dd * 4.0) })
+        if !sitting { w.out.push(.PlayerHurtUnlessRecentlyHurt { player: p.id, source: src, amount: 5.0, ticks: 2 }) }
+    }
+}
+
+/// `hurt(level, entities)`: the head and the neck hurt living entities.
+priv fn EntityWorld.dragon_bite(mut w: EntityWorld, mut e: Entity, area: core.Aabb) {
+    let src = DamageSource { kind: .MobAttack, entity: .Some(e.id), direct: .Some(e.id) }
+    for id in w.entities_in(area, e.id) {
+        let .Some(t) = w.take(id) else { continue }
+        let target = t
+        if target.is_living() { let _ = w.hurt_living(mut target, src, 10.0) }
+        w.put(target)
+    }
+    for p in w.dragon_players_in(area) {
+        w.out.push(.PlayerHurt { player: p.id, source: src, amount: 10.0, push: ZERO, resisted: false })
+    }
+}
+
+/// `checkWalls`: with mob griefing the dragon removes the blocks in the box that are not
+/// dragon-immune; true when a block stops it.
+priv fn EntityWorld.dragon_check_walls(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, bb: core.Aabb) -> bool {
+    let x0 = floor(bb.min_x)
+    let y0 = floor(bb.min_y)
+    let z0 = floor(bb.min_z)
+    let x1 = floor(bb.max_x)
+    let y1 = floor(bb.max_y)
+    let z1 = floor(bb.max_z)
+    let hit_wall = false
+    let destroyed = false
+    for x in x0..x1 + 1 {
+        for y in y0..y1 + 1 {
+            for z in z0..z1 + 1 {
+                let state = block(mut lvl, x, y, z)
+                if is_air(state) || w.tags.has(vanilla.Registry.BLOCK, "dragon_transparent", block_of(state)) { continue }
+                if w.env.mob_griefing && !w.tags.has(vanilla.Registry.BLOCK, "dragon_immune", block_of(state)) {
+                    let removed = lvl.set_block(x, y, z, fluid_legacy_block(state), world.UPDATE_ALL)
+                    destroyed = removed || destroyed
+                } else {
+                    hit_wall = true
+                }
+            }
+        }
+    }
+    if destroyed {
+        let rx = x0 + e.random.next_int_bound(x1 - x0 + 1)
+        let ry = y0 + e.random.next_int_bound(y1 - y0 + 1)
+        let rz = z0 + e.random.next_int_bound(z1 - z0 + 1)
+        w.level_event(vanilla.level_event.PARTICLES_DRAGON_BLOCK_BREAK, rx, ry, rz, 0)
+    }
+    hit_wall
+}
+
+// ---- Damage ----
+
+/// `EnderDragon.hurtServer`: damage to the body part.
+pub fn EntityWorld.dragon_hurt(mut w: EntityWorld, mut e: Entity, src: DamageSource, amount: f32) -> bool { w.dragon_hurt_part(mut e, DRAGON_BODY, src, amount) }
+
+/// `EnderDragon.hurt(level, part, source, damage)`.
+pub fn EntityWorld.dragon_hurt_part(mut w: EntityWorld, mut e: Entity, part: u64, src: DamageSource, amount: f32) -> bool {
+    let d = take_dragon(mut e)
+    let phase = d.phase
+    put_dragon(mut e, d)
+    if phase == DRAGON_DYING { return false }
+    let damage = w.dragon_phase_on_hurt(phase, src, amount)
+    if part != DRAGON_HEAD && part != DRAGON_NECK { damage = damage / 4.0f32 + std.f32.min(damage, 1.0f32) }
+    if damage < 0.01f32 { return false }
+    let by_player = match src.entity {
+        .Some(id) => w.player_by_id(id).is_some(),
+        .None => false,
+    }
+    if by_player || w.damage_is(src.kind, "always_hurts_ender_dragons") {
+        let before = e.health()
+        let _ = w.hurt_living_base(mut e, src, damage)
+        let s = take_dragon(mut e)
+        if dragon_phase_sitting(s.phase) {
+            s.sitting_damage_received = s.sitting_damage_received + before - e.health()
+            if s.sitting_damage_received > 0.25f32 * e.max_health() {
+                s.sitting_damage_received = 0.0
+                w.dragon_set_phase(mut e, mut s, DRAGON_TAKEOFF)
+            }
+        }
+        put_dragon(mut e, s)
+    }
+    true
+}
+
+/// `AbstractDragonSittingPhase.onHurt`: arrows, thrown items, tridents and wind charges do not
+/// hurt a perching dragon and set the projectile on fire for one second.
+priv fn EntityWorld.dragon_phase_on_hurt(mut w: EntityWorld, phase: i32, src: DamageSource, amount: f32) -> f32 {
+    let perching = phase == DRAGON_SITTING_FLAMING || phase == DRAGON_SITTING_SCANNING || phase == DRAGON_SITTING_ATTACKING
+    if perching && w.damage_is(src.kind, "cannot_hurt_perching_ender_dragon") {
+        // The projectile is out of the world while it runs its hit, so callers that hold it set
+        // its fire (`dragon_ignites_projectile`).
+        if src.direct is .Some(id) {
+            if w.take(id) is .Some(p) {
+                let pe = p
+                ignite_for_ticks(mut pe, 20)
+                w.put(pe)
+            }
+        }
+        return 0.0
+    }
+    amount
+}
+
+/// True when a projectile hit on this dragon sets the projectile on fire (`igniteForSeconds(1)`
+/// of `AbstractDragonSittingPhase.onHurt`).
+pub fn EntityWorld.dragon_ignites_projectile(mut w: EntityWorld, phase: i32, kind: DamageKind) -> bool {
+    let perching = phase == DRAGON_SITTING_FLAMING || phase == DRAGON_SITTING_SCANNING || phase == DRAGON_SITTING_ATTACKING
+    perching && w.damage_is(kind, "cannot_hurt_perching_ender_dragon")
+}
+
+/// `handleKillingBlow`: a dragon that does not sit starts to die with one health; a sitting dragon
+/// dies at once.
+pub fn EntityWorld.dragon_handle_killing_blow(mut w: EntityWorld, mut e: Entity) {
+    let d = take_dragon(mut e)
+    if !dragon_phase_sitting(d.phase) {
+        e.set_health(1.0)
+        w.dragon_set_phase(mut e, mut d, DRAGON_DYING)
+    }
+    put_dragon(mut e, d)
+}
+
+/// `knockback` does nothing while the dragon sits.
+pub fn dragon_takes_knockback(e: Entity) -> bool { !dragon_phase_sitting(dragon_phase(e)) }
+
+/// `EnderDragon.canAttack`: `canBeSeenAsEnemy` of the target.
+pub fn dragon_can_attack(t: TargetInfo) -> bool { t.alive && !t.spectator && !t.creative }
+
+/// `EnderDragon.kill`: removed at once. The fight part runs at the next fight tick, because
+/// `kill` has no level here.
+pub fn EntityWorld.dragon_kill(mut w: EntityWorld, mut e: Entity) {
+    e.set_removed(.Killed)
+    w.entity_game_event(e, vanilla.id.game_event.ENTITY_DIE)
+    let d = take_dragon(mut e)
+    let linked = d.fight_linked
+    put_dragon(mut e, d)
+    if linked {
+        w.fight_update_dragon(e)
+        if w.dragon_fight is .Some(f) {
+            let nf = f.clone()
+            nf.pending_kills.push(e.uuid)
+            w.dragon_fight = .Some(nf)
+        }
+    }
+}
+
+/// `EnderDragon.tickDeath`.
+pub fn EntityWorld.dragon_tick_death(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let d = take_dragon(mut e)
+    if d.fight_linked { w.fight_update_dragon(e) }
+    d.death_time = d.death_time.wrapping_add(1)
+    if d.death_time >= 180 && d.death_time <= 200 {
+        let _ = e.random.next_float()
+        let _ = e.random.next_float()
+        let _ = e.random.next_float()
+    }
+    let xp_count: i32 = 500
+    if w.dragon_fight_of(d) is .Some(f) {
+        if !f.previously_killed { xp_count = 12000 }
+    }
+    if d.death_time > 150 && d.death_time % 5 == 0 && w.env.mob_drops {
+        w.award_xp(mut lvl, e.pos, floor_f32(xp_count.to_f32() * 0.08f32))
+    }
+    if d.death_time == 1 && !e.is_silent() {
+        w.global_level_event(vanilla.level_event.SOUND_DRAGON_DEATH, e.block_x(), e.block_y(), e.block_z(), 0)
+    }
+    let death_move = v3(0.0, 0.1f32.to_f64(), 0.0)
+    w.move_entity(mut lvl, mut e, .SelfMove, death_move)
+    for i in 0..d.parts.len() {
+        d.parts[i].pos = d.parts[i].pos.add(death_move)
+    }
+    if d.death_time >= 200 {
+        if w.env.mob_drops { w.award_xp(mut lvl, e.pos, floor_f32(xp_count.to_f32() * 0.2f32)) }
+        if d.fight_linked { w.fight_set_dragon_killed(mut lvl, e.uuid) }
+        e.set_removed(.Killed)
+        w.entity_game_event(e, vanilla.id.game_event.ENTITY_DIE)
+    }
+    put_dragon(mut e, d)
+}
+
+/// `onCrystalDestroyed`: the player is the source or the nearest player that can be an enemy; the
+/// nearest crystal hurts the head by 10.
+pub fn EntityWorld.dragon_on_crystal_destroyed(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, crystal: i32, pos: core.BlockPos, src: DamageSource) {
+    let player: Option<TargetInfo> = .None
+    if src.entity is .Some(id) {
+        if w.player_by_id(id).is_some() { player = w.target_info(id) }
+    }
+    if player.is_none() { player = w.nearest_enemy_player(v3(pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64())) }
+    let d = take_dragon(mut e)
+    let nearest = d.nearest_crystal == .Some(crystal)
+    put_dragon(mut e, d)
+    if nearest {
+        let by: Option<i32> = match player {
+            .Some(p) => .Some(p.id),
+            .None => .None,
+        }
+        let _ = w.dragon_hurt_part(mut e, DRAGON_HEAD, DamageSource { kind: .Explosion, entity: by, direct: .Some(crystal) }, 10.0)
+    }
+    let s = take_dragon(mut e)
+    if s.phase == DRAGON_HOLDING_PATTERN {
+        if player is .Some(p) {
+            if dragon_can_attack(p) { w.dragon_strafe_player(mut lvl, mut e, mut s, p) }
+        }
+    }
+    put_dragon(mut e, s)
+}
+
+/// `getNearestPlayer(conditions, x, y, z)` with `forCombat` conditions and no targeter: only
+/// players that can be an enemy, in any distance, not in peaceful.
+pub fn EntityWorld.nearest_enemy_player(w: EntityWorld, at: core.Vec3) -> Option<TargetInfo> {
+    if w.env.difficulty == DIFFICULTY_PEACEFUL { return .None }
+    let best: f64 = -1.0
+    let out: Option<TargetInfo> = .None
+    for p in w.players {
+        if p.dead || p.spectator || p.creative { continue }
+        let .Some(t) = w.target_info(p.id) else { continue }
+        let dd = p.distance_to_sqr(at)
+        if best == -1.0 || dd < best {
+            best = dd
+            out = .Some(t)
+        }
+    }
+    out
+}
+
+/// `ServerLevel.globalLevelEvent`.
+pub fn EntityWorld.global_level_event(mut w: EntityWorld, event: i32, x: i32, y: i32, z: i32, data: i32) {
+    w.out.push(.World(.Level { event, x, y, z, data, global: true, except: 0 }))
+}
+
+// ---- NBT ----
+
+pub fn save_dragon(e: Entity, mut c: nbt.Compound) {
+    let .Some(.Dragon(d)) = e.boss else { return }
+    c.put_int("DragonPhase", d.phase)
+    c.put_int("DragonDeathTime", d.death_time)
+    c.put_float("sitting_damage_received", d.sitting_damage_received)
+}
+
+pub fn EntityWorld.load_dragon(mut w: EntityWorld, mut e: Entity, c: nbt.Compound) {
+    let d = take_dragon(mut e)
+    if c.get_i64("DragonPhase") is .Some(id) { w.dragon_set_phase(mut e, mut d, dragon_phase_by_id(id)) }
+    d.death_time = (c.get_i64("DragonDeathTime") ?? 0).to_i32()
+    d.sitting_damage_received = match c.get("sitting_damage_received") {
+        .Some(t) => (t.as_f64() ?? 0.0).to_f32(),
+        .None => 0.0,
+    }
+    put_dragon(mut e, d)
+}
+
+// ---- Parts in queries ----
+
+/// The part ids in the iteration order of `ServerLevel.dragonParts`, a fastutil
+/// `Int2ObjectOpenHashMap`. The map gets the parts of each dragon when the dragon joins the
+/// level; this rebuilds it from the dragons in tick order (exact while it holds 24 parts or
+/// fewer, that is up to three dragons).
+pub fn EntityWorld.dragon_part_order(w: EntityWorld) -> Vec<(i32, i32, u64)> {
+    let keys: Vec<(i32, i32, u64)> = []
+    for id in w.tick_order {
+        let .Some(e) = w.get(id) else { continue }
+        if !is_dragon(e) || !e.mob.active { continue }
+        let .Some(.Dragon(d)) = e.boss else { continue }
+        for i in 0..d.parts.len() { keys.push((d.parts[i].id, id, i)) }
+    }
+    let n: u64 = 32
+    while (keys.len() * 4) > n * 3 { n = n * 2 }
+    let mask = (n - 1).to_i32()
+    let table: Vec<Option<u64>> = Vec.filled(n, .None)
+    for k in 0..keys.len() {
+        let pos = fastutil_mix_int(keys[k].0) & mask
+        while table[pos.to_u64()].is_some() { pos = (pos + 1) & mask }
+        table[pos.to_u64()] = .Some(k)
+    }
+    let out: Vec<(i32, i32, u64)> = []
+    let i = n
+    while i > 0 {
+        i -= 1
+        if table[i] is .Some(k) { out.push(keys[k]) }
+    }
+    out
+}
+
+/// The dragon parts whose box intersects `bb`, without the parts of `except`, in the order that
+/// `Level.getEntities` adds them after the stored entities: (part id, box).
+pub fn EntityWorld.dragon_parts_in(w: EntityWorld, bb: core.Aabb, except: i32) -> Vec<(i32, core.Aabb)> {
+    let out: Vec<(i32, core.Aabb)> = []
+    for k in w.dragon_part_order() {
+        if k.1 == except || k.0 == except { continue }
+        let .Some(e) = w.get(k.1) else { continue }
+        let .Some(.Dragon(d)) = e.boss else { continue }
+        let b = d.parts[k.2].bb()
+        if b.intersects(bb) { out.push((k.0, b)) }
+    }
+    out
+}
+
+/// The dragon and the part index of a part id.
+pub fn EntityWorld.dragon_part_owner(w: EntityWorld, id: i32) -> Option<(i32, u64)> {
+    for k in 1..9 {
+        let parent = id - k.to_i32()
+        let .Some(e) = w.get(parent) else { continue }
+        let .Some(.Dragon(d)) = e.boss else { continue }
+        let i = k - 1
+        if i < d.parts.len() && d.parts[i].id == id { return .Some((parent, i)) }
+    }
+    .None
+}
+
+pub fn EntityWorld.is_dragon_part(w: EntityWorld, id: i32) -> bool { w.dragon_part_owner(id).is_some() }
+
+/// The box of a dragon part.
+pub fn EntityWorld.dragon_part_box(w: EntityWorld, id: i32) -> Option<core.Aabb> {
+    let .Some(o) = w.dragon_part_owner(id) else { return .None }
+    let .Some(e) = w.get(o.0) else { return .None }
+    let .Some(.Dragon(d)) = e.boss else { return .None }
+    .Some(d.parts[o.1].bb())
+}
+
+/// `EnderDragonPart.hurtServer`: `isInvulnerableToBase` of the part, then the parent's `hurt`.
+pub fn EntityWorld.hurt_dragon_part(mut w: EntityWorld, id: i32, src: DamageSource, amount: f32) -> bool {
+    let .Some(o) = w.dragon_part_owner(id) else { return false }
+    let dragon_type = vanilla.id.entity_type.ENDER_DRAGON
+    if w.damage_is(src.kind, "is_fire") && vanilla.entity.flag(dragon_type, .FireImmune) { return false }
+    if w.damage_is(src.kind, "is_fall") && w.tags.has(vanilla.Registry.ENTITY_TYPE, "fall_damage_immune", dragon_type) { return false }
+    let .Some(t) = w.take(o.0) else { return false }
+    let e = t
+    let r = w.dragon_hurt_part(mut e, o.1, src, amount)
+    w.put(e)
+    r
+}
+
+/// The parts of `ServerExplosion.hurtEntities`: `Level.getEntities` adds the dragon parts after
+/// the stored entities.
+pub fn EntityWorld.explosion_hurt_dragon_parts(mut w: EntityWorld, mut lvl: world.Level, x: Explosion, area: core.Aabb) {
+    if !x.damages_entities { return }
+    let drd = (x.radius * 2.0f32).to_f64()
+    let c = x.center
+    for p in w.dragon_parts_in(area, x.source) {
+        let b = p.1
+        let pos = v3((b.min_x + b.max_x) / 2.0, b.min_y, (b.min_z + b.max_z) / 2.0)
+        let dist = std.f64.sqrt(pos.distance_to_sqr(c)) / drd
+        if dist > 1.0 { continue }
+        let exposure = w.seen_percent(mut lvl, c, b)
+        let pow = (1.0 - dist) * exposure.to_f64()
+        let damage = ((pow * pow + pow) / 2.0 * 7.0 * drd + 1.0).to_f32()
+        let _ = w.hurt_dragon_part(p.0, DamageSource { kind: .Explosion }, damage)
+    }
+}
+
+/// `Projectile.canHitEntity` for a dragon part: the owner's own parts only after the projectile
+/// left its owner.
+pub fn EntityWorld.projectile_can_hit_part(w: EntityWorld, source: Entity, part: i32) -> bool {
+    if is_wind_charge(source) { return true }
+    let .Some(o) = w.dragon_part_owner(part) else { return false }
+    let .Some(b) = projectile_base(source) else { return true }
+    if b.owner.is_none() || b.left_owner { return true }
+    o.0 != b.owner_id
+}
+
+/// The nearest dragon part on the segment for `ProjectileUtil.getEntityHitResult`, when it is
+/// nearer than `nearest`.
+pub fn EntityWorld.dragon_part_hit(w: EntityWorld, source: Entity, from: core.Vec3, to: core.Vec3, area: core.Aabb, margin: f32, nearest: f64) -> Option<Hit> {
+    if !projectile_hits_parts(source) { return .None }
+    let best = nearest
+    let result: Option<Hit> = .None
+    for p in w.dragon_parts_in(area, source.id) {
+        if !w.projectile_can_hit_part(source, p.0) { continue }
+        if p.1.inflate_all(margin.to_f64()).clip(from, to) is .Some(loc) {
+            let dd = from.distance_to_sqr(loc)
+            if dd < best {
+                best = dd
+                result = .Some(.Entity { id: p.0, location: loc })
+            }
+        }
+    }
+    result
+}
+
+/// The projectiles whose hit code handles dragon parts (`take_or_part`, `hurt_by_projectile`).
+pub fn projectile_hits_parts(e: Entity) -> bool {
+    match e.kind {
+        .Arrow(_) => true,
+        .SpectralArrow(_) => true,
+        .Trident(_) => true,
+        .Snowball(_) => true,
+        .Egg(_) => true,
+        .EnderPearl(_) => true,
+        .XpBottle(_) => true,
+        .SplashPotion(_) => true,
+        _ => is_hurting(e),
+    }
+}
+
+/// The dragon parts that `ProjectileUtil.getManyEntityHitResult` tests after the entities.
+pub fn EntityWorld.dragon_part_candidates(w: EntityWorld, source: Entity, area: core.Aabb) -> Vec<(i32, core.Aabb)> {
+    let out: Vec<(i32, core.Aabb)> = []
+    if !projectile_hits_parts(source) { return out }
+    for p in w.dragon_parts_in(area, source.id) {
+        if w.projectile_can_hit_part(source, p.0) { out.push(p) }
+    }
+    out
+}
+
+/// The position of an entity, or of a dragon part.
+pub fn EntityWorld.entity_or_part_pos(w: EntityWorld, id: i32) -> Option<core.Vec3> {
+    if w.get(id) is .Some(o) { return .Some(o.pos) }
+    let .Some(b) = w.dragon_part_box(id) else { return .None }
+    .Some(v3((b.min_x + b.max_x) / 2.0, b.min_y, (b.min_z + b.max_z) / 2.0))
+}
+
+/// `take` for projectile hit code, with a stand-in for a dragon part: a part is not in the
+/// storage, `put` drops the stand-in and `hurt_by_projectile` sends its damage to the dragon.
+pub fn EntityWorld.take_or_part(mut w: EntityWorld, id: i32) -> Option<Entity> {
+    if w.slots.contains(id) { return w.take(id) }
+    let .Some(b) = w.dragon_part_box(id) else { return .None }
+    let pos = v3((b.min_x + b.max_x) / 2.0, b.min_y, (b.min_z + b.max_z) / 2.0)
+    .Some(Entity { id, uuid: core.Uuid { hi: 0, lo: 0 }, type_id: vanilla.id.entity_type.ENDER_DRAGON, random: core.LegacyRandom.new(0), pos, bb: b })
+}
+
+/// The damage source of a projectile hit: the owner (`getEntity`) and the projectile.
+pub fn EntityWorld.projectile_damage_source(w: EntityWorld, proj: Entity, kind: DamageKind) -> DamageSource {
+    let owner: Option<i32> = match projectile_base(proj) {
+        .Some(b) => match b.owner {
+            .Some(u) => match w.player_by_uuid(u) {
+                .Some(p) => .Some(p.id),
+                .None => if b.owner_id != 0 { .Some(b.owner_id) } else { w.find_uuid(u) },
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    DamageSource { kind, entity: owner, direct: .Some(proj.id) }
+}
+
+/// `hurtServer` of a projectile target; a dragon part stand-in hurts its dragon with the owner as
+/// the source, and a perching dragon sets the projectile on fire.
+pub fn EntityWorld.hurt_by_projectile(mut w: EntityWorld, mut target: Entity, mut proj: Entity, kind: DamageKind, amount: f32) -> bool {
+    if w.slots.contains(target.id) || !w.is_dragon_part(target.id) { return w.hurt(mut target, kind, amount) }
+    let phase = match w.dragon_part_owner(target.id) {
+        .Some(o) => match w.get(o.0) {
+            .Some(dragon) => dragon_phase(dragon),
+            .None => -1,
+        },
+        .None => -1,
+    }
+    if w.dragon_ignites_projectile(phase, kind) { ignite_for_ticks(mut proj, 20) }
+    let src = w.projectile_damage_source(proj, kind)
+    w.hurt_dragon_part(target.id, src, amount)
+}

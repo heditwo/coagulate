@@ -1,0 +1,284 @@
+// Copper golems (vanilla CopperGolem, CopperGolemAi): weathering and its states, waxing and axe
+// scraping, lightning, the antenna that shears take, the brain, and the saved fields.
+// TODO(blocks): `TransportItemsBetweenContainers` needs the chest block entities and their
+// containers, and `turnToStatue` needs the statue block; until pkg/blocks gives them, the golem
+// finds no chest and a fully oxidized golem stays a mob.
+namespace entity
+
+pub const COPPER_UNAFFECTED: i32 = 0
+pub const COPPER_EXPOSED: i32 = 1
+pub const COPPER_WEATHERED: i32 = 2
+pub const COPPER_OXIDIZED: i32 = 3
+
+/// `nextWeatheringTick` of a waxed golem, and of a golem whose next tick is not drawn yet.
+pub const WEATHERING_WAXED: i64 = -2
+pub const WEATHERING_UNSET: i64 = -1
+
+priv const WEATHER_NAMES: [str; 4] = ["unaffected", "exposed", "weathered", "oxidized"]
+
+/// The state of a copper golem that is not entity data.
+@derive(Copy, Eq, Show)
+pub struct CopperGolemState {
+    pub next_weathering_tick: i64 = WEATHERING_UNSET
+    pub last_lightning: Option<core.Uuid> = .None
+    pub opened_chest: Option<core.BlockPos> = .None
+}
+
+/// The behavior of the copper golem brain.
+@derive(Copy, Eq, Show)
+pub enum CopperGolemBehavior {
+    /// `TransportItemsBetweenContainers` (speed 1, 32 blocks across, 8 up and down).
+    TransportItems
+}
+
+pub fn is_copper_golem(e: Entity) -> bool { e.type_id == vanilla.id.entity_type.COPPER_GOLEM }
+
+pub fn copper_golem_state(e: Entity) -> CopperGolemState { e.copper_golem ?? CopperGolemState {} }
+
+pub fn set_copper_golem_state(mut e: Entity, s: CopperGolemState) { e.copper_golem = .Some(s) }
+
+priv fn enum_field(mut e: Entity, field: str, v: i32) {
+    let id = data_of(e, field)
+    let .Enum { serializer, value: _ } = e.data.get(id) else { return }
+    e.data.set(id, DataValue.Enum { serializer, value: v })
+}
+
+priv fn enum_value(e: Entity, field: str) -> i32 {
+    match e.data.get(data_of(e, field)) {
+        .Enum { value, .. } => value,
+        _ => 0,
+    }
+}
+
+pub fn copper_golem_weather(e: Entity) -> i32 { enum_value(e, "DATA_WEATHER_STATE") }
+
+pub fn set_copper_golem_weather(mut e: Entity, v: i32) { enum_field(mut e, "DATA_WEATHER_STATE", v) }
+
+/// `CopperGolemState`: 0 idle, 1 getting an item, 2 getting no item, 3 dropping an item, 4
+/// dropping no item.
+pub fn copper_golem_action(e: Entity) -> i32 { enum_value(e, "COPPER_GOLEM_STATE") }
+
+pub fn set_copper_golem_action(mut e: Entity, v: i32) { enum_field(mut e, "COPPER_GOLEM_STATE", v) }
+
+pub fn copper_golem_waxed(e: Entity) -> bool { copper_golem_state(e).next_weathering_tick == WEATHERING_WAXED }
+
+/// `setWaxed`.
+pub fn set_copper_golem_waxed(mut e: Entity, waxed: bool) {
+    if waxed == copper_golem_waxed(e) { return }
+    let s = copper_golem_state(e)
+    s.next_weathering_tick = if waxed { WEATHERING_WAXED } else { WEATHERING_UNSET }
+    set_copper_golem_state(mut e, s)
+}
+
+/// The constructor: doors, the path costs, persistence, the idle state and the first transport
+/// cooldown (60 to 99 ticks, the entity random).
+pub fn EntityWorld.init_copper_golem(mut w: EntityWorld, mut e: Entity) {
+    e.mob.nav.required_path_length = 48.0
+    e.mob.nav.can_open_doors = true
+    e.mob.persistence_required = true
+    set_copper_golem_state(mut e, CopperGolemState {})
+    e.set_malus(.FireInNeighbor, 16.0)
+    e.set_malus(.DamagingInNeighbor, 16.0)
+    e.set_malus(.Fire, -1.0)
+    let b = w.copper_golem_brain(mut e, nbt.Compound.new())
+    b.memories.set(mem("transport_items_cooldown_ticks"), .Int(60 + e.random.next_int_bound(40)))
+    e.brain = .Some(b)
+}
+
+/// `finalizeSpawn` before `Mob.finalizeSpawn`: the spawn sound.
+pub fn EntityWorld.copper_golem_finalize_spawn(mut w: EntityWorld, mut e: Entity) {
+    w.entity_sound_at(e, "minecraft:entity.copper_golem.spawn", 1.0, 1.0)
+}
+
+/// `CopperGolem.spawn`: the golem that a copper block pattern builds takes the weathering of the
+/// block. For pkg/blocks.
+pub fn EntityWorld.copper_golem_spawn(mut w: EntityWorld, mut e: Entity, weather: i32) {
+    set_copper_golem_weather(mut e, weather)
+    w.entity_sound_at(e, "minecraft:entity.copper_golem.spawn", 1.0, 1.0)
+}
+
+// ---- Brain ----
+
+/// `CopperGolemAi.getActivities` in a brain with the copper golem sensors.
+pub fn EntityWorld.copper_golem_brain(mut w: EntityWorld, mut e: Entity, packed: nbt.Compound) -> Brain {
+    let b = e.make_brain([.NearestLivingEntities, .HurtBy], [])
+    b.add_activity(activity("core"), priority_pairs(0, [
+        animal_panic(1.5, false),
+        look_at_target_sink(),
+        move_to_target_sink(),
+        interact_with_door(),
+        count_down_cooldown("gaze_cooldown_ticks"),
+        count_down_cooldown("transport_items_cooldown_ticks"),
+    ]), [], [])
+    let wander = run_one_if([(mem("walk_target"), .ValueAbsent), (mem("transport_items_cooldown_ticks"), .ValuePresent)], [(random_stroll(1.0, 2, 2), 1), (idle_for(30, 60), 1)], mut w.seed_source)
+    b.add_activity(activity("idle"), [
+        (0, behavior(.CopperGolem(.TransportItems), [(mem("visited_block_positions"), .Registered), (mem("unreachable_transport_block_positions"), .Registered), (mem("transport_items_cooldown_ticks"), .ValueAbsent), (mem("is_panicking"), .ValueAbsent)], 60, 60)),
+        (1, set_entity_look_target_sometimes_of(vanilla.id.entity_type.PLAYER, 6.0, 40, 80)),
+        (2, wander),
+    ], [], [])
+    b.memories.load(packed)
+    b.use_default_activity()
+    b
+}
+
+pub fn EntityWorld.copper_golem_custom_server_ai_step(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    w.brain_tick(mut lvl, mut e)
+    if std.mem.take(mut e.brain) is .Some(br) {
+        let b = br
+        b.set_first_valid([activity("idle")])
+        e.brain = .Some(b)
+    }
+}
+
+/// `onTravelling` of the copper golem: no chest is open and the golem is idle.
+priv fn copper_golem_on_travelling(mut e: Entity) {
+    let s = copper_golem_state(e)
+    s.opened_chest = .None
+    set_copper_golem_state(mut e, s)
+    set_copper_golem_action(mut e, 0)
+}
+
+pub fn EntityWorld.copper_golem_extra_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: CopperGolemBehavior, time: i64) -> bool { !is_leashed(e) }
+
+/// `TransportItemsBetweenContainers` never times out.
+pub fn EntityWorld.copper_golem_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: CopperGolemBehavior, time: i64) { n.end_timestamp = std.i64.MAX }
+
+pub fn EntityWorld.copper_golem_can_still_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: CopperGolemBehavior, time: i64) -> bool {
+    !b.memories.has(mem("transport_items_cooldown_ticks")) && !b.memories.has(mem("is_panicking")) && !is_leashed(e)
+}
+
+/// `TransportItemsBetweenContainers.tick` without a target: the golem finds no chest
+/// (`enterCooldownAfterNoMatchingTargetFound`: 140 ticks) and stops.
+pub fn EntityWorld.copper_golem_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: CopperGolemBehavior, time: i64) {
+    nav_stop(mut e)
+    b.memories.erase(mem("walk_target"))
+    b.memories.set(mem("transport_items_cooldown_ticks"), .Int(140))
+    b.memories.erase(mem("visited_block_positions"))
+    b.memories.erase(mem("unreachable_transport_block_positions"))
+    copper_golem_on_travelling(mut e)
+}
+
+pub fn EntityWorld.copper_golem_stop(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: CopperGolemBehavior, time: i64) { copper_golem_on_travelling(mut e) }
+
+// ---- Weathering ----
+
+/// `CopperGolem.tick` on the server: `updateWeathering` with the level random. An unwaxed golem
+/// draws its next weathering tick (504000 to 552000 ticks on), and goes one state further at that
+/// tick; a fully oxidized golem in air turns to a statue with a chance of 0.0058 a tick.
+pub fn EntityWorld.copper_golem_post_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if copper_golem_waxed(e) { return }
+    let s = copper_golem_state(e)
+    if s.next_weathering_tick == WEATHERING_UNSET {
+        s.next_weathering_tick = w.game_time.wrapping_add((w.random.next_int_bound(48001) + 504000).to_i64())
+        set_copper_golem_state(mut e, s)
+        return
+    }
+    let weather = copper_golem_weather(e)
+    let oxidized = weather == COPPER_OXIDIZED
+    if w.game_time >= s.next_weathering_tick && !oxidized {
+        let next = weather + 1
+        set_copper_golem_weather(mut e, next)
+        s.next_weathering_tick = if next == COPPER_OXIDIZED { 0 } else { s.next_weathering_tick.wrapping_add((w.random.next_int_bound(48001) + 504000).to_i64()) }
+        set_copper_golem_state(mut e, s)
+    }
+    if oxidized && is_air(block(mut lvl, e.block_x(), e.block_y(), e.block_z())) && w.random.next_float() <= 0.0058f32 {
+        // TODO(blocks): `turnToStatue` places an oxidized statue with a random pose (the entity
+        // random) and removes the golem.
+    }
+}
+
+/// `actuallyHurt` after `super`: the golem is idle again.
+pub fn copper_golem_after_actually_hurt(mut e: Entity) { set_copper_golem_action(mut e, 0) }
+
+/// `thunderHit` after `super`: a bolt that did not hit it before scrapes one state off an unwaxed
+/// golem.
+pub fn copper_golem_thunder_hit(mut e: Entity, bolt: core.Uuid) {
+    let s = copper_golem_state(e)
+    if s.last_lightning == .Some(bolt) { return }
+    s.last_lightning = .Some(bolt)
+    let weather = copper_golem_weather(e)
+    if weather != COPPER_UNAFFECTED && s.next_weathering_tick != WEATHERING_WAXED {
+        s.next_weathering_tick = WEATHERING_UNSET
+        set_copper_golem_weather(mut e, weather - 1)
+    }
+    set_copper_golem_state(mut e, s)
+}
+
+// ---- Interaction ----
+
+/// `mobInteract`: an empty hand takes the held item back (thrown toward the player), shears take
+/// the antenna, honeycomb waxes, an axe takes the wax or one weathering state off.
+pub fn EntityWorld.copper_golem_interact(mut w: EntityWorld, mut e: Entity, p: PlayerInfo, held: u32) -> Option<Interaction> {
+    if held == 0 {
+        let item = e.item_in_slot(SLOT_MAINHAND)
+        if !item.is_empty() {
+            w.throw_item(e, item, p.pos)
+            e.set_item_slot(SLOT_MAINHAND, component.Stack.empty())
+            return .Some(Interaction { result: .Success })
+        }
+    }
+    let at = core.BlockPos { x: e.block_x(), y: e.block_y(), z: e.block_z() }
+    if held == vanilla.id.item.SHEARS && w.copper_golem_ready_for_shearing(e) {
+        w.out.push(.Near { x: e.pos.x, y: e.pos.y, z: e.pos.z, range: 16.0, except: 0, event: .Sound { sound: sound_named("minecraft:entity.copper_golem.shear"), source: 7, pos: e.pos, volume: 1.0, pitch: 1.0, seed: .None } })
+        let antenna = e.item_in_slot(SLOT_SADDLE)
+        e.set_item_slot(SLOT_SADDLE, component.Stack.empty())
+        w.spawn_at_location(e, antenna, 1.5)
+        w.entity_game_event_by(e, vanilla.id.game_event.SHEAR, .Some(p.id))
+        return .Some(Interaction { result: .Success, damage_tool: 1 })
+    }
+    if held == vanilla.id.item.HONEYCOMB && !copper_golem_waxed(e) {
+        w.level_event(vanilla.level_event.PARTICLES_WAX_ON, at.x, at.y, at.z, 0)
+        let c = v3(at.x.to_f64() + 0.5, at.y.to_f64() + 0.5, at.z.to_f64() + 0.5)
+        w.out.push(.Near { x: c.x, y: c.y, z: c.z, range: 16.0, except: 0, event: .Sound { sound: sound_named("minecraft:item.honeycomb.wax_on"), source: 4, pos: c, volume: 1.0, pitch: 1.0, seed: .None } })
+        set_copper_golem_waxed(mut e, true)
+        return .Some(Interaction { result: .SuccessServer, consume: if p.creative { 0 } else { 1 } })
+    }
+    if w.item_matches(held, "#minecraft:axes") {
+        if copper_golem_waxed(e) {
+            w.entity_sound_at(e, "minecraft:item.axe.scrape", 1.0, 1.0)
+            w.level_event(vanilla.level_event.PARTICLES_WAX_OFF, at.x, at.y, at.z, 0)
+            set_copper_golem_waxed(mut e, false)
+            return .Some(Interaction { result: .SuccessServer, damage_tool: 1 })
+        }
+        let weather = copper_golem_weather(e)
+        if weather != COPPER_UNAFFECTED {
+            w.entity_sound_at(e, "minecraft:item.axe.scrape", 1.0, 1.0)
+            w.level_event(vanilla.level_event.PARTICLES_SCRAPE, at.x, at.y, at.z, 0)
+            let s = copper_golem_state(e)
+            s.next_weathering_tick = WEATHERING_UNSET
+            set_copper_golem_state(mut e, s)
+            set_copper_golem_weather(mut e, weather - 1)
+            return .Some(Interaction { result: .SuccessServer, damage_tool: 1 })
+        }
+    }
+    .None
+}
+
+/// `readyForShearing`: the antenna slot holds a `shearable_from_copper_golem` item.
+priv fn EntityWorld.copper_golem_ready_for_shearing(mut w: EntityWorld, e: Entity) -> bool { w.item_matches(e.item_in_slot(SLOT_SADDLE).item, "#minecraft:shearable_from_copper_golem") }
+
+// ---- NBT ----
+
+pub fn save_copper_golem(e: Entity, mut c: nbt.Compound) {
+    c.put_long("next_weather_age", copper_golem_state(e).next_weathering_tick)
+    let wv = copper_golem_weather(e)
+    c.put_string("weather_state", WEATHER_NAMES[std.num.clamp(wv, 0, 3).to_u64()].clone())
+}
+
+/// `readAdditionalSaveData`: the brain again from the saved memories, then the weathering.
+pub fn EntityWorld.load_copper_golem(mut w: EntityWorld, mut e: Entity, c: nbt.Compound) {
+    let packed = match c.get_compound("Brain") {
+        .Some(p) => p.to_owned(),
+        .None => nbt.Compound.new(),
+    }
+    e.brain = .Some(w.copper_golem_brain(mut e, packed))
+    let s = copper_golem_state(e)
+    s.next_weathering_tick = input_long(c, "next_weather_age", WEATHERING_UNSET)
+    set_copper_golem_state(mut e, s)
+    let name = c.get_str("weather_state") ?? "unaffected"
+    let v: i32 = 0
+    for i in 0..4 {
+        if WEATHER_NAMES[i] == name { v = i.to_i32() }
+    }
+    set_copper_golem_weather(mut e, v)
+}

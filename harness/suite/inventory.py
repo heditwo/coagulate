@@ -1,24 +1,34 @@
-"""Match inventory and block interactions to packets sent during their steps."""
+"""Match inventory, block and entity interactions to packets sent during their steps."""
 
 from functools import cache
-import json
 import math
 import struct
 
 from harness.joinkit import decoders
 from harness.joinkit.client import SB
 from harness.joinkit.wire import DecodeError, Reader
+from .records import read_json
 from .scenario import CACHE
 from .trace import step_frames
 
+ACTION_PACKETS = {"attack", "interact", "punch", "use_item", "use_item_on", "player_action",
+                  "set_creative_mode_slot", "set_carried_item", "container_click", "container_close"}
+
 
 @cache
-def items():
+def registry_entries(registry):
     path = CACHE / "datagen/26.4.1/generated/reports/registries.json"
-    return json.loads(path.read_text())["minecraft:item"]["entries"]
+    return read_json(path.read_text())[registry]["entries"]
+
+
+def items():
+    return registry_entries("minecraft:item")
 
 
 def expected_actions(kind, args, sequence):
+    if kind in ("interact", "attack"):
+        target = registry_entries("minecraft:entity_type")[args[0]]["protocol_id"]
+        return [(kind, target)] + ([("punch", None)] if kind == "attack" else [])
     if kind == "punch":
         return [("punch", None)]
     if kind == "use_item":
@@ -58,7 +68,7 @@ def click_windows(path):
         "container_close": decoders.container_close,
     }
     with path.open() as stream:
-        for frame in map(json.loads, stream):
+        for frame in map(read_json, stream):
             if frame.get("state") != "play":
                 continue
             name = frame["name"]
@@ -78,6 +88,56 @@ def click_windows(path):
                 if menu and menu["slots"]:
                     windows[frame["seq"]] = window, menu["state"]
     return windows
+
+
+def interaction_targets(path):
+    world = decoders.World()
+    targets = {}
+    updates = {"add_entity": decoders.add_entity, "remove_entities": decoders.remove_entities}
+    with path.open() as stream:
+        for frame in map(read_json, stream):
+            if frame.get("state") != "play":
+                continue
+            name = frame["name"]
+            if frame["dir"] == "s2c" and name == "respawn":
+                world.entities.clear()
+                world.position = None
+            elif frame["dir"] == "s2c" and name in updates:
+                reader = Reader(bytes.fromhex(frame["hex"]))
+                if reader.varint() != decoders.CLIENTBOUND["play"].index(name):
+                    raise DecodeError("Wrong entity packet ID")
+                entity = updates[name](reader, world)
+                reader.end(name)
+                if name == "add_entity" and not all(map(math.isfinite, world.entities[entity][1])):
+                    raise DecodeError("Invalid entity position")
+            elif frame["dir"] == "c2s" and name in ("accept_teleportation", "move_player_pos_rot"):
+                reader = Reader(bytes.fromhex(frame["hex"]))
+                if reader.varint() != SB["play", name]:
+                    raise DecodeError("Wrong player position packet ID")
+                if name == "accept_teleportation":
+                    reader.varint()
+                world.position = [reader.double() for _ in range(3)]
+                reader.take(8 if name == "accept_teleportation" else 9)
+                reader.end(name)
+                if not all(map(math.isfinite, world.position)):
+                    raise DecodeError("Invalid player position")
+            elif frame["dir"] == "c2s" and name in ("interact", "attack"):
+                reader = Reader(bytes.fromhex(frame["hex"]))
+                if reader.varint() != SB["play", name]:
+                    raise DecodeError("Wrong interaction packet ID")
+                target = reader.varint()
+                if name == "interact" and reader.take(3) != bytes(3):
+                    raise DecodeError("Invalid interaction hand or flags")
+                if target not in world.entities or world.position is None:
+                    raise DecodeError("Invalid entity interaction")
+                reader.end(name)
+                kind = world.entities[target][0]
+                nearest = min((math.dist(world.position, pos), eid)
+                              for eid, (entity_type, pos) in world.entities.items() if entity_type == kind)
+                if nearest[1] != target:
+                    raise DecodeError("Wrong interaction target")
+                targets[frame["seq"]] = kind
+    return targets
 
 
 def action(frame, windows=None):
@@ -142,7 +202,7 @@ def missing_actions(path, records, player):
         kind = row["kind"]
         if kind in ("swap_hands", "release_use", "punch", "use_item"):
             name, args = row["input"], []
-        elif kind in ("click", "dig", "drop", "close", "slot", "hold", "place", "use_on"):
+        elif kind in ("click", "dig", "drop", "close", "slot", "hold", "place", "use_on", "interact", "attack"):
             name, *args = row["input"]
         else:
             continue
@@ -150,24 +210,34 @@ def missing_actions(path, records, player):
             if kind in ("dig", "use_item", "use_on", "place"):
                 sequence += 1
             expected[index] = expected_actions(kind, args, sequence)
-    if not expected:
-        return []
     found = {index: [] for index in expected}
     names = {name for packets in expected.values() for name, _ in packets}
+    if names.intersection(("attack", "interact")):
+        names.update(("attack", "interact"))
     try:
         windows = click_windows(path) if "container_click" in names else None
     except DecodeError:
         return [index for index in expected if records[index]["kind"] == "click"]
-    for index, frame in step_frames(path, records, "c2s", names):
-        if index in expected and any(frame["name"] == name for name, _ in expected[index]):
-            try:
-                packet = action(frame, windows)
-                if frame["name"] == "container_click" and expected[index][0][1][0] == "open":
-                    window, *args = packet[1]
-                    if window <= 0:
-                        raise DecodeError("Expected an open menu")
-                    packet = "container_click", ("open", *args)
-                found[index].append(packet)
-            except (DecodeError, ValueError, KeyError):
-                return [index]
-    return [index for index, packets in expected.items() if found[index] != packets]
+    try:
+        targets = interaction_targets(path) if "interact" in names else {}
+    except (DecodeError, ValueError, KeyError):
+        return [index for index in expected if records[index]["kind"] in ("interact", "attack")]
+    unexpected = set()
+    for index, frame in step_frames(path, records, "c2s", ACTION_PACKETS):
+        if index not in expected or not any(frame["name"] == name for name, _ in expected[index]):
+            unexpected.add(index)
+            continue
+        if frame["name"] in ("interact", "attack"):
+            found[index].append((frame["name"], targets[frame["seq"]]))
+            continue
+        try:
+            packet = action(frame, windows)
+            if frame["name"] == "container_click" and expected[index][0][1][0] == "open":
+                window, *args = packet[1]
+                if window <= 0:
+                    raise DecodeError("Expected an open menu")
+                packet = "container_click", ("open", *args)
+            found[index].append(packet)
+        except (DecodeError, ValueError, KeyError):
+            return [index]
+    return sorted(unexpected | {index for index, packets in expected.items() if found[index] != packets})

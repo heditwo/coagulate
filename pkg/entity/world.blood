@@ -4,6 +4,8 @@ namespace entity
 
 /// Something for the server to do or send after entity code ran.
 pub enum Out {
+    /// A level event or other world event; the server emits it into the level (`Level.emit`).
+    World(world.Event)
     /// An event for every player that tracks the entity (and the entity itself when it is a player
     /// and `and_self` is set).
     ToTrackers { entity: i32, and_self: bool, event: Event }
@@ -16,12 +18,58 @@ pub enum Out {
     PlayerAttacked { player: i32, attacker: i32, kind: DamageKind, amount: f32, knockback: f32, kx: f64, kz: f64 }
     /// An effect for a player (`addEffect` from a mob hit).
     PlayerEffect { player: i32, source: i32, effect: u32, amplifier: i32, duration: i32 }
+    /// `Axolotl.applySupportingEffects`: Regeneration for 100 more ticks (at most 2400) unless it
+    /// lasts 2400 ticks or more already, and no Mining Fatigue.
+    PlayerSupportEffects { player: i32, source: i32 }
+    /// `Player.addItem`: the server gives the stack to the player (or drops it).
+    PlayerGiveItem { player: i32, stack: component.Stack }
     /// Sets a player's fire time (`igniteForSeconds`).
     PlayerIgnite { player: i32, seconds: f32 }
+    /// Comparators next to the block read an item frame there again
+    /// (`Level.updateNeighbourForOutputSignal(pos, Blocks.AIR)`).
+    OutputSignalChanged { pos: core.BlockPos }
+    /// A raid was won: the player with this UUID gets Hero of the Village when it is online and not
+    /// a spectator (`addEffect` with no particles and a visible icon).
+    HeroOfTheVillage { player: core.Uuid, amplifier: i32, duration: i32 }
+    /// `ServerLevel.sendParticles` of a particle type without options, for the players within 32
+    /// blocks (512 with `force`).
+    Particles { particle: u32, pos: core.Vec3, count: i32, delta: core.Vec3, speed: f64, force: bool }
+    /// `MobEffectUtil.addEffectToPlayersAround`: survival players within `radius` of `pos` that are
+    /// not allied to `source` (0 for none) get the effect, unless they have it with a higher
+    /// amplifier and for at least `display_limit` more ticks.
+    EffectAroundPlayers { source: i32, pos: core.Vec3, radius: f64, effect: EffectInstance, display_limit: i32 }
+    /// A player takes damage from a mob (`Player.hurtServer`); when it hurt, the player gets
+    /// `push` (`Entity.push`), each axis scaled by 1 minus the knockback resistance when `resisted`.
+    PlayerHurt { player: i32, source: DamageSource, amount: f32, push: core.Vec3, resisted: bool }
+    /// A vibration particle (`VibrationParticleOption` with an entity position source) from `origin`
+    /// to the entity, for the players within 32 blocks.
+    VibrationParticle { origin: core.Vec3, entity: i32, y_offset: f32, ticks: i32 }
+    /// `Entity.push` on a player.
+    PlayerPushed { player: i32, delta: core.Vec3 }
+    /// Like `PlayerHurt` without a push, only when the player's `getLastHurtByMobTimestamp()` is
+    /// lower than its `tickCount - ticks` (the wing attack of the ender dragon).
+    PlayerHurtUnlessRecentlyHurt { player: i32, source: DamageSource, amount: f32, ticks: i32 }
+    /// A request of the dragon fight for the server or the block code.
+    DragonFight(FightRequest)
+    /// A game event for the block listeners (sculk sensors, shriekers, catalysts): the server
+    /// delivers it as `ServerLevel.gameEvent`. `emitter` is the source as it was at the post
+    /// (`resolve_emitter` looks it up by `source` when it is missing).
+    GameEvent(GameEventPost)
+    /// A command block minecart runs its command (`BaseCommandBlock.performCommand`); see
+    /// `apply_minecart_command_result`.
+    MinecartCommand(MinecartCommandRequest)
+    /// Entity code reached a point where vanilla throws and the server stops (a crash report).
+    /// The entity skips the rest of that tick instead; the server logs it.
+    VanillaCrash { entity: i32, reason: str }
 }
 
 pub struct EntityWorld {
     pub entities: Vec<Option<Entity>> = []
+    /// The block context of the spawn predicates (spawn_placement.blood).
+    pub spawn_blocks: Option<blocks.Context> = .None
+    /// The structures with a piece at the block of the mob that is being finalized during chunk
+    /// generation (the `structure` spawn condition of variants; worldgen_entities.blood).
+    pub spawn_structures: Vec<str> = []
     pub slots: Map<i32, u64> = Map.new()
     pub free: Vec<u64> = []
     /// Ids in the order they joined the tick list.
@@ -29,8 +77,8 @@ pub struct EntityWorld {
     pub sections: Map<i64, Vec<i32>> = Map.new()
     /// Section keys per section x, sorted as vanilla's LongAVLTreeSet (signed order).
     pub section_columns: Map<i32, Vec<i64>> = Map.new()
-    pub shapes: ShapeTable = ShapeTable.new()
-    pub state_shapes: Map<u32, Shape> = Map.new()
+    pub shapes: world.ShapeTable = world.ShapeTable.new()
+    pub state_shapes: Map<u32, world.Shape> = Map.new()
     /// Vanilla's entity id counter (shared with players).
     pub last_id: i32 = 0
     pub out: Vec<Out> = []
@@ -44,17 +92,53 @@ pub struct EntityWorld {
     pub frozen: bool = false
     pub tags: Tags = Tags {}
     /// Outline and interaction shapes by (kind << 32 | state), for ray clips.
-    pub clip_shapes: Map<u64, Shape> = Map.new()
+    pub clip_shapes: Map<u64, world.Shape> = Map.new()
     /// The players of the level, set by the server before the entity tick.
     pub players: Vec<PlayerInfo> = []
+    /// Set when an entity was added or put back since the last `publish_boxes`, so that block code
+    /// that runs often (for example /fill, one call per block) skips an unchanged snapshot.
+    pub boxes_dirty: bool = true
+    /// POI releases of villagers that died (position, memory, profession).
+    pub pending_poi_releases: Vec<(core.BlockPos, u32, u32)> = []
+    /// Chunks stored as empty (`EntityStorage.emptyChunks`), by chunk key.
+    pub empty_entity_chunks: Set<i64> = Set.new()
+    /// Item frame positions whose comparator signal changed, for the server to apply.
+    pub pending_output_signals: Vec<core.BlockPos> = []
     pub player_randoms: Map<i32, core.LegacyRandom> = Map.new()
     /// The level random (vanilla seeds it at random): explosions and experience merges use it.
     pub random: core.LegacyRandom = core.LegacyRandom.new(0)
     pub env: LevelEnv = LevelEnv {}
     /// Explosions that damage code started (an end crystal hit); they run after the entity.
     pub pending_explosions: Vec<Explosion> = []
-    /// The points of interest of the level.
-    pub poi: PoiStorage = PoiStorage {}
+    /// What loot tables see of each player (gameplay's `loot_entity`), by entity id; the server
+    /// sets it with `players`. A player without an entry is a bare `minecraft:player`.
+    pub player_loot: Map<i32, loot.EntityInfo> = Map.new()
+    /// Game events for the entity listeners (see `run_pending_game_events`).
+    pub pending_game_events: Vec<GameEventPost> = []
+    /// The entity whose collision context block shapes use now, or none for the empty context.
+    pub collider: Option<Collider> = .None
+    /// The movement direction of the piston push that moves an entity now
+    /// (`PistonMovingBlockEntity.NOCLIP`), or none.
+    pub piston_noclip: Option<u64> = .None
+    /// The moving piston block whose entity pushes run now, with its progress before the tick.
+    pub pushing_piston: Option<(i32, i32, i32, f32)> = .None
+    /// The raids of the level (`raids.dat`).
+    pub raids: Raids = Raids {}
+    /// What loot tables and trades need. The server moves its item schemas and random sequences in
+    /// before the entity tick and takes them back after.
+    pub loot_env: LootEnv = LootEnv {}
+    /// The boss bars that entities own (`ServerBossEvent` of withers), by entity id.
+    pub boss_bars: Map<i32, BossBar> = Map.new()
+    /// Where victims of a wither died; `run_pending_wither_roses` places their wither roses.
+    pub pending_wither_roses: Vec<core.Vec3> = []
+    /// `ServerLevel.getDragonFight`: the fight of the End.
+    pub dragon_fight: Option<DragonFight> = .None
+    /// Riders that `finalizeSpawn` made for a vehicle that is not in the world yet (skeleton and
+    /// strider jockeys); `add_with_passengers` adds them after their vehicle.
+    /// Riders that the world refused because their UUID was taken (`addEntityUuid`). Vanilla keeps
+    /// such an entity in its vehicle's passenger list, so the vehicle still saves it.
+    pub detached: Map<i32, Entity> = Map.new()
+    pub pending_passengers: Vec<Entity> = []
 }
 
 pub fn EntityWorld.new(min_y: i32, height: i32, seed: i64) -> EntityWorld {
@@ -64,13 +148,27 @@ pub fn EntityWorld.new(min_y: i32, height: i32, seed: i64) -> EntityWorld {
 /// Takes the shared entity id counter and the level random from the level (vanilla has one
 /// counter for all entities, players included, and one level random). Call before entity code that can create entities, and `give_ids` after.
 pub fn EntityWorld.take_ids(mut w: EntityWorld, lvl: world.Level) {
-    w.last_id = lvl.entities.last_id
+    // The server moves player ids to next_id; until every caller does, the larger counter wins so
+    // that no id is given twice.
+    w.last_id = std.num.max(w.last_id, lvl.entities.last_id)
     w.random = lvl.rng
 }
 
-pub fn EntityWorld.give_ids(w: EntityWorld, mut lvl: world.Level) {
+pub fn EntityWorld.give_ids(mut w: EntityWorld, mut lvl: world.Level) {
+    w.run_pending_poi_releases(mut lvl)
     lvl.entities.last_id = w.last_id
     lvl.rng = w.random
+}
+
+/// Hands the level random back to the level before entity code calls block code, which draws
+/// from `lvl.rng` (vanilla has one level random).
+pub fn EntityWorld.return_random(w: EntityWorld, mut lvl: world.Level) {
+    lvl.rng = w.random
+}
+
+/// Takes the level random again after block code ran (see `return_random`).
+pub fn EntityWorld.borrow_random(mut w: EntityWorld, lvl: world.Level) {
+    w.random = lvl.rng
 }
 
 pub fn EntityWorld.next_id(mut w: EntityWorld) -> i32 {
@@ -134,6 +232,7 @@ priv fn EntityWorld.section_remove(mut w: EntityWorld, key: i64, id: i32) {
 /// Adds an entity (vanilla `addFreshEntity` storage part): it joins its section and the end of
 /// the tick list.
 pub fn EntityWorld.add(mut w: EntityWorld, move e: Entity) {
+    w.boxes_dirty = true
     let id = e.id
     let key = section_of(e.pos)
     e.section_key = key
@@ -149,6 +248,36 @@ pub fn EntityWorld.add(mut w: EntityWorld, move e: Entity) {
     w.section_add(key, id)
 }
 
+/// `ServerLevel.addFreshEntityWithPassengers`: the entity, then its riders from
+/// `pending_passengers` in `getSelfAndPassengers` order.
+/// `addFreshEntityWithPassengers`: the vehicle, then each rider, each through
+/// `PersistentEntitySectionManager.addEntityUuid`: an entity whose UUID is already in the world is
+/// not added (it stays in its vehicle's passenger list, as in vanilla), its riders still try.
+pub fn EntityWorld.add_with_passengers(mut w: EntityWorld, move e: Entity) {
+    let riders = e.passengers.clone()
+    let _ = w.register(e)
+    if w.pending_passengers.is_empty() { return }
+    let mine: Vec<Entity> = []
+    let others: Vec<Entity> = []
+    for p in move std.mem.take(mut w.pending_passengers) {
+        if riders.contains(p.id) { mine.push(p) } else { others.push(p) }
+    }
+    w.pending_passengers = others
+    for p in move mine { w.add_with_passengers(p) }
+}
+
+/// `PersistentEntitySectionManager.addEntity` with `addEntityUuid`: an entity whose UUID is taken
+/// stays out of the world, kept only while a vehicle that can be reached holds it. True when it
+/// joined.
+pub fn EntityWorld.register(mut w: EntityWorld, move e: Entity) -> bool {
+    if !w.uuid_in_world(e.uuid) {
+        w.add(e)
+        return true
+    }
+    if w.holds_rider(e) { w.detached.insert(e.id, e) }
+    false
+}
+
 pub fn EntityWorld.contains(w: EntityWorld, id: i32) -> bool { w.slots.contains(id) }
 
 /// Takes an entity out of its slot to run its code; `put` returns it.
@@ -161,10 +290,17 @@ pub fn EntityWorld.take(mut w: EntityWorld, id: i32) -> Option<Entity> {
 /// Returns a taken entity, moves it between sections when it changed section, and drops it when
 /// it was removed.
 pub fn EntityWorld.put(mut w: EntityWorld, move e: Entity) {
+    w.boxes_dirty = true
+    if !e.mob.equipment.changes.is_empty() || !e.queued_game_events.is_empty() { w.flush_entity_events(mut e) }
     let id = e.id
     let .Some(slot) = w.slots.get_view(id) else { return }
     let s = slot.to_owned()
     if e.removed.is_some() {
+        w.container_minecart_removed(mut e)
+        // Refused riders are reachable only through this vehicle; they go with it.
+        for p in e.passengers {
+            w.drop_detached(p)
+        }
         w.removed_log.push(id)
         w.section_remove(e.section_key, id)
         let _ = w.slots.remove(id)
@@ -179,6 +315,45 @@ pub fn EntityWorld.put(mut w: EntityWorld, move e: Entity) {
         e.section_key = key
     }
     w.entities[s] = .Some(e)
+}
+
+/// Takes an entity out of the entity world without a removal: it never was in the level (the
+/// vehicles that a finalize adds during chunk generation go to the proto chunk instead).
+pub fn EntityWorld.forget(mut w: EntityWorld, id: i32) -> Option<Entity> {
+    let .Some(slot) = w.slots.get_view(id) else { return .None }
+    let s = slot.to_owned()
+    let .Some(e) = std.mem.replace(mut w.entities[s], .None) else { return .None }
+    w.section_remove(e.section_key, id)
+    let _ = w.slots.remove(id)
+    w.free.push(s)
+    w.tick_order.retain { v => v != id }
+    .Some(e)
+}
+
+/// Whether a refused entity stays reachable: its vehicle is in the world or is itself a kept
+/// refused rider. Vehicles join before their riders, so the check sees them.
+pub fn EntityWorld.holds_rider(w: EntityWorld, e: Entity) -> bool {
+    let .Some(v) = e.vehicle else { return false }
+    w.get(v).is_some() || w.detached.contains(v)
+}
+
+/// Forgets a refused rider and the refused riders on it.
+pub fn EntityWorld.drop_detached(mut w: EntityWorld, id: i32) {
+    let .Some(d) = w.detached.get_view(id) else { return }
+    let riders = d.passengers.clone()
+    let _ = w.detached.remove(id)
+    for r in riders {
+        w.drop_detached(r)
+    }
+}
+
+/// An entity of the world, or a rider that the world refused but its vehicle keeps.
+pub fn EntityWorld.get_any(w: EntityWorld, id: i32) -> Option<Entity> {
+    if w.get(id) is .Some(e) { return .Some(e.to_owned()) }
+    match w.detached.get_view(id) {
+        .Some(e) => .Some(e.to_owned()),
+        .None => .None,
+    }
 }
 
 pub fn EntityWorld.get(w: EntityWorld, id: i32) -> Option<view Entity> {
@@ -224,7 +399,7 @@ pub fn is_air(state: u32) -> bool { vanilla.block.flag(state, .Air) }
 
 /// The collision shape of a state at the origin (no entity context), from vanilla's exact
 /// VoxelShape data.
-pub fn EntityWorld.collision_shape(mut w: EntityWorld, state: u32) -> Shape {
+pub fn EntityWorld.collision_shape(mut w: EntityWorld, state: u32) -> world.Shape {
     if w.state_shapes.get_view(state) is .Some(s) { return s.to_owned() }
     let id = vanilla.block.collision_shape(state) ?? 0
     let s = w.vanilla_shape(id)
@@ -233,53 +408,14 @@ pub fn EntityWorld.collision_shape(mut w: EntityWorld, state: u32) -> Shape {
 }
 
 /// A vanilla shape id as a `Shape` in this world's table.
-pub fn EntityWorld.vanilla_shape(mut w: EntityWorld, id: u32) -> Shape {
-    if vanilla.shape.is_empty(id) { return EMPTY }
-    if vanilla.shape.is_block(id) { return BLOCK }
-    let sx = vanilla.shape.size(id, 0)
-    let sy = vanilla.shape.size(id, 1)
-    let sz = vanilla.shape.size(id, 2)
-    let n = (sx * sy * sz).to_u64()
-    let words: Vec<u64> = Vec.filled((n + 63) / 64, 0u64)
-    let mn: [u32; 3] = [sx, sy, sz]
-    let mx: [u32; 3] = [0, 0, 0]
-    for x in 0..sx {
-        for y in 0..sy {
-            for z in 0..sz {
-                if vanilla.shape.is_full(id, x, y, z) {
-                    let i = ((x * sy + y) * sz + z).to_u64()
-                    words[i >> 6] = words[i >> 6] | (1u64 << (i & 63))
-                    mn = [std.num.min(mn[0], x), std.num.min(mn[1], y), std.num.min(mn[2], z)]
-                    mx = [std.num.max(mx[0], x + 1), std.num.max(mx[1], y + 1), std.num.max(mx[2], z + 1)]
-                }
-            }
-        }
-    }
-    let ff: [u32; 3] = [0, 0, 0]
-    let lf: [u32; 3] = [0, 0, 0]
-    for a in 0..3 {
-        ff[a] = (vanilla.shape.first_full(id, a.to_u8()) ?? mn[a].to_i32()).to_u32()
-        lf[a] = (vanilla.shape.last_full(id, a.to_u8()) ?? mx[a].to_i32()).to_u32()
-    }
-    let disc = Disc.Table(w.shapes.add_grid(Grid { sx, sy, sz, bits: words, min: ff, max: lf }))
-    let cube = (vanilla.shape.kind(id) ?? "") == "CubeVoxelShape"
-    let cs: Vec<Coords> = []
-    for axis in 0..3 {
-        if cube || vanilla.shape.coords_is_cube_range(id, axis.to_u8()) {
-            cs.push(Coords { base: Base.Cube(vanilla.shape.size(id, axis.to_u8())) })
-        } else {
-            let values = vanilla.shape.coords(id, axis.to_u8())
-            if values.len() == 2 {
-                cs.push(Coords { base: Base.Pair(values[0], values[1]) })
-            } else {
-                cs.push(Coords { base: Base.Table(w.shapes.add_list(values)) })
-            }
-        }
-    }
-    Shape { disc, xs: cs[0], ys: cs[1], zs: cs[2], cube }
-}
+pub fn EntityWorld.vanilla_shape(mut w: EntityWorld, id: u32) -> world.Shape { w.shapes.vanilla(id) }
 
 /// The id of the entity with this UUID (vanilla `ServerLevel.getEntity(UUID)`).
+/// Whether an entity or a player of the world has this UUID (the entity manager's known UUIDs).
+pub fn EntityWorld.uuid_in_world(w: EntityWorld, u: core.Uuid) -> bool {
+    w.find_uuid(u).is_some() || w.players.any { p => p.uuid == u }
+}
+
 pub fn EntityWorld.find_uuid(w: EntityWorld, u: core.Uuid) -> Option<i32> {
     for id in w.tick_order {
         let .Some(slot) = w.slots.get_view(id) else { continue }

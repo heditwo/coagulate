@@ -1,0 +1,770 @@
+// Raids (vanilla Raid and Raids): the raid omen, the waves for each difficulty, raider placement,
+// the raid boss bar, victory and defeat, the heroes of the village, and `raids.dat`.
+namespace entity
+
+@derive(Copy, Eq, Show)
+pub enum RaidStatus { Ongoing, Victory, Loss, Stopped }
+
+priv fn raid_status_name(s: RaidStatus) -> str {
+    match s {
+        .Ongoing => "ongoing",
+        .Victory => "victory",
+        .Loss => "loss",
+        .Stopped => "stopped",
+    }
+}
+
+priv fn raid_status_of(n: str) -> RaidStatus {
+    if n == "victory" { return .Victory }
+    if n == "loss" { return .Loss }
+    if n == "stopped" { return .Stopped }
+    .Ongoing
+}
+
+/// The raid texts (`event.minecraft.raid...`) in text component form.
+priv fn translatable(key: str) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put_string("translate", key)
+    nbt.Tag.compound(c)
+}
+
+/// "Raid - Raiders Remaining: n": the literal " - " is wrapped as a heterogeneous NBT list wraps
+/// strings.
+priv fn raiders_remaining(n: i32) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put_string("translate", "event.minecraft.raid")
+    let sep = nbt.Compound.new()
+    sep.put_string("", " - ")
+    let rem = nbt.Compound.new()
+    rem.put_string("translate", "event.minecraft.raid.raiders_remaining")
+    rem.put("with", nbt.Tag.list([nbt.Tag.Int { value: n }]))
+    c.put("extra", nbt.Tag.list([nbt.Tag.compound(sep), nbt.Tag.compound(rem)]))
+    nbt.Tag.compound(c)
+}
+
+/// The raider types of the waves, in vanilla's order, with the spawns per wave before a bonus.
+priv fn raider_types() -> Vec<(u32, [i32; 8])> {
+    [
+        (vanilla.id.entity_type.VINDICATOR, [0, 0, 2, 0, 1, 4, 2, 5]),
+        (vanilla.id.entity_type.EVOKER, [0, 0, 0, 0, 0, 1, 1, 2]),
+        (vanilla.id.entity_type.PILLAGER, [0, 4, 3, 3, 4, 4, 4, 2]),
+        (vanilla.id.entity_type.WITCH, [0, 0, 0, 0, 3, 0, 0, 1]),
+        (vanilla.id.entity_type.RAVAGER, [0, 0, 0, 1, 0, 1, 0, 2]),
+    ]
+}
+
+pub struct Raid {
+    pub id: i32
+    pub center: core.BlockPos
+    pub started: bool = false
+    pub active: bool = true
+    pub ticks_active: i64 = 0
+    pub raid_omen_level: i32 = 0
+    pub groups_spawned: i32 = 0
+    pub cooldown_ticks: i32 = 300
+    pub post_raid_ticks: i32 = 0
+    pub total_health: f32 = 0.0
+    pub num_groups: i32
+    pub status: RaidStatus = .Ongoing
+    pub celebration_ticks: i32 = 0
+    pub heroes: Vec<core.Uuid> = []
+    /// Raider entity ids by wave (vanilla's HashMap by wave number iterates the small waves in
+    /// order).
+    pub waves: Vec<(i32, Vec<i32>)> = []
+    pub leaders: Vec<(i32, i32)> = []
+    pub wave_spawn_pos: Option<core.BlockPos> = .None
+    pub bar: BossBar
+    /// The raid's own random (vanilla creates it from the clock).
+    pub random: core.LegacyRandom
+}
+
+pub fn raid_num_groups(difficulty: i32) -> i32 {
+    if difficulty == DIFFICULTY_EASY { return 3 }
+    if difficulty == DIFFICULTY_NORMAL { return 5 }
+    if difficulty == DIFFICULTY_HARD { return 7 }
+    0
+}
+
+pub fn Raid.is_victory(r: Raid) -> bool { r.status == .Victory }
+pub fn Raid.is_loss(r: Raid) -> bool { r.status == .Loss }
+pub fn Raid.is_stopped(r: Raid) -> bool { r.status == .Stopped }
+pub fn Raid.is_over(r: Raid) -> bool { r.is_victory() || r.is_loss() }
+
+pub fn Raid.raiders_alive(r: Raid) -> i32 {
+    let n: i32 = 0
+    for wv in r.waves { n += wv.1.len().to_i32() }
+    n
+}
+
+pub fn Raid.is_between_waves(r: Raid) -> bool { r.groups_spawned > 0 && r.raiders_alive() == 0 && r.cooldown_ticks > 0 }
+
+priv fn Raid.has_bonus_wave(r: Raid) -> bool { r.raid_omen_level > 1 }
+priv fn Raid.is_final_wave(r: Raid) -> bool { r.groups_spawned == r.num_groups }
+priv fn Raid.has_spawned_bonus(r: Raid) -> bool { r.groups_spawned > r.num_groups }
+priv fn Raid.has_more_waves(r: Raid) -> bool { if r.has_bonus_wave() { !r.has_spawned_bonus() } else { !r.is_final_wave() } }
+priv fn Raid.should_spawn_bonus(r: Raid) -> bool { r.is_final_wave() && r.raiders_alive() == 0 && r.has_bonus_wave() }
+priv fn Raid.should_spawn_group(r: Raid) -> bool { r.cooldown_ticks == 0 && (r.groups_spawned < r.num_groups || r.should_spawn_bonus()) && r.raiders_alive() == 0 }
+
+/// `Raid.getEnchantOdds`.
+pub fn Raid.enchant_odds(r: Raid) -> f32 {
+    let l = r.raid_omen_level
+    if l == 2 { return 0.1 }
+    if l == 3 { return 0.25 }
+    if l == 4 { return 0.5 }
+    if l == 5 { 0.75 } else { 0.0 }
+}
+
+pub fn Raid.leader(r: Raid, wave: i32) -> Option<i32> {
+    for l in r.leaders {
+        if l.0 == wave { return .Some(l.1) }
+    }
+    .None
+}
+
+pub struct Raids {
+    /// Raids by id, in vanilla's `Int2ObjectOpenHashMap` iteration order (`raids_in_order`).
+    pub list: Vec<Raid> = []
+    pub next_id: i32 = 1
+    pub tick: i32 = 0
+}
+
+pub fn Raids.get(rs: Raids, id: i32) -> Option<Raid> {
+    for r in rs.list {
+        if r.id == id { return .Some(r.clone()) }
+    }
+    .None
+}
+
+pub fn Raids.index(rs: Raids, id: i32) -> Option<u64> {
+    for i in 0..rs.list.len() {
+        if rs.list[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The raids in the iteration order of vanilla's `Int2ObjectOpenHashMap` (it walks its table from
+/// the end; the table has 32 slots until more than 24 raids exist).
+pub fn Raids.ordered(rs: Raids) -> Vec<u64> {
+    let cap: u64 = if rs.list.len() > 24 { 64 } else { 32 }
+    let slots: Vec<Option<u64>> = Vec.filled(cap, .None)
+    for i in 0..rs.list.len() {
+        let pos = fastutil_mix_int(rs.list[i].id).to_u32().to_u64() & (cap - 1)
+        while slots[pos].is_some() { pos = (pos + 1) & (cap - 1) }
+        slots[pos] = .Some(i)
+    }
+    let out: Vec<u64> = []
+    let k = cap
+    while k > 0 {
+        k -= 1
+        if slots[k] is .Some(i) { out.push(i) }
+    }
+    out
+}
+
+/// `ServerLevel.getRaidAt`: the nearest active raid within 96 blocks.
+pub fn Raids.raid_at(rs: Raids, p: core.BlockPos) -> Option<Raid> {
+    let best: Option<u64> = .None
+    let best_d: f64 = 9216.0
+    for i in rs.ordered() {
+        let r = rs.list[i]
+        let dx = (r.center.x - p.x).to_f64()
+        let dy = (r.center.y - p.y).to_f64()
+        let dz = (r.center.z - p.z).to_f64()
+        let d = dx * dx + dy * dy + dz * dz
+        if r.active && d < best_d {
+            best = .Some(i)
+            best_d = d
+        }
+    }
+    match best {
+        .Some(i) => .Some(rs.list[i].clone()),
+        .None => .None,
+    }
+}
+
+/// `Raids.canJoinRaid`.
+pub fn can_join_raid(e: Entity) -> bool { e.is_alive() && raider_state_view(e).can_join_raid && e.living.no_action_time <= 2400 }
+
+/// The highest non-air block plus one (`Heightmap.Types.WORLD_SURFACE`).
+pub fn EntityWorld.world_surface_y(mut w: EntityWorld, mut lvl: world.Level, x: i32, z: i32) -> i32 {
+    let y = w.min_y + w.height - 1
+    while y >= w.min_y {
+        if !is_air(block(mut lvl, x, y, z)) { return y + 1 }
+        y -= 1
+    }
+    w.min_y
+}
+
+/// `Raids.createOrExtendRaid` when the raid omen of a player ends. Answers the raid id.
+pub fn EntityWorld.create_or_extend_raid(mut w: EntityWorld, poi: world.PoiStorage, player: PlayerInfo, raid_omen_amplifier: i32, pos: core.BlockPos, raids_enabled: bool, can_start_raid: bool) -> Option<i32> {
+    if player.spectator || !raids_enabled || !can_start_raid { return .None }
+    let pois = poi.in_range([world.poi_type("meeting"), world.poi_type("home")], pos, 64, .IsOccupied)
+    let center = pos
+    if !pois.is_empty() {
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        let sz: f64 = 0.0
+        for r in pois {
+            sx += r.pos.x.to_f64()
+            sy += r.pos.y.to_f64()
+            sz += r.pos.z.to_f64()
+        }
+        let n = 1.0 / pois.len().to_f64()
+        center = core.BlockPos { x: floor(sx * n), y: floor(sy * n), z: floor(sz * n) }
+    }
+    let id = match w.raids.raid_at(center) {
+        .Some(r) => r.id,
+        .None => {
+            let rnd = core.LegacyRandom.new(w.seed_source.next_long())
+            let uuid = core.Uuid { hi: rnd.next_long().to_u64(), lo: rnd.next_long().to_u64() }
+            let r = Raid { id: 0, center, num_groups: raid_num_groups(w.env.difficulty), bar: BossBar { uuid, name: translatable("event.minecraft.raid") }, random: rnd }
+            w.raids.next_id += 1
+            r.id = w.raids.next_id
+            w.raids.list.push(r)
+            w.raids.next_id
+        },
+    }
+    let .Some(i) = w.raids.index(id) else { return .None }
+    let r = w.raids.list[i].clone()
+    if !r.started || r.raid_omen_level < 5 {
+        r.raid_omen_level = std.num.min(std.num.max(r.raid_omen_level + raid_omen_amplifier + 1, 0), 5)
+        // TODO(gameplay): the raid_trigger statistic and the raid_omen advancement trigger.
+    }
+    w.raids.list[i] = r
+    .Some(id)
+}
+
+/// `Raids.tick` (once per level tick). `entity_ticking` tells whether a position is in an entity
+/// ticking chunk.
+pub fn EntityWorld.tick_raids(mut w: EntityWorld, mut lvl: world.Level, raids_enabled: bool, entity_ticking: (i32, i32) -> bool) {
+    w.raids.tick += 1
+    for i in w.raids.ordered() {
+        if i >= w.raids.list.len() { continue }
+        if !raids_enabled {
+            let r = w.raids.list[i].clone()
+            r.stop_in(mut w)
+            w.raids.list[i] = r
+        }
+    }
+    w.raids.list.retain { r => !r.is_stopped() }
+    for i in w.raids.ordered() {
+        let r = w.raids.list[i].clone()
+        w.raid_tick(mut lvl, mut r, entity_ticking)
+        w.raids.list[i] = r
+    }
+}
+
+priv fn Raid.stop_in(mut r: Raid, mut w: EntityWorld) {
+    r.active = false
+    for id in r.bar.players.clone() { w.boss_remove_player(mut r.bar, id) }
+    r.status = .Stopped
+}
+
+/// `Raid.updatePlayers`: alive players whose raid is this one see the bar.
+priv fn EntityWorld.raid_update_players(mut w: EntityWorld, mut r: Raid) {
+    let now: Vec<i32> = []
+    for p in w.players {
+        if p.dead { continue }
+        let pos = core.BlockPos { x: floor(p.pos.x), y: floor(p.pos.y), z: floor(p.pos.z) }
+        if w.raids.raid_id_at_with(pos, r) == .Some(r.id) { now.push(p.id) }
+    }
+    for id in now {
+        if !r.bar.players.contains(id) { w.boss_add_player(mut r.bar, id) }
+    }
+    for id in r.bar.players.clone() {
+        if !now.contains(id) { w.boss_remove_player(mut r.bar, id) }
+    }
+}
+
+/// `getRaidAt` while one raid is in work outside the list: that raid replaces its stored copy.
+pub fn Raids.raid_id_at_with(rs: Raids, p: core.BlockPos, current: Raid) -> Option<i32> {
+    let best: Option<i32> = .None
+    let best_d: f64 = 9216.0
+    for i in rs.ordered() {
+        let same = rs.list[i].id == current.id
+        let center = if same { current.center } else { rs.list[i].center }
+        let active = if same { current.active } else { rs.list[i].active }
+        let dx = (center.x - p.x).to_f64()
+        let dy = (center.y - p.y).to_f64()
+        let dz = (center.z - p.z).to_f64()
+        let d = dx * dx + dy * dy + dz * dz
+        if active && d < best_d {
+            best = .Some(rs.list[i].id)
+            best_d = d
+        }
+    }
+    best
+}
+
+priv fn EntityWorld.raid_health(w: EntityWorld, r: Raid) -> f32 {
+    let h: f32 = 0.0
+    for wv in r.waves {
+        for id in wv.1 {
+            if w.get(id) is .Some(o) { h += o.health() }
+        }
+    }
+    h
+}
+
+/// `Raid.updateBossbar`.
+pub fn EntityWorld.raid_update_bar(mut w: EntityWorld, mut r: Raid) {
+    let p = w.raid_health(r) / r.total_health
+    let v = if std.f32.is_nan(p) { 0.0f32 } else if p < 0.0f32 { 0.0f32 } else if p > 1.0f32 { 1.0f32 } else { p }
+    w.boss_set_progress(mut r.bar, v)
+}
+
+/// `Raid.moveRaidCenterToNearbyVillageSection`.
+priv fn EntityWorld.raid_move_center(mut w: EntityWorld, poi: world.PoiStorage, mut r: Raid) {
+    let sx = r.center.x >> 4
+    let sy = r.center.y >> 4
+    let sz = r.center.z >> 4
+    let best: Option<core.BlockPos> = .None
+    let best_d: f64 = 0.0
+    for x in sx - 2..sx + 3 {
+        for y in sy - 2..sy + 3 {
+            for z in sz - 2..sz + 3 {
+                let c = core.BlockPos { x: x * 16 + 8, y: y * 16 + 8, z: z * 16 + 8 }
+                if !poi.is_village(c) { continue }
+                let dx = (c.x - r.center.x).to_f64()
+                let dy = (c.y - r.center.y).to_f64()
+                let dz = (c.z - r.center.z).to_f64()
+                let d = dx * dx + dy * dy + dz * dz
+                if best.is_none() || d < best_d {
+                    best = .Some(c)
+                    best_d = d
+                }
+            }
+        }
+    }
+    if best is .Some(c) { r.center = c }
+}
+
+/// `Raid.findRandomSpawnPos`.
+priv fn EntityWorld.raid_spawn_pos(mut w: EntityWorld, mut lvl: world.Level, mut r: Raid, tries: i32, entity_ticking: (i32, i32) -> bool) -> Option<core.BlockPos> {
+    let seconds = r.cooldown_ticks / 20
+    let far = 0.22f32 * seconds.to_f32() - 0.24f32
+    let start = r.random.next_float() * 6.2831855f32
+    for i in 0..tries {
+        let angle = start + 3.1415927f32 * i.to_f32() / 8.0f32
+        let x = r.center.x + floor((mth_cos(angle.to_f64()) * 32.0f32 * far).to_f64()) + r.random.next_int_bound(3) * floor(far.to_f64())
+        let z = r.center.z + floor((mth_sin(angle.to_f64()) * 32.0f32 * far).to_f64()) + r.random.next_int_bound(3) * floor(far.to_f64())
+        let y = w.world_surface_y(mut lvl, x, z)
+        if iabs(y - r.center.y) > 96 { continue }
+        let p = core.BlockPos { x, y, z }
+        if lvl.poi.is_village(p) && seconds > 7 { continue }
+        let loaded = lvl.has_chunk((x - 10) >> 4, (z - 10) >> 4) && lvl.has_chunk((x + 10) >> 4, (z + 10) >> 4) && lvl.has_chunk((x - 10) >> 4, (z + 10) >> 4) && lvl.has_chunk((x + 10) >> 4, (z - 10) >> 4)
+        if !loaded || !entity_ticking(x >> 4, z >> 4) { continue }
+        let snow = block_of(block(mut lvl, x, y - 1, z)) == vanilla.id.block.SNOW && is_air(block(mut lvl, x, y, z))
+        if w.is_spawn_position_ok(mut lvl, vanilla.id.entity_type.RAVAGER, x, y, z) || snow { return .Some(p) }
+    }
+    .None
+}
+
+/// `Raid.getPotentialBonusSpawns`.
+priv fn bonus_spawns(t: u32, mut rnd: core.LegacyRandom, wave: i32, difficulty: i32, bonus_wave: bool) -> i32 {
+    let easy = difficulty == DIFFICULTY_EASY
+    let normal = difficulty == DIFFICULTY_NORMAL
+    let n = if t == vanilla.id.entity_type.VINDICATOR || t == vanilla.id.entity_type.PILLAGER {
+        if easy { rnd.next_int_bound(2) } else if normal { 1 } else { 2 }
+    } else if t == vanilla.id.entity_type.WITCH {
+        if easy || wave <= 2 || wave == 4 { return 0 }
+        1
+    } else if t == vanilla.id.entity_type.RAVAGER {
+        if !easy && bonus_wave { 1 } else { 0 }
+    } else {
+        return 0
+    }
+    if n > 0 { rnd.next_int_bound(n + 1) } else { 0 }
+}
+
+/// `Raid.spawnGroup`.
+priv fn EntityWorld.raid_spawn_group(mut w: EntityWorld, mut lvl: world.Level, mut r: Raid, pos: core.BlockPos) {
+    let leader_set = false
+    let group = r.groups_spawned + 1
+    r.total_health = 0.0
+    let bonus = r.should_spawn_bonus()
+    let difficulty = w.env.difficulty
+    for rt in raider_types() {
+        let count = (if bonus { rt.1[r.num_groups.to_u64()] } else { rt.1[group.to_u64()] }) + bonus_spawns(rt.0, mut r.random, group, difficulty, bonus)
+        let ravagers: i32 = 0
+        for _ in 0..count {
+            let .Some(raider) = w.create(rt.0) else { break }
+            let rd = raider
+            if !leader_set && raider_can_be_leader(rd) {
+                set_patrol_leader(mut rd, true)
+                w.raid_set_leader(mut r, group, mut rd)
+                leader_set = true
+            }
+            let rider_type: u32 = if rt.0 == vanilla.id.entity_type.RAVAGER {
+                if group == raid_num_groups(DIFFICULTY_NORMAL) { vanilla.id.entity_type.PILLAGER } else if group >= raid_num_groups(DIFFICULTY_HARD) {
+                    if ravagers == 0 { vanilla.id.entity_type.EVOKER } else { vanilla.id.entity_type.VINDICATOR }
+                } else { 0 }
+            } else { 0 }
+            let mount_id = rd.id
+            w.raid_join(mut lvl, mut r, group, rd, .Some(pos), false)
+            if rt.0 == vanilla.id.entity_type.RAVAGER {
+                ravagers += 1
+                if rider_type != 0 {
+                    if w.create(rider_type) is .Some(rider) {
+                        let rr = rider
+                        rr.set_pos(pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64())
+                        rr.y_rot = 0.0
+                        rr.x_rot = 0.0
+                        let rider_id = rr.id
+                        w.raid_join(mut lvl, mut r, group, rr, .Some(pos), false)
+                        w.start_riding(mut lvl, rider_id, mount_id)
+                    }
+                }
+            }
+        }
+    }
+    r.wave_spawn_pos = .None
+    r.groups_spawned += 1
+    w.raid_update_bar(mut r)
+}
+
+/// `Raid.joinRaid` for a new raider (`exists` false places it) or one already in the world.
+pub fn EntityWorld.raid_join(mut w: EntityWorld, mut lvl: world.Level, mut r: Raid, wave: i32, move raider: Entity, pos: Option<core.BlockPos>, exists: bool) {
+    let rd = raider
+    let id = rd.id
+    raider_add_wave(mut r, wave, id)
+    r.total_health += rd.health()
+    let s = raider_state(mut rd)
+    s.raid = .Some(r.id)
+    s.wave = wave
+    s.can_join_raid = true
+    s.ticks_outside_raid = 0
+    put_raider_state(mut rd, s)
+    if !exists && pos is .Some(p) {
+        rd.set_pos(p.x.to_f64() + 0.5, p.y.to_f64() + 1.0, p.z.to_f64() + 0.5)
+        let _ = w.finalize_spawn(mut lvl, mut rd, .Event, .None)
+        w.apply_raid_buffs(mut rd, wave, false, r.enchant_odds())
+        rd.on_ground = true
+        w.add_with_passengers(rd)
+    } else if !exists {
+        w.add(rd)
+    } else {
+        w.put(rd)
+    }
+    w.raid_update_bar(mut r)
+}
+
+priv fn raider_add_wave(mut r: Raid, wave: i32, id: i32) {
+    for i in 0..r.waves.len() {
+        if r.waves[i].0 == wave {
+            if !r.waves[i].1.contains(id) { r.waves[i].1.push(id) }
+            return
+        }
+    }
+    let at = r.waves.len()
+    while at > 0 && r.waves[at - 1].0 > wave { at -= 1 }
+    let _ = try r.waves.insert(at, (wave, [id]))
+}
+
+/// `Raid.setLeader`: the ominous banner on the head, always dropped.
+pub fn EntityWorld.raid_set_leader(mut w: EntityWorld, mut r: Raid, wave: i32, mut raider: Entity) {
+    r.leaders.retain { l => l.0 != wave }
+    r.leaders.push((wave, raider.id))
+    raider.set_item_slot(SLOT_HEAD, w.ominous_banner())
+    raider.set_drop_chance(SLOT_HEAD, 2.0)
+}
+
+priv fn banner_layer(pattern: str, color: str) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put_string("pattern", pattern)
+    c.put_string("color", color)
+    nbt.Tag.compound(c)
+}
+
+/// `Raid.getOminousBannerInstance`.
+pub fn EntityWorld.ominous_banner(mut w: EntityWorld) -> component.Stack {
+    let st = component.Stack.of(vanilla.id.item.WHITE_BANNER, 1)
+    let sch = w.take_schemas()
+    let layers = nbt.Tag.list([
+        banner_layer("minecraft:rhombus", "cyan"), banner_layer("minecraft:stripe_bottom", "light_gray"),
+        banner_layer("minecraft:stripe_center", "gray"), banner_layer("minecraft:border", "light_gray"),
+        banner_layer("minecraft:stripe_middle", "black"), banner_layer("minecraft:half_horizontal", "light_gray"),
+        banner_layer("minecraft:circle", "light_gray"), banner_layer("minecraft:border", "black"),
+    ])
+    if loot.component_id(sch, "minecraft:banner_patterns") is .Some(k) { sch.set(mut st, k, layers) }
+    if loot.component_id(sch, "minecraft:tooltip_display") is .Some(k) {
+        let c = nbt.Compound.new()
+        c.put("hidden_components", nbt.Tag.list([nbt.Tag.String { value: "minecraft:banner_patterns" }]))
+        sch.set(mut st, k, nbt.Tag.compound(c))
+    }
+    if loot.component_id(sch, "minecraft:item_name") is .Some(k) { sch.set(mut st, k, translatable("block.minecraft.ominous_banner")) }
+    if loot.component_id(sch, "minecraft:rarity") is .Some(k) { sch.set(mut st, k, nbt.Tag.String { value: "uncommon" }) }
+    w.put_schemas(sch)
+    st
+}
+
+/// `Raid.removeFromRaid`.
+pub fn EntityWorld.raid_remove(mut w: EntityWorld, mut r: Raid, mut raider: Entity, from_total: bool) {
+    let wave = raider_state_view(raider).wave
+    let found = false
+    for i in 0..r.waves.len() {
+        if r.waves[i].0 == wave && r.waves[i].1.contains(raider.id) {
+            r.waves[i].1.retain { x => x != raider.id }
+            found = true
+        }
+    }
+    if !found { return }
+    if from_total { r.total_health -= raider.health() }
+    let s = raider_state(mut raider)
+    s.raid = .None
+    put_raider_state(mut raider, s)
+    w.raid_update_bar(mut r)
+}
+
+/// `Raid.updateRaiders`: raiders that left, died or stayed outside too long leave the raid.
+priv fn EntityWorld.raid_update_raiders(mut w: EntityWorld, poi: world.PoiStorage, mut r: Raid) {
+    let gone: Vec<i32> = []
+    for wv in r.waves {
+        for id in wv.1 {
+            let .Some(ov) = w.take(id) else {
+                gone.push(id)
+                continue
+            }
+            let o = ov
+            let p = block_pos_of(o)
+            let dx = (r.center.x - p.x).to_f64()
+            let dy = (r.center.y - p.y).to_f64()
+            let dz = (r.center.z - p.z).to_f64()
+            if o.is_removed() || dx * dx + dy * dy + dz * dz >= 12544.0 {
+                gone.push(id)
+            } else if o.tick_count > 600 {
+                if !poi.is_village(p) && o.living.no_action_time > 2400 {
+                    let s = raider_state(mut o)
+                    s.ticks_outside_raid += 1
+                    put_raider_state(mut o, s)
+                }
+                if raider_state_view(o).ticks_outside_raid >= 30 { gone.push(id) }
+            }
+            w.put(o)
+        }
+    }
+    for id in gone {
+        if w.take(id) is .Some(ov) {
+            let o = ov
+            w.raid_remove(mut r, mut o, true)
+            if raider_state_view(o).patrol_leader { r.leaders.retain { l => l.0 != raider_state_view(o).wave } }
+            w.put(o)
+        } else {
+            for i in 0..r.waves.len() { r.waves[i].1.retain { x => x != id } }
+        }
+    }
+}
+
+/// `Raid.playSound`: the raid horn for players within 64 blocks or in the raid.
+priv fn EntityWorld.raid_horn(mut w: EntityWorld, mut r: Raid, p: core.BlockPos) {
+    let seed = r.random.next_long()
+    let cx = p.x.to_f64() + 0.5
+    let cz = p.z.to_f64() + 0.5
+    for pl in w.players {
+        let d = std.f64.sqrt((cx - pl.pos.x) * (cx - pl.pos.x) + (cz - pl.pos.z) * (cz - pl.pos.z))
+        let x = pl.pos.x + 13.0 / d * (cx - pl.pos.x)
+        let z = pl.pos.z + 13.0 / d * (cz - pl.pos.z)
+        if d <= 64.0 || r.bar.players.contains(pl.id) {
+            let at = v3(x, pl.pos.y, z)
+            w.out.push(.ToPlayer { player: pl.id, event: .Sound { sound: sound_named("minecraft:event.raid.horn"), source: sound_source("neutral"), pos: at, volume: 64.0, pitch: 1.0, seed: .Some(seed) } })
+        }
+    }
+}
+
+/// `Raid.tick`.
+priv fn EntityWorld.raid_tick(mut w: EntityWorld, mut lvl: world.Level, mut r: Raid, entity_ticking: (i32, i32) -> bool) {
+    if r.is_stopped() { return }
+    if r.status == .Ongoing {
+        let was_active = r.active
+        r.active = lvl.has_chunk(r.center.x >> 4, r.center.z >> 4)
+        if w.env.difficulty == DIFFICULTY_PEACEFUL {
+            r.stop_in(mut w)
+            return
+        }
+        if was_active != r.active { w.boss_set_visible(mut r.bar, r.active) }
+        if !r.active { return }
+        if !lvl.poi.is_village(r.center) { w.raid_move_center(lvl.poi, mut r) }
+        if !lvl.poi.is_village(r.center) {
+            if r.groups_spawned > 0 { r.status = .Loss } else { r.stop_in(mut w) }
+        }
+        r.ticks_active += 1
+        if r.ticks_active >= 48000 {
+            r.stop_in(mut w)
+            return
+        }
+        let alive = r.raiders_alive()
+        if alive == 0 && r.has_more_waves() {
+            if r.cooldown_ticks <= 0 {
+                if r.cooldown_ticks == 0 && r.groups_spawned > 0 {
+                    r.cooldown_ticks = 300
+                    w.boss_set_name(mut r.bar, translatable("event.minecraft.raid"))
+                    return
+                }
+            } else {
+                let cached = r.wave_spawn_pos.is_some()
+                let find = !cached && r.cooldown_ticks % 5 == 0
+                if r.wave_spawn_pos is .Some(p) {
+                    if !entity_ticking(p.x >> 4, p.z >> 4) { find = true }
+                }
+                if find { r.wave_spawn_pos = w.raid_spawn_pos(mut lvl, mut r, 8, entity_ticking) }
+                if r.cooldown_ticks == 300 || r.cooldown_ticks % 20 == 0 { w.raid_update_players(mut r) }
+                r.cooldown_ticks -= 1
+                let prog = (300 - r.cooldown_ticks).to_f32() / 300.0f32
+                w.boss_set_progress(mut r.bar, if prog < 0.0f32 { 0.0 } else if prog > 1.0f32 { 1.0 } else { prog })
+            }
+        }
+        if r.ticks_active % 20 == 0 {
+            w.raid_update_players(mut r)
+            w.raid_update_raiders(lvl.poi, mut r)
+            if alive > 0 && alive <= 2 {
+                w.boss_set_name(mut r.bar, raiders_remaining(alive))
+            } else {
+                w.boss_set_name(mut r.bar, translatable("event.minecraft.raid"))
+            }
+        }
+        let sound = false
+        let attempt: i32 = 0
+        while r.should_spawn_group() {
+            let pos: Option<core.BlockPos> = match r.wave_spawn_pos {
+                .Some(p) => .Some(p),
+                .None => w.raid_spawn_pos(mut lvl, mut r, 20, entity_ticking),
+            }
+            match pos {
+                .Some(p) => {
+                    r.started = true
+                    w.raid_spawn_group(mut lvl, mut r, p)
+                    if !sound {
+                        w.raid_horn(mut r, p)
+                        sound = true
+                    }
+                },
+                .None => attempt += 1,
+            }
+            if attempt > 5 {
+                r.stop_in(mut w)
+                break
+            }
+        }
+        if r.started && !r.has_more_waves() && alive == 0 {
+            if r.post_raid_ticks < 40 {
+                r.post_raid_ticks += 1
+            } else {
+                r.status = .Victory
+                for u in uuid_set_order(r.heroes) {
+                    w.out.push(.HeroOfTheVillage { player: u, amplifier: r.raid_omen_level - 1, duration: 48000 })
+                }
+            }
+        }
+    } else if r.is_over() {
+        r.celebration_ticks += 1
+        if r.celebration_ticks >= 600 {
+            r.stop_in(mut w)
+            return
+        }
+        if r.celebration_ticks % 20 == 0 {
+            w.raid_update_players(mut r)
+            w.boss_set_visible(mut r.bar, true)
+            if r.is_victory() {
+                w.boss_set_progress(mut r.bar, 0.0)
+                w.boss_set_name(mut r.bar, translatable("event.minecraft.raid.victory.full"))
+            } else {
+                w.boss_set_name(mut r.bar, translatable("event.minecraft.raid.defeat.full"))
+            }
+        }
+    }
+}
+
+/// The iteration order of a `HashSet<UUID>` (buckets of the spread hash, then insertion).
+pub fn uuid_set_order(set: Vec<core.Uuid>) -> Vec<core.Uuid> {
+    let cap: u64 = 16
+    while set.len() * 4 > cap * 3 { cap *= 2 }
+    let out: Vec<core.Uuid> = []
+    for u in set {
+        let hilo = u.hi ^ u.lo
+        let h = (hilo >> 32).to_i32() ^ hilo.to_i32()
+        let b = (h ^ (h.to_u32() >> 16).to_i32()).to_u32().to_u64() & (cap - 1)
+        let at = out.len()
+        while at > 0 {
+            let o = out[at - 1]
+            let ohl = o.hi ^ o.lo
+            let oh = (ohl >> 32).to_i32() ^ ohl.to_i32()
+            let ob = (oh ^ (oh.to_u32() >> 16).to_i32()).to_u32().to_u64() & (cap - 1)
+            if ob <= b { break }
+            at -= 1
+        }
+        let _ = try out.insert(at, u)
+    }
+    out
+}
+
+/// `Raid.addHeroOfTheVillage`.
+pub fn Raid.add_hero(mut r: Raid, u: core.Uuid) {
+    if !r.heroes.contains(u) { r.heroes.push(u) }
+}
+
+/// `Raids.CODEC` (`raids.dat` data).
+pub fn raids_tag(rs: Raids) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    let items: Vec<nbt.Tag> = []
+    for i in rs.ordered() {
+        let r = rs.list[i]
+        let t = nbt.Compound.new()
+        t.put_int("id", r.id)
+        t.put_bool("started", r.started)
+        t.put_bool("active", r.active)
+        t.put_long("ticks_active", r.ticks_active)
+        t.put_int("raid_omen_level", r.raid_omen_level)
+        t.put_int("groups_spawned", r.groups_spawned)
+        t.put_int("cooldown_ticks", r.cooldown_ticks)
+        t.put_int("post_raid_ticks", r.post_raid_ticks)
+        t.put("total_health", nbt.Tag.Float { value: r.total_health })
+        t.put_int("group_count", r.num_groups)
+        t.put_string("status", raid_status_name(r.status))
+        t.put("center", nbt.Tag.IntArray { value: [r.center.x, r.center.y, r.center.z] })
+        let heroes: Vec<nbt.Tag> = []
+        for u in uuid_set_order(r.heroes) { heroes.push(uuid_tag(u)) }
+        t.put("heroes_of_the_village", if heroes.is_empty() { nbt.Tag.empty_list(.End) } else { nbt.Tag.list(heroes) })
+        items.push(nbt.Tag.compound(t))
+    }
+    if !items.is_empty() { c.put("raids", nbt.Tag.list(items)) }
+    c.put_int("next_id", rs.next_id)
+    c.put_int("tick", rs.tick)
+    c
+}
+
+/// Reads `raids.dat` data; the raid randoms come from `seed`.
+pub fn raids_of(c: nbt.Compound, mut seed: core.LegacyRandom) -> Raids {
+    let rs = Raids { next_id: (c.get_i64("next_id") ?? 1).to_i32(), tick: (c.get_i64("tick") ?? 0).to_i32() }
+    let .Some(items) = c.get_list("raids") else { return rs }
+    for x in items {
+        let .Some(t) = x.as_compound() else { continue }
+        let center = match t.get("center") {
+            .Some(v) => match v.to_owned() {
+                .IntArray { value } => if value.len() == 3 { core.BlockPos { x: value[0], y: value[1], z: value[2] } } else { continue },
+                _ => continue,
+            },
+            .None => continue,
+        }
+        let rnd = core.LegacyRandom.new(seed.next_long())
+        let uuid = core.Uuid { hi: rnd.next_long().to_u64(), lo: rnd.next_long().to_u64() }
+        let r = Raid {
+            id: (t.get_i64("id") ?? 0).to_i32(), center, num_groups: (t.get_i64("group_count") ?? 0).to_i32(),
+            started: (t.get_i64("started") ?? 0) != 0, active: (t.get_i64("active") ?? 0) != 0,
+            ticks_active: t.get_i64("ticks_active") ?? 0, raid_omen_level: (t.get_i64("raid_omen_level") ?? 0).to_i32(),
+            groups_spawned: (t.get_i64("groups_spawned") ?? 0).to_i32(), cooldown_ticks: (t.get_i64("cooldown_ticks") ?? 0).to_i32(),
+            post_raid_ticks: (t.get_i64("post_raid_ticks") ?? 0).to_i32(), total_health: (match t.get("total_health") {
+                .Some(v) => v.as_f64() ?? 0.0,
+                .None => 0.0,
+            }).to_f32(),
+            status: raid_status_of(t.get_str("status") ?? "ongoing"),
+            bar: BossBar { uuid, name: translatable("event.minecraft.raid") }, random: rnd,
+        }
+        if t.get_list("heroes_of_the_village") is .Some(hs) {
+            for h in hs {
+                if uuid_of_tag(h.clone()) is .Some(u) { r.heroes.push(u) }
+            }
+        }
+        rs.list.push(r)
+    }
+    rs
+}

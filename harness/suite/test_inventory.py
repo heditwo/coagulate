@@ -1,4 +1,5 @@
 import json
+import struct
 from pathlib import Path
 import tempfile
 import unittest
@@ -39,6 +40,40 @@ class InventoryInputs(unittest.TestCase):
         self.write_trace(*frames)
         return missing_actions(self.path, self.rows, "probe")
 
+    @patch("harness.suite.inventory.registry_entries", return_value={"minecraft:pig": {"protocol_id": 7}})
+    def test_interact_requires_the_nearest_visible_target(self, _):
+        def update(name, payload):
+            raw = encode_varint(CLIENTBOUND["play"].index(name)) + payload
+            return frame("play", "s2c", name) | {"hex": raw.hex()}
+
+        def spawn(entity, kind, x):
+            return update("add_entity", bytes([entity]) + bytes(16) + bytes([kind])
+                          + struct.pack(">ddd", x, 65, 0) + bytes(5))
+
+        self.rows[1:] = [{"kind": "interact", "input": ["probe", "minecraft:pig"], "start": 1}]
+        position = frame("play", "c2s", "accept_teleportation") | {
+            "hex": (bytes(2) + struct.pack(">dddff", 10, 65, 0, 0, 0)).hex()}
+        near, far = spawn(2, 7, 11), spawn(3, 7, 14)
+        hit = frame("play", "c2s", "interact") | {"t": 1.1, "hex": "1a02000000"}
+        self.assertEqual(self.failures(position, near, far, hit), [])
+        self.assertEqual(self.failures(position, near, far, update("remove_entities", b"\x01\x02"),
+                                       hit | {"hex": "1a03000000"}), [])
+        for packets in ((near, hit), (position, hit, near), (position, near), (position, near, hit, hit),
+                        (position, spawn(2, 8, 11), hit), (position, spawn(2, 7, float("nan")), hit),
+                        (position, near, update("remove_entities", b"\x01\x02"), hit),
+                        (position, near, update("respawn", b""), hit)):
+            self.assertTrue(self.failures(*packets))
+        for raw in ("1a03000000", "1a02010000", "1a02000100", "1a02000001", "1a0200", "1a0200000000", "0002000000"):
+            self.assertEqual(self.failures(position, near, far, hit | {"hex": raw}), [1])
+        self.rows[1]["kind"] = "attack"
+        attack = hit | {"name": "attack", "hex": "0102"}
+        swing = hit | {"name": "punch", "hex": "2e", "t": 1.2}
+        self.assertEqual(self.failures(position, near, far, attack, swing), [])
+        for packets in ((attack,), (swing,), (swing, attack), (attack, attack, swing),
+                        (attack | {"hex": "0103"}, swing), (attack | {"hex": "010200"}, swing),
+                        (hit, swing), (hit, attack, swing), (attack, swing | {"hex": "2e00"})):
+            self.assertEqual(self.failures(position, near, far, *packets), [1])
+
     def test_setup_hand_needs_the_requested_stack(self):
         prefix = "Probe has the following entity data: "
         stack = '{count:1,Slot:0b,id:"minecraft:stone"}'
@@ -57,15 +92,24 @@ class InventoryInputs(unittest.TestCase):
         self.assertEqual(self.failures(self.close, self.drop), [])
         self.assertEqual(self.failures(), [1, 2])
         self.assertEqual(self.failures(self.close, self.drop, self.drop), [2])
-        self.assertEqual(self.failures(self.close, self.drop | {"t": 1.9}), [2])
+        self.assertEqual(self.failures(self.close, self.drop | {"t": 1.9}), [1, 2])
         self.assertEqual(self.failures(self.close | {"dir": "s2c"}, self.drop), [1])
+
+    def test_unplanned_actions_fail_even_when_all_expected_packets_arrive(self):
+        punch = frame("play", "c2s", "punch") | {"t": 1.2, "hex": "2e"}
+        self.assertEqual(self.failures(self.close, punch, self.drop), [1])
+        self.assertEqual(self.failures(self.close, self.drop, self.close | {"t": 2.2}), [2])
+        self.rows = self.rows[:1]
+        self.assertEqual(self.failures(self.drop), [0])
+        self.assertEqual(self.failures(punch), [0])
+        self.assertEqual(self.failures(), [])
 
     def test_barrier_bounds_override_packet_time(self):
         ping = frame("play", "c2s", "ping_request", (BARRIER_PING + 1).to_bytes(8, "big"))
         ping["hex"] = "26" + ping["hex"][2:]
         self.assertEqual(self.failures(self.close | {"t": 2.0001}, ping, self.drop), [])
         self.assertEqual(self.failures(self.close, ping, self.drop | {"t": 1.9999}), [])
-        self.assertEqual(self.failures(ping, self.close, self.drop), [1])
+        self.assertEqual(self.failures(ping, self.close, self.drop), [1, 2])
 
     def test_click_uses_the_open_menu_and_latest_state(self):
         def update(name, payload):

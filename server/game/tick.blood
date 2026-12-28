@@ -8,6 +8,7 @@ pub const MAX_LAG_NS: u64 = 2000000000
 
 pub enum Request {
     Services(coagulate.online.Services)
+    CheckDuplicate { conn: u64, uuid: core.Uuid }
     Command { conn: u64, request_id: i32, line: str }
     /// A client finished configuration.
     Join { conn: u64, joined: coagulate.session.Joined }
@@ -20,7 +21,10 @@ pub enum Request {
 pub enum Reply {
     CommandOutput { conn: u64, request_id: i32, text: str }
     Players { online: u64, max: u64 }
+    Status { secure: bool, sample: Vec<(core.Uuid, str)> }
+    BanChange(coagulate.session.BanChange)
     LoginAccess(coagulate.session.LoginAccess)
+    LoginReady { conn: u64 }
     /// Framed packets for a game connection; `close` ends it after them.
     Send { conn: u64, bytes: Vec<u8>, close: bool }
     Stopped { ticks: u64 }
@@ -36,6 +40,9 @@ pub struct Completion {
 }
 
 pub struct Link {
+    retry_files_at: u64 = 0
+    failed_files: u64 = 0
+    status: StatusCache = StatusCache {}
     unsent_bytes: u64 = 0
     requests: std.sync.Receiver<Request>
     replies: std.sync.Sink<Reply>
@@ -66,6 +73,8 @@ priv fn payload_size(reply: Reply) -> u64 {
     match reply {
         .Send { bytes, .. } => bytes.len(),
         .CommandOutput { text, .. } => text.len(),
+        .BanChange(change) => change.size(),
+        .Status { sample, .. } => sample.len() * 80,
         .LoginAccess(a) => 16 * (a.allowed.len() + a.bypass.len()),
         _ => 0,
     }
@@ -154,18 +163,27 @@ priv fn log_level_saves() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+priv fn log_save_warnings(mut link: Link) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    for line in move std.mem.take(mut link.world.core.save_warnings) {
+        coagulate.log.warn("Server thread", line)
+    }
+}
+
 /// True when the save wrote everything.
 priv fn save_world(mut link: Link) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     link.world.core.save_request = 0
+    flush_files(mut link, true)
     let problem: str = try { let _ = link.world.save(wall_ms())?; "" } catch {
         std.sys.IoError { path, kind } => "${path}: ${kind}",
         coagulate.persist.ChunkSaveError { message } => message,
     }
+    let encoded = link.world.core.save_warnings.is_empty()
+    log_save_warnings(mut link)
     if !problem.is_empty() {
         coagulate.log.error("Server thread", "Cannot save the world: ${problem}")
         return false
     }
-    true
+    encoded && link.world.core.files.is_empty()
 }
 
 priv fn write_ops(mut link: Link) needs { std.sys.Fs, std.sys.Stdio } {
@@ -187,11 +205,55 @@ priv fn tick_interval(link: Link) -> u64 {
 priv fn report_players(mut link: Link, before: u64) {
     let online = link.world.players.len()
     if online != before {
+        link.status.last_update = .None
         send_reply(mut link, .Players { online, max: link.world.core.settings.max_players })
     }
 }
 
-/// Handles one request. Answers whether the loop must stop.
+fn write_pending_files(mut files: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if files.is_empty() { return }
+    let seen: Set<str> = Set.new()
+    let latest: Vec<(str, Vec<u8>)> = []
+    files.reverse()
+    for (path, data) in move std.mem.take(mut files) {
+        if seen.contains(path) { continue }
+        seen.insert(path.clone())
+        latest.push((move path, move data))
+    }
+    latest.reverse()
+    let failure: Option<std.sys.IoError> = .None
+    for item in move latest {
+        let batch: Vec<(str, Vec<u8>)> = [move item]
+        if (try coagulate.game.write_files(batch)) is .Err(e) {
+            for pending in move batch { files.push(move pending) }
+            if failure.is_none() { failure = .Some(e) }
+        }
+    }
+    if failure is .Some(e) { fail e }
+}
+
+priv fn flush_files(mut link: Link, force: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if link.world.core.files.is_empty() { return }
+    let now = std.sys.Clock.now()
+    if !force && now < link.retry_files_at && link.world.core.files.len() == link.failed_files { return }
+    if (try write_pending_files(mut link.world.core.files)) is .Err(e) {
+        if force || now >= link.retry_files_at {
+            coagulate.log.error("Server thread", "Cannot save files: ${e}")
+            link.retry_files_at = now + 1000000000
+        }
+    }
+    link.failed_files = link.world.core.files.len()
+}
+
+priv fn player_save_pending(link: Link, uuid: core.Uuid) -> bool {
+    if link.world.core.files.is_empty() { return false }
+    let dir = link.world.core.settings.world_dir.clone()
+    let data = coagulate.game.player_data_path(dir, uuid)
+    let stats = coagulate.game.player_stats_path(dir, uuid)
+    let progress = coagulate.game.player_advancements_path(dir, uuid)
+    link.world.core.files.any { file => file.0 == data || file.0 == stats || file.0 == progress }
+}
+
 priv fn flush_logs(mut link: Link) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     for line in move std.mem.take(mut link.world.core.packet_errors) {
         coagulate.log.error("Server thread", line)
@@ -199,18 +261,15 @@ priv fn flush_logs(mut link: Link) needs { std.sys.Clock, std.sys.Fs, std.sys.St
     for line in move std.mem.take(mut link.world.core.logs) {
         coagulate.log.info("Server thread", line)
     }
-    let files = std.mem.take(mut link.world.core.files)
-    let written = try coagulate.game.write_files(files)
-    if written is .Err(e) {
-        coagulate.log.error("Server thread", "Cannot save player data: ${e}")
-    }
+    log_save_warnings(mut link)
+    flush_files(mut link, false)
 }
 
 /// whitelist on/off writes server.properties; whitelist reload reads whitelist.json again.
 priv fn white_list_files(mut link: Link) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if link.world.core.whitelist_reload {
         link.world.core.whitelist_reload = false
-        link.world.core.whitelist = coagulate.game.parse_whitelist(std.bytes.to_str(std.sys.Fs.read(coagulate.serverfiles.WHITELIST) ?? []) ?? "")
+        link.world.core.whitelist = coagulate.game.parse_whitelist(std.bytes.to_str(std.sys.Fs.read(coagulate.serverfiles.path(link.world.core.settings.player_dir, coagulate.serverfiles.WHITELIST)) ?? []) ?? "")
     }
     if link.world.core.white_list_changed {
         link.world.core.white_list_changed = false
@@ -246,6 +305,25 @@ priv fn saved_player(link: Link, uuid: core.Uuid) -> Option<coagulate.game.Saved
     coagulate.game.read_player(data, stats, advancements)
 }
 
+priv fn publish_bans(mut link: Link) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if link.world.core.ban_changes.is_empty() { return }
+    let changes = std.mem.take(mut link.world.core.ban_changes)
+    for ip in [false, true] {
+        if !changes.any({ change => change.ip == ip }) { continue }
+        let now = link.world.core.wall_ms
+        let (name, text) = if ip {
+            (coagulate.serverfiles.BANNED_IPS, coagulate.game.bans_json(link.world.core.bans.ips, true, now))
+        } else {
+            (coagulate.serverfiles.BANNED_PLAYERS, coagulate.game.bans_json(link.world.core.bans.players, false, now))
+        }
+        let path = coagulate.serverfiles.path(link.world.core.settings.player_dir, name)
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))) is .Err(e) {
+            coagulate.log.error("Server thread", "Cannot save ${path}: ${e}")
+        }
+    }
+    for change in move changes { send_reply(mut link, .BanChange(change)) }
+}
+
 priv fn finish_command(mut link: Link) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let reply = if link.world.core.save_request > 0 {
         let saved = save_world(mut link)
@@ -255,6 +333,7 @@ priv fn finish_command(mut link: Link) -> str needs { std.sys.Clock, std.sys.Fs,
         || link.world.core.whitelist_reload || link.world.core.whitelist_entries_changed
     if link.world.core.ops_changed { write_ops(mut link) }
     white_list_files(mut link)
+    publish_bans(mut link)
     if changed {
         link.world.core.whitelist_entries_changed = false
         let access = link.world.core.login_access()
@@ -268,6 +347,7 @@ fn handle(mut link: Link, move request: Request) -> bool needs { blocks.Host, st
     let out: Vec<coagulate.game.Outgoing> = []
     let stop = match request {
         .Command { conn, request_id, line } => {
+            link.world.core.wall_ms = wall_ms()
             link.world.prepare_profiles(line, .None)
             let text = link.world.perform_command(line)
             text.push(finish_command(mut link))
@@ -277,10 +357,22 @@ fn handle(mut link: Link, move request: Request) -> bool needs { blocks.Host, st
             send_reply(mut link, .CommandOutput { conn, request_id, text })
             link.world.core.stopping
         },
+        .CheckDuplicate { conn, uuid } => {
+            link.world.disconnect_duplicates(uuid, mut out)
+            false
+        },
         .Join { conn, joined } => {
-            match saved_player(link, joined.uuid) {
-                .Some(s) => link.world.join_saved(conn, joined, .Some(s), now_ms(), mut out),
-                .None => link.world.join(conn, joined, now_ms(), mut out),
+            link.world.core.wall_ms = wall_ms()
+            if player_save_pending(link, joined.uuid) { flush_files(mut link, true) }
+            if link.world.reject_join(conn, joined) is .Some(rejected) {
+                out.push(rejected)
+            } else if player_save_pending(link, joined.uuid) {
+                link.world.kick(conn, coagulate.game.translated("multiplayer.disconnect.invalid_player_data"), mut out)
+            } else {
+                match saved_player(link, joined.uuid) {
+                    .Some(s) => link.world.join_saved(conn, joined, .Some(s), now_ms(), mut out),
+                    .None => link.world.join(conn, joined, now_ms(), mut out),
+                }
             }
             false
         },
@@ -309,6 +401,7 @@ fn handle(mut link: Link, move request: Request) -> bool needs { blocks.Host, st
     flush(mut link, out)
     flush_logs(mut link)
     report_players(mut link, before)
+    if request is .CheckDuplicate { conn, .. } { send_reply(mut link, .LoginReady { conn }) }
     stop
 }
 
@@ -369,6 +462,7 @@ pub fn run(move link: Link) -> Completion needs { blocks.Host, std.sys.Clock, st
         flush(mut link, out)
         flush_logs(mut link)
         report_players(mut link, before)
+        if link.status.refresh(link.world, started) is .Some(update) { send_reply(mut link, update) }
         if ticks == 0 {
             // Vanilla saves the levels once right after it starts.
             log_level_saves()
@@ -384,11 +478,12 @@ pub fn run(move link: Link) -> Completion needs { blocks.Host, std.sys.Clock, st
                 std.sys.IoError { path, kind } => "${path}: ${kind}",
                 coagulate.persist.ChunkSaveError { message } => message,
             }
+            log_save_warnings(mut link)
             if !problem.is_empty() {
                 coagulate.log.error("Server thread", "Cannot save the world: ${problem}")
             }
         }
-        let written = try link.world.write_pending_chunks(wall_ms())
+        let written = try link.world.write_pending_chunks(coagulate.game.OVERWORLD, wall_ms())
         if written is .Err(e) {
             coagulate.log.error("Server thread", "Cannot save chunks: ${e}")
         }

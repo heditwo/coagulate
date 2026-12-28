@@ -28,31 +28,32 @@ pub struct StatusInfo {
     max_players: u64
     online_players: u64
     enable_status: bool = true
+    enable_legacy_status: bool = true
+    secure: bool = false
+    contact: str = ""
+    sample: Vec<(core.Uuid, str)> = []
 }
 
 /// Login settings from server.properties.
 pub struct JoinPolicy {
     online_mode: bool = false
     accepts_transfers: bool = false
+    check_duplicates: bool = false
     /// `network-compression-threshold`; a negative value turns compression off.
     compression_threshold: i32 = 256
     /// Vanilla sends "vanilla"; a server that sends anything else is a modified server to the client.
     brand: str = "vanilla"
-    /// Mixed into the Login Finished session id, so that ids differ between server runs.
-    session_salt: u64 = 0
+    session_id: core.Uuid = core.Uuid.nil()
     access: LoginAccess = LoginAccess {}
+    bans: Bans = Bans {}
+    wall_ms: i64 = 0
+    now_ms: u64 = 0
 }
 
 pub struct LoginAccess {
     white_list: bool = false
     allowed: Vec<core.Uuid> = []
     bypass: Vec<core.Uuid> = []
-}
-
-pub fn LoginAccess.refusal(access: LoginAccess, uuid: core.Uuid, info: StatusInfo) -> Option<str> {
-    if access.white_list && !access.allowed.contains(uuid) { return .Some("multiplayer.disconnect.not_whitelisted") }
-    if info.online_players >= info.max_players && !access.bypass.contains(uuid) { return .Some("multiplayer.disconnect.server_full") }
-    .None
 }
 
 /// The Configuration packets that are the same for every client, framed once at start-up with
@@ -69,12 +70,15 @@ pub fn Assets.empty() -> Assets {
 
 /// What the game thread needs about a new player.
 pub struct Joined {
+    latency_ms: i32 = 0
+    peer_ip: str = ""
     properties: Vec<protocol.ProfileProperty> = []
     name: str
     uuid: core.Uuid
     view_distance: u8
     chat_mode: protocol.ChatMode = .Enabled
     text_filtering: bool = false
+    allow_listing: bool = false
     skin_parts: u8 = 0x7F
     /// The client's address as vanilla logs it ("/127.0.0.1:54321").
     address: str = ""
@@ -86,16 +90,22 @@ pub enum Event {
 }
 
 pub struct Session {
+    heartbeat: Heartbeat = Heartbeat {}
     state: State = .Handshaking
     protocol: i32 = 0
     failed_packet: str = ""
+    pending_login: Vec<u8> = []
+    peer_ip: str = ""
+    legacy_checked: bool = false
     status_sent: bool = false
+    status_snapshot: str = ""
     compression: protocol.Compression = protocol.Compression.disabled()
     name: str = ""
     uuid: core.Uuid = core.Uuid.nil()
     view_distance: u8 = DEFAULT_VIEW_DISTANCE
     chat_mode: protocol.ChatMode = .Enabled
     text_filtering: bool = false
+    allow_listing: bool = false
     skin_parts: u8 = 0x7F
     known_core: bool = false
 }
@@ -144,8 +154,25 @@ pub fn json_string(mut out: str, text: str) {
 pub fn status_json(info: StatusInfo) -> str {
     let out = "{\"description\":"
     json_string(mut out, info.motd)
-    out.push(",\"players\":{\"max\":${info.max_players},\"online\":${info.online_players}}")
-    out.push(",\"version\":{\"name\":\"${MINECRAFT_VERSION}\",\"protocol\":${PROTOCOL_VERSION}}}")
+    out.push(",\"players\":{\"max\":${info.max_players},\"online\":${info.online_players}")
+    if !info.sample.is_empty() {
+        out.push(",\"sample\":[")
+        for i in 0..info.sample.len() {
+            if i > 0 { out.push(",") }
+            let (id, name) = info.sample[i]
+            out.push("{\"id\":\"${id.text()}\",\"name\":")
+            json_string(mut out, name)
+            out.push("}")
+        }
+        out.push("]")
+    }
+    out.push("},\"version\":{\"name\":\"${MINECRAFT_VERSION}\",\"protocol\":${PROTOCOL_VERSION}}")
+    if info.secure { out.push(",\"enforcesSecureChat\":true") }
+    if !info.contact.is_empty() {
+        out.push(",\"contact\":")
+        json_string(mut out, info.contact)
+    }
+    out.push("}")
     out
 }
 
@@ -197,8 +224,8 @@ pub fn encoding_failure(mut s: Session, mut out: std.bytes.Bytes, state: vanilla
     outcome_of(push_disconnect(mut out, state, coagulate.packets.failure_text(message), compression), .Finish)
 }
 
-priv fn push_status_response(mut out: std.bytes.Bytes, info: StatusInfo) -> bool {
-    let encoded = try protocol.StatusResponse { json: status_json(info) }.payload()
+priv fn push_status_response(mut out: std.bytes.Bytes, move json: str) -> bool {
+    let encoded = try protocol.StatusResponse { json }.payload()
     let .Some(payload) = encoded.ok() else { return false }
     push_payload(mut out, payload, protocol.Compression.disabled())
 }
@@ -207,7 +234,7 @@ priv fn outcome_of(sent: bool, then: Outcome) -> Outcome {
     if sent { then } else { .Drop }
 }
 
-priv fn refuse_login(s: Session, mut out: std.bytes.Bytes, json: str) -> Outcome {
+pub fn refuse_login(s: Session, mut out: std.bytes.Bytes, json: str) -> Outcome {
     outcome_of(push_payload(mut out, coagulate.packets.login_disconnect(json), s.compression), .Finish)
 }
 
@@ -229,6 +256,7 @@ priv fn handle_handshake(mut s: Session, body: [u8], info: StatusInfo, policy: J
             if !info.enable_status {
                 return .Drop
             }
+            s.status_snapshot = status_json(info)
             s.state = .Status
             .Open
         },
@@ -247,7 +275,7 @@ priv fn handle_handshake(mut s: Session, body: [u8], info: StatusInfo, policy: J
     }
 }
 
-priv fn handle_status(mut s: Session, body: [u8], info: StatusInfo, mut out: std.bytes.Bytes) -> Outcome {
+priv fn handle_status(mut s: Session, body: [u8], mut out: std.bytes.Bytes) -> Outcome {
     let decoded = try protocol.decode_status_serverbound(body)
     let .Some(packet) = decoded.ok() else { return .Drop }
     match packet {
@@ -257,7 +285,7 @@ priv fn handle_status(mut s: Session, body: [u8], info: StatusInfo, mut out: std
                 return .Drop
             }
             s.status_sent = true
-            outcome_of(push_status_response(mut out, info), .Open)
+            outcome_of(push_status_response(mut out, std.mem.take(mut s.status_snapshot)), .Open)
         },
         .Ping(ping) => {
             let pong = protocol.PongResponse { payload: ping.payload }.payload()
@@ -268,48 +296,43 @@ priv fn handle_status(mut s: Session, body: [u8], info: StatusInfo, mut out: std
 
 pub const UNEXPECTED_QUERY: str = "multiplayer.disconnect.unexpected_query_response"
 
-priv fn unexpected_cookie(s: Session, state: vanilla.packet.State, body: [u8], mut out: std.bytes.Bytes) -> Outcome {
-    let r = rest_after_id(body)
-    if (try protocol.CookieResponse.decode(mut r)).is_err() || r.remaining() != 0 { return .Drop }
-    outcome_of(push_disconnect(mut out, state, coagulate.game.translated(UNEXPECTED_QUERY), s.compression), .Finish)
-}
-
-pub fn invalid_username(s: Session, mut out: std.bytes.Bytes) -> Outcome {
-    let reason = json_translate("disconnect.genericReason", ["Internal Exception: java.lang.IllegalStateException: Invalid characters in username"])
-    refuse_login(s, mut out, reason)
-}
-
 priv fn handle_login(mut s: Session, body: [u8], info: StatusInfo, policy: JoinPolicy, mut out: std.bytes.Bytes) -> Outcome {
-    let decoded = try protocol.decode_login_serverbound(body)
-    let .Ok(packet) = decoded else { return .Drop }
-    if packet is .PluginResponse(_) | .CookieResponse(_) { return refuse_login(s, mut out, json_translate(UNEXPECTED_QUERY, [])) }
-    let .Start(start) = packet else { return .Drop }
+    let packet = protocol.decode_login_serverbound(body) catch { e => return login_decode_error(s, body, e, mut out) }
+    let .Start(start) = packet else { return unexpected_login(mut s, policy, packet, mut out) }
     let name = start.name
     if !coagulate.offline.valid_name(name) {
-        return invalid_username(s, mut out)
+        return login_state_error(s, mut out, "Invalid characters in username")
     }
     if policy.online_mode {
         return .Drop
     }
     let uuid = core.offline_uuid(name)
-    if policy.access.refusal(uuid, info) is .Some(key) {
-        return refuse_login(s, mut out, json_translate(key, []))
+    if policy.refusal(uuid, s.peer_ip, info) is .Some(reason) {
+        return refuse_login(s, mut out, reason)
     }
     s.name = name.clone()
     s.uuid = uuid
-    // 26.4: Setup Compression and Login Finished go out uncompressed; compression starts in both
-    // directions after Login Acknowledged.
+    finish_login(mut s, policy, [], mut out)
+}
+
+pub fn finish_login(mut s: Session, policy: JoinPolicy, properties: Vec<protocol.ProfileProperty>, mut out: std.bytes.Bytes) -> Outcome {
     let options: u8 = 0
     if policy.compression_threshold >= 0 {
         if !push_payload(mut out, coagulate.packets.setup_compression(policy.compression_threshold), s.compression) {
             return encoding_failure(mut s, mut out, .Login, "minecraft:setup_compression")
         }
-        options |= coagulate.packets.LOGIN_OPTION_COMPRESSION
+        options = protocol.OPTION_COMPRESSION
     }
-    s.state = .LoginAck
-    let session_id = core.Uuid { hi: s.uuid.hi ^ policy.session_salt, lo: s.uuid.lo.rotate_left(29) ^ policy.session_salt }
-    if !push_payload(mut out, coagulate.packets.login_finished(s.uuid, s.name, session_id, options), s.compression) {
+    let packet = coagulate.packets.login_finished(s.uuid, s.name, properties, policy.session_id, options)
+    let framed = std.bytes.Bytes.new()
+    if !push_payload(mut framed, packet, s.compression) {
         return encoding_failure(mut s, mut out, .Login, "minecraft:login_finished")
+    }
+    if policy.check_duplicates {
+        s.pending_login = framed.view_of().to_vec()
+    } else {
+        out.push_bytes(framed.view_of())
+        s.state = .LoginAck
     }
     .Open
 }
@@ -320,52 +343,37 @@ priv fn packet_name(state: vanilla.packet.State, body: [u8]) -> Option<str> {
     coagulate.packets.in_name(state, id)
 }
 
-priv fn rest_after_id(body: [u8]) -> protocol.Reader {
-    let r = protocol.Reader.new(body)
-    let _ = r.packet_id() ?? 0
-    r
+priv fn configuration_error(s: Session, mut out: std.bytes.Bytes) -> Outcome {
+    outcome_of(push_disconnect(mut out, .Configuration, coagulate.game.translated("disconnect.packetError"), s.compression), .Finish)
 }
 
-/// Serverbound Configuration packets that may come at any time in that state.
-priv fn handle_common_config(mut s: Session, name: str, body: [u8]) -> Outcome {
-    if name == "minecraft:client_information" {
-        let r = rest_after_id(body)
-        let read = try protocol.ClientInformation.decode(mut r)
-        let .Some(info) = read.ok() else { return .Drop }
-        s.view_distance = coagulate.inbound.clamp_view(info.view_distance)
-        s.skin_parts = info.skin_parts
-        s.chat_mode = info.chat_mode
-        s.text_filtering = info.text_filtering
+priv fn handle_configuration(mut s: Session, now: u64, body: [u8], assets: Assets, mut out: std.bytes.Bytes, mut events: Vec<Event>) -> Outcome {
+    let packet = protocol.decode_configuration_serverbound(body) catch { e => return packet_decode_error(s, .Configuration, body, e, mut out) }
+    match packet {
+        .ClientInformation(info) => {
+            s.view_distance = coagulate.inbound.clamp_view(info.view_distance)
+            s.skin_parts = info.skin_parts
+            s.chat_mode = info.chat_mode
+            s.text_filtering = info.text_filtering
+            s.allow_listing = info.allow_server_listings
+        },
+        .CookieResponse(_) => return outcome_of(push_disconnect(mut out, .Configuration, coagulate.game.translated(UNEXPECTED_QUERY), s.compression), .Finish),
+        .KeepAlive(reply) => if !s.heartbeat.accept(reply.id, now) { return configuration_timeout(s, mut out) },
+        .KnownPacks(packs) => {
+            if s.state != .KnownPacks { return configuration_error(s, mut out) }
+            s.known_core = packs == protocol.KnownPacks.vanilla()
+            out.push_bytes(if s.known_core { assets.known.view_of() } else { assets.full.view_of() })
+            s.state = .FinishAck
+        },
+        .AcknowledgeFinish => {
+            if s.state != .FinishAck { return configuration_error(s, mut out) }
+            s.state = .Play
+            events.push(.Join(Joined { latency_ms: s.heartbeat.latency_ms, name: s.name.clone(), uuid: s.uuid, view_distance: s.view_distance, skin_parts: s.skin_parts, chat_mode: s.chat_mode, text_filtering: s.text_filtering, allow_listing: s.allow_listing }))
+        },
+        .AcceptCodeOfConduct => return configuration_error(s, mut out),
+        _ => {},
     }
-    // Brand, mod_list, keep alive, pong, resource pack and cookie answers need no action.
     .Open
-}
-
-priv fn handle_configuration(mut s: Session, body: [u8], assets: Assets, mut out: std.bytes.Bytes, mut events: Vec<Event>) -> Outcome {
-    let .Some(name) = packet_name(.Configuration, body) else { return .Drop }
-    if name == "minecraft:cookie_response" { return unexpected_cookie(s, .Configuration, body, mut out) }
-    if name == "minecraft:select_known_packs" {
-        if s.state != .KnownPacks {
-            return .Drop
-        }
-        let r = rest_after_id(body)
-        let read = try coagulate.packets.read_known_packs(mut r)
-        let .Some(packs) = read.ok() else { return .Drop }
-        // Vanilla asks for an exact match before it leaves the NBT out.
-        s.known_core = packs.len() == 1 && packs[0] == coagulate.packets.vanilla_core_pack()
-        out.push_bytes(if s.known_core { assets.known.view_of() } else { assets.full.view_of() })
-        s.state = .FinishAck
-        return .Open
-    }
-    if name == "minecraft:finish_configuration" {
-        if s.state != .FinishAck {
-            return .Drop
-        }
-        s.state = .Play
-        events.push(.Join(Joined { name: s.name.clone(), uuid: s.uuid, view_distance: s.view_distance, skin_parts: s.skin_parts, chat_mode: s.chat_mode, text_filtering: s.text_filtering }))
-        return .Open
-    }
-    handle_common_config(mut s, name, body)
 }
 
 /// Handles one packet payload (packet id first). Replies go to `out`, news for the game thread
@@ -373,32 +381,38 @@ priv fn handle_configuration(mut s: Session, body: [u8], assets: Assets, mut out
 pub fn handle_packet(mut s: Session, body: [u8], info: StatusInfo, policy: JoinPolicy, assets: Assets, mut out: std.bytes.Bytes, mut events: Vec<Event>) -> Outcome {
     match s.state {
         .Handshaking => handle_handshake(mut s, body, info, policy, mut out),
-        .Status => handle_status(mut s, body, info, mut out),
+        .Status => handle_status(mut s, body, mut out),
         .Login => handle_login(mut s, body, info, policy, mut out),
         .LoginAck => {
-            let .Ok(packet) = try protocol.decode_login_serverbound(body) else { return .Drop }
-            if packet is .PluginResponse(_) | .CookieResponse(_) { return refuse_login(s, mut out, json_translate(UNEXPECTED_QUERY, [])) }
-            if packet != .Acknowledged { return .Drop }
+            let packet = protocol.decode_login_serverbound(body) catch { e => return login_decode_error(s, body, e, mut out) }
+            if packet != .Acknowledged { return unexpected_login(mut s, policy, packet, mut out) }
             if policy.compression_threshold >= 0 {
                 s.compression = protocol.Compression.with_threshold(policy.compression_threshold)
             }
+            s.heartbeat.sent_ms = policy.now_ms
             s.state = .KnownPacks
             if !push_configuration_start(s, policy, mut out) {
                 return encoding_failure(mut s, mut out, .Configuration, "minecraft:custom_payload")
             }
             .Open
         },
-        .KnownPacks | .FinishAck => handle_configuration(mut s, body, assets, mut out, mut events),
+        .KnownPacks | .FinishAck => handle_configuration(mut s, policy.now_ms, body, assets, mut out, mut events),
         .Play => {
             let name = packet_name(.Play, body)
-            if name == .Some("minecraft:cookie_response") { return unexpected_cookie(s, .Play, body, mut out) }
-            if name == .Some("minecraft:ping_request") {
-                let .Ok(.PingRequest(ping)) = try protocol.decode_play_serverbound(body) else { return .Drop }
+            if name == .Some("minecraft:ping_request") || name == .Some("minecraft:cookie_response") || name == .Some("minecraft:configuration_acknowledged") {
+                let decoded = protocol.decode_play_serverbound(body) catch { e => return packet_decode_error(s, .Play, body, e, mut out) }
+                if decoded is .ConfigurationAcknowledged {
+                    return packet_exception(s, .Play, "java.lang.IllegalStateException: Client acknowledged config, but none was requested", mut out)
+                }
+                if decoded is .CookieResponse(_) {
+                    return outcome_of(push_disconnect(mut out, .Play, coagulate.game.translated(UNEXPECTED_QUERY), s.compression), .Finish)
+                }
+                let .PingRequest(ping) = decoded else { return .Drop }
                 let pong = protocol.PlayClientbound.PongResponse(protocol.PlayPongResponse { time: ping.time })
                 if (try pong.payload()) is .Ok(payload) && push_payload(mut out, payload, s.compression) { return .Open }
                 return encoding_failure(mut s, mut out, .Play, "minecraft:pong_response")
             }
-            let .Some(packet) = coagulate.inbound.decode_play(body) else { return .Drop }
+            let packet = coagulate.inbound.decode_play(body) catch { e => return packet_decode_error(s, .Play, body, e, mut out) }
             if packet != .Ignored {
                 events.push(.Play(packet))
             }
@@ -417,13 +431,15 @@ pub fn Session.max_frame(s: Session) -> u64 {
 
 /// Handles every complete frame in `inbox` and removes it. Bytes of an incomplete frame stay.
 pub fn feed(mut s: Session, mut inbox: std.bytes.Bytes, info: StatusInfo, policy: JoinPolicy, assets: Assets, mut out: std.bytes.Bytes, mut events: Vec<Event>) -> Outcome {
-    if s.state == .Handshaking && inbox.len() > 0 && inbox.view_of()[0] == protocol.LEGACY_PING_BYTE {
-        return legacy_ping(inbox, info, mut out)
+    if s.state == .Handshaking && !s.legacy_checked && !inbox.is_empty() {
+        s.legacy_checked = true
+        if info.enable_status && info.enable_legacy_status && (legacy_request(inbox.view_of()) ?? false) {
+            return legacy_ping(inbox, info, mut out)
+        }
     }
     loop {
-        if policy.online_mode && s.state == .Login { break .Open }
-        let split = try protocol.split_frame_bounded(inbox, s.max_frame())
-        let .Some(found) = split.ok() else { break .Drop }
+        if !s.pending_login.is_empty() || policy.online_mode && s.state == .Login { break .Open }
+        let found = protocol.split_frame_bounded(inbox, s.max_frame()) catch { e => return frame_error(s, e, mut out) }
         match found {
             .NeedMore => break .Open,
             .Frame { start, end } => {
@@ -438,46 +454,6 @@ pub fn feed(mut s: Session, mut inbox: std.bytes.Bytes, info: StatusInfo, policy
             },
         }
     }
-}
-
-/// Answers the pre-1.7 ping (first byte 0xFE). A lone 0xFE gets the pre-1.4 form; 0xFE 0x01
-/// gets the 1.4+ form with protocol 127, as vanilla answers it.
-pub fn legacy_ping(inbox: std.bytes.Bytes, info: StatusInfo, mut out: std.bytes.Bytes) -> Outcome {
-    if !info.enable_status {
-        return .Drop
-    }
-    let data = inbox.view_of()
-    let online = clamp_i32(info.online_players)
-    let max = clamp_i32(info.max_players)
-    if data.len() >= 2 && data[1] == 0x01 {
-        let status = protocol.LegacyStatus { motd: info.motd.clone(), online_players: online, max_players: max }
-        let encoded = try status.encode()
-        let .Some(bytes) = encoded.ok() else { return .Drop }
-        out.push_bytes(bytes)
-        return .Finish
-    }
-    let text = info.motd.clone()
-    text.push("§${online}§${max}")
-    let units = protocol.utf16_units(std.bytes.of_str(text))
-    if units > 0xFFFF {
-        return .Drop
-    }
-    out.push_byte(protocol.LEGACY_KICK_BYTE)
-    out.push_u16_be(units.to_u16())
-    for c in text.chars() {
-        if c >= 0x10000 {
-            let v = c - 0x10000
-            out.push_u16_be((0xD800 + (v >> 10)).to_u16())
-            out.push_u16_be((0xDC00 + (v & 0x3FF)).to_u16())
-        } else {
-            out.push_u16_be(c.to_u16())
-        }
-    }
-    .Finish
-}
-
-priv fn clamp_i32(n: u64) -> i32 {
-    if n > 2147483647 { 2147483647 } else { n.to_i32() }
 }
 
 priv fn hex_lower(nibble: u8) -> str {

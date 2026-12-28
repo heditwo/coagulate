@@ -2,18 +2,17 @@
 
 import ast
 import itertools
-import json
 import re
 
+from .records import read_json
 from .scenario import CACHE, HARNESS
 from .entity_inputs import scenarios as entity_scenarios
+from .gametest import enclosure, grid, rotation_cases
 from .trees import tree_cases
 
-EXTRACT_SOURCE = "016b1a3d5fbf8a02"
+EXTRACT_SOURCE = "a38ed4088efe24fe50a57ee36f3342864d6d4dc313478bae9ea6512949281a6d"
 EXTRACT_ROOT = CACHE / "extract/26.4.1/by-source"
-EXTRACT = EXTRACT_ROOT / "5372781f3422e17a"
-if not EXTRACT.is_dir():
-    EXTRACT = EXTRACT_ROOT / EXTRACT_SOURCE
+EXTRACT = EXTRACT_ROOT / "73af8fd694edbeaf"
 SUFFOCATING = 1 << 6
 
 ENVIRONMENTS = ("water", "lava", "powder_snow", "cobweb", "bubble_column", "ice",
@@ -22,6 +21,28 @@ ENVIRONMENTS = ("water", "lava", "powder_snow", "cobweb", "bubble_column", "ice"
 TARGET = "@e[tag=sample,limit=1]"
 PLAYER = [{"join": "Probe"}, "gamemode creative Probe", "tp Probe 5.5 65 7.5"]
 STATE = {"state": {"client_block": ["Probe", 5, 64, 5]}}
+
+
+def check_string_table(source, key, values, width):
+    from tools.codegen.generator.common import str_array
+
+    if source.count(f"const {key}:") != 1 or str_array(key, values, width) not in source:
+        raise ValueError(f"Wrong generated string table: {key}")
+
+
+def check_captures(text_key, fields_key, rows, source, starts):
+    offsets = [0]
+    changing = []
+    for row in rows:
+        keys = row.get("varying", [])
+        if not isinstance(keys, list) or any(not isinstance(k, str) or not k for k in keys):
+            raise ValueError("Invalid varying NBT fields")
+        changing.extend(keys)
+        offsets.append(len(changing))
+    if offsets != starts or any(type(offset) is not int for offset in starts):
+        raise ValueError("Wrong varying field offsets")
+    check_string_table(source, text_key, [row.get("text", "") for row in rows], 1)
+    check_string_table(source, fields_key, changing, 3)
 
 
 def generated_tables(filename, *keys):
@@ -39,11 +60,15 @@ def registries():
             for key, a, b in zip(names, starts, starts[1:])}
 
 
+def entity_payload(kind):
+    return {"item": ',Item:{id:"minecraft:apple",count:3}',
+            "falling_block": ',BlockState:"minecraft:sand"'}.get(kind, "")
+
+
 def actor(kind, action):
     motion = {"drop": "0.0d,-0.5d,0.0d", "slide": "0.4d,0.0d,0.0d",
               "idle": "0.0d,0.0d,0.0d"}[action]
-    extra = {"item": ',Item:{id:"minecraft:apple",count:3}',
-             "falling_block": ',BlockState:"minecraft:sand"'}.get(kind, "")
+    extra = entity_payload(kind)
     y = 67 if action == "drop" else 65
     return (f'summon {kind} 5.5 {y} 5.5 '
             f'{{Tags:["sample"],UUID:[I;1,2,3,4],Motion:[{motion}]{extra}}}')
@@ -125,6 +150,11 @@ def pathing(mob, block, *, raw=False):
             "ticks": 60, "observe": observe}
 
 
+def state_spec(name, state):
+    props = ",".join(f"{k}={v}" for k, v in sorted(state.get("properties", {}).items()))
+    return name + (f"[{props}]" if props else "")
+
+
 def representatives(extract, report):
     examples = {}
     collisions = {}
@@ -135,8 +165,7 @@ def representatives(extract, report):
     for name, block in sorted(report.items()):
         for state in block["states"]:
             fields = extract["states"][state["id"]]
-            props = ",".join(f"{k}={v}" for k, v in sorted(state.get("properties", {}).items()))
-            spec = name + (f"[{props}]" if props else "")
+            spec = state_spec(name, state)
             path = fields.get("path_type_raw")
             if path not in types:
                 raise ValueError(f"Invalid path_type_raw for state {state['id']}")
@@ -163,9 +192,9 @@ FACES = ("5 63 5", "5 65 5", "5 64 4", "5 64 6", "4 64 5", "6 64 5")
 
 def extract_json(name):
     stamp = EXTRACT / "stamp-extract.sha256"
-    if not stamp.is_file() or stamp.read_text().strip()[:16] != EXTRACT_SOURCE:
+    if not stamp.is_file() or stamp.read_text().strip() != EXTRACT_SOURCE:
         raise ValueError(f"Missing or mismatched extractor stamp: {stamp}")
-    data = json.loads((EXTRACT / name).read_text())
+    data = read_json((EXTRACT / name).read_text())
     if not data:
         raise ValueError(f"No records in {EXTRACT / name}")
     return data
@@ -193,15 +222,47 @@ def check_block_tables(states):
     return props
 
 
-def block_examples():
+def check_state_report(report, blocks, count):
+    first, defaults, starts, properties, names, offsets, values = generated_tables(
+        "block_data.blood", "FIRST_STATE", "DEFAULT_OFFSET", "PROP_START", "BLOCK_PROP",
+        "PROP_NAME", "PROP_VALUE_START", "PROP_VALUE")
+    if (set(report) != set(blocks) or len(report) != len(blocks) or len(first) != len(blocks) + 1
+            or first[0] != 0 or first[-1] != count):
+        raise ValueError("Block report and generated registry disagree")
+    for index, name in enumerate(blocks):
+        states = report[name]["states"]
+        if len(states) != first[index + 1] - first[index] or not 0 <= defaults[index] < len(states):
+            raise ValueError(f"Wrong state count or default for {name}")
+        keys = properties[starts[index]:starts[index + 1]]
+        labels = [names[key] for key in keys]
+        combinations = itertools.product(*(values[offsets[key]:offsets[key + 1]] for key in keys))
+        for offset, (state, combination) in enumerate(zip(states, combinations, strict=True)):
+            if (type(state.get("id")) is not int or state["id"] != first[index] + offset
+                    or state.get("default", False) is not (offset == defaults[index])
+                    or state.get("properties", {}) != dict(zip(labels, combination, strict=True))):
+                raise ValueError(f"Wrong block state for {name} at offset {offset}")
+
+
+def block_inputs(blocks):
     report = CACHE / "datagen/26.4.1/generated/reports/blocks.json"
     data = extract_json("blocks.json")
     props = check_block_tables(data["states"])
     check_block_masks(data["states"], props)
-    return representatives(data, json.loads(report.read_text()))
+    states = read_json(report.read_text())
+    check_state_report(states, ["minecraft:" + name for name in blocks], len(data["states"]))
+    return data, states
+
+
+def block_examples(blocks):
+    return representatives(*block_inputs(blocks))
 
 
 def generated(tier, area=None):
+    if tier != "fast" and area in (None, "commands"):
+        yield from rotation_cases()
+        if tier == "exhaustive":
+            yield "commands", "test-enclosure", enclosure()
+            yield "commands", "test-grid", grid()
     if tier != "fast" and area in (None, "worldgen"):
         yield from tree_cases(tier)
     if area not in (None, "entities", "blocks", "gameplay"):
@@ -216,7 +277,7 @@ def generated(tier, area=None):
     entities = [e for e in regs["entity_type"] if e in summon]
     blocks = regs["block"]
     if area in (None, "entities") or (area == "blocks" and tier == "exhaustive"):
-        collisions, examples, paths = block_examples()
+        collisions, examples, paths = block_examples(blocks)
     if not entities or summon != set(entities):
         raise ValueError("Check the entity registry and extractor version")
     if tier == "nightly":

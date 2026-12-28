@@ -23,6 +23,10 @@ priv const INSIDE_ORDER: [InsideType; 5] = [InsideType.Freeze, InsideType.ClearF
 pub enum InsideAction {
     Type(InsideType)
     LavaHurt
+    /// `BaseFireBlock.entityInside`: the fire damage after FIRE_IGNITE.
+    FireHurt(f32)
+    /// `LayeredCauldronBlock.entityInside`'s EXTINGUISH runBefore at the cauldron (x, y, z).
+    CauldronOnFire(i32, i32, i32)
 }
 
 /// `InsideBlockEffectApplier.StepBasedCollector`.
@@ -59,11 +63,23 @@ pub fn InsideCollector.run_after(mut c: InsideCollector, t: InsideType, a: Insid
 
 pub fn InsideCollector.run_before(mut c: InsideCollector, t: InsideType, a: InsideAction) { c.before[t.index()].push(a) }
 
+/// `Entity.updateSwimming` (with the type overrides).
+pub fn EntityWorld.update_swimming(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    let swim = if e.mob.active && w.family_update_swimming(e) is .Some(v) {
+        v
+    } else if e.is_swimming() {
+        e.is_sprinting() && e.is_in_water() && e.vehicle.is_none()
+    } else {
+        e.is_sprinting() && e.is_eye_in_water() && e.vehicle.is_none() && fluid_of(block(mut lvl, e.block_x(), e.block_y(), e.block_z())) == vanilla.id.fluid.WATER
+    }
+    if swim != e.is_swimming() { e.set_shared_flag(FLAG_SWIMMING, swim) }
+}
+
 /// `Entity.isPushedByFluid`.
 pub fn pushed_by_fluid(e: Entity) -> bool { !(is_arrow(e) && arrow_in_ground(e)) && (!e.mob.active || family_pushed_by_fluid(e)) }
 
 /// `Entity.fireImmune`.
-pub fn fire_immune(e: Entity) -> bool { vanilla.entity.flag(e.type_id, .FireImmune) }
+pub fn fire_immune(e: Entity) -> bool { vanilla.entity.flag(e.type_id, .FireImmune) || is_creaking_type(e.type_id) && creaking_home(e).is_some() }
 
 /// `EntityFluidInteraction.update`.
 pub fn EntityWorld.update_fluid_trackers(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, ignore_current: bool) -> bool {
@@ -201,12 +217,11 @@ pub fn EntityWorld.update_fluid_interaction(mut w: EntityWorld, mut lvl: world.L
     any
 }
 
-/// `Entity.doWaterSplashEffect` (sounds and particles are client effects; the random draws stay).
+/// `Entity.doWaterSplashEffect` (the particles are client effects; their random draws stay).
 /// Experience orbs override `onEnterFluid` and have no splash.
 priv fn EntityWorld.water_splash(mut w: EntityWorld, mut e: Entity) {
     if e.kind is .XpOrb(_) { return }
-    let _ = e.random.next_float()
-    let _ = e.random.next_float()
+    w.play_splash_sound(mut e)
     let limit = 1.0f32 + e.width * 20.0f32
     let i: i32 = 0
     while i.to_f32() < limit {
@@ -221,6 +236,7 @@ priv fn EntityWorld.water_splash(mut w: EntityWorld, mut e: Entity) {
         let _ = e.random.next_double()
         i += 1
     }
+    w.entity_game_event(e, vanilla.id.game_event.SPLASH)
 }
 
 /// `Entity.baseTick`.
@@ -235,6 +251,7 @@ pub fn EntityWorld.base_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: En
     e.was_in_powder_snow = e.is_in_powder_snow
     e.is_in_powder_snow = false
     let _ = w.update_fluid_interaction(mut lvl, mut e)
+    w.update_swimming(mut lvl, mut e)
     if e.remaining_fire_ticks > 0 {
         if fire_immune(e) {
             e.remaining_fire_ticks = std.num.min(0i32, e.remaining_fire_ticks)
@@ -249,71 +266,95 @@ pub fn EntityWorld.base_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: En
     let on_fire = e.remaining_fire_ticks > 0
     e.set_shared_flag(FLAG_ONFIRE, on_fire || e.has_visual_fire)
     e.first_tick = false
+    if is_leashable(e) { w.tick_leash(mut lvl, mut e) }
 }
 
 @derive(Copy, Eq, Show)
-pub enum DamageKind { OnFire, InFire, Lava, Generic, Explosion, Cactus, FallingBlock, Magic, Fall, Arrow, Thrown, Trident, IndirectMagic, InWall, Drown, Freeze, Cramming, FlyIntoWall, GenericKill, OutOfWorld, MobAttack, PlayerAttack, Wither, Starve, HotFloor, Lightning, Fireball, WindCharge, MobProjectile, Fireworks, Spit }
+pub enum DamageKind { OnFire, InFire, Lava, Generic, Explosion, Cactus, FallingBlock, Magic, Fall, Arrow, Thrown, Trident, IndirectMagic, InWall, Drown, Freeze, Cramming, FlyIntoWall, GenericKill, OutOfWorld, MobAttack, PlayerAttack, Wither, Starve, HotFloor, Lightning, Fireball, WindCharge, MobProjectile, Fireworks, Spit, SonicBoom, WitherSkull, DragonBreath, BadRespawnPoint, Campfire, DryOut, EnderPearl, FallingAnvil, FallingStalactite, MaceSmash, MobAttackNoAggro, OutsideBorder, PlayerExplosion, Spear, Stalagmite, Sting, SulfurCubeHot, SweetBerryBush, Thorns, UnattributedFireball }
 
-/// `Entity.hurtServer`, dispatched by kind.
-pub fn EntityWorld.hurt(mut w: EntityWorld, mut e: Entity, kind: DamageKind, amount: f32) -> bool {
+/// `Entity.hurtServer` with a damage source of the type only.
+pub fn EntityWorld.hurt(mut w: EntityWorld, mut e: Entity, kind: DamageKind, amount: f32) -> bool { w.hurt_with_source(mut e, DamageSource { kind }, amount) }
+
+/// `Entity.hurtServer`, dispatched by kind, with the whole damage source (the responsible and
+/// the direct entity, the source position).
+pub fn EntityWorld.hurt_with_source(mut w: EntityWorld, mut e: Entity, src: DamageSource, amount: f32) -> bool {
+    if is_vehicle(e) { return w.hurt_vehicle(mut e, src, amount) }
     if e.is_removed() { return false }
-    if e.is_living() { return w.hurt_living(mut e, DamageSource { kind }, amount) }
-    if w.hurt_projectile_like(mut e, kind, amount) is .Some(r) { return r }
-    if e.kind is .Item(_) {
-        if e.permanently_invulnerable { return false }
-        if (kind == .OnFire || kind == .InFire || kind == .Lava) && fire_immune(e) { return false }
-        let s = item_state(e)
-        s.health = (s.health.to_f32() - amount).to_i32()
-        let dead = s.health <= 0
-        e.kind = .Item(s)
-        e.needs_sync = true
-        if dead { e.discard() }
-        return true
-    }
+    if e.is_living() { return w.hurt_living(mut e, src, amount) }
+    if is_block_attached(e) { return w.hurt_block_attached(mut e, src) }
+    if w.hurt_projectile_like(mut e, src, amount) is .Some(r) { return r }
+    if e.kind is .Item(_) { return w.hurt_item(mut e, src, amount) }
     false
+}
+
+/// `ItemEntity.hurtServer`.
+priv fn EntityWorld.hurt_item(mut w: EntityWorld, mut e: Entity, src: DamageSource, amount: f32) -> bool {
+    if w.invulnerable_to_base(e, src) { return false }
+    if !w.env.mob_griefing && src.entity is .Some(id) && w.is_mob_id(id) { return false }
+    let s = item_state(e)
+    s.health = (s.health.to_f32() - amount).to_i32()
+    let dead = s.health <= 0
+    e.kind = .Item(s)
+    e.needs_sync = true
+    w.entity_game_event_by(e, vanilla.id.game_event.ENTITY_DAMAGE, src.entity)
+    if dead { e.discard() }
+    true
+}
+
+/// `hurt_with_source` for one entity id.
+pub fn EntityWorld.hurt_entity(mut w: EntityWorld, id: i32, src: DamageSource, amount: f32) -> bool {
+    let .Some(taken) = w.take(id) else { return false }
+    let e = taken
+    let r = w.hurt_with_source(mut e, src, amount)
+    w.put(e)
+    r
 }
 
 /// `Entity.lavaHurt`.
 priv fn EntityWorld.lava_hurt(mut w: EntityWorld, mut e: Entity) {
     if fire_immune(e) { return }
     if w.hurt(mut e, .Lava, 4.0) && !e.is_silent() {
-        let _ = e.random.next_float()
+        let pitch = 2.0f32 + e.random.next_float() * 0.4f32
+        w.entity_sound_at(e, "minecraft:entity.generic.burn", 0.4, pitch)
     }
 }
 
-priv fn EntityWorld.run_inside_action(mut w: EntityWorld, mut e: Entity, a: InsideAction) {
+priv fn EntityWorld.run_inside_action(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity, a: InsideAction) needs { blocks.Host } {
     match a {
         .Type(t) => match t {
             .Freeze => {
                 e.is_in_powder_snow = true
             },
-            .ClearFreeze => e.data.set(DATA_TICKS_FROZEN, DataValue.Int(0)),
-            .FireIgnite => {},
+            .ClearFreeze => e.data.set(data_ticks_frozen(), DataValue.Int(0)),
+            .FireIgnite => fire_ignite(mut e),
             .LavaIgnite => {
                 if !fire_immune(e) {
                     if e.remaining_fire_ticks < 300 { e.remaining_fire_ticks = 300 }
-                    e.data.set(DATA_TICKS_FROZEN, DataValue.Int(0))
+                    e.data.set(data_ticks_frozen(), DataValue.Int(0))
                 }
             },
             .Extinguish => e.remaining_fire_ticks = std.num.min(0i32, e.remaining_fire_ticks),
         },
         .LavaHurt => w.lava_hurt(mut e),
+        .FireHurt(amount) => { let _ = w.hurt(mut e, .InFire, amount) },
+        .CauldronOnFire(x, y, z) => w.cauldron_on_fire(mut lvl, mut bcx, e, x, y, z),
     }
 }
 
 /// `Entity.applyEffectsFromBlocks(List, accumulateFallDistance)`.
-pub fn EntityWorld.apply_effects_from_blocks_list(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, movements: Vec<Movement>, accumulate: bool) {
+pub fn EntityWorld.apply_effects_from_blocks_list(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity, movements: Vec<Movement>, accumulate: bool) needs { blocks.Host } {
     if e.is_removed() || e.no_physics { return }
     let effect_pos = w.on_pos(mut lvl, e, 0.2f32)
     let effect_state = block(mut lvl, effect_pos.0, effect_pos.1, effect_pos.2)
+    if e.on_ground { w.block_step_on(mut lvl, mut bcx, mut e, effect_state, effect_pos.0, effect_pos.1, effect_pos.2) }
     let was_on_fire = e.is_on_fire()
     let prev_fire = e.remaining_fire_ticks
     let c = InsideCollector {}
-    w.check_inside_blocks(mut lvl, mut e, movements, mut c)
+    w.check_inside_blocks(mut lvl, mut bcx, mut e, movements, mut c)
     c.flush_step()
     for a in c.final_effects {
         if !e.is_alive() { break }
-        w.run_inside_action(mut e, a)
+        w.run_inside_action(mut lvl, mut bcx, mut e, a)
     }
     if !is_client_authoritative(e) && accumulate {
         let dy: f64 = 0.0
@@ -323,9 +364,13 @@ pub fn EntityWorld.apply_effects_from_blocks_list(mut w: EntityWorld, mut lvl: w
         if dy < 0.0 { e.fall_distance -= dy }
         e.fall_distance = e.fall_distance * fall_distance_multiplier(e).to_f64()
         if e.is_living() {
-            w.living_fall_check(mut lvl, mut e, effect_state)
+            w.living_fall_check(mut lvl, mut bcx, mut e, effect_state, effect_pos)
         } else {
-            w.falling_block_fall_on(mut lvl, mut e, effect_state)
+            if !(e.kind is .Boat(_)) && e.on_ground && e.fall_distance > 0.0 {
+                let fd = e.fall_distance
+                w.block_fall_on(mut lvl, mut bcx, mut e, effect_state, effect_pos, fd)
+                w.hit_ground_game_event(mut lvl, e, effect_state)
+            }
             check_fall_damage(mut e)
         }
     }
@@ -338,8 +383,8 @@ priv fn EntityWorld.extinguish_sound(mut w: EntityWorld, mut e: Entity) {
     if e.extinguish_sound_cooldown <= 0 {
         e.extinguish_sound_cooldown = 20
         if !e.is_silent() {
-            let _ = e.random.next_float()
-            let _ = e.random.next_float()
+            let pitch = 1.6f32 + (e.random.next_float() - e.random.next_float()) * 0.4f32
+            w.entity_sound_at(e, "minecraft:entity.generic.extinguish_fire", 0.7, pitch)
         }
     }
 }
@@ -355,7 +400,7 @@ priv fn fall_distance_multiplier(e: Entity) -> f32 {
 }
 
 /// `Entity.applyEffectsFromBlocks()`.
-pub fn EntityWorld.apply_effects_from_blocks(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+pub fn EntityWorld.apply_effects_from_blocks(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity) needs { blocks.Host } {
     let fin: Vec<Movement> = std.mem.take(mut e.movement_this_tick)
     if fin.is_empty() {
         fin.push(Movement { from: e.old_position(), to: e.pos })
@@ -366,16 +411,16 @@ pub fn EntityWorld.apply_effects_from_blocks(mut w: EntityWorld, mut lvl: world.
         }
     }
     e.final_movements = fin.clone()
-    w.apply_effects_from_blocks_list(mut lvl, mut e, fin, true)
+    w.apply_effects_from_blocks_list(mut lvl, mut bcx, mut e, fin, true)
 }
 
-pub fn EntityWorld.apply_effects_from_last_movements(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+pub fn EntityWorld.apply_effects_from_last_movements(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity) needs { blocks.Host } {
     let fin = e.final_movements.clone()
-    w.apply_effects_from_blocks_list(mut lvl, mut e, fin, true)
+    w.apply_effects_from_blocks_list(mut lvl, mut bcx, mut e, fin, true)
 }
 
 /// `Entity.checkInsideBlocks`.
-priv fn EntityWorld.check_inside_blocks(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, movements: Vec<Movement>, mut c: InsideCollector) {
+priv fn EntityWorld.check_inside_blocks(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity, movements: Vec<Movement>, mut c: InsideCollector) needs { blocks.Host } {
     let visited: Set<i64> = Set.new()
     for m in movements {
         let pos = m.from
@@ -386,15 +431,15 @@ priv fn EntityWorld.check_inside_blocks(mut w: EntityWorld, mut lvl: world.Level
                 let a = d.get(axis)
                 if a != 0.0 {
                     let to = pos.with(axis, pos.get(axis) + a)
-                    budget -= w.check_inside_between(mut lvl, mut e, pos, to, mut c, mut visited, budget)
+                    budget -= w.check_inside_between(mut lvl, mut bcx, mut e, pos, to, mut c, mut visited, budget)
                     pos = to
                 }
             }
         } else {
-            budget -= w.check_inside_between(mut lvl, mut e, m.from, m.to, mut c, mut visited, 16)
+            budget -= w.check_inside_between(mut lvl, mut bcx, mut e, m.from, m.to, mut c, mut visited, 16)
         }
         if budget <= 0 {
-            let _ = w.check_inside_between(mut lvl, mut e, m.to, m.to, mut c, mut visited, 1)
+            let _ = w.check_inside_between(mut lvl, mut bcx, mut e, m.to, m.to, mut c, mut visited, 1)
         }
     }
 }
@@ -403,7 +448,7 @@ priv fn pos_long(x: i32, y: i32, z: i32) -> i64 {
     ((x.to_i64() & 67108863) << 38) | (y.to_i64() & 4095) | ((z.to_i64() & 67108863) << 12)
 }
 
-priv fn EntityWorld.check_inside_between(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, from: core.Vec3, to: core.Vec3, mut c: InsideCollector, mut visited: Set<i64>, max_iter: i32) -> i32 {
+priv fn EntityWorld.check_inside_between(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity, from: core.Vec3, to: core.Vec3, mut c: InsideCollector, mut visited: Set<i64>, max_iter: i32) -> i32 needs { blocks.Host } {
     let target = e.make_bounding_box_at(to).deflate_all(0.00001f32.to_f64())
     let iterations: i32 = 0
     for v in blocks_between(from, to, target) {
@@ -412,14 +457,14 @@ priv fn EntityWorld.check_inside_between(mut w: EntityWorld, mut lvl: world.Leve
         iterations = v.3
         let state = block(mut lvl, v.0, v.1, v.2)
         if is_air(state) { continue }
-        let inside_shape = w.collision_shape(state)
+        let inside_shape = w.entity_inside_shape(mut lvl, e, state, v.0, v.1, v.2)
         let inside_block = inside_shape.block || collided_moving(e, from, to, w.shapes.boxes(w.shapes.moved(inside_shape, v.0.to_f64(), v.1.to_f64(), v.2.to_f64())))
         let f = fluid_of(state)
         let inside_fluid = f != 0 && collided_moving(e, from, to, [aabb(v.0.to_f64(), v.1.to_f64(), v.2.to_f64(), v.0.to_f64() + 1.0, v.1.to_f64() + fluid_height(mut lvl, state, v.0, v.1, v.2).to_f64(), v.2.to_f64() + 1.0)])
         if (inside_block || inside_fluid) && visited.insert(pos_long(v.0, v.1, v.2)) {
             if inside_block {
                 c.advance_step(v.3)
-                w.block_entity_inside(mut lvl, mut e, state, v.0, v.1, v.2, mut c)
+                w.block_entity_inside(mut lvl, mut bcx, mut e, state, v.0, v.1, v.2, mut c)
             }
             if inside_fluid {
                 c.advance_step(v.3)
@@ -439,7 +484,47 @@ priv fn EntityWorld.check_inside_between(mut w: EntityWorld, mut lvl: world.Leve
 }
 
 /// `BlockBehaviour.entityInside` for the blocks with an effect.
-priv fn EntityWorld.block_entity_inside(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, state: u32, x: i32, y: i32, z: i32, mut c: InsideCollector) {}
+priv fn EntityWorld.block_entity_inside(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity, state: u32, x: i32, y: i32, z: i32, mut c: InsideCollector) needs { blocks.Host } {
+    w.redstone_entity_inside(mut lvl, mut bcx, e, state, x, y, z)
+    if block_of(state) == vanilla.id.block.POWDER_SNOW { w.powder_snow_entity_inside(mut lvl, mut e, x, y, z, mut c) }
+    w.block_entity_inside_more(mut lvl, mut bcx, mut e, state, x, y, z, mut c)
+}
+
+/// `PowderSnowBlock.entityInside`: living entities in the block are slowed (frostbites are not),
+/// moving ones make a snowflake (level random), and the freeze and extinguish effects apply.
+/// TODO(blocks): an entity on fire breaks the block (mob griefing) before it is put out.
+priv fn EntityWorld.powder_snow_entity_inside(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, x: i32, y: i32, z: i32, mut c: InsideCollector) {
+    if !e.is_living() || block_of(block(mut lvl, e.block_x(), e.block_y(), e.block_z())) == vanilla.id.block.POWDER_SNOW {
+        if e.type_id != vanilla.id.entity_type.FROSTBITE {
+            e.fall_distance = 0.0
+            e.stuck_speed = v3(0.9f32.to_f64(), 1.5, 0.9f32.to_f64())
+        }
+        let moving = e.delta.x != 0.0 || e.delta.z != 0.0
+        if moving && w.random.next_bool() {
+            let vx = (w.random.next_float() * 2.0f32 - 1.0f32) * 0.083333336f32
+            let vz = (w.random.next_float() * 2.0f32 - 1.0f32) * 0.083333336f32
+            w.out.push(.Particles { particle: vanilla.id.particle_type.SNOWFLAKE, pos: v3(e.pos.x, (y + 1).to_f64(), e.pos.z), count: 0, delta: v3(vx.to_f64(), 0.05f32.to_f64(), vz.to_f64()), speed: 1.0, force: false })
+        }
+    }
+    c.apply(.Freeze)
+    c.apply(.Extinguish)
+}
+
+/// `BlockBehaviour.getEntityInsideCollisionShape`: the full block by default, the outline shape
+/// of tripwire and end portals, and for powder snow its collision shape, or the full block when
+/// that is empty.
+priv fn EntityWorld.entity_inside_shape(mut w: EntityWorld, mut lvl: world.Level, e: Entity, state: u32, x: i32, y: i32, z: i32) -> world.Shape {
+    if block_is(state, vanilla.id.block.TRIPWIRE) || block_is(state, vanilla.id.block.END_PORTAL) {
+        return w.vanilla_shape(vanilla.block.outline_shape(state) ?? 0)
+    }
+    if block_is(state, vanilla.id.block.POWDER_SNOW) {
+        let before = w.use_collider(e)
+        let s = w.entity_collision_shape(mut lvl, state, x, y, z)
+        w.restore_collider(before)
+        return if w.shapes.is_empty(s) { world.BLOCK } else { s }
+    }
+    world.BLOCK
+}
 
 /// `Entity.collidedWithShapeMovingFrom`.
 priv fn collided_moving(e: Entity, from: core.Vec3, to: core.Vec3, boxes: Vec<core.Aabb>) -> bool {

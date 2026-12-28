@@ -14,6 +14,7 @@ Shared primitives for all layers (L0). Pure code: no IO, no capabilities, no dep
 | `chunk_pos.blood` | `ChunkPos` (`pack`, `unpack`) |
 | `vec3.blood` | `Vec3`: x, y, z as f64 |
 | `vec3i.blood` | `Vec3i`: x, y, z as i32 |
+| `position_maps.blood` | The iteration order of vanilla's hash maps of `BlockPos`: `FastutilPositions` (fastutil Object2ObjectOpenHashMap: inserts, backward-shift removals, growth and shrinking), `JavaHashPositions` (java.util.HashMap or HashSet: bins, resizes, the resize when a bin reaches 9 entries under 64 slots, red-black tree bins), `fastutil_order`, `java_hash_order`, `block_entities_save_order` (ChunkAccess.getBlockEntitiesPos). Checked against fastutil 8.5.19 and Java 25 (golden test in pkg/blocks) and a vanilla save capture. |
 
 ## Decisions
 

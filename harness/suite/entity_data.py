@@ -5,7 +5,17 @@ from harness.diff import snbt
 
 
 def finite_double(value):
-    return isinstance(value, str) and value.endswith(("d", "D")) and math.isfinite(float(value[:-1]))
+    return finite_scalar(value, "d")
+
+
+def finite_scalar(value, suffix):
+    if not isinstance(value, str) or not value.lower().endswith(suffix):
+        return False
+    try:
+        number = float(value[:-1])
+    except ValueError:
+        return False
+    return math.isfinite(number) and (suffix != "f" or abs(number) <= 3.4028235e38)
 
 
 def valid_vector(vector):
@@ -19,6 +29,17 @@ def entity_vector(output, expected_name=None):
     return valid_vector(snbt.parse(payload))
 
 
+def living_value(path, output):
+    name, found, payload = output.partition(" has the following entity data: ")
+    if not name or not found:
+        return False
+    if path == "HurtTime":
+        return bool(re.fullmatch(r"(?:0|[1-9]\d{0,4})s", payload)) and int(payload[:-1]) <= 32767
+    if path == "Health" and re.fullmatch(r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?f", payload):
+        return finite_scalar(payload, "f")
+    return False
+
+
 def tagged_entity_data(tag, output):
     _, found, payload = output.partition(" has the following entity data: ")
     if not found:
@@ -30,6 +51,13 @@ def tagged_entity_data(tag, output):
         vector = data.get(key)
         if not valid_vector(vector):
             return False
+    rotation = data.get("Rotation")
+    if not isinstance(rotation, list) or len(rotation) != 2 or not all(finite_scalar(x, "f") for x in rotation):
+        return False
+    uuid = data.get("UUID")
+    if (not isinstance(uuid, tuple) or uuid[0] != "I" or len(uuid[1]) != 4
+            or not all(re.fullmatch(r"-?\d{1,10}", x) and -(1 << 31) <= int(x) < 1 << 31 for x in uuid[1])):
+        return False
     return True
 
 

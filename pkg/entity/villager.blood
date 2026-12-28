@@ -15,12 +15,15 @@ pub struct VillagerState {
     pub last_restock_check_day: i64 = 0
     /// `None` until the first trade request makes them (`getOffers`).
     pub offers: Option<Vec<MerchantOffer>> = .None
-    /// The 8 inventory slots in codec form (`ItemStack.CODEC`), empty slots left out.
-    pub inventory: Vec<nbt.Tag> = []
+    /// The 8 inventory slots (`SimpleContainer`).
+    pub inventory: Vec<component.Stack> = new_villager_inventory()
     pub trading_player: Option<i32> = .None
+    pub trading_player_uuid: Option<core.Uuid> = .None
+    /// The container id of the trading player's merchant menu.
+    pub trading_container: i32 = 0
+    /// The Hero of the Village amplifier of the trading player, for the special prices.
+    pub hero_amplifier: Option<i32> = .None
     pub last_traded_player: Option<core.Uuid> = .None
-    /// Set by behaviors that change the profession; the brain is rebuilt after its tick.
-    pub refresh_brain: bool = false
 }
 
 pub fn is_villager(e: Entity) -> bool { e.type_id == vanilla.id.entity_type.VILLAGER }
@@ -82,21 +85,24 @@ pub fn EntityWorld.new_villager(mut w: EntityWorld) -> Entity {
 /// `Villager.makeBrain` with `registerBrainGoals`: the activities for the profession and age,
 /// the saved memories, then the schedule.
 pub fn EntityWorld.villager_brain(mut w: EntityWorld, mut e: Entity, packed: nbt.Compound) -> Brain {
-    let sensors: Vec<SensorKind> = [.NearestLivingEntities, .NearestPlayers, .NearestBed, .HurtBy, .VillagerHostiles, .VillagerBabies, .SecondaryPoi, .GolemDetected]
-    // TODO: the NEAREST_ITEMS sensor (third in vanilla's list).
+    let sensors: Vec<SensorKind> = [.NearestLivingEntities, .NearestPlayers, .NearestItems, .NearestBed, .HurtBy, .VillagerHostiles, .VillagerBabies, .SecondaryPoi, .GolemDetected]
     let b = e.make_brain(sensors, [])
     let prof = villager_data(e).profession
     if e.is_baby() {
         b.add_activity(activity("play"), w.villager_play_package(0.5), [], [])
     } else {
-        b.add_activity(activity("work"), w.villager_work_package(0.5), [(mem("job_site"), .ValuePresent)], [])
+        b.add_activity(activity("work"), w.villager_work_package(prof, 0.5), [(mem("job_site"), .ValuePresent)], [])
     }
     b.add_activity(activity("core"), w.villager_core_package(prof, 0.5), [], [])
     b.add_activity(activity("meet"), w.villager_meet_package(0.5), [(mem("meeting_point"), .ValuePresent)], [])
     b.add_activity(activity("rest"), w.villager_rest_package(0.5), [], [])
     b.add_activity(activity("idle"), w.villager_idle_package(0.5), [], [])
-    // TODO: the panic, pre_raid, raid and hide packages.
+    b.add_activity(activity("panic"), w.villager_panic_package(0.5), [], [])
+    b.add_activity(activity("pre_raid"), w.villager_pre_raid_package(0.5), [], [])
+    b.add_activity(activity("raid"), w.villager_raid_package(0.5), [], [])
+    b.add_activity(activity("hide"), w.villager_hide_package(0.5), [], [])
     b.memories.load(packed)
+    b.baby = e.is_baby()
     b.use_default_activity()
     b.schedule = if e.is_baby() { "minecraft:gameplay/baby_villager_activity" } else { "minecraft:gameplay/villager_activity" }
     b.update_from_schedule(w.game_time, w.env.day_time)
@@ -105,34 +111,46 @@ pub fn EntityWorld.villager_brain(mut w: EntityWorld, mut e: Entity, packed: nbt
 
 /// `Villager.refreshBrain`: stop every behavior, then a new brain from the saved memories.
 pub fn EntityWorld.refresh_villager_brain(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
-    w.brain_stop_all(mut lvl, mut e)
-    let packed = match e.brain {
-        .Some(b) => memories_tag(b.memories),
-        .None => nbt.Compound.new(),
-    }
-    e.brain = .Some(w.villager_brain(mut e, packed))
+    let .Some(old) = std.mem.take(mut e.brain) else { return }
+    let b = old
+    w.refresh_villager_brain_from(mut lvl, mut e, mut b)
+}
+
+/// `refreshBrain` from inside a brain tick, where the old brain is detached from the entity: its
+/// behaviors stop and the entity gets the new brain at once (the tick goes on with the old one).
+pub fn EntityWorld.refresh_villager_brain_from(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut old: Brain) {
+    w.brain_stop_all_in(mut lvl, mut e, mut old)
+    e.brain = .Some(w.villager_brain(mut e, memories_tag(old.memories)))
 }
 
 /// `Villager.customServerAiStep` (the brain tick and the trade event), before the Mob part.
 pub fn EntityWorld.villager_custom_server_ai_step(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    // `AgeableMob.ageBoundaryReached` refreshes the brain when the villager grows up or gets younger.
+    let baby_brain = match e.brain {
+        .Some(b) => b.baby,
+        .None => e.is_baby(),
+    }
+    if baby_brain != e.is_baby() { w.refresh_villager_brain(mut lvl, mut e) }
     w.brain_tick(mut lvl, mut e)
     let s = take_villager(mut e)
-    let refresh = s.refresh_brain
-    s.refresh_brain = false
     let traded = std.mem.take(mut s.last_traded_player)
-    let no_offers = match s.offers {
+    put_villager(mut e, s)
+    if traded is .Some(u) {
+        villager_on_reputation_event(mut e, .Trade, u)
+        w.entity_event(e, vanilla.entity_event.VILLAGER_HAPPY)
+    }
+    if !e.is_no_ai() && e.random.next_int_bound(100) == 0 {
+        if w.raids.raid_at(block_pos_of(e)) is .Some(r) {
+            if r.active && !r.is_over() { w.entity_event(e, vanilla.entity_event.VILLAGER_SWEAT) }
+        }
+    }
+    let s2 = take_villager(mut e)
+    let no_offers = match s2.offers {
         .Some(o) => o.is_empty(),
         .None => true,
     }
-    if no_offers { s.trading_player = .None }
-    put_villager(mut e, s)
-    if refresh { w.refresh_villager_brain(mut lvl, mut e) }
-    if traded.is_some() {
-        // TODO: `ServerLevel.onReputationEvent(TRADE)` for the player with this UUID.
-        w.entity_event(e, 14)
-    }
-    // TODO: the raid splash event (one in 100 ticks inside an active raid) draws `nextInt(100)`.
-    let _ = e.random.next_int_bound(100)
+    if no_offers { s2.trading_player = .None }
+    put_villager(mut e, s2)
 }
 
 /// Takes the villager state out of the entity; give it back with `put_villager`.
@@ -156,7 +174,7 @@ pub fn EntityWorld.villager_tick_extra(mut w: EntityWorld, mut e: Entity) {
     let s = take_villager(mut e)
     if s.last_gossip_decay == 0 {
         s.last_gossip_decay = now
-    } else if now >= s.last_gossip_decay + 24000 {
+    } else if now >= s.last_gossip_decay.wrapping_add(24000) {
         s.gossips.decay()
         s.last_gossip_decay = now
     }
@@ -178,9 +196,9 @@ pub fn update_special_prices(mut e: Entity, player: core.Uuid, hero_amplifier: O
         let offers = list
         for i in 0..offers.len() {
             offers[i].special_price_diff = 0
-            if rep != 0 { offers[i].special_price_diff += -loot.mth_floor((rep.to_f32() * offers[i].price_multiplier).to_f64()) }
+            if rep != 0 { offers[i].special_price_diff += -core.floor((rep.to_f32() * offers[i].price_multiplier).to_f64()) }
             if hero > 0.0 {
-                let reduction = loot.java_d2i((hero * offers[i].buy.count.to_f64()).floor())
+                let reduction = core.java_d2i((hero * offers[i].buy.count.to_f64()).floor())
                 offers[i].special_price_diff += -std.num.max(reduction, 1)
             }
         }
@@ -249,19 +267,22 @@ pub fn villager_loot_info(e: Entity) -> loot.EntityInfo {
 }
 
 /// `Villager.updateTrades`: adds the offers of the current level's trade set.
-pub fn EntityWorld.villager_update_trades(mut w: EntityWorld, mut e: Entity, sch: component.Schemas, mut seqs: loot.RandomSequences, world_seed: i64) {
+pub fn EntityWorld.villager_update_trades(mut w: EntityWorld, mut e: Entity) {
     let d = villager_data(e)
     let .Some(set) = profession_trade_set(d.profession, d.level) else { return }
     let info = villager_loot_info(e)
     let s = take_villager(mut e)
     let offers = std.mem.take(mut s.offers) ?? []
-    add_offers_from_trade_set(sch, mut offers, set, info, mut seqs, world_seed, mut w.random)
+    let sch = w.take_schemas()
+    let seed = w.loot_env.world_seed
+    add_offers_from_trade_set(sch, mut offers, set, info, mut w.loot_env.sequences, seed, mut w.random)
+    w.put_schemas(sch)
     s.offers = .Some(offers)
     put_villager(mut e, s)
 }
 
 /// `AbstractVillager.getOffers`: makes the offers on the first request.
-pub fn EntityWorld.villager_offers(mut w: EntityWorld, mut e: Entity, sch: component.Schemas, mut seqs: loot.RandomSequences, world_seed: i64) -> Vec<MerchantOffer> {
+pub fn EntityWorld.villager_offers(mut w: EntityWorld, mut e: Entity) -> Vec<MerchantOffer> {
     let none = match e.villager {
         .Some(s) => s.offers.is_none(),
         .None => true,
@@ -270,7 +291,7 @@ pub fn EntityWorld.villager_offers(mut w: EntityWorld, mut e: Entity, sch: compo
         let s = take_villager(mut e)
         s.offers = .Some([])
         put_villager(mut e, s)
-        w.villager_update_trades(mut e, sch, mut seqs, world_seed)
+        if is_wandering_trader(e) { w.trader_update_trades(mut e) } else { w.villager_update_trades(mut e) }
     }
     match e.villager {
         .Some(s) => s.offers.clone() ?? [],
@@ -279,7 +300,7 @@ pub fn EntityWorld.villager_offers(mut w: EntityWorld, mut e: Entity, sch: compo
 }
 
 /// `Villager.rewardTradeXp`: the XP orb value, or 0 when the offer gives no XP.
-pub fn EntityWorld.villager_reward_trade_xp(mut w: EntityWorld, mut e: Entity, offer: MerchantOffer, trader: core.Uuid, sch: component.Schemas, mut seqs: loot.RandomSequences, world_seed: i64) -> i32 {
+pub fn EntityWorld.villager_reward_trade_xp(mut w: EntityWorld, mut e: Entity, offer: MerchantOffer, trader: core.Uuid) -> i32 {
     let pop = 3 + e.random.next_int_bound(4)
     let s = take_villager(mut e)
     s.xp += offer.xp
@@ -289,7 +310,7 @@ pub fn EntityWorld.villager_reward_trade_xp(mut w: EntityWorld, mut e: Entity, o
     let d = villager_data(e)
     if villager_can_level_up(d.level) && xp >= villager_max_xp(d.level) {
         set_villager_data(mut e, VillagerData { kind: d.kind, profession: d.profession, level: d.level + 1 })
-        w.villager_update_trades(mut e, sch, mut seqs, world_seed)
+        w.villager_update_trades(mut e)
         let _ = w.add_effect(mut e, EffectInstance { effect: vanilla.id.mob_effect.REGENERATION, duration: 200 })
         pop += 5
     }
@@ -328,41 +349,58 @@ pub fn villager_gossip(mut e: Entity, mut target: Entity, timestamp: i64) {
         let t = take_villager(mut target)
         t.last_gossip_time = timestamp
         put_villager(mut target, t)
-        // TODO: `spawnGolemIfNeeded(level, timestamp, 5)`.
     }
 }
 
 /// `Villager.POI_MEMORIES` test for a memory and a POI type.
-pub fn villager_poi_matches(e: Entity, memory: u32, poi: u32) -> bool {
-    if memory == mem("home") { return poi == poi_type("home") }
-    if memory == mem("job_site") { return profession_holds_job_site(villager_data(e).profession, poi) }
+pub fn villager_poi_matches(e: Entity, memory: u32, poi: u32) -> bool { poi_matches_for(villager_data(e).profession, memory, poi) }
+
+priv fn poi_matches_for(profession: u32, memory: u32, poi: u32) -> bool {
+    if memory == mem("home") { return poi == world.poi_type("home") }
+    if memory == mem("job_site") { return profession_holds_job_site(profession, poi) }
     if memory == mem("potential_job_site") { return is_acquirable_job_site(poi) }
-    if memory == mem("meeting_point") { return poi == poi_type("meeting") }
+    if memory == mem("meeting_point") { return poi == world.poi_type("meeting") }
     false
 }
 
 /// `Villager.releasePoi`.
-pub fn EntityWorld.villager_release_poi(mut w: EntityWorld, e: Entity, memory: u32) {
+pub fn EntityWorld.villager_release_poi(mut w: EntityWorld, mut lvl: world.Level, e: Entity, memory: u32) {
     let .Some(b) = e.brain else { return }
     let .Some(.Global(g)) = b.memories.get(memory) else { return }
-    let .Some(kind) = w.poi.type_at(g.pos) else { return }
-    if villager_poi_matches(e, memory, kind) { let _ = w.poi.release(g.pos) }
+    let .Some(kind) = lvl.poi.type_at(g.pos) else { return }
+    if villager_poi_matches(e, memory, kind) { let _ = lvl.poi.release(g.pos) }
+}
+
+/// `Villager.releaseAllPois` from code that has no level (death): the releases run right after
+/// the current entity's step (`run_pending_poi_releases`).
+pub fn EntityWorld.queue_poi_releases(mut w: EntityWorld, e: Entity) {
+    let .Some(b) = e.brain else { return }
+    let profession = villager_data(e).profession
+    for memory in [mem("home"), mem("job_site"), mem("potential_job_site"), mem("meeting_point")] {
+        if b.memories.get(memory) is .Some(.Global(g)) { w.pending_poi_releases.push((g.pos, memory, profession)) }
+    }
+}
+
+pub fn EntityWorld.run_pending_poi_releases(mut w: EntityWorld, mut lvl: world.Level) {
+    for (pos, memory, profession) in std.mem.take(mut w.pending_poi_releases) {
+        let .Some(kind) = lvl.poi.type_at(pos) else { continue }
+        if poi_matches_for(profession, memory, kind) { let _ = lvl.poi.release(pos) }
+    }
 }
 
 /// `Villager.releaseAllPois` (on death and conversion).
-pub fn EntityWorld.villager_release_all_pois(mut w: EntityWorld, e: Entity) {
-    w.villager_release_poi(e, mem("home"))
-    w.villager_release_poi(e, mem("job_site"))
-    w.villager_release_poi(e, mem("potential_job_site"))
-    w.villager_release_poi(e, mem("meeting_point"))
+pub fn EntityWorld.villager_release_all_pois(mut w: EntityWorld, mut lvl: world.Level, e: Entity) {
+    w.villager_release_poi(mut lvl, e, mem("home"))
+    w.villager_release_poi(mut lvl, e, mem("job_site"))
+    w.villager_release_poi(mut lvl, e, mem("potential_job_site"))
+    w.villager_release_poi(mut lvl, e, mem("meeting_point"))
 }
 
-/// `Villager.addAdditionalSaveData` with `AbstractVillager` and the brain (`Brain`).
+/// `Villager.addAdditionalSaveData` with `AbstractVillager` (the brain is in `save_living_base`).
 pub fn save_villager(e: Entity, mut c: nbt.Compound) {
-    if e.brain is .Some(b) { c.put("Brain", nbt.Tag.compound(memories_tag(b.memories))) }
     let s = villager_state_view(e)
     if s.offers is .Some(o) { c.put("Offers", nbt.Tag.compound(merchant_offers_tag(o))) }
-    c.put("Inventory", if s.inventory.is_empty() { nbt.Tag.empty_list(.End) } else { nbt.Tag.list(s.inventory.clone()) })
+    c.put("Inventory", inventory_tag(s.inventory))
     c.put("VillagerData", villager_data_tag(villager_data(e)))
     c.put_bool("VillagerDataFinalized", villager_data_finalized(e))
     c.put_byte("FoodLevel", s.food_level.to_i8())
@@ -380,11 +418,9 @@ pub fn EntityWorld.load_villager(mut w: EntityWorld, mut e: Entity, c: nbt.Compo
         .Some(o) => .Some(merchant_offers_of(o)),
         .None => .None,
     }
-    s.inventory = []
-    if c.get_list("Inventory") is .Some(items) {
-        for t in items {
-            if s.inventory.len() < 8 { s.inventory.push(t.clone()) }
-        }
+    s.inventory = match c.get("Inventory") {
+        .Some(t) => inventory_of(t.to_owned()),
+        .None => new_villager_inventory(),
     }
     s.food_level = (c.get_i64("FoodLevel") ?? 0).to_i8().to_i32()
     s.gossips = match c.get("Gossips") {
@@ -411,4 +447,266 @@ pub fn EntityWorld.load_villager(mut w: EntityWorld, mut e: Entity, c: nbt.Compo
         .None => nbt.Compound.new(),
     }
     e.brain = .Some(w.villager_brain(mut e, packed))
+}
+
+/// `Villager.wantsToSpawnGolem`: slept in the last day and saw no golem recently.
+pub fn EntityWorld.wants_to_spawn_golem(w: EntityWorld, b: Brain) -> bool {
+    let slept = match b.memories.get(mem("last_slept")) {
+        .Some(.Long(t)) => w.game_time.wrapping_sub(t) < 24000,
+        _ => false,
+    }
+    slept && !b.memories.has(mem("golem_detected_recently"))
+}
+
+/// `Villager.spawnGolemIfNeeded`. `b` is the brain of `e` (detached during its tick).
+pub fn EntityWorld.spawn_golem_if_needed(mut w: EntityWorld, mut lvl: world.Level, e: Entity, mut b: Brain, time: i64, needed: i32) {
+    if !w.wants_to_spawn_golem(b) { return }
+    let near = w.entities_in(e.bb.inflate(10.0, 10.0, 10.0), e.id)
+    let villagers: Vec<i32> = []
+    for id in near {
+        if w.get(id) is .Some(o) {
+            if is_villager(o) { villagers.push(id) }
+        }
+    }
+    // `getEntitiesOfClass` includes the villager itself, which is detached from the world now.
+    let agreeing: i32 = 1
+    for id in villagers {
+        if agreeing >= 5 { break }
+        if w.get(id) is .Some(o) {
+            if o.brain is .Some(ob) {
+                if w.wants_to_spawn_golem(ob) { agreeing += 1 }
+            }
+        }
+    }
+    if agreeing < needed { return }
+    if !w.try_spawn_golem(mut lvl, block_pos_of(e)) { return }
+    b.memories.set_with_ttl(mem("golem_detected_recently"), .Bool(true), 599)
+    for id in villagers { w.with_brain_of(id, { ob => ob.memories.set_with_ttl(mem("golem_detected_recently"), .Bool(true), 599) }) }
+}
+
+/// `SpawnUtil.Strategy.LEGACY_IRON_GOLEM`.
+priv fn EntityWorld.golem_can_spawn_on(mut w: EntityWorld, state: u32, above: u32) -> bool {
+    let n = vanilla.block.name(block_of(state)) ?? ""
+    if n == "minecraft:cobweb" || n == "minecraft:cactus" || n == "minecraft:glass_pane" || n.ends_with("_stained_glass_pane") || n.ends_with("_stained_glass") { return false }
+    if n.ends_with("_leaves") || n == "minecraft:conduit" || n == "minecraft:ice" || n == "minecraft:tnt" || n == "minecraft:glowstone" || n == "minecraft:beacon" { return false }
+    if n == "minecraft:sea_lantern" || n == "minecraft:frosted_ice" || n == "minecraft:tinted_glass" || n == "minecraft:glass" || n == "minecraft:brittle_ice" { return false }
+    (is_air(above) || vanilla.block.flag(above, .Liquid)) && (vanilla.block.flag(state, .Solid) || block_of(state) == vanilla.id.block.POWDER_SNOW)
+}
+
+/// `SpawnUtil.trySpawnMob(IRON_GOLEM, MOB_SUMMONED, level, pos, 10, 8, 6, LEGACY_IRON_GOLEM, false)`.
+pub fn EntityWorld.try_spawn_golem(mut w: EntityWorld, mut lvl: world.Level, start: core.BlockPos) -> bool {
+    for _ in 0..10 {
+        let dx = w.random.next_int_bound(17) - 8
+        let dz = w.random.next_int_bound(17) - 8
+        let x = start.x + dx
+        let z = start.z + dz
+        let y = start.y + 6
+        let above = block(mut lvl, x, y, z)
+        let found: Option<i32> = .None
+        for _ in 0..13 {
+            y -= 1
+            let cur = block(mut lvl, x, y, z)
+            if w.golem_can_spawn_on(cur, above) {
+                found = .Some(y + 1)
+                break
+            }
+            above = cur
+        }
+        let .Some(sy) = found else { continue }
+        // TODO: the world border test.
+        let .Some(golem) = w.create(vanilla.id.entity_type.IRON_GOLEM) else { return false }
+        let g = golem
+        // `EntityType.create` with a position: a random yaw from the level random, then
+        // `finalizeSpawn(MOB_SUMMONED)`, before the obstruction checks of `SpawnUtil.trySpawnMob`.
+        let yr = wrap_degrees(w.random.next_float() * 360.0f32)
+        g.set_pos(x.to_f64() + 0.5, sy.to_f64(), z.to_f64() + 0.5)
+        g.y_rot = yr
+        g.y_head_rot = yr
+        g.living.y_body_rot = yr
+        g.set_old_pos_and_rot()
+        let _ = w.finalize_spawn(mut lvl, mut g, .MobSummoned, .None)
+        if w.golem_spawn_obstruction_ok(mut lvl, g) {
+            w.add_with_passengers(g)
+            // TODO: `playAmbientSound` of the golem (iron golems have none).
+            return true
+        }
+    }
+    false
+}
+
+/// `IronGolem.checkSpawnObstruction`.
+priv fn EntityWorld.golem_spawn_obstruction_ok(mut w: EntityWorld, mut lvl: world.Level, g: Entity) -> bool {
+    let p = block_pos_of(g)
+    let below = block(mut lvl, p.x, p.y - 1, p.z)
+    if !vanilla.block.flag(below, .CollisionFullBlock) { return false }
+    for i in 1i32..3 {
+        let s = block(mut lvl, p.x, p.y + i, p.z)
+        if !w.is_valid_empty_spawn_block(g.type_id, s) { return false }
+    }
+    w.no_collision(mut lvl, g, g.bb) && !w.bb_has_liquid(mut lvl, g.bb)
+}
+
+priv fn EntityWorld.bb_has_liquid(mut w: EntityWorld, mut lvl: world.Level, bb: core.Aabb) -> bool {
+    for x in floor(bb.min_x)..floor(bb.max_x) + 1 {
+        for y in floor(bb.min_y)..floor(bb.max_y) + 1 {
+            for z in floor(bb.min_z)..floor(bb.max_z) + 1 {
+                if vanilla.block.flag(block(mut lvl, x, y, z), .Liquid) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// `VillagerType.byBiome`.
+pub fn villager_type_for_biome(biome: str) -> u32 {
+    let b = biome.replace("minecraft:", "")
+    let desert: Vec<str> = ["badlands", "desert", "eroded_badlands", "wooded_badlands"]
+    let jungle: Vec<str> = ["bamboo_jungle", "jungle", "sparse_jungle"]
+    let savanna: Vec<str> = ["savanna_plateau", "savanna", "windswept_savanna"]
+    let snow: Vec<str> = ["deep_frozen_ocean", "frozen_ocean", "frozen_river", "ice_spikes", "snowy_beach", "snowy_taiga", "snowy_plains", "grove", "snowy_slopes", "frozen_peaks", "jagged_peaks", "ice_caves"]
+    let swamp: Vec<str> = ["swamp", "mangrove_swamp"]
+    let taiga: Vec<str> = ["old_growth_spruce_taiga", "old_growth_pine_taiga", "windswept_gravelly_hills", "windswept_hills", "taiga", "windswept_forest"]
+    if desert.contains(b) { return villager_type("desert") }
+    if jungle.contains(b) { return villager_type("jungle") }
+    if savanna.contains(b) { return villager_type("savanna") }
+    if snow.contains(b) { return villager_type("snow") }
+    if swamp.contains(b) { return villager_type("swamp") }
+    if taiga.contains(b) { return villager_type("taiga") }
+    villager_type("plains")
+}
+
+pub fn biome_name_at(mut lvl: world.Level, p: core.BlockPos) -> str {
+    let reg = vanilla.Registry.by_name("minecraft:worldgen/biome") ?? vanilla.Registry.BLOCK
+    reg.entry_name(lvl.biome_at(p.x, p.y, p.z)) ?? "minecraft:plains"
+}
+
+/// `Villager.finalizeSpawn` before `AbstractVillager.finalizeSpawn`: breeding clears the
+/// profession, then the type follows the biome unless it is final.
+pub fn villager_finalize_spawn(mut lvl: world.Level, mut e: Entity, reason: SpawnReason) {
+    let d = villager_data(e)
+    if reason == .Breeding { set_villager_data(mut e, VillagerData { kind: d.kind, profession: profession("none"), level: d.level }) }
+    if !villager_data_finalized(e) {
+        let d2 = villager_data(e)
+        set_villager_data(mut e, VillagerData { kind: villager_type_for_biome(biome_name_at(mut lvl, block_pos_of(e))), profession: d2.profession, level: d2.level })
+        set_villager_data_finalized(mut e, true)
+    }
+}
+
+/// `Villager.getBreedOffspring`.
+pub fn EntityWorld.villager_offspring(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, partner: Entity) -> Entity {
+    let roll = e.random.next_double()
+    let kind = if roll < 0.5 { villager_type_for_biome(biome_name_at(mut lvl, block_pos_of(e))) } else if roll < 0.75 { villager_data(e).kind } else { villager_data(partner).kind }
+    let baby = w.new_villager()
+    let d = villager_data(baby)
+    set_villager_data(mut baby, VillagerData { kind, profession: profession("none"), level: d.level })
+    set_villager_data_finalized(mut baby, true)
+    baby
+}
+
+/// `AgeableMob.ageBoundaryReached` for villagers: the brain changes with the age.
+pub fn EntityWorld.villager_age_boundary(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
+    if is_villager(e) && e.brain.is_some() { w.refresh_villager_brain(mut lvl, mut e) }
+}
+
+/// `Villager.wantsToPickUp`.
+pub fn villager_wants(e: Entity, st: component.Stack) -> bool {
+    let it = st.item
+    let picks = is_plantable_seed(it) || it == vanilla.id.item.BREAD || it == vanilla.id.item.WHEAT || it == vanilla.id.item.BEETROOT
+    (picks || villager_food(it) > 0 || profession_requested_items(villager_data(e).profession).contains(it)) && inventory_can_add(villager_state_view(e).inventory, st)
+}
+
+/// The loot pickup of `Mob.aiStep` for villagers (`InventoryCarrier.pickUpItem`).
+pub fn EntityWorld.villager_pick_up_loot(mut w: EntityWorld, mut e: Entity) {
+    let area = e.bb.inflate(1.0, 0.0, 1.0)
+    for id in w.entities_in(area, e.id) {
+        let .Some(o) = w.take(id) else { continue }
+        let item = o
+        if item.kind is .Item(st) {
+            let stack = item_stack(item)
+            if !item.is_removed() && !stack.is_empty() && st.pickup_delay <= 0 && villager_wants(e, stack) {
+                let s = take_villager(mut e)
+                let count = stack.count
+                let rest = inventory_add(mut s.inventory, stack.clone())
+                put_villager(mut e, s)
+                let taken = count - rest.count
+                w.out.push(.ToTrackers { entity: item.id, and_self: false, event: .TakeItem { item: item.id, collector: e.id, amount: taken } })
+                if rest.is_empty() { item.discard() } else { item.data.set(item_data_item(), DataValue.ItemStack(rest)) }
+            }
+        }
+        w.put(item)
+    }
+}
+
+/// `Villager.thunderHit` (not peaceful): the villager becomes a witch.
+pub fn EntityWorld.villager_struck_by_lightning(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) -> bool {
+    if w.env.difficulty == DIFFICULTY_PEACEFUL { return false }
+    let .Some(witch) = w.create(vanilla.id.entity_type.WITCH) else { return false }
+    let n = witch
+    w.villager_release_all_pois(mut lvl, e)
+    n.set_pos(e.pos.x, e.pos.y, e.pos.z)
+    n.y_rot = e.y_rot
+    n.x_rot = e.x_rot
+    let _ = w.finalize_spawn(mut lvl, mut n, .Conversion, .None)
+    n.mob.persistence_required = true
+    // TODO: `ConversionParams.single`: custom name, no-AI, silence, invulnerability, the team.
+    w.add(n)
+    e.discard()
+    true
+}
+
+/// `Villager.die` and `setLastHurtByMob`: reputation for the attacker and the witnesses.
+pub fn EntityWorld.villager_died(mut w: EntityWorld, e: Entity, killer: Option<core.Uuid>) {
+    if killer is .Some(k) {
+        if e.brain is .Some(b) {
+            if b.memories.get(mem("visible_mobs")) is .Some(.Entities(ids)) {
+                for id in ids {
+                    if w.take(id) is .Some(ov) {
+                        let o = ov
+                        if is_villager(o) { villager_on_reputation_event(mut o, .VillagerKilled, k) }
+                        w.put(o)
+                    }
+                }
+            }
+        }
+    }
+    w.queue_poi_releases(e)
+}
+
+/// `Villager.setLastHurtByMob`: the attacker loses reputation; players see angry particles.
+pub fn EntityWorld.villager_hurt_by(mut w: EntityWorld, mut e: Entity, attacker: i32) {
+    let .Some(t) = w.target_info(attacker) else { return }
+    let uuid = if t.is_player { match w.player_by_id(attacker) {
+        .Some(p) => p.uuid,
+        .None => return,
+    } } else { match w.get(attacker) {
+        .Some(o) => o.uuid,
+        .None => return,
+    } }
+    villager_on_reputation_event(mut e, .VillagerHurt, uuid)
+    if e.is_alive() && t.is_player { w.entity_event(e, vanilla.entity_event.VILLAGER_ANGRY) }
+}
+
+/// `die` of villagers and raiders: reputation and POIs, the raid membership.
+pub fn EntityWorld.village_family_died(mut w: EntityWorld, mut e: Entity, src: DamageSource) {
+    let killer: Option<core.Uuid> = match src.entity {
+        .Some(id) => match w.player_by_id(id) {
+            .Some(p) => .Some(p.uuid),
+            .None => match w.get(id) {
+                .Some(o) => .Some(o.uuid),
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+    if is_villager(e) { w.villager_died(e, killer) }
+    if is_raider_type(e.type_id) {
+        let player: Option<core.Uuid> = match src.entity {
+            .Some(id) => match w.player_by_id(id) {
+                .Some(p) => .Some(p.uuid),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        w.raider_died(mut e, player)
+    }
 }
