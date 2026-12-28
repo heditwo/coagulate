@@ -21,6 +21,7 @@ from generator.data_pack import emit_data_pack, emit_structure_templates
 from generator.extracted import emit_entity_details, emit_extracted_misc, emit_sound_sets
 from generator.java import emit_java
 from generator.sulfur import emit_sulfur_cube_archetypes
+from generator.feature_packs import emit_feature_packs
 from generator.files import locked, replace_file
 from generator.harness import write_harness_json
 from generator.items import emit_items, emit_lang, load_lang
@@ -222,6 +223,7 @@ def main():
         "sulfur_cube_archetype_data.blood": emit_sulfur_cube_archetypes(gen_dir, m, src),
         "data_pack_data.blood": emit_data_pack(gen_dir, src, m),
         "structure_template_data.blood": emit_structure_templates(jar, src),
+        "feature_pack_data.blood": emit_feature_packs(jar, src),
     }
     for name in sorted(os.listdir(TEMPLATES)):
         if name.endswith(".blood"):

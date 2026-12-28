@@ -12,6 +12,7 @@ priv struct TransformStep {
     copper_chest: bool
     consume_on_use: bool
     item_damage: i32
+    clicked_face_drop: bool
 }
 
 /// BlockTransformer.TransformParticle ids: none, scrape, wax_on, wax_off.
@@ -175,6 +176,7 @@ priv fn parse_step(t: nbt.Tag) -> Option<TransformStep> {
     let copper_chest = if c.get_str("transform_type") is .Some(tt) { tt.to_owned() == "copper_chest" } else { false }
     let consume_on_use = (c.get_i64("consume_on_use") ?? 1) != 0
     let item_damage = std.num.max((c.get_i64("item_damage_per_use") ?? 0).to_i32(), 0)
+    let clicked_face_drop = if c.get_str("drop_strategy") is .Some(s) { s.to_owned() == "clicked_face" } else { false }
     .Some(TransformStep {
         provider: provider.to_owned(),
         sound,
@@ -185,6 +187,7 @@ priv fn parse_step(t: nbt.Tag) -> Option<TransformStep> {
         copper_chest,
         consume_on_use,
         item_damage,
+        clicked_face_drop,
     })
 }
 
@@ -223,19 +226,53 @@ priv fn Game.block_transforms(g: Game, held: component.Stack) -> Vec<TransformSt
     parse_transforms(t.to_owned())
 }
 
+/// Level.playSound(except, pos, sound, SoundSource.BLOCKS) as a world event.
+priv fn transform_sound_event(mut level: world.Level, x: i32, y: i32, z: i32, sound: str, player: u64) -> Option<world.Event> {
+    let .Some(id) = vanilla.Registry.SOUND_EVENT.entry_id(sound) else { return .None }
+    let seed = level.sound_seeds.next_long()
+    .Some(.Sound { sound: id, category: SOUND_BLOCKS, x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5, volume: 1.0, pitch: 1.0, seed, except: player })
+}
+
 /// Level.playSound(except, pos, sound, SoundSource.BLOCKS): one sound seed from the level's
 /// sound seed generator.
 priv fn Game.play_transform_sound(mut g: Game, mut level: world.Level, x: i32, y: i32, z: i32, sound: str, player: u64) {
-    let .Some(id) = vanilla.Registry.SOUND_EVENT.entry_id(sound) else { return }
-    let seed = level.sound_seeds.next_long()
-    g.emit_world(.Sound { sound: id, category: SOUND_BLOCKS, x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5, volume: 1.0, pitch: 1.0, seed, except: player })
+    if transform_sound_event(mut level, x, y, z, sound, player) is .Some(e) { g.emit_world(e) }
+}
+
+/// BlockTransformer.TransformParticle.send as a world event.
+priv fn transform_particle_event(particle: u8, x: i32, y: i32, z: i32, player: u64) -> Option<world.Event> {
+    if particle == 0 { return .None }
+    let event = if particle == 1 { 3005 } else if particle == 2 { 3003 } else { 3004 }
+    .Some(.Level { event, x, y, z, data: 0, global: false, except: player })
 }
 
 /// BlockTransformer.TransformParticle.send: the level event for scrape, wax on and wax off.
 priv fn Game.send_transform_particle(mut g: Game, particle: u8, x: i32, y: i32, z: i32, player: u64) {
-    if particle == 0 { return }
-    let event = if particle == 1 { 3005 } else if particle == 2 { 3003 } else { 3004 }
-    g.emit_world(.Level { event, x, y, z, data: 0, global: false, except: player })
+    if transform_particle_event(particle, x, y, z, player) is .Some(e) { g.emit_world(e) }
+}
+
+/// One transform step that matches a block: the step, the old block state and the updated state.
+priv struct TransformHit {
+    step: TransformStep
+    old: u32
+    state: u32
+}
+
+/// The first transform of the list whose face is allowed and whose provider gives a state.
+priv fn find_transform_hit(mut cx: blocks.Context, mut level: world.Level, steps: [TransformStep], face: u32, x: i32, y: i32, z: i32) -> Option<TransformHit> {
+    for i in 0..steps.len() {
+        let step = steps[i].clone()
+        if (step.disallowed & (1u32 << face)) != 0 { continue }
+        let .Some(new_state) = provider_state(step.provider, mut level, x, y, z) else { continue }
+        let updated = if step.update_from_neighbors {
+            cx.update_from_neighbour_shapes(mut level, new_state, x, y, z)
+        } else {
+            new_state
+        }
+        let old = level.block_at(x, y, z)
+        return .Some(TransformHit { step, old, state: updated })
+    }
+    .None
 }
 
 /// Block.dropFromBlockInteractLootTable with the BLOCK_INTERACT context. Coagulate gap: a
@@ -269,6 +306,98 @@ priv fn Game.drop_block_interact_loot(mut g: Game, mut level: world.Level, p: Pl
     }
 }
 
+/// Block.popResource or Block.popResourceFromFace for a dispenser transform loot item.
+/// Coagulate gap: EntityHost.spawn_item has no velocity yet, so the CLICKED_FACE drop stays at
+/// the face position without the push away from the face.
+priv fn pop_dispenser_loot_item(s: component.Schemas, mut level: world.Level, x: i32, y: i32, z: i32, st: component.Stack, clicked_face_drop: bool, face: u8, allow_drop: bool) needs { blocks.EntityHost } {
+    let item_height = (vanilla.entity.height(vanilla.id.entity_type.ITEM) ?? 0.25f32).to_f64()
+    let item_width = (vanilla.entity.width(vanilla.id.entity_type.ITEM) ?? 0.25f32).to_f64()
+    let half_h = item_height / 2.0
+    let half_w = item_width / 2.0
+    if !clicked_face_drop {
+        let px = x.to_f64() + 0.5 + (level.rng.next_double() * 0.5 - 0.25)
+        let py = y.to_f64() + 0.5 + (level.rng.next_double() * 0.5 - 0.25) - half_h
+        let pz = z.to_f64() + 0.5 + (level.rng.next_double() * 0.5 - 0.25)
+        if allow_drop { blocks.EntityHost.spawn_item(mut level, px, py, pz, stack_compound(s, st)) }
+        return
+    }
+    let (dx, dy, dz) = face_step(face)
+    let px = x.to_f64() + 0.5 + (if dx == 0 { level.rng.next_double() * 0.5 - 0.25 } else { dx.to_f64() * (0.5 + half_w) })
+    let py = y.to_f64() + 0.5 + (if dy == 0 { level.rng.next_double() * 0.5 - 0.25 } else { dy.to_f64() * (0.5 + half_h) }) - half_h
+    let pz = z.to_f64() + 0.5 + (if dz == 0 { level.rng.next_double() * 0.5 - 0.25 } else { dz.to_f64() * (0.5 + half_w) })
+    let _mx = if dx == 0 { level.rng.next_double() * 0.2 - 0.1 } else { dx.to_f64() * 0.1 }
+    let _my = if dy == 0 { level.rng.next_double() * 0.1 } else { dy.to_f64() * 0.1 + 0.1 }
+    let _mz = if dz == 0 { level.rng.next_double() * 0.2 - 0.1 } else { dz.to_f64() * 0.1 }
+    if allow_drop { blocks.EntityHost.spawn_item(mut level, px, py, pz, stack_compound(s, st)) }
+}
+
+/// Block.dropFromBlockInteractLootTable for the dispenser transform path: no interacting entity
+/// and the random sequences of the host memory.
+priv fn drop_block_interact_loot_dispenser(s: component.Schemas, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, x: i32, y: i32, z: i32, old: u32, tool: component.Stack, table: str, clicked_face_drop: bool, face: u8) needs { blocks.EntityHost } {
+    let ctx = loot.Context {
+        origin: .Some(loot.Pos3 { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5 }),
+        block_state: .Some(old),
+        tool: .Some(tool.clone()),
+    }
+    if level.block_entity(x, y, z) is .Some(be) {
+        ctx.block_entity = .Some(block_entity_info(be))
+        ctx.block_entity_components = block_entity_components(be)
+    }
+    let sequence = loot.table_random_sequence(table)
+    match sequence {
+        .Some(key) => ctx.random = mem.with_mutex { m => m.sequences.take(key, m.world_seed) },
+        .None => ctx.random = loot.Random.from_legacy(level.rng),
+    }
+    let items = loot.get_table_items(s, table, mut ctx)
+    match sequence {
+        .Some(key) => {
+            let r = ctx.random
+            mem.with_mutex { m => m.sequences.put(key, r) }
+        },
+        .None => level.rng = ctx.random.legacy,
+    }
+    for st in move items {
+        if !st.is_empty() {
+            pop_dispenser_loot_item(s, mut level, x, y, z, st, clicked_face_drop, face, cx.block_drops)
+        }
+    }
+}
+
+/// BlockTransformer.transformBlock for a dispenser: a non-player context at the target block,
+/// with clicked face `face`. Answers the held stack after the transform, or none for Pass.
+priv fn transform_block_dispenser(s: component.Schemas, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, transformer: str, face: u8, x: i32, y: i32, z: i32, held: component.Stack) -> Option<component.Stack> needs { blocks.Host } {
+    let steps = named_transforms(transformer)
+    if steps.is_empty() { return .None }
+    let .Some(hit) = find_transform_hit(mut cx, mut level, steps, face.to_u32(), x, y, z) else { return .None }
+    let step = hit.step
+    let old = hit.old
+    let updated = hit.state
+    if step.loot is .Some(table) {
+        drop_block_interact_loot_dispenser(s, mut cx, mut level, mem, x, y, z, old, held, table, step.clicked_face_drop, face)
+    }
+    let stack = held.clone()
+    if item.is_stackable(s, stack) {
+        if step.consume_on_use { stack = stack.with_count(stack.count - 1) }
+    } else {
+        stack = damage_dispensed_stack(s, mut level, stack, step.item_damage)
+    }
+    let _ = cx.set(mut level, x, y, z, updated, blocks.UPDATE_ALL_IMMEDIATE)
+    if step.sound is .Some(sound) {
+        if transform_sound_event(mut level, x, y, z, sound, 0) is .Some(e) { level.emit(e) }
+    }
+    if transform_particle_event(step.particle, x, y, z, 0) is .Some(e) { level.emit(e) }
+    blocks.EntityHost.game_event(mut level, "minecraft:block_change", x, y, z, -1)
+    if step.copper_chest && st_is_a(old, "CopperChestBlock") && st_prop(old, "type") != "single" {
+        let dir = blocks.chest_connected_direction(old)
+        let nx = x + blocks.dx(dir)
+        let ny = y + blocks.dy(dir)
+        let nz = z + blocks.dz(dir)
+        blocks.EntityHost.game_event(mut level, "minecraft:block_change", nx, ny, nz, -1)
+        if transform_particle_event(step.particle, nx, ny, nz, 0) is .Some(e) { level.emit(e) }
+    }
+    .Some(stack)
+}
+
 /// BlockTransformer.transformBlock. Coagulate gap: the DropStrategy.CLICKED_FACE drop of the hoe
 /// on rooted dirt spawns at the block position, not at the clicked face (see
 /// drop_block_interact_loot).
@@ -276,46 +405,39 @@ pub fn Game.transform_block(mut g: Game, mut cx: blocks.Context, mut level: worl
     if u.main_hand && !p.crouching && g.items.has(p.inventory.get(SLOT_OFFHAND), vanilla.id.data_component_type.BLOCKS_ATTACKS) { return .Pass }
     let steps = g.block_transforms(p.inventory.get(slot))
     if steps.is_empty() { return .Pass }
-    for step in steps {
-        if (step.disallowed & (1u32 << u.face.to_u32())) != 0 { continue }
-        let .Some(new_state) = provider_state(step.provider, mut level, u.x, u.y, u.z) else { continue }
-        let updated = if step.update_from_neighbors {
-            cx.update_from_neighbour_shapes(mut level, new_state, u.x, u.y, u.z)
-        } else {
-            new_state
-        }
-        let held = p.inventory.get(slot)
-        g.fire_block_use(mut level, mut p, "minecraft:item_used_on_block", u.x, u.y, u.z, held)
-        let old = level.block_at(u.x, u.y, u.z)
-        if step.loot is .Some(table) {
-            g.drop_block_interact_loot(mut level, p, u.x, u.y, u.z, old, held, table)
-        }
-        if item.is_stackable(g.items, held) {
-            if step.consume_on_use && !p.has_infinite_materials() {
-                let current = p.inventory.get(slot)
-                p.inventory.set(slot, current.with_count(current.count - 1))
-            }
-        } else {
-            let hand: EquipmentSlot = if u.main_hand { .MainHand } else { .OffHand }
-            g.hurt_and_break_slot(mut p, hand, step.item_damage)
-        }
-        let _ = cx.set(mut level, u.x, u.y, u.z, updated, blocks.UPDATE_ALL_IMMEDIATE)
-        if step.sound is .Some(sound) {
-            g.play_transform_sound(mut level, u.x, u.y, u.z, sound, p.id)
-        }
-        g.send_transform_particle(step.particle, u.x, u.y, u.z, p.id)
-        blocks.EntityHost.game_event(mut level, "minecraft:block_change", u.x, u.y, u.z, p.id.to_i32())
-        if step.copper_chest && st_is_a(old, "CopperChestBlock") && st_prop(old, "type") != "single" {
-            let dir = blocks.chest_connected_direction(old)
-            let nx = u.x + blocks.dx(dir)
-            let ny = u.y + blocks.dy(dir)
-            let nz = u.z + blocks.dz(dir)
-            blocks.EntityHost.game_event(mut level, "minecraft:block_change", nx, ny, nz, p.id.to_i32())
-            g.send_transform_particle(step.particle, nx, ny, nz, p.id)
-        }
-        return .Success
+    let .Some(hit) = find_transform_hit(mut cx, mut level, steps, u.face.to_u32(), u.x, u.y, u.z) else { return .Pass }
+    let step = hit.step
+    let old = hit.old
+    let updated = hit.state
+    let held = p.inventory.get(slot)
+    g.fire_block_use(mut level, mut p, "minecraft:item_used_on_block", u.x, u.y, u.z, held)
+    if step.loot is .Some(table) {
+        g.drop_block_interact_loot(mut level, p, u.x, u.y, u.z, old, held, table)
     }
-    .Pass
+    if item.is_stackable(g.items, held) {
+        if step.consume_on_use && !p.has_infinite_materials() {
+            let current = p.inventory.get(slot)
+            p.inventory.set(slot, current.with_count(current.count - 1))
+        }
+    } else {
+        let hand: EquipmentSlot = if u.main_hand { .MainHand } else { .OffHand }
+        g.hurt_and_break_slot(mut p, hand, step.item_damage)
+    }
+    let _ = cx.set(mut level, u.x, u.y, u.z, updated, blocks.UPDATE_ALL_IMMEDIATE)
+    if step.sound is .Some(sound) {
+        g.play_transform_sound(mut level, u.x, u.y, u.z, sound, p.id)
+    }
+    g.send_transform_particle(step.particle, u.x, u.y, u.z, p.id)
+    blocks.EntityHost.game_event(mut level, "minecraft:block_change", u.x, u.y, u.z, p.id.to_i32())
+    if step.copper_chest && st_is_a(old, "CopperChestBlock") && st_prop(old, "type") != "single" {
+        let dir = blocks.chest_connected_direction(old)
+        let nx = u.x + blocks.dx(dir)
+        let ny = u.y + blocks.dy(dir)
+        let nz = u.z + blocks.dz(dir)
+        blocks.EntityHost.game_event(mut level, "minecraft:block_change", nx, ny, nz, p.id.to_i32())
+        g.send_transform_particle(step.particle, nx, ny, nz, p.id)
+    }
+    .Success
 }
 
 /// HoneycombItem.getWaxed through the waxing rules of the honeycomb block_transformer.

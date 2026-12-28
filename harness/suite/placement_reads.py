@@ -8,7 +8,6 @@ from harness.diff import plan
 from .parity_map import BLOCK_VARIANTS, TIMED_BLOCK_VARIANTS, probes
 from .batch_reads import check_roster
 from .records import read_json, same_input
-from .results import TIME
 from .update_reads import check_update_lane
 
 
@@ -68,7 +67,7 @@ def check_lane(rows, lane, result, variant="placement"):
             return
         output = record.get("output")
         if (not isinstance(output, str) or ("expect" in record and record["expect"] != output)
-                or (reply is None and not TIME.fullmatch(output)) or (reply is not None and output != reply)):
+                or (reply is None and plan.game_time(output) is None) or (reply is not None and output != reply)):
             raise ValueError(f"{lane} step {index}: invalid reply to {command}")
         index += 1
         return output

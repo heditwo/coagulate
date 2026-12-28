@@ -4,7 +4,7 @@ import json
 import math
 import re
 
-from harness.diff import canon, compare_runs, plan, snbt
+from harness.diff import canon, plan, snbt
 
 TICKS = (0, 1, 4, 20)
 
@@ -83,13 +83,13 @@ def observations(scenario, owners, result):
             if command.split()[1].endswith(("_boat", "_raft")):
                 vehicle_labels[owners[index]] = output.removeprefix(prefix)
         if command == "time query gametime":
-            match = compare_runs.GAME_TIME.fullmatch(output) if isinstance(output, str) else None
+            clock = plan.game_time(output)
             tick = next(clocks)
-            if not match:
+            if clock is None:
                 raise ValueError(f"unreadable clock at step {index}")
             if base is None:
-                base = int(match[1])
-            if int(match[1]) != base + tick:
+                base = clock
+            if clock != base + tick:
                 raise ValueError(f"wrong clock at step {index}, expected tick {tick}")
         if index not in owners or not command.startswith("data get entity "):
             continue

@@ -1,0 +1,104 @@
+// Wiring of pkg/datapack into the server: the pack repository, the world's pack selection
+// (level.dat DataPacks and enabled_features), the data loaded from the selected packs, and the
+// function ticks (MinecraftServer.configurePackRepository, ReloadableServerResources,
+// ServerFunctionManager).
+namespace coagulate.game
+
+pub struct PackSystem {
+    repo: datapack.PackRepository = datapack.PackRepository.new()
+    /// The world's data configuration; `.None` until the packs loaded.
+    config: Option<datapack.WorldDataConfiguration> = .None
+    function_level: u8 = 2
+}
+
+/// What the start needs to select the packs.
+pub struct PackStart {
+    /// level.dat's configuration for an existing world; `.None` for a new world.
+    existing: Option<datapack.WorldDataConfiguration>
+    initial_enabled: str
+    initial_disabled: str
+    function_level: u8
+}
+
+/// The log of the pack start and the problem that stops the server, if any.
+pub struct PackStartResult {
+    log: Vec<str> = []
+    warnings: Vec<str> = []
+    errors: Vec<str> = []
+    problem: Option<str> = .None
+}
+
+/// The configuration that level.dat gets on save.
+pub fn PackSystem.saved_config(p: PackSystem) -> Option<datapack.WorldDataConfiguration> {
+    p.config.clone()
+}
+
+priv fn is_warning(line: str) -> bool {
+    line.starts_with("Missing data pack ") || line.starts_with("Pack ") || line.starts_with("Failed to") || line.starts_with("Error reading") || line.starts_with("Ignoring potential")
+        || line.starts_with("Unknown or broken")
+}
+
+/// The pack part of the server start (Main.loadOrCreateConfig, WorldLoader.load): discovery,
+/// selection, then the data of the selected packs. A registry error stops the start, as vanilla
+/// ("Failed to load datapacks, can't proceed with server load").
+pub fn World.datapack_start(mut w: World, start: PackStart) -> PackStartResult needs { std.sys.Fs } {
+    let result = PackStartResult {}
+    let (links, link_log) = datapack.read_allowed_symlinks(std.path.join(w.core.settings.player_dir, "allowed_symlinks.txt"))
+    for l in link_log { result.errors.push(l.clone()) }
+    let repo = datapack.PackRepository.for_server(.None, std.path.join(w.core.settings.world_dir, "datapacks"))
+    repo.links = links
+    for l in repo.rediscover() {
+        if is_warning(l) { result.warnings.push(l.clone()) } else { result.log.push(l.clone()) }
+    }
+    let new_world = start.existing.is_none()
+    let initial = match start.existing {
+        .Some(c) => c,
+        .None => datapack.new_world_configuration(start.initial_enabled, start.initial_disabled),
+    }
+    let configured = try { datapack.configure_pack_repository(mut repo, initial, datapack.LoadMode { new_world, safe_mode: false })? } catch {
+        datapack.ForcedPackError { message, .. } => {
+            result.problem = .Some(message.clone())
+            return result
+        },
+    }
+    for l in configured.log {
+        if is_warning(l) { result.warnings.push(l.clone()) } else { result.log.push(l.clone()) }
+    }
+    let packs: Vec<datapack.PackResources> = []
+    for id in repo.selected {
+        if repo.index_of(id) is .Some(i) { packs.push(repo.available[i].open()) }
+    }
+    let resources = datapack.ResourceManager.new(packs)
+    for l in resources.log { result.errors.push(l.clone()) }
+    let tree = std.mem.replace(mut w.commands.tree, commands.Tree { arg: [], count: 0, parent: [], fork: [] })
+    let data = datapack.load_reloadable_data(mut resources, w.item_schemas, tree, start.function_level)
+    w.commands.tree = tree
+    for l in data.registries.log { result.errors.push(l.clone()) }
+    if data.failed() {
+        for l in datapack.registry_error_report(data.registries.errors) { result.errors.push(l.clone()) }
+        result.problem = .Some("Failed to load registries due to errors")
+        return result
+    }
+    for l in data.functions.errors { result.errors.push(l.clone()) }
+    w.commands.state.functions = data.functions
+    // GAP: furnaces and campfires keep the vanilla recipes of the blocks host's BlockData until
+    // gameplay gives an op to replace them (#2454).
+    w.gameplay.recipes = data.recipes
+    w.gameplay.set_advancements(data.advancements)
+    w.packs = PackSystem { repo, config: .Some(configured.config), function_level: start.function_level }
+    result
+}
+
+/// ServerFunctionManager.tick: #minecraft:load once after a (re)load, then #minecraft:tick,
+/// while the tick rate manager runs normally.
+pub fn World.datapack_server_tick(mut w: World, runs_normally: bool) {
+    if !runs_normally { return }
+    let empty = w.commands.state.functions.functions.is_empty()
+    if empty && !w.commands.state.functions.post_reload { return }
+    let tree = std.mem.replace(mut w.commands.tree, commands.Tree { arg: [], count: 0, parent: [], fork: [] })
+    let state = std.mem.replace(mut w.commands.state, commands.State {})
+    commands.tick_functions(mut w, mut state, tree)
+    w.commands.tree = tree
+    w.commands.state = state
+    w.flush_command_packets()
+}

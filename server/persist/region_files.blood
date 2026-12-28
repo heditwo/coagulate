@@ -169,17 +169,15 @@ pub fn save_roots(folder: str, all: [StoredChunk], now_s: u32) -> u64 needs { st
     let written: u64 = 0
     for path in paths {
         let exists = io(try std.sys.Fs.exists(path), path)?
-        let rf = if exists {
-            let bytes = io(try std.sys.Fs.read(path), path)?
-            let parsed = match try anvil.Region.parse(bytes) {
+        let original: Option<Vec<u8>> = if exists { .Some(io(try std.sys.Fs.read(path), path)?) } else { .None }
+        let rf = match original {
+            .Some(bytes) => match try anvil.Region.parse(bytes.clone()) {
                 .Ok(r) => r,
                 .Err(e) => fail ChunkSaveError { message: "${path} cannot be read (${e}); it is kept as it is" },
-            }
-            parsed
-        } else {
-            anvil.Region.new()
+            },
+            .None => anvil.Region.new(),
         }
-        let staged_file = StagedRegion { path: path.clone(), file: move rf }
+        let staged_file = StagedRegion { path: path.clone(), file: move rf, original: original.clone() }
         for c in chunks {
             if region_path_in(folder, c.x, c.z) != path {
                 continue
@@ -215,27 +213,56 @@ pub fn save_roots(folder: str, all: [StoredChunk], now_s: u32) -> u64 needs { st
         io(try std.sys.Fs.make_dir_all(folder), folder)?
     }
     // As RegionFile.write: an external chunk goes to a temporary file first, the region header
-    // next, and the temporary file takes its place last, so a failed write keeps the old copy.
+    // next, and the temporary file takes its place last. A failure while the files are published
+    // puts back every file of the batch that changed, so a later restart reads the old copies.
     let temporaries: Vec<str> = []
+    let replaced: Vec<(str, Option<Vec<u8>>)> = []
     for staged_file in staged {
         for (external, bytes) in staged_file.externals {
-            let temporary = "${external}.tmp"
+            let temporary = unused_temporary(folder, temporaries)?
             if (try std.sys.Fs.write_atomic(temporary, bytes)) is .Err(e) {
-                remove_quietly(temporaries)
+                remove_quietly(temporaries.view_of())
                 fail ChunkSaveError { message: "${temporary}: ${e}" }
             }
             temporaries.push(temporary)
-            if (try std.sys.Fs.lstat(external)) is .Ok(st) && !(st.kind is .File) {
-                remove_quietly(temporaries)
-                fail ChunkSaveError { message: "${external}: not a regular file" }
+            let before: Option<Vec<u8>> = match try std.sys.Fs.lstat(external) {
+                .Ok(st) => {
+                    if !(st.kind is .File) {
+                        remove_quietly(temporaries.view_of())
+                        fail ChunkSaveError { message: "${external}: not a regular file" }
+                    }
+                    match try std.sys.Fs.read(external) {
+                        .Ok(old) => .Some(old),
+                        .Err(e) => {
+                            remove_quietly(temporaries.view_of())
+                            fail ChunkSaveError { message: "${external}: ${e}" }
+                        },
+                    }
+                },
+                .Err(_) => .None,
+            }
+            replaced.push((external.clone(), before))
+        }
+    }
+    let published: Vec<(str, Option<Vec<u8>>)> = []
+    let next_temporary: u64 = 0
+    for staged_file in staged {
+        published.push((staged_file.path.clone(), staged_file.original.clone()))
+        if (try std.sys.Fs.write_atomic(staged_file.path, staged_file.file.bytes())) is .Err(e) {
+            roll_back(published.view_of(), temporaries.view_of())
+            fail ChunkSaveError { message: "${staged_file.path}: ${e}" }
+        }
+        for (external, _) in staged_file.externals {
+            let temporary = temporaries[next_temporary].clone()
+            published.push(replaced[next_temporary].clone())
+            next_temporary += 1
+            if (try std.sys.Fs.rename(temporary, external)) is .Err(e) {
+                roll_back(published.view_of(), temporaries.view_of())
+                fail ChunkSaveError { message: "${external}: ${e}" }
             }
         }
     }
     for staged_file in staged {
-        io(try std.sys.Fs.write_atomic(staged_file.path, staged_file.file.bytes()), staged_file.path)?
-        for (external, _) in staged_file.externals {
-            io(try std.sys.Fs.rename("${external}.tmp", external), external)?
-        }
         for external in staged_file.obsolete {
             if io(try std.sys.Fs.exists(external), external)? {
                 io(try std.sys.Fs.remove(external), external)?
@@ -243,6 +270,34 @@ pub fn save_roots(folder: str, all: [StoredChunk], now_s: u32) -> u64 needs { st
         }
     }
     written
+}
+
+/// Puts back the files of a failed publication: each one gets its old bytes, or goes when it
+/// did not exist; the temporary files that are left go too.
+priv fn roll_back(published: [(str, Option<Vec<u8>>)], temporaries: [str]) needs { std.sys.Fs } {
+    let i = published.len()
+    while i > 0 {
+        i -= 1
+        let (path, before) = published[i].clone()
+        match before {
+            .Some(bytes) => { let _ = try std.sys.Fs.write_atomic(path, bytes) },
+            .None => { let _ = try std.sys.Fs.remove(path) },
+        }
+    }
+    for t in temporaries {
+        if (try std.sys.Fs.exists(t)).ok() == .Some(true) { let _ = try std.sys.Fs.remove(t) }
+    }
+}
+
+/// Files.createTempFile(folder, "tmp", null): a new file name in the folder that no file and no
+/// other temporary file of this save uses.
+priv fn unused_temporary(folder: str, taken: Vec<str>) -> str needs { std.sys.Fs } fails { ChunkSaveError } {
+    let n: u64 = 0
+    loop {
+        let candidate = std.path.join(folder, "tmp${n}.tmp")
+        if !taken.any({ t => t == candidate }) && !io(try std.sys.Fs.exists(candidate), candidate)? { return candidate }
+        n += 1
+    }
 }
 
 priv fn remove_quietly(paths: [str]) needs { std.sys.Fs } {
@@ -256,5 +311,7 @@ priv struct StagedRegion {
     file: anvil.Region
     changed: u64 = 0
     externals: Vec<(str, Vec<u8>)> = []
+    /// The region file's bytes before the save, `.None` for a new file.
+    original: Option<Vec<u8>> = .None
     obsolete: Vec<str> = []
 }

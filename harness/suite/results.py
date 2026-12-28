@@ -2,10 +2,10 @@ from functools import cache
 import re
 
 from harness.diff import anvil, compare_runs, snbt
-from harness.diff.plan import PRELUDE
+from harness.diff.plan import PRELUDE, game_time, valid_prelude_reply
 from harness.joinkit import wire
 from harness.joinkit.decoders import blocks_report
-from . import gametest, vehicles
+from . import animals, gametest, vehicles
 from .records import read_json, same_input
 from .chat import chat_inputs
 from .client_profile import online
@@ -23,7 +23,6 @@ from .trace import barrier_failure, client_barrier_failure, complete_trace
 from .trees import check_tree, compare_trees, setup_reply, tree_box
 
 EVIDENCE_VERSION = 10 if hasattr(wire, "barrier_marker") else 9
-TIME = re.compile(r"The game time is (-?\d+) tick\(s\)")
 POSITIVE_COUNT = re.compile(r"Test passed\. Count: [1-9][0-9]*")
 SETUP_ENTITY = re.compile(r"execute if entity @e\[type=(?:minecraft:)?[a-z0-9_]+,tag=[a-zA-Z0-9_-]+\]")
 TAGGED_ENTITY = re.compile(r"data get entity @e\[tag=([a-zA-Z0-9_-]+),limit=1\]")
@@ -93,13 +92,14 @@ def hand_matches(action, output):
     return slot in inventory and inventory[slot][0].value == item and inventory[slot][1].value == 1
 
 
-def has_change(records, indices):
+def has_change(records, indices, *, test_instance=False):
     initial = None
     for index in indices:
         row = records[index]
         output = observation_output(row)
         if BLOCK_QUERY.fullmatch(row["input"]):
-            value = stacks(block_data(row)["Items"])
+            block = block_data(row)
+            value = block["data"]["status"] if test_instance else stacks(block["Items"])
         elif player := PLAYER_INVENTORY.fullmatch(row["input"]):
             value = player_inventory(player[1], output)
             if value is None:
@@ -221,6 +221,12 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
     plan = [{"rcon": command, "note": (None, "prelude")} for command in prelude] + scenario["steps"]
     observations = observation_indices(scenario)
     check_observations(scenario["steps"])
+    animal = scenario["name"] in animals.NAMES
+    if animal:
+        expected, = (compile_case(area, name, case) for area, name, case in animals.cases()
+                     if scenario["name"] == area + "--" + name)
+        if not same_input(scenario, expected):
+            raise ValueError("Incomplete animal interaction plan")
     vehicle_case = scenario["name"] == "entities--" + vehicles.NAME
     if vehicle_case:
         expected = compile_case("entities", vehicles.NAME, vehicles.case())
@@ -294,9 +300,8 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
         baseline_index = next((n for n, step in enumerate(plan) if step["note"] == [0, "clock"]), None)
         if baseline_index is None:
             raise ValueError("Missing tick 0 clock")
-        baseline_reply = (TIME.fullmatch(str(records[baseline_index].get("output")))
-                          if baseline_index < len(records) else None)
-        planned_base = int(baseline_reply[1]) if baseline_reply else None
+        planned_base = (game_time(records[baseline_index].get("output"))
+                        if baseline_index < len(records) else None)
         if len(records) > len(plan):
             issues.append((len(plan), lane + ".unexpected_step"))
         for index, step in enumerate(plan):
@@ -331,6 +336,10 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                 if tick == 0 and field == "clock":
                     checked.clear()
                 continue
+            if (field == "prelude" and (test_plan is not None or record["input"] == "time query gametime")
+                    and not valid_prelude_reply(record["input"], record["output"])):
+                issues.append((index, lane + ".prelude_reply"))
+                checked.clear()
             if i in observations and kind == "client_block" and record["output"] not in block_states():
                 issues.append((index, lane + ".invalid_block_state"))
                 checked.discard(i)
@@ -339,21 +348,22 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                 issues.append((index, lane + ".invalid_force_query"))
                 checked.discard(i)
             if test_plan is not None:
-                if step.get("rcon") in test_replies and record["output"] != test_replies[step["rcon"]]:
-                    issues.append((index, lane + ".test_start"))
-                    checked.clear()
                 if i in observations:
                     active = completion is None or tick < completion
                     if force:
                         valid = record["output"] == force_reply(force, active)
-                    elif field.startswith("wall_"):
-                        valid = record["output"] == ("Test passed" if active else "Test failed")
                     else:
-                        turn = gametest.ROTATIONS[min(tick // 3, 3)] if rotation is None else rotation
-                        valid = gametest.successful_instance(record, tick, turn, completion)
+                        valid = gametest.valid_observation(scenario["name"], record, field, tick, rotation, completion)
                     if not valid:
                         issues.append((index, lane + ".test_instance"))
                         checked.discard(i)
+                elif step.get("rcon") in test_replies and record["output"] != test_replies[step["rcon"]]:
+                    issues.append((index, lane + ".test_start"))
+                    checked.clear()
+            if (animal and i in observations and field != "inventory"
+                    and not animals.valid_read(scenario["name"], field, tick, record["output"])):
+                issues.append((index, lane + ".invalid_animal_read"))
+                checked.discard(i)
             if (scenario["name"] == "gameplay--attack-pig" and i in observations
                     and not pig_attack_reading(tick, field, record["output"])):
                 issues.append((index, lane + ".attack_target"))
@@ -373,10 +383,11 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
             if field == "check_hand" and not hand_matches(plan[index - 1], record["output"]):
                 issues.append((index, lane + ".initial_hand"))
                 checked.clear()
-            if (i in observations and kind == "rcon" and (player := PLAYER_INVENTORY.fullmatch(record["input"]))
-                    and player_inventory(player[1], record["output"]) is None):
-                issues.append((index, lane + ".invalid_inventory"))
-                checked.discard(i)
+            if i in observations and kind == "rcon" and (player := PLAYER_INVENTORY.fullmatch(record["input"])):
+                inventory = player_inventory(player[1], record["output"])
+                if inventory is None or (animal and not animals.valid_inventory(scenario["name"], tick, inventory)):
+                    issues.append((index, lane + ".invalid_inventory"))
+                    checked.discard(i)
             if (i in observations and kind == "rcon" and ENTITY_COUNT.fullmatch(record["input"])
                     and record["output"] != "Test failed" and not POSITIVE_COUNT.fullmatch(record["output"])):
                 issues.append((index, lane + ".invalid_entity_count"))
@@ -420,6 +431,11 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                     issues.append((index, lane + ".trace"))
                     checked.clear()
                 else:
+                    if scenario["name"] == "commands--test-position":
+                        failed = gametest.highlight_failure(trace, records, index)
+                        if failed is not None:
+                            issues.append((failed, lane + ".test_highlight"))
+                            checked.clear()
                     if scenario["name"] in SADDLE_CASES:
                         sound_step, values = saddle_sounds(trace, records, scenario["name"])
                         if values:
@@ -437,7 +453,8 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                         if failed is not None:
                             issues.append((failed, lane + ".recipe_book"))
                             checked.clear()
-                    for failed in missing_actions(trace, records, step["join"]):
+                    target_uuid = animals.TARGET if animal else None
+                    for failed in missing_actions(trace, records, step["join"], target_uuid=target_uuid):
                         issues.append((failed, lane + ".inventory_input"))
                         checked.difference_update(range(failed - offset, len(scenario["steps"])))
                     real = scenario.get("client") == "vanilla"
@@ -504,21 +521,21 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
                 if problem:
                     issues.append((index, lane + "." + problem))
             if field == "clock":
-                match = TIME.fullmatch(str(record.get("output")))
-                if match and tick == 0 and base is None:
-                    base = int(match[1])
-                if not match or base is None or int(match[1]) - base != tick:
+                current = game_time(record.get("output"))
+                if current is not None and tick == 0 and base is None:
+                    base = current
+                if current is None or base is None or current - base != tick:
                     issues.append((index, lane + ".clock"))
                     if tick == 0:
                         checked.clear()
                 else:
                     verified_tick = tick
             if joined and evidence_version >= 4:
-                end = TIME.fullmatch(str(record.get("end_game_time")))
+                end = game_time(record.get("end_game_time"))
                 timed = field == "clock" or i in observations or ("tree" in scenario and field in ("action", "finish"))
                 expected_tick = max(0, tick - 1) if field == "action" else tick
-                if not end or ((timed or evidence_version >= 5) and planned_base is not None
-                               and int(end[1]) - planned_base != expected_tick):
+                if end is None or ((timed or evidence_version >= 5) and planned_base is not None
+                                   and end - planned_base != expected_tick):
                     issues.append((index, lane + ".end_game_time"))
                     if field == "clock":
                         verified_tick = None
@@ -570,7 +587,7 @@ def verify_records(folder, scenario, diffs, exit_code, self_test, evidence_versi
         verified = [offset + i for i in indices
                     if i in checked and scenario["steps"][i]["note"][0] >= scenario.get("change_from", 0)]
         for lane, records in lane_records.items():
-            if not has_change(records, verified):
+            if not has_change(records, verified, test_instance=test_plan is not None):
                 checked.difference_update(indices)
                 issues.append((offset + max(indices), lane + ".no_change"))
     if "tree" in scenario and issues:

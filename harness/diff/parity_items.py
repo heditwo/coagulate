@@ -2,7 +2,7 @@
 
 import struct
 
-from harness.diff import compare_runs, plan, snbt
+from harness.diff import plan, snbt
 from harness.suite import inventory, results
 from harness.suite.client_blocks import verify_client_blocks
 from harness.suite.entity_data import tagged_entity_data
@@ -87,12 +87,12 @@ def observations(scenario, owners, result):
             continue
         if row["input"] == "time query gametime":
             tick = next(clocks)
-            match = compare_runs.GAME_TIME.fullmatch(output) if isinstance(output, str) else None
-            if not match:
+            clock = plan.game_time(output)
+            if clock is None:
                 raise ValueError("missing item clock")
             if origin is None:
-                origin = int(match[1])
-            if int(match[1]) != origin + tick:
+                origin = clock
+            if clock != origin + tick:
                 raise ValueError("wrong item clock")
         if index not in owners:
             continue

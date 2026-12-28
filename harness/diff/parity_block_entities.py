@@ -113,7 +113,29 @@ def piston_data(probe, tick):
                             "properties": {"facing": '"east"', "type": '"normal"', "short": '"false"'}})
 
 
-def observations(scenario, owners, result):
+def read_block(step, probe, phase, tick):
+    output = step.get("output")
+    if not isinstance(output, str):
+        raise ValueError("missing block entity output")
+    if probe["variant"] == "moving_piston":
+        if phase == "reload":
+            if output != NO_ENTITY:
+                raise ValueError("piston block entity remains after restart")
+            return HEAD
+        if output == NO_ENTITY:
+            return None
+    data = block_data(step)
+    if data.get("id") != json.dumps(probe["entry"]):
+        raise ValueError("wrong block entity type")
+    if probe["variant"] == "moving_piston" and data != piston_data(probe, tick):
+        raise ValueError("wrong moving piston data")
+    if phase == "live" and tick == 0 and probe["variant"] == "filled":
+        if not includes_fill(data, snbt.parse(probe["details"]["nbt"])):
+            raise ValueError("missing initial block entity contents")
+    return snbt.canonical(data)
+
+
+def observations(scenario, owners, result, *, diffs=None):
     if (result.get("error") or result.get("errors") or result.get("scenario") != scenario["name"]
             or plan.check(scenario, result["steps"])):
         raise ValueError("incomplete block entity lane")
@@ -130,61 +152,62 @@ def observations(scenario, owners, result):
             continue
         if step["input"] == "time query gametime":
             tick = next(clocks)
-            match = compare_runs.GAME_TIME.fullmatch(output) if isinstance(output, str) else None
-            if not match:
+            clock = plan.game_time(output)
+            if clock is None:
                 raise ValueError("missing block entity clock")
             if base is None:
-                base = int(match[1])
-            if int(match[1]) != base + tick:
+                base = clock
+            if clock != base + tick:
                 raise ValueError("wrong block entity clock")
         elif index in owners:
             probe, planned_tick = owners[index]
             if tick != planned_tick:
                 raise ValueError("block entity query outside its tick window")
-            if not isinstance(output, str):
-                raise ValueError("missing block entity output")
-            if probe["variant"] == "moving_piston":
-                if phase == "reload":
-                    if output != NO_ENTITY:
-                        raise ValueError("piston block entity remains after restart")
-                    reads[probe["id"], phase, tick] = HEAD
-                    continue
-                if output == NO_ENTITY:
-                    continue
-            data = block_data(step)
-            if data.get("id") != json.dumps(probe["entry"]):
-                raise ValueError("wrong block entity type")
-            if probe["variant"] == "moving_piston" and data != piston_data(probe, tick):
-                raise ValueError("wrong moving piston data")
-            if phase == "live" and tick == 0 and probe["variant"] == "filled":
-                if not includes_fill(data, snbt.parse(probe["details"]["nbt"])):
-                    raise ValueError("missing initial block entity contents")
-            reads[probe["id"], phase, tick] = snbt.canonical(data)
+            try:
+                value = read_block(step, probe, phase, tick)
+            except (KeyError, TypeError, ValueError) as error:
+                if diffs is None:
+                    raise
+                diffs.append({"kind": "run", "server": result["server"], "phase": phase,
+                              "probe_id": probe["id"], "tick": tick, "step": index, "error": str(error)})
+                continue
+            if value is not None:
+                reads[probe["id"], phase, tick] = value
     return reads
 
 
-def verify_save(folder, probes, reads, phase):
+def verify_save(folder, probes, reads, phase, *, diffs=None):
     chunks = anvil.read_chunks(folder / "world", typed=True)
     for probe in probes:
-        key = probe["id"]
-        if probe["variant"] == "moving_piston":
-            from harness.diff.parity_lab import saved_state
-            state = saved_state(anvil.read_chunks(folder / "world"), probe["pos"])
-            if state != (HEAD if phase == "reload" else MOVING):
-                raise ValueError(f"wrong saved piston state: {state}")
-            if phase == "reload":
-                x, _, z = probe["pos"]
-                records = chunks[x >> 4, z >> 4].value["block_entities"].value
-                if any([record.value[k].value for k in "xyz"] == probe["pos"] for record in records):
-                    raise ValueError("saved piston block entity remains after restart")
-                continue
-        saved = saved_container(chunks, tuple(probe["pos"]))
-        if probe["variant"] == "moving_piston":
-            live = piston_data(probe, 1)
-        else:
-            live = snbt.parse(reads[key, phase, TICKS[-1]])
-        if "keepPacked" in live or component_value(saved) != component_value(live | {"keepPacked": "0b"}):
-            raise ValueError(f"{phase} saved block entity differs from final read: {key}")
+        try:
+            verify_record(folder, chunks, probe, reads, phase)
+        except (KeyError, TypeError, ValueError, IndexError, OverflowError) as error:
+            if diffs is None:
+                raise
+            diffs.append({"kind": "run", "server": folder.name, "phase": phase,
+                          "probe_id": probe["id"], "error": f"saved block entity: {error}"})
+
+
+def verify_record(folder, chunks, probe, reads, phase):
+    key = probe["id"]
+    if probe["variant"] == "moving_piston":
+        from harness.diff.parity_lab import saved_state
+        state = saved_state(anvil.read_chunks(folder / "world"), probe["pos"])
+        if state != (HEAD if phase == "reload" else MOVING):
+            raise ValueError(f"wrong saved piston state: {state}")
+        if phase == "reload":
+            x, _, z = probe["pos"]
+            records = chunks[x >> 4, z >> 4].value["block_entities"].value
+            if any([record.value[k].value for k in "xyz"] == probe["pos"] for record in records):
+                raise ValueError("saved piston block entity remains after restart")
+            return
+    saved = saved_container(chunks, tuple(probe["pos"]))
+    if probe["variant"] == "moving_piston":
+        live = piston_data(probe, 1)
+    else:
+        live = snbt.parse(reads[key, phase, TICKS[-1]])
+    if "keepPacked" in live or component_value(saved) != component_value(live | {"keepPacked": "0b"}):
+        raise ValueError(f"{phase} saved block entity differs from final read: {key}")
 
 
 def restart_lane(server, env, path, folder):
@@ -221,15 +244,16 @@ def reload_batch(probes, out, env, lanes, diffs):
             result = json.loads((lane / "result.json").read_text())
             if result["server"] != server:
                 raise ValueError("wrong restart lane")
-            reads = observations(definition, owners, result)
+            reads = observations(definition, owners, result, diffs=diffs)
             lanes[server].update(reads)
             for probe in probes:
                 key = probe["id"]
                 if (probe["entry"] in ("minecraft:chest", "minecraft:trapped_chest")
+                        and (key, "reload", 0) in reads and (key, "live", TICKS[-1]) in lanes[server]
                         and reads[key, "reload", 0] != lanes[server][key, "live", TICKS[-1]]):
                     diffs.append({"kind": "world", "key": "chest changed on restart", "probe_id": key,
                                   "phase": "reload", "tick": 0, "server": server})
-            verify_save(lane, probes, reads, "reload")
+            verify_save(lane, probes, reads, "reload", diffs=diffs)
         except (OSError, RuntimeError, ValueError, KeyError, anvil.AnvilError, subprocess.CalledProcessError) as error:
             diffs.append({"kind": "run", "phase": "reload", "server": server, "error": str(error)})
     comparison = compare_runs.compare_scenario(str(folder))

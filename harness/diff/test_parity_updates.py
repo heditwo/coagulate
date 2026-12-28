@@ -39,6 +39,30 @@ class UpdateTest(unittest.TestCase):
                 step["end_game_time"] = f"The game time is {tick + 23} tick(s)"
         return steps, lambda: observe(scenario, owners, {"steps": steps})
 
+    def test_placement_requires_the_registered_pad_and_setup(self):
+        probe = dict(self.probe, variant="placement", id="block/1/placement",
+                     details=dict(self.probe["details"], client=False, ticks=[0]))
+        parity_lab.prepare([probe])
+        with self.assertRaisesRegex(ValueError, "wrong block pad"):
+            parity_lab.prepare([dict(probe, pos=[8, 64, 24])])
+        with patch.object(parity_lab, "verify_save") as saved, self.assertRaisesRegex(ValueError, "step 0"):
+            parity_lab.verify_block_lane(Path("."), [probe], {"scenario": "placement", "server": "java-ref",
+                                        "bots": {}, "steps": []}, "java-ref", [], {})
+        saved.assert_called_once()
+
+    def test_timed_lane_requires_authenticated_packet_replay(self):
+        from harness.suite.test_update_reads import sample
+
+        rows, result = sample("gravity")
+        with tempfile.TemporaryDirectory() as folder, patch.object(parity_lab, "verify_save") as saved, \
+                patch("harness.suite.update_reads.block_states", return_value={SAND, AIR}):
+            trace = Path(folder) / "traces/Probe.jsonl"
+            trace.parent.mkdir()
+            trace.write_text("")
+            with self.assertRaisesRegex(ValueError, "incomplete authenticated trace"):
+                parity_lab.verify_block_lane(Path(folder), rows, result, "java-ref", [], {})
+            saved.assert_called_once()
+
     def test_client_required_for_timed_block_reads(self):
         for variant in ("update", "gravity", "water", "random_tick"):
             probe = dict(self.probe, variant=variant, id=f"block/1/{variant}")

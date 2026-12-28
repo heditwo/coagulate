@@ -8,7 +8,7 @@ import re
 import subprocess
 from types import SimpleNamespace
 
-from harness.diff import anvil, orchestrate, parity_client_entities, parity_updates, plan, worlddiff
+from harness.diff import anvil, orchestrate, parity_advancements, parity_client_entities, parity_updates, plan, worlddiff
 from harness.diff import parity_block_entities as block_entities
 
 PROJECT = "coagulate-parity"
@@ -60,19 +60,17 @@ def placement(probes):
 
 
 def observations(scenario, owners, result):
-    from harness.diff.runner import BARRIER_GAME_TIME
-
-    if result.get("error") or plan.check(scenario, result["steps"]):
+    if result.get("error") or result.get("errors") or plan.check(scenario, result["steps"]):
         raise ValueError("failed or incomplete placement lane")
     steps = result["steps"]
     start = steps[min(owners) - 1].get("output")
     end = steps[max(owners) + 1].get("output")
     if (steps[min(owners) - 2].get("output") != "The game is frozen"
-            or not isinstance(start, str) or not BARRIER_GAME_TIME.fullmatch(start) or end != start):
+            or plan.game_time(start) is None or end != start):
         raise ValueError("placement clock was not frozen across the reads")
     reads = {}
     for index, step in enumerate(result["steps"]):
-        if step.get("error"):
+        if step.get("error") or step.get("errors"):
             raise ValueError(f"failed step {index}")
         if index in owners and step["input"].startswith("execute if block "):
             if step.get("output") == "Test passed":
@@ -131,7 +129,15 @@ def candidate_image_id(env):
 
 def prepare(probes):
     from harness.joinkit.decoders import blocks_report
-    from harness.diff import parity_items, parity_summon
+    from harness.diff import parity_gametests, parity_items, parity_summon
+
+    if probes and probes[0]["registry"] == "trigger_type":
+        scenario, owners = parity_advancements.scenario(probes)
+        return scenario, owners, parity_advancements.observations
+
+    if probes and probes[0]["registry"] == "test_instance":
+        scenario, owners = parity_gametests.scenario(probes)
+        return scenario, owners, parity_gametests.observations
 
     if probes and probes[0]["variant"] in parity_client_entities.VARIANTS:
         scenario, owners = parity_client_entities.scenario(probes)
@@ -160,7 +166,7 @@ def prepare(probes):
         details = probe["details"]
         if type(details.get("state_id")) is not int or names.get(details["state_id"]) != details["state"]:
             raise ValueError(f"state does not match the local blocks report: {probe['id']}")
-        if scenario["name"] in parity_updates.VARIANTS:
+        if scenario["name"] == "placement" or scenario["name"] in parity_updates.VARIANTS:
             x, z = divmod(details["state_id"], math.isqrt(len(names) - 1) + 1)
             if probe["pos"] != [16 * x + 8, 65, 16 * z + 8]:
                 raise ValueError(f"wrong block pad: {probe['id']}")
@@ -169,6 +175,19 @@ def prepare(probes):
             if probe["pos"] != [2 * x + 1, 70, 2 * z + 1]:
                 raise ValueError(f"wrong debug cell: {probe['id']}")
     return scenario, owners, observe
+
+
+def verify_block_lane(folder, probes, result, server, diffs, reads):
+    from harness.suite.placement_reads import check_lane
+    from harness.suite.update_reads import check_update_lane
+
+    variant = probes[0]["variant"]
+    if variant in parity_updates.VARIANTS:
+        verify_save(folder, probes, server, diffs, reads)
+        check_update_lane(probes, server, result, folder / "traces/Probe.jsonl")
+    else:
+        verify_save(folder, probes, server, diffs)
+        check_lane(probes, server, result, variant)
 
 
 def run(probes, out):
@@ -211,7 +230,7 @@ def run(probes, out):
                 raise ValueError("comparison failed without differences")
             if name in block_entities.VARIANTS:
                 block_entities.assign_reads(diffs, owners, "live")
-            elif probes[0]["registry"] == "item" or name in parity_client_entities.VARIANTS:
+            elif probes[0]["registry"] in ("item", "test_instance", "trigger_type") or name in parity_client_entities.VARIANTS:
                 for d in diffs:
                     match = re.match(r"step (\d+) ", d["key"])
                     if match and int(match[1]) in owners:
@@ -236,20 +255,31 @@ def run(probes, out):
                     result = json.loads((folder / "result.json").read_text())
                     if result["server"] != server or result["scenario"] != name:
                         raise ValueError(f"wrong lane for {server}")
+                    if name in block_entities.VARIANTS:
+                        lanes[server] = observe(scenario, owners, result, diffs=diffs)
+                        block_entities.verify_save(folder, probes, lanes[server], "live", diffs=diffs)
+                        continue
+                    if probes[0]["registry"] == "test_instance":
+                        from harness.diff import parity_gametests
+                        try:
+                            lanes[server] = observe(scenario, owners, result)
+                        except LAB_ERRORS as error:
+                            diffs.append({"kind": "run", "server": server, "probe_id": probes[0]["id"],
+                                          "error": str(error)})
+                        parity_gametests.verify_save(folder, probes[0], lanes.get(server))
+                        continue
                     lanes[server] = observe(scenario, owners, result)
-                    if name in parity_client_entities.VARIANTS:
+                    if probes[0]["registry"] == "trigger_type":
+                        parity_advancements.verify_lane(folder, probes, result, lanes[server], diffs)
+                    elif name in parity_client_entities.VARIANTS:
                         parity_client_entities.verify_lane(folder, result, probes[0], lanes[server])
                     elif probes[0]["registry"] == "item":
                         from harness.diff import parity_items
                         initial = lanes[server][probes[0]["id"], "live", 0]
                         parity_items.verify_packets(folder, result, initial)
                         verify_save(folder, probes, server, diffs, lanes[server])
-                    elif name in ("placement", "debug"):
-                        verify_save(folder, probes, server, diffs)
-                    elif name in parity_updates.VARIANTS:
-                        verify_save(folder, probes, server, diffs, lanes[server])
-                    elif name in block_entities.VARIANTS:
-                        block_entities.verify_save(folder, probes, lanes[server], "live")
+                    elif probes[0]["registry"] == "block":
+                        verify_block_lane(folder, probes, result, server, diffs, lanes[server])
                     elif name == "summon":
                         from harness.diff import parity_vehicles
                         parity_vehicles.verify_save(folder, probes, server, lanes[server], diffs)

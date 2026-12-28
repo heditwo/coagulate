@@ -1,0 +1,332 @@
+// DispenserBlock.dispenseFrom and the vanilla dispense behaviours of the game: the item's
+// minecraft:dispense_behavior registry list, its actions on blocks and on the dispenser's
+// container, and their level events and sounds.
+//
+// Coagulate gaps: the behaviours that need entities (drop_item, shoot_projectile, place_boat,
+// place_minecart, place_armor_stand, spawn_mob, spawn_tnt, equip, equip_chest, equip_sulfur_cube,
+// shear, brush_armadillo, spawn_wither_from_wither_skeleton_skull) leave the stack unchanged and
+// play the failure events; EntityHost.spawn_item_with_velocity is not on main yet. FillBottle,
+// FillBucket and EmptyBucket wait for a pkg/blocks bucket pickup and empty API. The item
+// enabled-features check of DispenserBlock.getDispenseMethods is also a gap: all item features
+// are enabled. IgniteDispenseBehavior's SulfurCube check is a gap too.
+namespace gameplay
+
+@derive(Copy, Eq, Show)
+priv enum BehaviorKind {
+    GrowPlant
+    Ignite
+    ChargeRespawnAnchor
+    ConvertToMud
+    TransformBlock
+    PlaceBlock
+    SpawnGolemFromCarvedPumpkin
+    InsertIntoContainer
+    FillBottle
+    FillBucket
+    EmptyBucket
+    Gap
+}
+
+priv struct Behavior {
+    kind: BehaviorKind
+    transformer: str = ""
+}
+
+priv enum DispenseResult {
+    Success(component.Stack)
+    Failure
+    StoppingFailure
+}
+
+/// A behaviour from its minecraft:dispense_behavior_type name and its transformer (if any).
+priv fn behavior_from(kind_name: str, transformer: str) -> Behavior {
+    let kind: BehaviorKind = match kind_name {
+        "minecraft:grow_plant" => .GrowPlant,
+        "minecraft:ignite" => .Ignite,
+        "minecraft:charge_respawn_anchor" => .ChargeRespawnAnchor,
+        "minecraft:convert_to_mud" => .ConvertToMud,
+        "minecraft:transform_block" => .TransformBlock,
+        "minecraft:place_block" => .PlaceBlock,
+        "minecraft:spawn_golem_from_carved_pumpkin" => .SpawnGolemFromCarvedPumpkin,
+        "minecraft:insert_into_container" => .InsertIntoContainer,
+        "minecraft:fill_bottle" => .FillBottle,
+        "minecraft:fill_bucket" => .FillBucket,
+        "minecraft:empty_bucket" => .EmptyBucket,
+        _ => .Gap,
+    }
+    Behavior { kind, transformer: transformer.clone() }
+}
+
+priv fn behaviors_from_tag(tag: nbt.Tag) -> Vec<Behavior> {
+    let out: Vec<Behavior> = []
+    if tag.as_list() is .Some(list) {
+        for item in list {
+            let .Some(c) = item.as_compound() else { continue }
+            let kind_name: str = if c.get_str("type") is .Some(k) { k.to_owned() } else { "" }
+            let transformer: str = if kind_name == "minecraft:transform_block" && c.get_str("transformer") is .Some(t) { t.to_owned() } else { "" }
+            out.push(behavior_from(kind_name, transformer))
+        }
+    }
+    out
+}
+
+/// The behaviour list of a registry entry such as "minecraft:bone_meal" or "minecraft:dropper".
+priv fn load_behaviors(id: str) -> Vec<Behavior> {
+    let .Some(text) = vanilla.data.get("dispense_behavior", id) else { return [] }
+    let .Some(tag) = (try component.parse_json_tag(text)).ok() else { return [] }
+    behaviors_from_tag(tag)
+}
+
+/// DispenserBlock.getDispenseMethods: the item's minecraft:dispense_behavior component.
+/// Coagulate gap: the item enabled-features check is not modelled.
+priv fn item_behaviors(s: component.Schemas, stack: component.Stack) -> Vec<Behavior> {
+    let .Some(t) = s.get(stack, vanilla.id.data_component_type.DISPENSE_BEHAVIOR) else { return [] }
+    if t.as_list() is .Some(_) { return behaviors_from_tag(t.to_owned()) }
+    if t.as_str() is .Some(id) { return load_behaviors(component.full_id(id.to_owned())) }
+    if t.as_compound() is .Some(c) {
+        if c.get_str("id") is .Some(id) { return load_behaviors(component.full_id(id.to_owned())) }
+    }
+    []
+}
+
+/// DispenserBlock.dispenseFrom after the slot is chosen: run the behaviours (DropperBlock uses
+/// the registry dropper list, other blocks the item's component), play the events and put the
+/// result back into the slot.
+pub fn dispense_from(s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, x: i32, y: i32, z: i32, state: u32, slot: i32) needs { blocks.Host } {
+    let .Some(found) = load_inv(s, mut cx, mut level, mem, x, y, z) else { return }
+    let inv = found
+    if slot < 0 || slot.to_u64() >= inv.size() { return }
+    let slot_u = slot.to_u64()
+    let held = inv.items[slot_u].clone()
+    let facing = st_dir(state, "facing")
+    let behaviors = if st_is_a(state, "DropperBlock") { load_behaviors("minecraft:dropper") } else { item_behaviors(s, held) }
+    let original = held.clone()
+    let index: u64 = 0
+    while index < behaviors.len() {
+        let b_kind = behaviors[index].kind
+        let b_transformer = behaviors[index].transformer
+        let result = execute_behavior(b_kind, b_transformer, s, recipes, mut cx, mut level, mem, mut inv, slot_u, x, y, z, facing, held)
+        match result {
+            .Success(out) => {
+                play_dispense_animation(b_kind, mut level, x, y, z, facing)
+                play_dispense_success_sound(b_kind, mut level, x, y, z, facing)
+                set_container_item(s, recipes, mut cx, mut level, mut inv, Inv.none(), slot_u, out)
+                return
+            },
+            .StoppingFailure => {
+                play_dispense_animation(b_kind, mut level, x, y, z, facing)
+                play_dispense_failure_sound(b_kind, mut level, x, y, z)
+                set_container_item(s, recipes, mut cx, mut level, mut inv, Inv.none(), slot_u, original)
+                return
+            },
+            .Failure => {},
+        }
+        index += 1
+    }
+    // DispenseBehavior.dispense after the loop: the default failure sound, then the animation.
+    level.emit(.Level { event: 1001, x, y, z, data: 0, global: false, except: 0 })
+    level.emit(.Level { event: 2000, x, y, z, data: facing.to_i32(), global: false, except: 0 })
+    set_container_item(s, recipes, mut cx, mut level, mut inv, Inv.none(), slot_u, original)
+}
+
+priv fn execute_behavior(kind: BehaviorKind, transformer: str, s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, mut inv: Inv, slot: u64, x: i32, y: i32, z: i32, facing: u8, stack: component.Stack) -> DispenseResult needs { blocks.Host } {
+    let (tx, ty, tz) = rel(x, y, z, facing)
+    match kind {
+        .GrowPlant => {
+            // BoneMealItem.growCrop and growWaterPlant shrink the stack inside vanilla; the
+            // pkg/blocks grow functions leave that to the caller.
+            if cx.grow_crop(mut level, tx, ty, tz) || grow_water_plant(mut cx, mut level, tx, ty, tz, .None) {
+                level.emit(.Level { event: 1505, x: tx, y: ty, z: tz, data: 15, global: false, except: 0 })
+                return .Success(stack.with_count(stack.count - 1))
+            }
+            .Failure
+        },
+        .Ignite => {
+            let target = level.block_at(tx, ty, tz)
+            let ignited = false
+            // Coagulate gap: the SulfurCube entities of tryIgniteExplosiveEntities are not seen.
+            if cx.fire_can_be_placed_at(mut level, tx, ty, tz, facing.to_u64()) {
+                let fire_state = cx.fire_state_at(level, tx, ty, tz)
+                let _ = cx.set(mut level, tx, ty, tz, fire_state, blocks.UPDATE_ALL)
+                blocks.EntityHost.game_event(mut level, "minecraft:block_place", tx, ty, tz, -1)
+                ignited = true
+            } else if cx.campfire_can_light(target) || fire_candle_can_light(cx, target) {
+                let lit = st_with(target, "lit", "true")
+                let _ = cx.set(mut level, tx, ty, tz, lit, blocks.UPDATE_ALL)
+                blocks.EntityHost.game_event(mut level, "minecraft:block_change", tx, ty, tz, -1)
+                ignited = true
+            } else if st_is_a(target, "TntBlock") && cx.tnt_explodes {
+                blocks.EntityHost.prime_tnt(mut level, tx, ty, tz)
+                // EntityHost.prime_tnt makes the primed TNT; the sound and game event of
+                // TntBlock.prime belong here.
+                emit_sound_at(mut level, "minecraft:entity.tnt.primed", SOUND_BLOCKS, tx.to_f64() + 0.5, ty.to_f64(), tz.to_f64() + 0.5, 1.0, 1.0)
+                blocks.EntityHost.game_event(mut level, "minecraft:prime_fuse", tx, ty, tz, -1)
+                let _ = cx.remove_block(mut level, tx, ty, tz, false)
+                ignited = true
+            }
+            if ignited { .Success(damage_dispensed_stack(s, mut level, stack, 1)) } else { .Failure }
+        },
+        .ChargeRespawnAnchor => {
+            let target = level.block_at(tx, ty, tz)
+            if st_is(target, "minecraft:respawn_anchor") {
+                if st_int(target, "charges") != 4 {
+                    cx.respawn_anchor_charge(mut level, target, tx, ty, tz, -1)
+                    return .Success(stack.with_count(stack.count - 1))
+                }
+                return .StoppingFailure
+            }
+            .Failure
+        },
+        .ConvertToMud => {
+            if !is_water_potion(s, stack) { return .Failure }
+            if !st_tag(level.block_at(tx, ty, tz), "minecraft:convertible_to_mud") { return .Failure }
+            let particle = vanilla.Registry.PARTICLE_TYPE.entry_id("minecraft:splash") ?? 0
+            for _ in 0..5 {
+                let px = x.to_f64() + level.rng.next_double()
+                let py = y.to_f64() + 1.0
+                let pz = z.to_f64() + level.rng.next_double()
+                level.emit(.Particles { kind: particle, force: false, x: px, y: py, z: pz, dx: 0.0f32, dy: 0.0f32, dz: 0.0f32, speed: 1.0f32, count: 1 })
+            }
+            emit_sound_at(mut level, "minecraft:item.bottle.empty", SOUND_BLOCKS, x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5, 1.0, 1.0)
+            blocks.EntityHost.game_event(mut level, "minecraft:fluid_place", x, y, z, -1)
+            let _ = cx.set(mut level, tx, ty, tz, default_state_of("minecraft:mud"), blocks.UPDATE_ALL)
+            let glass = component.Stack.of(item_id("minecraft:glass_bottle"), 1)
+            .Success(consume_with_remainder(s, mut level, mut inv, slot, stack, glass, x, y, z, facing))
+        },
+        .TransformBlock => {
+            let face = dir_opp(facing)
+            if transform_block_dispenser(s, mut cx, mut level, mem, transformer, face, tx, ty, tz, stack) is .Some(out) {
+                .Success(out)
+            } else {
+                .Failure
+            }
+        },
+        .PlaceBlock => {
+            let .Some(block) = vanilla.item.block(stack.item) else { return .Failure }
+            let placer = placer_kind(stack.item)
+            let clicked_face = if st_air(level.block_at(tx, ty - 1, tz)) { facing } else { DIR_UP }
+            if dispenser_place_block(s, mut cx, mut level, block, placer, tx, ty, tz, facing, clicked_face, stack) is .Some(out) {
+                .Success(out)
+            } else {
+                .Failure
+            }
+        },
+        .SpawnGolemFromCarvedPumpkin => {
+            if st_air(level.block_at(tx, ty, tz)) && cx.can_spawn_golem(level, tx, ty, tz) {
+                let _ = cx.set(mut level, tx, ty, tz, default_state_of("minecraft:carved_pumpkin"), blocks.UPDATE_ALL)
+                blocks.EntityHost.game_event(mut level, "minecraft:block_place", tx, ty, tz, -1)
+                return .Success(stack.with_count(stack.count - 1))
+            }
+            .Failure
+        },
+        .InsertIntoContainer => {
+            let .Some(found) = hopper_inv_at(s, mut cx, mut level, mem, tx, ty, tz) else { return .Failure }
+            let into = found
+            let face = dir_name(dir_opp(facing))
+            let rest = add_item(s, recipes, mut cx, mut level, mem, mut into, Inv.none(), stack.with_count(1), .Some(face), .None)
+            if rest.is_empty() { .Success(stack.with_count(stack.count - 1)) } else { .StoppingFailure }
+        },
+        .FillBottle => .Failure,
+        .FillBucket => .Failure,
+        .EmptyBucket => .Failure,
+        .Gap => .Failure,
+    }
+}
+
+priv fn play_dispense_animation(kind: BehaviorKind, mut level: world.Level, x: i32, y: i32, z: i32, facing: u8) {
+    if kind == .InsertIntoContainer { return }
+    level.emit(.Level { event: 2000, x, y, z, data: facing.to_i32(), global: false, except: 0 })
+}
+
+priv fn play_dispense_success_sound(kind: BehaviorKind, mut level: world.Level, x: i32, y: i32, z: i32, facing: u8) {
+    if kind == .InsertIntoContainer { return }
+    if kind == .Ignite {
+        let (tx, ty, tz) = rel(x, y, z, facing)
+        if fire_flint_sound_event(mut level, tx, ty, tz, SOUND_BLOCKS) is .Some(e) { level.emit(e) }
+        return
+    }
+    level.emit(.Level { event: 1000, x, y, z, data: 0, global: false, except: 0 })
+}
+
+priv fn play_dispense_failure_sound(kind: BehaviorKind, mut level: world.Level, x: i32, y: i32, z: i32) {
+    if kind == .InsertIntoContainer { return }
+    level.emit(.Level { event: 1001, x, y, z, data: 0, global: false, except: 0 })
+}
+
+priv fn emit_sound_at(mut level: world.Level, sound: str, category: u32, x: f64, y: f64, z: f64, volume: f32, pitch: f32) {
+    let .Some(id) = vanilla.Registry.SOUND_EVENT.entry_id(sound) else { return }
+    let seed = level.sound_seeds.next_long()
+    level.emit(.Sound { sound: id, category, x, y, z, volume, pitch, seed, except: 0 })
+}
+
+/// PotionContents.is(Potions.WATER): the potion is water and it has no custom effects.
+priv fn is_water_potion(s: component.Schemas, stack: component.Stack) -> bool {
+    let .Some(t) = s.get(stack, vanilla.id.data_component_type.POTION_CONTENTS) else { return false }
+    if t.as_str() is .Some(id) { return component.full_id(id.to_owned()) == "minecraft:water" }
+    let .Some(c) = t.as_compound() else { return false }
+    if c.get_list("custom_effects") is .Some(list) {
+        if list.len() > 0 { return false }
+    }
+    let .Some(potion) = c.get_str("potion") else { return false }
+    component.full_id(potion.to_owned()) == "minecraft:water"
+}
+
+/// DispenseBehavior.consumeWithRemainder: use up one item; a remaining original stack stays in
+/// the slot and the remainder goes into the dispenser container, else it is dropped.
+priv fn consume_with_remainder(s: component.Schemas, mut level: world.Level, mut inv: Inv, slot: u64, stack: component.Stack, remainder: component.Stack, x: i32, y: i32, z: i32, facing: u8) -> component.Stack {
+    let shrunk = stack.with_count(stack.count - 1)
+    if shrunk.is_empty() { return remainder.clone() }
+    inv.put(slot, shrunk.clone())
+    let rest = insert_item(s, mut inv, remainder)
+    if !rest.is_empty() {
+        // Coagulate gap: DropItemDispenseBehavior.spawnItem needs an item entity with velocity;
+        // the vanilla success sound and animation stay.
+        level.emit(.Level { event: 1000, x, y, z, data: 0, global: false, except: 0 })
+        level.emit(.Level { event: 2000, x, y, z, data: facing.to_i32(), global: false, except: 0 })
+    }
+    shrunk
+}
+
+/// DispenserBlockEntity.insertItem: a stack into the first matching or empty slot. Answers the
+/// part that does not fit.
+priv fn insert_item(s: component.Schemas, mut inv: Inv, stack: component.Stack) -> component.Stack {
+    let rest = stack.clone()
+    let max_stack = std.num.min(CONTAINER_MAX, item.max_stack_size(s, stack))
+    for i in 0..inv.size() {
+        if rest.is_empty() { break }
+        let target = inv.items[i].clone()
+        if !target.is_empty() && !component.same_item_same_components(rest, target) { continue }
+        let transfer = std.num.min(rest.count, max_stack - target.count)
+        if transfer <= 0 { continue }
+        if target.is_empty() {
+            let piece = rest.with_count(transfer)
+            rest = rest.with_count(rest.count - transfer)
+            let _ = inv.set(s, i, piece)
+        } else {
+            rest = rest.with_count(rest.count - transfer)
+            let _ = inv.set(s, i, target.with_count(target.count + transfer))
+        }
+    }
+    rest
+}
+
+/// ItemStack.hurtAndBreak with no player: process_durability_change (enchantments) and
+/// applyDamage. The level random is the enchantment context random.
+priv fn damage_dispensed_stack(s: component.Schemas, mut level: world.Level, stack: component.Stack, amount: i32) -> component.Stack {
+    if amount <= 0 || !item.is_damageable(s, stack) { return stack.clone() }
+    let g = Game { items: s.clone() }
+    g.random = level.rng
+    let n = g.process_durability_change(stack, amount)
+    level.rng = g.random
+    if n == 0 { return stack.clone() }
+    let max = item.max_damage(s, stack)
+    let damage = std.num.clamp(item.damage(s, stack) + n, 0, max)
+    let out = stack.clone()
+    s.set(mut out, vanilla.id.data_component_type.DAMAGE, component.int_tag(damage))
+    if damage >= max {
+        let count = out.count - 1
+        if count <= 0 { return component.Stack.empty() }
+        return out.with_count(count)
+    }
+    out
+}

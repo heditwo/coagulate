@@ -98,6 +98,46 @@ class BlockEntityTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 entities.scenario([self.probe])
 
+    def test_bad_reads_keep_other_evidence_but_invalidate_the_batch(self):
+        second = dict(self.probe, id="block_entity_type/barrel/save_reload", entry="minecraft:barrel",
+                      pos=[8, 65, 24], details=dict(self.probe["details"], block="minecraft:barrel"))
+        probes = [self.probe, second]
+        diffs, reads = [], {}
+        for phase in ("live", "reload"):
+            scenario, owners = entities.scenario(probes, reload=phase == "reload")
+            steps = plan.expected(scenario)
+            clock = 100
+            for step in steps:
+                step["output"] = step.get("expect")
+                if str(step["input"]).startswith("tick step "):
+                    clock += int(step["input"].split()[-1])
+                if step["input"] == "time query gametime":
+                    step["output"] = f"The game time is {clock} tick(s)"
+                if step["step"] in owners:
+                    probe, tick = owners[step["step"]]
+                    z = probe["pos"][2]
+                    step["output"] = (f'8, 65, {z} has the following block data: '
+                                      f'{{x:8,y:65,z:{z},id:"{probe["entry"]}"}}')
+                    if probe == self.probe and tick == 1:
+                        step["output"] = entities.NO_ENTITY
+            result = {"scenario": scenario["name"], "server": "coagulate", "steps": steps}
+            reads.update(entities.observations(scenario, owners, result, diffs=diffs))
+            steps[-2]["output"] = "The game time is 121 tick(s)"
+            with self.assertRaisesRegex(ValueError, "clock"):
+                entities.observations(scenario, owners, result, diffs=[])
+        self.assertEqual(len(reads), 14)
+        self.assertEqual([(d["probe_id"], d["phase"], d["tick"]) for d in diffs],
+                         [(self.probe["id"], phase, 1) for phase in ("live", "reload")])
+        reference = {key: reads.get(key, "valid") for probe in probes for key in parity_map.planned_reads(probe)}
+        report = parity_map.batch_report(probes, {"java-ref": reference, "coagulate": reads}, diffs)
+        self.assertEqual([r["status"] for r in report["parity"]], ["missing", "missing"])
+        self.assertEqual(len(report["missing_reads"]), 2)
+        errors = []
+        with patch.object(entities.anvil, "read_chunks", return_value={}), \
+                patch.object(entities, "saved_container", side_effect=[ValueError("absent"), {}]):
+            entities.verify_save(Path("coagulate"), probes, reads, "reload", diffs=errors)
+        self.assertEqual([(d["kind"], d["probe_id"]) for d in errors], [("run", p["id"]) for p in probes])
+
     def test_fill_checks_typed_slot_and_item(self):
         self.probe.update(variant="filled", id="block_entity_type/chest/filled")
         item = '{Slot:0b,id:"minecraft:apple",count:1}'

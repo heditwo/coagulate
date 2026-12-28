@@ -5,6 +5,7 @@ import collections
 import json
 from pathlib import Path
 
+from .class_ledger import resolve_classes
 from .records import read_json, same_input
 from .parity_map import GROUPS, probes
 
@@ -44,7 +45,7 @@ def all_probes():
             raise ValueError(f"Empty parity group: {group}")
 
 
-def summarize(plan, paths, *, combined=False):
+def summarize(plan, paths, *, combined=False, ledger=None):
     results = outcomes(paths)
     seen = set()
     counts = collections.Counter()
@@ -74,15 +75,26 @@ def summarize(plan, paths, *, combined=False):
         raise ValueError("Empty parity map")
     if results:
         raise ValueError(f"Unplanned probe: {next(iter(results))}")
-    return {"total": totals(counts), **{
+    summary = {"total": totals(counts), **{
         ("groups" if field == "group" else field): {name: totals(counter) for name, counter in sorted(group.items())}
         for field, group in groups.items()}}
+    if ledger is not None:
+        owners = collections.defaultdict(collections.Counter)
+        declarations = collections.defaultdict(collections.Counter)
+        for label, info in resolve_classes(ledger, summary["class"]).items():
+            summary["class"][label].update(info)
+            owners[info["owner"]].update(groups["class"][label])
+            declarations[info["declaration"]].update(groups["class"][label])
+        summary["owners"] = {key: totals(value) for key, value in sorted(owners.items())}
+        summary["declarations"] = {key: totals(value) for key, value in sorted(declarations.items())}
+    return summary
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("group", choices=(*GROUPS, "all"))
     parser.add_argument("--variant")
+    parser.add_argument("--ledger", type=Path, help="Read class owners and port status from this SQLite ledger")
     parser.add_argument("reports", nargs="+", type=Path)
     args = parser.parse_args()
     combined = args.group == "all"
@@ -90,7 +102,7 @@ def main():
         parser.error("Select a single group to filter by variant")
     try:
         plan = all_probes() if combined else probes(args.group, args.variant)
-        summary = summarize(plan, args.reports, combined=combined)
+        summary = summarize(plan, args.reports, combined=combined, ledger=args.ledger)
     except (ValueError, OSError) as error:
         parser.error(str(error))
     print(json.dumps({"group": args.group, "selection": args.variant, **summary}, indent=2))

@@ -10,6 +10,7 @@ import fcntl
 import glob
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -30,7 +31,23 @@ SERVERS = ("java-ref", "coagulate")
 WORLD_DIR = {"java-ref": "/data/world", "coagulate": os.environ.get("COAGULATE_WORLD_DIR", "/data/world")}
 
 
+def ensure_rcon_password():
+    folder = os.path.join(HARNESS, ".secrets")
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    path = os.path.join(folder, "rcon_password")
+    if os.path.isfile(path) and os.path.getsize(path):
+        return
+    # Separate Compose projects can start in the same clean export.
+    with open(path, "a", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600)) as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        if not os.fstat(handle.fileno()).st_size:
+            os.chmod(folder, 0o700)
+            os.fchmod(handle.fileno(), 0o644)
+            handle.write(secrets.token_urlsafe(32))
+
+
 def compose(*args, check=True, capture=False, env=None, stdin=None):
+    ensure_rcon_password()
     command = ["docker", "compose", *args]
     result = subprocess.run(command, cwd=HARNESS, env=env, check=False, text=not capture,
                             stdout=subprocess.PIPE if capture else subprocess.DEVNULL,

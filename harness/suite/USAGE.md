@@ -160,6 +160,11 @@ Select the lowest tier that must run this case. Example:
   tick 6, and its position stays fixed. Hurt time returns to zero at
   tick 15. A tracker packet across a tick boundary is a strict failure
   even when all 68 readings match.
+  Run `nightly --area entities --match 'animal-*'` for ten survival
+  interactions. Each case summons one tagged target and requires an
+  interaction with its UUID at tick 1. Compare inventory, target counts,
+  animal data and drops through tick 3. A changed age by itself does
+  not prove feeding. The inventory must change too.
   The `saddle-pig` case requires both a change in player inventory and
   a change in the pig's saddle slot. Use `execute if items entity
   @e[tag=TAG,limit=1] saddle minecraft:saddle` for this slot. The only
@@ -171,6 +176,12 @@ Select the lowest tier that must run this case. Example:
   for the same test with `Silent:0b`. Both tests equip the pig before
   its first tick. Use `--match saddle-pig-delayed` to equip the audible
   pig after one tick. Compare sound packets separately from slot replies.
+  To trace the source of the pig UUID and the saddle sound, run
+  `x570-run python3 -m harness.suite.seed_join --saddle`. This diagnostic
+  uses the flat offline profile. It checks the constructor call during
+  the summon, the spawn packet, the interaction target and the sound seed.
+  It writes `seed-saddle.tsv` and prints the sequence number for this run.
+  The capture gives no parity credit.
   In `pig-rider-effects`, Alice rides the pig and Bob watches. Both clients
   must see Alice mount. Only Alice must receive the two speed updates and
   the removal. Replay checks the pig UUID, effect flags, amplifier and
@@ -277,6 +288,8 @@ registry keys to classes. Use the `save_reload` variant for default data
 and `filled` for stored contents. Verify the requested contents before
 ticking. Check the bee and its hive timer, the vault reward queue and
 the item in suspicious sand. Support the sand with a solid block.
+The vault input queues one emerald. Vanilla drops `total_ejections_needed`
+when it loads the data. Compare all fields in the resulting record.
 For `moving_piston`, extend a piston into the target position and save
 while it moves. Direct placement creates no block entity. Compare the live
 data, the saved region and the result after restart separately.
@@ -369,6 +382,28 @@ arguments. The instance block stays cleared through tick 2. It finishes
 on tick 3. In the exhaustive tier, use `--match test-enclosure` to check
 all 25 barrier positions before and after completion. Use
 `--match test-grid` to check nine instances across two rows.
+Use `--match test-create` to check a new 3 by 2 by 4 instance, all
+12 bedrock floor blocks and the 12 cleared positions above them.
+Use `--match test-create-limits` to check a height of 48, the blocks
+above and below the box, and a rejected size of 49 on each axis.
+Use `--match test-clear` to check that radius 2 keeps the test and
+radius 3 removes it. Check the instance block, both ends of the floor,
+the original stone pad and the reply to a second clear command.
+Use `--match test-reset` to reset the nearest test at tick 2 and all
+nearby tests at tick 4. Check the roof, forced chunk and instance data.
+Use `--match test-existing` to run the nearest test and then all nearby
+tests from a second position. Check the original rotation, instance
+position and completion tick.
+Use `--match test-runfailed` to check all ten argument combinations
+with an empty failure list. The first command must stop the active test.
+Use `--match 'test-*-forms'` to check the run arguments, the default
+size, both ways to set a unit size and the default clear radius.
+Use `--match test-locate` to check the horizontal distance and the
+replies before placement and outside the search radius.
+Use `--match test-position` to check the player's block selection and
+the absolute and relative positions in the highlight packet.
+Use `--match test-camera` to check the view direction before a run,
+reset and clear. The first clear must miss the test.
 Use `--match test-verify` to sample four positions on a ten-by-ten grid.
 Check the initial rotation and the next three rotations at ticks 3, 6
 and 9. The last batch must finish on tick 12. Use
@@ -398,6 +433,11 @@ and JSON types against a new plan, including coordinates, state IDs,
 and tick windows. It fails if a probe failed or is missing. A duplicate,
 unexpected or inconsistent row invalidates the report. This command
 summarizes runner decisions. It does not replay the raw evidence.
+Add `--ledger ~/.local/share/coagulate/ledger.sqlite` to include the
+owner, full declaring class and port status. The report counts probes
+by owner and declaring class. The three display entity classes share
+one ledger entry. A missing or ambiguous class stops the report.
+The ledger is read-only. Port status gives no parity credit.
 
 For a placement batch, use
 `python3 -m harness.suite.placement_reads RUN --batch 0 --size 256`.
@@ -597,6 +637,8 @@ Each case lists the number of planned, compared and equal named observations.
 One observation is one named query at one tick. Both lanes must verify the
 tick before the query counts as compared or equal. If either tick-0 clock
 is invalid, no observations count. A later invalid clock excludes that tick.
+The game time must be a signed 64-bit integer in decimal form with
+ASCII digits. Leading zeros, a plus sign and negative zero are invalid.
 Version 10 uses the joinkit main-thread barrier. Each player must receive
 one ordered System Chat packet with the exact `harness-barrier-` step ID
 from join until leave. Reserve this prefix for the driver. A Pong cannot

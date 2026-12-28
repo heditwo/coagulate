@@ -1,4 +1,4 @@
-"""Record one join. This is a diagnostic capture, outside the parity tiers."""
+"""Record a join or a delayed saddle interaction outside the parity tiers."""
 
 import argparse
 import datetime
@@ -7,7 +7,9 @@ import re
 import subprocess
 import sys
 
+from harness.diff import plan
 from .client_profile import online
+from .seed_saddle import check_saddle, saddle_plan
 from .lab import lab, run_folder
 from .records import read_json
 from .trace import complete_trace
@@ -60,30 +62,41 @@ def join_plan(profile):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=("default", "flat", "flat-online"), default="default")
-    profile = parser.parse_args().profile
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("seed-join-%Y%m%dT%H%M%S.%fZ")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--profile", choices=("default", "flat", "flat-online"), default="default")
+    mode.add_argument("--saddle", action="store_true", help="Trace a flat-world pig summon and saddle sound")
+    args = parser.parse_args()
+    case = saddle_plan() if args.saddle else join_plan(args.profile)
+    label = "seed-saddle" if args.saddle else "seed-join"
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime(label + "-%Y%m%dT%H%M%S.%fZ")
     with run_folder(stamp) as out:
         with lab(out, False, True) as env:
             evidence = out / "evidence"
             evidence.mkdir()
             env["COAGULATE_SUITE_EVIDENCE"] = str(evidence)
             env["COAGULATE_JAVA_EXTRA_OPTS"] += " -Xbootclasspath/a:/suite/agent.jar -Dcoagulate.traceSeeds=true"
-            scenario = out / "cases/seed-join.json"
-            scenario.write_text(json.dumps(join_plan(profile)))
+            scenario = out / "cases" / (case["name"] + ".json")
+            scenario.write_text(json.dumps(case))
             subprocess.run([sys.executable, "-m", "harness.diff.orchestrate", scenario,
                             "--servers", "java-ref", "--out", out / "capture"], env=env, check=True)
-            lane = out / "capture/seed-join/java-ref"
+            lane = out / "capture" / case["name"] / "java-ref"
             result = read_json((lane / "result.json").read_text())
-            join, = result["steps"]
-            if (result.get("error") or result["bots"]["Probe"]["errors"] or join.get("error")
+            steps = result["steps"]
+            path = lane / "traces/Probe.jsonl"
+            if result.get("error") or plan.check(case, steps) or any(row.get("error") for row in steps):
+                raise RuntimeError("Incomplete diagnostic capture")
+            join, = (row for row in steps if row["kind"] == "join")
+            if (result["bots"]["Probe"]["errors"]
                     or not join["output"]["spawned"]
-                    or not complete_trace(lane / "traces/Probe.jsonl", authenticated=online(profile))):
+                    or not complete_trace(path, authenticated=online(case["profile"]))):
                 raise RuntimeError("Player did not join")
             trace, = evidence.glob("seeds-*.tsv")
-            with trace.open() as source, (out / "seed-join.tsv").open("w") as dest:
-                count = export_trace(source, dest, join["end"])
-            print(count, "seed calls through join", flush=True)
+            export = out / (label + ".tsv")
+            with trace.open() as source, export.open("w") as dest:
+                count = export_trace(source, dest, steps[-1]["end"])
+            print(count, "seed calls through", steps[-1]["kind"], flush=True)
+            if args.saddle:
+                print(json.dumps(check_saddle(export, path, steps)), flush=True)
 
 
 if __name__ == "__main__":

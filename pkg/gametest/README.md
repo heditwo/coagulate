@@ -27,11 +27,25 @@ entity world and level for the test dimension. Set `spawn_reason` to
 finalize a mob. Set `free_will` to false to remove goals and brain
 behaviors after the mob enters the world.
 
+Use `Structure.move_entity_to_block` for the bottom center of a block.
+`Structure.move_entity` accepts an exact relative vector. Both preserve
+the yaw and pitch. `Structure.rotate_entity` sets the yaw to the test
+rotation. `with_low_health` sets health to 0.25. `make_about_to_drown`
+also sets air to zero.
+
+For `mock_player` and `mock_server_player`, supply a fresh random UUID
+for the profile `test-mock-player`. Both helpers keep the player outside
+the level. Only the server helper sets abilities from the game mode.
+Use `MockPlayer.info` to give the current position, equipment and
+health to the entity code. A connected mock player still needs a server
+connection and a player list entry.
+
 Use `Structure.spawn_item` for one item with zero velocity. Supply the
 relative vector without a block center offset. `despawn_items` removes
 live item entities that intersect the expanded block box.
 Call `Structure.discard_entities` with the IDs of players that the
-test controls. Use `ClearStructure` for the structure box and
+test controls. Use `ClearStructure` for the structure box,
+`ClearTest` for the padded box during placement, and
 `Succeeded` to include one extra block on each side.
 
 Use the structure's `absolute_pos` and `absolute_vec` for a block and a
@@ -90,8 +104,48 @@ bar and the indices of failed tests. A failure can appear before the run
 is complete.
 
 For the built-in empty template, keep one `TestTicker` per server.
+Use `Placement.reset` on an existing empty template to remove barriers,
+clear the error markers and restore the template. Send the returned
+message to the caller. The structure chunk stays forced.
+For an authorized player at a test instance block, call
+`TestTicker.instance_status` for `Init` or `Query`. Use the test ID
+from the packet. Only `Query` returns the size of a known built-in
+template. Neither request changes the block.
+Use `InstanceBlock.load` to read saved data and error markers. A missing
+data field keeps the previous data. A missing marker list clears the
+markers. Use `InstanceBlock.update_tag` to write both fields.
+For `Set` and `Run`, apply the packet data first. Call
+`TestTicker.run_block` for `Run` with the player ID, dimension and
+existing block position. It supports the built-in 1 by 1 by 1 empty
+template. Send a block update after the action.
+For `Save` and `Export`, implement `TemplateHost` and call
+`TestTicker.save_block` or `TestTicker.export_block`. Save the unrotated
+box with an empty author. Exclude air and structure void. Store the
+template in memory before the disk write. Use the template manager
+to validate the export path. Return the absolute path on success.
+The export result is true for a disabled, missing or failed export.
+An unassigned block reports a save error and returns false.
+The adapter rejects sizes above 48 on any axis.
+For a clear command, pass the selected `TestLocation` values to
+`TestTicker.clear_blocks`. The ticker reads the instance data before
+it clears any blocks. `TestTicker.block_layout` gives the rotated bounds
+for a saved instance, including a block with no registered test.
+The server uses the point of interest storage for `test clearall`,
+`test clearthese`, `test resetclosest` and `test resetthese`. A zero
+count gives a command failure for these four commands. Reset uses the
+saved size, rotation and entity flag. It removes the barriers and
+error markers. It forces each chunk that intersects the structure.
+Only the empty template has a placement implementation.
+Use `test runclosest` or `test runthese` to run tests in place.
+Each test keeps its position and rotation for retries. A run uses the
+template size. A reset keeps the size saved in the instance block.
+Use `TestTicker.command_result` for command dispatch. It distinguishes a
+command error from a successful result of zero. For direct calls,
+`TestTicker.execute` sends the error to the source and returns zero.
 Call `TestTicker.execute` with the command host, source and parsed context
-for `test run`, `test runmultiple`, `test verify`, `test runfailed` or `test stop`.
+for `test create`, `test run`, `test runmultiple`, `test verify`, `test runfailed` or `test stop`.
+Creation defaults to a 5 by 5 by 5 box. One size sets all three axes.
+The adapter rejects reversed dimensions that span more than 48 blocks.
 Verification runs four batches of 100 copies per instance, one per
 rotation. It keeps selection order across dimensions and environments,
 including manual instances. It uses
@@ -99,8 +153,11 @@ ten columns and removes the previous batch before it reuses the grid.
 Call `TestTicker.remember_failure` for each failed instance. Repeated
 failures of one instance count once. `test runfailed true` selects only
 required tests. An empty selection retains the failures. A nonempty
-run clears them. An ordinary run can use several built-in function instances
-in one environment and dimension. Use a single instance for retries.
+run clears them. An ordinary run groups tests by environment and
+dimension. Each dimension has its own grid. Groups run in first-seen
+order. Vanilla uses a hash map, so the group order can differ.
+Retries start after all original
+batches. Each copy keeps its own position and attempt counts.
 Use `TestTicker.find_tests` for the complete selector result before
 manual tests are filtered. Use the level's point of interest storage
 for `test_blocks` and `nearest_test`. For `containing_test` and
@@ -114,8 +171,9 @@ Call `TestTicker.tick` once per normal game tick after the levels tick. It uses 
 host to place the test blocks, update their data and remove barriers.
 At the end of the batch it releases all forced chunks in the dimension.
 Other templates need their own placement and block callbacks.
-The command host still needs hooks to discard non-player entities in the
-test volume and clear scheduled block ticks and block events there.
+The server discards non-player entities in the cleared volume. A
+successful test also discards entities up to one block outside the
+structure. The server must still clear scheduled block ticks and block events.
 
 Call `Sequence.next` until it returns a wait, a failure, or a terminal
 result. For `Check`, run the assertion. On success, use the result of

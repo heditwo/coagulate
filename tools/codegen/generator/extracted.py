@@ -314,6 +314,15 @@ def emit_extracted_misc(m, src):
     out.append(int_array("DEFAULT_NBT_BLOCK", "u16", be_block))
     out.append(int_array("DEFAULT_NBT_VARYING_START", "u32", be_vstart, 16))
     out.append(str_array("DEFAULT_NBT_VARYING", be_vary, 3))
+    one_text, one_vstart, one_vary = [], [0], []
+    for name in m.by_name["minecraft:block_entity_type"]["entries"]:
+        x = be[name]
+        one_text.append(x.get("one_tick_text", ""))
+        one_vary.extend(x.get("one_tick_varying", []))
+        one_vstart.append(len(one_vary))
+    out.append(str_array("ONE_TICK_NBT", one_text, 1))
+    out.append(int_array("ONE_TICK_NBT_VARYING_START", "u32", one_vstart, 16))
+    out.append(str_array("ONE_TICK_NBT_VARYING", one_vary, 3))
     pt = en["path_types"]
     out.append("\nnamespace vanilla.path\n\n")
     out.append(str_array("TYPE_NAME", [x["name"] for x in pt], 4))

@@ -53,6 +53,7 @@ state.functions = datapack.load_function_library(mut resources, tree, function_p
 | `symlinks.blood` | `allowed_symlinks.txt` (`PathAllowList`), `DirectoryValidator` |
 | `registry_loader.blood` | `RegistryDataLoader` for pack registries (`ResourceManagerRegistryLoadTask`, the reloadable registries) |
 | `reload_data.blood` | `ReloadableServerResources.loadResources`: registries, recipes, advancements, functions |
+| `registry_tags.blood` | `TagLoader.loadTagsForExistingRegistries` |
 | `javahash.blood` | Java HashMap iteration order |
 | `configure.blood` | `DataPackConfig` (`PackConfig`), `WorldDataConfiguration`, `configurePackRepository` |
 

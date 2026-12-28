@@ -22,12 +22,26 @@ RESTORE_REPLY = "Marked 4 chunks in minecraft:overworld from [-1, -1] to [0, 0] 
 
 def saved_container(chunks, position):
     x, y, z = position
-    chunk = chunks[x // 16, z // 16].value
-    if (chunk["xPos"].value, chunk["zPos"].value) != (x // 16, z // 16):
+    root = chunks[x // 16, z // 16]
+    if root.type != "compound":
+        raise ValueError("Invalid chunk root")
+    chunk = root.value
+    if (chunk["xPos"], chunk["zPos"]) != (Tag("int", x // 16), Tag("int", z // 16)):
         raise ValueError("Wrong chunk coordinates")
-    block, = (b.value for b in chunk["block_entities"].value
-              if tuple(b.value[key].value for key in "xyz") == position)
-    return block
+    entities = chunk["block_entities"]
+    if entities.type != "list" or entities.element != "compound":
+        raise ValueError("Invalid block entity list")
+    found = None
+    for block in entities.value:
+        if block.type != "compound" or any(block.value[key].type != "int" for key in "xyz"):
+            raise ValueError("Invalid block entity coordinates")
+        if tuple(block.value[key].value for key in "xyz") == position:
+            if found is not None:
+                raise ValueError("Duplicate saved block entity")
+            found = block.value
+    if found is None:
+        raise ValueError("Missing saved block entity")
+    return found
 
 
 def block_data(row):
@@ -36,7 +50,7 @@ def block_data(row):
     if not row["output"].startswith(prefix):
         raise ValueError("Missing block data")
     live = snbt.parse(row["output"][len(prefix):])
-    if tuple(int(live[key]) for key in "xyz") != position:
+    if tuple(live.get(key) for key in "xyz") != tuple(map(str, position)):
         raise ValueError("Wrong block coordinates")
     return live
 

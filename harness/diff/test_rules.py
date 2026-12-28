@@ -893,6 +893,21 @@ class RuleTest(unittest.TestCase):
         self.same(step_diffs([("tick query", a)], [("tick query", b)]))
         self.differ(step_diffs([("tick query", a)], [("tick query", c)]))
 
+    def test_game_time_range_before_normalization(self):
+        from harness.diff import plan
+
+        for value in (-(1 << 63), -1, 0, 1, (1 << 63) - 1):
+            self.assertEqual(plan.game_time(f"The game time is {value} tick(s)"), value)
+        for value in ("-9223372036854775809", "9223372036854775808", "0" * 5000, "-0", "001", "+1", "１９"):
+            reply = f"The game time is {value} tick(s)"
+            state = {}
+            step = {"kind": "rcon", "input": "time query gametime", "output": reply}
+            self.assertEqual(compare_runs.normalize_output(step, state), reply)
+            self.assertEqual(state, {})
+            both = [("time query gametime", reply)]
+            failures = step_diffs(both, both)
+            self.assertEqual([d["server"] for d in failures if d["kind"] == "run"], ["java-ref", "coagulate"])
+
     def test_game_time_base(self):
         q = "time query gametime"
         self.same(step_diffs([(q, "The game time is 40 tick(s)"), (q, "The game time is 50 tick(s)")],
@@ -1636,7 +1651,7 @@ class LaneFailureTest(unittest.TestCase):
 
     def test_incomplete_plan_in_both_lanes(self):
         done = {"steps": [{"step": 0, "phase": "prelude", "kind": "rcon", "input": "time query gametime",
-                           "output": "x", "start": 0.0},
+                           "output": "The game time is 0 tick(s)", "start": 0.0},
                           {"step": 1, "kind": "rcon", "input": "list", "output": "y", "start": 0.0}], "bots": {}}
         with tempfile.TemporaryDirectory() as root:
             diffs = self.scenario(root, {"prelude": ["time query gametime"],
@@ -2059,6 +2074,26 @@ class ParityMapTest(unittest.TestCase):
         with self.assertRaises(parity_map.ManifestError):
             parity_map.load_manifest(self.manifest([self.probe(), self.probe()]))
 
+    def test_manifest_rejects_ambiguous_json(self):
+        from harness.diff import parity_map
+        for extra in ('"class":"Other",', '"extra":NaN,', '"extra":1e999,'):
+            path = self.manifest([])
+            with open(path, "w") as handle:
+                handle.write("{" + extra + json.dumps(self.probe())[1:])
+            with self.assertRaisesRegex(parity_map.ManifestError, "line 1"):
+                parity_map.load_manifest(path)
+
+    def test_selected_inputs_match_the_generated_roster(self):
+        from harness.diff import parity_map
+        a, b = self.probe(), self.probe("block/2/placement")
+        with mock.patch("harness.suite.parity_map.probes", return_value=[a, b]):
+            parity_map.check_inputs([b, a])
+            parity_map.check_inputs([b])
+            for change in ({"class": "Other"}, {"id": "block/3/placement"}, {"pos": [1, 65, 1]},
+                           {"details": dict(b["details"], client=0)}, {"extra": True}):
+                with self.assertRaises(parity_map.ManifestError):
+                    parity_map.check_inputs([a, b | change])
+
     def test_batches_group_by_variant_and_size(self):
         from harness.diff import parity_map
         probes = [self.probe(), self.probe(probe_id="block/2/placement", pos=[1, -60, 1]),
@@ -2163,6 +2198,7 @@ class ParityMapTest(unittest.TestCase):
         reads = {(probe["id"], "live", 0): "Test passed"}
         lanes = {"java-ref": reads, "coagulate": reads.copy()}
         with mock.patch.object(sys, "argv", ["parity_map", str(path), "--out", str(out)]), \
+                mock.patch("harness.suite.parity_map.probes", return_value=[probe]), \
                 mock.patch.object(parity_lab, "run", return_value=(lanes, [{"kind": "world"}], "sha256:" + "a"*64)) as run, \
                 self.assertRaises(SystemExit) as exit_status:
             parity_map.main()
@@ -2252,11 +2288,13 @@ class ParityMapTest(unittest.TestCase):
                 mock.patch.object(lab, "lock_project", return_value=io.StringIO()), \
                 mock.patch.object(lab, "compose"), mock.patch.object(lab, "run_locked", side_effect=capture), \
                 mock.patch.object(parity_lab, "observations", side_effect=observe), \
+                mock.patch("harness.suite.placement_reads.check_lane") as check, \
                 mock.patch.object(parity_lab, "verify_save") as save, \
                 mock.patch.object(parity_lab, "candidate_image_id", side_effect=ValueError("no container")):
             lanes, diffs, image = parity_lab.run([probe], out)
         self.assertIsNone(image)
         self.assertEqual(set(lanes), {"java-ref"})
+        self.assertEqual(check.call_args.args[1], "java-ref")
         self.assertEqual(save.call_args.args[2], "java-ref")
         self.assertEqual([d["error"] for d in diffs], ["failed to start", "no container"])
         self.assertEqual(parity_map.batch_report([probe], lanes, diffs)["parity"][0]["status"], "missing")
@@ -2266,10 +2304,10 @@ class ParityMapTest(unittest.TestCase):
         from harness.diff import parity_lab, parity_map
         from harness.joinkit import decoders
 
-        probe = self.probe()
+        probe = self.probe(pos=[8, 65, 24])
         probe["details"]["ticks"] = [0]
         lab = parity_lab.orchestrate
-        with mock.patch.object(decoders, "blocks_report", return_value={"names": {1: "minecraft:stone"}}), \
+        with mock.patch.object(decoders, "blocks_report", return_value={"names": {0: "minecraft:air", 1: "minecraft:stone"}}), \
                 mock.patch.object(lab, "lock_project", return_value=io.StringIO()), \
                 mock.patch.object(lab, "compose") as compose, \
                 mock.patch.object(lab, "run_locked", side_effect=RuntimeError("server failed")) as run:

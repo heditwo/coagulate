@@ -1,6 +1,6 @@
 """Observe client block states at fixed ticks after a world change."""
 
-from harness.diff import compare_runs, plan
+from harness.diff import plan
 from harness.joinkit.decoders import blocks_report
 
 TICKS = (0, 1, 4, 20)
@@ -108,12 +108,12 @@ def observations(scenario, owners, result):
                     raise ValueError(f"failed teleport at step {index}")
             elif command == "time query gametime":
                 tick = next(clocks)
-                match = compare_runs.GAME_TIME.fullmatch(output) if isinstance(output, str) else None
-                if not match:
+                clock = plan.game_time(output)
+                if clock is None:
                     raise ValueError(f"unreadable clock at step {index}")
                 if base is None:
-                    base = int(match[1])
-                if int(match[1]) != base + tick:
+                    base = clock
+                if clock != base + tick:
                     raise ValueError(f"wrong clock at step {index}, expected tick {tick}")
             elif command.startswith("execute if block ") and owners[index] not in targets:
                 targets[owners[index]] = command.split()[-1]

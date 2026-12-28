@@ -19,7 +19,7 @@ class PortalTransfer(unittest.TestCase):
             directory.mkdir(exist_ok=True)
             rows = expected(scenario)
             for row in rows:
-                row["output"] = "ok"
+                row["output"] = "The game time is 37 tick(s)" if row["input"] == "time query gametime" else "ok"
             for step, row in zip(scenario["steps"], rows[-len(scenario["steps"]):], strict=True):
                 tick, field = step["note"]
                 arrived = tick >= arrival

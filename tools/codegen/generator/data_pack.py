@@ -126,16 +126,22 @@ def emit_data_pack(gen_dir, src, m=None):
     return "".join(out)
 
 
-def emit_structure_templates(jar, src):
-    """The structure template files (gzip-compressed NBT) from the vanilla data pack in the jar."""
+def jar_files(jar, prefix):
+    """The files under prefix in the server jar's inner jar (META-INF/versions/...), as
+    (name after the prefix, bytes), in sorted order."""
     import io
     import zipfile
     with zipfile.ZipFile(jar) as z:
         inner = [n for n in z.namelist() if n.startswith("META-INF/versions/") and n.endswith(".jar")]
+        check(len(inner) == 1, "the server jar has no single inner jar")
         with zipfile.ZipFile(io.BytesIO(z.read(inner[0]))) as zi:
-            prefix = "data/minecraft/structure/"
-            names = sorted((n for n in zi.namelist() if n.startswith(prefix) and n.endswith(".nbt")), key=sort_key)
-            files = [("minecraft:" + n[len(prefix):-4], zi.read(n)) for n in names]
+            names = sorted((n for n in zi.namelist() if n.startswith(prefix) and not n.endswith("/")), key=sort_key)
+            return [(n[len(prefix):], zi.read(n)) for n in names]
+
+
+def emit_structure_templates(jar, src):
+    """The structure template files (gzip-compressed NBT) from the vanilla data pack in the jar."""
+    files = [("minecraft:" + n[:-4], b) for n, b in jar_files(jar, "data/minecraft/structure/") if n.endswith(".nbt")]
     stream, start, end = bytearray(), [], []
     for _, blob in files:
         start.append(len(stream))

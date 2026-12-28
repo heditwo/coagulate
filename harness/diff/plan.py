@@ -4,7 +4,9 @@ comparison expects them in every lane's result. Standard library only."""
 # Makes both worlds deterministic before any chunk is generated: no animals at chunk generation, spawn
 # exactly at the spawn point, no weather, no random ticks. The first command sets the game time base.
 import os
+import re
 
+_GAME_TIME = re.compile(r"The game time is (0|-?[1-9][0-9]{0,18}) tick\(s\)")
 PRELUDE = [
     "time query gametime",
     "gamerule spawn_mobs false",
@@ -17,6 +19,25 @@ OPTIONS = ("expect", "settle", "note", "phase")
 # Ping Request value base of the step barrier: the runner sends BARRIER_PING + step index after each step,
 # and canon uses the Ping Request and Pong Response with these values as exact step boundaries in a trace.
 BARRIER_PING = 0x7A100000
+
+
+def game_time(output) -> int | None:
+    """Read the canonical signed Java long printed by TimeCommand."""
+    match = _GAME_TIME.fullmatch(output) if isinstance(output, str) else None
+    if not match:
+        return None
+    value = int(match[1])
+    return value if -(1 << 63) <= value < 1 << 63 else None
+
+
+def valid_prelude_reply(command, output):
+    """Check one default flat-world setup reply before comparing lanes."""
+    if command not in PRELUDE or not isinstance(output, str):
+        return False
+    if command == "time query gametime":
+        return game_time(output) is not None
+    _, key, value = command.split()
+    return output == f"Game rule {key} is now set to {value}"
 
 
 def runs_folder() -> str:

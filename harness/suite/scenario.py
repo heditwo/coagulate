@@ -5,7 +5,7 @@ import re
 from .records import read_json
 from .saved import BLOCK_QUERY, RELEASE_ARENA, RESTORE_REPLY, initial_stacks
 from .trees import VARIANTS, tree_case
-from . import vehicles
+from . import animals, vehicles
 
 HERE = Path(__file__).resolve().parent
 HARNESS = HERE.parent
@@ -28,6 +28,7 @@ VEHICLE_QUERY = re.compile(r"execute as [A-Za-z0-9_]{1,16} on vehicle if entity 
 def authored(tier):
     if tier in ("nightly", "exhaustive"):
         yield "entities", vehicles.NAME, vehicles.case()
+        yield from animals.cases()
     for path in sorted((HARNESS / "scenarios/suite").glob("*/*.json")):
         text = path.read_text()
         case = read_json(text)

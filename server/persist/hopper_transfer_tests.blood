@@ -1,16 +1,39 @@
 namespace coagulate.game
 
-layer RejectRegionRename(move blocked: str): std.sys.Fs needs { std.sys.Fs } {
+@derive(Copy)
+priv enum SaveFault {
+    Validation
+    Rename
+    Status
+    StatusAndRename
+    Rollback
+}
+
+priv fn check_region_rename(target: std.path.OsPath, blocked: str, first: str, fault: SaveFault, rejected: std.sync.Mutex<bool>) fails { std.sys.IoError } {
+    if fault is .Rollback && target == std.path.OsPath.from_str(first) && rejected.with({ seen => seen.clone() }) {
+        fail std.sys.IoError { path: first.clone(), kind: .Denied }
+    }
+    if !(fault is .Status) && target == std.path.OsPath.from_str(blocked) {
+        rejected.with { seen => seen = true }
+        fail std.sys.IoError { path: blocked.clone(), kind: .Invalid }
+    }
+}
+
+layer RegionFaultFs(move blocked: str, move fault: SaveFault, move first: str): std.sys.Fs needs { std.sys.Fs } {
+    let rejected: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
     fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
     fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
     fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
     fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
     fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
-    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if (fault is .Status | .StatusAndRename) && path == blocked { fail std.sys.IoError { path: blocked.clone(), kind: .Denied } }
+        std.sys.Fs.stat(path)?
+    }
     fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
     fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
     fn rename(source: str, to: str) fails { std.sys.IoError } {
-        if to == blocked { fail std.sys.IoError { path: blocked.clone(), kind: .Invalid } }
+        check_region_rename(std.path.OsPath.from_str(to), blocked, first, fault, rejected)?
         std.sys.Fs.rename(source, to)?
     }
     fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
@@ -35,7 +58,12 @@ layer RejectRegionRename(move blocked: str): std.sys.Fs needs { std.sys.Fs } {
     fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
     fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
     fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
-    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        if (fault is .Status | .StatusAndRename) && path == std.path.OsPath.from_str(blocked) {
+            fail std.sys.IoError { path: blocked.clone(), kind: .Denied }
+        }
+        std.sys.Fs.stat_os(path)?
+    }
     fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
     fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
     fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
@@ -46,14 +74,12 @@ layer RejectRegionRename(move blocked: str): std.sys.Fs needs { std.sys.Fs } {
     fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
     fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
     fn rename_os(source: std.path.OsPath, target: std.path.OsPath) fails { std.sys.IoError } {
-        if target == std.path.OsPath.from_str(blocked) {
-            fail std.sys.IoError { path: blocked.clone(), kind: .Invalid }
-        }
+        check_region_rename(target, blocked, first, fault, rejected)?
         std.sys.Fs.rename_os(source, target)?
     }
 }
 
-priv fn interrupted_hopper_transfer(source: i32, late: bool) -> (World, bool) needs { blocks.Host, std.sys.Fs }
+priv fn interrupted_hopper_transfer(source: i32, fault: SaveFault) -> (World, bool) needs { blocks.Host, std.sys.Fs }
     fails { std.sys.IoError, coagulate.persist.ChunkSaveError } {
     let w = saved_world()
     let _ = w.perform_command("forceload add -1 0 0 0")
@@ -87,8 +113,8 @@ priv fn interrupted_hopper_transfer(source: i32, late: bool) -> (World, bool) ne
     let original = std.sys.Fs.read(file)?
     let pending = w.levels[OVERWORLD].chunks.writes.len()
     assert pending >= 2
-    if late {
-        provide { RejectRegionRename(file.clone()) } {
+    if !(fault is .Validation) {
+        provide { RegionFaultFs(file.clone(), fault, first.clone()) } {
             let result = try w.write_pending_chunks(OVERWORLD, 1100)
             let .Err(failure) = result else { assert false; return (w, false) }
             assert failure.message.starts_with(file)
@@ -104,9 +130,9 @@ priv fn interrupted_hopper_transfer(source: i32, late: bool) -> (World, bool) ne
     (w, std.sys.Fs.read(first)? == previous)
 }
 
-priv fn late_region_recovery(source: i32, destination: i32) -> (i64, bool) needs { blocks.Host, std.sys.Fs }
+priv fn late_region_recovery(source: i32, destination: i32, fault: SaveFault) -> (i64, bool) needs { blocks.Host, std.sys.Fs }
     fails { std.sys.IoError, coagulate.persist.ChunkSaveError, coagulate.persist.WorldDataError } {
-    let (w, unchanged) = interrupted_hopper_transfer(source, true)?
+    let (w, unchanged) = interrupted_hopper_transfer(source, fault)?
     let fresh = reloaded()?
     let before_source = saved_slot(fresh, source, -55, 4, 0)
     let before_destination = saved_slot(fresh, destination, -55, 4, 0)
@@ -120,7 +146,7 @@ priv fn late_region_recovery(source: i32, destination: i32) -> (i64, bool) needs
 
 test "a late second region rename failure preserves both inventories before retry" {
     provide { coagulate.game.EntityHost, std.sys.MemFs } {
-        let (count, intact) = late_region_recovery(-1, 0)?
+        let (count, intact) = late_region_recovery(-1, 0, .Rename)?
         assert count == 3
         assert intact
     }
@@ -128,15 +154,22 @@ test "a late second region rename failure preserves both inventories before retr
 
 test "a late second region rename failure preserves a reverse transfer before retry" {
     provide { coagulate.game.EntityHost, std.sys.MemFs } {
-        let (count, intact) = late_region_recovery(0, -1)?
+        let (count, intact) = late_region_recovery(0, -1, .Rename)?
         assert count == 3
         assert intact
     }
 }
 
+test "a failed rollback preserves the item count on restart before retry" {
+    provide { coagulate.game.EntityHost, std.sys.MemFs } {
+        let (count, _) = late_region_recovery(-1, 0, .Rollback)?
+        assert count == 3
+    }
+}
+
 test "a failed region write and retry preserve both sides of a hopper transfer" {
     provide { coagulate.game.EntityHost, std.sys.MemFs } {
-        let (w, _) = interrupted_hopper_transfer(-1, false)?
+        let (w, _) = interrupted_hopper_transfer(-1, .Validation)?
         let cooldown = saved_int(w, -1, -55, 4, "TransferCooldown")
         let _ = w.save(1200)?
         assert w.levels[OVERWORLD].chunks.writes.is_empty()
@@ -154,7 +187,7 @@ test "a failed region write and retry preserve both sides of a hopper transfer" 
 
 priv fn recovered_item_count(source_x: i32, destination_x: i32) -> i64 needs { blocks.Host, std.sys.Fs }
     fails { std.sys.IoError, coagulate.persist.ChunkSaveError, coagulate.persist.WorldDataError } {
-    let _ = interrupted_hopper_transfer(source_x, false)?
+    let _ = interrupted_hopper_transfer(source_x, .Validation)?
     let fresh = reloaded()?
     let source = saved_slot(fresh, source_x, -55, 4, 0)
     let destination = saved_slot(fresh, destination_x, -55, 4, 0)
@@ -177,7 +210,7 @@ test "a restart before retry preserves the item count for a reverse transfer" {
 
 test "a second region validation failure leaves the first region unchanged" {
     provide { coagulate.game.EntityHost, std.sys.MemFs } {
-        let (_, unchanged) = interrupted_hopper_transfer(-1, false)?
+        let (_, unchanged) = interrupted_hopper_transfer(-1, .Validation)?
         assert unchanged
     }
 }
@@ -192,9 +225,9 @@ priv fn hopper_inventory(count: i32) -> world.BlockEntity {
     world.BlockEntity { kind: "minecraft:hopper", data }
 }
 
-priv fn external_hopper_count(parsed: anvil.Region, key: i64, air: u32) -> i64 needs { std.sys.Fs }
+priv fn external_hopper_count(parsed: anvil.Region, key: i64, air: u32, chunk_x: i32 = 0) -> i64 needs { std.sys.Fs }
     fails { std.sys.IoError } {
-    let .Some(root) = coagulate.persist.read_root("w", coagulate.persist.OVERWORLD_LEVEL, parsed, 0, 0)? else { return -1 }
+    let .Some(root) = coagulate.persist.read_root("w", coagulate.persist.OVERWORLD_LEVEL, parsed, chunk_x, 0)? else { return -1 }
     let .Some(chunk) = (try anvil.Chunk.from_nbt(root)).ok() else { return -1 }
     let loaded = coagulate.persist.from_anvil(chunk, world.Dimension.overworld(), air, 0)
     let .Some(hopper) = (try loaded.block_entities.get(key)).ok() else { return -1 }
@@ -317,6 +350,71 @@ test "external save cleanup preserves a pre-existing temporary file" {
     provide { std.sys.MemFs } { check_external_staging_file(true)? }
 }
 
+priv fn check_existing_external_rollback(fault: SaveFault) needs { std.sys.Fs }
+    fails { std.sys.IoError, coagulate.persist.ChunkSaveError, anvil.RegionFault } {
+    let air = state_named("minecraft:air")
+    let dim = world.Dimension.overworld()
+    let name = coagulate.persist.OVERWORLD_LEVEL
+    let folder = coagulate.persist.region_dir("w", name)
+    let file = std.path.join(folder, anvil.region_file_name(0, 0))
+    let first = std.path.join(folder, anvil.external_file_name(0, 0))
+    let second = std.path.join(folder, anvil.external_file_name(1, 0))
+    let source = external_sized_chunk(air, 88172645463325252)
+    let destination = source.clone()
+    destination.x = 1
+    let left = world.block_entity_key(15, 2, 3)
+    let right = world.block_entity_key(16, 2, 3)
+    source.block_entities.insert(left, hopper_inventory(3))
+    destination.block_entities.insert(right, hopper_inventory(1))
+    let initial = [(source.clone(), 1i64), (destination.clone(), 1i64)]
+    assert coagulate.persist.save_chunks("w", name, dim, initial, air, 1)? == 2
+    let header = std.sys.Fs.read(file)?
+    let original = anvil.Region.parse(header.clone())?
+    let first_bytes = std.sys.Fs.read(first)?
+    let second_bytes = std.sys.Fs.read(second)?
+    assert external_hopper_count(original, left, air)? == 3
+    assert external_hopper_count(original, right, air, 1)? == 1
+
+    source.block_entities.insert(left, hopper_inventory(2))
+    destination.block_entities.insert(right, hopper_inventory(2))
+    let batch = [(source, 2i64), (destination, 2i64)]
+    provide { RegionFaultFs(second.clone(), fault, first.clone()) } {
+        let result = try coagulate.persist.save_chunks("w", name, dim, batch, air, 2)
+        let .Err(failure) = result else { assert false; return }
+        assert failure.message.starts_with(second)
+    }
+    let after = std.sys.Fs.read(file)?
+    let recovered = anvil.Region.parse(after.clone())?
+    let from_count = external_hopper_count(recovered, left, air)?
+    let second_exists = std.sys.Fs.exists(second)?
+    let to_count = try external_hopper_count(recovered, right, air, 1)
+    let first_unchanged = std.sys.Fs.read(first)? == first_bytes
+    let second_unchanged = second_exists && std.sys.Fs.read(second)? == second_bytes
+
+    assert coagulate.persist.save_chunks("w", name, dim, batch, air, 2)? == 2
+    let retried = anvil.Region.parse(std.sys.Fs.read(file)?)?
+    assert external_hopper_count(retried, left, air)? == 2
+    assert external_hopper_count(retried, right, air, 1)? == 2
+    assert from_count == 3
+    assert first_unchanged
+    assert after == header
+    assert second_exists
+    assert to_count.ok() == .Some(1)
+    assert second_unchanged
+}
+
+test "a late second external rename preserves both existing hopper inventories" {
+    provide { std.sys.MemFs } { check_existing_external_rollback(.Rename)? }
+}
+
+test "a denied status check and failed rename cannot delete an existing external hopper" {
+    provide { std.sys.MemFs } { check_existing_external_rollback(.StatusAndRename)? }
+}
+
+test "a denied status check aborts the save even when rename is allowed" {
+    provide { std.sys.MemFs } { check_existing_external_rollback(.Status)? }
+}
+
 test "a failed external rename preserves the previous inline hopper" {
     provide { std.sys.MemFs } {
         let air = state_named("minecraft:air")
@@ -336,7 +434,7 @@ test "a failed external rename preserves the previous inline hopper" {
         let large = external_sized_chunk(air, 88172645463325252)
         large.block_entities.insert(key, hopper_inventory(2))
         let batch = [(large, 2i64)]
-        provide { RejectRegionRename(external.clone()) } {
+        provide { RegionFaultFs(external.clone(), .Rename, "") } {
             let result = try coagulate.persist.save_chunks("w", name, dim, batch, air, 2)
             let .Err(failure) = result else { assert false; return }
             assert failure.message.starts_with(external)

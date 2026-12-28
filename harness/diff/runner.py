@@ -49,7 +49,6 @@ Step kinds (one key per step, plus optional "expect", "settle" and "note"):
 import argparse
 import json
 import os
-import re
 import sys
 import time
 
@@ -68,7 +67,6 @@ BARRIER_PING = plan.BARRIER_PING
 # the Pong comes after them on the same connection.
 BARRIER_TIMEOUT = 120.0
 RCON_CONNECT_WAIT = 60.0
-BARRIER_GAME_TIME = re.compile(r"The game time is -?\d+ tick\(s\)")
 
 
 class Rcon:
@@ -273,7 +271,7 @@ class Runner:
         start = time.monotonic_ns()
         reply = self.rcon.command("time query gametime")
         self.barrier_timing = {"gametime": time.monotonic_ns() - start, "sync": {}}
-        if not BARRIER_GAME_TIME.fullmatch(reply):
+        if plan.game_time(reply) is None:
             raise ConnectionError(f"the game time query answered {reply!r}")
         for name, bot in sorted(self.bots.items()):
             if bot.alive():

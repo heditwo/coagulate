@@ -37,6 +37,9 @@ class SummonReads(unittest.TestCase):
 
     def test_every_step_requires_a_valid_response_and_exact_type(self):
         self.assertEqual(check_lane(self.rows, "java-ref", self.result), 4)
+        for value in ("-0", "９１", "091", "-9223372036854775809"):
+            with patch.dict(self.steps[0], output=f"The game time is {value} tick(s)"), self.assertRaises(ValueError):
+                check_lane(self.rows, "java-ref", self.result)
         for step in self.steps:
             with self.subTest(index=step["step"]), patch.dict(step, output="failed"), self.assertRaises(ValueError):
                 check_lane(self.rows, "java-ref", self.result)

@@ -83,6 +83,17 @@ class SavedContainers(unittest.TestCase):
         self.chest["Items"] = []
         self.assertEqual(self.check(self.chunk), "saved_container.sink")
 
+    def test_saved_coordinates_must_be_int_tags_in_a_unique_block_record(self):
+        for target, keys in ((self.chunk, ("xPos", "zPos")), (self.chest, "xyz")):
+            for key in keys:
+                for kind in ("byte", "short", "long", "float", "double"):
+                    with self.subTest(key=key, kind=kind), patch.dict(target, {key: Tag(kind, target[key])}):
+                        self.assertEqual(self.check(self.chunk), "saved_container.sink")
+        self.chunk["block_entities"].append(self.chest.copy())
+        self.assertEqual(self.check(self.chunk), "saved_container.sink")
+        self.chunk["block_entities"][1]["y"] = Tag("long", 64)
+        self.assertEqual(self.check(self.chunk), "saved_container.sink")
+
     def test_missing_region_or_wrong_position(self):
         for chunk in (None, self.chunk | {"xPos": 0}, self.chunk | {"block_entities": []},
                       self.chunk | {"block_entities": [self.chest, self.chest]},

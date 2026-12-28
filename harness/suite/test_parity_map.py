@@ -86,12 +86,26 @@ class ParityMap(unittest.TestCase):
         with self.assertRaises(ValueError):
             matrix.check_captures("DEFAULT_NBT", "DEFAULT_NBT_VARYING", rows, source, [0, 0, 1])
 
+    def test_one_tick_capture_has_a_separate_identity_and_varying_fields(self):
+        row = {"type": "minecraft:vault", "text": "{}", "varying": [],
+               "one_tick_text": '{id:"minecraft:vault",server_data:{state_updating_resumes_at:44L}}',
+               "one_tick_varying": ["server_data.state_updating_resumes_at"]}
+        self.assertEqual(block_entity_map.one_tick_capture(row),
+                         {"text": row["one_tick_text"], "varying": row["one_tick_varying"]})
+        for change in ({"type": "minecraft:hopper"}, {"type": "minecraft:trial_spawner"},
+                       {"type": "minecraft:chest"}, {"one_tick_text": ""}):
+            with patch.dict(row, change), self.assertRaises(ValueError):
+                block_entity_map.one_tick_capture(row)
+        del row["one_tick_varying"]
+        with self.assertRaises(ValueError):
+            block_entity_map.one_tick_capture(row)
+
     def test_block_entity_capture_and_piston_exception(self):
         registries = {"block_entity_type": ["chest", "piston"], "block": ["moving_piston", "chest"], "item": ["apple"]}
         rows = [{"block": "minecraft:moving_piston", "type": "minecraft:piston", "no_block_entity": True},
                 {"block": "minecraft:chest", "type": "minecraft:chest", "text": '{id:"minecraft:chest",Items:[]}'}]
         with patch.object(block_entity_map, "SOURCE") as source, \
-                patch.object(matrix, "generated_tables", return_value=([1, 0], [0, 0, 0])), \
+                patch.object(matrix, "generated_tables", return_value=([1, 0], [0, 0, 0], [0, 0, 0])), \
                 patch.object(matrix, "HARNESS"), patch.object(matrix, "check_captures"), \
                 patch.object(matrix, "extract_json", return_value={"types": rows}):
             source.read_text.return_value = ("public static final BlockEntityType<Chest> CHEST = register("
@@ -125,8 +139,7 @@ class ParityMap(unittest.TestCase):
         self.assertEqual(bee["min_ticks_in_hive"], "600")
         vault = block_entity_map.fill("vault", {"server_data": {}}, ["emerald"])
         data = snbt.parse(vault)["server_data"]
-        self.assertEqual(data["items_to_eject"][0]["id"], '"minecraft:emerald"')
-        self.assertEqual(data["total_ejections_needed"], "1")
+        self.assertEqual(data, {"items_to_eject": [{"id": '"minecraft:emerald"', "count": "1"}]})
         for name, capture in (("beehive", {"bees": []}), ("vault", {"server_data": {}})):
             with self.assertRaises(ValueError):
                 block_entity_map.fill(name, capture, [])

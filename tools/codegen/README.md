@@ -109,6 +109,10 @@ Shapes are taken for an empty world at the origin, with no entity context: the c
 
 `spawn_predicate` is the kind of `BlockBehaviour.Properties.isValidSpawn`. Vanilla sets it with lambdas and method references that have no stable name, so the extractor calls the predicate with probe states (stone, air, glowstone) and probe entity types (zombie, ocelot, parrot, polar bear, blaze). It fails on a result pattern that it does not know. `Default` is vanilla's default predicate: the top face of the state is sturdy and its light emission is below 14. The caller evaluates it with its own level.
 
+## Feature packs
+
+`generator/feature_packs.py` writes `vanilla.feature_pack` from the jar's built-in feature packs (`data/minecraft/datapacks/<id>/`: `minecart_improvements`, `redstone_experiments`, `trade_rebalance`). The functions are `ids()`, `meta(id)` (the `pack.mcmeta` text), `files(id)` (the paths under `data/`) and `get(id, path)`. The text is as in the jar, so `pkg/datapack` needs no files at run time.
+
 ## Potions
 
 `vanilla.potion` holds the potion registry entries of `Potions.java`. `base_name(potion)` is `Potion.name()`, the base of the translation keys. `effects(potion)` gives the `MobEffectInstance`s in order: effect id, duration, amplifier, ambient, visible and show icon. `has_instant_effects(potion)` is `Potion.hasInstantEffects`. The color of each effect is `vanilla.effect.color`, and the potion tags are data pack tags (`vanilla.config.tag`).

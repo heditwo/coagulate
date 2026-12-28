@@ -1,0 +1,137 @@
+// Entity side of block entity ops: player detection for vaults and trial spawners, the potent
+// sulfur nausea and geyser effects, and item ejection with a velocity.
+namespace entity
+
+/// `PlayerDetector.detect` for block entities: the players within `range` of the block
+/// position, in ServerLevel.players() order. `survival_only` leaves out creative and spectator
+/// players; otherwise only spectators are left out. Players must be alive.
+pub fn players_in_range(level: world.Level, x: i32, y: i32, z: i32, range: f64, survival_only: bool) -> Vec<core.Uuid> {
+    let out: Vec<core.Uuid> = []
+    let square = range * range
+    for p in level.players {
+        if p.spectator || !p.alive { continue }
+        if survival_only && p.creative { continue }
+        let dx = floor(p.x).to_f64() - x.to_f64()
+        let dy = floor(p.y).to_f64() - y.to_f64()
+        let dz = floor(p.z).to_f64() - z.to_f64()
+        if dx * dx + dy * dy + dz * dz < square {
+            out.push(core.Uuid { hi: p.uuid_hi, lo: p.uuid_lo })
+        }
+    }
+    out
+}
+
+/// `BlockState.getCollisionShape` with `CollisionContext.positionContext(context_y)`, empty.
+/// Only scaffolding, powder snow and moving pistons depend on the context; for a position
+/// context powder snow is empty and scaffolding uses the position above test.
+priv fn position_shape_empty(mut w: EntityWorld, mut lvl: world.Level, state: u32, x: i32, y: i32, z: i32, context_y: f64) -> bool {
+    let b = block_of(state)
+    if b == vanilla.id.block.SCAFFOLDING {
+        if context_y > y.to_f64() + 1.0 - 0.00001f32.to_f64() { return false }
+        let distance = vanilla.block.value(state, "distance") ?? "0"
+        let bottom = (vanilla.block.value(state, "bottom") ?? "false") == "true"
+        if distance != "0" && bottom && context_y > y.to_f64() + 0.0 - 0.00001f32.to_f64() { return false }
+        return true
+    }
+    if b == vanilla.id.block.POWDER_SNOW { return true }
+    if b == vanilla.id.block.MOVING_PISTON { return w.shapes.is_empty(w.moving_piston_shape(lvl, x, y, z)) }
+    w.shapes.is_empty(w.collision_shape(state))
+}
+
+/// `PotentSulfurBlockEntity.isGeyserPassableBlock`.
+pub fn geyser_passable_at(mut w: EntityWorld, mut lvl: world.Level, x: i32, y: i32, z: i32, context_y: f64) -> bool {
+    let state = block(mut lvl, x, y, z)
+    if is_air(state) { return true }
+    if block_of(state) == vanilla.id.block.WATER { return true }
+    position_shape_empty(mut w, mut lvl, state, x, y, z, context_y)
+}
+
+fn is_source_water_at(mut lvl: world.Level, x: i32, y: i32, z: i32) -> bool {
+    let state = block(mut lvl, x, y, z)
+    fluid_of(state) == vanilla.id.fluid.WATER && fluid_is_source(state)
+}
+
+/// `PotentSulfurBlockEntity.canBeReachedByNoxiousGas`.
+pub fn can_be_reached_by_noxious_gas(mut w: EntityWorld, mut lvl: world.Level, sx: i32, sy: i32, sz: i32, eye: core.Vec3) -> bool {
+    let bx = floor(eye.x)
+    let by = floor(eye.y)
+    let bz = floor(eye.z)
+    if !geyser_passable_at(mut w, mut lvl, bx, by, bz, (by - 1).to_f64()) { return false }
+    let center = v3(sx.to_f64() + 0.5, sy.to_f64() + 0.5, sz.to_f64() + 0.5)
+    if eye.distance_to_sqr(center) > 9.0 { return false }
+    let below_source = v3(sx.to_f64() + 0.5, sy.to_f64() - 0.5, sz.to_f64() + 0.5)
+    let below_eye = v3(eye.x, eye.y - 1.0, eye.z)
+    let fx = floor(below_eye.x)
+    let fy = floor(below_eye.y)
+    let fz = floor(below_eye.z)
+    if !is_source_water_at(mut lvl, fx, fy, fz) { return false }
+    w.clip(mut lvl, below_source, below_eye, .Collider, .None).miss
+}
+
+/// `PotentSulfurBlockEntity.SERVER_NAUSEA_EFFECT_TICKER`: living entities in the gas range of
+/// the source block that the noxious gas reaches get nausea for 80 ticks.
+pub fn EntityWorld.sulfur_nausea_at(mut w: EntityWorld, mut lvl: world.Level, sx: i32, sy: i32, sz: i32) {
+    let area = aabb(sx.to_f64() - 2.5, sy.to_f64(), sz.to_f64() - 2.5, sx.to_f64() + 3.5, sy.to_f64() + 1.0, sz.to_f64() + 3.5)
+    for id in w.entities_in(area, -1) {
+        let .Some(taken) = w.take(id) else { continue }
+        let e = taken
+        if e.is_living() && e.is_alive() {
+            let eye = v3(e.pos.x, e.eye_y(), e.pos.z)
+            if can_be_reached_by_noxious_gas(mut w, mut lvl, sx, sy, sz, eye) {
+                let _ = w.add_effect(mut e, EffectInstance { effect: vanilla.id.mob_effect.NAUSEA, duration: 80, amplifier: 0, ambient: true, visible: true })
+            }
+        }
+        w.put(e)
+    }
+    let players = w.players.clone()
+    for p in players {
+        if p.spectator || p.dead || !p.bb.intersects(area) { continue }
+        if can_be_reached_by_noxious_gas(mut w, mut lvl, sx, sy, sz, p.eye_position()) {
+            w.out.push(.PlayerEffect { player: p.id, source: 0, effect: vanilla.id.mob_effect.NAUSEA, amplifier: 0, duration: 80 })
+        }
+    }
+}
+
+/// `PotentSulfurBlockEntity.LAUNCH_ENTITY_TICKER`: entities above the geyser that may move, are
+/// not passengers or flying players, are not immune and move up slower than the launch speed
+/// get their fall distance capped and an upward push.
+pub fn EntityWorld.geyser_launch_at(mut w: EntityWorld, mut lvl: world.Level, x: i32, y: i32, z: i32, water_blocks: i32, force_height: i32) {
+    let area = core.Aabb.from_block(x, y + 1, z).expand_towards(0.0, (force_height - 1).to_f64(), 0.0)
+    let speed = 0.3f32.to_f64() + water_blocks.to_f64() * 0.1
+    for id in w.entities_in(area, -1) {
+        let .Some(taken) = w.take(id) else { continue }
+        let e = taken
+        if e.is_alive() {
+            let y_speed = e.delta.y
+            if y_speed > -0.5 && e.fall_distance > 1.0 { e.fall_distance = 1.0 }
+            let can_move = !is_client_authoritative(e) && w.controlling_player(e).is_none()
+            if can_move
+                && e.vehicle.is_none()
+                && !w.tags.has(vanilla.Registry.ENTITY_TYPE, "not_affected_by_geysers", e.type_id)
+                && y_speed < speed {
+                let next = e.delta.add3(0.0, 0.2f32.to_f64(), 0.0)
+                if is_finite(next.x) && is_finite(next.y) && is_finite(next.z) { e.delta = next }
+            }
+        }
+        w.put(e)
+    }
+    let players = w.players.clone()
+    for p in players {
+        if p.spectator || p.dead || !p.bb.intersects(area) { continue }
+        let y_speed = p.delta.y
+        if !p.flying
+            && !w.tags.has(vanilla.Registry.ENTITY_TYPE, "not_affected_by_geysers", vanilla.id.entity_type.PLAYER)
+            && y_speed < speed {
+            w.out.push(.PlayerPushed { player: p.id, delta: v3(0.0, 0.2f32.to_f64(), 0.0) })
+        }
+    }
+}
+
+/// `new ItemEntity(level, x, y, z, item)` with the delta movement (vx, vy, vz): the item stack
+/// of a compound, or none when the tag is not a valid stack.
+pub fn EntityWorld.new_item_with_velocity(mut w: EntityWorld, x: f64, y: f64, z: f64, item: nbt.Compound, vx: f64, vy: f64, vz: f64) -> Option<Entity> {
+    let .Some(st) = item_stack_of_tag(nbt.Tag.compound(item.clone())) else { return .None }
+    let e = w.new_item_at(x, y, z, st)
+    e.delta = v3(vx, vy, vz)
+    .Some(e)
+}

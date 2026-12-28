@@ -26,7 +26,6 @@ from harness.diff import plan
 from harness.diff.records import cell, diff
 
 REFERENCE, CANDIDATE = "java-ref", "coagulate"
-GAME_TIME = re.compile(r"^The game time is (-?\d+) tick\(s\)$")
 TICK_QUERY_TIMES = re.compile(r"\d+(?:\.\d+)?ms")
 
 
@@ -37,9 +36,8 @@ def normalize_output(step: dict, state: dict):
     output = step.get("output")
     if step.get("kind") != "rcon" or not isinstance(output, str):
         return output
-    match = GAME_TIME.match(output)
-    if match and canon.on("game_time_base"):
-        value = int(match.group(1))
+    value = plan.game_time(output)
+    if value is not None and canon.on("game_time_base"):
         # The base is the first query of the scenario steps (the prelude query only if there is none),
         # so that a scenario can freeze the game first and then take its base.
         if "game_time_base" not in state or (step.get("phase") != "prelude" and state.get("base_phase") == "prelude"):
@@ -99,6 +97,9 @@ def compare_steps(scenario: str, results: dict) -> list:
         for server, step, value in ((REFERENCE, a, na), (CANDIDATE, b, nb)):
             if step.get("error"):
                 diffs.append(diff(scenario, "observation", label, field="error", server=server, detail=step["error"]))
+            if (step["kind"] == "rcon" and step["input"] == "time query gametime"
+                    and plan.game_time(step.get("output")) is None):
+                diffs.append(diff(scenario, "run", label, server=server, detail="invalid game time reply"))
             if "expect" in step and value != step["expect"]:
                 diffs.append(diff(scenario, "expect", label, server=server, expected=step["expect"], got=value))
         if na != nb:
@@ -165,7 +166,7 @@ def _quiet_boundary(steps: list, k: int) -> bool:
            or not str(s.get("input", "")).strip().startswith(READ_ONLY_COMMANDS) for s in pair):
         return False
     times = [s.get("end_game_time") for s in steps[k - 1:k + 2]]
-    return all(isinstance(t, str) and GAME_TIME.fullmatch(t) for t in times) and len(set(times)) == 1
+    return all(plan.game_time(t) is not None for t in times) and len(set(times)) == 1
 
 
 def shift_tracker_events(ref: canon.Canonical, cand: canon.Canonical, ref_steps: list, cand_steps: list) -> None:

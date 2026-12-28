@@ -3,7 +3,7 @@
 import struct
 from uuid import UUID
 
-from harness.diff import anvil, canon, compare_runs, plan, snbt
+from harness.diff import anvil, canon, plan, snbt
 from harness.joinkit import decoders, wire
 from harness.suite import inventory, results
 from harness.suite.client_blocks import verify_client_blocks
@@ -76,12 +76,12 @@ def observations(scenario, owners, result):
                 raise ValueError("missing fishing rod")
         if step["input"] == "time query gametime":
             tick = next(clocks)
-            match = compare_runs.GAME_TIME.fullmatch(output) if isinstance(output, str) else None
-            if not match:
+            clock = plan.game_time(output)
+            if clock is None:
                 raise ValueError("missing client entity clock")
             if origin is None:
-                origin = int(match[1])
-            if int(match[1]) != origin + tick:
+                origin = clock
+            if clock != origin + tick:
                 raise ValueError("wrong client entity clock")
         if i not in owners:
             continue

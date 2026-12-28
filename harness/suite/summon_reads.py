@@ -10,7 +10,6 @@ from .batch_reads import check_roster
 from .entity_data import tagged_entity_data
 from .parity_map import probes
 from .records import read_json, same_input
-from .results import TIME
 
 
 def summon_batch(index, size):
@@ -50,7 +49,7 @@ def check_lane(rows, lane, result):
         elif "expect" in wanted:
             valid = output == wanted["expect"]
         elif command == "time query gametime":
-            valid = isinstance(output, str) and TIME.fullmatch(output)
+            valid = plan.game_time(output) is not None
         elif command.startswith("gamerule "):
             _, rule, value = command.split()
             valid = output == f"Game rule {rule} is now set to {value}"

@@ -173,9 +173,21 @@ def wake(db: sqlite3.Connection, agent: str, post_id: int, author: str, subject:
         return
     row = db.execute("SELECT session FROM agents WHERE name=?", (agent,)).fetchone()
     if row and row["session"]:
+        if wake_pending(row["session"]):
+            return  # one queued wake-up is enough: board inbox shows every post that named the agent
         text = f"Board: {author} notified you in post #{post_id}: {subject}. Run `board inbox`."
         subprocess.run(["opencode", "api", "post", f"/api/session/{row['session']}/prompt", "--data",
                         json.dumps({"text": text, "delivery": "queue"})], capture_output=True)
+
+
+def wake_pending(session: str) -> bool:
+    """Whether a board wake-up is already queued for the session and not yet delivered."""
+    result = subprocess.run(["opencode", "api", "get", f"/api/session/{session}/inbox"], capture_output=True, text=True)
+    try:
+        queued = json.loads(result.stdout).get("data") or []
+    except (json.JSONDecodeError, AttributeError):
+        return False
+    return any(str((item.get("payload") or {}).get("text", "")).startswith("Board: ") for item in queued)
 
 
 def create_post(db, me, channel, thread, subject, body, refs, notify, silent, request_id=None) -> int:

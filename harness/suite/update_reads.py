@@ -4,7 +4,7 @@ from harness.diff import plan
 from .client_blocks import verify_client_blocks
 from .parity_map import TIMED_BLOCK_VARIANTS
 from .records import same_input
-from .results import TIME, block_states
+from .results import block_states
 
 
 def check_update_lane(rows, lane, result, trace):
@@ -37,8 +37,8 @@ def check_update_lane(rows, lane, result, trace):
         return value
 
     def read_time():
-        value = take(clock, lambda s: isinstance(s, str) and TIME.fullmatch(s))
-        return int(TIME.fullmatch(value)[1])
+        value = take(clock, lambda s: plan.game_time(s) is not None)
+        return plan.game_time(value)
 
     def place(x, y, z, state, *, strict=False):
         suffix = " strict" if strict else ""
@@ -99,6 +99,8 @@ def check_update_lane(rows, lane, result, trace):
             advance(1)
         elif tick:
             advance(3 if tick == 4 else 16)
+        if base + tick >= 1 << 63:
+            raise ValueError(f"{lane}: clock overflow")
         expected = f"The game time is {base + tick} tick(s)"
         take(clock, expected)
         for row in rows:

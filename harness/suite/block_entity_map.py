@@ -27,7 +27,7 @@ def fill(name, capture, items, entities=()):
     if name == "vault":
         if not isinstance(capture.get("server_data"), dict) or "emerald" not in items:
             raise ValueError("Expected vault server data and a registered emerald")
-        return '{server_data:{items_to_eject:[{id:"minecraft:emerald",count:1}],total_ejections_needed:1}}'
+        return '{server_data:{items_to_eject:[{id:"minecraft:emerald",count:1}]}}'
     if name in SINGLE_ITEM:
         field, item = SINGLE_ITEM[name]
     elif name == "shulker_box" or capture.get("Items") == []:
@@ -44,17 +44,36 @@ def fill(name, capture, items, entities=()):
     return "{" + field + ":{" + stack + "}}"
 
 
+def one_tick_capture(row):
+    entry = row["type"]
+    if entry not in ("minecraft:hopper", "minecraft:trial_spawner", "minecraft:vault"):
+        if "one_tick_text" in row or "one_tick_varying" in row:
+            raise ValueError(f"Unexpected one-tick capture for {entry}")
+        return {}
+    text = row.get("one_tick_text")
+    if not isinstance(text, str) or not text or "one_tick_varying" not in row:
+        raise ValueError(f"Incomplete one-tick capture for {entry}")
+    data = snbt.parse(text)
+    if not isinstance(data, dict) or data.get("id") != f'"{entry}"':
+        raise ValueError(f"Wrong one-tick capture for {entry}")
+    return {"text": text, "varying": row["one_tick_varying"]}
+
+
 def placements(registries):
     types = registries["block_entity_type"]
     owners = class_names(SOURCE.read_text(), types)
     blocks = registries["block"]
-    indices, starts = matrix.generated_tables("extracted_data.blood", "DEFAULT_NBT_BLOCK", "DEFAULT_NBT_VARYING_START")
+    indices, starts, tick_starts = matrix.generated_tables(
+        "extracted_data.blood", "DEFAULT_NBT_BLOCK", "DEFAULT_NBT_VARYING_START", "ONE_TICK_NBT_VARYING_START")
     captures = matrix.extract_json("block_entity_nbt.json")["types"]
     by_type = {row["type"]: row for row in captures}
     if len(captures) != len(types) or set(by_type) != {"minecraft:" + name for name in types}:
         raise ValueError("Incomplete block entity capture")
     source = (matrix.HARNESS.parent / "pkg/vanilla/extracted_data.blood").read_text()
-    matrix.check_captures("DEFAULT_NBT", "DEFAULT_NBT_VARYING", [by_type["minecraft:" + name] for name in types], source, starts)
+    rows = [by_type["minecraft:" + name] for name in types]
+    matrix.check_captures("DEFAULT_NBT", "DEFAULT_NBT_VARYING", rows, source, starts)
+    matrix.check_captures("ONE_TICK_NBT", "ONE_TICK_NBT_VARYING",
+                          [one_tick_capture(row) for row in rows], source, tick_starts)
     for index, (name, block_id) in enumerate(zip(types, indices, strict=True)):
         if type(block_id) is not int or not 0 <= block_id < len(blocks):
             raise ValueError(f"Invalid block ID for {name}")

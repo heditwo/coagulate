@@ -80,7 +80,8 @@ class ReviewCases(unittest.TestCase):
                              (self.starts[1, "clock"] + 1, 3)]:
             row = self.rows[index]
             original = row.pop("end_game_time")
-            for value in (None, "The game time is 99 tick(s)", "invalid"):
+            for value in (None, "The game time is 99 tick(s)", "invalid", original.replace("is ", "is 0"),
+                          original.translate(str.maketrans("0123456789", "０１２３４５６７８９"))):
                 if value:
                     row["end_game_time"] = value
                 for lane in ("java-ref", "coagulate"):

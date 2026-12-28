@@ -2,6 +2,7 @@ import io
 import unittest
 
 from harness.suite.seed_join import export_trace, join_plan, online
+from harness.suite.seed_saddle import CALLERS, pig_draws, pig_source, saddle_plan
 
 
 class SeedExport(unittest.TestCase):
@@ -24,6 +25,28 @@ class SeedExport(unittest.TestCase):
         out = io.StringIO()
         self.assertEqual(export_trace(iter(self.rows), out, 1.2), 3)
         self.assertEqual(out.getvalue(), "".join(self.rows[:4]))
+
+    def test_saddle_capture_uses_the_delayed_flat_case(self):
+        case = saddle_plan()
+        self.assertEqual(case["profile"], "flat")
+        self.assertTrue(case["capture_only"])
+        self.assertEqual(case["name"], "gameplay--saddle-pig-delayed")
+        self.assertEqual([s["note"][0] for s in case["steps"] if "interact" in s], [2])
+
+    def test_summon_requires_an_unambiguous_living_entity_constructor(self):
+        summon = {"start": 1.0, "end": 1.5}
+        row = "240\t1200\tServer thread\tgenerateUniqueSeed\t237\tfc30469a57cfa99c\t" + "\t".join(CALLERS) + "\n"
+        self.assertEqual(pig_source([row], summon), (237, 0xfc30469a57cfa99c))
+        for rows in ([], [row, row], [row.replace("1200", "999")], [row.replace("1200", "1501")],
+                     [row.replace("LivingEntity", "Other")], [row.replace("generateUniqueSeed", "other")]):
+            with self.assertRaises(ValueError):
+                pig_source(rows, summon)
+
+    def test_seed_saddle_20261228_matches_spawn_and_sound(self):
+        pig, sound = pig_draws(0xfc30469a57cfa99c)
+        self.assertEqual(str(pig), "02b8ce07-7d9e-4329-96f1-5fe3822a6e33")
+        self.assertEqual(sound, -7375255301420671581)
+        self.assertNotEqual(pig_draws(0xed788e62ca4ce4ac), (pig, sound))
 
     def test_bad_sequence(self):
         for index in (1, 3, 4):

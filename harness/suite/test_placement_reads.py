@@ -36,6 +36,10 @@ class PlacementReads(unittest.TestCase):
 
     def test_frozen_window_and_exact_step_binding(self):
         self.assertEqual(check_lane(self.rows, "java-ref", self.result), "The game time is 49 tick(s)")
+        for value in ("-0", "４９", "049", "9223372036854775808"):
+            reply = f"The game time is {value} tick(s)"
+            with patch.dict(self.steps[8], output=reply), patch.dict(self.steps[13], output=reply), self.assertRaises(ValueError):
+                check_lane(self.rows, "java-ref", self.result)
         for index, change in [(0, {"step": False}), (8, {"output": "ok"}), (9, {"error": "failed"}),
                               (10, {"output": "Could not set the block"}), (11, {"output": "Test failed"}),
                               (12, {"input": self.steps[11]["input"]}), (12, {"expect": "Test failed"}),

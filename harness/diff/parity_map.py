@@ -5,8 +5,10 @@ from copy import deepcopy
 import json
 import sys
 
+from harness.suite.records import read_json, same_input
+
 REQUIRED = {"id", "registry", "entry", "class", "variant", "pos", "details"}
-REGISTRIES = ("block", "entity_type", "block_entity_type", "item")
+REGISTRIES = ("block", "entity_type", "block_entity_type", "item", "test_instance", "trigger_type")
 
 
 class ManifestError(ValueError):
@@ -23,8 +25,8 @@ def load_manifest(path: str) -> list:
             if not line.strip():
                 continue
             try:
-                probe = json.loads(line)
-            except json.JSONDecodeError as error:
+                probe = read_json(line)
+            except ValueError as error:
                 raise ManifestError(f"line {line_number}: {error}") from None
             if not isinstance(probe, dict):
                 raise ManifestError(f"line {line_number}: expected an object")
@@ -59,6 +61,22 @@ def batches(probes: list, per_batch: int = 256) -> list:
         probes_of = by_variant[variant]
         out += [probes_of[start:start + per_batch] for start in range(0, len(probes_of), per_batch)]
     return out
+
+
+def check_inputs(rows):
+    from harness.suite.parity_map import probes
+
+    groups = {"block": "blocks", "block_entity_type": "block_entities", "entity_type": "entities",
+              "trigger_type": "advancements"}
+    group = groups[rows[0]["registry"]]
+    pending = {row["id"]: row for row in rows}
+    for expected in probes(group, rows[0]["variant"]):
+        key = expected["id"]
+        if key in pending and not same_input(pending.pop(key), expected):
+            raise ManifestError(f"wrong probe identity or inputs: {key}")
+        if not pending:
+            return
+    raise ManifestError(f"unknown probe: {next(iter(pending))}")
 
 
 def planned_reads(probe: dict) -> list:
@@ -129,15 +147,17 @@ def batch_report(probes: list, lanes: dict, differences: list) -> dict:
 
 def main() -> None:
     from pathlib import Path
-    from harness.diff import parity_block_entities, parity_client_entities, parity_items, parity_lab, parity_updates
+    from harness.diff import parity_advancements, parity_block_entities, parity_client_entities
+    from harness.diff import parity_gametests, parity_items, parity_lab, parity_updates
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--batch", type=int, default=0)
-    variants = ("debug", "placement", *parity_updates.VARIANTS, *parity_block_entities.VARIANTS,
-                "summon", *parity_client_entities.VARIANTS, *parity_items.VARIANTS)
+    variants = ("debug", "placement", parity_advancements.VARIANT, *parity_updates.VARIANTS, *parity_block_entities.VARIANTS,
+                "summon", *parity_client_entities.VARIANTS, *parity_items.VARIANTS, *parity_gametests.VARIANTS)
     parser.add_argument("--variant", choices=variants, default="placement")
+    parser.add_argument("--inventory-item", help="select criteria for one item or tag, e.g. minecraft:diamond or #minecraft:planks")
     parser.add_argument("--size", type=int, choices=range(1, 257), metavar="1..256")
     args = parser.parse_args()
     out = args.out.resolve()
@@ -147,14 +167,26 @@ def main() -> None:
             registry = "block_entity_type"
         if args.variant in parity_items.VARIANTS:
             registry = "item"
-            if args.size not in (None, 1):
-                parser.error("item actions require --size 1")
-        size = args.size or (1 if registry == "item" or args.variant == "random_tick" else 256)
-        groups = batches([p for p in load_manifest(args.manifest)
-                          if p["registry"] == registry and p["variant"] == args.variant], size)
+        if args.variant in parity_gametests.VARIANTS:
+            registry = "test_instance"
+        if args.variant == parity_advancements.VARIANT:
+            registry = "trigger_type"
+        isolated = registry in ("item", "test_instance") or args.variant == "random_tick"
+        if isolated and args.size not in (None, 1):
+            parser.error(f"{args.variant} requires --size 1")
+        size = args.size or (1 if isolated else 256)
+        selected = [p for p in load_manifest(args.manifest)
+                    if p["registry"] == registry and p["variant"] == args.variant]
+        if args.inventory_item is not None:
+            if args.variant != parity_advancements.VARIANT:
+                parser.error("--inventory-item requires --variant criterion")
+            selected = parity_advancements.select_item(selected, args.inventory_item)
+        groups = batches(selected, size)
         if not 0 <= args.batch < len(groups):
             parser.error(f"no {args.variant} batch at this index")
         probes = groups[args.batch]
+        if registry in ("block", "block_entity_type", "trigger_type") or args.variant == "summon":
+            check_inputs(probes)
         lanes, diffs, image = parity_lab.run(probes, out)
     except (ValueError, RuntimeError) as error:
         parser.error(str(error))
