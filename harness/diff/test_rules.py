@@ -1391,6 +1391,29 @@ class WorldRuleTest(unittest.TestCase):
         self.assertTrue(self.compare(left, world(plain, [padding, padding, bottom])))
         self.assertTrue(self.compare(left, world(plain, [padding, dict(bottom, extra=1)])))
 
+    def test_invalid_arrays_cannot_supply_mask_evidence(self):
+        for field in ("SkyLight", "BlockLight", "Heightmaps"):
+            def world(first, valid):
+                chunk = chunk_nbt(0, 0, [{"Y": 0}])
+                if field == "Heightmaps":
+                    data = [first] + [0] * 36
+                    chunk[field]["WORLD_SURFACE"] = ("longs", data) if valid else data
+                else:
+                    data = [first] + [0] * 2047
+                    chunk["sections"][0][field] = bytes(data) if valid else data
+                return {(0, 0): chunk}
+
+            with self.subTest(field=field):
+                a, b = world(0, True), world(1, True)
+                c, d = world(0, False), world(1, False)
+                observed = self.compare(a, b)
+                self.assertTrue(observed)
+                self.assertEqual(compare_runs.mask_vanilla_unstable(observed, observed)[0], [])
+                for ref, other, changed, candidate in ((a, b, c, d), (d, c, b, a), (c, c, c, c)):
+                    evidence = self.compare(ref, other) + self.compare(ref, changed)
+                    kept, _ = compare_runs.mask_vanilla_unstable(self.compare(ref, candidate), evidence)
+                    self.assertIn("decode", [row["field"] for row in kept])
+
     def test_malformed_sections_cannot_agree(self):
         for sections in ([1], [{}], [{"Y": 0}, {"Y": 0}], [{"Y": 1, "biomes": 2}],
                          [section(1, [1], None)], [section(1, [{"id": "a", "properties": 1}], None)],

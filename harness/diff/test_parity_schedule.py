@@ -101,6 +101,13 @@ class ParityScheduleTest(unittest.TestCase):
         self.assertIn("distinct items", unsupported["invalid_items"])
         self.assertEqual([row["id"] for _, _, batch in schedule(batches) for row in batch], ["valid"])
 
+    def test_deadline_order_keeps_first_wave_and_original_batch_indices(self):
+        batches = {"a": [[1], [2], [3, 4]], "b": [[5, 6], [7, 8, 9], [10, 11]]}
+        self.assertEqual(list(schedule(batches)), [
+            ("a", 0, [1]), ("b", 0, [5, 6]), ("b", 1, [7, 8, 9]),
+            ("a", 2, [3, 4]), ("b", 2, [10, 11]), ("a", 1, [2]),
+        ])
+
     def test_round_robin_covers_each_queue_once(self):
         batches = {"items/air": [[{"id": name}] for name in ("a", "b", "c")],
                    "blocks/random_tick": [[{"id": name}] for name in ("d", "e")],

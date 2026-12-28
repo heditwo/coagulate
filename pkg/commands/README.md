@@ -67,9 +67,9 @@ execute: as, at, positioned, rotated, facing, align, anchored, in, store (score,
 ## Known gaps (failing parity until fixed)
 
 - debug, perf and jfr: the commands exist; the profiling Host ops (profiler, metrics, JFR, trace file) have default no-op bodies until the server wires them. perf stop delivers the stopped and report messages during the command, not from the next tick and IO thread as vanilla does.
-- posteffect and waypoint: the commands exist; the server's Host ops are not wired yet (`post_effects`/`add_post_effect`/`remove_post_effect`/`clear_post_effects` and the player file field, and `waypoints`/`waypoint_icon`/`set_waypoint_icon` with the waypoint packets' style and color).
+- waypoint: connections use the transmitter icon without the team colour that `Waypoint.Icon.cloneAndAssignStyle` adds when the icon has no colour; transmitters and receivers iterate in insertion order, while vanilla iterates HashSets.
 - Not yet ported: datapack, reload, fetchprofile (vanilla answers it later, from another thread), place.
-- loot: the server keeps no random sequences per world yet (each loot table with a random_sequence starts a fresh sequence); give, insert and replace block wait for gameplay's Inventory.add and Container.canPlaceItem (give adds nothing, every slot accepts), spawn makes no item entity yet; kill sees only the type, position, tags and score holder of the entities.
+- loot: the world keeps random sequences in memory, but does not load or save `random_sequences.dat` yet; kill sees only the type, position, tags and score holder of the entities.
 - compute, data modify ... compute and execute if predicate: entities in the loot context have only their type, position, tags and score holder (the server's full loot data is not wired yet); clocks and locations are not in the context.
 - item: slots of entities other than players answer nothing until the entities lead's slots exist; item modifiers get no this_entity loot data and no level random yet.
 - Most entity and player commands are tested against vanilla only for their errors; their effects need the server's `Host` and are tested with the real client after the server integration.

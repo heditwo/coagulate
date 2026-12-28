@@ -1,4 +1,5 @@
 import json
+import struct
 from pathlib import Path
 import tempfile
 import unittest
@@ -6,7 +7,7 @@ from unittest.mock import patch
 
 from harness.diff.plan import BARRIER_PING
 from harness.joinkit import decoders, wire
-from .client_blocks import verify_client_blocks
+from .client_blocks import replay_chunk, verify_client_blocks
 
 
 def packet(name, payload):
@@ -21,6 +22,35 @@ def marker(index):
 
 
 class ClientBlocks(unittest.TestCase):
+    def test_repeated_chunks_copy_sections_and_validate_every_changed_payload(self):
+        world = decoders.World()
+        world.keep_blocks = True
+        world.registries["minecraft:dimension_type"] = [("minecraft:overworld", {"min_y": 0, "height": 16})]
+        cache = {}
+        body = b"\x00\x08" + bytes(8) + bytes(7)
+
+        def load(x, payload=body):
+            reader = wire.Reader(struct.pack(">ii", x, -1) + payload)
+            replay_chunk(reader, world, cache)
+            reader.end("chunk")
+
+        with patch.object(decoders, "blocks_report", return_value={"count": 2, "air": {0}}), patch.object(
+                decoders, "level_chunk_with_light", wraps=decoders.level_chunk_with_light) as decode:
+            load(0)
+            world.set_block(0, 0, -16, 1)
+            load(1)
+            self.assertEqual(world.block_at(16, 0, -16), 0)
+            world.set_block(16, 0, -16, 1)
+            load(2)
+            self.assertEqual(world.block_at(32, 0, -16), 0)
+            self.assertEqual(world.block_at(0, 0, -16), 1)
+            self.assertEqual(decode.call_count, 1)
+            self.assertEqual(world.chunks_received, 3)
+            for invalid in (body[:-1], body + b"\x00", body[:7] + b"\x02" + body[8:]):
+                with self.assertRaises(wire.DecodeError):
+                    load(3, invalid)
+            self.assertEqual(len(cache), 1)
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

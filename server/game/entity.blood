@@ -7,10 +7,36 @@ namespace coagulate.game
 priv fn World.entity_player_views(w: World, li: u64) -> Vec<entity.PlayerView> {
     let views: Vec<entity.PlayerView> = []
     for p in w.players {
-        if p.level != li { continue }
+        if p.level != li || p.won_game { continue }
         views.push(entity.PlayerView { id: p.entity_id, pos: entity.v3(p.x, p.y, p.z), view_distance: effective_view(w.core, p), chunks: p.sent.clone() })
     }
     views
+}
+
+/// The chunks in entity-ticking range of the simulation tickets: `DistanceManager`'s
+/// PLAYER_SIMULATION tickets (level 31 - simulation distance, so chessboard radius simulation
+/// distance) and FORCED tickets (level 31). A spectator without spectators_generate_chunks has
+/// no simulation ticket.
+pub fn World.sync_simulation_ticking(mut w: World, li: u64) {
+    let chunks: Set<i64> = Set.new()
+    let distance = std.num.clamp(w.core.settings.simulation_distance.to_i32(), 2, 32)
+    let radius = std.num.min(distance, world.LEVEL_ENTITY_TICKING)
+    let spectators = w.core.rules.flag("spectators_generate_chunks")
+    for p in w.players {
+        if p.level != li || p.won_game { continue }
+        if p.game_mode == 3 && !spectators { continue }
+        let cx = chunk_of(p.x)
+        let cz = chunk_of(p.z)
+        for dx in -radius..=radius {
+            for dz in -radius..=radius {
+                chunks.insert(world.chunk_key(cx + dx, cz + dz))
+            }
+        }
+    }
+    for key in w.levels[li].forced {
+        chunks.insert(key)
+    }
+    w.levels[li].entities.simulation_ticking = .Some(chunks)
 }
 
 /// `ChunkMap.removeEntity` for player `i` leaving level `old_li` (a dimension change): the old
@@ -67,7 +93,7 @@ pub fn World.sync_entity_players(mut w: World) {
     for li in 0..w.levels.len() {
         let infos: Vec<entity.PlayerInfo> = []
         for i in 0..w.players.len() {
-            if w.players[i].level == li { infos.push(w.entity_player_info(i)) }
+            if w.players[i].level == li && !w.players[i].won_game { infos.push(w.entity_player_info(i)) }
         }
         if infos != w.levels[li].entities.players {
             w.levels[li].entities.players = infos
@@ -118,6 +144,7 @@ priv fn World.entity_payload(mut w: World, li: u64, move ev0: entity.Event) -> O
 /// Sends what entity code produced (entity.Out) to the players.
 /// Gameplay's packets for the requests on players follow the entity packets.
 pub fn World.flush_entity_out(mut w: World, li: u64, mut out: Vec<Outgoing>) {
+    w.destroyed_entity_scores(li, mut out)
     for (conn, payload) in w.entity_out_deliveries(li) { send(w.core, mut out, conn, [payload.clone()]) }
     w.gameplay_flush(mut out)
 }
@@ -171,6 +198,7 @@ priv fn World.entity_out_deliveries(mut w: World, li: u64) -> Vec<(u64, Vec<u8>)
             },
             .World(ev) => w.levels[li].level.emit(ev),
             .OutputSignalChanged { pos } => w.levels[li].entities.pending_output_signals.push(pos),
+            .DragonFight(r) => w.apply_end_fight_request(li, r),
             .VanillaCrash { entity, reason } => w.core.logs.push("Entity ${entity}: ${reason} (vanilla stops the server here)"),
             other => {
                 // Combat applies the mob hits on players; the other player outputs are the entity lead's.
@@ -206,8 +234,30 @@ priv fn World.sync_level_entity_env(mut w: World, li: u64) {
     env.max_entity_cramming = r.int("max_entity_cramming").to_i32()
     env.raining = w.core.raining
     env.day_time = w.core.clock
+    env.local_time = 0
     env.sky_darken = w.level_sky_darken(li)
+    env.bright_outside = !w.dimension_spawn_rules(li).has_fixed_time && env.sky_darken < 4
+    env.sea_level = w.level_sea_level(li)
+    env.dimension = w.levels[li].key.clone()
+    env.moon_brightness = w.moon_brightness(li)
     w.levels[li].entities.env = env
+}
+
+/// ServerLevel.getMoonBrightness: the moon phase of the overworld clock timeline (full moon at
+/// tick 0, then eight phases of 24000 ticks).
+priv fn World.moon_brightness(w: World, li: u64) -> f32 {
+    if w.levels[li].level.dimension.id is .Overworld {
+        let phase = (((w.core.clock % 192000) + 192000) % 192000) / 24000
+        if phase == 0 { return 1.0f32 }
+        if phase == 1 { return 0.75f32 }
+        if phase == 2 { return 0.5f32 }
+        if phase == 3 { return 0.25f32 }
+        if phase == 4 { return 0.0f32 }
+        if phase == 5 { return 0.25f32 }
+        if phase == 6 { return 0.5f32 }
+        return 0.75f32
+    }
+    1.0f32
 }
 
 /// `runs`: the tick runs normally (not frozen); `active`: the level is not empty for 300 ticks.
@@ -218,6 +268,7 @@ pub fn World.tick_entities_phase(mut w: World, li: u64, runs: bool, active: bool
     w.drain_entity_requests(li, mut out)
     w.take_entity_ids(li)
     w.sync_entity_players()
+    w.sync_simulation_ticking(li)
     let views = w.entity_player_views(li)
     w.sync_entity_tracking(li, views)
     w.levels[li].entities.update_tracked_sections(mut w.levels[li].tracking, views)
@@ -236,6 +287,7 @@ pub fn World.tick_entities_phase(mut w: World, li: u64, runs: bool, active: bool
 pub fn World.entity_management(mut w: World, mut out: Vec<Outgoing>) {
     w.sync_entity_players()
     for li in 0..w.levels.len() {
+        w.sync_simulation_ticking(li)
         w.sync_entity_tracking(li, w.entity_player_views(li))
         w.levels[li].entities.send_changes(mut w.levels[li].tracking)
         w.flush_entity_out(li, mut out)
@@ -384,10 +436,14 @@ pub layer EntityHooks: blocks.EntityHost {
     fn push_entities_up(mut level: world.Level, x: i32, y: i32, z: i32, old: u32, new: u32) {
         level.request_entity(.PushEntitiesUp { x, y, z, old, new })
     }
-    fn players_in_range(level: world.Level, x: i32, y: i32, z: i32, range: f64, survival_only: bool) -> Vec<core.Uuid> { [] }
-    fn sulfur_nausea(mut level: world.Level, sx: i32, sy: i32, sz: i32) {}
-    fn geyser_launch(mut level: world.Level, x: i32, y: i32, z: i32, water_blocks: i32, force_height: i32) {}
-    fn spawn_item_with_velocity(mut level: world.Level, x: f64, y: f64, z: f64, item: nbt.Compound, vx: f64, vy: f64, vz: f64) {}
+    fn players_in_range(level: world.Level, x: i32, y: i32, z: i32, range: f64, survival_only: bool) -> Vec<core.Uuid> { block_entity_players_in_range(level, x, y, z, range, survival_only) }
+    fn sulfur_nausea(mut level: world.Level, sx: i32, sy: i32, sz: i32) { level.request_entity(.SulfurNausea { sx, sy, sz }) }
+    fn geyser_launch(mut level: world.Level, x: i32, y: i32, z: i32, water_blocks: i32, force_height: i32) {
+        level.request_entity(.GeyserLaunch { x, y, z, water_blocks, force_height })
+    }
+    fn spawn_item_with_velocity(mut level: world.Level, x: f64, y: f64, z: f64, item: nbt.Compound, vx: f64, vy: f64, vz: f64) {
+        level.request_entity(.SpawnItemVelocity { x, y, z, item: item.clone(), vx, vy, vz })
+    }
     fn hive_create_occupant(mut level: world.Level, entity_data: nbt.Compound, ticks_in_hive: i32, hx: i32, hy: i32, hz: i32, flower: Option<(i32, i32, i32)>, honey_delivered: bool) -> blocks.HiveEntity { blocks.HiveEntity { entity: -1 } }
     fn hive_add_entity(mut level: world.Level, entity: i32, snap: Option<(f64, f64, f64)>) -> bool { false }
     fn hive_anger(mut level: world.Level, entity: i32, player: i32, sedated: bool) {}
@@ -592,6 +648,8 @@ priv fn World.drain_entity_requests_once(mut w: World, li: u64, mut out: Vec<Out
                 w.levels[li].entities.bell_heard_by(ids, x, y, z)
             },
             .RaidersGlow { ids, x, y, z } => w.levels[li].entities.raiders_glow(ids, x, y, z),
+            .SetItem { id, item } => w.levels[li].entities.set_item_from_hopper(id, item),
+            .SetContainerItems { id, items } => w.levels[li].entities.set_container_items_from_block(id, items),
             .SulfurNausea { sx, sy, sz } => w.levels[li].entities.sulfur_nausea_at(mut w.levels[li].level, sx, sy, sz),
             .GeyserLaunch { x, y, z, water_blocks, force_height } => {
                 w.levels[li].entities.geyser_launch_at(mut w.levels[li].level, x, y, z, water_blocks, force_height)
@@ -789,6 +847,20 @@ pub fn World.entity_chunk_extra(mut w: World, li: u64, kind: str, cx: i32, cz: i
 /// Saved entities or poi data of a chunk that enters the level (systems_load_chunk_extra).
 pub fn World.load_entity_chunk_extra(mut w: World, li: u64, kind: str, cx: i32, cz: i32, root: nbt.Compound, mut out: Vec<Outgoing>) {
     if kind == "entities" { w.load_entity_chunk(li, cx, cz, root, mut out) } else if kind == "poi" { w.levels[li].level.load_poi_chunk(cx, cz, root) }
+}
+
+/// Tracks entities that joined the entity world outside the entity tick (a loaded saved
+/// vehicle): players start to track them at once, as for a loaded entity chunk.
+pub fn World.track_loaded_entities(mut w: World, li: u64, ids: Vec<i32>, mut out: Vec<Outgoing>) {
+    let views = w.entity_player_views(li)
+    for id in ids {
+        if w.levels[li].entities.take(id) is .Some(e) {
+            w.levels[li].entities.track(mut w.levels[li].tracking, e, views)
+            w.levels[li].entities.put(e)
+        }
+    }
+    w.levels[li].entities.publish_boxes(mut w.levels[li].level)
+    w.flush_entity_out(li, mut out)
 }
 
 /// Loads a saved entity chunk: the entities join the world and players start to track them.

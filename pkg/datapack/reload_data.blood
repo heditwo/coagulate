@@ -7,6 +7,16 @@ pub struct ReloadableData {
     pub recipes: gameplay.Recipes
     pub advancements: gameplay.Advancements
     pub functions: commands.FunctionLibrary
+    /// The recipe registry entries as (id, codec-form NBT), for the block entities that hold
+    /// their own recipe list (the blocks host's BlockData).
+    pub recipe_files: Vec<(str, nbt.Tag)>
+    /// The loot tables, predicates, item modifiers, context providers and slot sources of the
+    /// selected packs, and their tags (the loot engine's RegistryData).
+    pub loot: loot.RegistryData
+    /// The tags of the built-in and world registries of the selected packs (Update Tags).
+    pub tags: Vec<RegistryTags>
+    /// Missing tag reference warnings of the tag load.
+    pub tag_log: Vec<str>
     /// Files of the built-in pack that Coagulate's decoders cannot read yet. Vanilla reads all
     /// of them, so these are Coagulate gaps and do not fail the load.
     pub gaps: Vec<str>
@@ -40,6 +50,10 @@ priv fn decode_failed(mut l: RegistryLoad, mut gaps: Vec<str>, registry: str, e:
 pub fn load_reloadable_data(mut m: ResourceManager, s: component.Schemas, tree: commands.Tree, level: u8) -> ReloadableData needs { std.sys.Fs } {
     let l = load_registries(mut m, reloadable_registries(), { _, _, _ => Option<str>.None })
     let gaps: Vec<str> = []
+    let (tags, tag_log) = load_existing_registry_tags(mut m)
+    let base_loot = with_loot_tag_overrides(build_loot_registries(l), tags.clone())
+    validate_loot_registries(mut l, mut gaps, base_loot)
+    let loot_data = with_loot_tag_overrides(build_loot_registries(l), tags.clone())
     let recipe_files: Vec<(str, nbt.Tag)> = []
     let recipe_elements: Vec<RegistryElement> = []
     if registry_index(l, "minecraft:recipe") is .Some(ri) {
@@ -52,7 +66,7 @@ pub fn load_reloadable_data(mut m: ResourceManager, s: component.Schemas, tree: 
         }
     }
     for e in move recipe_elements { decode_failed(mut l, mut gaps, "minecraft:recipe", e) }
-    let (recipes, failed) = gameplay.load_recipe_files(s, recipe_files)
+    let (recipes, failed) = gameplay.load_recipe_files_in(s, recipe_files, loot_data.clone())
     if registry_index(l, "minecraft:recipe") is .Some(ri) {
         let failing: Vec<RegistryElement> = []
         for e in l.registries[ri].elements {
@@ -64,7 +78,7 @@ pub fn load_reloadable_data(mut m: ResourceManager, s: component.Schemas, tree: 
     if registry_index(l, "minecraft:advancement") is .Some(ai) {
         for e in l.registries[ai].elements { advancement_files.push((e.id.clone(), e.value.encode())) }
     }
-    let advancements = gameplay.load_advancements_from(s, advancement_files)
+    let advancements = gameplay.load_advancements_from_in(s, advancement_files, loot_data.clone())
     if registry_index(l, "minecraft:advancement") is .Some(ai) {
         let failing: Vec<RegistryElement> = []
         for e in l.registries[ai].elements {
@@ -72,6 +86,69 @@ pub fn load_reloadable_data(mut m: ResourceManager, s: component.Schemas, tree: 
         }
         for e in move failing { decode_failed(mut l, mut gaps, "minecraft:advancement", e) }
     }
-    let functions = load_function_library(mut m, tree, level)
-    ReloadableData { registries: l, recipes, advancements, functions, gaps }
+    let functions = load_function_library_in(mut m, tree, level, loot_data.clone())
+    ReloadableData { registries: l, recipes, advancements, functions, recipe_files, loot: loot_data, tags, tag_log, gaps }
+}
+
+/// The reloadable registries of the loot engine as overrides of vanilla.data: pack elements are
+/// codec-form NBT, vanilla files missing from the selected packs are hidden, and the tags of the
+/// registries come from the packs.
+priv fn build_loot_registries(l: RegistryLoad) -> loot.RegistryData {
+    let d = loot.RegistryData {}
+    for reg in l.registries {
+        let kind = if reg.name.starts_with("minecraft:") { reg.name[10..].clone() } else { reg.name.clone() }
+        if kind == "recipe" || kind == "advancement" { continue }
+        let present: Vec<str> = []
+        for e in reg.elements {
+            present.push(e.id.clone())
+            if e.pack != "vanilla" {
+                let parsed: Option<nbt.Tag> = try { .Some(component.parse_json_tag(e.value.encode())?) } catch { std.json.Bad { .. } => .None }
+                if parsed is .Some(t) { d.put(kind.clone(), e.id.clone(), t) }
+            }
+        }
+        for id in vanilla.data.ids(kind.clone()) {
+            if !present.contains(id) { d.hide(kind.clone(), id.clone()) }
+        }
+        for (tag, entries) in reg.tags {
+            d.put_tag(reg.name.clone(), tag.clone(), entries.clone())
+        }
+    }
+    d
+}
+
+/// Decodes the loot registries with their own codecs against the pack entries and tags. The
+/// codec errors fail the load (a gap for the built-in pack); refused elements are not kept.
+priv fn validate_loot_registries(mut l: RegistryLoad, mut gaps: Vec<str>, data: loot.RegistryData) {
+    let regs = l.registries.clone()
+    for reg in regs {
+        let kind = if reg.name.starts_with("minecraft:") { reg.name[10..].clone() } else { reg.name.clone() }
+        if kind != "loot_table" && kind != "predicate" && kind != "context_int_provider" && kind != "context_float_provider" && kind != "item_modifier" && kind != "slot_source" { continue }
+        let kept: Vec<RegistryElement> = []
+        for e in reg.elements.clone() {
+            let parsed: Option<nbt.Tag> = try { .Some(component.parse_json_tag(e.value.encode())?) } catch { std.json.Bad { .. } => .None }
+            let .Some(t) = parsed else {
+                decode_failed(mut l, mut gaps, reg.name.clone(), e)
+                continue
+            }
+            let problems: Vec<str> = match kind {
+                "loot_table" => loot.validate_table_in(data.clone(), t),
+                "predicate" => loot.validate_condition_in(data.clone(), t),
+                "context_int_provider" => loot.validate_number_in(data.clone(), t, true),
+                "context_float_provider" => loot.validate_number_in(data.clone(), t, false),
+                "item_modifier" => loot.validate_modifier_in(data.clone(), t),
+                _ => loot.validate_slot_source(t),
+            }
+            if problems.is_empty() {
+                kept.push(e.clone())
+            } else {
+                decode_failed(mut l, mut gaps, reg.name.clone(), e)
+            }
+        }
+        for ri in 0..l.registries.len() {
+            if l.registries[ri].name != reg.name { continue }
+            let ids = [x.id.clone() for x in kept]
+            l.registries[ri].elements = kept.clone()
+            l.registries[ri].tags = [(tag.0.clone(), [v.clone() for v in tag.1 if ids.contains(v)]) for tag in l.registries[ri].tags]
+        }
+    }
 }

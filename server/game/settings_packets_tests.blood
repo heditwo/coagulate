@@ -1,0 +1,241 @@
+namespace coagulate.game
+
+priv fn settings_world() -> World {
+    view_world()
+}
+
+priv fn decode_out(out: Vec<Outgoing>, conn: u64) -> Vec<protocol.PlayClientbound> {
+    let packets: Vec<protocol.PlayClientbound> = []
+    for o in out {
+        if o.conn != conn { continue }
+        let at: u64 = 0
+        while at < o.bytes.len() {
+            let split = (try protocol.split_frame(o.bytes[at..])).ok() ?? .NeedMore
+            let .Frame { start, end } = split else { break }
+            let payload = o.bytes[at + start..at + end]
+            if (try protocol.decode_play_clientbound(payload)).ok() is .Some(p) {
+                packets.push(p)
+            }
+            at += end
+        }
+    }
+    packets
+}
+
+priv fn rule_id(name: str) -> u32 { vanilla.Registry.GAME_RULE.entry_id(name) ?? 0 }
+
+test "set_game_rule needs game master permission and updates rules then tells operators" {
+    provide { blocks.Host.Quiet } {
+        let w = settings_world()
+        let out: Vec<Outgoing> = []
+        w.join(1, joined("Alex", 4), 0, mut out)
+        w.tick(50, mut out)
+        let op = Operator { name: "Alex", uuid: w.players[0].uuid, level: 2 }
+        w.core.ops.push(op)
+        out.clear()
+        w.players[0].outbox.clear()
+        let p = protocol.SetGameRule { entries: [
+            protocol.GameRuleChange { rule: rule_id("limited_crafting"), value: "true" },
+            protocol.GameRuleChange { rule: rule_id("random_tick_speed"), value: "7" },
+            protocol.GameRuleChange { rule: rule_id("pvp"), value: "yes" },
+            protocol.GameRuleChange { rule: rule_id("random_tick_speed"), value: "9999999999" },
+            protocol.GameRuleChange { rule: rule_id("max_minecart_speed"), value: "5" },
+            protocol.GameRuleChange { rule: rule_id("max_minecart_speed"), value: "1001" },
+        ] }
+        let body = protocol.Writer.new()
+        p.encode(mut body)?
+        w.play(1, gp_in("set_game_rule", move body), 100, mut out)
+        assert w.core.rules.flag("limited_crafting")
+        assert w.core.rules.int("random_tick_speed") == 7
+        assert w.core.rules.flag("pvp")
+        assert w.core.rules.find("max_minecart_speed").is_none()
+        assert w.core.warnings.is_empty()
+        w.tick(150, mut out)
+        let packets = decode_out(out, 1)
+        let texts: Vec<nbt.Tag> = []
+        let events: Vec<f32> = []
+        for pkt in packets {
+            match pkt {
+                .SystemChat(chat) => texts.push(chat.content.tag.clone()),
+                .GameEvent(ev) => events.push(ev.value),
+                _ => {},
+            }
+        }
+        assert events.contains(1.0)
+        assert texts.len() == 3
+        let wanted: Vec<(str, str)> = [("limited_crafting", "true"), ("random_tick_speed", "7"), ("max_minecart_speed", "5")]
+        for k in 0..wanted.len() {
+            let .Some(c) = texts[k].as_compound() else { assert false; return }
+            assert c.get_str("translate") == .Some("commands.gamerule.set")
+            let .Some(args) = c.get_list("with") else { assert false; return }
+            assert args.len() == 2 && args[0].as_str() == .Some(wanted[k].0) && args[1].as_str() == .Some(wanted[k].1)
+        }
+
+        w.core.ops.clear()
+        out.clear()
+        w.players[0].outbox.clear()
+        let denied = protocol.SetGameRule { entries: [protocol.GameRuleChange { rule: rule_id("pvp"), value: "false" }] }
+        let body2 = protocol.Writer.new()
+        denied.encode(mut body2)?
+        w.play(1, gp_in("set_game_rule", move body2), 200, mut out)
+        assert w.core.rules.flag("pvp")
+        assert w.core.warnings == ["Player Alex tried to set game rule values without required permissions"]
+        w.tick(250, mut out)
+        assert !names_for(out, 1).contains("minecraft:system_chat")
+    }
+}
+
+test "difficulty requests respect permission, lock and hardcore and send change_difficulty" {
+    provide { blocks.Host.Quiet } {
+        let w = settings_world()
+        let out: Vec<Outgoing> = []
+        w.join(1, joined("Alex", 4), 0, mut out)
+        w.tick(50, mut out)
+        w.core.ops.push(Operator { name: "Alex", uuid: w.players[0].uuid, level: 2 })
+        out.clear()
+        w.players[0].outbox.clear()
+        let req = protocol.DifficultyRequest { difficulty: .Hard }
+        let body = protocol.Writer.new()
+        req.encode(mut body)
+        w.play(1, gp_in("change_difficulty", move body), 100, mut out)
+        assert w.core.settings.difficulty == 3
+        assert w.levels[OVERWORLD].level.monster_spawn_difficulty == 3
+        w.tick(150, mut out)
+        let first = decode_out(out, 1)
+        let changes: Vec<protocol.ChangeDifficulty> = []
+        for pkt in first {
+            if pkt is .ChangeDifficulty(c) { changes.push(c) }
+        }
+        assert changes == [protocol.ChangeDifficulty { difficulty: 3, locked: false }]
+
+        out.clear()
+        w.players[0].outbox.clear()
+        let lock = protocol.LockDifficulty { locked: true }
+        let lock_body = protocol.Writer.new()
+        lock.encode(mut lock_body)
+        w.play(1, gp_in("lock_difficulty", move lock_body), 200, mut out)
+        assert w.core.settings.difficulty_locked
+        w.tick(250, mut out)
+        let second = decode_out(out, 1)
+        let locked_packets: Vec<protocol.ChangeDifficulty> = []
+        for pkt in second {
+            if pkt is .ChangeDifficulty(c) { locked_packets.push(c) }
+        }
+        assert locked_packets == [protocol.ChangeDifficulty { difficulty: 3, locked: true }]
+
+        out.clear()
+        w.players[0].outbox.clear()
+        let blocked = protocol.Writer.new()
+        (protocol.DifficultyRequest { difficulty: .Peaceful }).encode(mut blocked)
+        w.play(1, gp_in("change_difficulty", move blocked), 300, mut out)
+        assert w.core.settings.difficulty == 3
+        w.tick(350, mut out)
+        assert !names_for(out, 1).contains("minecraft:change_difficulty")
+
+        w.core.settings.difficulty_locked = false
+        w.core.settings.hardcore = true
+        w.core.settings.difficulty = 0
+        let hard = protocol.Writer.new()
+        (protocol.DifficultyRequest { difficulty: .Easy }).encode(mut hard)
+        w.play(1, gp_in("change_difficulty", move hard), 400, mut out)
+        assert w.core.settings.difficulty == 3
+
+        w.core.ops.clear()
+        w.core.warnings.clear()
+        w.core.settings.hardcore = false
+        let denied = protocol.Writer.new()
+        (protocol.DifficultyRequest { difficulty: .Peaceful }).encode(mut denied)
+        w.play(1, gp_in("change_difficulty", move denied), 500, mut out)
+        assert w.core.settings.difficulty == 3
+        assert w.core.warnings == ["Player Alex tried to change difficulty to Peaceful without required permissions"]
+        w.core.settings.difficulty_locked = false
+        let lock2 = protocol.Writer.new()
+        (protocol.LockDifficulty { locked: true }).encode(mut lock2)
+        w.play(1, gp_in("lock_difficulty", move lock2), 600, mut out)
+        assert !w.core.settings.difficulty_locked
+    }
+}
+
+test "client command game rule values sends every rule to a game master and warns others" {
+    provide { blocks.Host.Quiet } {
+        let w = settings_world()
+        let out: Vec<Outgoing> = []
+        w.join(1, joined("Alex", 4), 0, mut out)
+        w.tick(50, mut out)
+        w.core.ops.push(Operator { name: "Alex", uuid: w.players[0].uuid, level: 2 })
+        out.clear()
+        w.players[0].outbox.clear()
+        let body = protocol.Writer.new()
+        (protocol.ClientCommand { action: .RequestGameRuleValues }).encode(mut body)
+        w.play(1, gp_in("client_command", move body), 100, mut out)
+        w.tick(150, mut out)
+        let packets = decode_out(out, 1)
+        let sent: Option<Vec<protocol.GameRuleValue>> = .None
+        for pkt in packets {
+            if pkt is .GameRuleValues(v) { sent = .Some(v.values.clone()) }
+        }
+        let .Some(sent) = sent else { assert false; return }
+        let expected = w.core.rules.entries()
+        assert sent.len() == expected.len()
+        for (name, text) in expected {
+            let full = "minecraft:${name.clone()}"
+            let found = sent.find_index { e => e.rule.text() == full }
+            assert found is .Some(_)
+            if found is .Some(k) { assert sent[k].value == text }
+        }
+
+        w.core.ops.clear()
+        w.core.warnings.clear()
+        out.clear()
+        w.players[0].outbox.clear()
+        let body2 = protocol.Writer.new()
+        (protocol.ClientCommand { action: .RequestGameRuleValues }).encode(mut body2)
+        w.play(1, gp_in("client_command", move body2), 200, mut out)
+        w.tick(250, mut out)
+        assert w.core.warnings == ["Player Alex tried to request game rule values without required permissions"]
+        assert !names_for(out, 1).contains("minecraft:game_rule_values") && !names_for(out, 1).contains("minecraft:system_chat")
+    }
+}
+
+
+test "a restart keeps saved difficulty, lock and hardcore over server.properties" {
+    provide { blocks.Host.Quiet, std.sys.MemFs } {
+        let first = World.new(Settings {
+            seed: 42, max_players: 20, world_dir: "w", level_name: "w", level_type: "minecraft:flat",
+            difficulty: 3, hardcore: true, game_mode: 0,
+        }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        first.core.settings.difficulty_locked = true
+        let _ = first.save(1000)?
+        let restarted = World.new(Settings {
+            seed: 42, max_players: 20, world_dir: "w", level_name: "w", level_type: "minecraft:flat",
+            difficulty: 0, hardcore: false, game_mode: 1,
+        }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        let .Some(info) = coagulate.persist.load_info("w", restarted.info(), "stamp")? else {
+            assert false
+            return
+        }
+        restarted.apply_info(info)
+        assert restarted.core.settings.difficulty == 3
+        assert restarted.core.settings.difficulty_locked
+        assert restarted.core.settings.hardcore
+        assert restarted.core.settings.game_mode == 0
+
+        let out: Vec<Outgoing> = []
+        restarted.join(1, joined("Alex", 4), 0, mut out)
+        let packets = decode_out(out, 1)
+        let first_join: Option<protocol.ChangeDifficulty> = .None
+        for pkt in packets {
+            if pkt is .ChangeDifficulty(c) { first_join = .Some(c) }
+        }
+        assert first_join == .Some(protocol.ChangeDifficulty { difficulty: 3, locked: true })
+        let _ = restarted.save(2000)?
+        let .Some(saved) = coagulate.persist.load_info("w", restarted.info(), "stamp")? else {
+            assert false
+            return
+        }
+        assert saved.difficulty == "hard"
+        assert saved.difficulty_locked
+        assert saved.hardcore
+        assert saved.game_type == 0
+    }
+}

@@ -109,17 +109,23 @@ def tag_types(tag) -> dict:
         if path and path[-1] == worldfiles.ELEMENT:
             out[path] = ("list of " + value, flat.get(path[:-1] + (worldfiles.LENGTH,), 0))
         elif isinstance(value, str) and ":" in value:
-            # Light and heightmaps are compared per position by canonical_chunk (and
-            # masked per position); here only their tag types count, or one changed block would make the
-            # whole section array a cell that no vanilla run can mask.
-            out[path] = value.split(":", 1)[0] if _per_position(path) else value
+            out[path] = value
     return out
 
 
-def _per_position(path: tuple) -> bool:
-    if path[:1] == ("Heightmaps",):
-        return True
-    return len(path) >= 3 and path[0] == "sections" and path[2] in ("SkyLight", "BlockLight")
+def _validate_arrays(chunk):
+    heights = chunk.value.get("Heightmaps")
+    if heights and heights.type == "compound":
+        for name, data in heights.value.items():
+            if data.type != "long_array":
+                raise anvil.AnvilError(f"expected a long array at Heightmaps/{name}, got {data.type}")
+    sections = chunk.value.get("sections")
+    if sections and sections.type == "list" and sections.element == "compound":
+        for index, section in enumerate(sections.value):
+            for name in ("SkyLight", "BlockLight"):
+                data = section.value.get(name)
+                if data and data.type != "byte_array":
+                    raise anvil.AnvilError(f"expected a byte array at sections/{index}/{name}, got {data.type}")
 
 
 def _bottom_padding(chunk):
@@ -223,6 +229,15 @@ def compare_worlds(scenario: str, reference: str, candidate: str, dimension: str
             typed.append(anvil.read_chunks(world, dimension, typed=True, files=names))
         except (anvil.AnvilError, OSError) as error:
             return [worldfiles.read_failure(scenario, lane, world, error)]
+    grouped = collections.defaultdict(list)
+    invalid = set()
+    for lane, chunks in zip(("java-ref", "coagulate"), typed):
+        for key, chunk in chunks.items():
+            try:
+                _validate_arrays(chunk)
+            except anvil.AnvilError as error:
+                invalid.add(key)
+                grouped[("chunk", "decode")].append((key, f"{lane} {key}: {error}", []))
     ref_chunks, cand_chunks = ({key: anvil.plain_value(tag) for key, tag in lane.items()} for lane in typed)
     if not cand_chunks and not os.path.isdir(anvil.region_folder(candidate, dimension)):
         diffs.append(diff(scenario, "world", "region folder", field="missing",
@@ -233,9 +248,9 @@ def compare_worlds(scenario: str, reference: str, candidate: str, dimension: str
         full = set(ref_chunks) | set(cand_chunks)
     if dimension == "minecraft:overworld":
         diffs += _compare_bottom_padding(scenario, typed, (ref_chunks, cand_chunks))
+    full -= invalid
     typed_diffs = compare_types(scenario, typed, full)
     del typed
-    grouped = collections.defaultdict(list)
     for key in sorted(full):
         if key not in ref_chunks or key not in cand_chunks:
             grouped[("chunks", "missing in " + ("coagulate" if key not in cand_chunks else "java-ref"))].append(

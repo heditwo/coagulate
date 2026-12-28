@@ -23,8 +23,8 @@ git archive "$commit" | tar -xC "$run/source"
 ) >"$run/build.log" 2>&1
 tar -C "$run/source" -cf "$run/source.tar" .
 checksum=$(sha256sum "$run/source.tar" | cut -d' ' -f1)
-# x570-run excludes /parity from both cache syncs. Keep large evidence on x570.
-remote=".cache/coagulate/parity/cycles/$stamp"
+# The trace guard requires scratch. x570-run excludes build directories on return.
+remote=".cache/coagulate/scratch/harness/parity-cycle/build/$stamp"
 printf '%s\n' "hedi@x570:$remote" >"$run/evidence-location"
 rsync --mkpath -a "$run/source.tar" "hedi@x570:$remote/"
 x570-run bash -c '

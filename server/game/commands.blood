@@ -15,6 +15,8 @@ pub struct CommandSystem {
     state_out: bool = false
     /// Score events of gameplay that came while the state was out, in their order.
     pending_scores: Vec<gameplay.Event> = []
+    /// Advancement reward functions (player, function) that wait for the command state.
+    pending_reward_functions: Vec<(u64, str)> = []
 }
 
 /// Takes the command state out for pkg/commands, which needs the world and the state at once.
@@ -98,6 +100,7 @@ fn World.perform_command_as(mut w: World, src: commands.Source, line: str) {
     w.commands.tree = tree
     w.restore_command_state(state)
     w.apply_pending_functions()
+    w.run_pending_reward_functions()
     w.flush_command_packets()
     if w.commands.forced_dirty {
         w.commands.forced_dirty = false
@@ -105,13 +108,6 @@ fn World.perform_command_as(mut w: World, src: commands.Source, line: str) {
             w.sync_all_forced_tickets()
         }
     }
-}
-
-/// SignBlockEntity.executeClickCommandsIfPresent for one command of a clicked sign: the sign's
-/// command source, then Commands.performPrefixedCommand.
-pub fn World.run_sign_command(mut w: World, player: Option<u64>, x: i32, y: i32, z: i32, line: str) {
-    let src = commands.sign_source(w, player, OVERWORLD_NAME, x, y, z)
-    w.perform_command_as(src, line)
 }
 
 // ---- Conversions ----
@@ -128,10 +124,6 @@ priv fn to_core_uuid(u: commands.Uuid) -> core.Uuid {
     core.Uuid { hi: u.hi, lo: u.lo }
 }
 
-priv fn uuid_int_array(u: core.Uuid) -> nbt.Tag {
-    .IntArray { value: [(u.hi >> 32).to_u32().to_i32(), u.hi.to_u32().to_i32(), (u.lo >> 32).to_u32().to_i32(), u.lo.to_u32().to_i32()] }
-}
-
 /// The entity id of a handle; handles above the i32 range name nothing.
 priv fn handle_id(e: u64) -> Option<i32> {
     if e > 0x7FFFFFFF { return .None }
@@ -140,38 +132,6 @@ priv fn handle_id(e: u64) -> Option<i32> {
 
 priv fn is_overworld(dimension: str) -> bool {
     dimension == OVERWORLD_NAME
-}
-
-/// Player.getDisplayName: the name with a click that suggests "/tell <name> ", a hover that
-/// shows the player, and the name as insertion.
-fn player_display(name: str, uuid: core.Uuid) -> commands.Component {
-    let click = nbt.Compound.new()
-    click.put_string("action", "suggest_command")
-    click.put_string("command", "/tell ${name} ")
-    let hover = nbt.Compound.new()
-    hover.put_string("action", "show_entity")
-    hover.put_string("id", "minecraft:player")
-    hover.put("uuid", uuid_int_array(uuid))
-    hover.put_string("name", name)
-    let c = commands.literal(name)
-    c.style.click_event = .Some(nbt.Tag.compound(move click))
-    c.style.hover_event = .Some(nbt.Tag.compound(move hover))
-    c.style.insertion = .Some(name.clone())
-    c
-}
-
-/// Entity.getDisplayName without a team: a copy of the name (PlayerTeam.formatNameForTeam) with a
-/// show_entity hover and the UUID as insertion.
-priv fn entity_display(kind: str, uuid: core.Uuid, name: commands.Component) -> commands.Component {
-    let hover = nbt.Compound.new()
-    hover.put_string("action", "show_entity")
-    hover.put_string("id", kind)
-    hover.put("uuid", uuid_int_array(uuid))
-    hover.put("name", name.to_tag())
-    let c = name.clone()
-    c.style.hover_event = .Some(nbt.Tag.compound(move hover))
-    c.style.insertion = .Some(uuid.text())
-    c
 }
 
 priv fn player_info(p: Player, dimension: str) -> commands.EntityInfo {
@@ -243,150 +203,6 @@ priv fn time_marker_names() -> Vec<str> {
     ["minecraft:day", "minecraft:midnight", "minecraft:night", "minecraft:noon"]
 }
 
-// ---- Helpers on the world ----
-
-fn World.player_index(w: World, e: u64) -> Option<u64> {
-    let .Some(id) = handle_id(e) else { return .None }
-    w.players.find_index({ p => p.entity_id == id })
-}
-
-priv fn World.player_index_by_uuid(w: World, u: core.Uuid) -> Option<u64> {
-    w.players.find_index({ p => p.uuid == u })
-}
-
-fn World.operator_level(w: World, u: core.Uuid) -> Option<i32> {
-    for o in w.core.ops {
-        if o.uuid == u { return .Some(o.level) }
-    }
-    .None
-}
-
-/// A system message in a player's chat, sent on the next tick.
-priv fn World.send_system_chat(mut w: World, i: u64, msg: commands.Component) {
-    if w.players[i].chat.mode == .Hidden { return }
-    w.players[i].outbox.push(coagulate.packets.system_chat_text(protocol.Text.from_tag(msg.to_tag())))
-}
-
-/// A message to the server: an admin broadcast of the RCON source goes to the admin lines that
-/// the tick logs as "System chat: [Rcon: ...]"; other messages go to the log.
-priv fn World.log_system(mut w: World, msg: commands.Component) {
-    if msg.content is .Translatable { key, args, .. } {
-        if key == "chat.type.admin" && args.len() == 2 && args[0].plain() == "Rcon" {
-            w.core.admin.push(args[1].plain())
-            return
-        }
-    }
-    w.core.logs.push("System chat: ${msg.plain()}")
-}
-
-/// ServerPlayer.teleportTo for a player: the position packet carries the offsets for relative
-/// axes, and the chunk view follows the new position.
-priv fn World.teleport_player_to(mut w: World, i: u64, pos: commands.Vec3, y_rot: f32, x_rot: f32, relative: i32) {
-    let (ox, oy, oz, oyaw, opitch) = (w.players[i].x, w.players[i].y, w.players[i].z, w.players[i].yaw, w.players[i].pitch)
-    let x = if (relative & commands.REL_X) != 0 { ox + pos.x } else { pos.x }
-    let y = if (relative & commands.REL_Y) != 0 { oy + pos.y } else { pos.y }
-    let z = if (relative & commands.REL_Z) != 0 { oz + pos.z } else { pos.z }
-    let yaw = if (relative & commands.REL_Y_ROT) != 0 { oyaw + y_rot } else { y_rot }
-    let pitch = if (relative & commands.REL_X_ROT) != 0 { opitch + x_rot } else { x_rot }
-    let id = w.players[i].teleport_seq + 1
-    w.players[i].teleport_seq = id
-    w.players[i].pending_teleport = id
-    w.players[i].x = x
-    w.players[i].y = y
-    w.players[i].z = z
-    w.players[i].yaw = degrees_wrapped(yaw.to_f64()).to_f32()
-    w.players[i].pitch = std.num.clamp(degrees_wrapped(pitch.to_f64()), -90.0, 90.0).to_f32()
-    let payloads: Vec<Vec<u8>> = []
-    payloads.push(coagulate.packets.player_position(coagulate.packets.Teleport { id, x: pos.x, y: pos.y, z: pos.z, yaw: y_rot, pitch: x_rot, relative }))
-    let cx = chunk_of(x)
-    let cz = chunk_of(z)
-    if cx != w.players[i].center_x || cz != w.players[i].center_z {
-        w.players[i].center_x = cx
-        w.players[i].center_z = cz
-        payloads.push(coagulate.packets.set_chunk_cache_center(cx, cz))
-        let li = w.players[i].level
-        update_view(w.core, w.levels[li], mut w.players[i], mut payloads)
-    }
-    for pl in move payloads {
-        w.players[i].outbox.push(pl)
-    }
-}
-
-/// ServerPlayer.setGameMode without the chat message (the gamemode command sends it).
-priv fn World.change_game_mode(mut w: World, i: u64, mode: u8) {
-    let uuid = w.players[i].uuid
-    w.players[i].game_mode = mode
-    let flags = abilities_flags(mode)
-    w.players[i].outbox.push(coagulate.packets.player_abilities(flags, 0.05, 0.1))
-    let info = coagulate.packets.player_info_game_mode(uuid, mode.to_i32())
-    for k in 0..w.players.len() {
-        w.players[k].outbox.push(info.clone())
-    }
-    w.players[i].outbox.push(coagulate.packets.game_event(3, mode.to_f32()))
-    w.players[i].outbox.push(coagulate.packets.player_abilities(flags, 0.05, 0.1))
-    // GameType.updatePlayerAbilities takes effect at once: gameplay's damage rules read the mode.
-    w.gameplay_sync(i)
-}
-
-/// The permission level a player gets in the entity event 24 + level.
-priv fn World.send_op_level(mut w: World, u: core.Uuid, level: i32) {
-    let .Some(i) = w.player_index_by_uuid(u) else { return }
-    let id = w.players[i].entity_id
-    let clamped = std.num.clamp(level, 0, 4).to_u8()
-    // PlayerList.sendPlayerPermissionLevel: the level event, then the command tree of that level.
-    w.players[i].outbox.push(coagulate.packets.entity_event(id, 24 + clamped))
-    w.players[i].outbox.push(coagulate.packets.commands(clamped))
-}
-
-/// The server's dead flag follows gameplay's health after a command hurt or killed the player.
-priv fn World.sync_player_death(mut w: World, e: u64) {
-    let .Some(i) = w.player_index(e) else { return }
-    if w.gameplay.players.get_view(e) is .Some(p) {
-        if p.is_dead() { w.players[i].dead = true }
-    }
-}
-
-/// Container.getItem of the block entity at a position; None outside its slots.
-priv fn World.container_slot(w: World, x: i32, y: i32, z: i32, slot: i32) -> Option<component.Stack> {
-    if slot < 0 || slot >= gameplay.block_container_size(w.levels[OVERWORLD].level, x, y, z) { return .None }
-    let item = provide { coagulate.game.EntityHost } { blocks.GameplayHost.container_item(w.levels[OVERWORLD].level, x, y, z, slot) }
-    .Some(gameplay.compound_stack(w.gameplay.items, item))
-}
-
-/// Container.setItem of the block entity at a position; false outside its slots.
-priv fn World.set_container_slot(mut w: World, x: i32, y: i32, z: i32, slot: i32, move stack: component.Stack) -> bool {
-    if slot < 0 || slot >= gameplay.block_container_size(w.levels[OVERWORLD].level, x, y, z) { return false }
-    let item = gameplay.stack_compound(w.gameplay.items, stack)
-    provide { coagulate.game.EntityHost } { blocks.GameplayHost.container_set_item(mut w.levels[OVERWORLD].blocks, mut w.levels[OVERWORLD].level, x, y, z, slot, item) }
-    true
-}
-
-/// The slots that pkg/loot's slot sources read and write: player slots through gameplay, block
-/// container slots through the blocks host. Coagulate gap: other entities have no slots yet.
-impl loot.SlotHost for World {
-    fn slot_get(h: World, owner: loot.SlotOwner, slot: i32) -> Option<component.Stack> {
-        match owner {
-            .Entity(e) => if h.player_index(e).is_some() { h.gameplay.player_slot(e, slot) } else { h.world_entity_slot(e, slot) },
-            .Block { x, y, z } => h.container_slot(x, y, z, slot),
-        }
-    }
-    fn slot_set(mut h: World, owner: loot.SlotOwner, slot: i32, move stack: component.Stack) -> bool {
-        match owner {
-            .Entity(e) => if h.player_index(e).is_some() { h.gameplay.set_player_slot(e, slot, stack) } else { h.set_world_entity_slot(e, slot, stack) },
-            .Block { x, y, z } => h.set_container_slot(x, y, z, slot, stack),
-        }
-    }
-    fn slot_put(mut h: World, owner: loot.SlotOwner, slot: i32, move stack: component.Stack) {
-        match owner {
-            .Entity(e) => if h.player_index(e).is_some() { h.gameplay.put_player_slot(e, slot, stack) } else { let _ = h.set_world_entity_slot(e, slot, stack) },
-            .Block { x, y, z } => {
-                let item = gameplay.stack_compound(h.gameplay.items, stack)
-                provide { coagulate.game.EntityHost } { blocks.GameplayHost.container_set_item(mut h.levels[OVERWORLD].blocks, mut h.levels[OVERWORLD].level, x, y, z, slot, item) }
-            },
-        }
-    }
-}
-
 /// EntityItemAccessor.setItems: a player whose slots changed gets its menu broadcast.
 priv fn World.after_slot_write(mut w: World, container: loot.SlotOwner, c: loot.SlotChanges) {
     if c.changed <= 0 { return }
@@ -397,9 +213,10 @@ priv fn World.after_slot_write(mut w: World, container: loot.SlotOwner, c: loot.
 }
 
 /// ItemCommands.getSlotsFromProvider's loot context: origin, the container and this_entity.
-priv fn slot_context(dimension: str, container: loot.SlotOwner, this_entity: Option<u64>, origin: commands.Vec3) -> loot.Context {
+priv fn slot_context(dimension: str, container: loot.SlotOwner, this_entity: Option<u64>, origin: commands.Vec3, data: loot.RegistryData) -> loot.Context {
     let this: Option<loot.SlotOwner> = match this_entity { .Some(e) => .Some(.Entity(e)), .None => .None }
     loot.Context {
+        data: data.clone(),
         origin: .Some(loot.Pos3 { x: origin.x, y: origin.y, z: origin.z }),
         dimension: dimension.clone(),
         slot_providers: loot.SlotProviders { container: .Some(container), this_entity: this },
@@ -568,6 +385,46 @@ impl commands.Host for World {
         h.gameplay_flush_to_outboxes()
         removed
     }
+    fn post_effects(h: World, player: u64) -> Vec<str> {
+        let .Some(i) = h.player_index(player) else { return [] }
+        h.players[i].post_effects.clone()
+    }
+    fn add_post_effect(mut h: World, player: u64, id: str) -> bool {
+        let .Some(i) = h.player_index(player) else { return false }
+        if h.players[i].post_effects.contains(id) { return false }
+        h.players[i].post_effects.push(id.clone())
+        h.players[i].post_effects_dirty = true
+        true
+    }
+    fn remove_post_effect(mut h: World, player: u64, id: str) -> bool {
+        let .Some(i) = h.player_index(player) else { return false }
+        let .Some(at) = h.players[i].post_effects.find_index({ x => x == id }) else { return false }
+        let _ = h.players[i].post_effects.remove(at) catch { std.NotFound { .. } => return false }
+        h.players[i].post_effects_dirty = true
+        true
+    }
+    fn clear_post_effects(mut h: World, player: u64) -> bool {
+        let .Some(i) = h.player_index(player) else { return false }
+        if h.players[i].post_effects.is_empty() { return false }
+        h.players[i].post_effects.clear()
+        h.players[i].post_effects_dirty = true
+        true
+    }
+    fn waypoints(h: World, dimension: str) -> Vec<commands.WaypointInfo> {
+        let .Some(li) = h.level_index(dimension) else { return [] }
+        h.waypoint_list(li)
+    }
+    fn waypoint_icon(h: World, e: u64) -> Option<commands.WaypointIcon> {
+        if h.player_index(e) is .Some(i) { return h.waypoint_living(h.players[i].level, e) }
+        let id = handle_id(e)?
+        let li = h.entity_level(id)?
+        h.waypoint_living(li, e)
+    }
+    fn set_waypoint_icon(mut h: World, e: u64, icon: commands.WaypointIcon) -> bool {
+        let changed = h.waypoint_set_icon(e, icon)
+        if changed { h.waypoint_deliver_to_outboxes() }
+        changed
+    }
     fn give(mut h: World, player: u64, prototype: component.Stack, count: i32, max_stack: i32) {
         let _ = max_stack
         // Each stack's item entity is paired before that stack's sound and slot update.
@@ -581,7 +438,7 @@ impl commands.Host for World {
     fn clear_items(mut h: World, player: u64, predicate: Option<commands.ItemPredicate>, counting_only: bool, max: i32) -> i32 {
         let matching: Vec<bool> = []
         for st in h.gameplay.clear_candidates(player) {
-            matching.push(match predicate { .Some(p) => p.matches(h.gameplay.items, st), .None => true })
+            matching.push(match predicate { .Some(p) => p.matches_in(h.gameplay.loot_registries.clone(), h.gameplay.items, st), .None => true })
         }
         let n = h.gameplay.clear_items(player, matching, counting_only, max)
         h.gameplay_flush_to_outboxes()
@@ -605,6 +462,7 @@ impl commands.Host for World {
     fn sends_scores_now(h: World) -> bool { true }
     fn send_score_packets(mut h: World, move packets: Vec<commands.ScorePacket>) { h.broadcast_score_packets(packets) }
     fn apply_score_events(mut h: World, mut st: commands.State) { h.lend_command_state(mut st) }
+    fn team_changed(mut h: World, st: commands.State) { h.sync_player_display_names(st) }
     // PlayerAdvancements.award broadcasts its announcement at once, before the feedback.
     fn advancement_award(mut h: World, player: u64, id: str, grant: bool) -> bool {
         let changed = h.gameplay.advancement_award(player, id, grant)
@@ -655,9 +513,15 @@ impl commands.Host for World {
     fn give_level_random(mut h: World, dimension: str, r: core.LegacyRandom) { h.put_level_random(dimension, r) }
 
     // ---- Loot (LootCommand) ----
-    // Coagulate gaps: random sequences are not kept per world yet (a fresh sequence each time),
-    // Inventory.add, Container.canPlaceItem and item entities wait for gameplay.
-    fn take_random_sequence(mut h: World, key: str) -> loot.Random { loot.Random.for_sequence(h.core.settings.seed, key) }
+    fn take_random_sequence(mut h: World, key: str) -> loot.Random { h.host_take_random_sequence(key) }
+    fn give_random_sequence(mut h: World, key: str, r: loot.Random) { h.host_give_random_sequence(key, r) }
+    fn inventory_add(mut h: World, player: u64, move stack: component.Stack) -> bool { h.host_inventory_add(player, stack) }
+    fn spawn_item(mut h: World, dimension: str, pos: commands.Vec3, move stack: component.Stack) { h.host_spawn_item(dimension, pos, stack) }
+    fn container_can_place(h: World, dimension: str, pos: commands.BlockPos, slot: i32, stack: component.Stack) -> bool { h.host_container_can_place(dimension, pos, slot, stack) }
+    fn random_between(mut h: World, dimension: str, sequence: Option<str>, min: i32, max: i32) -> i32 { h.host_random_between(dimension, sequence, min, max) }
+    fn reset_random_sequence(mut h: World, id: str, seed: i64, salt: Option<(i32, bool, bool)>) { h.host_reset_random_sequence(id, seed, salt) }
+    fn clear_random_sequences(mut h: World, defaults: Option<(i32, bool, bool)>) -> i32 { h.host_clear_random_sequences(defaults) }
+    fn random_sequences(h: World) -> Vec<str> { h.host_random_sequences() }
     fn held_item(h: World, e: u64, offhand: bool) -> Option<component.Stack> {
         if h.player_index(e).is_none() { return .None }
         h.gameplay.player_slot(e, if offhand { 99 } else { 98 })
@@ -684,7 +548,7 @@ impl commands.Host for World {
         gameplay.block_container_size(h.levels[li].level, pos.x, pos.y, pos.z)
     }
     fn read_slots(mut h: World, dimension: str, source: nbt.Tag, container: loot.SlotOwner, this_entity: Option<u64>, origin: commands.Vec3) -> Result<Vec<component.Stack>, loot.SlotSourceError> {
-        let ctx = slot_context(dimension, container, this_entity, origin)
+        let ctx = slot_context(dimension, container, this_entity, origin, h.gameplay.loot_registries.clone())
         let sch = h.gameplay.items.clone()
         match try loot.provide_slots(sch, source, ctx, h) {
             .Ok(found) => {
@@ -696,7 +560,7 @@ impl commands.Host for World {
         }
     }
     fn replace_slots(mut h: World, dimension: str, source: nbt.Tag, container: loot.SlotOwner, this_entity: Option<u64>, origin: commands.Vec3, items: loot.ItemProvider) -> Result<loot.SlotChanges, loot.SlotSourceError> {
-        let ctx = slot_context(dimension, container, this_entity, origin)
+        let ctx = slot_context(dimension, container, this_entity, origin, h.gameplay.loot_registries.clone())
         let sch = h.gameplay.items.clone()
         let provider = items.clone()
         let out = try loot.replace_slots(sch, source, mut provider, ctx, mut h)
@@ -704,16 +568,16 @@ impl commands.Host for World {
         out
     }
     fn modify_slots(mut h: World, dimension: str, source: nbt.Tag, container: loot.SlotOwner, this_entity: Option<u64>, origin: commands.Vec3, modifier: nbt.Tag) -> Result<loot.SlotChanges, loot.SlotSourceError> {
-        let ctx = slot_context(dimension, container, this_entity, origin)
+        let ctx = slot_context(dimension, container, this_entity, origin, h.gameplay.loot_registries.clone())
         // Coagulate gap: the COMMAND_MODIFIER context has no this_entity loot data and no level random yet.
-        let mctx = loot.Context { origin: .Some(loot.Pos3 { x: origin.x, y: origin.y, z: origin.z }), dimension: dimension.clone() }
+        let mctx = loot.Context { data: h.gameplay.loot_registries.clone(), origin: .Some(loot.Pos3 { x: origin.x, y: origin.y, z: origin.z }), dimension: dimension.clone() }
         let sch = h.gameplay.items.clone()
         let out = try loot.modify_slots(sch, source, modifier, ctx, mut mctx, mut h)
         if out is .Ok(c) { h.after_slot_write(container, c) }
         out
     }
     fn apply_item_modifier(mut h: World, dimension: str, origin: commands.Vec3, this_entity: Option<u64>, modifier: nbt.Tag, move stack: component.Stack) -> component.Stack {
-        let mctx = loot.Context { origin: .Some(loot.Pos3 { x: origin.x, y: origin.y, z: origin.z }), dimension: dimension.clone() }
+        let mctx = loot.Context { data: h.gameplay.loot_registries.clone(), origin: .Some(loot.Pos3 { x: origin.x, y: origin.y, z: origin.z }), dimension: dimension.clone() }
         let sch = h.gameplay.items.clone()
         let out = loot.apply_modifier(sch, modifier, stack, mut mctx)
         // ItemStack.limitSize(getMaxStackSize).
@@ -786,7 +650,7 @@ impl commands.Host for World {
     fn teleport(mut h: World, e: u64, dimension: str, pos: commands.Vec3, y_rot: f32, x_rot: f32, relative: i32) -> bool {
         let .Some(li) = h.level_index(dimension) else { return false }
         if h.player_index(e) is .Some(i) {
-            h.teleport_player_to(i, pos, y_rot, x_rot, relative)
+            h.teleport_player_to(i, pos, y_rot, x_rot, relative, true)
             return true
         }
         let .Some(id) = handle_id(e) else { return false }
@@ -904,7 +768,8 @@ impl commands.Host for World {
     fn whitelist_remove(mut h: World, u: commands.Uuid) { h.whitelist_remove(from_command_uuid(u)) }
     fn whitelist_names(h: World) -> Vec<str> { h.whitelist_names() }
     fn reload_whitelist(mut h: World) { h.core.whitelist_reload = true }
-    fn run_datapack(mut h: World, src: commands.Source, args: commands.DatapackArgs) -> Result<i32, commands.Fail> { h.datapack_command(src, args) }
+    fn run_datapack(mut h: World, src: commands.Source, args: commands.DatapackArgs) -> Result<commands.DatapackRun, commands.Fail> { h.datapack_command(src, args) }
+    fn loot_registries(h: World) -> loot.RegistryData { h.gameplay.loot_registries.clone() }
     fn run_reload(mut h: World, src: commands.Source) -> i32 {
         src.success(mut h, commands.tr("commands.reload.success"), true)
         h.reload_command(src)
@@ -925,6 +790,7 @@ impl commands.Host for World {
         let level = h.core.settings.op_level
         h.core.ops.push(Operator { uuid, name: name.clone(), level })
         h.core.ops_changed = true
+        h.core.ops_access_dirty = true
         if h.player_index_by_uuid(uuid).is_none() && h.core.usercache.find_index({ e => e.uuid == uuid }).is_none() {
             h.cache_profile(uuid, name)
         }
@@ -934,6 +800,7 @@ impl commands.Host for World {
         let uuid = to_core_uuid(u)
         h.core.ops.retain { o => o.uuid != uuid }
         h.core.ops_changed = true
+        h.core.ops_access_dirty = true
         h.send_op_level(uuid, 0)
     }
     fn op_names(h: World) -> Vec<str> {
@@ -1050,11 +917,31 @@ impl commands.Host for World {
     fn set_clock_ticks(mut h: World, clock: str, ticks: i64) {
         if clock != OVERWORLD_NAME { return }
         h.core.clock = ticks
+        h.core.clock_partial = 0.0
         h.broadcast_clock_change()
     }
     fn add_clock_ticks(mut h: World, clock: str, ticks: i64) {
         if clock != OVERWORLD_NAME { return }
-        h.core.clock += ticks
+        let sum = clock_ticks_add(h.core.clock, ticks)
+        h.core.clock = std.num.max(sum, 0i64)
+        h.broadcast_clock_change()
+    }
+    fn clock_paused(h: World, clock: str) -> bool {
+        if clock != OVERWORLD_NAME { return false }
+        h.core.clock_paused
+    }
+    fn set_clock_paused(mut h: World, clock: str, paused: bool) {
+        if clock != OVERWORLD_NAME { return }
+        h.core.clock_paused = paused
+        h.broadcast_clock_change()
+    }
+    fn clock_rate(h: World, clock: str) -> f32 {
+        if clock != OVERWORLD_NAME { return 1.0 }
+        h.core.clock_rate
+    }
+    fn set_clock_rate(mut h: World, clock: str, rate: f32) {
+        if clock != OVERWORLD_NAME { return }
+        h.core.clock_rate = rate
         h.broadcast_clock_change()
     }
     /// ServerClockManager.moveToTimeMarker: forward to the next tick of the day with the marker.
@@ -1065,6 +952,7 @@ impl commands.Host for World {
         let into = ((now % DAY_TICKS) + DAY_TICKS) % DAY_TICKS
         if into == mark { return 1 }
         h.core.clock = now - into + mark + (if mark < into { DAY_TICKS } else { 0 })
+        h.core.clock_partial = 0.0
         h.broadcast_clock_change()
         2
     }
@@ -1171,14 +1059,12 @@ impl commands.Host for World {
     fn set_difficulty(mut h: World, d: u8) {
         h.core.settings.difficulty = d
         h.core.pending_difficulty = true
+        h.update_mob_spawning_flags()
     }
     fn default_gamemode(h: World) -> u8 { h.core.settings.game_mode }
     fn set_default_gamemode(mut h: World, mode: u8) { h.core.settings.game_mode = mode }
     /// DedicatedServer.setPlayerIdleTimeout: the value also goes to server.properties.
-    fn set_idle_timeout(mut h: World, minutes: i32) {
-        h.core.settings.player_idle_timeout = minutes
-        h.core.property_updates.push(("player-idle-timeout", "${minutes}"))
-    }
+    fn set_idle_timeout(mut h: World, minutes: i32) { h.set_idle_timeout_value(minutes) }
     fn game_time(h: World) -> i64 { h.core.game_time }
     fn spawn(h: World) -> commands.Vec3 {
         commands.Vec3 { x: h.core.spawn_x.to_f64(), y: h.core.spawn_y.to_f64(), z: h.core.spawn_z.to_f64() }

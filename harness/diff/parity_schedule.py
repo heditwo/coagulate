@@ -146,8 +146,16 @@ def queues(plan, seed=0, *, unsupported=None):
 
 def schedule(batches):
     keys = sorted(batches)
-    for wave in zip_longest(*(enumerate(batches[key]) for key in keys)):
+    waves = zip_longest(*(enumerate(batches[key]) for key in keys))
+    # Give every queue one attempt before prioritizing larger batches under the deadline.
+    remaining = []
+    for number, wave in enumerate(waves):
         for key, part in zip(keys, wave, strict=True):
-            if part is not None:
-                index, rows = part
+            if part is None:
+                continue
+            index, rows = part
+            if number == 0:
                 yield key, index, rows
+            else:
+                remaining.append((key, index, rows))
+    yield from sorted(remaining, key=lambda part: -len(part[2]))

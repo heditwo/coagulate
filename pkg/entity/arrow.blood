@@ -281,8 +281,131 @@ priv fn fire_killed_by_arrow(mut w: EntityWorld, owner: core.Uuid, move victims:
     w.out.push(.PlayerCriterion { player: owner, trigger: "minecraft:killed_by_arrow", fired: progress.Fired.KilledByArrow { victims, unique_types, weapon } })
 }
 
+/// `EnchantmentHelper.modifyKnockback` for the weapon of a projectile that hit a player.
+priv fn EntityWorld.weapon_knockback(mut w: EntityWorld, weapon: Option<component.Stack>, kind: DamageKind, p: PlayerInfo, proj: Entity) -> f32 {
+    let .Some(st) = weapon else { return 0.0 }
+    if st.is_empty() { return 0.0 }
+    let sch = w.take_schemas()
+    let src = w.projectile_damage_source(proj, kind)
+    let victim = w.player_loot_info(p)
+    let direct = w.loot_info_of(proj)
+    let causing: Option<loot.EntityInfo> = match src.entity {
+        .Some(id) => if id == proj.id { .Some(direct.clone()) } else if w.player_by_id(id) is .Some(o) { .Some(w.player_loot_info(o)) } else { w.loot_info(id) },
+        .None => .None,
+    }
+    let info = loot.DamageSourceInfo { kind: "minecraft:${kind.type_name()}", direct: .Some(direct.clone()), source: causing.clone() }
+    let value = 0.0f32
+    let pr: Option<core.LegacyRandom> = .None
+    for ench in gameplay.enchantments_on(sch, st) {
+        for tag in gameplay.enchantment_effects(ench.data.clone(), "minecraft:knockback") {
+            let .Some(c) = tag.as_compound() else { continue }
+            let xc = c.to_owned()
+            if xc.get("requirements") is .Some(req) {
+                let ctx = loot.Context {
+                    origin: .Some(loot.Pos3 { x: p.pos.x, y: p.pos.y, z: p.pos.z }),
+                    this_entity: .Some(victim.clone()),
+                    attacking_entity: causing.clone(),
+                    direct_attacking_entity: .Some(direct.clone()),
+                    damage_source: .Some(info.clone()),
+                    enchantment_level: .Some(ench.level),
+                    random: loot.Random.from_legacy(w.random),
+                }
+                let ok = loot.condition(sch, req.to_owned(), mut ctx)
+                w.random = ctx.random.legacy
+                if !ok { continue }
+            }
+            if xc.get("effect") is .Some(eff) {
+                let current = match pr {
+                    .Some(r) => r,
+                    .None => w.player_random(p.id),
+                }
+                let rr = loot.Random.from_legacy(current)
+                value = loot.value_effect(eff.to_owned(), ench.level, value, mut rr)
+                pr = .Some(rr.legacy)
+            }
+        }
+    }
+    if pr is .Some(r) { w.player_randoms.insert(p.id, r) }
+    w.put_schemas(sch)
+    value
+}
+
+/// `AbstractArrow.doKnockback` for a player: the horizontal `Entity.push` movement with the
+/// fixed 0.1 upward part.
+priv fn EntityWorld.arrow_knockback_push(mut w: EntityWorld, e: Entity, weapon: Option<component.Stack>, p: PlayerInfo) -> core.Vec3 {
+    let knockback = w.weapon_knockback(weapon, .Arrow, p, e)
+    if !(knockback > 0.0) { return ZERO }
+    let movement = e.delta.multiply3(1.0, 0.0, 1.0).normalize().scale(knockback.to_f64() * 0.6)
+    if movement.length_sqr() > 0.0 { v3(movement.x, 0.1, movement.z) } else { ZERO }
+}
+
+/// `AbstractArrow.onHitEntity` and `ThrownTrident.onHitEntity` for a player target.
+priv fn EntityWorld.arrow_hit_player(mut w: EntityWorld, mut e: Entity, mut s: ArrowState, p: PlayerInfo) {
+    if e.type_id == vanilla.id.entity_type.TRIDENT {
+        s.dealt_damage = true
+        // TODO: enchantment damage and post-attack effects of the trident; a thrown trident's
+        // `firedFromWeapon` is null, so its `doKnockback` is zero.
+        if !p.creative {
+            let src = w.projectile_damage_source(e, .Trident)
+            w.out.push(.PlayerHurt { player: p.id, source: src, amount: 8.0, push: ZERO, resisted: false })
+        }
+        deflect_reverse(mut e, 0.02, 0.2, 0.02)
+        return
+    }
+    let pow = e.delta.length().to_f32()
+    let damage_d = jclamp(pow.to_f64() * s.base_damage, 0.0, 2147483647.0)
+    let damage = ceil(damage_d)
+    if pierce_level(e) > 0 {
+        let ids: Vec<i32> = match s.pierce_ignore {
+            .Some(v) => v.clone(),
+            .None => [],
+        }
+        if s.pierced_killed.is_none() { s.pierced_killed = .Some([]) }
+        if ids.len().to_i64() >= pierce_level(e).to_i64() + 1 {
+            s.pierce_ignore = .Some(ids)
+            e.discard()
+            return
+        }
+        ids.push(p.id)
+        s.pierce_ignore = .Some(ids)
+    }
+    if is_crit_arrow(e) {
+        let inc = e.random.next_int_bound(damage / 2 + 2).to_i64()
+        damage = std.num.min(inc + damage.to_i64(), 2147483647i64).to_i32()
+    }
+    // TODO: the living owner's `setLastHurtMob`.
+    if p.creative {
+        // A creative player refuses the hurt; the fire of a burning arrow is restored (it was
+        // never set here) and the arrow deflects.
+        deflect_reverse(mut e, 0.2, 0.2, 0.2)
+        if e.delta.length_sqr() < 0.0000001 {
+            if s.pickup == .Allowed { w.spawn_at_location(e, s.pickup_item.clone(), 0.1f32) }
+            e.discard()
+        }
+        return
+    }
+    if e.is_on_fire() {
+        let attacker = if s.base.owner.is_some() { s.base.owner_id } else { 0 }
+        // TODO(gameplay): PlayerInfo has no fire time, so the restore when the server refuses the
+        // hurt is not done.
+        w.out.push(.PlayerIgnite { player: p.id, attacker, seconds: 5.0, chance: .None })
+    }
+    let src = w.projectile_damage_source(e, .Arrow)
+    let push = w.arrow_knockback_push(e, s.weapon.clone(), p)
+    let resisted = push.x != 0.0 || push.y != 0.0 || push.z != 0.0
+    w.out.push(.PlayerHurt { player: p.id, source: src, amount: damage.to_f32(), push, resisted })
+    // TODO(gameplay): the player's arrow count and post-hurt effects; TODO(server): the arrow
+    // hit sound and kill criteria. The server applies the hurt later, so this assumes it
+    // succeeds.
+    if pierce_level(e) <= 0 { e.discard() }
+}
+
 /// `AbstractArrow.onHitEntity` and `ThrownTrident.onHitEntity`.
 pub fn EntityWorld.arrow_hit_entity(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut s: ArrowState, id: i32) {
+    if w.player_by_id(id) is .Some(p) {
+        w.arrow_hit_player(mut e, mut s, p)
+        return
+    }
     let .Some(taken) = w.take_or_part(id) else { return }
     let target = taken
     if e.type_id == vanilla.id.entity_type.TRIDENT {

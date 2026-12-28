@@ -84,6 +84,12 @@ pub fn World.level_sky_darken(mut w: World, li: u64) -> i32 {
 priv fn World.sync_block_settings(mut w: World) {
     for li in 0..w.levels.len() {
         w.levels[li].blocks.sky_darken = w.level_sky_darken(li)
+        if w.levels[li].fast_lava.is_none() {
+            let attribute = "minecraft:gameplay/fast_lava"
+            let a = env_attribute(w.levels[li].level.dimension.type_name, attribute)
+            w.levels[li].fast_lava = .Some(env_value(a, attribute, 4294967295, 0, false, .None) != 0.0)
+        }
+        w.levels[li].blocks.fast_lava = w.levels[li].fast_lava ?? false
     }
     for slot in mut w.levels {
         slot.blocks.difficulty = w.core.settings.difficulty.to_i32()
@@ -150,6 +156,9 @@ priv fn java_next_tick(t: i64) -> i64 {
     t + 1
 }
 
+@overflow(wrap)
+priv fn clock_ticks_add(a: i64, b: i64) -> i64 { a + b }
+
 /// One step of game time, unless the game is frozen (then only while stepping). Answers whether
 /// game time moved.
 pub fn World.advance(mut w: World, mut out: Vec<Outgoing>) -> bool needs { blocks.Host } {
@@ -163,11 +172,14 @@ pub fn World.advance(mut w: World, mut out: Vec<Outgoing>) -> bool needs { block
     }
     if run {
         w.core.game_time = java_next_tick(w.core.game_time)
-        if w.core.rules.flag("advance_time") {
-            w.core.clock = java_next_tick(w.core.clock)
+        if w.core.rules.flag("advance_time") && !w.core.clock_paused {
+            w.core.clock_partial += w.core.clock_rate
+            let full = w.core.clock_partial.floor().to_i64()
+            w.core.clock_partial -= full.to_f32()
+            if full != 0 { w.core.clock = clock_ticks_add(w.core.clock, full) }
         }
-        // ServerLevel.tick: the world border, then the weather.
-        w.levels[OVERWORLD].level.border.tick()
+        // ServerLevel.tick for every level: the world border, then (in the overworld) the weather.
+        for li in 0..w.levels.len() { w.levels[li].level.border.tick() }
         w.advance_weather()
     }
     // ServerLevel.tick: the night skip and the sky brightness come after the weather, also in a
@@ -175,19 +187,21 @@ pub fn World.advance(mut w: World, mut out: Vec<Outgoing>) -> bool needs { block
     w.sleep_level_tick(run, mut out)
     if run {
         w.sync_level_view()
-        // ServerLevel.tick: scheduled block and fluid ticks, the chunk source, then block events;
-        // entities and block entities come after them (World.tick).
-        w.levels[OVERWORLD].level.game_time = w.core.game_time
         w.sync_block_settings()
-        w.levels[OVERWORLD].blocks.run_block_ticks(mut w.levels[OVERWORLD].level)
-        w.levels[OVERWORLD].blocks.run_fluid_ticks(mut w.levels[OVERWORLD].level)
-        w.systems_after_fluid_ticks(mut out)
-        w.tick_chunks(OVERWORLD)
-        w.levels[OVERWORLD].blocks.run_block_events(mut w.levels[OVERWORLD].level)
-        // ServerLevel.runBlockEvents broadcasts each block event at once, inside the level tick.
-        w.dispatch_events(mut out)
+        // ServerLevel.tick for every level: scheduled block and fluid ticks, the chunk source,
+        // then block events; entities and block entities come after them (World.tick).
+        for li in 0..w.levels.len() {
+            w.levels[li].level.game_time = w.core.game_time
+            w.levels[li].blocks.run_block_ticks(mut w.levels[li].level)
+            w.levels[li].blocks.run_fluid_ticks(mut w.levels[li].level)
+            w.systems_after_fluid_ticks(mut out)
+            w.tick_chunks(li)
+            w.levels[li].blocks.run_block_events(mut w.levels[li].level)
+            // ServerLevel.runBlockEvents broadcasts each block event at once, inside the level tick.
+            w.dispatch_events(li, mut out)
+        }
     }
-    w.update_empty_time(OVERWORLD, run)
+    for li in 0..w.levels.len() { w.update_empty_time(li, run) }
     w.send_state_changes(mut out)
     run
 }
@@ -209,8 +223,8 @@ pub fn World.finish_level_tick(mut w: World, li: u64, run: bool, mut out: Vec<Ou
 /// while spectators_generate_chunks is off.
 pub fn World.update_empty_time(mut w: World, li: u64, run: bool) {
     let spectators = w.core.rules.flag("spectators_generate_chunks")
-    let simulated = w.players.find_index({ p => p.level == li && (p.game_mode != 3 || spectators) }).is_some()
-    if simulated || w.levels[li].chunks.map.keeps_active() {
+    let simulated = w.players.find_index({ p => p.level == li && !p.won_game && (p.game_mode != 3 || spectators) }).is_some()
+    if simulated || w.levels[li].chunks.map.keeps_active() || !w.levels[li].portal_tickets.is_empty() {
         w.levels[li].empty_time = 0
     }
     if run {
@@ -227,14 +241,17 @@ pub const EMPTY_LEVEL_TICKS: u64 = 300
 
 /// The clocks as the join and ServerClockManager.createFullSyncPacket send them.
 pub fn World.clock_states(w: World) -> Vec<coagulate.packets.Clock> {
-    let rate: f32 = if w.core.rules.flag("advance_time") { 1.0 } else { 0.0 }
+    let advance = w.core.rules.flag("advance_time")
+    let end_rate: f32 = if advance { 1.0 } else { 0.0 }
+    let overworld_rate: f32 = if advance && !w.core.clock_paused { w.core.clock_rate } else { 0.0 }
     // Clock 1 is minecraft:the_end, which follows the game time; clock 0 is the overworld day.
-    [coagulate.packets.Clock { id: 1, ticks: w.core.game_time, rate }, coagulate.packets.Clock { id: 0, ticks: w.core.clock, rate }]
+    [coagulate.packets.Clock { id: 1, ticks: w.core.game_time, rate: end_rate }, coagulate.packets.Clock { id: 0, ticks: w.core.clock, partial: w.core.clock_partial, rate: overworld_rate }]
 }
 
 /// MinecraftServer.onGameRuleChanged: the packets a game rule sends when a command sets it
 /// (also to the same value).
 pub fn World.rule_changed(mut w: World, name: str, value: i64) {
+    if name == "spawn_monsters" || name == "minecraft:spawn_monsters" { w.update_mob_spawning_flags() }
     let on = value != 0
     let per_player: Vec<Option<Vec<u8>>> = []
     for i in 0..w.players.len() {
@@ -252,13 +269,17 @@ pub fn World.rule_changed(mut w: World, name: str, value: i64) {
             w.players[i].outbox.push(p.clone())
         }
     }
+    if name == "locator_bar" {
+        w.waypoint_rule_changed(on)
+        w.waypoint_deliver_to_outboxes()
+    }
 }
 
 /// ServerClockManager's broadcast of a changed clock: Set Time with the overworld clock to every
 /// player at once, in the order of the command's other packets.
 pub fn World.broadcast_clock_change(mut w: World) {
-    let rate: f32 = if w.core.rules.flag("advance_time") { 1.0 } else { 0.0 }
-    let clocks: Vec<coagulate.packets.Clock> = [coagulate.packets.Clock { id: 0, ticks: w.core.clock, rate }]
+    let rate: f32 = if w.core.rules.flag("advance_time") && !w.core.clock_paused { w.core.clock_rate } else { 0.0 }
+    let clocks: Vec<coagulate.packets.Clock> = [coagulate.packets.Clock { id: 0, ticks: w.core.clock, partial: w.core.clock_partial, rate }]
     let payload = coagulate.packets.set_time(w.core.game_time, clocks)
     for i in 0..w.players.len() {
         w.players[i].outbox.push(payload.clone())
@@ -283,7 +304,7 @@ pub fn World.send_state_changes(mut w: World, mut out: Vec<Outgoing>) {
     }
     if w.core.pending_difficulty {
         w.core.pending_difficulty = false
-        payloads.push(coagulate.packets.change_difficulty(w.core.settings.difficulty, false))
+        payloads.push(coagulate.packets.change_difficulty(w.core.settings.difficulty, w.core.settings.difficulty_locked))
     }
     for (event, value) in move std.mem.take(mut w.core.weather_events) {
         payloads.push(coagulate.packets.game_event(event, value))
@@ -302,8 +323,8 @@ pub fn World.send_state_changes(mut w: World, mut out: Vec<Outgoing>) {
 /// Sends the level's pending events as vanilla's PlayerList.broadcast does at the moment they
 /// happen: to the players within range of the position, except the player who caused them;
 /// global level events go to everyone. Entity events go to the entity's trackers and itself.
-pub fn World.dispatch_events(mut w: World, mut out: Vec<Outgoing>) {
-    for e in w.levels[OVERWORLD].level.take_events() {
+pub fn World.dispatch_events(mut w: World, li: u64, mut out: Vec<Outgoing>) {
+    for e in w.levels[li].level.take_events() {
         w.send_world_event(e, mut out)
     }
 }
@@ -420,7 +441,7 @@ pub fn World.flush_changes(mut w: World, li: u64, mut out: Vec<Outgoing>) {
     for o in move std.mem.take(mut w.core.chunk_out) {
         out.push(o)
     }
-    w.dispatch_events(mut out)
+    w.dispatch_events(li, mut out)
     // The light of this tick's block changes goes out in the same broadcast as the changes.
     w.run_light(li)
     let lights = w.light_updates(li)

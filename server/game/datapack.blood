@@ -13,6 +13,14 @@ pub struct PackSystem {
     pending: Vec<PendingPackWork> = []
     /// The tags of the registries of the selected packs (Update Tags after a reload).
     tags: Vec<datapack.RegistryTags> = []
+    /// A reload changed the tags; the server tells the reactor to rebuild the Configuration assets.
+    tags_dirty: bool = false
+    /// The recipe registry entries of the selected packs, for the blocks host at server start.
+    recipe_files: Vec<(str, nbt.Tag)> = []
+    /// The loot registries of the selected packs, for the blocks host at server start.
+    loot_data: loot.RegistryData = loot.RegistryData {}
+    /// The blocks host does not have the recipes of the selected packs yet (the first tick gives them).
+    recipes_dirty: bool = false
     /// The world's data configuration; `.None` until the packs loaded.
     config: Option<datapack.WorldDataConfiguration> = .None
     function_level: u8 = 2
@@ -42,7 +50,7 @@ pub fn PackSystem.saved_config(p: PackSystem) -> Option<datapack.WorldDataConfig
 
 priv fn is_warning(line: str) -> bool {
     line.starts_with("Missing data pack ") || line.starts_with("Pack ") || line.starts_with("Failed to") || line.starts_with("Error reading") || line.starts_with("Ignoring potential")
-        || line.starts_with("Unknown or broken")
+        || line.starts_with("Unknown or broken") || line.starts_with("Non ")
 }
 
 /// The packs of the server start, loaded before the server binds or writes anything.
@@ -51,6 +59,10 @@ pub struct PackLoad {
     system: PackSystem = PackSystem {}
     data: Option<datapack.ReloadableData> = .None
     tags: Vec<datapack.RegistryTags> = []
+    /// AdvancementTree.nodes.size of the loaded advancements, for the start log.
+    advancements: u64 = 0
+    /// The pack test_environment and test_instance definitions (start-time world registries).
+    test_registries: gametest.Registries = gametest.Registries.new()
 }
 
 /// The pack part of the server start (Main.loadOrCreateConfig, WorldLoader.load): discovery,
@@ -85,7 +97,9 @@ pub fn load_server_packs(world_dir: str, player_dir: str, start: PackStart) -> P
         if repo.index_of(id) is .Some(i) { packs.push(repo.available[i].open()) }
     }
     let resources = datapack.ResourceManager.new(packs)
-    for l in resources.log { load.result.errors.push(l.clone()) }
+    for l in resources.log {
+        if is_warning(l) { load.result.warnings.push(l.clone()) } else { load.result.errors.push(l.clone()) }
+    }
     let schemas = component.Schemas.vanilla()
     let _ = schemas.load_defaults()
     let data = datapack.load_reloadable_data(mut resources, schemas, commands.Tree.vanilla(), start.function_level)
@@ -96,10 +110,15 @@ pub fn load_server_packs(world_dir: str, player_dir: str, start: PackStart) -> P
         return load
     }
     for l in data.functions.errors { load.result.errors.push(l.clone()) }
-    let (tags, tag_log) = datapack.load_existing_registry_tags(mut resources)
-    for l in tag_log { load.result.errors.push(l.clone()) }
+    for l in data.tag_log { load.result.errors.push(l.clone()) }
+    load.test_registries = load_game_test_registries(mut resources, mut load.result)
+    if load.result.problem.is_some() { return load }
+    let tags = data.tags.clone()
+    let loot_data = data.loot.clone()
     load.tags = tags
-    load.system = PackSystem { repo, config: .Some(configured.config), function_level: start.function_level, pending_functions: .None, pending: [], tags: load.tags.clone() }
+    let recipe_files = data.recipe_files.clone()
+    load.advancements = gameplay.Advancements.node_count(data.advancements.clone())
+    load.system = PackSystem { repo, config: .Some(configured.config), function_level: start.function_level, pending_functions: .None, pending: [], tags: load.tags.clone(), recipe_files, loot_data, recipes_dirty: true }
     load.data = .Some(data)
     load
 }
@@ -107,11 +126,19 @@ pub fn load_server_packs(world_dir: str, player_dir: str, start: PackStart) -> P
 /// Puts the loaded packs into the world: the functions, recipes and advancements.
 pub fn World.apply_server_packs(mut w: World, move load: PackLoad) {
     w.packs = load.system
+    w.test_registries = load.test_registries
+    w.test_ticker = w.test_registries.ticker()
     let .Some(data) = load.data else { return }
     w.commands.state.functions = data.functions
-    // GAP: furnaces and campfires keep the vanilla recipes of the blocks host's BlockData until
-    // gameplay gives an op to replace them (#2454).
     w.gameplay.recipes = data.recipes
+    let displays = gameplay.build_recipe_displays(w.gameplay.recipes)
+    w.gameplay.displays = displays
+    w.gameplay.loot_registries = data.loot
+    for li in 0..w.levels.len() {
+        w.levels[li].blocks.set_loot_registries(w.gameplay.loot_registries.clone())
+        w.levels[li].entities.loot_registries = w.gameplay.loot_registries.clone()
+        w.levels[li].entities.tags.set_loot_data(w.gameplay.loot_registries.clone())
+    }
     w.gameplay.set_advancements(data.advancements)
 }
 
@@ -127,6 +154,7 @@ pub fn World.datapack_server_tick(mut w: World, runs_normally: bool) {
     w.commands.tree = tree
     w.restore_command_state(state)
     w.apply_pending_functions()
+    w.run_pending_reward_functions()
     w.flush_command_packets()
 }
 // ---- /datapack and /reload (DataPackCommand, ReloadCommand, MinecraftServer.reloadResources) ----
@@ -150,7 +178,7 @@ pub enum PendingPackWork {
 
 /// /datapack: enable and disable check their pack at once, as getPack does, and send their
 /// message; the reload, the lists and create follow in finish_pack_commands.
-pub fn World.datapack_command(mut w: World, src: commands.Source, args: commands.DatapackArgs) -> Result<i32, commands.Fail> {
+pub fn World.datapack_command(mut w: World, src: commands.Source, args: commands.DatapackArgs) -> Result<commands.DatapackRun, commands.Fail> {
     let features = w.pack_features()
     match args {
         .List => w.packs.pending.push(.List { src: src.clone(), kind: .All }),
@@ -166,19 +194,19 @@ pub fn World.datapack_command(mut w: World, src: commands.Source, args: commands
             }
             let made: Result<datapack.PackCommandOutcome, commands.Fail> = try { .Ok(datapack.datapack_enable(w.packs.repo, name, place, features)?) } catch { f => .Err(f) }
             let o = made?
-            return .Ok(w.queue_pack_outcome(src, o))
+            return .Ok(commands.DatapackRun { result: w.queue_pack_outcome(src, o), deferred: false })
         },
         .Disable { name } => {
             let made: Result<datapack.PackCommandOutcome, commands.Fail> = try { .Ok(datapack.datapack_disable(w.packs.repo, name, features)?) } catch { f => .Err(f) }
             let o = made?
-            return .Ok(w.queue_pack_outcome(src, o))
+            return .Ok(commands.DatapackRun { result: w.queue_pack_outcome(src, o), deferred: false })
         },
         .Create { id, description } => {
             w.packs.pending.push(.Create { src: src.clone(), id: id.clone(), description: description.clone() })
-            return .Ok(1)
+            return .Ok(commands.DatapackRun { result: 0, deferred: true })
         },
     }
-    .Ok(0)
+    .Ok(commands.DatapackRun { result: 0, deferred: true })
 }
 
 priv fn World.queue_pack_outcome(mut w: World, src: commands.Source, move o: datapack.PackCommandOutcome) -> i32 {
@@ -192,8 +220,17 @@ pub fn World.reload_command(mut w: World, src: commands.Source) {
     w.packs.pending.push(.ReloadCommand { src: src.clone() })
 }
 
+/// Fires the result callbacks of a command whose file work finished now (execute store ... run
+/// datapack list|create), as finish_save does for save-all.
+priv fn World.fire_pack_result(mut w: World, src: commands.Source, success: bool, result: i32) {
+    let state = w.take_command_state()
+    let e = commands.Engine.new(1, 1)
+    commands.fire(mut e, mut w, mut state, src.callback.clone(), success, result)
+    w.restore_command_state(state)
+}
+
 /// Runs the queued pack work in order (see PendingPackWork).
-pub fn World.finish_pack_commands(mut w: World) needs { std.sys.Fs } {
+pub fn World.finish_pack_commands(mut w: World) needs { std.sys.Fs, blocks.GameplayHost } {
     if w.packs.pending.is_empty() { return }
     let work = std.mem.replace(mut w.packs.pending, [])
     for job in move work {
@@ -203,12 +240,19 @@ pub fn World.finish_pack_commands(mut w: World) needs { std.sys.Fs } {
                 let o = datapack.datapack_list(mut w.packs.repo, kind, features)
                 for line in o.log { w.core.logs.push(line.clone()) }
                 for m in o.messages { src.success(mut w, m.text, m.broadcast) }
+                w.fire_pack_result(src, true, o.result)
             },
             .Create { src, id, description } => {
                 let made: Result<datapack.PackCommandOutcome, commands.Fail> = try { .Ok(datapack.datapack_create(std.path.join(w.core.settings.world_dir, "datapacks"), id, description)?) } catch { f => .Err(f) }
                 match made {
-                    .Ok(o) => { for m in o.messages { src.success(mut w, m.text, m.broadcast) } },
-                    .Err(f) => src.failure(mut w, f.message),
+                    .Ok(o) => {
+                        for m in o.messages { src.success(mut w, m.text, m.broadcast) }
+                        w.fire_pack_result(src, true, o.result)
+                    },
+                    .Err(f) => {
+                        src.failure(mut w, f.message)
+                        w.fire_pack_result(src, false, 0)
+                    },
                 }
             },
             .Reload { src, selection } => {
@@ -235,7 +279,7 @@ pub fn World.finish_pack_commands(mut w: World) needs { std.sys.Fs } {
 /// registry error nothing changes (vanilla logs "Failed to execute reload" and keeps the old
 /// data). Otherwise the selection, the world's configuration, the functions, recipes and
 /// advancements are replaced, and each player's advancements are reloaded from their saved form.
-pub fn World.reload_packs(mut w: World, selection: Vec<str>) -> bool needs { std.sys.Fs } {
+pub fn World.reload_packs(mut w: World, selection: Vec<str>) -> bool needs { std.sys.Fs, blocks.GameplayHost } {
     let packs: Vec<datapack.PackResources> = []
     for id in selection {
         if w.packs.repo.index_of(id) is .Some(i) { packs.push(w.packs.repo.available[i].open()) }
@@ -250,21 +294,39 @@ pub fn World.reload_packs(mut w: World, selection: Vec<str>) -> bool needs { std
         return false
     }
     for l in data.functions.errors { w.core.logs.push(l.clone()) }
-    let (tags, tag_log) = datapack.load_existing_registry_tags(mut resources)
-    for l in tag_log { w.core.logs.push(l.clone()) }
+    for l in data.tag_log { w.core.logs.push(l.clone()) }
+    let tags = data.tags.clone()
+    let loot_data = data.loot.clone()
     w.packs.tags = tags
+    w.packs.tags_dirty = true
     w.packs.repo.set_selected(selection)
     let packs_config = datapack.selected_config(w.packs.repo)
     let features = w.pack_features()
     w.packs.config = .Some(datapack.WorldDataConfiguration { data_packs: packs_config, features })
     w.packs.pending_functions = .Some(data.functions)
-    // GAP: furnaces and campfires keep the vanilla recipes (#2454).
+    blocks.GameplayHost.reload_data(data.recipe_files, loot_data)
+    w.packs.recipes_dirty = false
     w.gameplay.recipes = data.recipes
-    // PlayerList.saveAll, then the new tree, then PlayerAdvancements.reload from the saved form.
+    let displays = gameplay.build_recipe_displays(w.gameplay.recipes)
+    w.gameplay.displays = displays
+    w.gameplay.loot_registries = loot_data
+    for li in 0..w.levels.len() {
+        w.levels[li].blocks.set_loot_registries(w.gameplay.loot_registries.clone())
+        w.levels[li].entities.loot_registries = w.gameplay.loot_registries.clone()
+        w.levels[li].entities.tags.set_loot_data(w.gameplay.loot_registries.clone())
+    }
+    // PlayerList.saveAll before the new advancement tree: write the player files, snapshot the
+    // advancements saved under the old tree, then PlayerAdvancements.reload from that form.
     let saved: Vec<(u64, str)> = []
     for i in 0..w.players.len() {
         let id = w.players[i].entity_id
-        saved.push((id.to_u64(), w.gameplay_advancements(id)))
+        let adv = w.gameplay_advancements(id)
+        saved.push((id.to_u64(), adv.clone()))
+        let files = w.player_files(i)
+        match try write_files(files) {
+            .Ok(()) => {},
+            .Err(e) => w.core.logs.push("Failed to save player data for ${w.players[i].name}: ${e}"),
+        }
     }
     w.gameplay.set_advancements(data.advancements)
     for s in saved { w.gameplay.reload_player_advancements(s.0, s.1) }
@@ -277,12 +339,7 @@ pub fn World.reload_packs(mut w: World, selection: Vec<str>) -> bool needs { std
         w.players[i].outbox.push(recipes_payload.clone())
         w.gameplay.send_initial_recipe_book(w.players[i].entity_id.to_u64())
     }
-    for e in w.gameplay.take_events() {
-        let (target, payload) = event_payload(w.gameplay.items, e)
-        for i in 0..w.players.len() {
-            if target != 0 && w.players[i].entity_id.to_u64() == target { w.players[i].outbox.push(payload.clone()) }
-        }
-    }
+    w.gameplay_flush_to_outboxes()
     true
 }
 

@@ -63,12 +63,20 @@ pub fn Game.handle_use_item_on(mut g: Game, mut cx: blocks.Context, mut level: w
                 let slot = if u.main_hand { p.inventory.selected } else { SLOT_OFFHAND }
                 let anim = g.interact_animation(p.inventory.get(slot))
                 let used = p.inventory.get(slot)
+                if g.under_spawn_protection(level, p, u.x, u.z) {
+                    g.send_spawn_protection_message(p, u.x, u.y, u.z)
+                    let (dx, dy, dz) = face_step(u.face)
+                    g.emit(.BlockUpdate { player: p.id, x: u.x, y: u.y, z: u.z, state: level.block_at(u.x, u.y, u.z) })
+                    g.emit(.BlockUpdate { player: p.id, x: u.x + dx, y: u.y + dy, z: u.z + dz, state: level.block_at(u.x + dx, u.y + dy, u.z + dz) })
+                    g.put_player(p)
+                    return
+                }
                 let result = g.use_item_on(mut cx, mut level, mut p, u)
                 if result.consumes() {
                     // Vanilla passes the held stack object, which the use may have shrunk.
                     let after = p.inventory.get(slot)
                     let tool = if after.is_empty() { component.Stack.empty() } else if after.item == used.item { after } else { used }
-                    g.fire_block_use(mut level, mut p, "minecraft:any_block_use", u.x, u.y, u.z, tool)
+                    g.fire_block_use(cx, mut level, mut p, "minecraft:any_block_use", u.x, u.y, u.z, tool)
                 }
                 // Vanilla reads the held stack object after the use: an emptied stack is no attempt.
                 let attempt = was_block_placement_attempt(p.inventory.get(slot))
@@ -130,18 +138,18 @@ pub fn Game.use_item_on(mut g: Game, mut cx: blocks.Context, mut level: world.Le
     if !suppress {
         let item_use = g.block_use_item_on(mut cx, mut level, mut p, u, state, held)
         if item_use.consumes() {
-            g.fire_block_use(mut level, mut p, "minecraft:item_used_on_block", u.x, u.y, u.z, held)
+            g.fire_block_use(cx, mut level, mut p, "minecraft:item_used_on_block", u.x, u.y, u.z, held)
             return item_use
         }
         if item_use == .TryEmptyHand && u.main_hand {
             let use = g.block_use_without_item(mut cx, mut level, mut p, u, state)
             if use.consumes() {
-                g.fire_block_use(mut level, mut p, "minecraft:default_block_use", u.x, u.y, u.z, held)
+                g.fire_block_use(cx, mut level, mut p, "minecraft:default_block_use", u.x, u.y, u.z, held)
                 return use
             }
         }
     }
-    if held.is_empty() { return .Pass }
+    if held.is_empty() || p.on_cooldown(cooldown_group(g.items, held)) { return .Pass }
     let count = held.count
     let result = g.item_use_on(mut cx, mut level, mut p, u, slot)
     if p.has_infinite_materials() {
@@ -150,15 +158,17 @@ pub fn Game.use_item_on(mut g: Game, mut cx: blocks.Context, mut level: world.Le
             p.inventory.set(slot, if after.item == held.item { after.with_count(count) } else { after })
         }
     }
-    if result.consumes() { g.fire_block_use(mut level, mut p, "minecraft:item_used_on_block", u.x, u.y, u.z, held) }
+    if result.consumes() { g.fire_block_use(cx, mut level, mut p, "minecraft:item_used_on_block", u.x, u.y, u.z, held) }
     result
 }
 
 /// BlockBehaviour.useItemOn: most blocks give TryEmptyHand. Coagulate gap: blocks that react to
-/// held items (cauldrons, candles and others) are not here yet.
+/// held items (candles and others) are not here yet.
 pub fn Game.block_use_item_on(mut g: Game, mut cx: blocks.Context, mut level: world.Level, mut p: PlayerState, u: UseOn, state: u32, held: component.Stack) -> Interaction needs { blocks.Host } {
     if cx.is_sign(state) { return g.sign_use_item_on(mut cx, mut level, mut p, u, state, held) }
     if g.block_entity_use_item_on(mut cx, mut level, mut p, u, state, held) is .Some(r) { return r }
+    if g.food_block_use_item_on(mut cx, mut level, mut p, u, state, held) is .Some(r) { return r }
+    if g.cauldron_use_item_on(mut cx, mut level, mut p, u, state, held) is .Some(r) { return r }
     g.menu_block_use_item_on(mut cx, mut level, mut p, u, state, held)
 }
 
@@ -175,6 +185,7 @@ pub fn Game.block_use_without_item(mut g: Game, mut cx: blocks.Context, mut leve
     }
     if has_block_class(state, "LightBlock") { return g.light_block_use(mut cx, mut level, p, u, state) }
     if g.block_entity_use_without_item(mut cx, mut level, mut p, u, state) is .Some(r) { return r }
+    if g.food_block_use_without_item(mut cx, mut level, mut p, u, state) is .Some(r) { return r }
     if has_block_class(state, "ComposterBlock") {
         return if cx.composter_use_without_item(mut level, state, u.x, u.y, u.z, p.id.to_i32()) { .Success } else { .Pass }
     }
@@ -263,14 +274,49 @@ pub fn crafting_menu() -> Menu {
 /// The block context of the location triggers at (x, y, z) as it is now: the state, the block
 /// entity and the tool (ItemUsedOnLocationTrigger, AnyBlockInteractionTrigger).
 pub fn block_use_facts(mut level: world.Level, x: i32, y: i32, z: i32, tool: component.Stack) -> progress.BlockUse {
-    let be: Option<loot.BlockEntityInfo> = if level.block_entity(x, y, z) is .Some(b) { .Some(block_entity_info(b)) } else { .None }
-    progress.BlockUse { x, y, z, state: level.block_at(x, y, z), block_entity: be, tool: .Some(tool.clone()) }
+    let be: Option<loot.BlockEntityInfo> = .None
+    let components = nbt.Compound.new()
+    if level.block_entity(x, y, z) is .Some(b) {
+        be = .Some(block_entity_info(b))
+        components = block_entity_components(b)
+    }
+    progress.BlockUse { x, y, z, state: level.block_at(x, y, z), block_entity: be, block_entity_components: components, tool: .Some(tool.clone()) }
+}
+
+/// The offsets around a used block that location_check predicates read (vanilla advancements use
+/// offsets up to 2 on each axis).
+priv const BLOCK_USE_OFFSETS: [(i32, i32, i32); 13] = [
+    (0, 0, 0), (1, 0, 0), (-1, 0, 0), (2, 0, 0), (-2, 0, 0),
+    (0, 1, 0), (0, -1, 0), (0, 2, 0), (0, -2, 0), (0, 0, 1), (0, 0, -1), (0, 0, 2), (0, 0, -2),
+]
+
+priv fn block_use_location(cx: blocks.Context, mut level: world.Level, x: i32, y: i32, z: i32) -> loot.LocationInfo {
+    let biome: str = if level.has_chunk(world.chunk_coord(x), world.chunk_coord(z)) {
+        vanilla.Registry.WORLDGEN_BIOME.entry_name(level.biome_at(x, y, z)) ?? ""
+    } else {
+        ""
+    }
+    let info = loot.LocationInfo { x, y, z, biome, block_state: level.block_at(x, y, z), smokey: cx.is_smokey_pos(level, x, y, z) }
+    if level.block_entity(x, y, z) is .Some(b) {
+        info.block_entity = .Some(block_entity_info(b))
+        info.block_entity_components = block_entity_components(b)
+    }
+    info
+}
+
+/// block_use_facts with the neighboring blocks and world facts that location_check reads.
+pub fn block_use_facts_at(cx: blocks.Context, mut level: world.Level, x: i32, y: i32, z: i32, tool: component.Stack) -> progress.BlockUse {
+    let at = block_use_facts(mut level, x, y, z, tool)
+    let locations: Vec<loot.LocationInfo> = []
+    for (dx, dy, dz) in BLOCK_USE_OFFSETS { locations.push(block_use_location(cx, mut level, x + dx, y + dy, z + dz)) }
+    at.locations = locations
+    at
 }
 
 /// A location trigger on the block at (x, y, z).
-pub fn Game.fire_block_use(mut g: Game, mut level: world.Level, mut p: PlayerState, trigger: str, x: i32, y: i32, z: i32, tool: component.Stack) {
+pub fn Game.fire_block_use(mut g: Game, cx: blocks.Context, mut level: world.Level, mut p: PlayerState, trigger: str, x: i32, y: i32, z: i32, tool: component.Stack) {
     if !p.adv.listeners.contains(trigger) { return }
-    let at = block_use_facts(mut level, x, y, z, tool)
+    let at = block_use_facts_at(cx, mut level, x, y, z, tool)
     if trigger == "minecraft:default_block_use" {
         g.fire(mut p, trigger, .DefaultBlockUse { at })
     } else {

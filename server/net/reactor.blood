@@ -6,12 +6,15 @@ pub const GAME_LISTENER: u64 = 9223372036854775808
 pub const RCON_LISTENER: u64 = 9223372036854775809
 pub const WAKE: u64 = 9223372036854775810
 pub const SIGNALS: u64 = 9223372036854775811
+/// The console's stdin descriptor and the request-backlog key of its lines.
+pub const STDIN: u64 = 9223372036854775812
 pub const READ_CHUNK: u64 = 16384
 pub const MAX_GAME_INBOX: u64 = 65536
 /// After login a client may send frames up to the protocol maximum.
 pub const MAX_PLAY_INBOX: u64 = 2200000
 pub const MAX_RCON_INBOX: u64 = 8192
 pub const SWEEP_NS: u64 = 250000000
+pub const RATE_TICK_NS: u64 = 50000000
 
 @derive(Copy, Eq, Show)
 pub enum Kind {
@@ -44,6 +47,9 @@ pub struct Conn {
     peer_port: u16 = 0
     /// Vanilla's thread number of an RCON client ("RCON Client /ip #n").
     thread_no: u64 = 0
+    /// RateKickingConnection counters and the next server tick deadline.
+    rate: protocol.RateKick = protocol.RateKick.new(0)
+    rate_next: u64 = 0
 }
 
 pub struct Settings {
@@ -51,6 +57,7 @@ pub struct Settings {
     max_connections: u64
     idle_timeout_ns: u64
     rcon_idle_timeout_ns: u64
+    rate_limit: i32 = 0
 }
 
 @derive(Copy)
@@ -86,6 +93,11 @@ pub struct Reactor {
     handler_errors: Vec<str> = []
     /// Vanilla numbers its threads; the RCON listener is #1.
     next_thread: u64 = 2
+    /// DedicatedServer's console handler: stdin lines waiting for the game thread.
+    console: ConsoleInput = ConsoleInput {}
+    console_lines: std.VecDeque<str> = std.VecDeque.new()
+    stdin_watching: bool = false
+    stdin_eof: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -166,6 +178,50 @@ fn login_timeout(mut r: Reactor, token: u64, mut c: Conn) {
         c.inbox.clear()
     } else {
         c.closed = true
+    }
+}
+
+priv fn read_console(mut r: Reactor) needs { std.sys.Stdio } {
+    if r.stdin_eof || r.shutting_down { return }
+    let chunk = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in(mut chunk) catch {
+        std.sys.IoError { .. } => {
+            r.stdin_eof = true
+            return
+        },
+    }
+    let lines = r.console.feed(chunk.view_of(), n == 0)
+    for line in lines { r.console_lines.push_back(line.clone()) }
+    if n == 0 { r.stdin_eof = true }
+}
+
+priv fn drain_console(mut r: Reactor, requests: std.sync.Channel<coagulate.tick.Request>) {
+    if r.shutting_down { return }
+    while !r.backlog.holds(STDIN) && !r.console_lines.is_empty() {
+        if r.backlog.waiting() >= MAX_BACKLOG { break }
+        let .Some(line) = r.console_lines.pop_front() else { break }
+        if !r.backlog.send(requests, STDIN, .Console { line }) { break }
+    }
+}
+
+/// Keeps stdin in the poll set only while no console line waits for the game thread.
+priv fn sync_stdin(mut r: Reactor, mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    let want = !r.stdin_eof && !r.shutting_down && r.console_lines.is_empty() && !r.backlog.holds(STDIN)
+    if want == r.stdin_watching { return }
+    let ok = try {
+        if want {
+            std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: STDIN }, std.sys.Interest.of(.Readable))?
+        } else {
+            std.sys.Poll.deregister(mut poll, 0)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if ok {
+        r.stdin_watching = want
+    } else if want {
+        r.stdin_eof = true
+    } else {
+        r.stdin_watching = false
     }
 }
 
@@ -309,9 +365,12 @@ fn process(mut r: Reactor, token: u64, mut c: Conn, requests: std.sync.Channel<c
     match c.kind {
         .Game => {
             let events: Vec<coagulate.session.Event> = []
+            let before_received = c.game.received_packets
             let auth = std.mem.replace(mut r.auth, coagulate.online.Auth {})
             let outcome = feed_game(r, mut auth, token, mut c, mut events)
             r.auth = auth
+            let arrived = c.game.received_packets - before_received
+            for _ in 0..arrived { c.rate.on_received() }
             if c.game.login_listener && c.game.login_started_ns == 0 {
                 c.game.login_started_ns = r.policy.now_ms * 1000000
             }
@@ -499,7 +558,11 @@ fn register_client(mut r: Reactor, mut poll: std.sys.Poller, fd: i32, kind: Kind
     } else {
         0
     }
-    r.conns.insert(token, Conn { fd, kind, inbox: std.bytes.Bytes.with_capacity(512), outbox: std.bytes.Bytes.new(), last_active: now, peer_ip, peer_port, thread_no })
+    r.conns.insert(token, Conn {
+        fd, kind, inbox: std.bytes.Bytes.with_capacity(512), outbox: std.bytes.Bytes.new(), last_active: now,
+        peer_ip, peer_port, thread_no, rate: protocol.RateKick.new(if kind == .Game { r.settings.rate_limit } else { 0 }),
+        rate_next: if kind == .Game && r.settings.rate_limit > 0 { now + RATE_TICK_NS } else { 0 },
+    })
 }
 
 priv fn accept_all(mut r: Reactor, mut poll: std.sys.Poller, listener: i32, kind: Kind, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Random, coagulate.peer.PeerSys } {
@@ -557,6 +620,10 @@ priv fn on_reply(mut r: Reactor, mut poll: std.sys.Poller, move reply: coagulate
         .BanChange(change) => r.policy.bans.apply(change),
         .LoginAccess(access) => r.policy.access = access,
         .Packs(packs) => r.policy.packs = packs,
+        .Tags(body) => {
+            let compression = if r.policy.compression_threshold >= 0 { protocol.Compression.with_threshold(r.policy.compression_threshold) } else { protocol.Compression.disabled() }
+            let _ = coagulate.session.build_assets(compression, body, mut r.assets)
+        },
         .Status { secure, sample } => {
             r.status.secure = secure
             r.status.sample = sample.clone()
@@ -770,6 +837,73 @@ fn finish_tick(mut r: Reactor, mut poll: std.sys.Poller, replies: std.sync.Chann
     }
 }
 
+/// Advances a connection's rate counters to now and answers true on a tick that exceeds the
+/// limit. Called from the reactor loop at 50 ms ticks, as Connection.tick does at 20 TPS.
+fn tick_rate_conn(mut c: Conn, now: u64) -> bool {
+    if c.kind != .Game || c.finishing || c.closed || c.rate_next == 0 { return false }
+    let exceeded = false
+    let ticks: u64 = 0
+    while now >= c.rate_next && ticks < 1000 {
+        if c.rate.tick() { exceeded = true }
+        c.rate_next += RATE_TICK_NS
+        ticks += 1
+    }
+    if now >= c.rate_next { c.rate_next = now + RATE_TICK_NS }
+    exceeded
+}
+
+priv fn rate_disconnect_bytes(c: Conn) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let text = coagulate.game.translated("disconnect.exceeded_packet_rate")
+    if c.game.state == .Play || configuration_phase(c.game) {
+        let state = if c.game.state == .Play { vanilla.packet.State.Play } else { vanilla.packet.State.Configuration }
+        let _ = coagulate.session.push_disconnect(mut out, state, text, c.game.compression)
+    } else if c.game.state == .Login || c.game.state == .LoginAck {
+        let json = coagulate.session.json_translate("disconnect.exceeded_packet_rate", [])
+        let _ = coagulate.session.push_payload(mut out, coagulate.packets.login_disconnect(json), c.game.compression)
+    }
+    out
+}
+
+priv fn rate_kick(mut r: Reactor, token: u64, mut c: Conn) {
+    let bytes = rate_disconnect_bytes(c)
+    if !bytes.is_empty() { r.auth.push_game(token, mut c.outbox, bytes.view_of()) }
+    c.game.disconnect_reason = .Some(vanilla.lang.format("disconnect.exceeded_packet_rate", []))
+    c.finishing = true
+    c.inbox.clear()
+}
+
+priv fn rate_wait(r: Reactor, now: u64) -> u64 {
+    let best: u64 = SWEEP_NS
+    let seen: Vec<u64> = []
+    if r.settings.rate_limit <= 0 { return SWEEP_NS }
+    r.conns.for_each { _token, c =>
+        if c.kind == .Game && !c.finishing && !c.closed && c.rate_next > 0 { seen.push(c.rate_next) }
+    }
+    for due in seen {
+        let left = if due > now { due - now } else { 0 }
+        if left < best { best = left }
+    }
+    if best < 1000000 { 1000000 } else { best }
+}
+
+priv fn tick_rate_limits(mut r: Reactor, mut poll: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net } {
+    if r.settings.rate_limit <= 0 { return }
+    let tokens = r.conns.keys()
+    for token in tokens {
+        let .Some(c) = r.conns.remove(token) else { continue }
+        let conn = c
+        if tick_rate_conn(mut conn, now) {
+            rate_kick(mut r, token, mut conn)
+            settle(mut r, mut poll, token, move conn)
+        } else if conn.kind != .Game {
+            r.conns.insert(token, move conn)
+        } else {
+            settle(mut r, mut poll, token, move conn)
+        }
+    }
+}
+
 /// Serves until the game thread has stopped.
 pub fn run(
     mut r: Reactor,
@@ -788,13 +922,17 @@ pub fn run(
     let events = Vec.with_capacity(std.sys.POLL_BATCH)
     let last_sweep = std.sys.Clock.now()
     while !r.stopped && !replies.is_closed() {
+        drain_console(mut r, requests)
+        sync_stdin(mut r, mut poll)
         if backpressured(r) {
             relieve_pressure(mut r, mut poll, replies, requests)
             resume_reads(mut r, mut poll)
             continue
         }
+        let wait_now = std.sys.Clock.now()
+        let rate_wait_ns = rate_wait(r, wait_now)
         let waited = try {
-            let wait = if r.backlog.waiting() > 0 { 1000000u64 } else { SWEEP_NS }
+            let wait = if r.backlog.waiting() > 0 { 1000000u64 } else { rate_wait_ns }
             let _ = std.sys.Poll.wait(mut poll, mut events, .Some(wait))?
             true
         } catch {
@@ -820,11 +958,17 @@ pub fn run(
                 if got is .Some(_) {
                     begin_shutdown(mut r, requests)
                 }
+            } else if raw == STDIN {
+                if r.stdin_watching {
+                    read_console(mut r)
+                    drain_console(mut r, requests)
+                }
             } else {
                 on_conn(mut r, mut poll, ev, now, requests)
             }
         }
         drain_replies(mut r, mut poll, replies, requests)
+        tick_rate_limits(mut r, mut poll, now)
         let auth = std.mem.replace(mut r.auth, coagulate.online.Auth {})
         pump_auth(mut auth, mut r, mut poll, pool, now, requests)
         r.auth = auth
@@ -843,6 +987,10 @@ pub fn run(
         for (thread, message) in move std.mem.take(mut r.logs) {
             coagulate.log.info(thread, message)
         }
+    }
+    if r.stdin_watching {
+        std.sys.Poll.deregister(mut poll, 0) ?? ()
+        r.stdin_watching = false
     }
     let completion = std.sys.Thread.join(move tick_thread)
     finish_tick(mut r, mut poll, replies, requests, move completion)

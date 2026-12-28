@@ -33,7 +33,8 @@ class PublishTest(unittest.TestCase):
         self.binary.write_bytes(b"pinned build")
         self.latest.update(candidate_sha256=hashlib.sha256(self.binary.read_bytes()).hexdigest(),
                            started_at="1999-01-01T00:00:00+00:00", stop_reason="queues_exhausted",
-                           unsupported=1, verified_rows=2)
+                           unsupported=1, verified_rows=2,
+                           missing_by_reason=dict(unsupported=1, batch_error=0, unstarted=0, incomplete_evidence=0))
 
     def publish(self):
         (self.run / "latest.json").write_text(json.dumps(self.latest))
@@ -101,6 +102,14 @@ class PublishTest(unittest.TestCase):
         self.binary.write_bytes(b"different build")
         with self.assertRaisesRegex(ValueError, "pinned local build"):
             self.publish()
+        self.assertFalse(self.output.exists())
+
+    def test_inconsistent_missing_reasons_do_not_publish(self):
+        for change in ({"batch_error": False}, {"unsupported": 0}, {"extra": 0},
+                       {"unstarted": 1, "batch_error": -1}, {"incomplete_evidence": 1}):
+            with self.subTest(change=change), patch.dict(self.latest["missing_by_reason"], change):
+                with self.assertRaisesRegex(ValueError, "missing probe counts"):
+                    self.publish()
         self.assertFalse(self.output.exists())
 
     def test_interrupted_switch_keeps_complete_previous_generation(self):

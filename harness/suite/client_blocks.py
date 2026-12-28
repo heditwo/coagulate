@@ -13,6 +13,30 @@ WORLD_PACKETS = {
 }
 
 
+def replay_chunk(reader, world, cache):
+    # Flat worlds repeat the same section, heightmap, block entity and light bytes at many coordinates.
+    body = reader.data[reader.pos + 8:]
+    if body in cache:
+        x, z = reader.int(), reader.int()
+        reader.take(len(body))
+        sections, blocks, masks = cache[body]
+        for index, states in enumerate(sections):
+            world.sections[x, index, z] = states[:]
+        world.chunks.add((x, z))
+        world.chunks_received += 1
+        world.chunk_blocks += blocks
+        world.light_masks = masks
+        return
+    previous = world.chunk_blocks
+    x, z = decoders.level_chunk_with_light(reader, world)
+    reader.end("level_chunk_with_light")
+    if len(body) <= 65536 and world.section_count() <= 64:
+        if len(cache) == 8:
+            del cache[next(iter(cache))]
+        sections = tuple(world.sections[x, i, z][:] for i in range(world.section_count()))
+        cache[body] = sections, world.chunk_blocks - previous, world.light_masks
+
+
 def verify_client_blocks(path, lane, records, player, joined):
     if not complete_trace(path, authenticated=True):
         raise ValueError(f"{lane}: incomplete authenticated trace")
@@ -22,6 +46,7 @@ def verify_client_blocks(path, lane, records, player, joined):
         raise ValueError(f"{lane}: invalid barrier at step {failed}")
     world = decoders.World()
     world.keep_blocks = True
+    chunks = {}
     names = decoders.clientbound_names()
     reads = {i: row for i, row in enumerate(records) if row["kind"] == "client_block"}
     if not reads:
@@ -40,7 +65,11 @@ def verify_client_blocks(path, lane, records, player, joined):
                 name = names.get((state, packet))
                 if name is None or name != frame["name"] or not same_input(frame.get("id"), packet):
                     raise ValueError(f"{lane}: wrong packet identity at frame {frame['seq']}")
-                if (state, name) in WORLD_PACKETS:
+                if (state, name) == ("play", "level_chunk_with_light"):
+                    replay_chunk(reader, world, chunks)
+                elif (state, name) in WORLD_PACKETS:
+                    if name in ("login", "respawn", "registry_data"):
+                        chunks.clear()
                     decoders.DECODERS[state, name](reader, world)
                     reader.end(name)
                 elif name == "system_chat" and (marker := wire.barrier_marker(raw)):

@@ -1,15 +1,18 @@
 """Verify timed block probes with frozen client reads."""
 
 from harness.diff import plan
+from .block_pads import compact_batch
 from .client_blocks import verify_client_blocks
 from .parity_map import TIMED_BLOCK_VARIANTS
 from .records import same_input
 from .results import block_states
 
 
-def check_update_lane(rows, lane, result, trace):
+def check_update_lane(rows, lane, result, trace, *, compact=False):
     variant = rows[0]["variant"]
-    if variant == "random_tick" and len(rows) != 1:
+    if compact and not same_input(rows, compact_batch(rows)):
+        raise ValueError("Wrong compact block positions")
+    if not compact and variant == "random_tick" and len(rows) != 1:
         raise ValueError("A random_tick batch requires one target")
     if (variant not in TIMED_BLOCK_VARIANTS or result.get("scenario") != variant
             or result.get("server") != lane or result.get("error") or result.get("errors")
@@ -89,6 +92,7 @@ def check_update_lane(rows, lane, result, trace):
                     take(f"execute if block {x + 1} {y} {z} minecraft:water[level=0]", "Test passed")
                 elif variant == "random_tick":
                     take("gamerule random_tick_speed 3", "Game rule random_tick_speed is now set to 3")
+                    break
                 else:
                     place(x + 1, y, z, "minecraft:redstone_block")
             advance(1)
@@ -106,7 +110,7 @@ def check_update_lane(rows, lane, result, trace):
         take(clock, expected)
         for row in rows:
             x, y, z = row["pos"]
-            if position is None or max(abs(x - position[0]), abs(z - position[1])) > 32:
+            if position is None or (not compact and max(abs(x - position[0]), abs(z - position[1])) > 32):
                 take(f"tp Probe {x + 0.5} {y + 3} {z + 0.5}",
                      f"Teleported Probe to {x + 0.5:.6f}, {y + 3:.6f}, {z + 0.5:.6f}")
                 position = x, z

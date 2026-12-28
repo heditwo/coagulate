@@ -1,0 +1,372 @@
+namespace coagulate.tick
+
+test "access files tell missing, empty and failed reads apart" {
+    provide { std.sys.MemFs } {
+        let .Ok(.None) = coagulate.game.load_ops_file("ops.json") else { assert false; return }
+        std.sys.Fs.write("ops.json", std.bytes.of_str("[]"))?
+        let .Ok(.Some(ops)) = coagulate.game.load_ops_file("ops.json") else { assert false; return }
+        assert ops.is_empty()
+        std.sys.Fs.write("ops.json", std.bytes.of_str("{not json"))?
+        assert coagulate.game.load_ops_file("ops.json").is_err()
+        std.sys.Fs.remove("ops.json")?
+        std.sys.Fs.make_dir_all("ops.json")?
+        assert coagulate.game.load_ops_file("ops.json").is_err()
+        std.sys.Fs.remove_tree("ops.json")?
+
+        let .Ok(.None) = coagulate.game.load_whitelist_file("whitelist.json") else { assert false; return }
+        std.sys.Fs.write("whitelist.json", std.bytes.of_str("[]"))?
+        let .Ok(.Some(list)) = coagulate.game.load_whitelist_file("whitelist.json") else { assert false; return }
+        assert list.is_empty()
+        let alice = core.offline_uuid("alice")
+        let json = coagulate.game.whitelist_json([coagulate.game.WhitelistEntry { uuid: alice, name: "alice" }])
+        std.sys.Fs.write("whitelist.json", std.bytes.of_str(json))?
+        let .Ok(.Some(list)) = coagulate.game.load_whitelist_file("whitelist.json") else { assert false; return }
+        assert list.len() == 1 && list[0].uuid == alice
+        std.sys.Fs.write("whitelist.json", std.bytes.of_str("{\"not\":\"array\"}"))?
+        assert coagulate.game.load_whitelist_file("whitelist.json").is_err()
+    }
+}
+
+test "a failed whitelist reload keeps the valid list and an explicit empty list clears it" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.Stdio.Null, coagulate.game.EntityHost } {
+        let w = coagulate.game.World.new(coagulate.game.Settings { seed: 1, max_players: 20, player_dir: "p" }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        let alice = core.offline_uuid("alice")
+        let bob = core.offline_uuid("bob")
+        w.core.whitelist = [
+            coagulate.game.WhitelistEntry { uuid: alice, name: "alice" },
+            coagulate.game.WhitelistEntry { uuid: bob, name: "bob" },
+        ]
+        let original = std.bytes.of_str(coagulate.game.whitelist_json(w.core.whitelist))
+        std.sys.Fs.make_dir_all("p")?
+        std.sys.Fs.write("p/whitelist.json", original)?
+        // A directory where the file was makes the read fail.
+        std.sys.Fs.remove("p/whitelist.json")?
+        std.sys.Fs.make_dir_all("p/whitelist.json")?
+        w.reload_whitelist()
+        assert w.core.whitelist.len() == 2
+        // Restore the file and add a third user from the console.
+        std.sys.Fs.remove_tree("p/whitelist.json")?
+        std.sys.Fs.write("p/whitelist.json", original)?
+        assert w.perform_command("whitelist add Carol") == "Added carol to the whitelist"
+        let file = w.core.files[w.core.files.len() - 1]
+        assert coagulate.game.parse_whitelist(std.bytes.to_str(file.1) ?? "").len() == 3
+        // An explicit empty JSON list clears the list; a missing file keeps it.
+        std.sys.Fs.write("p/whitelist.json", std.bytes.of_str("[]"))?
+        w.reload_whitelist()
+        assert w.core.whitelist.is_empty()
+        w.whitelist_add("dave", core.offline_uuid("dave"))
+        std.sys.Fs.remove("p/whitelist.json")?
+        w.reload_whitelist()
+        assert w.core.whitelist.len() == 1
+    }
+}
+
+test "a whitelist change after a failed startup read stays pending across a tick and merges on recovery" {
+    provide { blocks.Host.Quiet, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        provide { coagulate.game.EntityHost } {
+        let alice = core.offline_uuid("alice")
+        let bob = core.offline_uuid("bob")
+        let carol = core.offline_uuid("carol")
+        let original = std.bytes.of_str(coagulate.game.whitelist_json([
+            coagulate.game.WhitelistEntry { uuid: alice, name: "alice" },
+            coagulate.game.WhitelistEntry { uuid: bob, name: "bob" },
+        ]))
+        std.sys.Fs.make_dir_all("p")?
+        std.sys.Fs.write("p/whitelist.json", original)?
+        std.sys.Fs.remove("p/whitelist.json")?
+        std.sys.Fs.make_dir_all("p/whitelist.json")?
+        let world = coagulate.game.World.new(coagulate.game.Settings { seed: 1, max_players: 20, player_dir: "p" }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        world.core.white_list = true
+        world.core.whitelist_load_failed = true
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(std.sys.Token { raw: 1 })?
+        let requests: std.sync.Channel<Request> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        let replies: std.sync.Channel<Reply> = std.sync.Channel.new(16)
+        defer std.sync.Channel.release(move replies)
+        let link = Link { requests: requests.with_receiver { rx => rx.share() }, replies: replies.sink(), waker, world }
+        defer Link.release(move link)
+        // The console command runs through the production command completion path while the file is unreadable.
+        let _ = handle(mut link, .Command { conn: 4, request_id: 1, line: "whitelist add Carol" })
+        assert link.world.core.whitelist_write_pending && link.world.core.whitelist_load_failed
+        assert link.world.core.whitelist.len() == 1
+        assert link.world.core.whitelist[0].uuid == carol
+        let saw_carol = false
+        loop {
+            match replies.try_recv() {
+                .Ok(reply) => {
+                    if reply is .LoginAccess(access) {
+                        assert !access.allowed.contains(alice) && !access.allowed.contains(bob)
+                        if access.allowed.contains(carol) { saw_carol = true }
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+        assert saw_carol
+        // The file becomes readable again; the next tick merges, writes and publishes the merged list.
+        std.sys.Fs.remove_tree("p/whitelist.json")?
+        std.sys.Fs.write("p/whitelist.json", original)?
+        white_list_files(mut link)
+        publish_login_access(mut link)
+        assert !link.world.core.whitelist_write_pending && !link.world.core.whitelist_load_failed
+        assert link.world.core.whitelist.len() == 3
+        let saw_all = false
+        loop {
+            match replies.try_recv() {
+                .Ok(reply) => {
+                    if reply is .LoginAccess(access) {
+                        if access.allowed.contains(alice) && access.allowed.contains(bob) && access.allowed.contains(carol) { saw_all = true }
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+        assert saw_all
+        let .Ok(.Some(list)) = coagulate.game.load_whitelist_file("p/whitelist.json") else { assert false; return }
+        assert list.len() == 3
+        std.sys.Poll.close(mut poll)?
+    }
+    }
+}
+
+test "a pending whitelist removal survives a reload and a failed write, then reaches disk and policy" {
+    provide { blocks.Host.Quiet, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        provide { coagulate.game.EntityHost } {
+        let alice = core.offline_uuid("alice")
+        let bob = core.offline_uuid("bob")
+        let original = std.bytes.of_str(coagulate.game.whitelist_json([
+            coagulate.game.WhitelistEntry { uuid: alice, name: "alice" },
+            coagulate.game.WhitelistEntry { uuid: bob, name: "bob" },
+        ]))
+        std.sys.Fs.make_dir_all("p")?
+        std.sys.Fs.write("p/whitelist.json", original)?
+        let world = coagulate.game.World.new(coagulate.game.Settings { seed: 1, max_players: 20, player_dir: "p" }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        world.core.white_list = true
+        world.core.whitelist = [
+            coagulate.game.WhitelistEntry { uuid: alice, name: "alice" },
+            coagulate.game.WhitelistEntry { uuid: bob, name: "bob" },
+        ]
+        // Block writes for the removal while keeping the old file bytes for the later reload.
+        std.sys.Fs.remove("p/whitelist.json")?
+        std.sys.Fs.make_dir_all("p/whitelist.json")?
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(std.sys.Token { raw: 1 })?
+        let requests: std.sync.Channel<Request> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        let replies: std.sync.Channel<Reply> = std.sync.Channel.new(16)
+        defer std.sync.Channel.release(move replies)
+        let link = Link { requests: requests.with_receiver { rx => rx.share() }, replies: replies.sink(), waker, world }
+        defer Link.release(move link)
+        let _ = handle(mut link, .Command { conn: 4, request_id: 1, line: "whitelist remove Bob" })
+        assert link.world.core.whitelist_write_pending
+        assert link.world.core.whitelist.len() == 1 && link.world.core.whitelist[0].uuid == alice
+        let _ = handle(mut link, .Command { conn: 4, request_id: 2, line: "whitelist reload" })
+        // The reload does not install the older disk list while the removal cannot be saved.
+        assert link.world.core.whitelist.len() == 1 && link.world.core.whitelist[0].uuid == alice
+        assert link.world.core.whitelist_write_pending
+        let saw_bob = false
+        loop {
+            match replies.try_recv() {
+                .Ok(reply) => {
+                    if reply is .LoginAccess(access) {
+                        if access.allowed.contains(bob) { saw_bob = true }
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+        assert !saw_bob
+        // Restore the old disk file, then let the tick retry write the removal.
+        std.sys.Fs.remove_tree("p/whitelist.json")?
+        std.sys.Fs.write("p/whitelist.json", original)?
+        white_list_files(mut link)
+        publish_login_access(mut link)
+        assert !link.world.core.whitelist_write_pending
+        let .Ok(.Some(list)) = coagulate.game.load_whitelist_file("p/whitelist.json") else { assert false; return }
+        assert list.len() == 1 && list[0].uuid == alice && !list.any { e => e.uuid == bob }
+        assert link.world.core.whitelist.len() == 1 && !link.world.core.whitelist.any { e => e.uuid == bob }
+        std.sys.Poll.close(mut poll)?
+    }
+    }
+}
+
+test "a whitelist change and save request in the same completion keep disk entries after a failed startup read" {
+    provide { blocks.Host.Quiet, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        provide { coagulate.game.EntityHost } {
+            let alice = core.offline_uuid("alice")
+            let bob = core.offline_uuid("bob")
+            let original = std.bytes.of_str(coagulate.game.whitelist_json([
+                coagulate.game.WhitelistEntry { uuid: alice, name: "alice" },
+                coagulate.game.WhitelistEntry { uuid: bob, name: "bob" },
+            ]))
+            std.sys.Fs.make_dir_all("p")?
+            std.sys.Fs.write("p/whitelist.json", original)?
+            let world = coagulate.game.World.new(coagulate.game.Settings { seed: 1, max_players: 20, player_dir: "p" }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+            world.core.white_list = true
+            world.core.whitelist_load_failed = true
+            let poll = std.sys.Poll.open()?
+            let waker = poll.waker(std.sys.Token { raw: 1 })?
+            let requests: std.sync.Channel<Request> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move requests)
+            let replies: std.sync.Channel<Reply> = std.sync.Channel.new(16)
+            defer std.sync.Channel.release(move replies)
+            let link = Link { requests: requests.with_receiver { rx => rx.share() }, replies: replies.sink(), waker, world }
+            defer Link.release(move link)
+            // Both a pending whitelist change and save_request reach finish_command together.
+            link.world.core.save_request = 1
+            let _ = handle(mut link, .Command { conn: 4, request_id: 1, line: "whitelist add Carol" })
+            assert !link.world.core.whitelist_write_pending && !link.world.core.whitelist_load_failed
+            let .Ok(.Some(list)) = coagulate.game.load_whitelist_file("p/whitelist.json") else { assert false; return }
+            assert list.len() == 3
+            assert !link.world.core.files.any { file => file.0 == "p/whitelist.json" }
+            std.sys.Poll.close(mut poll)?
+        }
+    }
+}
+
+test "a tick retry of a failed ops read merge publishes allowed and bypass lists" {
+    provide { blocks.Host.Quiet, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        provide { coagulate.game.EntityHost } {
+            let alice = core.offline_uuid("alice")
+            let bob = core.offline_uuid("bob")
+            let original = std.bytes.of_str(coagulate.game.ops_json(coagulate.game.parse_ops("[{\"uuid\":\"${alice.text()}\",\"name\":\"alice\",\"level\":4,\"bypassesPlayerLimit\":true}]")))
+            std.sys.Fs.write("/ops.json", original)?
+            std.sys.Fs.remove("/ops.json")?
+            std.sys.Fs.make_dir_all("/ops.json")?
+            let world = coagulate.game.World.new(coagulate.game.Settings { seed: 1, max_players: 20, ops_path: "/ops.json" }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+            world.core.white_list = true
+            world.core.ops_load_failed = true
+            let poll = std.sys.Poll.open()?
+            let waker = poll.waker(std.sys.Token { raw: 1 })?
+            let requests: std.sync.Channel<Request> = std.sync.Channel.new(1)
+            defer std.sync.Channel.release(move requests)
+            let replies: std.sync.Channel<Reply> = std.sync.Channel.new(16)
+            defer std.sync.Channel.release(move replies)
+            let link = Link { requests: requests.with_receiver { rx => rx.share() }, replies: replies.sink(), waker, world }
+            defer Link.release(move link)
+            let _ = handle(mut link, .Command { conn: 4, request_id: 1, line: "op Bob" })
+            assert link.world.core.ops_write_pending && link.world.core.ops_load_failed
+            assert link.world.core.ops.len() == 1
+            let saw_alice = false
+            loop {
+                match replies.try_recv() {
+                    .Ok(reply) => {
+                        if reply is .LoginAccess(access) {
+                            if access.allowed.contains(alice) || access.bypass.contains(alice) { saw_alice = true }
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+            assert !saw_alice
+            std.sys.Fs.remove_tree("/ops.json")?
+            std.sys.Fs.write("/ops.json", original)?
+            write_ops(mut link)
+            publish_login_access(mut link)
+            assert !link.world.core.ops_write_pending && !link.world.core.ops_load_failed
+            assert link.world.core.ops.len() == 2
+            let saw_allowed = false
+            let saw_bypass = false
+            loop {
+                match replies.try_recv() {
+                    .Ok(reply) => {
+                        if reply is .LoginAccess(access) {
+                            if access.allowed.contains(alice) && access.allowed.contains(bob) { saw_allowed = true }
+                            if access.bypass.contains(alice) { saw_bypass = true }
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+            assert saw_allowed && saw_bypass
+            let .Ok(.Some(ops)) = coagulate.game.load_ops_file("/ops.json") else { assert false; return }
+            assert ops.len() == 2
+            std.sys.Poll.close(mut poll)?
+        }
+    }
+}
+
+test "a failed ops write keeps the change for the next tick and keeps the old file until then" {
+    provide { blocks.Host.Quiet, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let alice = core.offline_uuid("alice")
+        let original = std.bytes.of_str(coagulate.game.ops_json(coagulate.game.parse_ops("[{\"uuid\":\"${alice.text()}\",\"name\":\"alice\",\"level\":4}]")))
+        std.sys.Fs.write("/ops.json", original)?
+        let world = coagulate.game.World.new(coagulate.game.Settings { seed: 1, max_players: 20, ops_path: "/ops.json" }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        world.core.ops = []
+        world.core.ops_changed = true
+        std.sys.Fs.remove("/ops.json")?
+        std.sys.Fs.make_dir_all("/ops.json")?
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(std.sys.Token { raw: 1 })?
+        let requests: std.sync.Channel<Request> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        let replies: std.sync.Channel<Reply> = std.sync.Channel.new(8)
+        defer std.sync.Channel.release(move replies)
+        let link = Link { requests: requests.with_receiver { rx => rx.share() }, replies: replies.sink(), waker, world }
+        defer Link.release(move link)
+        write_ops(mut link)
+        assert link.world.core.ops_write_pending && !link.world.core.ops_changed
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("Cannot save /ops.json")
+        std.sys.Fs.remove_tree("/ops.json")?
+        std.sys.Fs.write("/ops.json", original)?
+        write_ops(mut link)
+        assert !link.world.core.ops_write_pending
+        assert std.bytes.to_str(std.sys.Fs.read("/ops.json")?)? == "[]"
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
+test "an op after a failed startup read keeps the operators already in the file" {
+    provide { blocks.Host.Quiet, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        let alice = core.offline_uuid("alice")
+        let bob = core.offline_uuid("bob")
+        let original = std.bytes.of_str(coagulate.game.ops_json(coagulate.game.parse_ops("[{\"uuid\":\"${alice.text()}\",\"name\":\"alice\",\"level\":4}]")))
+        std.sys.Fs.write("/ops.json", original)?
+        let world = coagulate.game.World.new(coagulate.game.Settings { seed: 1, max_players: 20, ops_path: "/ops.json" }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        world.core.ops_load_failed = true
+        world.core.ops = coagulate.game.parse_ops("[{\"uuid\":\"${bob.text()}\",\"name\":\"bob\",\"level\":4}]")
+        world.core.ops_changed = true
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(std.sys.Token { raw: 1 })?
+        let requests: std.sync.Channel<Request> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        let replies: std.sync.Channel<Reply> = std.sync.Channel.new(8)
+        defer std.sync.Channel.release(move replies)
+        let link = Link { requests: requests.with_receiver { rx => rx.share() }, replies: replies.sink(), waker, world }
+        defer Link.release(move link)
+        write_ops(mut link)
+        assert !link.world.core.ops_load_failed
+        let .Ok(.Some(ops)) = coagulate.game.load_ops_file("/ops.json") else { assert false; return }
+        assert ops.len() == 2
+        std.sys.Poll.close(mut poll)?
+    }
+}
+
+test "a failed ban write keeps the ban and retries, and the ban survives a restart" {
+    provide { blocks.Host.Quiet, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+        let world = coagulate.game.World.new(coagulate.game.Settings { seed: 1, max_players: 20 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        provide { coagulate.game.EntityHost } { assert world.perform_command("ban Alex") == "Banned alex: Banned by an operator." }
+        std.sys.Fs.make_dir_all("banned-players.json")?
+        let poll = std.sys.Poll.open()?
+        let waker = poll.waker(std.sys.Token { raw: 1 })?
+        let requests: std.sync.Channel<Request> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        let replies: std.sync.Channel<Reply> = std.sync.Channel.new(8)
+        defer std.sync.Channel.release(move replies)
+        let link = Link { requests: requests.with_receiver { rx => rx.share() }, replies: replies.sink(), waker, world }
+        defer Link.release(move link)
+        publish_bans(mut link)
+        assert link.world.core.ban_players_pending
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("Cannot save banned-players.json")
+        std.sys.Fs.remove_tree("banned-players.json")?
+        publish_bans(mut link)
+        assert !link.world.core.ban_players_pending
+        let saved = std.bytes.to_str(std.sys.Fs.read("banned-players.json")?) ?? ""
+        assert saved != "[]" && saved.contains("alex")
+        std.sys.Fs.write("banned-ips.json", std.bytes.of_str("[]"))?
+        let .Some(loaded) = coagulate.game.load_bans("") else { assert false; return }
+        assert loaded.players.len() == 1
+        std.sys.Poll.close(mut poll)?
+    }
+}

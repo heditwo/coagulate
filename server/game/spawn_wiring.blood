@@ -1,0 +1,359 @@
+// Natural spawning and the custom spawners: the server gives pkg/entity's NaturalSpawner the
+// level, the heightmap and the light of the light engine (ServerChunkCache.tickChunks and
+// ServerLevel.tickCustomSpawners).
+namespace coagulate.game
+
+/// The spawning numbers of a dimension type (dimension_type JSON): the monster light limits,
+/// whether the dimension has a fixed time and whether it has a default clock.
+@derive(Copy)
+pub struct DimensionSpawnRules {
+    pub block_light_limit: i32 = 0
+    pub light_min: i32 = 0
+    pub light_max: i32 = 7
+    pub has_fixed_time: bool = false
+    pub has_default_clock: bool = false
+}
+
+pub fn dimension_spawn_rules(dimension_type: str) -> DimensionSpawnRules {
+    let r = DimensionSpawnRules {}
+    let .Some(text) = vanilla.data.get("dimension_type", dimension_type) else { return r }
+    let .Some(d) = (try std.json.Value.parse(text)).ok() else { return r }
+    if d.get_view("monster_spawn_block_light_limit") is .Some(v) {
+        if v.as_i64() is .Some(n) { r.block_light_limit = n.to_i32() }
+    }
+    if d.get_view("monster_spawn_light_level") is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            r.light_min = n.to_i32()
+            r.light_max = n.to_i32()
+        } else {
+            if v.get_view("min_inclusive") is .Some(lo) {
+                if lo.as_i64() is .Some(n) { r.light_min = n.to_i32() }
+            }
+            if v.get_view("max_inclusive") is .Some(hi) {
+                if hi.as_i64() is .Some(n) { r.light_max = n.to_i32() }
+            }
+        }
+    }
+    if d.get_view("has_fixed_time") is .Some(.Bool { value }) { r.has_fixed_time = value }
+    if d.get_view("default_clock").is_some() { r.has_default_clock = true }
+    r
+}
+
+pub fn World.dimension_spawn_rules(mut w: World, li: u64) -> DimensionSpawnRules {
+    if w.levels[li].spawn_rules is .None {
+        let r = dimension_spawn_rules(w.levels[li].level.dimension.type_name)
+        w.levels[li].spawn_rules = .Some(r)
+    }
+    match w.levels[li].spawn_rules {
+        .Some(r) => r,
+        .None => DimensionSpawnRules {},
+    }
+}
+
+/// MinecraftServer.updateMobSpawningFlags: every level's ServerChunkCache.spawnEnemies is
+/// ServerLevel.isSpawningMonsters, the spawn_mobs and spawn_monsters game rules.
+pub fn World.update_mob_spawning_flags(mut w: World) {
+    let on = w.core.rules.flag("spawn_mobs") && w.core.rules.flag("spawn_monsters")
+    for li in 0..w.levels.len() { w.levels[li].spawn_enemies = on }
+}
+
+/// The facts of the level that the spawn rules read (SpawnLight).
+pub fn World.spawn_light(mut w: World, li: u64) -> entity.SpawnLight {
+    let r = w.dimension_spawn_rules(li)
+    let slime = w.spawn_slime_chance(li)
+    entity.SpawnLight {
+        monster_block_light_limit: r.block_light_limit,
+        monster_light_min: r.light_min,
+        monster_light_max: r.light_max,
+        thundering: world.Level.is_thundering(w.levels[li].level),
+        surface_slime_spawn_chance: slime,
+        spawn_point: if w.levels[li].level.dimension.id is .Overworld { entity.v3(w.core.spawn_x.to_f64(), w.core.spawn_y.to_f64(), w.core.spawn_z.to_f64()) } else { entity.v3(1000000000.0, 0.0, 1000000000.0) },
+    }
+}
+
+/// The surface slime spawn chance from the gameplay/surface_slime_spawn_chance attribute (the
+/// moon timeline of the overworld clock).
+priv fn World.spawn_slime_chance(mut w: World, li: u64) -> f32 {
+    let attribute = "minecraft:gameplay/surface_slime_spawn_chance"
+    if w.levels[li].spawn_slime_attribute is .None {
+        let a = env_attribute(w.levels[li].level.dimension.type_name, attribute)
+        w.levels[li].spawn_slime_attribute = .Some(a)
+    }
+    if w.levels[li].spawn_slime_attribute is .Some(a) {
+        return env_value(a, attribute, 0, w.core.clock, false, .None).to_f32()
+    }
+    0.0f32
+}
+
+/// The light engine of the level moved into a local, so that the spawn callbacks can read light
+/// while the entity world and the level are borrowed. Put back with restore_light.
+priv fn World.take_light(mut w: World, li: u64) -> light.Engine {
+    let h = light.height_of(w.levels[li].level.dimension)
+    let placeholder = light.Engine.new(light.Table.new(0, 0), h, false)
+    std.mem.replace(mut w.levels[li].blocks.light, placeholder)
+}
+
+priv fn World.restore_light(mut w: World, li: u64, move eng: light.Engine) {
+    w.levels[li].blocks.light = eng
+}
+
+/// ServerLevel.canSpawnEntitiesInChunk: the chunk is entity-ticking and inside the world border.
+pub fn World.can_spawn_entities_in_chunk(w: World, li: u64, cx: i32, cz: i32) -> bool {
+    if !w.levels[li].chunks.map.is_entity_ticking(cx, cz) { return false }
+    w.levels[li].level.border.is_within_bounds((cx * 16).to_f64(), (cz * 16).to_f64()) && w.levels[li].level.border.is_within_bounds((cx * 16 + 15).to_f64(), (cz * 16 + 15).to_f64())
+}
+
+/// NaturalSpawner.createState and getFilteredSpawningCategories for this tick.
+pub fn World.spawn_state_tick(mut w: World, li: u64) {
+    w.sync_entity_players()
+    w.sync_entity_env()
+    w.levels[li].entities.game_time = w.levels[li].level.game_time
+    let spawnable = w.natural_spawn_chunk_count(li).to_i32()
+    // The chunks that the entity chunk getter sees: a full chunk in the level.
+    let loaded: Set<i64> = Set.new()
+    for key in w.levels[li].chunks.map.holders.keys_view() {
+        if w.levels[li].chunks.map.is_full(world.key_x(key), world.key_z(key)) { let _ = loaded.insert(key) }
+    }
+    let state = w.levels[li].entities.create_spawn_state(mut w.levels[li].level, spawnable, { cx: i32, cz: i32 => loaded.contains(world.chunk_key(cx, cz)) })
+    let categories: Vec<u32> = if w.core.rules.flag("spawn_mobs") {
+        entity.filtered_spawning_categories(state, w.levels[li].spawn_enemies, w.core.game_time % 400 == 0)
+    } else {
+        []
+    }
+    w.levels[li].spawn_state = .Some(state)
+    w.levels[li].spawn_categories = categories
+}
+
+/// NaturalSpawner.spawnForChunk for one spawning chunk of this tick, with the light of the
+/// light engine and the world surface heightmap.
+pub fn World.spawn_chunk_tick(mut w: World, li: u64, cx: i32, cz: i32) {
+    let categories = w.levels[li].spawn_categories.clone()
+    if categories.is_empty() { return }
+    if !w.can_spawn_entities_in_chunk(li, cx, cz) { return }
+    let none: Option<entity.SpawnState> = .None
+    let .Some(s0) = std.mem.replace(mut w.levels[li].spawn_state, none) else { return }
+    let s = s0
+    let sl = entity.SpawnLevel { light: w.spawn_light(li) }
+    let min_y = w.levels[li].level.dimension.min_y
+    w.levels[li].entities.env.local_time = match w.levels[li].level.chunks.get_view(world.chunk_key(cx, cz)) {
+        .Some(c) => c.inhabited_time,
+        .None => 0,
+    }
+    // spawn_for_chunk asks for the top block only inside its own chunk, so the chunk's 256
+    // WORLD_SURFACE columns are read once.
+    let air = w.levels[li].level.air
+    let heights: Vec<i32> = match w.levels[li].level.chunks.get_view(world.chunk_key(cx, cz)) {
+        .Some(c) => c.heightmap_view(world.HM_WORLD_SURFACE, min_y, air),
+        .None => Vec.filled(256, min_y),
+    }
+    // the chunk neighbourhood whose entity spawning the spawn attempts can ask for
+    let ticking: Set<i64> = Set.new()
+    for dz in -3i32..=3 {
+        for dx in -3i32..=3 {
+            let tx = cx + dx
+            let tz = cz + dz
+            if w.can_spawn_entities_in_chunk(li, tx, tz) { let _ = ticking.insert(world.chunk_key(tx, tz)) }
+        }
+    }
+    let eng = w.take_light(li)
+    w.take_entity_ids(li)
+    w.levels[li].entities.spawn_for_chunk(
+        mut w.levels[li].level,
+        mut s,
+        sl,
+        cx,
+        cz,
+        categories,
+        { x: i32, z: i32 => heights[((x & 15) + (z & 15) * 16).to_u64()] },
+        { x: i32, y: i32, z: i32 => eng.sky_light(x, y, z).to_i32() },
+        { x: i32, y: i32, z: i32 => eng.block_light(x, y, z).to_i32() },
+        { x: i32, z: i32 => ticking.contains(world.chunk_key(x, z)) },
+    )
+    w.give_entity_ids(li)
+    w.restore_light(li, move eng)
+    w.levels[li].spawn_state = .Some(s)
+}
+
+priv fn biome_in_tag(data: loot.RegistryData, biome: u32, tag: str) -> bool {
+    let r = vanilla.Registry.WORLDGEN_BIOME
+    let name = r.entry_name(biome) ?? ""
+    loot.tag_members_in(data, "minecraft:worldgen/biome", tag).contains(name)
+}
+
+/// can_pillager_patrol_spawn at the positions that PatrolSpawner.tick can ask for: the
+/// player's block y and 24..47 blocks away on both axes.
+priv fn World.patrol_candidates(w: World, li: u64) -> Vec<(i32, i32, i32, Vec<bool>)> {
+    provide { coagulate.game.EntityHost } {
+        let out: Vec<(i32, i32, i32, Vec<bool>)> = []
+        for p in w.levels[li].entities.players {
+            if p.spectator { continue }
+            let cx = core.floor(p.pos.x)
+            let cy = core.floor(p.pos.y)
+            let cz = core.floor(p.pos.z)
+            let flags: Vec<bool> = Vec.with_capacity(97 * 97)
+            for dz in -48i32..=48 {
+                for dx in -48i32..=48 {
+                    flags.push(blocks.WorldHost.environment_flag(w.levels[li].level, "minecraft:gameplay/can_pillager_patrol_spawn", cx + dx, cy, cz + dz))
+                }
+            }
+            out.push((cx, cy, cz, flags))
+        }
+        out
+    }
+}
+
+/// without_zombie_sieges at the player positions that VillageSiege.tryToSetupSiege asks for.
+priv fn World.siege_candidates(w: World, li: u64) -> Vec<(i32, i32, i32, bool)> {
+    let out: Vec<(i32, i32, i32, bool)> = []
+    for p in w.levels[li].entities.players {
+        if p.spectator { continue }
+        let x = core.floor(p.pos.x)
+        let y = core.floor(p.pos.y)
+        let z = core.floor(p.pos.z)
+        let banned = biome_in_tag(w.gameplay.loot_registries, peek_biome(w.levels[li].level, x, y, z), "without_zombie_sieges")
+        out.push((x, y, z, banned))
+    }
+    out
+}
+
+/// without_wandering_trader_spawns at the positions that WanderingTraderSpawner can ask for:
+/// within 48 blocks of a village meeting point that is itself within 48 blocks of a player.
+priv fn World.trader_candidates(w: World, li: u64) -> Vec<(i32, i32, Vec<bool>)> {
+    let out: Vec<(i32, i32, Vec<bool>)> = []
+    for p in w.levels[li].entities.players {
+        let px = core.floor(p.pos.x)
+        let pz = core.floor(p.pos.z)
+        let banned: Vec<bool> = Vec.with_capacity(193 * 193)
+        for dz in -96i32..=96 {
+            for dx in -96i32..=96 {
+                let x = px + dx
+                let z = pz + dz
+                let y = world.Level.height_at(w.levels[li].level, world.HM_MOTION_BLOCKING_NO_LEAVES, x, z) ?? 0
+                banned.push(biome_in_tag(w.gameplay.loot_registries, peek_biome(w.levels[li].level, x, y, z), "without_wandering_trader_spawns"))
+            }
+        }
+        out.push((px, pz, banned))
+    }
+    out
+}
+
+priv fn time_since_rest_of(rests: Vec<(i32, i32)>, id: i32) -> i32 {
+    for e in rests {
+        if e.0 == id { return e.1 }
+    }
+    0
+}
+
+/// ServerLevel.tickCustomSpawners (the custom spawners, in vanilla's order): PhantomSpawner,
+/// PatrolSpawner, CatSpawner, VillageSiege, WanderingTraderSpawner.
+pub fn World.custom_spawners_tick(mut w: World, li: u64) {
+    // MinecraftServer.createLevels gives the custom spawners to the overworld only.
+    if !(w.levels[li].level.dimension.id is .Overworld) { return }
+    w.sync_entity_players()
+    w.sync_entity_env()
+    w.levels[li].entities.game_time = w.levels[li].level.game_time
+    let rules = w.dimension_spawn_rules(li)
+    let enemies = w.levels[li].spawn_enemies
+    let phantoms = w.core.rules.flag("spawn_phantoms")
+    let patrols = w.core.rules.flag("spawn_patrols")
+    let traders = w.core.rules.flag("spawn_wandering_traders")
+    let light = w.spawn_light(li)
+    let has_sky_light = w.levels[li].level.dimension.has_skylight
+    let bright_outside = w.levels[li].entities.env.bright_outside
+    let rests: Vec<(i32, i32)> = []
+    for p in w.players {
+        let v: i32 = match w.gameplay.players.get_view(p.entity_id.to_u64()) {
+            .Some(gp) => gp.stats.value(gameplay.Stat.custom("time_since_rest")),
+            .None => 0,
+        }
+        rests.push((p.entity_id, v))
+    }
+    let eng = w.take_light(li)
+    w.take_entity_ids(li)
+
+    // PhantomSpawner.
+    let ph = std.mem.replace(mut w.levels[li].phantom_spawner, entity.PhantomSpawner {})
+    w.levels[li].entities.tick_phantom_spawner(
+        mut w.levels[li].level,
+        mut ph,
+        entity.PhantomSpawnLevel { spawn_phantoms: phantoms, has_sky_light: has_sky_light },
+        enemies,
+        { id: i32 => time_since_rest_of(rests, id) },
+        { pos: core.BlockPos => eng.sky_light(pos.x, pos.y, pos.z).to_i32() },
+    )
+    w.levels[li].phantom_spawner = ph
+
+    // PatrolSpawner: candidates are only needed on the tick the countdown fires in daylight.
+    let ps = std.mem.replace(mut w.levels[li].patrol_spawner, entity.PatrolSpawner {})
+    let patrol_body = ps.next_tick <= 1 && enemies && patrols && bright_outside
+    let patrol_table: Vec<(i32, i32, i32, Vec<bool>)> = if patrol_body { w.patrol_candidates(li) } else { [] }
+    w.levels[li].entities.tick_patrol_spawner(
+        mut w.levels[li].level,
+        mut ps,
+        enemies,
+        patrols,
+        { pos: core.BlockPos =>
+            for entry in patrol_table {
+                let dx = pos.x - entry.0 + 48
+                let dz = pos.z - entry.2 + 48
+                if pos.y == entry.1 && dx >= 0 && dx <= 96 && dz >= 0 && dz <= 96 {
+                    if entry.3[(dz * 97 + dx).to_u64()] { return true }
+                }
+            }
+            false
+        },
+        { pos: core.BlockPos => eng.block_light(pos.x, pos.y, pos.z).to_i32() },
+    )
+    w.levels[li].patrol_spawner = ps
+
+    // CatSpawner: the cat structure check needs the structure set (not in pkg/world yet).
+    let cs = std.mem.replace(mut w.levels[li].cat_spawner, entity.CatSpawner {})
+    w.levels[li].entities.tick_cat_spawner(mut w.levels[li].level, mut cs, { _pos: core.BlockPos => false })
+    w.levels[li].cat_spawner = cs
+
+    // VillageSiege: the biome table is needed while a siege sets up, including the tick the
+    // clock marker starts one.
+    let vs = std.mem.replace(mut w.levels[li].village_siege, entity.VillageSiege {})
+    let at_roll = rules.has_default_clock && w.core.clock % 24000 == entity.SIEGE_ROLL_TICK
+    let siege_body = !vs.has_setup && enemies && !bright_outside && (vs.state == .SiegeTonight || at_roll)
+    let siege_table: Vec<(i32, i32, i32, bool)> = if siege_body { w.siege_candidates(li) } else { [] }
+    w.levels[li].entities.tick_village_siege(
+        mut w.levels[li].level,
+        mut vs,
+        enemies,
+        rules.has_default_clock,
+        light,
+        { pos: core.BlockPos =>
+            for entry in siege_table {
+                if entry.0 == pos.x && entry.1 == pos.y && entry.2 == pos.z { return entry.3 }
+            }
+            false
+        },
+        { x: i32, y: i32, z: i32 => eng.sky_light(x, y, z).to_i32() },
+        { x: i32, y: i32, z: i32 => eng.block_light(x, y, z).to_i32() },
+    )
+    w.levels[li].village_siege = vs
+
+    // WanderingTraderSpawner: the biome table is only built on the tick the timer fires.
+    let ts = std.mem.replace(mut w.levels[li].wandering_trader, entity.WanderingTraderSpawner {})
+    let trader_body = traders && ts.tick_delay <= 1 && ts.spawn_delay <= 1200
+    let trader_table: Vec<(i32, i32, Vec<bool>)> = if trader_body { w.trader_candidates(li) } else { [] }
+    w.levels[li].entities.tick_wandering_trader_spawner(
+        mut w.levels[li].level,
+        mut ts,
+        traders,
+        { pos: core.BlockPos =>
+            for entry in trader_table {
+                let dx = pos.x - entry.0 + 96
+                let dz = pos.z - entry.1 + 96
+                if dx >= 0 && dx <= 192 && dz >= 0 && dz <= 192 {
+                    if entry.2[(dz * 193 + dx).to_u64()] { return true }
+                }
+            }
+            false
+        },
+    )
+    w.levels[li].wandering_trader = ts
+    w.give_entity_ids(li)
+    w.restore_light(li, move eng)
+}

@@ -1,7 +1,7 @@
 // Hoppers: HopperBlockEntity.pushItemsTick on the saved form of the block entities in the level.
 //
-// Coagulate gaps: hoppers do not pick up item entities and do not reach minecart containers
-// (the host sees no entities), nor the containers that other packages own (see hopper_inv_at).
+// Coagulate gaps: container entities with a pending loot table, and the containers that other
+// packages own (see hopper_inv_at).
 namespace gameplay
 
 /// Direction.getOpposite of a face name.
@@ -34,13 +34,13 @@ priv fn face_slots(inv: Inv, face: str) -> Vec<u64> {
 pub fn block_container_can_place(s: component.Schemas, recipes: Recipes, level: world.Level, x: i32, y: i32, z: i32, slot: i32, st: component.Stack) -> bool {
     let .Some(inv) = peek_inv(s, level, x, y, z) else { return false }
     if slot < 0 || slot.to_u64() >= inv.size() { return false }
-    can_place(s, recipes, inv, slot.to_u64(), st)
+    can_place(s, recipes, loot.RegistryData {}, inv, slot.to_u64(), st)
 }
 
 /// Container.canPlaceItem, then WorldlyContainer.canPlaceItemThroughFace
 /// (HopperBlockEntity.canPlaceItemInContainer). For the vanilla containers that hoppers reach,
 /// the face check adds nothing to canPlaceItem.
-priv fn can_place(s: component.Schemas, recipes: Recipes, inv: Inv, slot: u64, st: component.Stack) -> bool {
+priv fn can_place(s: component.Schemas, recipes: Recipes, data: loot.RegistryData, inv: Inv, slot: u64, st: component.Stack) -> bool {
     let kind = inv.kind()
     if inv.parts.len() > 1 { return true }
     if is_furnace_kind(kind) {
@@ -51,14 +51,14 @@ priv fn can_place(s: component.Schemas, recipes: Recipes, inv: Inv, slot: u64, s
     if kind == "minecraft:brewing_stand" {
         if slot == 4 { return s.has(st, vanilla.id.data_component_type.BREWING_FUEL) }
         if slot == 3 { return is_brewing_reagent(recipes, st) }
-        return is_potion_input(recipes, st) && inv.items[slot].is_empty()
+        return is_potion_input_in(data.clone(), recipes, st) && inv.items[slot].is_empty()
     }
     if kind == "minecraft:shulker_box" {
         let block = vanilla.block.by_name(s.item_name(st.item)) ?? 0
         return (vanilla.block.block_class(block) ?? "") != "ShulkerBoxBlock"
     }
     if kind == "minecraft:crafter" { return crafter_can_place(s, inv, slot) }
-    true
+    kind != LOOT_ENTITY_KIND
 }
 
 /// CrafterBlockEntity.canPlaceItem.
@@ -78,14 +78,14 @@ priv fn crafter_can_place(s: component.Schemas, inv: Inv, slot: u64) -> bool {
 priv fn slot_disabled(inv: Inv, i: u64) -> bool { i < inv.disabled.len() && inv.disabled[i] }
 
 /// WorldlyContainer.canTakeItemThroughFace (HopperBlockEntity.canTakeItemFromContainer).
-priv fn can_take(inv: Inv, slot: u64, st: component.Stack, face: str) -> bool {
+priv fn can_take(data: loot.RegistryData, inv: Inv, slot: u64, st: component.Stack, face: str) -> bool {
     if inv.parts.len() > 1 { return true }
     let kind = inv.kind()
     if is_furnace_kind(kind) {
-        return !(face == "down" && slot == 1) || item_in_tag(st, "minecraft:furnace_fuel_bottom_takeable")
+        return !(face == "down" && slot == 1) || item_in_tag_with(data, st, "minecraft:furnace_fuel_bottom_takeable")
     }
     if kind == "minecraft:brewing_stand" && slot == 3 { return stack_is(st, "minecraft:glass_bottle") }
-    true
+    kind != LOOT_ENTITY_KIND
 }
 
 /// HopperBlockEntity.isFullContainer.
@@ -113,7 +113,7 @@ priv fn is_hopper_inv(inv: Inv) -> bool { inv.parts.len() == 1 && inv.kind() == 
 priv fn move_in(s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, mut to: Inv, other: Inv, move st: component.Stack, slot: u64, from_hopper: Option<i64>) -> component.Stack needs { blocks.Host } {
     to.unpack_slot(s, mut cx, mut level, mem, slot)
     let current = to.items[slot].clone()
-    if !can_place(s, recipes, to, slot, st) { return st }
+    if !can_place(s, recipes, cx.loot_registries.clone(), to, slot, st) { return st }
     let was_empty = to.unpacked_is_empty(s, mut cx, mut level, mem)
     let success = false
     let rest = st
@@ -222,18 +222,26 @@ priv fn eject(s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mu
     moved
 }
 
-/// HopperBlockEntity.suckInItems from the container above. Coagulate gap: item entities.
+/// HopperBlockEntity.suckInItems: from the container above, else from the item entities in the
+/// suck box when the block above does not block it.
 priv fn suck(s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, mut hopper: Inv) -> bool needs { blocks.Host } {
     let p = hopper.parts[0]
     let above = level.block_at(p.x, p.y + 1, p.z)
     if has_block_class(above, "ComposterBlock") { return suck_from_composter(s, recipes, mut cx, mut level, mem, mut hopper, above, p.x, p.y + 1, p.z) }
-    let .Some(found) = hopper_inv_at(s, mut cx, mut level, mem, p.x, p.y + 1, p.z) else { return false }
+    let .Some(found) = hopper_inv_at(s, mut cx, mut level, mem, p.x, p.y + 1, p.z) else {
+        let blocked = vanilla.block.flag(above, .CollisionFullBlock) && !block_in_tag_in(cx.loot_registries.clone(), above, "minecraft:does_not_block_hoppers")
+        if blocked { return false }
+        for b in level.item_boxes_in(suck_box(p.x, p.y, p.z)) {
+            if take_item_entity(s, recipes, mut cx, mut level, mem, mut hopper, b.id, b.item) { return true }
+        }
+        return false
+    }
     let source = found
     let from: Option<i64> = if is_hopper_inv(source) { .Some(block_key(p.x, p.y + 1, p.z)) } else { .None }
     let moved = for slot in face_slots(source, "down") {
         source.unpack_slot(s, mut cx, mut level, mem, slot)
         let st = source.items[slot].clone()
-        if st.is_empty() || !can_take(source, slot, st, "down") { continue }
+        if st.is_empty() || !can_take(cx.loot_registries.clone(), source, slot, st, "down") { continue }
         if source.remove_one(slot) { part_changed(s, recipes, mut cx, mut level, source, hopper, source.part_of(slot)) }
         let rest = add_item(s, recipes, mut cx, mut level, mem, mut hopper, source, st.with_count(1), .None, from)
         if rest.is_empty() {
@@ -245,6 +253,47 @@ priv fn suck(s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut
     } else { false }
     write_inv(s, recipes, mut level, source)
     moved
+}
+
+/// Hopper.SUCK_AABB (Block.column(16, 11, 32)) at the hopper block.
+priv fn suck_box(x: i32, y: i32, z: i32) -> core.Aabb {
+    core.aabb(x.to_f64(), y.to_f64() + 0.6875, z.to_f64(), (x + 1).to_f64(), (y + 2).to_f64(), (z + 1).to_f64())
+}
+
+/// HopperBlockEntity.addItem(container, entity): the whole stack goes in through every slot; the
+/// entity gets the rest, or goes when nothing is left. True when nothing is left.
+priv fn take_item_entity(s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, mut hopper: Inv, id: i32, item: nbt.Compound) -> bool needs { blocks.Host } {
+    let rest = add_item(s, recipes, mut cx, mut level, mem, mut hopper, no_inv(), compound_stack(s, item), .None, .None)
+    let taken = rest.is_empty()
+    level.set_item_entity_item(id, stack_compound(s, rest))
+    taken
+}
+
+/// HopperBlockEntity.entityInside for an item entity whose box meets the suck box: tryMoveItems
+/// with addItem(hopper, entity) as the action. Answers the stack that the entity keeps (empty when
+/// the hopper took it all), or none when the action did not run.
+pub fn hopper_item_inside(s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, x: i32, y: i32, z: i32, state: u32, item: nbt.Compound) -> Option<nbt.Compound> needs { blocks.Host } {
+    if item.is_empty() || vanilla.block.value(state, "enabled") != .Some("true") { return .None }
+    let .Some(be) = level.block_entity(x, y, z) else { return .None }
+    if get_int_or(be.data, "TransferCooldown", -1) > 0 { return .None }
+    let .Some(found) = load_inv(s, mut cx, mut level, mem, x, y, z) else { return .None }
+    let hopper = found
+    let changed = false
+    if !hopper.is_empty() { changed = eject(s, recipes, mut cx, mut level, mem, mut hopper, state) }
+    let kept: Option<nbt.Compound> = .None
+    if !hopper_full(s, hopper) {
+        let rest = add_item(s, recipes, mut cx, mut level, mem, mut hopper, no_inv(), compound_stack(s, item), .None, .None)
+        changed = rest.is_empty() || changed
+        kept = .Some(stack_compound(s, rest))
+    }
+    if changed {
+        hopper.cooldown = 8
+        hopper.cooldown_changed = true
+        write_inv(s, recipes, mut level, hopper)
+        block_entity_changed(mut cx, mut level, x, y, z)
+    }
+    write_inv(s, recipes, mut level, hopper)
+    kept
 }
 
 /// A container that is not a block entity: the other side of a move with a composter.

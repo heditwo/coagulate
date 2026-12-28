@@ -278,8 +278,8 @@ Verify the full target state on the server and client at tick 0. For
 it before tick 4. For `gravity`, remove the support before tick 1.
 For `water`, also place stone under the east neighbour before you place
 the target. Before tick 1, put water in the east cell, verify that its
-level is 0 and leave it in place. For `random_tick`, use one target per
-run. Keep the support, move Probe above the target and restore
+level is 0 and leave it in place. For a standard `random_tick` run,
+use one target. Keep the support, move Probe above the target and restore
 `random_tick_speed` to 3 before tick 1. This does not prove that the
 server selected the target for a random tick.
 Read the client state at ticks 0, 1, 4 and 20 with the clock frozen.
@@ -462,7 +462,13 @@ chunk once, wait 40 ticks and read the generated cells without
 `setblock`. In this preset the weather rule is already false.
 
 For `update`, `gravity`, `water` and `random_tick`, use a manifest with
-`client: true`. Use `--size 1` or one state ID for `random_tick`.
+`client: true`. Use `--size 1` or one state ID for a standard `random_tick` run.
+For a compact flat-world recording, add `--compact` and supply up to 25
+state IDs in execution order. The checker assigns the first target to
+(8, 65, 8) and the others to pads 32 blocks apart in the same view.
+It checks the recorded positions against this layout. Probe moves once,
+above the first target. For compact `random_tick` runs, set the speed
+to 3 once after all initial reads and before the first tick.
 The checker verifies the initial state, the planned block or game rule
 changes, and the clock before and after each group of
 reads. It replays chunk and block packets from the authenticated Probe

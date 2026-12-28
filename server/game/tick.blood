@@ -27,6 +27,9 @@ pub enum Reply {
     BanChange(coagulate.session.BanChange)
     LoginAccess(coagulate.session.LoginAccess)
     Packs(coagulate.session.PackOffer)
+    /// The body of clientbound Update Tags after a reload (the reactor rebuilds its Configuration
+    /// assets with it).
+    Tags(Vec<u8>)
     LoginReady { conn: u64 }
     /// Framed packets for a game connection; `close` ends it after them.
     Send { conn: u64, bytes: Vec<u8>, close: bool }
@@ -191,15 +194,39 @@ priv fn save_world(mut link: Link) -> bool needs { std.sys.Clock, std.sys.Fs, st
     encoded && link.world.core.files.is_empty()
 }
 
-priv fn write_ops(mut link: Link) needs { std.sys.Fs, std.sys.Stdio } {
-    link.world.core.ops_changed = false
+priv fn write_ops(mut link: Link) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if !link.world.core.ops_changed && !link.world.core.ops_write_pending { return }
     let path = link.world.core.settings.ops_path.clone()
     if path.is_empty() {
+        link.world.core.ops_changed = false
+        link.world.core.ops_write_pending = false
         return
+    }
+    if link.world.core.ops_load_failed {
+        match coagulate.game.load_ops_file(path) {
+            .Ok(.Some(disk)) => {
+                let merged = coagulate.game.merge_ops(disk, link.world.core.ops.clone())
+                link.world.core.ops = merged
+                link.world.core.ops_load_failed = false
+                link.world.core.ops_access_dirty = true
+            },
+            .Ok(.None) => link.world.core.ops_load_failed = false,
+            .Err(e) => {
+                link.world.core.ops_changed = false
+                link.world.core.ops_write_pending = true
+                coagulate.log.error("Server thread", "Cannot save ${path}: ${e}")
+                return
+            },
+        }
     }
     let written = try std.sys.Fs.write_atomic(path, std.bytes.of_str(coagulate.game.ops_json(link.world.core.ops)))
     if written is .Err(e) {
-        std.sys.Stdio.eprintln("[coagulate] Cannot write ${path}: ${e}")
+        link.world.core.ops_changed = false
+        link.world.core.ops_write_pending = true
+        coagulate.log.error("Server thread", "Cannot save ${path}: ${e}")
+    } else {
+        link.world.core.ops_changed = false
+        link.world.core.ops_write_pending = false
     }
 }
 
@@ -277,74 +304,108 @@ priv fn flush_logs(mut link: Link) needs { std.sys.Clock, std.sys.Fs, std.sys.St
 priv fn white_list_files(mut link: Link) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if link.world.core.whitelist_reload {
         link.world.core.whitelist_reload = false
-        link.world.core.whitelist = coagulate.game.parse_whitelist(std.bytes.to_str(std.sys.Fs.read(coagulate.serverfiles.path(link.world.core.settings.player_dir, coagulate.serverfiles.WHITELIST)) ?? []) ?? "")
+        if link.world.flush_whitelist_write() {
+            link.world.reload_whitelist()
+        } else {
+            coagulate.log.warn("Server thread", "Failed to reload white-list: a pending change could not be saved")
+        }
+    } else {
+        let _ = link.world.flush_whitelist_write()
     }
     if link.world.core.white_list_changed {
         link.world.core.white_list_changed = false
         link.world.core.property_updates.push(("white-list", if link.world.core.white_list { "true" } else { "false" }))
     }
-    if !link.world.core.property_updates.is_empty() {
-        let updates = std.mem.take(mut link.world.core.property_updates)
-        let path = link.world.core.properties_path.clone()
-        if path.is_empty() {
-            return
-        }
-        let loaded = try coagulate.properties.load(path)
-        let .Ok(props) = loaded else { return }
-        let p = props
-        for (key, value) in updates { p.set(key, value) }
-        let t = coagulate.timefmt.now()
-        let date = coagulate.timefmt.java_date(coagulate.timefmt.local(t), coagulate.timefmt.zone_name(coagulate.timefmt.offset(t)))
-        let written = try std.sys.Fs.write_atomic(path, std.bytes.of_str(p.render_dated("Minecraft server properties", date)))
-        if written is .Err(e) {
-            coagulate.log.error("Server thread", "Cannot save server.properties: ${e}")
-        }
-    }
+    link.world.flush_property_updates()
+}
+
+/// Sends the current allowed and bypass lists when the login policy changed without a command
+/// reply of its own (tick recovery or a command run from a tick function).
+priv fn publish_login_access(mut link: Link) {
+    if !link.world.core.ops_access_dirty && !link.world.core.whitelist_access_dirty { return }
+    link.world.core.ops_access_dirty = false
+    link.world.core.whitelist_access_dirty = false
+    let access = link.world.core.login_access()
+    send_reply(mut link, .LoginAccess(access))
 }
 
 priv fn publish_bans(mut link: Link) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if link.world.core.ban_changes.is_empty() { return }
+    if link.world.core.ban_changes.is_empty() && !link.world.core.ban_players_pending && !link.world.core.ban_ips_pending { return }
     let changes = std.mem.take(mut link.world.core.ban_changes)
-    for ip in [false, true] {
-        if !changes.any({ change => change.ip == ip }) { continue }
-        let now = link.world.core.wall_ms
-        let (name, text) = if ip {
-            (coagulate.serverfiles.BANNED_IPS, coagulate.game.bans_json(link.world.core.bans.ips, true, now))
+    for change in changes {
+        if change.ip {
+            link.world.core.ban_ips_pending = true
         } else {
-            (coagulate.serverfiles.BANNED_PLAYERS, coagulate.game.bans_json(link.world.core.bans.players, false, now))
+            link.world.core.ban_players_pending = true
         }
-        let path = coagulate.serverfiles.path(link.world.core.settings.player_dir, name)
+    }
+    let now = link.world.core.wall_ms
+    if link.world.core.ban_players_pending {
+        let text = coagulate.game.bans_json(link.world.core.bans.players, false, now)
+        let path = coagulate.serverfiles.path(link.world.core.settings.player_dir, coagulate.serverfiles.BANNED_PLAYERS)
         if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))) is .Err(e) {
             coagulate.log.error("Server thread", "Cannot save ${path}: ${e}")
+        } else {
+            link.world.core.ban_players_pending = false
+        }
+    }
+    if link.world.core.ban_ips_pending {
+        let text = coagulate.game.bans_json(link.world.core.bans.ips, true, now)
+        let path = coagulate.serverfiles.path(link.world.core.settings.player_dir, coagulate.serverfiles.BANNED_IPS)
+        if (try std.sys.Fs.write_atomic(path, std.bytes.of_str(text))) is .Err(e) {
+            coagulate.log.error("Server thread", "Cannot save ${path}: ${e}")
+        } else {
+            link.world.core.ban_ips_pending = false
         }
     }
     for change in move changes { send_reply(mut link, .BanChange(change)) }
 }
 
-priv fn finish_command(mut link: Link) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    // The file part of /datapack and /reload; its messages follow the command's in the reply.
-    link.world.commands.reply = ""
-    link.world.finish_pack_commands()
-    let reply = link.world.commands.reply.clone()
-    if link.world.core.save_request > 0 {
-        let saved = save_world(mut link)
-        reply.push(link.world.finish_save_command(saved))
-    }
-    let changed = link.world.core.ops_changed || link.world.core.white_list_changed
-        || link.world.core.whitelist_reload || link.world.core.whitelist_entries_changed
-    if link.world.core.ops_changed { write_ops(mut link) }
-    white_list_files(mut link)
-    publish_bans(mut link)
-    if changed {
-        link.world.core.whitelist_entries_changed = false
-        let access = link.world.core.login_access()
-        send_reply(mut link, .LoginAccess(access))
-    }
+/// Tells the reactor about a changed pack selection (feature flags and known packs) so that
+/// the next joining client gets the current Configuration offer.
+priv fn publish_pack_offer(mut link: Link) {
     let packs = link.world.pack_offer()
     if packs != link.packs {
         link.packs = packs.clone()
         send_reply(mut link, .Packs(packs))
     }
+}
+
+/// Tells the reactor about tags that a reload changed, for the Configuration Update Tags of
+/// the next joining client.
+priv fn publish_tags(mut link: Link) {
+    if !link.world.packs.tags_dirty { return }
+    link.world.packs.tags_dirty = false
+    let body = coagulate.game.update_tags_body(link.world.packs.tags)
+    send_reply(mut link, .Tags(body))
+}
+
+priv fn finish_command(mut link: Link) -> str needs { blocks.GameplayHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    // The file part of /datapack and /reload; its messages follow the command's in the reply.
+    link.world.commands.reply = ""
+    link.world.finish_pack_commands()
+    publish_tags(mut link)
+    let reply = link.world.commands.reply.clone()
+    let changed = link.world.core.ops_changed || link.world.core.white_list_changed
+        || link.world.core.whitelist_reload || link.world.core.whitelist_entries_changed
+        || link.world.core.whitelist_access_dirty || link.world.core.ops_access_dirty
+    // Resolve a pending whitelist write before save_world flushes queued files, so a raw
+    // snapshot cannot overwrite a file whose entries still have to be merged.
+    white_list_files(mut link)
+    if link.world.core.save_request > 0 {
+        let saved = save_world(mut link)
+        reply.push(link.world.finish_save_command(saved))
+    }
+    write_ops(mut link)
+    publish_bans(mut link)
+    if changed || link.world.core.whitelist_access_dirty || link.world.core.ops_access_dirty {
+        link.world.core.whitelist_entries_changed = false
+        link.world.core.whitelist_access_dirty = false
+        link.world.core.ops_access_dirty = false
+        let access = link.world.core.login_access()
+        send_reply(mut link, .LoginAccess(access))
+    }
+    publish_pack_offer(mut link)
     reply
 }
 
@@ -480,6 +541,12 @@ pub fn run(move link: Link) -> Completion needs { blocks.Host, std.sys.Clock, st
         link.world.tick(now_ms(), mut out)
         // A function that ran /reload or /datapack in this tick.
         link.world.finish_pack_commands()
+        publish_pack_offer(mut link)
+        publish_tags(mut link)
+        write_ops(mut link)
+        publish_bans(mut link)
+        white_list_files(mut link)
+        publish_login_access(mut link)
         flush(mut link, out)
         flush_logs(mut link)
         report_players(mut link, before)

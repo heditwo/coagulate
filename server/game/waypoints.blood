@@ -1,0 +1,638 @@
+// ServerWaypointManager, WaypointTransmitter connections and the /waypoint host operations.
+// A living entity (players too) is a WaypointTransmitter when its transmit range is above zero;
+// the command can track any living entity and change its icon.
+namespace coagulate.game
+
+@derive(Copy)
+pub struct WaypointSource {
+    pub id: u64
+    pub uuid: core.Uuid
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub first_tick: bool
+    pub spectator: bool
+    pub is_player: bool
+    pub transmit_range: f64
+}
+
+@derive(Copy)
+pub struct WaypointReceiver {
+    pub id: u64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub spectator: bool
+    pub receive_range: f64
+    pub center_x: i32
+    pub center_z: i32
+    pub view: i32
+}
+
+@derive(Copy)
+pub struct WaypointEntry {
+    pub id: u64
+}
+
+pub struct WaypointConnection {
+    pub receiver: u64
+    pub source: u64
+    pub uuid: core.Uuid
+    pub icon_style: str
+    pub icon_color: Option<i32> = .None
+    /// 0 block, 1 chunk, 2 azimuth.
+    pub kind: u8
+    pub block_x: i32 = 0
+    pub block_y: i32 = 0
+    pub block_z: i32 = 0
+    pub chunk_x: i32 = 0
+    pub chunk_z: i32 = 0
+    pub angle: f32 = 0.0
+}
+
+pub struct WaypointManager {
+    /// ServerWaypointManager.waypoints, in insertion order.
+    pub waypoints: Vec<WaypointEntry> = []
+    /// ServerWaypointManager.players: receiving player entity ids.
+    pub players: Vec<u64> = []
+    pub connections: Vec<WaypointConnection> = []
+    /// Last seen value of each source's waypoint_transmit_range > 0 check.
+    pub source_transmitting: Map<u64, bool> = Map.new()
+}
+
+/// The Waypoint.Icon.CODEC form of an icon: style, and the optional colour. A default icon with
+/// no colour has no data and is not saved.
+pub fn waypoint_icon_nbt(icon: commands.WaypointIcon) -> Option<nbt.Tag> {
+    if icon.style == commands.WAYPOINT_STYLE_DEFAULT && icon.color.is_none() { return .None }
+    let c = nbt.Compound.new()
+    c.put_string("style", icon.style)
+    if icon.color is .Some(color) { c.put_int("color", color) }
+    .Some(nbt.Tag.compound(move c))
+}
+
+pub fn waypoint_icon_from_nbt(c: nbt.Compound) -> commands.WaypointIcon {
+    let style = match c.get_str("style") {
+        .Some(s) => {
+            let text = s.to_owned()
+            if (try core.Identifier.parse(text)).is_ok() { text } else { commands.WAYPOINT_STYLE_DEFAULT }
+        },
+        .None => commands.WAYPOINT_STYLE_DEFAULT,
+    }
+    let color: Option<i32> = match c.get_i64("color") {
+        .Some(v) => .Some(v.to_i32()),
+        .None => .None,
+    }
+    commands.WaypointIcon { style, color }
+}
+
+pub fn waypoint_icon_from_tag(t: Option<nbt.Tag>) -> commands.WaypointIcon {
+    match t {
+        .Some(tag) => match tag.as_compound() {
+            .Some(c) => waypoint_icon_from_nbt(c.to_owned()),
+            .None => commands.WaypointIcon {},
+        },
+        .None => commands.WaypointIcon {},
+    }
+}
+
+priv fn World.waypoint_source(w: World, li: u64, id: u64) -> Option<WaypointSource> {
+    if w.player_index(id) is .Some(i) {
+        if w.players[i].level != li { return .None }
+        let p = w.players[i]
+        let range = w.gameplay.attribute_value(id, "minecraft:waypoint_transmit_range")
+        return .Some(WaypointSource {
+            id, uuid: p.uuid, x: p.x, y: p.y, z: p.z, first_tick: p.tracking.age == 0,
+            spectator: p.game_mode == 3, is_player: true, transmit_range: range,
+        })
+    }
+    let eid = handle_id(id)?
+    let found = w.levels[li].entities.get(eid)?
+    if found.is_removed() || !found.is_living() { return .None }
+    let range = found.living.attributes.get(gameplay.ATTR_WAYPOINT_TRANSMIT_RANGE)
+    .Some(WaypointSource {
+        id, uuid: found.uuid, x: found.pos.x, y: found.pos.y, z: found.pos.z,
+        first_tick: found.first_tick, spectator: false, is_player: false, transmit_range: range,
+    })
+}
+
+priv fn World.waypoint_receiver(w: World, li: u64, id: u64) -> Option<WaypointReceiver> {
+    let i = w.player_index(id)?
+    let p = w.players[i]
+    if p.level != li { return .None }
+    let range = w.gameplay.attribute_value(id, "minecraft:waypoint_receive_range")
+    .Some(WaypointReceiver {
+        id, x: p.x, y: p.y, z: p.z, spectator: p.game_mode == 3, receive_range: range,
+        center_x: p.center_x, center_z: p.center_z, view: effective_view(w.core, p),
+    })
+}
+
+pub fn World.waypoint_living(w: World, li: u64, id: u64) -> Option<commands.WaypointIcon> {
+    if w.player_index(id) is .Some(i) {
+        if w.players[i].level != li { return .None }
+        return .Some(w.players[i].waypoint_icon.clone())
+    }
+    let eid = handle_id(id)?
+    let found = w.levels[li].entities.get(eid)?
+    if found.is_removed() || !found.is_living() { return .None }
+    let tag = found.living.locator_bar_icon.clone()
+    .Some(waypoint_icon_from_tag(tag))
+}
+
+priv fn World.waypoint_living_exists(w: World, li: u64, id: u64) -> bool {
+    if w.player_index(id) is .Some(i) { return w.players[i].level == li }
+    let .Some(eid) = handle_id(id) else { return false }
+    match w.levels[li].entities.get(eid) {
+        .Some(e) => !e.is_removed() && e.is_living(),
+        .None => false,
+    }
+}
+
+priv fn World.waypoint_transmit_range(w: World, li: u64, id: u64) -> f64 {
+    if w.waypoint_source(li, id) is .Some(s) { return s.transmit_range }
+    0.0
+}
+
+priv fn World.waypoint_receive_range(w: World, li: u64, id: u64) -> f64 {
+    if w.waypoint_receiver(li, id) is .Some(r) { return r.receive_range }
+    0.0
+}
+
+priv fn waypoint_distance(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    let dx = ax - bx
+    let dy = ay - by
+    let dz = az - bz
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+priv fn World.waypoint_has_indirect_passenger(w: World, li: u64, source: WaypointSource, receiver: u64) -> bool {
+    if source.is_player { return false }
+    let stack: Vec<i32> = []
+    if handle_id(source.id) is .Some(id) { stack.push(id) }
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? return false
+        let .Some(e) = w.levels[li].entities.get(cur) else { continue }
+        for p in e.passengers.clone() {
+            if p.to_u64() == receiver { return true }
+            stack.push(p)
+        }
+    }
+    false
+}
+
+priv fn World.waypoint_source_ignores(w: World, li: u64, source: WaypointSource, receiver: WaypointReceiver) -> bool {
+    if receiver.spectator { return false }
+    if !source.spectator && !w.waypoint_has_indirect_passenger(li, source, receiver.id) {
+        let range = std.num.min(source.transmit_range, receiver.receive_range)
+        return waypoint_distance(source.x, source.y, source.z, receiver.x, receiver.y, receiver.z) >= range
+    }
+    true
+}
+
+priv fn waypoint_chunk_visible(receiver: WaypointReceiver, cx: i32, cz: i32) -> bool {
+    let dx = std.num.max(0i64, (cx.to_i64() - receiver.center_x.to_i64()).abs() - 1)
+    let dz = std.num.max(0i64, (cz.to_i64() - receiver.center_z.to_i64()).abs() - 1)
+    dx * dx + dz * dz < receiver.view.to_i64() * receiver.view.to_i64()
+}
+
+priv fn waypoint_track_packet(uuid: core.Uuid, style: str, color: Option<i32>, target: protocol.WaypointTarget) -> Vec<u8> {
+    coagulate.packets.tracked_waypoint(uuid, .Track, style, color, target)
+}
+
+priv fn waypoint_update_packet(uuid: core.Uuid, style: str, color: Option<i32>, target: protocol.WaypointTarget) -> Vec<u8> {
+    coagulate.packets.tracked_waypoint(uuid, .Update, style, color, target)
+}
+
+priv fn waypoint_untrack_packet(uuid: core.Uuid) -> Vec<u8> {
+    coagulate.packets.tracked_waypoint(uuid, .Untrack, commands.WAYPOINT_STYLE_DEFAULT, .None, .Empty)
+}
+
+priv fn World.waypoint_make_connection(w: World, li: u64, receiver: u64, source: u64) -> Option<WaypointConnection> {
+    if receiver == source { return .None }
+    let src = w.waypoint_source(li, source)?
+    if src.first_tick { return .None }
+    let rcv = w.waypoint_receiver(li, receiver)?
+    if w.waypoint_source_ignores(li, src, rcv) { return .None }
+    let icon = w.waypoint_living(li, source) ?? commands.WaypointIcon {}
+    let bx = src.x.floor().to_i32()
+    let by = src.y.floor().to_i32()
+    let bz = src.z.floor().to_i32()
+    let c = WaypointConnection {
+        receiver, source, uuid: src.uuid, icon_style: icon.style.clone(), icon_color: icon.color, kind: 0,
+        block_x: bx, block_y: by, block_z: bz,
+    }
+    let distance = waypoint_distance(src.x, src.y, src.z, rcv.x, rcv.y, rcv.z)
+    if distance > 332.0 {
+        c.kind = 2
+        // Vec3.rotateClockwise90 of receiver - source is (-dz, dy, dx).
+        c.angle = core.mth_atan2(rcv.x - src.x, -(rcv.z - src.z)).to_f32()
+    } else {
+        let scx = chunk_of(src.x)
+        let scz = chunk_of(src.z)
+        if !waypoint_chunk_visible(rcv, scx, scz) {
+            c.kind = 1
+            c.chunk_x = scx
+            c.chunk_z = scz
+        }
+    }
+    .Some(c)
+}
+
+priv fn World.waypoint_emit_connect(mut w: World, c: WaypointConnection) {
+    let target: protocol.WaypointTarget = match c.kind {
+        0 => .Block(core.Vec3i { x: c.block_x, y: c.block_y, z: c.block_z }),
+        1 => .Chunk { x: c.chunk_x, z: c.chunk_z },
+        _ => .Azimuth(c.angle),
+    }
+    let payload = waypoint_track_packet(c.uuid, c.icon_style, c.icon_color, target)
+    w.waypoint_out.push((c.receiver, payload))
+}
+
+priv fn World.waypoint_emit_disconnect(mut w: World, receiver: u64, uuid: core.Uuid) {
+    w.waypoint_out.push((receiver, waypoint_untrack_packet(uuid)))
+}
+
+priv fn World.waypoint_connection_index(w: World, li: u64, receiver: u64, source: u64) -> Option<u64> {
+    w.levels[li].waypoints.connections.find_index { c => c.receiver == receiver && c.source == source }
+}
+
+/// ServerWaypointManager.createConnection, including the replace of an existing connection
+/// without an untrack packet.
+priv fn World.waypoint_create_connection(mut w: World, li: u64, receiver: u64, source: u64) {
+    if receiver == source { return }
+    if !w.core.rules.flag("locator_bar") { return }
+    let .Some(c) = w.waypoint_make_connection(li, receiver, source) else { return }
+    let copy = WaypointConnection {
+        receiver: c.receiver, source: c.source, uuid: c.uuid, icon_style: c.icon_style.clone(), icon_color: c.icon_color,
+        kind: c.kind, block_x: c.block_x, block_y: c.block_y, block_z: c.block_z,
+        chunk_x: c.chunk_x, chunk_z: c.chunk_z, angle: c.angle,
+    }
+    w.waypoint_emit_connect(c)
+    if w.waypoint_connection_index(li, receiver, source) is .Some(k) {
+        w.levels[li].waypoints.connections[k] = copy
+    } else {
+        w.levels[li].waypoints.connections.push(copy)
+    }
+}
+
+pub fn World.waypoint_track_source(mut w: World, li: u64, source: u64, transmitting: bool) {
+    w.levels[li].waypoints.source_transmitting.insert(source, transmitting)
+    let existing = w.levels[li].waypoints.waypoints.find_index { e => e.id == source }
+    if existing is .None {
+        w.levels[li].waypoints.waypoints.push(WaypointEntry { id: source })
+    }
+    let receivers = w.levels[li].waypoints.players.clone()
+    for receiver in receivers {
+        if receiver == source { continue }
+        w.waypoint_create_connection(li, receiver, source)
+    }
+}
+
+pub fn World.waypoint_untrack_source(mut w: World, li: u64, source: u64) {
+    let keep: Vec<WaypointConnection> = []
+    for c in w.levels[li].waypoints.connections.clone() {
+        if c.source == source {
+            w.waypoint_emit_disconnect(c.receiver, c.uuid)
+        } else {
+            keep.push(c.clone())
+        }
+    }
+    w.levels[li].waypoints.connections = keep
+    let entries = w.levels[li].waypoints.waypoints.clone()
+    let remaining: Vec<WaypointEntry> = []
+    for e in entries {
+        if e.id != source { remaining.push(e.clone()) }
+    }
+    w.levels[li].waypoints.waypoints = remaining
+}
+
+pub fn World.waypoint_add_receiver(mut w: World, li: u64, receiver: u64) {
+    if w.levels[li].waypoints.players.contains(receiver) { return }
+    w.levels[li].waypoints.players.push(receiver)
+    let waypoints = w.levels[li].waypoints.waypoints.clone()
+    for e in waypoints {
+        if e.id == receiver { continue }
+        w.waypoint_create_connection(li, receiver, e.id)
+    }
+}
+
+/// ServerWaypointManager.addPlayer for player i.
+pub fn World.waypoint_add_player(mut w: World, i: u64) {
+    let li = w.players[i].level
+    let id = w.players[i].entity_id.to_u64()
+    if w.waypoint_receive_range(li, id) > 0.0 { w.waypoint_add_receiver(li, id) }
+    if w.waypoint_transmit_range(li, id) > 0.0 { w.waypoint_track_source(li, id, true) }
+}
+
+/// ServerWaypointManager.removePlayer for a player that left the level.
+pub fn World.waypoint_remove_player(mut w: World, li: u64, id: u64) {
+    let keep: Vec<WaypointConnection> = []
+    for c in w.levels[li].waypoints.connections.clone() {
+        if c.receiver == id {
+            w.waypoint_emit_disconnect(c.receiver, c.uuid)
+        } else {
+            keep.push(c.clone())
+        }
+    }
+    w.levels[li].waypoints.connections = keep
+    w.waypoint_untrack_source(li, id)
+    w.levels[li].waypoints.players.retain { p => p != id }
+}
+
+/// ServerWaypointManager.updateWaypoint for a transmitter.
+pub fn World.waypoint_update_source(mut w: World, li: u64, source: u64) {
+    if !(w.levels[li].waypoints.waypoints.any { e => e.id == source }) { return }
+    let receivers: Vec<u64> = []
+    let have: Vec<u64> = []
+    for c in w.levels[li].waypoints.connections.clone() {
+        if c.source == source {
+            receivers.push(c.receiver)
+            have.push(c.receiver)
+        }
+    }
+    let all_players = w.levels[li].waypoints.players.clone()
+    for receiver in receivers {
+        w.waypoint_update_connection(li, receiver, source)
+    }
+    for receiver in all_players {
+        if receiver == source || have.contains(receiver) { continue }
+        w.waypoint_create_connection(li, receiver, source)
+    }
+}
+
+/// ServerWaypointManager.updatePlayer for a receiver.
+pub fn World.waypoint_update_receiver(mut w: World, li: u64, receiver: u64) {
+    if !w.levels[li].waypoints.players.contains(receiver) { return }
+    let sources: Vec<u64> = []
+    let have: Vec<u64> = []
+    for c in w.levels[li].waypoints.connections.clone() {
+        if c.receiver == receiver {
+            sources.push(c.source)
+            have.push(c.source)
+        }
+    }
+    for source in sources {
+        w.waypoint_update_connection(li, receiver, source)
+    }
+    let waypoints = w.levels[li].waypoints.waypoints.clone()
+    for e in waypoints {
+        if e.id == receiver || have.contains(e.id) { continue }
+        w.waypoint_create_connection(li, receiver, e.id)
+    }
+}
+
+priv fn World.waypoint_update_connection(mut w: World, li: u64, receiver: u64, source: u64) {
+    let .Some(k) = w.waypoint_connection_index(li, receiver, source) else { return }
+    if !w.core.rules.flag("locator_bar") { return }
+    let c = w.levels[li].waypoints.connections[k].clone()
+    let kind = c.kind
+    let uuid = c.uuid
+    let style = c.icon_style.clone()
+    let color = c.icon_color
+    let bx = c.block_x
+    let by = c.block_y
+    let bz = c.block_z
+    let cx = c.chunk_x
+    let cz = c.chunk_z
+    let angle = c.angle
+
+    let .Some(src) = w.waypoint_source(li, source) else {
+        w.waypoint_emit_disconnect(receiver, uuid)
+        let _ = w.levels[li].waypoints.connections.remove(k) catch { std.NotFound { .. } => return }
+        return
+    }
+    let .Some(rcv) = w.waypoint_receiver(li, receiver) else {
+        w.waypoint_emit_disconnect(receiver, uuid)
+        let _ = w.levels[li].waypoints.connections.remove(k) catch { std.NotFound { .. } => return }
+        return
+    }
+    let ignores = w.waypoint_source_ignores(li, src, rcv)
+    let sbx = src.x.floor().to_i32()
+    let sby = src.y.floor().to_i32()
+    let sbz = src.z.floor().to_i32()
+    let scx = chunk_of(src.x)
+    let scz = chunk_of(src.z)
+    let broken = match kind {
+        0 => {
+            let dist = (sbx - bx).abs().to_i64() + (sby - by).abs().to_i64() + (sbz - bz).abs().to_i64()
+            dist > 1 || ignores
+        },
+        1 => {
+            let cdist = std.num.max((scx - cx).abs(), (scz - cz).abs())
+            !(cdist <= 1 && !ignores) || waypoint_chunk_visible(rcv, cx, cz)
+        },
+        _ => {
+            let distance = waypoint_distance(src.x, src.y, src.z, rcv.x, rcv.y, rcv.z)
+            ignores || waypoint_chunk_visible(rcv, scx, scz) || !(distance > 332.0)
+        },
+    }
+    if broken {
+        if w.waypoint_make_connection(li, receiver, source) is .Some(nc) {
+            let copy = WaypointConnection {
+                receiver: nc.receiver, source: nc.source, uuid: nc.uuid, icon_style: nc.icon_style.clone(), icon_color: nc.icon_color,
+                kind: nc.kind, block_x: nc.block_x, block_y: nc.block_y, block_z: nc.block_z,
+                chunk_x: nc.chunk_x, chunk_z: nc.chunk_z, angle: nc.angle,
+            }
+            w.waypoint_emit_connect(nc)
+            w.levels[li].waypoints.connections[k] = copy
+        } else {
+            w.waypoint_emit_disconnect(receiver, uuid)
+            let _ = w.levels[li].waypoints.connections.remove(k) catch { std.NotFound { .. } => return }
+        }
+        return
+    }
+    match kind {
+        0 => {
+            if sbx != bx || sby != by || sbz != bz {
+                let payload = waypoint_update_packet(uuid, style, color, .Block(core.Vec3i { x: sbx, y: sby, z: sbz }))
+                w.waypoint_out.push((receiver, payload))
+                w.levels[li].waypoints.connections[k].block_x = sbx
+                w.levels[li].waypoints.connections[k].block_y = sby
+                w.levels[li].waypoints.connections[k].block_z = sbz
+            }
+        },
+        1 => {
+            if scx != cx || scz != cz {
+                let payload = waypoint_update_packet(uuid, style, color, .Chunk { x: scx, z: scz })
+                w.waypoint_out.push((receiver, payload))
+                w.levels[li].waypoints.connections[k].chunk_x = scx
+                w.levels[li].waypoints.connections[k].chunk_z = scz
+            }
+        },
+        _ => {
+            let current = core.mth_atan2(rcv.x - src.x, -(rcv.z - src.z)).to_f32()
+            if (current - angle).abs() > 0.008726646f32 {
+                let payload = waypoint_update_packet(uuid, style, color, .Azimuth(current))
+                w.waypoint_out.push((receiver, payload))
+                w.levels[li].waypoints.connections[k].angle = current
+            }
+        },
+    }
+}
+
+priv fn World.waypoint_sync_level(mut w: World, li: u64) {
+    // ServerPlayer.onAttributeUpdated on waypoint_receive_range: addPlayer and removePlayer.
+    let players_now: Vec<u64> = []
+    for i in 0..w.players.len() {
+        if w.players[i].level != li { continue }
+        let id = w.players[i].entity_id.to_u64()
+        players_now.push(id)
+        let range = w.waypoint_receive_range(li, id)
+        let present = w.levels[li].waypoints.players.contains(id)
+        if range > 0.0 && !present {
+            w.waypoint_add_player(i)
+        } else if range <= 0.0 && present {
+            w.waypoint_remove_player(li, id)
+        }
+    }
+    let receivers = w.levels[li].waypoints.players.clone()
+    for id in receivers {
+        let still = match w.player_index(id) {
+            .Some(i) => w.players[i].level == li,
+            .None => false,
+        }
+        if !still { w.waypoint_remove_player(li, id) }
+    }
+
+    // Transmitters: every living entity in the level, and players, whose transmit range changed.
+    let living: Vec<u64> = []
+    for id in players_now { living.push(id) }
+    for id in w.levels[li].entities.tick_order.clone() {
+        if w.levels[li].entities.get(id) is .Some(e) && !e.is_removed() && e.is_living() {
+            living.push(id.to_u64())
+        }
+    }
+    let known: Vec<u64> = []
+    for k in w.levels[li].waypoints.source_transmitting.keys_view() { known.push(k) }
+    let stale: Vec<u64> = []
+    for k in known {
+        if !w.waypoint_living_exists(li, k) { stale.push(k) }
+    }
+    for k in stale {
+        let _ = w.levels[li].waypoints.source_transmitting.remove(k)
+    }
+    for id in living {
+        let active = w.waypoint_transmit_range(li, id) > 0.0
+        let was_active = w.levels[li].waypoints.source_transmitting.get(id) ?? false
+        if active != was_active {
+            if active {
+                w.waypoint_track_source(li, id, true)
+            } else {
+                w.waypoint_untrack_source(li, id)
+                w.levels[li].waypoints.source_transmitting.insert(id, false)
+            }
+        }
+    }
+    // Transmitters that were removed from the level.
+    let entries = w.levels[li].waypoints.waypoints.clone()
+    let gone: Vec<u64> = []
+    for e in entries {
+        if !w.waypoint_living_exists(li, e.id) { gone.push(e.id) }
+    }
+    for id in gone { w.waypoint_untrack_source(li, id) }
+}
+
+/// Once per tick: keep the managers in step with the entities, update connections, and collect the
+/// resulting packets.
+pub fn World.waypoint_tick(mut w: World) {
+    for li in 0..w.levels.len() {
+        w.waypoint_sync_level(li)
+        let waypoints = w.levels[li].waypoints.waypoints.clone()
+        for e in waypoints { w.waypoint_update_source(li, e.id) }
+        let receivers = w.levels[li].waypoints.players.clone()
+        for id in receivers { w.waypoint_update_receiver(li, id) }
+    }
+}
+
+/// Sends the queued waypoint packets to each player's outbox (commands).
+pub fn World.waypoint_deliver_to_outboxes(mut w: World) {
+    for (target, payload) in std.mem.take(mut w.waypoint_out) {
+        if w.player_index(target) is .Some(i) { w.players[i].outbox.push(payload.clone()) }
+    }
+}
+
+/// Sends the queued waypoint packets to the connections now.
+pub fn World.waypoint_deliver_out(mut w: World, mut out: Vec<Outgoing>) {
+    for (target, payload) in std.mem.take(mut w.waypoint_out) {
+        if w.player_index(target) is .Some(i) {
+            send(w.core, mut out, w.players[i].conn, [payload.clone()])
+        }
+    }
+}
+
+/// Routes queued waypoint packets: the packets for own go into payloads, the rest to their
+/// connections now.
+pub fn World.waypoint_deliver_join(mut w: World, own: u64, mut payloads: Vec<Vec<u8>>, mut out: Vec<Outgoing>) {
+    for (target, payload) in std.mem.take(mut w.waypoint_out) {
+        if target == own {
+            payloads.push(payload.clone())
+        } else if w.player_index(target) is .Some(i) {
+            send(w.core, mut out, w.players[i].conn, [payload.clone()])
+        }
+    }
+}
+
+/// MinecraftServer.onGameRuleChanged for locator_bar: enabled updates every receiver, disabled
+/// breaks all connections.
+pub fn World.waypoint_rule_changed(mut w: World, enabled: bool) {
+    if enabled {
+        for li in 0..w.levels.len() {
+            let receivers = w.levels[li].waypoints.players.clone()
+            for id in receivers { w.waypoint_update_receiver(li, id) }
+        }
+    } else {
+        for li in 0..w.levels.len() {
+            for c in w.levels[li].waypoints.connections.clone() {
+                w.waypoint_emit_disconnect(c.receiver, c.uuid)
+            }
+            let _ = std.mem.take(mut w.levels[li].waypoints.connections)
+        }
+    }
+}
+
+/// What /waypoint list reads from the manager.
+pub fn World.waypoint_list(w: World, li: u64) -> Vec<commands.WaypointInfo> {
+    let out: Vec<commands.WaypointInfo> = []
+    for e in w.levels[li].waypoints.waypoints.clone() {
+        if w.player_index(e.id) is .Some(i) {
+            if w.players[i].level != li { continue }
+            let p = w.players[i]
+            out.push(commands.WaypointInfo {
+                entity: e.id,
+                block_pos: commands.BlockPos { x: p.x.floor().to_i32(), y: p.y.floor().to_i32(), z: p.z.floor().to_i32() },
+            })
+        } else if handle_id(e.id) is .Some(eid) && w.levels[li].entities.get(eid) is .Some(f) && !f.is_removed() {
+            out.push(commands.WaypointInfo {
+                entity: e.id,
+                block_pos: commands.BlockPos { x: f.pos.x.floor().to_i32(), y: f.pos.y.floor().to_i32(), z: f.pos.z.floor().to_i32() },
+            })
+        }
+    }
+    out
+}
+
+/// /waypoint modify: change the icon of a living entity, untracking and tracking it around the
+/// edit as WaypointCommand.mutateIcon does.
+pub fn World.waypoint_set_icon(mut w: World, e: u64, icon: commands.WaypointIcon) -> bool {
+    let player_i = w.player_index(e)
+    let li = match player_i {
+        .Some(i) => w.players[i].level,
+        .None => {
+            let .Some(eid) = handle_id(e) else { return false }
+            let .Some(level) = w.entity_level(eid) else { return false }
+            let .Some(taken) = w.levels[level].entities.take(eid) else { return false }
+            if !taken.is_living() || taken.is_removed() {
+                w.levels[level].entities.put(taken)
+                return false
+            }
+            let target = taken
+            target.living.locator_bar_icon = waypoint_icon_nbt(icon)
+            w.levels[level].entities.put(target)
+            level
+        },
+    }
+    if w.player_index(e) is .Some(i) { w.players[i].waypoint_icon = icon.clone() }
+    w.waypoint_untrack_source(li, e)
+    let transmitting = w.waypoint_transmit_range(li, e) > 0.0
+    w.waypoint_track_source(li, e, transmitting)
+    true
+}

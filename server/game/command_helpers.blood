@@ -1,0 +1,114 @@
+// Small helpers of the commands host: the player index, messages to players and the admin log,
+// teleport, game mode change and the operator level packet.
+namespace coagulate.game
+
+// ---- Helpers on the world ----
+
+fn World.player_index(w: World, e: u64) -> Option<u64> {
+    let .Some(id) = handle_id(e) else { return .None }
+    w.players.find_index({ p => p.entity_id == id })
+}
+
+pub fn World.player_index_by_uuid(w: World, u: core.Uuid) -> Option<u64> {
+    w.players.find_index({ p => p.uuid == u })
+}
+
+fn World.operator_level(w: World, u: core.Uuid) -> Option<i32> {
+    for o in w.core.ops {
+        if o.uuid == u { return .Some(o.level) }
+    }
+    .None
+}
+
+/// A system message in a player's chat, sent on the next tick.
+pub fn World.send_system_chat(mut w: World, i: u64, msg: commands.Component) {
+    if w.players[i].chat.mode == .Hidden { return }
+    w.players[i].outbox.push(coagulate.packets.system_chat_text(protocol.Text.from_tag(msg.to_tag())))
+}
+
+/// A message to the server: an admin broadcast of the RCON source goes to the admin lines that
+/// the tick logs as "System chat: [Rcon: ...]"; other messages go to the log.
+pub fn World.log_system(mut w: World, msg: commands.Component) {
+    if msg.content is .Translatable { key, args, .. } {
+        if key == "chat.type.admin" && args.len() == 2 && args[0].plain() == "Rcon" {
+            w.core.admin.push(args[1].plain())
+            return
+        }
+    }
+    w.core.logs.push("System chat: ${msg.plain()}")
+}
+
+/// ServerPlayer.teleportTo for a player: the position packet carries the offsets for relative
+/// axes, and the chunk view follows the new position.
+pub fn World.teleport_player_to(mut w: World, i: u64, pos: commands.Vec3, y_rot: f32, x_rot: f32, relative: i32, reset_camera: bool) {
+    if reset_camera { w.spectator_camera_reset(i) }
+    let (ox, oy, oz, oyaw, opitch) = (w.players[i].x, w.players[i].y, w.players[i].z, w.players[i].yaw, w.players[i].pitch)
+    let x = if (relative & commands.REL_X) != 0 { ox + pos.x } else { pos.x }
+    let y = if (relative & commands.REL_Y) != 0 { oy + pos.y } else { pos.y }
+    let z = if (relative & commands.REL_Z) != 0 { oz + pos.z } else { pos.z }
+    let yaw = if (relative & commands.REL_Y_ROT) != 0 { oyaw + y_rot } else { y_rot }
+    let pitch = if (relative & commands.REL_X_ROT) != 0 { opitch + x_rot } else { x_rot }
+    let id = w.players[i].teleport_seq + 1
+    w.players[i].teleport_seq = id
+    w.players[i].pending_teleport = id
+    w.players[i].x = x
+    w.players[i].y = y
+    w.players[i].z = z
+    w.players[i].yaw = degrees_wrapped(yaw.to_f64()).to_f32()
+    w.players[i].pitch = std.num.clamp(degrees_wrapped(pitch.to_f64()), -90.0, 90.0).to_f32()
+    let payloads: Vec<Vec<u8>> = []
+    payloads.push(coagulate.packets.player_position(coagulate.packets.Teleport { id, x: pos.x, y: pos.y, z: pos.z, yaw: y_rot, pitch: x_rot, relative }))
+    let cx = chunk_of(x)
+    let cz = chunk_of(z)
+    if cx != w.players[i].center_x || cz != w.players[i].center_z {
+        w.players[i].center_x = cx
+        w.players[i].center_z = cz
+        payloads.push(coagulate.packets.set_chunk_cache_center(cx, cz))
+        update_view(w.core, w.levels[w.players[i].level], mut w.players[i], mut payloads)
+    }
+    for pl in move payloads {
+        w.players[i].outbox.push(pl)
+    }
+}
+
+/// ServerPlayer.setGameMode without the chat message (the gamemode command sends it).
+pub fn World.change_game_mode(mut w: World, i: u64, mode: u8) {
+    let uuid = w.players[i].uuid
+    if mode != gameplay.SPECTATOR { w.spectator_camera_reset(i) }
+    w.players[i].game_mode = mode
+    if mode == gameplay.SPECTATOR {
+        w.players[i].flying = true
+    } else if mode == gameplay.CREATIVE {
+        if w.players[i].flying && w.players[i].on_ground { w.players[i].flying = false }
+    } else {
+        w.players[i].flying = false
+    }
+    let flags = abilities_flags(mode, w.players[i].flying)
+    w.players[i].outbox.push(coagulate.packets.player_abilities(flags, 0.05, 0.1))
+    let info = coagulate.packets.player_info_game_mode(uuid, mode.to_i32())
+    for k in 0..w.players.len() {
+        w.players[k].outbox.push(info.clone())
+    }
+    w.players[i].outbox.push(coagulate.packets.game_event(3, mode.to_f32()))
+    w.players[i].outbox.push(coagulate.packets.player_abilities(flags, 0.05, 0.1))
+    // GameType.updatePlayerAbilities takes effect at once: gameplay's damage rules read the mode.
+    w.gameplay_sync(i)
+}
+
+/// The permission level a player gets in the entity event 24 + level.
+pub fn World.send_op_level(mut w: World, u: core.Uuid, level: i32) {
+    let .Some(i) = w.player_index_by_uuid(u) else { return }
+    let id = w.players[i].entity_id
+    let clamped = std.num.clamp(level, 0, 4).to_u8()
+    // PlayerList.sendPlayerPermissionLevel: the level event, then the command tree of that level.
+    w.players[i].outbox.push(coagulate.packets.entity_event(id, 24 + clamped))
+    w.players[i].outbox.push(coagulate.packets.commands(clamped))
+}
+
+/// The server's dead flag follows gameplay's health after a command hurt or killed the player.
+pub fn World.sync_player_death(mut w: World, e: u64) {
+    let .Some(i) = w.player_index(e) else { return }
+    if w.gameplay.players.get_view(e) is .Some(p) {
+        if p.is_dead() { w.players[i].dead = true }
+    }
+}

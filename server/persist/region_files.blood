@@ -252,26 +252,34 @@ pub fn save_roots(folder: str, all: [StoredChunk], now_s: u32) -> u64 needs { st
     }
     let published: Vec<(str, Option<Vec<u8>>)> = []
     let next_temporary: u64 = 0
+    // Only a replacement that completed goes on the list: a failed atomic write or rename leaves
+    // the old file as it was, so the rollback must not touch it.
     for staged_file in staged {
-        published.push((staged_file.path.clone(), staged_file.original.clone()))
         if (try std.sys.Fs.write_atomic(staged_file.path, staged_file.file.bytes())) is .Err(e) {
-            roll_back(published.view_of(), temporaries.view_of())
-            fail ChunkSaveError { message: "${staged_file.path}: ${e}" }
+            let unrestored = roll_back(published.view_of(), temporaries.view_of())
+            fail ChunkSaveError { message: "${staged_file.path}: ${e}${unrestored}" }
         }
+        published.push((staged_file.path.clone(), staged_file.original.clone()))
         for (external, _) in staged_file.externals {
             let temporary = temporaries[next_temporary].clone()
-            published.push(replaced[next_temporary].clone())
+            let before = replaced[next_temporary].clone()
             next_temporary += 1
             if (try std.sys.Fs.rename(temporary, external)) is .Err(e) {
-                roll_back(published.view_of(), temporaries.view_of())
-                fail ChunkSaveError { message: "${external}: ${e}" }
+                let unrestored = roll_back(published.view_of(), temporaries.view_of())
+                fail ChunkSaveError { message: "${external}: ${e}${unrestored}" }
             }
+            published.push(before)
         }
     }
+    for (path, _) in published {
+        drop_markers(path)?
+    }
+    // The new region header no longer points to an obsolete external file, so a file that cannot
+    // be removed is only left over: the save stays successful, as the published files are.
     for staged_file in staged {
         for external in staged_file.obsolete {
-            if io(try std.sys.Fs.exists(external), external)? {
-                io(try std.sys.Fs.remove(external), external)?
+            if (try std.sys.Fs.exists(external)).ok() == .Some(true) {
+                let _ = try std.sys.Fs.remove(external)
             }
         }
     }
@@ -279,22 +287,67 @@ pub fn save_roots(folder: str, all: [StoredChunk], now_s: u32) -> u64 needs { st
 }
 
 /// Puts back the files of a failed publication: each one gets its old bytes, or goes when it
-/// did not exist; the temporary files that are left go too.
-priv fn roll_back(published: [(str, Option<Vec<u8>>)], temporaries: [str]) needs { std.sys.Fs } {
+/// did not exist; the temporary files that are left go too. The old bytes go back only by an
+/// atomic replacement, never by a write in place, so that an interrupted rollback cannot damage
+/// a file. When a file cannot be put back, a marker next to it (RESTORE_SUFFIX with the old
+/// bytes, or REMOVE_SUFFIX) lets the next start put it back (recover_folder); the next
+/// publication of the file removes the marker. Returns the files that stay unrestored, for the
+/// error message.
+priv fn roll_back(published: [(str, Option<Vec<u8>>)], temporaries: [str]) -> str needs { std.sys.Fs } {
+    let unrestored = ""
     let i = published.len()
     while i > 0 {
         i -= 1
         let (path, before) = published[i].clone()
-        match before {
-            .Some(bytes) => {
-                // When the atomic replacement is refused, the old bytes go in place.
-                if (try std.sys.Fs.write_atomic(path, bytes.clone())).is_err() { let _ = try std.sys.Fs.write(path, bytes) }
+        let result: Result<(), std.sys.IoError> = match before {
+            .Some(bytes) => match try std.sys.Fs.write_atomic(path, bytes.clone()) {
+                .Ok(_) => Result.Ok(()),
+                .Err(_) => try std.sys.Fs.write_atomic("${path}${RESTORE_SUFFIX}", bytes),
             },
-            .None => { let _ = try std.sys.Fs.remove(path) },
+            .None => match try std.sys.Fs.remove(path) {
+                .Ok(_) => Result.Ok(()),
+                .Err(_) => try std.sys.Fs.write_atomic("${path}${REMOVE_SUFFIX}", []),
+            },
+        }
+        if result is .Err(e) {
+            unrestored = "${unrestored}; not restored: ${path}: ${e}"
         }
     }
     for t in temporaries {
         if (try std.sys.Fs.exists(t)).ok() == .Some(true) { let _ = try std.sys.Fs.remove(t) }
+    }
+    unrestored
+}
+
+pub const RESTORE_SUFFIX: str = ".coagulate-restore"
+pub const REMOVE_SUFFIX: str = ".coagulate-remove"
+
+/// Completes the rollbacks that a failed save left as markers in `folder` (see roll_back), before
+/// any file of the folder is read.
+pub fn recover_folder(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(folder)? {
+        return
+    }
+    for e in std.sys.Fs.list(folder)? {
+        let marker = std.path.join(folder, e.name)
+        if e.name.ends_with(RESTORE_SUFFIX) {
+            std.sys.Fs.rename(marker, marker[0..marker.len() - RESTORE_SUFFIX.len()].clone())?
+        } else if e.name.ends_with(REMOVE_SUFFIX) {
+            let target = marker[0..marker.len() - REMOVE_SUFFIX.len()].clone()
+            if std.sys.Fs.exists(target)? { std.sys.Fs.remove(target)? }
+            std.sys.Fs.remove(marker)?
+        }
+    }
+}
+
+/// A file that a publication replaced is current again: a rollback marker from an older failed
+/// save must not put it back at the next start.
+priv fn drop_markers(path: str) needs { std.sys.Fs } fails { ChunkSaveError } {
+    for suffix in [RESTORE_SUFFIX, REMOVE_SUFFIX] {
+        let marker = "${path}${suffix}"
+        if io(try std.sys.Fs.exists(marker), marker)? {
+            io(try std.sys.Fs.remove(marker), marker)?
+        }
     }
 }
 

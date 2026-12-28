@@ -74,6 +74,12 @@ either order. Use `None` to search the whole structure.
 Use the block context and level for the test dimension when you press a
 button, pull a lever or tick a block. `Structure.check_signal` rotates
 the position and uses the supplied world direction.
+Use `Structure.get_block_entity` with a predicate on the registered
+type name. `Structure.check_block_entity_data` checks the data after
+the type check. Both report the relative and absolute error position.
+Use `Structure.use_held_item_on_block` when the specified item is in
+the main hand. It moves the player to the bottom center of the block
+and aims at its center before item use.
 For `Structure.tick_precipitation`, supply a relative position to tick
 one column. Use `None` for all columns in the structure. Supply the
 level's biome weather data, rain state and snow accumulation limit.
@@ -84,12 +90,18 @@ pack order. The last definition for a name takes precedence. Then call
 `Environments.parse_instance` to resolve references and keep the name for
 batch messages. Cycles and expansions above 4096 nodes fail.
 The decoder supports named built-ins, nested `all_of`, `clock_time`,
-`weather`, `game_rules` and `difficulty`. It rejects other types and nesting
+`weather`, `game_rules`, `function` and `difficulty`. It rejects other types and nesting
 at depth 32. All rules must be available on the host before activation.
 Call `Environment.activate` with the test dimension after placement and
 `Activation.teardown` on completion or stop. Teardown restores the
 saved values in reverse order. It resets the weather cycle and reapplies
 the previous visible weather with a duration of 100000 ticks.
+
+For setup or teardown functions, use `Environment.activate_with_commands`
+and `CommandActivation.teardown`. Supply the command state, tree and a list
+for the names of functions that could not run. The source runs at level 2
+in the test dimension with output suppressed. The command ticker still
+rejects these environments before setup.
 
 Call `select_groups` with the instances selected by the command. A manual
 test runs only if all selected tests are manual. Use `Group.batches` to
@@ -101,11 +113,15 @@ The default is one attempt.
 A limit of zero or less permits unlimited attempts. If the halt option is
 set, the first failure stops the run even when attempts remain.
 
-The clock waits for all structure chunks to tick. It starts the test at
+The clock waits for entities to load and tick in each chunk that
+intersects the structure. It starts the test at
 tick zero and enters overtime after the last allowed tick.
 
 Call `Instance.loaded` after structure placement. Supply the previous
-attempt counts for a retry. Call `Run.advance` once per game tick. For
+attempt counts for a retry. For a block-based test in a level, call
+`Run.tick_blocks` once per tick with the block context and a list for
+log messages. It reads the signals after the start pulse.
+For a host that supplies its own signals, call `Run.advance` instead. For
 `Trigger`, activate the start block first. For both `Trigger` and
 `CheckBlocks`, read the signals and call `Run.check_blocks` in the same
 tick. For `LogAndReset`, log each triggered log block and reset it.
@@ -172,8 +188,11 @@ Verification runs four batches of 100 copies per instance, one per
 rotation. It keeps selection order across dimensions and environments,
 including manual instances. It uses
 ten columns and removes the previous batch before it reuses the grid.
-Call `TestTicker.remember_failure` for each failed instance. Repeated
-failures of one instance count once. `test runfailed true` selects only
+The ticker records failed instances. A missing function starts the test
+and reports an error on the next tick. Verification stops after all
+copies in the current tick finish that tick. The summary counts each
+failed attempt. The list for `test runfailed` stores each name once.
+`test runfailed true` selects only
 required tests. An empty selection retains the failures. A nonempty
 run clears them. An ordinary run groups tests by environment and
 dimension. Each dimension has its own grid. Groups run in first-seen
@@ -227,7 +246,9 @@ compares the values before it formats them for the failure message.
 For manual dispatch, use `Instance.callbacks` and call `due` once per
 test tick, after the start function and before sequences.
 `Run.tick_function` does this automatically. Use the same
-action ID to replace a single deadline. Each `each_tick` registration
+action ID to replace a single deadline. The automatic runner removes
+a one-shot action after it returns, including a new deadline that
+the action sets for itself. Each `each_tick` registration
 runs separately until the tick before the timeout. The host supplies
 the actions. The order of actions with equal deadlines is unverified.
 

@@ -60,8 +60,7 @@ pub fn EntityWorld.save_entity_nbt(w: EntityWorld, e: Entity) -> nbt.Compound {
 /// not a vehicle with exactly one player passenger.
 priv fn EntityWorld.should_be_saved(w: EntityWorld, e: Entity) -> bool {
     if e.is_removed() || e.vehicle.is_some() || !vanilla.entity.flag(e.type_id, .CanSerialize) { return false }
-    let players = e.passengers.find_index { p => w.players.any { q => q.id == p } }.is_some()
-    !(e.passengers.len() == 1 && players)
+    !(e.passengers.len() > 0 && w.count_player_passengers(e.id) == 1)
 }
 
 /// The root entities of chunk (cx, cz) that are saved (`storeChunkSections`' rootEntitiesToSave).
@@ -197,5 +196,148 @@ priv fn EntityWorld.unload_with_passengers(mut w: EntityWorld, id: i32, mut gone
     gone.push(id)
     for r in riders {
         w.unload_with_passengers(r, mut gone)
+    }
+}
+
+priv fn EntityWorld.root_vehicle_id(w: EntityWorld, id: i32) -> i32 {
+    let cur = id
+    loop {
+        let .Some(e) = w.get(cur) else { return cur }
+        match e.vehicle {
+            .Some(v) => cur = v,
+            .None => return cur,
+        }
+    }
+}
+
+/// `ServerPlayer.saveParentVehicle`: the `RootVehicle` compound `{Attach, Entity}` when the
+/// player rides a root vehicle with exactly one player passenger, else none.
+pub fn EntityWorld.parent_vehicle_tag(w: EntityWorld, player: i32) -> Option<nbt.Compound> {
+    let .Some(ride) = w.player_ride(player) else { return .None }
+    let .Some(vehicle) = w.get(ride.vehicle) else { return .None }
+    let root_id = w.root_vehicle_id(ride.vehicle)
+    let .Some(root) = w.get(root_id) else { return .None }
+    if w.count_player_passengers(root_id) != 1 { return .None }
+    let c = nbt.Compound.new()
+    c.put("Attach", uuid_tag(vehicle.uuid))
+    c.put("Entity", nbt.Tag.compound(w.save_with_passengers(root.to_owned())))
+    .Some(c)
+}
+
+/// `ServerPlayer.startRiding(vehicle, true, false)` for a player with no vehicle yet: the forced
+/// part skips the seat and boarding checks but keeps the vehicle checks.
+priv fn EntityWorld.force_player_ride(mut w: EntityWorld, player: i32, vehicle: i32) -> bool {
+    let .Some(vv) = w.get(vehicle) else { return false }
+    if !accepts_passengers(vv.to_owned()) { return false }
+    if w.self_and_passengers(player).contains(vehicle) { return false }
+    let up: Option<i32> = vv.vehicle
+    while up is .Some(u) {
+        if u == player { return false }
+        up = match w.get(u) {
+            .Some(next) => next.vehicle,
+            .None => .None,
+        }
+    }
+    if w.player_ride(player).is_some() { return false }
+    let .Some(mv) = w.take(vehicle) else { return false }
+    let m = mv
+    if !m.passengers.contains(player) {
+        // Entity.addPassenger: a player goes before a first passenger that is not a player.
+        if m.passengers.is_empty() || w.player_by_id(m.passengers[0]).is_some() {
+            m.passengers.push(player)
+        } else {
+            m.passengers.insert(0, player) catch { std.NotFound { .. } => m.passengers.push(player) }
+        }
+    }
+    if is_happy_ghast(m) && m.mob.active { w.happy_ghast_passenger_added(mut m, m.passengers.len() == 1) }
+    let at = m.pos
+    w.put(m)
+    w.rides.push(PlayerRide { player, vehicle, first_good: at, last_good: at })
+    true
+}
+
+/// `EntityType.loadEntityRecursive` with `addWithUUID` as the post-load step: the entity and
+/// each rider are added to the world as they load; a vehicle refuses a rider that it cannot take
+/// (the rider stays in the world by itself). Answers the root id, or -1 when the root does not
+/// load or its UUID is taken.
+priv fn EntityWorld.load_vehicle_tree(mut w: EntityWorld, mut lvl: world.Level, c: nbt.Compound, mut added: Vec<i32>) -> i32 {
+    let .Some(e) = w.load_from_nbt(c) else { return -1 }
+    let id = e.id
+    if !w.register(e) { return -1 }
+    added.push(id)
+    let .Some(riders) = c.get_list("Passengers") else { return id }
+    for t in riders {
+        let .Some(rc) = t.as_compound() else { continue }
+        let pid = w.load_vehicle_tree(mut lvl, rc.to_owned(), mut added)
+        if pid < 0 { continue }
+        let .Some(parent) = w.get(id) else { continue }
+        if !accepts_passengers(parent.to_owned()) { continue }
+        if w.self_and_passengers(pid).contains(id) { continue }
+        w.start_riding(mut lvl, pid, id)
+    }
+    id
+}
+
+priv fn EntityWorld.discard_vehicle_tree(mut w: EntityWorld, root_id: i32) {
+    for id in w.self_and_passengers(root_id) {
+        if w.take(id) is .Some(ev) {
+            let e = ev
+            e.set_removed(.Discarded)
+            w.put(e)
+        }
+    }
+}
+
+/// `ServerPlayer.loadAndSpawnParentVehicle`: loads the saved `RootVehicle` entity with its
+/// riders and starts the player riding the entity whose UUID is `Attach` (the root or an
+/// indirect passenger). When the player is not riding afterwards, the vehicle and its riders
+/// are discarded. Answers the ids that joined the world.
+pub fn EntityWorld.load_and_spawn_parent_vehicle(mut w: EntityWorld, mut lvl: world.Level, root_tag: nbt.Compound, player: i32) -> Vec<i32> {
+    let added: Vec<i32> = []
+    let entity_tag = match root_tag.get_compound("Entity") {
+        .Some(c) => c.to_owned(),
+        .None => nbt.Compound.new(),
+    }
+    let root_id = w.load_vehicle_tree(mut lvl, entity_tag, mut added)
+    if root_id < 0 { return added }
+    let attach: Option<core.Uuid> = match root_tag.get("Attach") {
+        .Some(t) => uuid_of_tag(t.to_owned()),
+        .None => .None,
+    }
+    if attach is .Some(target) {
+        let .Some(root) = w.get(root_id) else { return added }
+        let ride_id: i32 = -1
+        if root.uuid == target {
+            ride_id = root_id
+        } else {
+            for id in w.self_and_passengers(root_id) {
+                if id == root_id { continue }
+                if w.get(id) is .Some(e) && e.uuid == target {
+                    ride_id = id
+                    break
+                }
+            }
+        }
+        if ride_id >= 0 { let _ = w.force_player_ride(player, ride_id) }
+    }
+    if w.player_ride(player).is_none() { w.discard_vehicle_tree(root_id) }
+    added
+}
+
+/// `PlayerList.remove` mount part: the player stops riding; when the root vehicle has exactly
+/// one player passenger (the leaving player), it and all its entity passengers leave the world
+/// with `UNLOADED_WITH_PLAYER` (not saved and without drops).
+pub fn EntityWorld.detach_leaving_player(mut w: EntityWorld, mut lvl: world.Level, player: i32) {
+    let .Some(ride) = w.player_ride(player) else { return }
+    let root_id = w.root_vehicle_id(ride.vehicle)
+    let owned = w.count_player_passengers(root_id) == 1
+    let _ = w.player_stop_riding(mut lvl, player)
+    if !owned { return }
+    for id in w.self_and_passengers(root_id) {
+        if w.take(id) is .Some(ev) {
+            let e = ev
+            e.set_removed(.UnloadedWithPlayer)
+            w.put(e)
+        }
     }
 }

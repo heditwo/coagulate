@@ -17,13 +17,24 @@ pub fn World.gameplay_client_command(mut w: World, i: u64, body: [u8], mut out: 
     let r = protocol.Reader.new(body)
     let .Some(c) = (try protocol.ClientCommand.decode(mut r)).ok() else { return }
     match c.action {
-        .PerformRespawn => w.gameplay_respawn(i, false, mut out),
+        .PerformRespawn => {
+            if w.players[i].won_game {
+                w.gameplay_respawn(i, true, mut out)
+                // handleClientCommand: CHANGED_DIMENSION from the End to the overworld, whatever
+                // the respawn level is.
+                let pid = gp_id(w, i)
+                w.gameplay.fire_player(pid, "minecraft:changed_dimension", .Dimension { from: "minecraft:the_end", to: "minecraft:overworld" })
+                w.gameplay_flush(mut out)
+            } else {
+                w.gameplay_respawn(i, false, mut out)
+            }
+        },
         .RequestStats => {
             w.gameplay.request_stats(gp_id(w, i))
             w.gameplay_flush(mut out)
             w.gameplay_end_failed(mut out)
         },
-        .RequestGameRuleValues => {},
+        .RequestGameRuleValues => w.send_game_rule_values(i),
     }
 }
 
@@ -43,6 +54,10 @@ pub fn World.gameplay_sync_rules(mut w: World) {
     w.gameplay.rules.block_drops = r.flag("block_drops")
     w.gameplay.rules.send_command_feedback = r.flag("send_command_feedback")
     w.gameplay.rules.hardcore = w.core.settings.hardcore
+    // DedicatedServer.isUnderSpawnProtection: no protection while the operator list is empty.
+    w.gameplay.rules.spawn_protection = if w.core.ops.is_empty() { 0 } else { w.core.settings.spawn_protection }
+    w.gameplay.rules.spawn_x = w.core.spawn_x
+    w.gameplay.rules.spawn_z = w.core.spawn_z
     w.sleep_sync_inputs()
 }
 
@@ -58,7 +73,7 @@ fn World.respawn_spawn_info(w: World, i: u64, li: u64) -> protocol.SpawnInfo {
     }
     protocol.SpawnInfo {
         dimension_type: w.level_dimension_type_id(li), dimension: coagulate.packets.ident(w.levels[li].level.dimension.name),
-        game_mode: w.players[i].game_mode.to_i32(), previous_game_mode: -1, is_flat: w.is_flat_world(), death_location: death, portal_cooldown: 0,
+        game_mode: w.players[i].game_mode.to_i32(), previous_game_mode: -1, is_flat: w.is_flat_world(), death_location: death, portal_cooldown: w.players[i].portal_cooldown,
         sea_level: w.level_sea_level(li),
     }
 }
@@ -112,14 +127,14 @@ fn World.respawn_chunk_view(mut w: World, i: u64, mut payloads: Vec<Vec<u8>>) {
 
 /// The respawn anchor deplete sound of PlayerList.respawn, to the player only, when the respawn
 /// point that the player kept is a respawn anchor.
-priv fn World.respawn_anchor_sound(mut w: World, i: u64, keep_all: bool, mut payloads: Vec<Vec<u8>>) {
+priv fn World.respawn_anchor_sound(mut w: World, i: u64, li: u64, keep_all: bool, mut payloads: Vec<Vec<u8>>) {
     if keep_all { return }
     let .Some(c) = w.gameplay.respawn_config_of(gp_id(w, i)) else { return }
-    if c.dimension != w.levels[OVERWORLD].level.dimension.name { return }
-    let state = w.levels[OVERWORLD].level.block_at(c.x, c.y, c.z)
+    let .Some(ci) = w.level_index(c.dimension) else { return }
+    let state = w.levels[ci].level.block_at(c.x, c.y, c.z)
     if vanilla.block.block_of(state) != .Some(vanilla.id.block.RESPAWN_ANCHOR) { return }
     let sound = vanilla.Registry.SOUND_EVENT.entry_id("minecraft:block.respawn_anchor.deplete") ?? 0
-    let seed = w.levels[OVERWORLD].level.rng.next_long()
+    let seed = w.levels[li].level.rng.next_long()
     payloads.push(coagulate.packets.sound(sound, .Blocks, c.x.to_f64(), c.y.to_f64(), c.z.to_f64(), 1.0, 1.0, seed))
 }
 
@@ -127,7 +142,8 @@ priv fn World.respawn_anchor_sound(mut w: World, i: u64, keep_all: bool, mut pay
 priv fn World.respawn_hardcore_spectator(mut w: World, i: u64, mut payloads: Vec<Vec<u8>>, mut out: Vec<Outgoing>) {
     if !w.core.settings.hardcore || w.players[i].game_mode == gameplay.SPECTATOR { return }
     w.players[i].game_mode = gameplay.SPECTATOR
-    let flags = abilities_flags(gameplay.SPECTATOR)
+    w.players[i].flying = true
+    let flags = abilities_flags(gameplay.SPECTATOR, true)
     payloads.push(coagulate.packets.player_abilities(flags, 0.05, 0.1))
     let info = coagulate.packets.player_info_game_mode(w.players[i].uuid, gameplay.SPECTATOR.to_i32())
     for k in 0..w.players.len() {
@@ -145,47 +161,61 @@ pub fn World.gameplay_respawn(mut w: World, i: u64, keep_all: bool, mut out: Vec
     let id = gp_id(w, i)
     let .Some(p) = w.gameplay.players.get_view(id) else { return }
     if !keep_all && p.health > 0.0 { return }
+    let from_credits = w.players[i].won_game
     w.gameplay_sync_rules()
-    w.gameplay.refresh_block_caches(mut w.levels[OVERWORLD].level)
-    let mark = w.level_event_mark(OVERWORLD)
-    let target = match w.gameplay.find_respawn_block_position(mut w.levels[OVERWORLD].blocks, mut w.levels[OVERWORLD].level, id, !keep_all) {
-        .Found(t) => t,
-        .Missing => w.world_spawn_target(true),
-        .NoRespawnPoint => w.world_spawn_target(false),
+    let config_li: Option<u64> = match w.gameplay.respawn_config_of(id) {
+        .Some(c) => w.level_index(c.dimension),
+        .None => .None,
     }
-    w.gameplay_level_events(OVERWORLD, mark, mut out)
+    let search_li = config_li ?? OVERWORLD
+    w.gameplay.refresh_block_caches(mut w.levels[search_li].level)
+    let mark = w.level_event_mark(search_li)
+    let (tli, target) = w.player_respawn_target(i, !keep_all)
+    w.gameplay_level_events(search_li, mark, mut out)
+    let old_li = w.players[i].level
+    if !from_credits {
+        let dropped: Vec<Vec<u8>> = []
+        w.forget_player_chunks(i, mut dropped)
+        if !dropped.is_empty() { send(w.core, mut out, w.players[i].conn, dropped) }
+        w.player_left_level(i, old_li, mut out)
+    }
     // ServerLevel.removePlayerImmediately of the old player: its menus drop their stacks where it died.
     w.gameplay.player_removed(id, keep_all)
-    w.spawn_player_drops(w.players[i].level, w.entity_player_info(i), mut out)
+    w.spawn_player_drops(old_li, w.entity_player_info(i), mut out)
     let _ = w.gameplay.respawn(id, keep_all, target, w.unique_seed())
+    w.players[i].level = tli
+    w.players[i].won_game = false
+    w.players[i].flying = w.players[i].game_mode == gameplay.SPECTATOR
     w.players[i].dead = false
     w.players[i].loaded = false
+    let own_id = w.players[i].entity_id.to_u64()
+    w.players[i].portal_cooldown = 0
     let payloads: Vec<Vec<u8>> = []
+    w.waypoint_deliver_join(own_id, mut payloads, mut out)
     w.gameplay_events(mut payloads, i, mut out)
     if target.missing_block { payloads.push(coagulate.packets.game_event(GAME_EVENT_NO_RESPAWN_BLOCK, 0.0)) }
-    payloads.push(coagulate.packets.play_out(.Respawn(protocol.Respawn { spawn: w.respawn_spawn_info(i, OVERWORLD), data_kept: if keep_all { 1 } else { 0 } })))
+    payloads.push(coagulate.packets.play_out(.Respawn(protocol.Respawn { spawn: w.respawn_spawn_info(i, tli), data_kept: if keep_all { 1 } else { 0 } })))
     w.respawn_teleport(i, target, mut payloads)
     payloads.push(coagulate.packets.set_default_spawn_position(w.core.spawn_x, w.core.spawn_y, w.core.spawn_z))
-    payloads.push(coagulate.packets.change_difficulty(w.core.settings.difficulty, false))
+    payloads.push(coagulate.packets.change_difficulty(w.core.settings.difficulty, w.core.settings.difficulty_locked))
     w.gameplay.respawn_sync(id)
     w.gameplay_events(mut payloads, i, mut out)
-    payloads.push(coagulate.packets.post_effects_none())
-    w.level_info_payloads(OVERWORLD, mut payloads)
+    w.send_post_effects_now(i, mut payloads)
+    w.level_info_payloads(tli, mut payloads)
     let level = std.num.clamp(w.player_op_level(i), 0, 4).to_u8()
     payloads.push(coagulate.packets.entity_event(w.players[i].entity_id, 24 + level))
     payloads.push(coagulate.packets.commands(level))
+    w.waypoint_add_player(i)
+    w.waypoint_deliver_join(own_id, mut payloads, mut out)
     w.respawn_chunk_view(i, mut payloads)
+    send(w.core, mut out, w.players[i].conn, payloads)
+    w.gameplay.update_sleeping_players()
+    let last: Vec<Vec<u8>> = []
     w.gameplay_sync(i)
     w.gameplay.join_sync(id)
-    w.gameplay_events(mut payloads, i, mut out)
-    w.respawn_anchor_sound(i, keep_all, mut payloads)
-    w.respawn_hardcore_spectator(i, mut payloads, mut out)
-    send(w.core, mut out, w.players[i].conn, payloads)
+    w.gameplay_events(mut last, i, mut out)
+    w.respawn_anchor_sound(i, tli, keep_all, mut last)
+    if !keep_all { w.respawn_hardcore_spectator(i, mut last, mut out) }
+    send(w.core, mut out, w.players[i].conn, last)
     w.gameplay_end_failed(mut out)
-}
-
-/// TeleportTransition.createDefault and missingRespawnBlock: PlayerSpawnFinder runs only here.
-priv fn World.world_spawn_target(mut w: World, missing_block: bool) -> gameplay.RespawnTarget {
-    let (x, y, z) = w.find_player_spawn()
-    gameplay.WorldSpawn { x, y, z }.target(missing_block)
 }

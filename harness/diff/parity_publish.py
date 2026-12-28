@@ -71,6 +71,15 @@ def validate_execution(latest, binary):
             or not 0 <= unsupported <= latest["missing"]
             or not latest["sampled"] - latest["missing"] <= verified <= latest["sampled"] - unsupported):
         raise ValueError("Invalid sample execution metadata")
+    reasons = latest.get("missing_by_reason")
+    if (not isinstance(reasons, dict)
+            or reasons.keys() != {"unsupported", "batch_error", "unstarted", "incomplete_evidence"}
+            or any(type(count) is not int or count < 0 for count in reasons.values())
+            or sum(reasons.values()) != latest["missing"]
+            or reasons["unsupported"] != unsupported
+            or reasons["incomplete_evidence"] != verified - (latest["sampled"] - latest["missing"])
+            or (latest["stop_reason"] == "queues_exhausted" and reasons["unstarted"])):
+        raise ValueError("Invalid missing probe counts")
 
 
 def publish(run, commit):

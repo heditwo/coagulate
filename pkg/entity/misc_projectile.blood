@@ -142,10 +142,15 @@ priv fn EntityWorld.spit_hit(mut w: EntityWorld, mut lvl: world.Level, mut bcx: 
                 _ => ProjectileBase {},
             }
             if w.owner_is_mob(b) {
-                let .Some(t) = w.take(id) else { return }
-                let target = t
-                let _ = w.hurt(mut lvl, mut target, .Spit, 1.0)
-                w.put(target)
+                let src = w.projectile_damage_source(e, .Spit)
+                if w.player_by_id(id) is .Some(p) {
+                    w.out.push(.PlayerHurt { player: p.id, source: src, amount: 1.0, push: ZERO, resisted: false })
+                } else {
+                    let .Some(t) = w.take(id) else { return }
+                    let target = t
+                    let _ = w.hurt_with_source(mut lvl, mut target, src, 1.0)
+                    w.put(target)
+                }
             }
         },
         .Block(bh) => {
@@ -158,6 +163,27 @@ priv fn EntityWorld.spit_hit(mut w: EntityWorld, mut lvl: world.Level, mut bcx: 
 }
 
 /// `EvokerFangs.tick` on the server.
+/// `EvokerFangs.getOwner`: the living owner by its saved UUID.
+priv fn EntityWorld.fangs_owner(w: EntityWorld, s: FangsState) -> Option<Entity> {
+    let .Some(u) = s.owner else { return .None }
+    let .Some(id) = w.find_uuid(u) else { return .None }
+    let .Some(o) = w.get(id) else { return .None }
+    if !o.is_living() { return .None }
+    .Some(o.to_owned())
+}
+
+/// `EvokerFangs.dealDamageTo` for a player.
+priv fn EntityWorld.fangs_hit_player(mut w: EntityWorld, e: Entity, owner: Option<Entity>, p: PlayerInfo) {
+    if p.dead || p.health <= 0.0f32 { return }
+    let src = match owner {
+        .Some(o) => {
+            if w.is_allied_to(o, p.id) { return }
+            DamageSource { kind: .IndirectMagic, entity: .Some(o.id), direct: .Some(e.id), direct_type: e.type_id }
+        },
+        .None => DamageSource { kind: .Magic },
+    }
+    w.out.push(.PlayerHurt { player: p.id, source: src, amount: 6.0, push: ZERO, resisted: false })
+}
 pub fn EntityWorld.tick_evoker_fangs(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
     w.base_tick(mut lvl, mut e)
     let s = match e.kind {
@@ -167,14 +193,33 @@ pub fn EntityWorld.tick_evoker_fangs(mut w: EntityWorld, mut lvl: world.Level, m
     s.warmup = s.warmup.wrapping_sub(1)
     if s.warmup < 0 {
         if s.warmup == -8 {
-            for id in w.entities_in(e.bb.inflate(0.2, 0.0, 0.2), e.id) {
+            let owner = w.fangs_owner(s)
+            let area = e.bb.inflate(0.2, 0.0, 0.2)
+            for id in w.entities_in(area, e.id) {
                 let .Some(t) = w.take(id) else { continue }
                 let target = t
-                // TODO: with an owner the damage is indirect magic and skips allies of the owner.
-                if target.is_living() && target.is_alive() && !target.permanently_invulnerable && target.id != s.owner_id {
-                    let _ = w.hurt(mut lvl, mut target, if s.owner.is_some() { .IndirectMagic } else { .Magic }, 6.0)
+                let is_owner = match owner {
+                    .Some(o) => o.id == target.id,
+                    .None => false,
+                }
+                if target.is_living() && target.is_alive() && !target.permanently_invulnerable && !is_owner {
+                    match owner {
+                        .Some(o) => {
+                            if !w.is_allied_to_entity(o, target) {
+                                // TODO: EnchantmentHelper.doPostAttackEffects after a successful hurt.
+                                let src = DamageSource { kind: .IndirectMagic, entity: .Some(o.id), direct: .Some(e.id), direct_type: e.type_id }
+                                let _ = w.hurt_with_source(mut lvl, mut target, src, 6.0)
+                            }
+                        },
+                        .None => { let _ = w.hurt(mut lvl, mut target, .Magic, 6.0) },
+                    }
                 }
                 w.put(target)
+            }
+            // Coagulate gap: the players come after the entities of the area (vanilla keeps them
+            // in the same section lists).
+            for p in w.players.clone() {
+                if !p.spectator && p.bb.intersects(area) { w.fangs_hit_player(e, owner, p) }
             }
         }
         if !s.sent_spike_event {
@@ -465,16 +510,22 @@ pub fn EntityWorld.tick_shulker_bullet(mut w: EntityWorld, mut lvl: world.Level,
 priv fn EntityWorld.shulker_hit(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity, hit: Hit) needs { blocks.Host } {
     match hit {
         .Entity { id, .. } => {
-            let .Some(t) = w.take(id) else { return }
-            let target = t
             let owner_id = shulker_state(e).base.owner_id
             let owner: Option<i32> = if owner_id != 0 && w.is_living_id(owner_id) { .Some(owner_id) } else { .None }
-            let src = DamageSource { kind: .MobProjectile, entity: owner, direct: .Some(e.id) }
-            if w.hurt_with_source(mut lvl, mut target, src, 4.0) && target.is_living() {
-                let _ = w.add_effect(mut target, EffectInstance { effect: vanilla.id.mob_effect.LEVITATION, duration: 200 })
+            let src = DamageSource { kind: .MobProjectile, entity: owner, direct: .Some(e.id), direct_type: e.type_id }
+            if w.player_by_id(id) is .Some(p) {
+                w.out.push(.PlayerHurt { player: p.id, source: src, amount: 4.0, push: ZERO, resisted: false })
+                // TODO: levitation applies only when the hurt succeeds (the server applies it later).
+                w.out.push(.PlayerEffect { player: p.id, source: owner ?? e.id, effect: vanilla.id.mob_effect.LEVITATION, amplifier: 0, duration: 200 })
+            } else {
+                let .Some(t) = w.take(id) else { return }
+                let target = t
+                if w.hurt_with_source(mut lvl, mut target, src, 4.0) && target.is_living() {
+                    let _ = w.add_effect(mut target, EffectInstance { effect: vanilla.id.mob_effect.LEVITATION, duration: 200 })
+                }
+                w.shulker_resolve_pending(mut lvl, mut target)
+                w.put(target)
             }
-            w.shulker_resolve_pending(mut lvl, mut target)
-            w.put(target)
         },
         .Block(b) => {
             if is_air(block(mut lvl, b.x, b.y, b.z)) { return }

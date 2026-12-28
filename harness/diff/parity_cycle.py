@@ -32,6 +32,9 @@ def verify_binary(image, digest):
 
 
 def run(out, commit, deadline):
+    problem = parity_lab.orchestrate.output_folder_problem(out)
+    if problem:
+        raise ValueError(problem)
     started = datetime.now(timezone.utc)
     out.mkdir()
     parity_lab.PROJECT = "coagulate-harness-cycle"
@@ -51,6 +54,7 @@ def run(out, commit, deadline):
     write(out / "unsupported.json", unsupported)
     write(out / "planned.json", {key: len(parts) for key, parts in batches.items()})
     statuses = {}
+    batch_errors = 0
     stopped = "queues_exhausted"
     for number, (queue, index, probes) in enumerate(parity_schedule.schedule(batches)):
         if time.time() >= deadline:
@@ -75,6 +79,7 @@ def run(out, commit, deadline):
             batch_reads.check_roster(folder, probes, image)
             batch = {row["id"]: row["status"] for row in report["parity"]}
         except (*parity_lab.LAB_ERRORS, subprocess.TimeoutExpired, TypeError, AttributeError, StopIteration) as error:
+            batch_errors += len(probes)
             write(out / f"{number:04d}-error.json", {"queue": queue, "index": index,
                   "probes": [probe["id"] for probe in probes], "error": str(error),
                   "type": type(error).__name__, "traceback": traceback.format_exc()})
@@ -85,6 +90,15 @@ def run(out, commit, deadline):
     if not any(status != "missing" for status in statuses.values()):
         raise RuntimeError("no candidate evidence; keep the previous report")
     latest, sample = parity_sample.report(commit, seed, populations, selected, statuses)
+    unstarted = len(selected) - len(unsupported) - len(statuses) - batch_errors
+    if unstarted < 0 or (stopped == "queues_exhausted" and unstarted):
+        raise RuntimeError("Scheduled probe counts disagree with the sample")
+    latest["missing_by_reason"] = {
+        "unsupported": len(unsupported),
+        "batch_error": batch_errors,
+        "unstarted": unstarted,
+        "incomplete_evidence": sum(status == "missing" for status in statuses.values()),
+    }
     latest.update(candidate_sha256=digest, started_at=started.isoformat(), stop_reason=stopped,
                   unsupported=len(unsupported), verified_rows=len(statuses))
     write(out / "sample.json", sample)

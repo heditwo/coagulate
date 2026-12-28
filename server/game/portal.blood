@@ -1,0 +1,779 @@
+// Nether and End portal travel and the server side of the portal processor: entry detection,
+// the destination transition and moving players and entities between levels (vanilla
+// Entity.handlePortal, NetherPortalBlock and EndPortalBlock).
+namespace coagulate.game
+
+/// The owner marker of a PORTAL ticket in the chunk map.
+priv const PORTAL_TICKET_OWNER: i64 = -2
+/// TicketType.PORTAL timeout in ticks.
+priv const PORTAL_TICKET_TICKS: i64 = 301
+
+/// Where a portal sends an entity: the destination level, the absolute position and rotation,
+/// and the post transitions (the level event 1032 sound and the PORTAL chunk ticket).
+struct Arrival {
+    li: u64
+    x: f64
+    y: f64
+    z: f64
+    yaw: f32
+    pitch: f32
+    sound: bool
+    ticket: bool
+    missing_block: bool
+}
+
+/// The level's world border as pkg/portal checks it.
+fn World.portal_border(w: World, li: u64) -> portal.Border {
+    let b = w.levels[li].level.border
+    portal.Border.of(b.center_x, b.center_z, b.size)
+}
+
+/// The chunk coordinates of the block box (inclusive).
+pub fn box_chunks(x0: i32, z0: i32, x1: i32, z1: i32) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    for cx in (x0 >> 4)..=(x1 >> 4) {
+        for cz in (z0 >> 4)..=(z1 >> 4) {
+            out.push((cx, cz))
+        }
+    }
+    out
+}
+
+/// Loads the given chunks synchronously with one-tick UNKNOWN tickets (vanilla loads the chunks
+/// that portal travel reads and writes; pkg/portal reports the missing ones instead).
+pub fn World.load_portal_chunks(mut w: World, li: u64, chunks: Vec<(i32, i32)>) {
+    let added = false
+    for c in chunks {
+        if !w.levels[li].chunks.map.is_full(c.0, c.1) {
+            w.levels[li].chunks.map.add_ticket(world.Ticket { kind: .Unknown, x: c.0, z: c.1, level: world.LEVEL_FULL, timed: true, ticks_left: 0 })
+            added = true
+        }
+    }
+    if added { w.apply_tickets(li) }
+}
+
+/// PoiManager.ensureLoadedAndValid: the saved POI records of the chunks of the square are read
+/// into the level's POI storage without loading their terrain. A chunk in the level keeps its
+/// live POI records.
+priv fn World.load_portal_poi(mut w: World, li: u64, ax: i32, az: i32, radius: i32) {
+    let cr = radius / 16 + 1
+    let ccx = ax >> 4
+    let ccz = az >> 4
+    let .Some(m) = w.levels[li].chunks.extra_disk.get_view("poi") else { return }
+    for cx in (ccx - cr)..=(ccx + cr) {
+        for cz in (ccz - cr)..=(ccz + cr) {
+            if w.levels[li].level.has_chunk(cx, cz) { continue }
+            let .Some(root) = (try m.get(world.chunk_key(cx, cz))).ok() else { continue }
+            w.levels[li].level.load_poi_chunk(cx, cz, root)
+        }
+    }
+}
+
+/// The nether portal POI records of the square around (ax, az).
+priv fn World.portal_poi_candidates(w: World, li: u64, ax: i32, az: i32, radius: i32) -> Vec<core.BlockPos> {
+    let kind = world.poi_type("nether_portal")
+    let out: Vec<core.BlockPos> = []
+    for key in w.levels[li].level.poi.sections.keys() {
+        let .Some(list) = w.levels[li].level.poi.sections.get_view(key) else { continue }
+        for r in list {
+            if r.kind != kind { continue }
+            if (r.pos.x - ax).abs() > radius || (r.pos.z - az).abs() > radius { continue }
+            out.push(r.pos)
+        }
+    }
+    out
+}
+
+/// The source portal's axis and the entity's offset on it.
+priv fn World.portal_source_offset(mut w: World, li: u64, px: i32, py: i32, pz: i32, ex: f64, ey: f64, ez: f64, ew: f32, eh: f32) -> (bool, portal.Offset) {
+    w.load_portal_chunks(li, box_chunks(px - 21, pz - 21, px + 21, pz + 21))
+    let state = w.levels[li].level.block_at(px, py, pz)
+    let axis = portal.horizontal_axis(state) ?? true
+    let .Some(rect) = portal.largest_rectangle(mut w.levels[li].level, px, py, pz, axis, 21, 21) else {
+        return (axis, portal.Offset { right: 0.5, up: 0.0, forward: 0.0 })
+    }
+    (axis, portal.relative_position(rect, axis, ex, ey, ez, ew, eh))
+}
+
+/// The dimension facts of a level's dimension type.
+priv fn World.level_portal_facts(w: World, li: u64) -> portal.DimensionFacts {
+    let d = w.levels[li].level.dimension
+    portal.facts(d.type_name) ?? portal.DimensionFacts { coordinate_scale: 1.0, logical_height: d.height.to_i32() }
+}
+
+/// The nether portal destination (NetherPortalBlock.getPortalDestination): the exit portal, or
+/// a new one built near the scaled position.
+priv fn World.nether_arrival(mut w: World, src_li: u64, spectator: bool, ex: f64, ey: f64, ez: f64, old_yaw: f32, old_pitch: f32, ew: f32, eh: f32, px: i32, py: i32, pz: i32) -> Option<Arrival> needs { blocks.Host } {
+    let dest_li: u64 = if w.levels[src_li].level.dimension.id is .Nether { OVERWORLD } else { NETHER }
+    let dst_facts = w.level_portal_facts(dest_li)
+    let scale = portal.teleportation_scale(w.level_portal_facts(src_li), dst_facts)
+    let to_nether = w.levels[dest_li].level.dimension.id is .Nether
+    let radius: i32 = if to_nether { 16 } else { 128 }
+    let border = w.portal_border(dest_li)
+    let approx = border.clamp_block(ex * scale, ey, ez * scale)
+    let (ax, ay, az) = approx
+
+    let (source_axis, offset) = w.portal_source_offset(src_li, px, py, pz, ex, ey, ez, ew, eh)
+
+    w.load_portal_poi(dest_li, ax, az, radius)
+    let candidates = w.portal_poi_candidates(dest_li, ax, az, radius)
+    let inside: Vec<core.BlockPos> = []
+    let chunks: Vec<(i32, i32)> = []
+    for c in candidates {
+        if border.contains_block(c.x, c.z) {
+            inside.push(c)
+            chunks.push((c.x >> 4, c.z >> 4))
+        }
+    }
+    w.load_portal_chunks(dest_li, chunks)
+    let search = portal.closest_portal(mut w.levels[dest_li].level, border, inside, ax, ay, az)
+    let exit_rect: Option<portal.Rect> = match search {
+        .Found(pos) => {
+            let state = w.levels[dest_li].level.block_at(pos.x, pos.y, pos.z)
+            let axis_x = portal.horizontal_axis(state) ?? true
+            w.load_portal_chunks(dest_li, box_chunks(pos.x - 21, pos.z - 21, pos.x + 21, pos.z + 21))
+            portal.largest_rectangle(mut w.levels[dest_li].level, pos.x, pos.y, pos.z, axis_x, 21, 21)
+        },
+        _ => {
+            if spectator {
+                .None
+            } else {
+                let b = portal.portal_chunk_box(ax, az, source_axis)
+                w.load_portal_chunks(dest_li, box_chunks(b.0 * 16, b.1 * 16, b.2 * 16, b.3 * 16))
+                portal.create_portal(mut w.levels[dest_li].blocks, mut w.levels[dest_li].level, dst_facts.logical_height, border, ax, ay, az, source_axis)
+            }
+        },
+    }
+    let .Some(rect) = exit_rect else { return .None }
+    w.load_portal_chunks(dest_li, box_chunks(rect.x, rect.z, rect.x + rect.width, rect.z + rect.height))
+    let .Some((tx, ty, tz, rotation)) = portal.exit_target(mut w.levels[dest_li].level, rect, source_axis, offset, ew, eh) else { return .None }
+    let (tx, ty, tz) = w.portal_free_target(dest_li, tx, ty, tz, ew, eh)
+    .Some(Arrival { li: dest_li, x: tx, y: ty, z: tz, yaw: old_yaw + rotation, pitch: std.f32.clamp(old_pitch, -90.0, 90.0), sound: true, ticket: true, missing_block: false })
+}
+
+/// PortalShape.findCollisionFreePosition: when the entity fits in the portal, the closest
+/// position to the exit center whose occupied box does not touch a block collision shape.
+priv fn World.portal_free_target(mut w: World, li: u64, tx: f64, ty: f64, tz: f64, ew: f32, eh: f32) -> (f64, f64, f64) {
+    if ew > 4.0f32 || eh > 4.0f32 { return (tx, ty, tz) }
+    let wf = ew.to_f64()
+    let hf = eh.to_f64()
+    let half = hf / 2.0
+    let center = core.Vec3 { x: tx, y: ty + half, z: tz }
+    let eps = 1.0e-6
+    let allowed = core.aabb(center.x - wf / 2.0 - eps, center.y - eps, center.z - wf / 2.0 - eps, center.x + wf / 2.0 + eps, center.y + 1.0 + eps, center.z + wf / 2.0 + eps)
+    let search = allowed.inflate(wf, hf, wf)
+    let collisions = w.levels[li].entities.block_collisions(mut w.levels[li].level, search)
+    let border = w.portal_border(li)
+    let margin = 0.00001f32.to_f64()
+    let boxes: Vec<core.Aabb> = []
+    for s in collisions {
+        let (min_x, max_x) = (w.levels[li].entities.shapes.min(s, core.Axis.X), w.levels[li].entities.shapes.max(s, core.Axis.X))
+        let (min_z, max_z) = (w.levels[li].entities.shapes.min(s, core.Axis.Z), w.levels[li].entities.shapes.max(s, core.Axis.Z))
+        if !(border.contains(min_x, min_z) && border.contains(max_x - margin, max_z - margin)) { continue }
+        for b in w.levels[li].entities.shapes.boxes(s) {
+            boxes.push(b.inflate(wf / 2.0, hf / 2.0, wf / 2.0))
+        }
+    }
+    let allowed_boxes: Vec<core.Aabb> = [allowed]
+    let allowed_shape = w.levels[li].entities.shapes.or_boxes(allowed_boxes)
+    let coll_shape = w.levels[li].entities.shapes.or_boxes(boxes)
+    let free = w.levels[li].entities.shapes.join(allowed_shape, coll_shape, world.OP_ONLY_FIRST)
+    let best: Option<core.Vec3> = .None
+    let best_d = 0.0
+    for b in w.levels[li].entities.shapes.boxes(free) {
+        let cx = std.f64.clamp(center.x, b.min_x, b.max_x)
+        let cy = std.f64.clamp(center.y, b.min_y, b.max_y)
+        let cz = std.f64.clamp(center.z, b.min_z, b.max_z)
+        let dx = center.x - cx
+        let dy = center.y - cy
+        let dz = center.z - cz
+        let d = dx * dx + dy * dy + dz * dz
+        if best.is_none() || d < best_d {
+            best = .Some(core.Vec3 { x: cx, y: cy, z: cz })
+            best_d = d
+        }
+    }
+    match best {
+        .Some(p) => (p.x, p.y - half, p.z),
+        .None => (tx, ty, tz),
+    }
+}
+
+/// The End portal destination (EndPortalBlock.getPortalDestination). For a player leaving the
+/// End, the caller computes the respawn transition (respawn anchor, bed or the world spawn).
+priv fn World.end_arrival(mut w: World, src_li: u64, is_player: bool, spectator: bool, ex: f64, ey: f64, ez: f64, old_yaw: f32, old_pitch: f32) -> Option<Arrival> needs { blocks.Host } {
+    if w.levels[src_li].level.dimension.id is .End {
+        if is_player { return .None }
+        let spawn = (w.core.spawn_x, w.core.spawn_y, w.core.spawn_z)
+        w.load_portal_chunks(OVERWORLD, box_chunks(spawn.0 >> 4, spawn.2 >> 4, spawn.0 >> 4, spawn.2 >> 4))
+        let first_free_y = match w.heightmap_height(OVERWORLD, "motion_blocking_no_leaves", spawn.0, spawn.2) {
+            .Some(h) => h + 1,
+            .None => spawn.1,
+        }
+        let exit = portal.end_exit(spawn.0, spawn.2, first_free_y, 0.0, 0.0)
+        .Some(Arrival { li: OVERWORLD, x: exit.x, y: exit.y, z: exit.z, yaw: old_yaw + exit.add_yaw, pitch: std.f32.clamp(old_pitch + exit.add_pitch, -90.0, 90.0), sound: true, ticket: true, missing_block: false })
+    } else {
+        let dest_li = END
+        if !spectator {
+            w.load_portal_chunks(dest_li, box_chunks(98, -2, 102, 2))
+            let _ = portal.create_end_platform(mut w.levels[dest_li].blocks, mut w.levels[dest_li].level, 100, 49, 0, true)
+        }
+        let (x, y, z, yaw) = portal.end_arrival(is_player)
+        .Some(Arrival { li: dest_li, x, y, z, yaw, pitch: std.f32.clamp(old_pitch, -90.0, 90.0), sound: true, ticket: true, missing_block: false })
+    }
+}
+
+/// Whether an entity's kind is a vanilla projectile (getDimensionChangingDelay 2).
+priv fn projectile_kind(k: entity.Kind) -> bool {
+    match k {
+        .Arrow(_) | .SpectralArrow(_) | .Trident(_) | .Snowball(_) | .Egg(_) | .EnderPearl(_) | .XpBottle(_)
+        | .SplashPotion(_) | .LingeringPotion(_) | .LargeFireball(_) | .SmallFireball(_) | .DragonFireball(_)
+        | .WitherSkull(_) | .WindCharge(_) | .BreezeWindCharge(_) | .ShulkerBullet(_) | .LlamaSpit(_)
+        | .Firework(_) | .FishingHook(_) => true,
+        _ => false,
+    }
+}
+
+/// Entity.getDimensionChangingDelay.
+priv fn World.entity_dimension_delay(w: World, e: entity.Entity) -> i32 {
+    if projectile_kind(e.kind) { return portal.dimension_changing_delay(.Projectile, false) }
+    if e.kind is .Boat(_) || e.kind is .Minecart(_) { return portal.dimension_changing_delay(.Vehicle, false) }
+    let first_passenger_player = if e.passengers.is_empty() {
+        false
+    } else {
+        let pid = e.passengers[0]
+        w.players.find_index({ p => p.entity_id == pid }).is_some()
+    }
+    portal.dimension_changing_delay(.Other, first_passenger_player)
+}
+
+/// The portal block inside the entity box: state, kind and position, in x, y, z block order as
+/// checkInsideBlocks walks them.
+priv fn World.portal_in_box(mut w: World, li: u64, bb: core.Aabb) -> Option<(u32, portal.Kind, i32, i32, i32)> {
+    let x0 = bb.min_x.floor().to_i32()
+    let x1 = (bb.max_x - 0.00001).floor().to_i32()
+    let y0 = bb.min_y.floor().to_i32()
+    let y1 = (bb.max_y - 0.00001).floor().to_i32()
+    let z0 = bb.min_z.floor().to_i32()
+    let z1 = (bb.max_z - 0.00001).floor().to_i32()
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let state = w.levels[li].level.block_at(x, y, z)
+                let b = vanilla.block.block_of(state) ?? 0
+                if b == vanilla.id.block.NETHER_PORTAL { return .Some((state, .NetherPortal, x, y, z)) }
+                if b == vanilla.id.block.END_PORTAL { return .Some((state, .EndPortal, x, y, z)) }
+                if b == vanilla.id.block.END_GATEWAY { return .Some((state, .EndGateway, x, y, z)) }
+            }
+        }
+    }
+    .None
+}
+
+/// EntityProcessor.enter for one entity id: stores the processor and returns the cooldown.
+fn World.portal_enter(mut w: World, id: i32, cooldown0: i32, delay: i32, kind: portal.Kind, x: i32, y: i32, z: i32) -> i32 {
+    let proc: Option<portal.Processor> = match w.portal_processors.get_view(id) {
+        .Some(p) => .Some(p.to_owned()),
+        .None => .None,
+    }
+    let (next, cooldown) = portal.enter(proc, cooldown0, delay, kind, x, y, z)
+    match next {
+        .Some(p) => { w.portal_processors.insert(id, p) },
+        .None => { let _ = w.portal_processors.remove(id) },
+    }
+    cooldown
+}
+
+/// The post transition of a portal travel: the sound event 1032 and the PORTAL chunk ticket.
+/// Adds a PORTAL ticket (TicketType.PORTAL, level FULL - 3, radius 3, 300 ticks) at the block
+/// position's chunk, or refreshes the existing ticket's time.
+pub fn World.place_portal_ticket(mut w: World, li: u64, bx: i32, bz: i32) {
+    let cx = bx >> 4
+    let cz = bz >> 4
+    let expires = w.core.game_time + PORTAL_TICKET_TICKS
+    for i in 0..w.levels[li].portal_tickets.len() {
+        if w.levels[li].portal_tickets[i].0 == cx && w.levels[li].portal_tickets[i].1 == cz {
+            w.levels[li].portal_tickets[i].2 = expires
+            return
+        }
+    }
+    w.levels[li].portal_tickets.push((cx, cz, expires))
+    w.levels[li].chunks.map.add_ticket(world.Ticket { kind: .Unknown, x: cx, z: cz, level: world.LEVEL_FULL - 3, owner: PORTAL_TICKET_OWNER })
+}
+
+/// Ends the PORTAL tickets of a level whose time ran out.
+pub fn World.expire_portal_tickets(mut w: World, li: u64) {
+    let now = w.core.game_time
+    let keep: Vec<(i32, i32, i64)> = []
+    for t in w.levels[li].portal_tickets {
+        if t.2 <= now {
+            w.levels[li].chunks.map.remove_ticket(.Unknown, t.0, t.1, PORTAL_TICKET_OWNER)
+        } else {
+            keep.push(t)
+        }
+    }
+    w.levels[li].portal_tickets = keep
+}
+
+/// Sends a same-dimension player teleport (ClientboundPlayerPositionPacket only).
+priv fn World.teleport_player_same(mut w: World, i: u64, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, mut out: Vec<Outgoing>) {
+    let next = w.players[i].teleport_seq + 1
+    let id = if next == std.i32.MAX { 0 } else { next }
+    w.players[i].teleport_seq = id
+    w.players[i].pending_teleport = id
+    w.players[i].x = x
+    w.players[i].y = y
+    w.players[i].z = z
+    w.players[i].yaw = yaw
+    w.players[i].pitch = std.f32.clamp(pitch, -90.0, 90.0)
+    let payload = coagulate.packets.player_position(coagulate.packets.Teleport { id, x, y, z, yaw: w.players[i].yaw, pitch: w.players[i].pitch })
+    send(w.core, mut out, w.players[i].conn, [payload])
+}
+
+/// A non-player entity crosses to another level (Entity.teleportCrossDimension): player riders
+/// get off, then a new entity of the same type with its non-player riders (keeping their offset
+/// from the vehicle) is made in the new level from the saved NBT; the old ones are removed.
+priv fn World.move_entity_to_level(mut w: World, src_li: u64, id: i32, dst_li: u64, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, cooldown: i32, mut out: Vec<Outgoing>) {
+    let .Some(v0) = w.levels[src_li].entities.get(id) else { return }
+    let root = v0.to_owned()
+    let base = root.pos
+    let copied = w.levels[src_li].entities.save_with_passengers(root)
+    copied.put("Pos", nbt.Tag.list([nbt.Tag.Double { value: x }, nbt.Tag.Double { value: y }, nbt.Tag.Double { value: z }]))
+    copied.put("Rotation", nbt.Tag.list([nbt.Tag.Float { value: yaw }, nbt.Tag.Float { value: clamp_f32(pitch) }]))
+    copied.put_int("PortalCooldown", cooldown)
+    // The new entities are made before anything changes: when one of them does not load, the
+    // vehicle and every rider stay in the old level as they are.
+    w.take_entity_ids(dst_li)
+    let loaded: Vec<entity.Entity> = []
+    let ok = w.levels[dst_li].entities.load_entity_recursive(copied, .None, mut loaded)
+    if !ok || loaded.len() != saved_entity_count(copied) {
+        w.give_entity_ids(dst_li)
+        return
+    }
+    w.give_entity_ids(dst_li)
+    // calculatePassengerTransition: each player rider keeps its offset and its rotation
+    // relative to the vehicle, and changes level before the vehicle (asPassenger).
+    let riders: Vec<i32> = []
+    for pid in root.passengers.clone() {
+        let .Some(pi) = w.players.find_index({ p => p.entity_id == pid }) else { continue }
+        let to = LevelArrival {
+            x: x + (w.players[pi].x - base.x), y: y + (w.players[pi].y - base.y), z: z + (w.players[pi].z - base.z),
+            yaw: yaw + (w.players[pi].yaw - root.y_rot), pitch: clamp_f32(pitch + (w.players[pi].pitch - root.x_rot)),
+        }
+        w.entity_player_stop_riding(pi)
+        w.change_player_level(pi, dst_li, to, mut out)
+        riders.push(pid)
+    }
+    w.remove_after_changing_dimension(src_li, id)
+    let nv = loaded[0].id
+    w.take_entity_ids(dst_li)
+    let k: u64 = 0
+    for ne in move loaded {
+        let e = ne
+        if k > 0 {
+            e.set_pos(x + (e.pos.x - base.x), y + (e.pos.y - base.y), z + (e.pos.z - base.z))
+            e.set_old_pos_and_rot()
+        }
+        k += 1
+        w.add_entity(dst_li, e, mut out)
+    }
+    w.give_entity_ids(dst_li)
+    // startRiding(newEntity, true, false) for the riders that arrived.
+    for pid in riders {
+        let .Some(pi) = w.players.find_index({ p => p.entity_id == pid && p.level == dst_li }) else { continue }
+        let _ = w.levels[dst_li].entities.player_start_riding(mut w.levels[dst_li].level, w.players[pi].entity_id, nv)
+        w.flush_entity_out(dst_li, mut out)
+    }
+}
+
+/// The entity and its saved riders, at every depth.
+priv fn saved_entity_count(c: nbt.Compound) -> u64 {
+    let n: u64 = 1
+    let .Some(riders) = c.get_list("Passengers") else { return n }
+    for t in riders {
+        if t.as_compound() is .Some(rc) { n += saved_entity_count(rc.to_owned()) }
+    }
+    n
+}
+
+/// Entity.removeAfterChangingDimensions for an entity and its riders.
+priv fn World.remove_after_changing_dimension(mut w: World, li: u64, id: i32) {
+    let .Some(taken) = w.levels[li].entities.take(id) else { return }
+    let e = taken
+    let riders = e.passengers.clone()
+    e.set_removed(.ChangedDimension)
+    w.levels[li].entities.put(e)
+    for r in riders { w.remove_after_changing_dimension(li, r) }
+}
+
+priv fn clamp_f32(v: f32) -> f32 { std.f32.clamp(v, -90.0, 90.0) }
+
+/// Teleports a non-player entity through a portal transition.
+priv fn World.entity_travel(mut w: World, src_li: u64, id: i32, a: Arrival, delay: i32, mut out: Vec<Outgoing>) {
+    // The +1 offsets the cooldown step of a tick that still runs for the entity this tick: in a
+    // later level of the tick order, in entity-ticking range there.
+    w.sync_simulation_ticking(a.li)
+    let ents = w.levels[a.li].entities
+    let will_tick: bool = a.li >= src_li && w.level_active(a.li) && ents.in_entity_ticking_range(a.x.floor().to_i32() >> 4, a.z.floor().to_i32() >> 4)
+    let cooldown = delay + (if will_tick { 1 } else { 0 })
+    if a.li == src_li {
+        let .Some(taken) = w.levels[src_li].entities.take(id) else { return }
+        let e = taken
+        e.pos = entity.v3(a.x, a.y, a.z)
+        e.y_rot = a.yaw
+        e.x_rot = clamp_f32(a.pitch)
+        e.portal_cooldown = cooldown
+        e.needs_sync = true
+        w.levels[src_li].entities.put(e)
+        w.flush_entity_out(src_li, mut out)
+    } else {
+        w.move_entity_to_level(src_li, id, a.li, a.x, a.y, a.z, a.yaw, a.pitch, cooldown, mut out)
+    }
+    if a.ticket { w.place_portal_ticket(a.li, a.x.floor().to_i32(), a.z.floor().to_i32()) }
+}
+
+/// The exit gateway position of a new gateway exit (TheEndGatewayBlockEntity.getPortalPosition):
+/// the tentative exit search, an End island when the chunk has no end stone, the tallest block
+/// within 16 of the base, and ten blocks above it. None when a chunk cannot be loaded.
+priv fn World.find_or_create_gateway_exit(mut w: World, gx: i32, gz: i32) -> Option<core.BlockPos> needs { blocks.Host } {
+    let fx = gx.to_f64()
+    let fz = gz.to_f64()
+    let length = std.f64.sqrt(fx * fx + fz * fz)
+    let small: f32 = 0.00001
+    let dx: f64 = if length < small.to_f64() { 0.0 } else { fx / length }
+    let dz: f64 = if length < small.to_f64() { 0.0 } else { fz / length }
+    let x = dx * 1024.0
+    let z = dz * 1024.0
+    let limit1: i32 = 16
+    loop {
+        let cx = worldgen.floor_i32(x / 16.0)
+        let cz = worldgen.floor_i32(z / 16.0)
+        w.load_portal_chunks(END, box_chunks(cx, cz, cx, cz))
+        let .Some(empty) = portal.chunk_is_empty(w.levels[END].level, cx, cz) else { return .None }
+        if empty { break }
+        let go = limit1 > 0
+        limit1 -= 1
+        if !go { break }
+        x = x - dx * 16.0
+        z = z - dz * 16.0
+    }
+    let limit2: i32 = 16
+    loop {
+        let cx = worldgen.floor_i32(x / 16.0)
+        let cz = worldgen.floor_i32(z / 16.0)
+        w.load_portal_chunks(END, box_chunks(cx, cz, cx, cz))
+        let .Some(empty) = portal.chunk_is_empty(w.levels[END].level, cx, cz) else { return .None }
+        if !empty { break }
+        let go = limit2 > 0
+        limit2 -= 1
+        if !go { break }
+        x = x + dx * 16.0
+        z = z + dz * 16.0
+    }
+    let cx = worldgen.floor_i32(x / 16.0)
+    let cz = worldgen.floor_i32(z / 16.0)
+    w.load_portal_chunks(END, box_chunks(cx, cz, cx, cz))
+    let base = match portal.valid_spawn_in_chunk(mut w.levels[END].level, cx, cz) {
+        .Some(p) => p,
+        .None => {
+            let island = core.BlockPos { x: worldgen.floor_i32(x + 0.5), y: 75, z: worldgen.floor_i32(z + 0.5) }
+            w.load_portal_chunks(END, box_chunks(island.x - 16, island.z - 16, island.x + 16, island.z + 16))
+            let seed = (try island.pack()).ok() ?? 0
+            let random = worldgen.Random.legacy(seed)
+            let placed = try { worldgen.place_feature_on_level(mut w.levels[END].level, "minecraft:end_island", island.x, island.y, island.z, mut random, 3)? } catch { worldgen.DataError { .. } => false }
+            if !placed { return .None }
+            island
+        },
+    }
+    w.load_portal_chunks(END, box_chunks(base.x - 16, base.z - 16, base.x + 16, base.z + 16))
+    let .Some(top) = portal.tallest_block(mut w.levels[END].level, base, 16, true) else { return .None }
+    .Some(core.BlockPos { x: top.x, y: top.y + 10, z: top.z })
+}
+
+/// TheEndGatewayBlockEntity.getPortalDestination: the exit gateway position, creating the exit
+/// gateway and an End island when the gateway has no exit yet.
+priv fn World.end_gateway_arrival(mut w: World, li: u64, px: i32, py: i32, pz: i32, yaw: f32, pitch: f32) -> Option<Arrival> needs { blocks.Host } {
+    let .Some(be) = w.levels[li].level.block_entity(px, py, pz) else { return .None }
+    let exit: Option<(i32, i32, i32)> = match be.data.get("exit_portal") {
+        .Some(t) => match t.to_owned() {
+            .IntArray { value } => if value.len() == 3 { .Some((value[0], value[1], value[2])) } else { .None },
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let exact = match be.data.get("ExactTeleport") {
+        .Some(t) => match t.to_owned() { .Byte { value } => value != 0, .Int { value } => value != 0, _ => false },
+        .None => false,
+    }
+    let exit_pos = if exit is .Some(tp) {
+        tp
+    } else {
+        if w.levels[li].level.dimension.id != .End { return .None }
+        let .Some(newpos) = w.find_or_create_gateway_exit(px, pz) else { return .None }
+        w.place_end_gateway_feature(newpos.x, newpos.y, newpos.z, .Some(core.BlockPos { x: px, y: py, z: pz }), false)
+        let data = be.data.clone()
+        data.put("exit_portal", nbt.Tag.IntArray { value: [newpos.x, newpos.y, newpos.z] })
+        if exact { data.put_bool("ExactTeleport", true) } else { let _ = data.remove("ExactTeleport") }
+        w.levels[li].level.put_block_entity(px, py, pz, world.BlockEntity { kind: be.kind.clone(), data })
+        (newpos.x, newpos.y, newpos.z)
+    }
+    let pos: core.BlockPos = if exact {
+        core.BlockPos { x: exit_pos.0, y: exit_pos.1, z: exit_pos.2 }
+    } else {
+        w.load_portal_chunks(li, box_chunks(exit_pos.0 - 5, exit_pos.2 - 5, exit_pos.0 + 5, exit_pos.2 + 5))
+        let .Some(t) = portal.gateway_exit_position(mut w.levels[li].level, core.BlockPos { x: exit_pos.0, y: exit_pos.1, z: exit_pos.2 }) else { return .None }
+        t
+    }
+    .Some(Arrival { li, x: pos.x.to_f64() + 0.5, y: pos.y.to_f64(), z: pos.z.to_f64() + 0.5, yaw, pitch, sound: false, ticket: true, missing_block: false })
+}
+
+/// The destination of a portal processor tick and the level the entity goes to.
+priv fn World.portal_travel(mut w: World, src_li: u64, kind: portal.Kind, px: i32, py: i32, pz: i32, is_player: bool, spectator: bool, ex: f64, ey: f64, ez: f64, yaw: f32, pitch: f32, ew: f32, eh: f32) -> Option<Arrival> needs { blocks.Host } {
+    let arrival = match kind {
+        .NetherPortal => w.nether_arrival(src_li, spectator, ex, ey, ez, yaw, pitch, ew, eh, px, py, pz),
+        .EndPortal => w.end_arrival(src_li, is_player, spectator, ex, ey, ez, yaw, pitch),
+        .EndGateway => w.end_gateway_arrival(src_li, px, py, pz, yaw, pitch),
+    }
+    if arrival is .Some(a) {
+        if a.li == NETHER && !w.core.rules.flag("allow_entering_nether_using_portals") { return .None }
+    }
+    arrival
+}
+
+/// Whether the level tick runs the entity's tick this tick (ServerLevel.tick: the level is not
+/// empty, the tick is not frozen for it, and its chunk is in entity-ticking range), so that
+/// Entity.handlePortal and entityInside run for it.
+priv fn World.entity_ticks_here(w: World, li: u64, e: entity.Entity, runs: bool) -> bool {
+    if !w.level_active(li) { return false }
+    let ents = w.levels[li].entities
+    if !runs && ents.count_player_passengers(e.id) == 0 { return false }
+    ents.in_entity_ticking_range(e.pos.x.floor().to_i32() >> 4, e.pos.z.floor().to_i32() >> 4)
+}
+
+/// Entity.canTeleport: a vehicle does not leave the End for the Overworld while one of its
+/// player passengers has not seen the credits.
+priv fn World.portal_passengers_uncredited(w: World, passengers: Vec<i32>) -> bool {
+    for pid in passengers {
+        let .Some(pi) = w.players.find_index({ p => p.entity_id == pid }) else { continue }
+        if !w.players[pi].seen_credits { return true }
+    }
+    false
+}
+
+/// Entity.handlePortal for the players and entities of level li, before their tick: the
+/// processor time advances and the entity travels when the portal time is reached.
+pub fn World.tick_portals_handle(mut w: World, li: u64, runs: bool, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    let players: Vec<u64> = [i for i in 0..w.players.len() if w.players[i].level == li && !w.players[i].won_game]
+    for i in players {
+        if w.players[i].level != li || w.players[i].won_game { continue }
+        let id = w.players[i].entity_id
+        let spectator = w.players[i].game_mode == 3
+        let alive = !w.players[i].dead
+        let changing = w.players[i].pending_teleport != 0
+        let can_use = alive && w.levels[li].entities.player_ride(id).is_none()
+        let state = portal.TickState { changing_dimension: changing, can_use_portal: can_use }
+        let delay = portal.dimension_changing_delay(.Player, false)
+        let default_delay = w.core.rules.int("players_nether_portal_default_delay")
+        let creative_delay = w.core.rules.int("players_nether_portal_creative_delay")
+        let user: portal.User = if alive && (w.players[i].game_mode == 1 || w.players[i].game_mode == 3) { .InvulnerablePlayer } else { .Player }
+        let transition = portal.transition_time(.NetherPortal, user, default_delay, creative_delay)
+        let proc: Option<portal.Processor> = match w.portal_processors.get_view(id) {
+            .Some(pr) => .Some(pr.to_owned()),
+            .None => .None,
+        }
+        let kind = match proc {
+            .Some(pr) => pr.kind,
+            .None => portal.Kind.NetherPortal,
+        }
+        let tt = if kind is .NetherPortal { transition } else { 0 }
+        let step = portal.tick(proc, w.players[i].portal_cooldown, state, tt, delay)
+        match step.processor {
+            .Some(pr) => { w.portal_processors.insert(id, pr) },
+            .None => { let _ = w.portal_processors.remove(id) },
+        }
+        w.players[i].portal_cooldown = step.cooldown
+        if step.travel is .Some(tp) {
+            w.players[i].portal_cooldown = delay
+            let (px, py, pz, pyaw, ppitch, pspectator) = (w.players[i].x, w.players[i].y, w.players[i].z, w.players[i].yaw, w.players[i].pitch, w.players[i].game_mode == 3)
+            let arrival: Option<Arrival> = if tp.kind is .EndPortal && w.levels[li].level.dimension.id is .End {
+                let (tli, t) = w.player_end_exit_target(i)
+                .Some(Arrival { li: tli, x: t.x, y: t.y, z: t.z, yaw: t.yaw, pitch: clamp_f32(t.pitch), sound: false, ticket: false, missing_block: t.missing_block })
+            } else {
+                w.portal_travel(li, tp.kind, tp.x, tp.y, tp.z, true, pspectator, px, py, pz, pyaw, ppitch, 0.6, 1.8)
+            }
+            if arrival is .Some(a) {
+                if !(a.li == NETHER && !w.core.rules.flag("allow_entering_nether_using_portals")) {
+                    w.player_portal_travel(i, li, a, mut out)
+                }
+            }
+        }
+    }
+    for id in w.levels[li].entities.tick_order.clone() {
+        if !w.levels[li].entities.contains(id) { continue }
+        let .Some(e0) = w.levels[li].entities.take(id) else { continue }
+        if e0.is_removed() || !w.entity_ticks_here(li, e0, runs) {
+            w.levels[li].entities.put(e0)
+            continue
+        }
+        let can_use = e0.vehicle.is_none() && e0.is_alive()
+        let delay = w.entity_dimension_delay(e0)
+        let state = portal.TickState { changing_dimension: true, can_use_portal: can_use }
+        let proc: Option<portal.Processor> = match w.portal_processors.get_view(id) {
+            .Some(pr) => .Some(pr.to_owned()),
+            .None => .None,
+        }
+        let step = portal.tick(proc, e0.portal_cooldown, state, 0, delay)
+        match step.processor {
+            .Some(pr) => { w.portal_processors.insert(id, pr) },
+            .None => { let _ = w.portal_processors.remove(id) },
+        }
+        if step.travel is .None {
+            let e = e0
+            e.portal_cooldown = step.cooldown
+            w.levels[li].entities.put(e)
+            continue
+        }
+        let tp = step.travel ?? portal.Processor { kind: portal.Kind.NetherPortal, x: 0, y: 0, z: 0, time: 0, inside_this_tick: false }
+        let passengers = e0.passengers.clone()
+        let e = e0
+        let (ex, ey, ez, eyaw, epitch, ew, eh) = (e.pos.x, e.pos.y, e.pos.z, e.y_rot, e.x_rot, e.width, e.height)
+        e.portal_cooldown = delay
+        w.levels[li].entities.put(e)
+        let arrival = w.portal_travel(li, tp.kind, tp.x, tp.y, tp.z, false, false, ex, ey, ez, eyaw, epitch, ew, eh)
+        let can_teleport = !(li == END && arrival is .Some(a) && a.li == OVERWORLD && w.portal_passengers_uncredited(passengers))
+        if arrival is .Some(a) && can_teleport {
+            w.entity_travel(li, id, a, delay, mut out)
+        } else {
+            if w.levels[li].entities.take(id) is .Some(taken) {
+                let stay = taken
+                stay.portal_cooldown = delay + 1
+                w.levels[li].entities.put(stay)
+            }
+        }
+    }
+}
+
+/// Entity.setAsInsidePortal for the portal blocks the players and entities of level li stand in
+/// (entityInside), after their tick: records the processor and the cooldown.
+pub fn World.tick_portals_scan(mut w: World, li: u64, runs: bool, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    let players: Vec<u64> = [i for i in 0..w.players.len() if w.players[i].level == li && !w.players[i].won_game]
+    for i in players {
+        if w.players[i].level != li || w.players[i].won_game { continue }
+        let id = w.players[i].entity_id
+        let alive = !w.players[i].dead
+        let can_use = alive && w.levels[li].entities.player_ride(id).is_none()
+        let bb = core.aabb(w.players[i].x - 0.3, w.players[i].y, w.players[i].z - 0.3, w.players[i].x + 0.3, w.players[i].y + 1.8, w.players[i].z + 0.3)
+        if can_use {
+            if w.portal_in_box(li, bb) is .Some((state, kind, x, y, z)) {
+                if kind is .EndPortal && w.levels[li].level.dimension.id is .End && !w.players[i].seen_credits {
+                    w.show_end_credits(i, mut out)
+                    continue
+                }
+                if kind is .EndGateway && w.levels[li].blocks.gateway_is_cooling_down(x, y, z) { continue }
+                let delay = portal.dimension_changing_delay(.Player, false)
+                let cd = w.portal_enter(id, w.players[i].portal_cooldown, delay, kind, x, y, z)
+                w.players[i].portal_cooldown = cd
+                if kind is .EndGateway {
+                    w.levels[li].blocks.end_gateway_trigger_cooldown(mut w.levels[li].level, state, x, y, z)
+                }
+            }
+        }
+    }
+    for id in w.levels[li].entities.tick_order.clone() {
+        if !w.levels[li].entities.contains(id) { continue }
+        let .Some(e0) = w.levels[li].entities.take(id) else { continue }
+        if e0.is_removed() || !w.entity_ticks_here(li, e0, runs) {
+            w.levels[li].entities.put(e0)
+            continue
+        }
+        let bb = e0.make_bounding_box_at(e0.pos)
+        let can_use = e0.vehicle.is_none() && e0.is_alive()
+        let delay = w.entity_dimension_delay(e0)
+        let cooldown = e0.portal_cooldown
+        w.levels[li].entities.put(e0)
+        if w.portal_in_box(li, bb) is .Some((state, kind, x, y, z)) {
+            if kind is .EndGateway && w.levels[li].blocks.gateway_is_cooling_down(x, y, z) { continue }
+            if can_use {
+                let cd = w.portal_enter(id, cooldown, delay, kind, x, y, z)
+                if w.levels[li].entities.take(id) is .Some(taken) {
+                    let e = taken
+                    e.portal_cooldown = cd
+                    w.levels[li].entities.put(e)
+                }
+                if kind is .EndGateway {
+                    w.levels[li].blocks.end_gateway_trigger_cooldown(mut w.levels[li].level, state, x, y, z)
+                }
+            }
+        }
+    }
+}
+
+/// TeleportTransition.createDefault and missingRespawnBlock: the world spawn in the overworld,
+/// with the missing block flag when the respawn point is gone.
+priv fn World.end_exit_fallback(mut w: World, missing_block: bool) -> (u64, gameplay.RespawnTarget) {
+    let (x, y, z) = w.find_player_spawn()
+    (OVERWORLD, gameplay.WorldSpawn { x, y, z }.target(missing_block))
+}
+
+/// ServerPlayer.findRespawnPositionAndUseSpawnBlock: the respawn point of the player in its
+/// respawn dimension (bed or anchor), or the world spawn with the missing block flag.
+pub fn World.player_end_exit_target(mut w: World, i: u64) -> (u64, gameplay.RespawnTarget) needs { blocks.Host } {
+    w.player_respawn_target(i, false)
+}
+
+/// ServerPlayer.findRespawnPositionAndUseSpawnBlock with the consume flag of PlayerList.respawn.
+pub fn World.player_respawn_target(mut w: World, i: u64, consume: bool) -> (u64, gameplay.RespawnTarget) needs { blocks.Host } {
+    let pid = gp_id(w, i)
+    if w.gameplay.respawn_config_of(pid) is .Some(c) {
+        if w.level_index(c.dimension) is .Some(ci) {
+            w.load_portal_chunks(ci, box_chunks(c.x - 2, c.z - 2, c.x + 2, c.z + 2))
+            match w.gameplay.find_respawn_block_position(mut w.levels[ci].blocks, mut w.levels[ci].level, pid, consume) {
+                .Found(t) => return (ci, t),
+                .Missing => {
+                    return w.end_exit_fallback(true)
+                },
+                .NoRespawnPoint => {},
+            }
+        }
+    }
+    w.end_exit_fallback(false)
+}
+
+/// The End credits screen (ServerPlayer.showEndCredits): the player leaves its level and the
+/// client gets the win game event; PerformRespawn later brings the player back.
+priv fn World.show_end_credits(mut w: World, i: u64, mut out: Vec<Outgoing>) {
+    let li = w.players[i].level
+    w.entity_player_stop_riding(i)
+    let dropped: Vec<Vec<u8>> = []
+    w.forget_player_chunks(i, mut dropped)
+    if !dropped.is_empty() { send(w.core, mut out, w.players[i].conn, dropped) }
+    w.player_left_level(i, li, mut out)
+    w.gameplay.player_removed(gp_id(w, i), true)
+    w.spawn_player_drops(li, w.entity_player_info(i), mut out)
+    if !w.players[i].won_game {
+        w.players[i].won_game = true
+        w.players[i].seen_credits = true
+        send(w.core, mut out, w.players[i].conn, [coagulate.packets.game_event(4, 0.0)])
+    }
+}
+
+/// A player travels to another level through a portal (ServerPlayer.teleport).
+priv fn World.player_portal_travel(mut w: World, i: u64, src_li: u64, a: Arrival, mut out: Vec<Outgoing>) {
+    let yaw = a.yaw
+    let pitch = clamp_f32(a.pitch)
+    if a.missing_block {
+        send(w.core, mut out, w.players[i].conn, [coagulate.packets.game_event(0, 0.0)])
+    }
+    if a.li == src_li {
+        w.teleport_player_same(i, a.x, a.y, a.z, yaw, pitch, mut out)
+    } else {
+        let dest_li = a.li
+        let arrival = LevelArrival { x: a.x, y: a.y, z: a.z, yaw, pitch }
+        w.change_player_level(i, dest_li, arrival, mut out)
+    }
+    if a.sound {
+        let payload = coagulate.packets.level_event(1032, 0, 0, 0, 0, false)
+        send(w.core, mut out, w.players[i].conn, [payload])
+    }
+    if a.ticket { w.place_portal_ticket(a.li, a.x.floor().to_i32(), a.z.floor().to_i32()) }
+}

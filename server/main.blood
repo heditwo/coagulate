@@ -120,9 +120,6 @@ pub fn agreed_to_eula() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock
     false
 }
 
-/// The advancements of vanilla 26.4.1, as its start log counts them.
-priv const ADVANCEMENT_COUNT: u64 = 1919
-
 priv fn three(v: u64) -> str {
     if v < 10 { "00${v}" } else if v < 100 { "0${v}" } else { "${v}" }
 }
@@ -251,7 +248,7 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
     if !existing {
         coagulate.log.info("Worker-Main-1", "No existing world data, creating new world")
     }
-    coagulate.log.info("Worker-Main-2", "Loaded ${ADVANCEMENT_COUNT} advancements")
+    coagulate.log.info("Worker-Main-2", "Loaded ${packs.advancements} advancements")
     let conducts = if c.enable_code_of_conduct {
         let loaded = coagulate.config.load_code_of_conducts(player_dir)
         if loaded.problem is .Some(problem) {
@@ -333,7 +330,7 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
     }
     let compression = if c.compression_threshold >= 0 { protocol.Compression.with_threshold(c.compression_threshold) } else { protocol.Compression.disabled() }
     let assets = coagulate.session.Assets.empty()
-    if !coagulate.session.build_assets(compression, mut assets) {
+    if !coagulate.session.build_assets(compression, coagulate.game.update_tags_body(packs.tags.clone()), mut assets) {
         log("The vanilla registry data is incomplete")
         waker.release()
         return 1
@@ -349,7 +346,7 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
         },
         seed: info.seed, max_players: c.max_players, view_distance: c.view_distance, simulation_distance: c.simulation_distance,
         max_chained_neighbor_updates: c.max_chained_neighbor_updates,
-        difficulty: c.difficulty, game_mode: c.game_mode, player_idle_timeout: c.player_idle_timeout, hardcore: c.hardcore, motd: c.motd.clone(), compression,
+        difficulty: c.difficulty, game_mode: c.game_mode, player_idle_timeout: c.player_idle_timeout, hardcore: c.hardcore, spawn_protection: c.spawn_protection, motd: c.motd.clone(), compression,
         level_name: info.level_name.clone(), world_dir: world_dir.clone(), player_dir: player_dir.clone(), ops_path: coagulate.serverfiles.path(player_dir, coagulate.serverfiles.OPS), flat_layers: info.flat_layers.clone(), flat_biome: info.flat_biome.clone(),
         level_type: info.level_type.clone(), generate_structures: info.generate_structures, bonus_chest: info.bonus_chest,
         generator: info.generator.clone(),
@@ -361,12 +358,27 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
         return 1
     }
     world.apply_server_packs(packs)
-    let ops_text = std.sys.Fs.read(world.core.settings.ops_path) ?? []
+    let status_icon = coagulate.session.load_status_icon(world_dir)
+    world.core.status_icon = status_icon.clone()
     world.core.ban_sequence = bans.players.len() + bans.ips.len()
     world.core.bans = bans.clone()
-    world.core.ops = coagulate.game.parse_ops(std.bytes.to_str(ops_text) ?? "")
+    match coagulate.game.load_ops_file(world.core.settings.ops_path) {
+        .Ok(.Some(ops)) => world.core.ops = ops,
+        .Ok(.None) => {},
+        .Err(e) => {
+            coagulate.log.warn("Server thread", "Failed to load operators list: ${e}")
+            world.core.ops_load_failed = true
+        },
+    }
     world.core.usercache = coagulate.game.parse_usercache(std.bytes.to_str(std.sys.Fs.read(coagulate.serverfiles.path(player_dir, coagulate.serverfiles.USERCACHE)) ?? []) ?? "")
-    world.core.whitelist = coagulate.game.parse_whitelist(std.bytes.to_str(std.sys.Fs.read(coagulate.serverfiles.path(player_dir, coagulate.serverfiles.WHITELIST)) ?? []) ?? "")
+    match coagulate.game.load_whitelist_file(coagulate.serverfiles.path(player_dir, coagulate.serverfiles.WHITELIST)) {
+        .Ok(.Some(whitelist)) => world.core.whitelist = whitelist,
+        .Ok(.None) => {},
+        .Err(e) => {
+            coagulate.log.warn("Server thread", "Failed to load white-list: ${e}")
+            world.core.whitelist_load_failed = true
+        },
+    }
     world.core.white_list = c.white_list
     world.core.enforce_whitelist = c.enforce_whitelist
     world.core.build_time_text = local_date_text(vanilla.BUILD_TIME_EPOCH_SECONDS)
@@ -390,16 +402,9 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
             waker.release()
             return 1
         }
-        let read = try world.load_all_chunks()
-        if read is .Err(std.sys.IoError { path, kind }) {
-            log("Cannot read the saved chunks (${path}: ${kind}); the server stops so that it does not overwrite them")
+        if !load_saved_chunks(mut world) {
             waker.release()
             return 1
-        }
-        for slot in mut world.levels {
-            for line in move std.mem.take(mut slot.chunks.load_errors) {
-                coagulate.log.error("Server thread", line)
-            }
         }
         world.sync_all_forced_tickets()
         if stop_after_generation_failure(world) {
@@ -410,6 +415,12 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
         log_info("Selecting global world spawn...")
         world.systems_new_world()
         world.seed_other_levels()
+        // Without level.dat vanilla makes new level data but its chunk storage still reads the
+        // region files that are there, so a new spawn area never writes over saved chunks.
+        if !load_saved_chunks(mut world) {
+            waker.release()
+            return 1
+        }
         world.request_spawn_chunk()
         // A new world that cannot generate its spawn area writes no file.
         if stop_after_generation_failure(world) {
@@ -470,8 +481,9 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
             max_connections: c.max_connections,
             idle_timeout_ns: c.idle_timeout_ms * 1000000,
             rcon_idle_timeout_ns: c.rcon_idle_timeout_ms * 1000000,
+            rate_limit: c.rate_limit,
         },
-        status: coagulate.session.StatusInfo { motd: c.motd.clone(), max_players: c.max_players, online_players: 0, enable_status: c.enable_status, enable_legacy_status: c.enable_legacy_status, secure, contact: c.status_contact.clone() },
+        status: coagulate.session.StatusInfo { motd: c.motd.clone(), max_players: c.max_players, online_players: 0, enable_status: c.enable_status, enable_legacy_status: c.enable_legacy_status, secure, contact: c.status_contact.clone(), favicon: status_icon },
         policy: coagulate.session.JoinPolicy {
             online_mode: c.online_mode, accepts_transfers: c.accepts_transfers, compression_threshold: c.compression_threshold,
             access, bans, packs, conducts, resource_pack: c.resource_pack.info.clone(), server_links: links,
@@ -528,4 +540,20 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys
     provide { coagulate.peer.PeerSys } {
         serve(c)
     }
+}
+
+/// Reads the saved chunks of every level. False (after the log line) when a file cannot be read:
+/// the server stops so that it does not overwrite chunks it could not read.
+priv fn load_saved_chunks(mut world: coagulate.game.World) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let read = try world.load_all_chunks()
+    if read is .Err(std.sys.IoError { path, kind }) {
+        log("Cannot read the saved chunks (${path}: ${kind}); the server stops so that it does not overwrite them")
+        return false
+    }
+    for slot in mut world.levels {
+        for line in move std.mem.take(mut slot.chunks.load_errors) {
+            coagulate.log.error("Server thread", line)
+        }
+    }
+    true
 }

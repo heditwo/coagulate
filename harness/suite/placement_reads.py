@@ -34,13 +34,16 @@ def selected_states(ids, variant="placement"):
     raise ValueError("Unknown state ID")
 
 
-def check_batch(folder, rows, image):
+def check_batch(folder, rows, image, *, compact=False):
+    if compact:
+        from .block_pads import compact_batch
+        rows = compact_batch(rows)
     check_roster(folder, rows, image)
     variant = rows[0]["variant"]
     for lane in ("java-ref", "coagulate"):
         result = read_json((folder / variant / lane / "result.json").read_text())
         if variant in TIMED_BLOCK_VARIANTS:
-            check_update_lane(rows, lane, result, folder / variant / lane / "traces/Probe.jsonl")
+            check_update_lane(rows, lane, result, folder / variant / lane / "traces/Probe.jsonl", compact=compact)
         else:
             check_lane(rows, lane, result, variant)
 
@@ -125,13 +128,14 @@ def main():
     selection.add_argument("--state-ids", type=int, nargs="+")
     parser.add_argument("--size", type=int)
     parser.add_argument("--candidate-image")
+    parser.add_argument("--compact", action="store_true")
     args = parser.parse_args()
     if (args.size is None) != (args.batch is None):
         parser.error("Use --size with --batch only")
     try:
         rows = (selected_states(args.state_ids, args.variant) if args.state_ids
                 else placement_batch(args.batch, args.size, args.variant))
-        check_batch(args.folder, rows, args.candidate_image)
+        check_batch(args.folder, rows, args.candidate_image, compact=args.compact)
     except (OSError, KeyError, TypeError, ValueError, OverflowError) as error:
         parser.error(str(error))
     count = sum(len(row["details"]["ticks"]) for row in rows)

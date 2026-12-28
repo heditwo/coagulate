@@ -74,27 +74,28 @@ pub fn event_player(e: gameplay.Event) -> u64 {
     match e {
         .DamageEvent { entity, .. } => entity.to_u64(),
         .SpawnExperience { .. } | .Particles { .. } | .ContainerDrop { .. } | .World(_) => 0,
-        .SetSlot { player, .. } | .SetContent { player, .. } | .SetCursor { player, .. } | .SetData { player, .. }
+        .SetSlot { player, .. } | .SetContent { player, .. } | .SetCursor { player, .. } | .SetHeldSlot { player, .. } | .SetData { player, .. }
             | .SetPlayerInventory { player, .. } | .OpenScreen { player, .. } | .CloseScreen { player, .. }
             | .BlockUpdate { player, .. } | .BlockChangedAck { player, .. } | .SetHealth { player, .. }
             | .SetExperience { player, .. } | .RecipeBookAdd { player, .. } | .RecipeBookSettings { player, .. }
             | .RecipeBookRemove { player, .. }
             | .UpdateAdvancements { player, .. } | .OpenBook { player, .. } | .OpenSignEditor { player, .. } | .OpenCommandBlock { player, .. } | .MerchantOffers { player, .. } | .PlaceGhostRecipe { player, .. }
+            | .SignRunCommand { player, .. } | .SignShowDialog { player, .. }
             | .LivingFlags { player, .. } | .Swing { player, .. } | .SystemMessage { player, .. }
             | .UpdateMobEffect { player, .. } | .RemoveMobEffect { player, .. } | .EffectVisuals { player, .. }
             | .LivingData { player, .. } | .PlayerMotion { player, .. } | .HurtAnimation { player, .. }
             | .CombatEnter { player, .. } | .CombatEnd { player, .. } | .PlayerCombatKill { player, .. }
             | .Cooldown { player, .. } | .Teleport { player, .. } | .PlayerPosition { player, .. }
-            | .SetEquipment { player, .. } | .EntityEventToOthers { player, .. } | .Animate { player, .. }
+            | .SetEquipment { player, .. } | .EntityEventToOthers { player, .. } | .EntityEventToSelf { player, .. } | .Animate { player, .. }
             | .UpdateAttributes { player, .. } | .AwardStats { player, .. } | .StatScore { player, .. } | .CriterionScore { player, .. } | .RewardFunction { player, .. } | .SelectAdvancementsTab { player, .. } => player,
         .TeamKill { killer, .. } => killer,
     }
 }
 
 
-fn event_payload(s: component.Schemas, e: gameplay.Event) -> (u64, Vec<u8>) {
+fn event_payload(s: component.Schemas, displays: gameplay.RecipeDisplays, e: gameplay.Event) -> (u64, Vec<u8>) {
     let w = protocol.Writer.new()
-    if (try write_event(s, e, mut w)) is .Ok(player) { return (player, w.into_vec()) }
+    if (try write_event(s, displays, e, mut w)) is .Ok(player) { return (player, w.into_vec()) }
     // The packet id precedes every field that can fail.
     let r = protocol.Reader.new(w.view_of())
     let id = r.packet_id() ?? -1
@@ -102,7 +103,7 @@ fn event_payload(s: component.Schemas, e: gameplay.Event) -> (u64, Vec<u8>) {
     (event_player(e), coagulate.packets.packet_failure(id.to_u32()))
 }
 
-priv fn write_event(s: component.Schemas, e: gameplay.Event, mut w: protocol.Writer) -> u64 fails { component.Invalid } {
+priv fn write_event(s: component.Schemas, displays: gameplay.RecipeDisplays, e: gameplay.Event, mut w: protocol.Writer) -> u64 fails { component.Invalid } {
     let player: u64 = match e {
         .SetSlot { player, container, state, slot, stack } => {
             w.var_int(cb("container_set_slot"))
@@ -124,6 +125,11 @@ priv fn write_event(s: component.Schemas, e: gameplay.Event, mut w: protocol.Wri
         .SetCursor { player, stack } => {
             w.var_int(cb("set_cursor_item"))
             put_stack(s, mut w, stack)?
+            player
+        },
+        .SetHeldSlot { player, slot } => {
+            w.var_int(cb("set_held_slot"))
+            w.var_int(slot)
             player
         },
         .SetData { player, container, id, value } => {
@@ -180,9 +186,9 @@ priv fn write_event(s: component.Schemas, e: gameplay.Event, mut w: protocol.Wri
             w.var_int(cb("recipe_book_add"))
             w.var_int(entries.len().to_i32())
             for (d, flags) in entries {
-                let b = std.bytes.Bytes.new()
-                if !vanilla.recipe.push_entry(mut b, d) { fail component.invalid("Unknown recipe display ${d}") }
-                w.bytes(b.view_of())
+                let .Some(entry) = displays.entry(d) else { fail component.invalid("Unknown recipe display ${d}") }
+                let .Some(bytes) = recipe_entry_payload(s, entry) else { fail component.invalid("Unknown recipe display ${d}") }
+                w.bytes(bytes)
                 w.u8(flags)
             }
             w.bool(replace)
@@ -197,11 +203,9 @@ priv fn write_event(s: component.Schemas, e: gameplay.Event, mut w: protocol.Wri
         .PlaceGhostRecipe { player, container, display } => {
             w.var_int(cb("place_ghost_recipe"))
             w.var_int(container)
-            let .Some(body) = vanilla.recipe.entry_body(display) else { fail component.invalid("Unknown recipe display ${display}") }
-            let r = protocol.Reader.new(body)
-            let _ = (try r.var_int()).ok() else { fail component.invalid("Recipe display ${display}") }
-            let .Some(d) = (try protocol.RecipeDisplay.decode(mut r, s)).ok() else { fail component.invalid("Recipe display ${display}") }
-            d.encode(mut w, s) catch { e => fail component.invalid("${e}") }
+            let .Some(entry) = displays.entry(display) else { fail component.invalid("Unknown recipe display ${display}") }
+            let pd = proto_display(entry.display)
+            pd.encode(mut w, s) catch { e => fail component.invalid("${e}") }
             player
         },
         .RecipeBookSettings { player, flags } => {
@@ -276,6 +280,20 @@ priv fn write_event(s: component.Schemas, e: gameplay.Event, mut w: protocol.Wri
             w.var_int(cb("open_sign_editor"))
             put_pos(mut w, x, y, z)?
             w.bool(front)
+            player
+        },
+        .SignRunCommand { player, .. } => player,
+        .SignShowDialog { player, dialog } => {
+            let holder = match dialog.as_str() {
+                .Some(id) => {
+                    let .Some(kind) = vanilla.Registry.DIALOG.entry_id(id) else { fail component.invalid("Unknown dialog ${id}") }
+                    protocol.DialogHolder.Registry(kind)
+                },
+                .None => protocol.DialogHolder.Inline(dialog.clone()),
+            }
+            let packet = protocol.PlayClientbound.ShowDialog(protocol.ShowDialog { dialog: holder })
+            let body = packet.payload() catch { err => fail component.invalid("${err}") }
+            w.bytes(body)
             player
         },
         .LivingFlags { player, using_item, offhand } => {
@@ -401,7 +419,7 @@ priv fn write_event(s: component.Schemas, e: gameplay.Event, mut w: protocol.Wri
             w.var_int(ticks)
             player
         },
-        .EntityEventToOthers { player, event } => {
+        .EntityEventToOthers { player, event } | .EntityEventToSelf { player, event } => {
             w.var_int(cb("entity_event"))
             w.i32(player.to_i32())
             w.u8(event)

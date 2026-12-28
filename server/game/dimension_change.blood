@@ -16,9 +16,8 @@ pub struct LevelArrival {
 }
 
 /// ServerPlayer.teleport(TeleportTransition) for player `i` into level `li`, when that is another
-/// level than its own. Coagulate gap: the gameplay part (the changed_dimension and nether_travel
-/// triggers, stopUsingItem, sendAllPlayerInfo, the last sent health, food and experience) waits
-/// for gameplay (#3138); the spectators that follow the player stay behind.
+/// level than its own. Coagulate gap: stopUsingItem and the last sent health, food and experience
+/// wait for gameplay (#3138); the spectators that follow the player stay behind.
 pub fn World.change_player_level(mut w: World, i: u64, li: u64, to: LevelArrival, mut out: Vec<Outgoing>) {
     let old_li = w.players[i].level
     if old_li == li { return }
@@ -27,13 +26,16 @@ pub fn World.change_player_level(mut w: World, i: u64, li: u64, to: LevelArrival
     let conn = w.players[i].conn
     let first: Vec<Vec<u8>> = []
     first.push(coagulate.packets.play_out(.Respawn(protocol.Respawn { spawn: w.respawn_spawn_info(i, li), data_kept: RESPAWN_KEEP_ALL_DATA })))
-    first.push(coagulate.packets.change_difficulty(w.core.settings.difficulty, false))
+    first.push(coagulate.packets.change_difficulty(w.core.settings.difficulty, w.core.settings.difficulty_locked))
     let op = std.num.clamp(w.player_op_level(i), 0, 4).to_u8()
     first.push(coagulate.packets.entity_event(w.players[i].entity_id, 24 + op))
     first.push(coagulate.packets.commands(op))
     w.forget_player_chunks(i, mut first)
     send(w.core, mut out, conn, first)
     w.player_left_level(i, old_li, mut out)
+    if w.levels[old_li].level.dimension.id is .Overworld && w.levels[li].level.dimension.id is .Nether {
+        w.players[i].entered_nether = .Some((w.players[i].x, w.players[i].y, w.players[i].z))
+    }
     w.players[i].level = li
     let arrive: Vec<Vec<u8>> = []
     w.respawn_teleport(i, gameplay.RespawnTarget { x: to.x, y: to.y, z: to.z, yaw: to.yaw, pitch: to.pitch }, mut arrive)
@@ -42,9 +44,24 @@ pub fn World.change_player_level(mut w: World, i: u64, li: u64, to: LevelArrival
     w.player_joined_level(i, mut out)
     w.gameplay_sync(i)
     let last: Vec<Vec<u8>> = []
-    last.push(coagulate.packets.player_abilities(abilities_flags(w.players[i].game_mode), 0.05, 0.1))
+    w.dimension_change_triggers(i, old_li, li)
+    w.gameplay_events(mut last, i, mut out)
+    last.push(coagulate.packets.player_abilities(abilities_flags(w.players[i].game_mode, w.players[i].flying), 0.05, 0.1))
     w.level_info_payloads(li, mut last)
-    last.push(coagulate.packets.post_effects_none())
+    // PlayerList.sendAllPlayerInfo and sendActivePlayerEffects, in vanilla's order.
+    let pid = gp_id(w, i)
+    if w.gameplay.take_player(pid) is .Some(found) {
+        let p = found
+        let m = std.mem.replace(mut p.inventory_menu, gameplay.Menu.new(.Player, 0))
+        w.gameplay.send_all(mut p, mut m)
+        p.inventory_menu = m
+        w.gameplay_events(mut last, i, mut out)
+        last.push(coagulate.packets.set_held_slot(w.selected_slot(i).to_i32()))
+        w.gameplay.send_active_effects(p.clone())
+        w.gameplay.put_player(p)
+        w.gameplay_events(mut last, i, mut out)
+    }
+    w.send_post_effects_now(i, mut last)
     send(w.core, mut out, conn, last)
 }
 
@@ -69,7 +86,7 @@ pub fn World.forget_player_chunks(mut w: World, i: u64, mut payloads: Vec<Vec<u8
 /// The rest of ServerLevel.removePlayerImmediately after the chunk view: every tracker of the old
 /// level drops the player, the player's own tracker is removed from those who saw it, then the
 /// waypoint manager forgets it and the sleeping list is updated.
-priv fn World.player_left_level(mut w: World, i: u64, old_li: u64, mut out: Vec<Outgoing>) {
+pub fn World.player_left_level(mut w: World, i: u64, old_li: u64, mut out: Vec<Outgoing>) {
     let conn = w.players[i].conn
     w.entity_player_left_level(i, old_li, mut out)
     let seen: Vec<i32> = []
@@ -81,32 +98,33 @@ priv fn World.player_left_level(mut w: World, i: u64, old_li: u64, mut out: Vec<
     if !seen.is_empty() { send(w.core, mut out, conn, [coagulate.packets.remove_entities(seen)]) }
     let remove = coagulate.packets.remove_entities([w.players[i].entity_id])
     for c in std.mem.take(mut w.players[i].tracking.seen_by) { send(w.core, mut out, c, [remove.clone()]) }
-    if w.core.rules.flag("locator_bar") {
-        let untrack = coagulate.packets.player_waypoint(w.players[i].uuid, .None)
-        for k in 0..w.players.len() {
-            if k == i || w.players[k].level != old_li { continue }
-            if w.players[k].tracking.waypoint.is_some() {
-                send(w.core, mut out, conn, [coagulate.packets.player_waypoint(w.players[k].uuid, .None)])
-            }
-            if w.players[i].tracking.waypoint.is_some() { send(w.core, mut out, w.players[k].conn, [untrack.clone()]) }
-        }
-    }
+    w.waypoint_remove_player(old_li, w.players[i].entity_id.to_u64())
+    w.waypoint_deliver_out(mut out)
     w.gameplay.update_sleeping_players()
 }
 
 /// ServerLevel.EntityCallbacks.onTrackingStart for a player that changed level: the waypoints of
 /// the new level go to the player, its own waypoint at the new position to the others, then the
 /// sleeping list is updated.
-priv fn World.player_joined_level(mut w: World, i: u64, mut out: Vec<Outgoing>) {
-    if w.core.rules.flag("locator_bar") {
-        let (x, y, z, conn, uuid, li) = (w.players[i].x, w.players[i].y, w.players[i].z, w.players[i].conn, w.players[i].uuid, w.players[i].level)
-        let block = (x.floor().to_i32(), y.floor().to_i32(), z.floor().to_i32())
-        w.players[i].tracking.waypoint = .Some(block)
-        send(w.core, mut out, conn, w.waypoints_for(i))
-        let track = coagulate.packets.player_waypoint(uuid, .Some(block))
-        for k in 0..w.players.len() {
-            if k != i && w.players[k].level == li { send(w.core, mut out, w.players[k].conn, [track.clone()]) }
+pub fn World.player_joined_level(mut w: World, i: u64, mut out: Vec<Outgoing>) {
+    w.waypoint_add_player(i)
+    w.waypoint_deliver_out(mut out)
+    w.gameplay.update_sleeping_players()
+}
+
+/// ServerPlayer.triggerDimensionChangeTriggers: changed_dimension, then nether_travel from the
+/// position where the player entered the Nether; the position is forgotten outside the Nether.
+pub fn World.dimension_change_triggers(mut w: World, i: u64, old_li: u64, li: u64) {
+    let pid = gp_id(w, i)
+    let from = w.levels[old_li].key.clone()
+    let to = w.levels[li].key.clone()
+    w.gameplay.fire_player(pid, "minecraft:changed_dimension", .Dimension { from, to })
+    let to_overworld = w.levels[li].level.dimension.id is .Overworld
+    if w.levels[old_li].level.dimension.id is .Nether && to_overworld {
+        if w.players[i].entered_nether is .Some((sx, sy, sz)) {
+            let now = loot.Pos3 { x: w.players[i].x, y: w.players[i].y, z: w.players[i].z }
+            w.gameplay.fire_player(pid, "minecraft:nether_travel", .Distance { start: loot.Pos3 { x: sx, y: sy, z: sz }, now })
         }
     }
-    w.gameplay.update_sleeping_players()
+    if !(w.levels[li].level.dimension.id is .Nether) { w.players[i].entered_nether = .None }
 }
