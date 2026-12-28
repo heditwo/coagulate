@@ -19,6 +19,7 @@ Gameplay and entities pass numbers in. They apply the results to their own state
 | `armor_durability_loss(damage)` | Durability loss on hurt armor: `max(1, damage / 4)`. |
 | `damage_type_is(kind, tag)` | Whether a damage type is in a generated damage-type tag. |
 | `EffectList.add`, `remove`, `tick_start`, `tick_end` | Add, remove and tick mob effects. The caller applies the events. |
+| `can_be_affected(entity_type, id)` | The immune_to entity type tags for seven effects. |
 | `effect_action(id, amplifier, inverted)` | The tick action for one effect. |
 | `should_apply_effect_tick(id, tick_count, amplifier)` | Whether this tick applies that action. |
 | `effect_modifiers(effect)` | Attribute modifiers for that effect and amplifier. |
@@ -32,6 +33,7 @@ Gameplay and entities pass numbers in. They apply the results to their own state
 | `food_from_tag`, `food_to_tag`, `has_enough_food`, `needs_food` | Saved food fields and the food level checks. |
 | `effect_to_tag`, `effect_from_tag`, `EffectList.to_tag`, `effect_list_from_tag` | Saved `active_effects`. Fields equal to their default are left out. `show_icon` is always written. |
 | `Tracker.record_damage`, `recheck_status`, `combat_duration` | Damage history and combat status. The caller runs onEnterCombat and onLeaveCombat from `StatusChange`. |
+| `fell_from_location(climbable_state, in_water)` | The fall location id from the last climbable block (by class chain) or water. |
 | `Tracker.death_message(victim, kill_credit)` | The death message as a text component in codec form. |
 | `entity_source`, `projectile_source`, `fireball_source`, `explosion_source`, `Source.is_direct` | DamageSources: the type and the two entities of a source. |
 | `ActiveLocationEffects.was_active`, `step`, `finish`, `remove` | Which location_changed effects are active per slot and enchantment (frost walker, soul speed). |
@@ -39,7 +41,10 @@ Gameplay and entities pass numbers in. They apply the results to their own state
 | `replace_disk_positions` | The ReplaceDisk block positions in vanilla order. The caller tests the predicate and sets the block. |
 | `enchant_from_provider(sch, stack, provider, special_multiplier, random)` | EnchantmentHelper.enchantItemFromProvider: by_cost, by_cost_with_difficulty, single. |
 | `world_actions(effect, level, target, x, y, z, level_random)` | Plans for the world-acting entity effects: apply_impulse (look quaternion as JOML computes it), explode, summon_entity, replace_block, set_block_properties, run_function. |
-| `effect_particle`, `EffectList.particles`, `all_ambient`, `effect_added_sound` | Effect visuals, including the effects with their own particle type. |
+| `spawn_particles_plan(effect, source, x, y, z, random)` | SpawnParticlesEffect: position, velocity and speed in vanilla draw order. |
+| `knockback_motion` | LivingEntity.knockback: resistance, the random redraw of a zero direction, the ground lift. |
+| `attack_strength_delay`, `attack_strength_scale`, `base_damage_scale` | Player attack charge. |
+| `effect_particle`, `EffectList.particles`, `all_ambient`, `effect_added_sound`, `effect_flags` | Effect visuals, including the effects with their own particle type. |
 | `EffectList.dig_speed_amplification`, `has_water_breathing`, `should_refill_air` | MobEffectUtil checks. |
 | `oozing_slime_count`, `weaving_cobweb_count`, `infested_silverfish_count`, `wind_charged_gust_strength` | The numbers for the effects that act on the world. The caller spawns or places. |
 
@@ -56,5 +61,5 @@ Gameplay and entities pass numbers in. They apply the results to their own state
 ## Gaps
 
 - Enchantment point totals, shields and knockback are not in this package yet.
-- The caller finds the fall location (FellFromLocation) and the display names, because they need blocks and items.
+- The caller finds the display names, because they need items, and the last climbable position.
 - The numeric tests pin the vanilla formulas. A vanilla server reading is still required for each new rule before the rule is called proven.

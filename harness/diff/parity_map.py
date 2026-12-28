@@ -1,4 +1,4 @@
-"""Run one zero-based debug, placement or summon batch. Other variants receive no credit."""
+"""Run one zero-based block or summon batch. Other variants receive no credit."""
 
 import argparse
 from copy import deepcopy
@@ -73,7 +73,7 @@ def batch_report(probes: list, lanes: dict, differences: list) -> dict:
     positions = {tuple(p["pos"]): p["id"] for p in probes}
     counts = dict.fromkeys(plan, 0)
     diffs = list(differences)
-    missing = {(d["probe_id"], "save", 0) for d in diffs
+    missing = {(d["probe_id"], "save", d.get("tick", 0)) for d in diffs
                if d.get("key") == "saved block" and d.get("actual") is None}
     compared = {(d["probe_id"], d["phase"], d["tick"]) for d in diffs
                 if d.get("kind") == "observation" and d.get("field") == "output"
@@ -129,20 +129,24 @@ def batch_report(probes: list, lanes: dict, differences: list) -> dict:
 
 def main() -> None:
     from pathlib import Path
-    from harness.diff import parity_lab
+    from harness.diff import parity_block_entities, parity_lab, parity_updates
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--batch", type=int, default=0)
-    parser.add_argument("--variant", choices=("debug", "placement", "summon"), default="placement")
-    parser.add_argument("--size", type=int, default=256, choices=range(1, 257), metavar="1..256")
+    variants = ("debug", "placement", *parity_updates.VARIANTS, *parity_block_entities.VARIANTS, "summon")
+    parser.add_argument("--variant", choices=variants, default="placement")
+    parser.add_argument("--size", type=int, choices=range(1, 257), metavar="1..256")
     args = parser.parse_args()
     out = args.out.resolve()
     try:
         registry = "entity_type" if args.variant == "summon" else "block"
+        if args.variant in parity_block_entities.VARIANTS:
+            registry = "block_entity_type"
+        size = args.size or (1 if args.variant == "random_tick" else 256)
         groups = batches([p for p in load_manifest(args.manifest)
-                          if p["registry"] == registry and p["variant"] == args.variant], args.size)
+                          if p["registry"] == registry and p["variant"] == args.variant], size)
         if not 0 <= args.batch < len(groups):
             parser.error(f"no {args.variant} batch at this index")
         probes = groups[args.batch]

@@ -25,10 +25,17 @@ with a relative block position. `TestBlockData.record_failure` saves the
 full description and marks the absolute position with the original message.
 
 Use `Instance.resolve_environment` to load an environment before placement.
-The decoder supports named built-ins, nested `all_of`, `clock_time` and
-`difficulty`. It rejects other types and nesting at depth 32. Call
-`Environment.activate` after placement and `Activation.teardown` on
-completion or stop. Teardown restores the saved values in reverse order.
+For a data pack, use `Environments.register` for each named definition in
+pack order. The last definition for a name takes precedence. Then call
+`Environments.parse_instance` to resolve references and keep the name for
+batch messages. Cycles and expansions above 4096 nodes fail.
+The decoder supports named built-ins, nested `all_of`, `clock_time`,
+`weather`, `game_rules` and `difficulty`. It rejects other types and nesting
+at depth 32. All rules must be available on the host before activation.
+Call `Environment.activate` with the test dimension after placement and
+`Activation.teardown` on completion or stop. Teardown restores the
+saved values in reverse order. It resets the weather cycle and reapplies
+the previous visible weather with a duration of 100000 ticks.
 
 Call `select_groups` with the instances selected by the command. A manual
 test runs only if all selected tests are manual. Use `Group.batches` to
@@ -84,6 +91,25 @@ result. For `Check`, run the assertion. On success, use the result of
 `assertion_passed` as the next step. On failure, retry on the next tick
 or report the failure in overtime. For `RunAndWait`, run the action once
 and resume on the next tick.
+
+For `Placement.check_container` and `Structure.assert_dropped_item`,
+supply the component schemas with
+the item defaults loaded. Counts include all matching stacks in the
+selected area. For a block query, the search extends beyond the test
+bounds if the inflated block box does.
+
+`Placement.check_container` reads the block entity at the rotated
+position. A single item means one unit across all slots. Other item
+types can be present. An unopened loot table returns `InvalidInstance`
+because the read-only host cannot generate its contents.
+
+`Placement.check_same_states` takes an inclusive source box and the
+target corner in relative coordinates. It checks X first, then Y, then
+Z. The first mismatch gives the source position and both states.
+
+`Structure.check_entity_predicate` and `Structure.check_entity_data`
+require a live match. Each matching entity must pass. The data check
+compares the values before it formats them for the failure message.
 
 Use `Instance.callbacks` for scheduled actions. Call `due` once per
 test tick, after the start function and before sequences. Use the same

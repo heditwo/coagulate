@@ -1,0 +1,208 @@
+// /datapack and /reload (DataPackCommand, ReloadCommand) over the pack repository. The host
+// sends the messages and runs the reload that an outcome asks for (MinecraftServer.reloadResources).
+namespace datapack
+
+pub struct CommandMessage {
+    pub text: commands.Component
+    /// `sendSuccess(..., true)`: also sent to the other operators.
+    pub broadcast: bool
+}
+
+pub struct PackCommandOutcome {
+    pub messages: Vec<CommandMessage>
+    pub result: i32
+    /// The pack selection to reload with, in order. On a failed reload the host sends
+    /// `commands.reload.failure` and keeps the old selection.
+    pub reload: Option<Vec<str>>
+    pub log: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ListKind {
+    All
+    Available
+    Enabled
+}
+
+@derive(Eq, Show)
+pub enum Placement {
+    /// The default position of the pack (`Pack.Position.insert`).
+    Default
+    First
+    Last
+    Before { existing: str }
+    After { existing: str }
+}
+
+/// Brigadier's `StringArgumentType.escapeIfRequired`.
+pub fn escape_if_required(s: str) -> str {
+    let plain = for i in 0..s.len() {
+        if !commands.is_unquoted_char(s.byte(i)) { break false }
+    } else { true }
+    if plain { return s.clone() }
+    let bytes: Vec<u8> = ['"']
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' || b == '"' { bytes.push('\\') }
+        bytes.push(b)
+    }
+    bytes.push('"')
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// `Pack.getChatLink`: `[id (source)]`, green or red, with the id as insertion and the title and
+/// description as hover text.
+pub fn chat_link(p: Pack, enabled: bool) -> commands.Component {
+    let named = commands.translatable("pack.nameAndSource", [.Text(commands.literal(p.id)), .Text(commands.tr(p.source.key()))]).with_color("gray")
+    let link = commands.translatable("chat.square_brackets", [.Text(named)]).with_color(if enabled { "green" } else { "red" })
+    link.style.insertion = .Some(escape_if_required(p.id))
+    let shown = commands.empty()
+    shown.append(p.title.clone())
+    shown.append(commands.literal("\n"))
+    shown.append(p.meta.description.clone())
+    let hover = nbt.Compound.new()
+    hover.put_string("action", "show_text")
+    hover.put("value", shown.to_tag())
+    link.style.hover_event = .Some(nbt.Tag.compound(hover))
+    link
+}
+
+/// `ComponentUtils.formatList` with the gray ", " separator.
+pub fn format_list(move items: Vec<commands.Component>) -> commands.Component {
+    let single = items.len() == 1
+    let out = commands.empty()
+    let first = true
+    for c in move items {
+        if single { return c }
+        if !first { out.append(commands.literal(", ").with_color("gray")) }
+        out.append(c)
+        first = false
+    }
+    out
+}
+
+priv fn outcome(move messages: Vec<CommandMessage>, result: i32) -> PackCommandOutcome {
+    PackCommandOutcome { messages, result, reload: .None, log: [] }
+}
+
+priv fn message(move text: commands.Component, broadcast: bool) -> CommandMessage {
+    CommandMessage { text, broadcast }
+}
+
+priv fn pack_at(r: PackRepository, id: str) -> Option<Pack> {
+    let .Some(i) = r.index_of(id) else { return .None }
+    .Some(r.available[i].clone())
+}
+
+priv fn list_enabled(r: PackRepository) -> (CommandMessage, i32) {
+    let links: Vec<commands.Component> = []
+    for id in r.selected {
+        if r.index_of(id) is .Some(i) { links.push(chat_link(r.available[i], true)) }
+    }
+    let n = links.len().to_i64()
+    if links.is_empty() { return (message(commands.tr("commands.datapack.list.enabled.none"), false), 0) }
+    let list = format_list(links)
+    (message(commands.translatable("commands.datapack.list.enabled.success", [.Int(n), .Text(list)]), false), n.to_i32())
+}
+
+priv fn list_available(r: PackRepository, features: [str]) -> (CommandMessage, i32) {
+    let links = [chat_link(p, false) for p in r.available if !r.selected.contains(p.id) && features_subset(p.meta.features, features)]
+    let n = links.len().to_i64()
+    if links.is_empty() { return (message(commands.tr("commands.datapack.list.available.none"), false), 0) }
+    let list = format_list(links)
+    (message(commands.translatable("commands.datapack.list.available.success", [.Int(n), .Text(list)]), false), n.to_i32())
+}
+
+/// `/datapack list [available|enabled]`. Each list reloads the repository first.
+pub fn datapack_list(mut r: PackRepository, kind: ListKind, features: [str]) -> PackCommandOutcome needs { std.sys.Fs } {
+    let messages: Vec<CommandMessage> = []
+    let log: Vec<str> = []
+    let total: i32 = 0
+    if kind != .Available {
+        for l in r.rediscover() { log.push(l.clone()) }
+        let (m, n) = list_enabled(r)
+        messages.push(m)
+        total += n
+    }
+    if kind != .Enabled {
+        for l in r.rediscover() { log.push(l.clone()) }
+        let (m, n) = list_available(r, features)
+        messages.push(m)
+        total += n
+    }
+    PackCommandOutcome { messages, result: total, reload: .None, log }
+}
+
+/// `DataPackCommand.getPack`.
+priv fn get_pack(r: PackRepository, id: str, enabling: bool, features: [str]) -> Pack fails { commands.Fail } {
+    let .Some(p) = pack_at(r, id) else { fail commands.fail_tr("commands.datapack.unknown", [.Str(id.clone())]) }
+    let enabled = r.selected.contains(id)
+    if enabling && enabled { fail commands.fail_tr("commands.datapack.enable.failed", [.Str(id.clone())]) }
+    if !enabling && !enabled { fail commands.fail_tr("commands.datapack.disable.failed", [.Str(id.clone())]) }
+    let wanted = p.meta.features
+    if !enabling && !wanted.is_empty() && p.source == .Feature {
+        fail commands.fail_tr("commands.datapack.disable.failed.feature", [.Str(id.clone())])
+    }
+    if !features_subset(wanted, features) {
+        fail commands.fail_tr("commands.datapack.enable.failed.no_flags", [.Str(id.clone()), .Str(missing_flags_text(features, wanted))])
+    }
+    p
+}
+
+priv fn index_in(list: [str], id: str) -> u64 {
+    for i in 0..list.len() {
+        if list[i] == id { return i }
+    }
+    list.len()
+}
+
+priv fn insert_at(mut list: Vec<str>, index: u64, id: str) {
+    list.push(id.clone())
+    let k = list.len() - 1
+    while k > index {
+        list.swap(k, k - 1)
+        k -= 1
+    }
+}
+
+/// `/datapack enable <name> [first|last|before <existing>|after <existing>]`.
+pub fn datapack_enable(r: PackRepository, id: str, placement: Placement, features: [str]) -> PackCommandOutcome fails { commands.Fail } {
+    let p = get_pack(r, id, true, features)?
+    let selected = r.selected.clone()
+    match placement {
+        .Default => { let _ = r.insert_at_position(mut selected, p.id, p.position, false) },
+        .First => insert_at(mut selected, 0, p.id),
+        .Last => selected.push(p.id.clone()),
+        .Before { existing } => {
+            let e = get_pack(r, existing, false, features)?
+            insert_at(mut selected, index_in(selected, e.id), p.id)
+        },
+        .After { existing } => {
+            let e = get_pack(r, existing, false, features)?
+            insert_at(mut selected, index_in(selected, e.id) + 1, p.id)
+        },
+    }
+    let n = selected.len().to_i32()
+    let text = commands.translatable("commands.datapack.modify.enable", [.Text(chat_link(p, true))])
+    PackCommandOutcome { messages: [message(text, true)], result: n, reload: .Some(selected), log: [] }
+}
+
+/// `/datapack disable <name>`.
+pub fn datapack_disable(r: PackRepository, id: str, features: [str]) -> PackCommandOutcome fails { commands.Fail } {
+    let p = get_pack(r, id, false, features)?
+    let selected = [s.clone() for s in r.selected if s != p.id]
+    let n = selected.len().to_i32()
+    let text = commands.translatable("commands.datapack.modify.disable", [.Text(chat_link(p, true))])
+    PackCommandOutcome { messages: [message(text, true)], result: n, reload: .Some(selected), log: [] }
+}
+
+/// `/reload`: the current packs, then every other available pack that the world has not
+/// disabled (feature packs too), in id order.
+pub fn reload_command(mut r: PackRepository, disabled: [str]) -> PackCommandOutcome needs { std.sys.Fs } {
+    let log = r.rediscover()
+    let selected = r.selected.clone()
+    for id in r.available_ids() {
+        if !has(disabled, id) && !selected.contains(id) { selected.push(id.clone()) }
+    }
+    PackCommandOutcome { messages: [message(commands.tr("commands.reload.success"), true)], result: 0, reload: .Some(selected), log }
+}

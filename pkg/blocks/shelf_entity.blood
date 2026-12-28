@@ -1,0 +1,128 @@
+/// Shelf block entities: vanilla ShelfBlockEntity and the block entity part of ShelfBlock (useItemOn,
+/// swapSingleItem, swapHotbar, getAnalogOutputSignal). The block part (power, side chains) is
+/// in shelves.blood. The caller owns the player inventory: it passes the stacks in and writes
+/// the answered stacks back.
+namespace blocks
+
+priv const SHELF_SLOTS: u64 = 3
+
+/// The answer of ShelfBlock.useItemOn on the server.
+pub struct ShelfUse {
+    pub result: Interaction
+    /// The sound key (`minecraft:block.shelf.*`), or "" for none.
+    pub sound: str
+    /// The stack that goes into the selected hotbar slot (single swap).
+    pub held: nbt.Compound = nbt.Compound.new()
+    /// The hotbar after a multi swap (slots 0 to 8), or empty when there was none.
+    pub hotbar: Vec<nbt.Compound> = []
+}
+
+/// The hand and the abilities that ShelfBlock.useItemOn reads.
+@derive(Copy)
+pub struct ShelfHand {
+    /// InteractionHand.MAIN_HAND (the off hand passes).
+    pub main_hand: bool
+    /// Player.hasInfiniteMaterials.
+    pub infinite: bool
+}
+
+/// SelectableSlotContainer.getHitSlot for a shelf (1 row, 3 columns): the slot 0 to 2 that the
+/// hit at (hx, hy, hz) on face `face` points to, or -1 when the face is not the front.
+pub fn shelf_hit_slot(state: u32, x: i32, y: i32, z: i32, face: u64, hx: f64, hy: f64, hz: f64) -> i32 {
+    if face != facing(state) || face == UP || face == DOWN { return -1 }
+    let rx: f64 = hx - (x + dx(face)).to_f64()
+    let rz: f64 = hz - (z + dz(face)).to_f64()
+    let u: f32 = match face {
+        NORTH => (1.0 - rx).to_f32(),
+        SOUTH => rx.to_f32(),
+        WEST => rz.to_f32(),
+        _ => (1.0 - rz).to_f32(),
+    }
+    hit_section(u, 3)
+}
+
+/// ShelfBlockEntity.setChanged(event): the data is saved, the game event (none for an item whose
+/// use_effects turn interaction vibrations off) and the block update go out.
+priv fn Context.shelf_changed(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, data: nbt.Compound, items: [nbt.Compound], event: str) needs { Host } {
+    let d = data.clone()
+    put_items(mut d, items)
+    cx.block_entity_set_changed(mut level, x, y, z, d)
+    if !event.is_empty() { EntityHost.game_event(mut level, event, x, y, z, -1) }
+    send_block_updated(mut level, x, y, z)
+}
+
+/// UseEffects.interactVibrations of a stack (true when it has no use_effects component).
+priv fn interact_vibrations(item: nbt.Compound) -> bool {
+    let .Some(components) = item.get_compound("components") else { return true }
+    let .Some(effects) = components.get_compound("minecraft:use_effects") else { return true }
+    (effects.get_i64("interact_vibrations") ?? 1) != 0
+}
+
+/// ShelfBlock.useItemOn on the server. `held` is the stack in the selected hotbar slot (the main
+/// hand), `hotbar` the nine hotbar slots.
+pub fn Context.shelf_use_item(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, slot: i32, hand: ShelfHand, held: nbt.Compound, hotbar: [nbt.Compound]) -> ShelfUse needs { Host } {
+    if !hand.main_hand || slot < 0 || slot >= 3 { return ShelfUse { result: .Pass, sound: "" } }
+    let .Some(data) = block_entity_data(mut level, x, y, z) else { return ShelfUse { result: .Pass, sound: "" } }
+    if prop(state, "powered") != "true" {
+        let items = items_of(cx.items, data, SHELF_SLOTS)
+        let removed = items[slot.to_u64()].clone()
+        items[slot.to_u64()] = held.clone()
+        let given = if hand.infinite && is_empty_item(removed) { held.clone() } else { removed.clone() }
+        let event: str = if !interact_vibrations(given) { "" } else { "minecraft:item_interact_finish" }
+        cx.shelf_changed(mut level, x, y, z, data, items, event)
+        if !is_empty_item(removed) {
+            let sound: str = if is_empty_item(held) { "minecraft:block.shelf.take_item" } else { "minecraft:block.shelf.single_swap" }
+            cx.play_block_sound(mut level, x, y, z, sound, 1.0, 1.0, -1)
+            return ShelfUse { result: .Success, sound, held: given }
+        }
+        if is_empty_item(held) { return ShelfUse { result: .Pass, sound: "", held: given } }
+        cx.play_block_sound(mut level, x, y, z, "minecraft:block.shelf.place_item", 1.0, 1.0, -1)
+        return ShelfUse { result: .Success, sound: "minecraft:block.shelf.place_item", held: given }
+    }
+    let inv: Vec<nbt.Compound> = [h.clone() for h in hotbar]
+    let any = cx.shelf_swap_hotbar(mut level, x, y, z, mut inv)
+    if !any { return ShelfUse { result: .Consume, sound: "" } }
+    cx.play_block_sound(mut level, x, y, z, "minecraft:block.shelf.multi_swap", 1.0, 1.0, -1)
+    ShelfUse { result: .Success, sound: "minecraft:block.shelf.multi_swap", hotbar: inv }
+}
+
+/// ShelfBlock.swapHotbar: each connected shelf, left to right, trades its three items with the
+/// matching hotbar slots (the last shelf with slots 6 to 8).
+priv fn Context.shelf_swap_hotbar(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, mut inv: Vec<nbt.Compound>) -> bool needs { Host } {
+    let chain = cx.shelf_chain(level, x, y, z)
+    if chain.is_empty() { return false }
+    let any: bool = false
+    let n: i32 = chain.len().to_i32()
+    for part in 0..chain.len() {
+        let p = chain[part]
+        let .Some(data) = block_entity_data(mut level, p.0, p.1, p.2) else { continue }
+        let items = items_of(cx.items, data, SHELF_SLOTS)
+        for s in 0..SHELF_SLOTS {
+            let inv_slot: i32 = 9 - (n - part.to_i32()) * 3 + s.to_i32()
+            // Vanilla tests inventorySlot <= getContainerSize; with at most three shelves the slot is 0 to 8.
+            if inv_slot < 0 || inv_slot.to_u64() >= inv.len() { continue }
+            let placed = inv[inv_slot.to_u64()].clone()
+            inv[inv_slot.to_u64()] = nbt.Compound.new()
+            let taken = items[s].clone()
+            items[s] = placed.clone()
+            if !is_empty_item(placed) || !is_empty_item(taken) {
+                inv[inv_slot.to_u64()] = taken
+                any = true
+            }
+        }
+        cx.shelf_changed(mut level, p.0, p.1, p.2, data, items, "minecraft:entity_interact")
+    }
+    any
+}
+
+/// ShelfBlock.getAnalogOutputSignal: one bit for each occupied slot, read from the back only.
+pub fn shelf_analog_output(s: component.Schemas, level: world.Level, state: u32, x: i32, y: i32, z: i32, dir: u64) -> i32 {
+    if dir != opposite(facing(state)) { return 0 }
+    let .Some(data) = peek_block_entity(level, x, y, z) else { return 0 }
+    let items = items_of(s, data, SHELF_SLOTS)
+    let out: i32 = 0
+    for i in 0..SHELF_SLOTS {
+        if !is_empty_item(items[i]) { out = out | (1 << i.to_i32()) }
+    }
+    out
+}

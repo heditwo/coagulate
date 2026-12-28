@@ -1,0 +1,60 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from harness.diff.plan import BARRIER_PING
+from harness.joinkit import decoders, wire
+from .client_blocks import verify_client_blocks
+
+
+def packet(name, payload):
+    number = decoders.CLIENTBOUND["play"].index(name)
+    raw = wire.encode_varint(number) + payload
+    return dict(type="frame", dir="s2c", state="play", name=name, id=number, hex=raw.hex(), len=len(raw))
+
+
+def marker(index):
+    text = f"harness-barrier-{BARRIER_PING + index}".encode()
+    return packet("system_chat", b"\x08" + len(text).to_bytes(2, "big") + text + b"\x00")
+
+
+class ClientBlocks(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "Probe.jsonl"
+        self.records = [dict(kind="join", input="Probe"),
+                        dict(kind="client_block", input=["Probe", 0, 0, 0], output="minecraft:stone"),
+                        dict(kind="leave", input="Probe")]
+        self.update = packet("block_update", bytes(8) + b"\x01")
+
+    def replay(self, frames, authenticated=True):
+        world = decoders.World()
+        world.registries["minecraft:dimension_type"] = [("minecraft:overworld", {"min_y": 0, "height": 16})]
+        world.chunks.add((0, 0))
+        world.sections[0, 0, 0] = [0] * 4096
+        rows = [dict(type="header", server="java-ref", protocol=779),
+                *(frame | {"seq": i} for i, frame in enumerate(frames)),
+                dict(type="end", frames=len(frames), errors=[], encryption={"authenticated": authenticated})]
+        self.path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        with patch.object(decoders, "World", return_value=world), patch.object(
+                decoders, "blocks_report", return_value={"count": 2, "names": {0: "minecraft:air", 1: "minecraft:stone"}}):
+            verify_client_blocks(self.path, "java-ref", self.records, "Probe", 0)
+
+    def test_only_updates_before_the_read_count(self):
+        self.replay([self.update, marker(0), marker(1)])
+        for frames in ([marker(0), self.update, marker(1)], [self.update, marker(1)],
+                       [self.update | {"name": "system_chat"}, marker(0), marker(1)],
+                       [packet("block_update", bytes(8) + b"\x01\x00"), marker(0), marker(1)]):
+            with self.assertRaises(ValueError):
+                self.replay(frames)
+
+    def test_trace_and_read_must_match(self):
+        frames = [self.update, marker(0), marker(1)]
+        with self.assertRaises(ValueError):
+            self.replay(frames, False)
+        for change in ({"output": "minecraft:air"}, {"input": ["Probe", 1, 0, 0]}, {"input": ["Other", 0, 0, 0]}):
+            with patch.dict(self.records[1], change), self.assertRaises(ValueError):
+                self.replay(frames)

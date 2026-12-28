@@ -4,7 +4,8 @@ import argparse
 from itertools import islice
 from pathlib import Path
 
-from harness.diff import parity_summon, plan
+from harness.diff import canon, parity_summon, plan
+from .vehicles import captured_labels
 from .batch_reads import check_roster
 from .entity_data import tagged_entity_data
 from .parity_map import probes
@@ -21,11 +22,19 @@ def summon_batch(index, size):
     return rows
 
 
+def vehicle_labels(rows):
+    vehicles = {row["entry"]: row["id"] for row in rows if row["class"] in ("Boat", "ChestBoat", "Raft", "ChestRaft")}
+    if not vehicles:
+        return {}
+    return {vehicles[name]: label for name, label in captured_labels(vehicles).items()}
+
+
 def check_lane(rows, lane, result):
     if (result.get("server") != lane or result.get("scenario") != "summon"
             or result.get("error") or result.get("bots") != {}):
         raise ValueError(f"Invalid summon lane: {lane}")
     scenario, owners = parity_summon.summon(rows)
+    labels = vehicle_labels(rows)
     expected = plan.expected(scenario)
     records = result["steps"]
     if not isinstance(records, list) or len(records) != len(expected):
@@ -51,7 +60,10 @@ def check_lane(rows, lane, result):
         elif command.startswith("tick step "):
             valid = output == f"Stepping {command.split()[-1]} tick(s)"
         elif command.startswith("summon "):
-            valid = isinstance(output, str) and output.startswith("Summoned new ") and output.removeprefix("Summoned new ").strip()
+            label = labels.get(owners[wanted["step"]])
+            prefix = "Summoned new "
+            valid = (output == prefix + label if label else
+                     isinstance(output, str) and output.startswith(prefix) and output[len(prefix):].strip())
         else:
             valid = command.startswith("data get entity ") and isinstance(output, str)
         if not valid:
@@ -62,6 +74,8 @@ def check_lane(rows, lane, result):
             output = reads.get((row["id"], "live", tick))
             if not output or not tagged_entity_data(row["details"]["tag"], output):
                 raise ValueError(f"{lane} {row['id']}: invalid entity data at tick {tick}")
+            if row["id"] in labels and output.partition(canon.ENTITY_DATA)[0] != labels[row["id"]]:
+                raise ValueError(f"{lane} {row['id']}: wrong vehicle label at tick {tick}")
     return len(reads)
 
 

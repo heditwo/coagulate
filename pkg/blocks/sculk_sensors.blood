@@ -1,0 +1,316 @@
+/// Sculk sensors and calibrated sculk sensors: vanilla SculkSensorBlock,
+/// CalibratedSculkSensorBlock and their block entities as VibrationSystem users (listener,
+/// ticker, activation). Game events reach them through deliver_block_game_event.
+///
+/// Coagulate gaps: the vibration particle needs a position-source particle that the host cannot
+/// send yet; AVOID_VIBRATION is not triggered; areAdjacentChunksTicking checks only that the nine
+/// chunks are loaded.
+namespace blocks
+
+priv const SENSOR_RADIUS: i32 = 8
+priv const CALIBRATED_RADIUS: i32 = 16
+
+/// The source of a game event as block listeners read it (GameEvent.Context.sourceEntity).
+@derive(Copy, Eq, Show)
+pub struct GameEventSource {
+    pub entity: i32
+    pub uuid: core.Uuid
+    pub projectile_owner: Option<core.Uuid> = .None
+    pub spectator: bool = false
+    /// Entity.isSteppingCarefully.
+    pub sneaking: bool = false
+    /// Entity.dampensVibrations.
+    pub dampens: bool = false
+    pub warden: bool = false
+}
+
+/// A posted game event (Level.gameEvent with its GameEvent.Context).
+@derive(Eq, Show)
+pub struct BlockGameEvent {
+    pub event: u32
+    pub pos: core.Vec3
+    pub source: Option<GameEventSource> = .None
+    pub affected_state: Option<u32> = .None
+}
+
+/// The in-memory VibrationSystem.Data of a sensor; the saved `listener` tag is read only when a
+/// sensor block entity is new to the context (vanilla reloads the particle then).
+priv struct SensorMemory {
+    generation: i64
+    data: VibrationData
+}
+
+priv fn Context.is_sensor(cx: Context, state: u32) -> bool { cx.kind(state) is .SculkSensor | .CalibratedSculkSensor }
+
+priv fn Context.is_block_listener(cx: Context, state: u32) -> bool {
+    cx.kind(state) is .SculkSensor | .CalibratedSculkSensor | .SculkShrieker | .SculkCatalyst
+}
+
+/// The block game event listeners of a section in registration order. Block listeners register
+/// with their block entity, so this is the order of the live block entity tickers.
+pub fn Context.game_event_block_listeners_in_section(cx: Context, level: world.Level, sx: i32, sy: i32, sz: i32) -> Vec<(i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32)> = []
+    for list in [cx.tickers.clone(), cx.pending_tickers.clone()] {
+        for t in list {
+            if (t.x >> 4) != sx || (t.y >> 4) != sy || (t.z >> 4) != sz { continue }
+            let live: bool = if cx.ticker_at.lookup(pos_key(t.x, t.y, t.z)) is .Some(g) { g == t.generation } else { false }
+            if !live { continue }
+            if cx.is_block_listener(get(level, t.x, t.y, t.z)) && has_block_entity(level, t.x, t.y, t.z) { out.push((t.x, t.y, t.z)) }
+        }
+    }
+    out
+}
+
+priv fn listener_radius(cx: Context, state: u32) -> i32 {
+    if cx.kind(state) is .CalibratedSculkSensor { CALIBRATED_RADIUS } else { SENSOR_RADIUS }
+}
+
+priv fn Context.take_sensor(mut cx: Context, level: world.Level, x: i32, y: i32, z: i32) -> VibrationData {
+    let generation: i64 = cx.ticker_generation(x, y, z)
+    if cx.entity_memory.sensors.remove(pos_key(x, y, z)) is .Some(m) {
+        if m.generation == generation { return m.data }
+    }
+    let .Some(saved) = peek_block_entity(level, x, y, z) else { return VibrationData {} }
+    match saved.get_compound("listener") {
+        .Some(l) => vibration_data_of(l.to_owned()) ?? VibrationData {},
+        .None => VibrationData {},
+    }
+}
+
+priv fn Context.keep_sensor(mut cx: Context, x: i32, y: i32, z: i32, move data: VibrationData) {
+    let generation: i64 = cx.ticker_generation(x, y, z)
+    cx.entity_memory.sensors.insert(pos_key(x, y, z), SensorMemory { generation, data })
+}
+
+/// User.onDataChanged: BlockEntity.setChanged with the listener tag.
+priv fn Context.sensor_save(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, d: VibrationData) needs { Host } {
+    let .Some(data) = block_entity_data(mut level, x, y, z) else { return }
+    data.put("listener", nbt.Tag.compound(vibration_data_tag(d)))
+    cx.block_entity_set_changed(mut level, x, y, z, data)
+}
+
+priv fn in_game_event_tag(tag: str, event: u32) -> bool {
+    let reg = vanilla.Registry.GAME_EVENT
+    let .Some(t) = vanilla.config.tag_index(reg, tag) else { return false }
+    vanilla.config.tag_entries(reg, t).contains(event)
+}
+
+/// User.isValidVibration with GameEventTags.VIBRATIONS.
+pub fn Context.valid_vibration(cx: Context, e: BlockGameEvent) -> bool {
+    if !in_game_event_tag("minecraft:vibrations", e.event) { return false }
+    if e.source is .Some(s) {
+        if s.spectator { return false }
+        if s.sneaking && in_game_event_tag("minecraft:ignore_vibrations_sneaking", e.event) { return false }
+        if s.dampens { return false }
+    }
+    match e.affected_state {
+        .Some(st) => !cx.tags.has("minecraft:dampens_vibrations", st),
+        .None => true,
+    }
+}
+
+/// SculkSensorBlock.canActivate.
+pub fn sensor_can_activate(state: u32) -> bool { prop(state, "sculk_sensor_phase") == "inactive" }
+
+/// SculkSensorBlockEntity.VibrationUser.canReceiveVibration (and the calibrated override).
+priv fn Context.sensor_can_receive(cx: Context, level: world.Level, state: u32, x: i32, y: i32, z: i32, bx: i32, by: i32, bz: i32, event: u32) -> bool {
+    if cx.kind(state) is .CalibratedSculkSensor {
+        let back: u64 = opposite(facing(state))
+        let wanted: i32 = cx.signal_at(level, x + dx(back), y + dy(back), z + dz(back), back)
+        if wanted != 0 && game_event_frequency(event) != wanted { return false }
+    }
+    if bx == x && by == y && bz == z && (event == game_event("block_destroy") || event == game_event("block_place")) { return false }
+    if game_event_frequency(event) == 0 { return false }
+    sensor_can_activate(state)
+}
+
+priv fn block_center(x: i32, y: i32, z: i32) -> core.Vec3 { core.Vec3 { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5 } }
+
+priv fn vibration_of(e: BlockGameEvent, distance: f32) -> VibrationInfo {
+    let v = VibrationInfo { event: e.event, distance, pos: e.pos }
+    if e.source is .Some(s) {
+        v.source = .Some(s.uuid)
+        v.projectile_owner = s.projectile_owner
+        v.entity = .Some(s.entity)
+    }
+    v
+}
+
+priv fn vec_distance(a: core.Vec3, b: core.Vec3) -> f64 {
+    let ddx = a.x - b.x
+    let ddy = a.y - b.y
+    let ddz = a.z - b.z
+    std.f64.sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
+}
+
+/// GameEventListener.handleGameEvent of the block listener at (x, y, z), after
+/// EuclideanGameEventListenerRegistry.getPostableListenerPosition. Answers whether it took the event.
+pub fn Context.deliver_block_game_event(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, e: BlockGameEvent) -> bool needs { Host } {
+    let state: u32 = get(level, x, y, z)
+    if !cx.is_sensor(state) || !has_block_entity(level, x, y, z) { return false }
+    let dest = block_center(x, y, z)
+    let r: i32 = listener_radius(cx, state)
+    if block_dist_sqr(dest, e.pos) > (r * r).to_f64() { return false }
+    let d = cx.take_sensor(level, x, y, z)
+    let took: bool = cx.sensor_handle(level, state, x, y, z, mut d, e, dest)
+    cx.keep_sensor(x, y, z, move d)
+    took
+}
+
+priv fn Context.sensor_handle(cx: Context, level: world.Level, state: u32, x: i32, y: i32, z: i32, mut d: VibrationData, e: BlockGameEvent, dest: core.Vec3) -> bool {
+    if d.current.is_some() { return false }
+    if !cx.valid_vibration(e) { return false }
+    let b = (core.floor(e.pos.x), core.floor(e.pos.y), core.floor(e.pos.z))
+    if !cx.sensor_can_receive(level, state, x, y, z, b.0, b.1, b.2, e.event) { return false }
+    if vibration_occluded(level, e.pos, dest) { return false }
+    d.selector.add_candidate(move vibration_of(e, vec_distance(e.pos, dest).to_f32()), level.game_time)
+    true
+}
+
+/// SculkSensorBlock.stepOn (not a warden): Listener.forceScheduleVibration with STEP from the
+/// entity position, when the sensor could receive a step at its own position.
+pub fn Context.sculk_sensor_step_on(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, source: GameEventSource, ex: f64, ey: f64, ez: f64) {
+    if source.warden || !sensor_can_activate(state) || !has_block_entity(level, x, y, z) || !cx.is_sensor(state) { return }
+    let step: u32 = game_event("step")
+    if !cx.sensor_can_receive(level, state, x, y, z, x, y, z, step) { return }
+    let d = cx.take_sensor(level, x, y, z)
+    let origin = core.Vec3 { x: ex, y: ey, z: ez }
+    let e = BlockGameEvent { event: step, pos: origin, source: .Some(source) }
+    d.selector.add_candidate(move vibration_of(e, vec_distance(origin, block_center(x, y, z)).to_f32()), level.game_time)
+    cx.keep_sensor(x, y, z, move d)
+}
+
+priv fn adjacent_chunks_loaded(level: world.Level, x: i32, z: i32) -> bool {
+    for cxx in (x >> 4) - 1..(x >> 4) + 2 {
+        for czz in (z >> 4) - 1..(z >> 4) + 2 {
+            if !level.has_chunk(cxx, czz) { return false }
+        }
+    }
+    true
+}
+
+/// VibrationSystem.Ticker.tick for a sensor block entity.
+pub fn Context.sculk_sensor_tick(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32) needs { Host } {
+    let d = cx.take_sensor(level, x, y, z)
+    if d.current.is_none() {
+        if d.selector.chosen(level.game_time) is .Some(v) {
+            d.travel_time = core.floor(v.distance.to_f64())
+            d.current = .Some(v)
+            cx.sensor_save(mut level, x, y, z, d.clone())
+            d.selector = VibrationSelector {}
+        }
+    }
+    if d.current is .Some(v) {
+        let changed: bool = d.travel_time > 0
+        // The reload only resends the particle, which the host cannot send yet (see the file note).
+        if d.reload_particle { d.reload_particle = false }
+        d.travel_time = std.num.max(0, d.travel_time - 1)
+        let saved_changed: bool = if d.travel_time <= 0 { cx.sensor_receive(mut level, x, y, z, mut d, v) } else { changed }
+        if saved_changed { cx.sensor_save(mut level, x, y, z, d.clone()) }
+    }
+    cx.keep_sensor(x, y, z, move d)
+}
+
+/// Ticker.receiveVibration then User.onReceiveVibration.
+priv fn Context.sensor_receive(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, mut d: VibrationData, v: VibrationInfo) -> bool needs { Host } {
+    if !adjacent_chunks_loaded(level, x, z) { return false }
+    let state: u32 = get(level, x, y, z)
+    let o = (core.floor(v.pos.x), core.floor(v.pos.y), core.floor(v.pos.z))
+    let ddx = (o.0 - x).to_f64()
+    let ddy = (o.1 - y).to_f64()
+    let ddz = (o.2 - z).to_f64()
+    let distance: f32 = std.f64.sqrt(ddx * ddx + ddy * ddy + ddz * ddz).to_f32()
+    if cx.is_sensor(state) && sensor_can_activate(state) {
+        let frequency: i32 = game_event_frequency(v.event)
+        if block_entity_data(mut level, x, y, z) is .Some(data) {
+            let kept = data
+            kept.put_int("last_vibration_frequency", frequency)
+            save_block_entity(mut level, x, y, z, kept)
+        }
+        let power: i32 = vibration_redstone_strength(distance, listener_radius(cx, state))
+        let source: i32 = v.entity ?? -1
+        cx.sculk_sensor_activate(mut level, state, x, y, z, power, frequency, source)
+    }
+    d.current = .None
+    true
+}
+
+priv fn Context.sensor_update_neighbours(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    cx.update_neighbors_at(mut level, x, y, z, block_of(state))
+    cx.update_neighbors_at(mut level, x, y - 1, z, block_of(state))
+}
+
+/// SculkSensorBlock.RESONANCE_PITCH_BEND: NoteBlock.getPitchFromNote of the tone map.
+priv const RESONANCE_TONES: [i32; 16] = [0, 0, 2, 4, 6, 7, 9, 10, 12, 14, 15, 18, 19, 21, 22, 24]
+
+/// SculkSensorBlock.activate.
+pub fn Context.sculk_sensor_activate(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, power: i32, frequency: i32, source: i32) needs { Host } {
+    let active = with_prop(with_prop(state, "sculk_sensor_phase", "active"), "power", "${power}")
+    let _ = cx.set(mut level, x, y, z, active, UPDATE_ALL)
+    let ticks: i64 = if cx.kind(state) is .CalibratedSculkSensor { 10 } else { 30 }
+    level.schedule_block_tick(x, y, z, block_of(state), ticks, world.PRIORITY_NORMAL)
+    cx.sensor_update_neighbours(mut level, state, x, y, z)
+    cx.sculk_try_resonate(mut level, x, y, z, frequency, source)
+    EntityHost.game_event(mut level, "minecraft:sculk_sensor_tendrils_clicking", x, y, z, source)
+    if !is_on(state, "waterlogged") {
+        let pitch: f32 = level.rng.next_float() * 0.2 + 0.8
+        cx.play_block_sound(mut level, x, y, z, "minecraft:block.sculk_sensor.clicking", 1.0, pitch, -1)
+    }
+}
+
+/// SculkSensorBlock.tryResonateVibration: each vibration resonator next to the sensor posts the
+/// resonance event of the frequency and plays the amethyst sound.
+pub fn Context.sculk_try_resonate(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, frequency: i32, source: i32) needs { Host } {
+    if frequency < 1 || frequency > 15 { return }
+    for d in 0u64..6 {
+        let nx = x + dx(d)
+        let ny = y + dy(d)
+        let nz = z + dz(d)
+        if !cx.tags.has("minecraft:vibration_resonators", get(level, nx, ny, nz)) { continue }
+        EntityHost.game_event(mut level, "minecraft:resonate_${frequency}", nx, ny, nz, source)
+        cx.play_block_sound(mut level, nx, ny, nz, "minecraft:block.amethyst_block.resonate", 1.0, note_pitch(RESONANCE_TONES[frequency.to_u64()]), -1)
+    }
+}
+
+/// SculkSensorBlock.deactivate.
+priv fn Context.sculk_sensor_deactivate(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    let cooldown = with_prop(with_prop(state, "sculk_sensor_phase", "cooldown"), "power", "0")
+    let _ = cx.set(mut level, x, y, z, cooldown, UPDATE_ALL)
+    level.schedule_block_tick(x, y, z, block_of(state), 10, world.PRIORITY_NORMAL)
+    cx.sensor_update_neighbours(mut level, state, x, y, z)
+}
+
+/// SculkSensorBlock.tick (scheduled).
+pub fn Context.sculk_sensor_scheduled_tick(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    match prop(state, "sculk_sensor_phase") {
+        "active" => cx.sculk_sensor_deactivate(mut level, state, x, y, z),
+        "cooldown" => {
+            let _ = cx.set(mut level, x, y, z, with_prop(state, "sculk_sensor_phase", "inactive"), UPDATE_ALL)
+            if !is_on(state, "waterlogged") {
+                let pitch: f32 = level.rng.next_float() * 0.2 + 0.8
+                cx.play_block_sound(mut level, x, y, z, "minecraft:block.sculk_sensor.clicking_stop", 1.0, pitch, -1)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// SculkSensorBlock.onPlace: a new sensor with power and no pending tick loses the power (flags 18).
+pub fn Context.sculk_sensor_on_place(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32, old: u32) needs { Host } {
+    if block_of(state) == block_of(old) { return }
+    if int_prop(state, "power") > 0 && !level.block_ticks.has(block_of(state), x, y, z) {
+        let _ = cx.set(mut level, x, y, z, with_prop(state, "power", "0"), 18)
+    }
+}
+
+/// SculkSensorBlock.affectNeighborsAfterRemoval.
+pub fn Context.sculk_sensor_after_removal(mut cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) needs { Host } {
+    if prop(state, "sculk_sensor_phase") == "active" { cx.sensor_update_neighbours(mut level, state, x, y, z) }
+}
+
+/// SculkSensorBlock.getAnalogOutputSignal: the last frequency while active.
+pub fn sculk_sensor_analog_output(level: world.Level, state: u32, x: i32, y: i32, z: i32) -> i32 {
+    if prop(state, "sculk_sensor_phase") != "active" { return 0 }
+    let .Some(d) = peek_block_entity(level, x, y, z) else { return 0 }
+    (d.get_i64("last_vibration_frequency") ?? 0).to_i32()
+}

@@ -109,6 +109,10 @@ Shapes are taken for an empty world at the origin, with no entity context: the c
 
 `spawn_predicate` is the kind of `BlockBehaviour.Properties.isValidSpawn`. Vanilla sets it with lambdas and method references that have no stable name, so the extractor calls the predicate with probe states (stone, air, glowstone) and probe entity types (zombie, ocelot, parrot, polar bear, blaze). It fails on a result pattern that it does not know. `Default` is vanilla's default predicate: the top face of the state is sturdy and its light emission is below 14. The caller evaluates it with its own level.
 
+## Potions
+
+`vanilla.potion` holds the potion registry entries of `Potions.java`. `base_name(potion)` is `Potion.name()`, the base of the translation keys. `effects(potion)` gives the `MobEffectInstance`s in order: effect id, duration, amplifier, ambient, visible and show icon. `has_instant_effects(potion)` is `Potion.hasInstantEffects`. The color of each effect is `vanilla.effect.color`, and the potion tags are data pack tags (`vanilla.config.tag`).
+
 ## Entity classes
 
 `vanilla.entity.class_chain(type)` gives the simple class names from the entity type's class up to `Entity`. `extends(type, class)` is vanilla's `instanceof` for a class, for example `Zombie`, `Monster`, `Animal`, `AbstractFish` or `Raider`. `interfaces(type)` and `implements(type, interface)` do the same for interfaces, for example `Enemy`, `NeutralMob` or `Bucketable`. The extractor reads the class from the type argument of each `EntityType` constant.

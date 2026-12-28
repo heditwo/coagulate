@@ -26,6 +26,13 @@ class Scenarios(unittest.TestCase):
                     raise RuntimeError("failed")
             self.assertEqual(json.loads((target / "case/report.json").read_text())["run"], str(target / "case"))
 
+    def test_saddle_sound_control_changes_only_silent_flag(self):
+        pigs = {name: case for area, name, case in scenario.authored("nightly")
+                if area == "gameplay" and name.startswith("saddle-pig")}
+        silent = json.dumps(pigs["saddle-pig"])
+        self.assertIn("NoAI:1b,Silent:1b", silent)
+        self.assertEqual(json.dumps(pigs["saddle-pig-audible"]), silent.replace("Silent:1b", "Silent:0b"))
+
     def test_authored(self):
         cases = list(scenario.authored("exhaustive"))
         self.assertTrue(cases)
@@ -198,23 +205,36 @@ class Scenarios(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "path_types"):
             matrix.representatives(data, report)
 
+    def test_extractor_pin_matches_codegen_sources(self):
+        path, stamp = matrix.extractor_pin()
+        self.assertEqual(matrix.EXTRACT_PINS[path.name], stamp)
+
+    def test_extractor_pin_rejects_crossed_sources(self):
+        first, second = matrix.EXTRACT_PINS.values()
+        for key, stamp in matrix.EXTRACT_PINS.items():
+            wrong = second if stamp == first else first
+            with patch.object(matrix.subprocess, "check_output", return_value=f"{key}\n{wrong}\n"):
+                with self.assertRaisesRegex(ValueError, "Unverified extractor"):
+                    matrix.extractor_pin.__wrapped__()
+
     def test_versioned_extract_only(self):
         with tempfile.TemporaryDirectory() as folder:
             parent = Path(folder)
-            versioned = parent / "by-source" / matrix.EXTRACT.name
+            path, source = matrix.extractor_pin()
+            versioned = parent / "by-source" / path.name
             versioned.mkdir(parents=True)
             (parent / "blocks.json").write_text('["stale"]')
             stamp = versioned / "stamp-extract.sha256"
-            with patch.object(matrix, "EXTRACT", versioned):
+            with patch.object(matrix, "extractor_pin", return_value=(versioned, source)):
                 for name in ("blocks.json", "entities.json"):
                     (versioned / name).write_text('["pinned"]')
                     stamp.write_text("0" * 64)
                     with self.assertRaisesRegex(ValueError, "extractor stamp"):
                         matrix.extract_json(name)
-                    stamp.write_text(matrix.EXTRACT_SOURCE[:16] + "0" * 48)
+                    stamp.write_text(source[:16] + "0" * 48)
                     with self.assertRaisesRegex(ValueError, "extractor stamp"):
                         matrix.extract_json(name)
-                    stamp.write_text(matrix.EXTRACT_SOURCE)
+                    stamp.write_text(source)
                     self.assertEqual(matrix.extract_json(name), ["pinned"])
                     (versioned / name).write_text("[]")
                     with self.assertRaisesRegex(ValueError, "No records"):
@@ -240,19 +260,19 @@ class Scenarios(unittest.TestCase):
                 with self.subTest(states=states), self.assertRaisesRegex(ValueError, "tools/codegen/gen.py"):
                     matrix.check_block_tables(states)
 
-    @unittest.skipUnless((matrix.EXTRACT / "entities.json").exists(), "needs entity extract")
+    @unittest.skipUnless((matrix.extractor_pin()[0] / "entities.json").exists(), "needs entity extract")
     def test_captured_entities(self):
         entities = matrix.extract_json("entities.json")
         self.assertTrue(any(entity["can_summon"] for entity in entities))
 
-    @unittest.skipUnless((matrix.EXTRACT / "blocks.json").exists(), "needs block extract")
+    @unittest.skipUnless((matrix.extractor_pin()[0] / "blocks.json").exists(), "needs block extract")
     def test_captured_blocks(self):
         data = matrix.extract_json("blocks.json")
         self.assertTrue(data["states"])
         self.assertTrue(data["shapes"])
         self.assertTrue({state["path_type_raw"] for state in data["states"]})
 
-    @unittest.skipUnless((matrix.EXTRACT / "entities.json").exists()
+    @unittest.skipUnless((matrix.extractor_pin()[0] / "entities.json").exists()
                          and (scenario.HARNESS.parent / "pkg/vanilla/registry_data.blood").exists(),
                          "needs generated vanilla data")
     def test_matrix(self):

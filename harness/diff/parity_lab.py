@@ -8,7 +8,8 @@ import re
 import subprocess
 from types import SimpleNamespace
 
-from harness.diff import anvil, orchestrate, plan, worlddiff
+from harness.diff import anvil, orchestrate, parity_updates, plan, worlddiff
+from harness.diff import parity_block_entities as block_entities
 
 PROJECT = "coagulate-parity"
 LAB_ERRORS = (OSError, RuntimeError, ValueError, KeyError, IndexError, anvil.AnvilError, subprocess.CalledProcessError)
@@ -93,16 +94,18 @@ def saved_state(chunks, pos):
     return worlddiff.full_state(states[(y & 15) * 256 + (z & 15) * 16 + (x & 15)], resolve_defaults=True)
 
 
-def verify_save(folder, probes, server, diffs):
+def verify_save(folder, probes, server, diffs, reads=None):
     chunks = anvil.read_chunks(folder / "world")
     saved = {}
     for probe in probes:
         key = probe["id"]
         state = saved_state(chunks, probe["pos"])
         saved[key] = state
-        if state != probe["details"]["state"]:
+        tick = probe["details"]["ticks"][-1]
+        expected = probe["details"]["state"] if reads is None else reads.get((key, "live", tick))
+        if state is None or state != expected:
             diffs.append({"kind": "world", "key": "saved block", "probe_id": key, "server": server,
-                          "pos": probe["pos"], "expected": probe["details"]["state"], "actual": state})
+                          "pos": probe["pos"], "tick": tick, "expected": expected, "actual": state})
     (folder / "saved-blocks.json").write_text(json.dumps(saved, indent=1))
 
 
@@ -121,21 +124,34 @@ def prepare(probes):
     from harness.joinkit.decoders import blocks_report
     from harness.diff import parity_summon
 
+    if probes and probes[0]["variant"] in block_entities.VARIANTS:
+        scenario, owners = block_entities.scenario(probes)
+        return scenario, owners, block_entities.observations
+
     if probes and probes[0]["variant"] == "summon":
         scenario, owners = parity_summon.summon(probes)
         return scenario, owners, parity_summon.observations
 
-    scenario, owners = placement(probes)
+    if probes and probes[0]["variant"] in parity_updates.VARIANTS:
+        scenario, owners = parity_updates.scenario(probes)
+        observe = parity_updates.observations
+    else:
+        scenario, owners = placement(probes)
+        observe = observations
     names = blocks_report().get("names", {})
     for probe in probes:
         details = probe["details"]
         if type(details.get("state_id")) is not int or names.get(details["state_id"]) != details["state"]:
             raise ValueError(f"state does not match the local blocks report: {probe['id']}")
-        if scenario["name"] == "debug":
+        if scenario["name"] in parity_updates.VARIANTS:
+            x, z = divmod(details["state_id"], math.isqrt(len(names) - 1) + 1)
+            if probe["pos"] != [16 * x + 8, 65, 16 * z + 8]:
+                raise ValueError(f"wrong block pad: {probe['id']}")
+        elif scenario["name"] == "debug":
             x, z = divmod(details["state_id"], math.isqrt(len(names) - 1) + 1)
             if probe["pos"] != [2 * x + 1, 70, 2 * z + 1]:
                 raise ValueError(f"wrong debug cell: {probe['id']}")
-    return scenario, owners, observations
+    return scenario, owners, observe
 
 
 def run(probes, out):
@@ -167,6 +183,9 @@ def run(probes, out):
         args = SimpleNamespace(scenarios=[str(path)], servers="java-ref,coagulate",
                                self=False, verbose=False, lab_profile=None)
         try:
+            if name in block_entities.VARIANTS:
+                from harness.suite.restart import persistent_data
+                env["COMPOSE_FILE"] += ":" + str(persistent_data(out))
             orchestrate.compose("build", "coagulate", env=env)
             code = orchestrate.run_locked(args, str(out), env)
             report = json.loads((out / "report.json").read_text())
@@ -174,15 +193,16 @@ def run(probes, out):
             if code and not diffs:
                 raise ValueError("comparison failed without differences")
             readings = {}
-            if name == "summon":
+            if name == "summon" or name in parity_updates.VARIANTS:
                 ticks = {p["id"]: iter(p["details"]["ticks"]) for p in probes}
                 for index, step in enumerate(plan.steps(scenario)):
-                    if step.get("rcon", "").startswith("data get entity "):
+                    if step.get("rcon", "").startswith("data get entity ") or "client_block" in step:
                         readings[index] = next(ticks[owners[index]])
             for d in diffs:
                 match = re.match(r"step (\d+) ", d["key"])
                 if match and int(match[1]) in owners:
-                    d["probe_id"] = owners[int(match[1])]
+                    owner = owners[int(match[1])]
+                    d["probe_id"] = owner["id"] if name in block_entities.VARIANTS else owner
                     if int(match[1]) in readings:
                         d.update(phase="live", tick=readings[int(match[1])])
             for server in orchestrate.SERVERS:
@@ -194,11 +214,17 @@ def run(probes, out):
                     lanes[server] = observe(scenario, owners, result)
                     if name in ("placement", "debug"):
                         verify_save(folder, probes, server, diffs)
+                    elif name in parity_updates.VARIANTS:
+                        verify_save(folder, probes, server, diffs, lanes[server])
+                    elif name in block_entities.VARIANTS:
+                        block_entities.verify_save(folder, probes, lanes[server], "live")
                     elif name == "summon":
                         from harness.diff import parity_vehicles
                         parity_vehicles.verify_save(folder, probes, server, lanes[server], diffs)
                 except LAB_ERRORS as error:
                     diffs.append({"kind": "run", "server": server, "error": str(error)})
+            if name in block_entities.VARIANTS and set(lanes) == set(orchestrate.SERVERS):
+                block_entities.reload_batch(probes, out, env, lanes, diffs)
             image = candidate_image_id(env)
         except LAB_ERRORS as error:
             diffs.append({"kind": "run", "error": str(error)})

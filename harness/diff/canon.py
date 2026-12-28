@@ -41,6 +41,8 @@ RULES = {
     "chunk_order": "Chunks are compared keyed by coordinates; their order is free. Vanilla sends a chunk when its "
                    "generation finishes, so two vanilla runs already differ in order, also across distances "
                    "(vanilla-vs-vanilla run, orchestrate.py --self). Every chunk and its contents are kept.",
+    "light_update_order": "Within a step, consecutive light updates to distinct chunks may arrive in a different "
+                          "order. Keep each packet, its count and the boundaries between groups.",
     "unordered_attributes": "Update Attributes: the attributes in one packet and the modifiers of one attribute are a "
                             "map; they are sorted. Values are kept.",
     "unordered_advancements": "Update Advancements: added advancements are sorted by ID, removed ones and criteria too.",
@@ -54,6 +56,8 @@ RULES = {
                   "packet of each clientbound type; the full interleaving inside a step is not compared, because "
                   "vanilla interleaves packets from its tick and network threads differently in each run.",
     "world_volatile": "Saved chunks: LastUpdate and InhabitedTime (run time) are left out.",
+    "bottom_sky_padding": "All-zero SkyLight sections at Y=-5 may move between full, lit overworld chunks. "
+                          "Keep the total count and require a zero bottom slice at Y=-4 on both sides.",
     "world_level": "level.dat: LastPlayed (wall clock) and Time (game time at save) are left out.",
     "unordered_heightmaps": "Chunk heightmaps are a map (vanilla's order changes between runs); they are sorted by type. "
                             "The heightmap data is kept.",
@@ -174,7 +178,7 @@ SCENARIO_DISABLED: set = set()
 HELD = {"unordered_game_rule_values", "respawn_head_yaw", "unordered_rcon_attributes", "real_client_cadence",
         "unordered_stat_types", "weather_timers", "world_clock_ticks", "level_dat_old", "unordered_chunk_tickets",
         "unordered_chunk_lists", "saved_attribute_order", "advancement_file_times", "player_tick_counters",
-        "saved_recipe_book_order", "step_boundary_shift"}
+        "saved_recipe_book_order", "step_boundary_shift", "light_update_order", "bottom_sky_padding"}
 PROOF_ENABLED: set = set()
 
 

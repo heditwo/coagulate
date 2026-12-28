@@ -203,19 +203,23 @@ class Bot(Client):
                 self.stray_markers.append(marker[1])
             self.pong_arrived.notify_all()
 
-    def sync(self, value: int, timeout: float) -> None:
+    def sync(self, value: int, timeout: float) -> int | None:
         """Step barrier for this player. With a marker command (barrier_rcon), the server's main thread
         sends 'harness-barrier-<value>' to the player as a chat message in the order of its own work, and
         the bot waits for exactly that message: what the main thread sent to the player before the marker
         has arrived, and a packet of the same tick is on the same side of it in every run (a Pong Response
         comes from the network thread and can pass packets of a tick that ends meanwhile: testsuite #800).
         Only the awaited value counts, once; any other marker (stale, repeated, unasked) fails the step.
-        Without a marker command, a Ping Request and its Pong Response."""
+        Without a marker command, a Ping Request and its Pong Response. Return the time in nanoseconds
+        for the tellraw command and its RCON reply, or None for Ping."""
+        tellraw_ns = None
         if self.barrier_rcon is not None:
             with self.pong_arrived:
                 self.awaited = value
                 self.markers.discard(value)
+            started = time.monotonic_ns()
             self.barrier_rcon.command(f'tellraw {self.args.username} "harness-barrier-{value}"')
+            tellraw_ns = time.monotonic_ns() - started
             arrived, what = self.markers, "barrier message"
         else:
             self.ping_request(value)
@@ -233,6 +237,7 @@ class Bot(Client):
             finally:
                 self.awaited = None
                 arrived.discard(value)
+        return tellraw_ns
 
     def click(self, window: int, slot: int, button: int, mode: int) -> None:
         """Container Click with the state ID the server sent last. The client sends no predicted slots and no

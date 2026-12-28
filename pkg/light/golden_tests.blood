@@ -127,8 +127,20 @@ impl World for SavedWorld {
     }
 }
 
-priv fn load_world(dir: str, mut full: Map<i64, anvil.Chunk>) -> SavedWorld needs { std.sys.Fs } {
-    let w = SavedWorld { chunks: Map.new(), min_y: -64, errors: [] }
+/// A saved vanilla dimension: its region folder under ~/.cache/coagulate, its height and
+/// whether it has sky light.
+priv struct Fixture {
+    folder: str
+    height: Height
+    sky: bool
+}
+
+priv fn Fixture.overworld(world: str) -> Fixture {
+    Fixture { folder: "worlds/$world/dimensions/minecraft/overworld/region", height: Height { min_y: -64, sections: 24 }, sky: true }
+}
+
+priv fn load_world(dir: str, h: Height, mut full: Map<i64, anvil.Chunk>) -> SavedWorld needs { std.sys.Fs } {
+    let w = SavedWorld { chunks: Map.new(), min_y: h.min_y, errors: [] }
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return w }
     for e in entries {
         if !e.name.ends_with(".mca") { continue }
@@ -139,7 +151,7 @@ priv fn load_world(dir: str, mut full: Map<i64, anvil.Chunk>) -> SavedWorld need
             let .Some(c) = root else { continue }
             let chunk = try { anvil.Chunk.from_nbt(c)? } catch { f => { w.errors.push("${e.name} chunk $i: $f"); continue } }
             if chunk.status != "minecraft:full" { continue }
-            match chunk_states(chunk, -4, 24) {
+            match chunk_states(chunk, h.min_section(), h.sections) {
                 .Ok(states) => w.chunks.insert(column_key(chunk.x, chunk.z), states),
                 .Err(why) => {
                     w.errors.push(why)
@@ -157,6 +169,39 @@ priv fn saved_layer(s: anvil.Section, layer: Layer) -> Option<Vec<u8>> {
         .Block => s.block_light.clone(),
         .Sky => s.sky_light.clone(),
     }
+}
+
+/// The light values that a column of saved arrays stands for, bottom to top. A missing block
+/// array is all 0. A missing sky array repeats the bottom slice of the nearest saved array above
+/// it, and is all 15 when no array above it is saved.
+priv fn effective_layers(layer: Layer, arrays: [Option<Vec<u8>>]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.filled(arrays.len(), [])
+    let above: Option<Vec<u8>> = .None
+    let i: u64 = arrays.len()
+    while i > 0 {
+        i -= 1
+        let value: Vec<u8> = match arrays[i].clone() {
+            .Some(a) => {
+                above = .Some(a.clone())
+                a
+            },
+            .None => match layer {
+                .Block => Vec.filled(LAYER_BYTES, 0),
+                .Sky => match above.clone() {
+                    .Some(a) => {
+                        let r: Vec<u8> = Vec.with_capacity(LAYER_BYTES)
+                        for _ in 0..16 {
+                            for b in a.view_of()[0..128] { r.push(b) }
+                        }
+                        r
+                    },
+                    .None => Vec.filled(LAYER_BYTES, 0xFF),
+                },
+            },
+        }
+        out[i] = value
+    }
+    out
 }
 
 /// Sets one block state of a loaded saved world. Returns the old state.
@@ -179,7 +224,8 @@ priv struct Edit {
 }
 
 priv fn check_world(world: str, presence: bool) -> (u64, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
-    check_edit(world, world, .None, presence, .None)
+    let f = Fixture.overworld(world)
+    check_edit(f, f, .None, presence, .None)
 }
 
 /// Lights the full chunks of a saved world from scratch, makes the optional block change through
@@ -187,15 +233,15 @@ priv fn check_world(world: str, presence: bool) -> (u64, Vec<str>) needs { std.s
 /// the light saved in `expected`. An interior chunk that `expected` does not have is a
 /// difference. `drop_expected` removes one chunk from `expected`, for the control test.
 /// Returns the number of sections compared and the differences.
-priv fn check_edit(world: str, expected: str, edit: Option<Edit>, presence: bool, drop_expected: Option<i64>) -> (u64, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+priv fn check_edit(world: Fixture, expected: Fixture, edit: Option<Edit>, presence: bool, drop_expected: Option<i64>) -> (u64, Vec<str>) needs { std.sys.Env, std.sys.Fs } {
         let bedrock = vanilla.block.parse_state("minecraft:bedrock") ?? 0
         let table = load_table(bedrock) ?? Table.new(0, 0)
         if table.state_count() == 0 { return (0, []) }
         let full: Map<i64, anvil.Chunk> = Map.new()
-        let w = load_world(cache_path("worlds/$world/dimensions/minecraft/overworld/region"), mut full)
+        let w = load_world(cache_path(world.folder), world.height, mut full)
         if !w.errors.is_empty() { return (0, w.errors) }
         if full.is_empty() { return (0, []) }
-        let e = Engine.new(table, Height { min_y: -64, sections: 24 }, true)
+        let e = Engine.new(table, world.height, world.sky)
         let keys: Vec<i64> = full.keys_view().to_vec()
         for k in keys {
             e.initialize_light(w, section_x(k), section_z(k), false)
@@ -221,16 +267,16 @@ priv fn check_edit(world: str, expected: str, edit: Option<Edit>, presence: bool
             edited_state = new_state
         }
         let saved_chunks: Map<i64, anvil.Chunk> = Map.new()
-        if expected == world {
+        if expected.folder == world.folder {
             saved_chunks = full.clone()
         } else {
-            let expected_world = load_world(cache_path("worlds/$expected/dimensions/minecraft/overworld/region"), mut saved_chunks)
+            let expected_world = load_world(cache_path(expected.folder), expected.height, mut saved_chunks)
             if !expected_world.errors.is_empty() { return (0, expected_world.errors) }
             // The expected world must hold the edited state, so that a different block with the
             // same light cannot pass.
             if edit is .Some(ed) {
                 if !expected_world.light_chunk_present(ed.x >> 4, ed.z >> 4) || expected_world.light_state(ed.x, ed.y, ed.z) != edited_state {
-                    return (0, ["edit: $expected does not hold ${ed.state} at the edited position"])
+                    return (0, ["edit: ${expected.folder} does not hold ${ed.state} at the edited position"])
                 }
             }
         }
@@ -254,29 +300,35 @@ priv fn check_edit(world: str, expected: str, edit: Option<Edit>, presence: bool
             }
             if !interior { continue }
             let .Some(chunk) = saved_chunks.get_view(k) else {
-                if bad.len() < 10 { bad.push("chunk $cx,$cz: interior chunk missing in $expected") }
+                if bad.len() < 10 { bad.push("chunk $cx,$cz: interior chunk missing in ${expected.folder}") }
                 continue
             }
             if edited_chunk == .Some(k) { edited_compared = true }
             for layer in [Layer.Block, Layer.Sky] {
-                for sy in -5i32..21 {
-                    let saved: Option<Vec<u8>> = loop (i: u64 = 0) {
+                let low: i32 = world.height.min_light_section()
+                let high: i32 = world.height.min_section() + world.height.sections
+                let saved_all: Vec<Option<Vec<u8>>> = []
+                let ours_all: Vec<Option<Vec<u8>>> = []
+                for sy in low..=high {
+                    saved_all.push(loop (i: u64 = 0) {
                         if i >= chunk.sections.len() { break .None }
                         if chunk.sections[i].y.to_i32() == sy { break saved_layer(chunk.sections[i], layer) }
                         continue(i + 1)
-                    }
-                    let ours: Option<Vec<u8>> = if e.section_data(layer, cx, sy, cz) is .Some(l) {
+                    })
+                    ours_all.push(if e.section_data(layer, cx, sy, cz) is .Some(l) {
                         if l.is_empty() { .None } else { .Some(l.bytes()) }
                     } else {
                         .None
-                    }
+                    })
+                }
+                let saved_values: Vec<Vec<u8>> = effective_layers(layer, saved_all)
+                let our_values: Vec<Vec<u8>> = effective_layers(layer, ours_all)
+                for i in 0..saved_all.len() {
+                    let sy: i32 = low + i.to_i32()
                     checked += 1
-                    let zeros: Vec<u8> = Vec.filled(LAYER_BYTES, 0)
-                    let saved_values: Vec<u8> = saved.clone() ?? zeros.clone()
-                    let our_values: Vec<u8> = ours.clone() ?? zeros
-                    let differs: bool = if presence { saved != ours } else { saved_values != our_values }
+                    let differs: bool = if presence { saved_all[i] != ours_all[i] } else { saved_values[i] != our_values[i] }
                     if differs && bad.len() < 10 {
-                        bad.push("chunk $cx,$cz section $sy ${layer}: saved ${saved.is_some()} ours ${ours.is_some()}")
+                        bad.push("chunk $cx,$cz section $sy ${layer}: saved ${saved_all[i].is_some()} ours ${ours_all[i].is_some()}")
                     }
                 }
             }
@@ -291,10 +343,12 @@ test "golden: light of the lab worlds matches vanilla in the interior chunks" {
         // keeps some all-zero arrays that a fresh lighting does not make: compare values only.
         // light-torch and light-torch-removed: harness captures of a torch at the top of section
         // -4, placed, then placed and removed. Vanilla saves the same arrays in two runs.
+        // light-after-reload was loaded after a restart: which chunk gets an all-zero bottom sky
+        // array depends on the load order, so it is compared by values.
         // Worlds that end with a removal (light-torch-removed, light-overhang, light-border,
         // light-two-sources) are compared by values: a fresh lighting makes no arrays where the
         // removed light was. The step-by-step removal is the next test.
-        for (world, presence) in [("java-ref", true), ("java-ref-lz4", false), ("java-ref/persistence", true), ("light-torch", true), ("light-torch-removed", false), ("light-water", true), ("light-slab-glass", true), ("light-overhang", false), ("light-border", false), ("light-two-sources", false), ("light-view-edge", true), ("light-reload", true)] {
+        for (world, presence) in [("java-ref", true), ("java-ref-lz4", false), ("java-ref/persistence", true), ("light-torch", true), ("light-torch-removed", false), ("light-water", true), ("light-slab-glass", true), ("light-overhang", false), ("light-border", false), ("light-two-sources", false), ("light-view-edge", true), ("light-reload", true), ("light-after-reload", false)] {
             let (checked, bad) = check_world(world, presence)
             for b in bad { let _ = dbg("$world: $b") }
             assert bad.is_empty()
@@ -314,22 +368,22 @@ test "golden: removing the torch step by step leaves the arrays vanilla saves" {
         // same arrays when the torch is removed after the world is lit.
         let present = try { std.sys.Fs.exists(cache_path("worlds/light-torch-removed/dimensions/minecraft/overworld/region"))? } catch { std.sys.IoError { .. } => false }
         let edit = Edit { x: 0, y: -49, z: 0, from: "minecraft:torch", state: "minecraft:air" }
-        let (checked, bad) = check_edit("light-torch", "light-torch-removed", .Some(edit), true, .None)
+        let (checked, bad) = check_edit(Fixture.overworld("light-torch"), Fixture.overworld("light-torch-removed"), .Some(edit), true, .None)
         for b in bad { let _ = dbg("light-torch removed: $b") }
         assert bad.is_empty()
         assert !present || checked > 0
         if present {
             // Control: without chunk 0,0 in the expected world the check must fail.
             let control = Edit { x: 0, y: -49, z: 0, from: "minecraft:torch", state: "minecraft:air" }
-            let (_, dropped) = check_edit("light-torch", "light-torch-removed", .Some(control), true, .Some(column_key(0, 0)))
+            let (_, dropped) = check_edit(Fixture.overworld("light-torch"), Fixture.overworld("light-torch-removed"), .Some(control), true, .Some(column_key(0, 0)))
             assert !dropped.is_empty()
             // Control: a wrong old state must fail.
             let wrong = Edit { x: 0, y: -49, z: 0, from: "minecraft:stone", state: "minecraft:air" }
-            let (_, mismatch) = check_edit("light-torch", "light-torch-removed", .Some(wrong), true, .None)
+            let (_, mismatch) = check_edit(Fixture.overworld("light-torch"), Fixture.overworld("light-torch-removed"), .Some(wrong), true, .None)
             assert !mismatch.is_empty()
             // Control: a new state that the expected world does not hold must fail.
             let glass = Edit { x: 0, y: -49, z: 0, from: "minecraft:torch", state: "minecraft:glass" }
-            let (_, other) = check_edit("light-torch", "light-torch-removed", .Some(glass), true, .None)
+            let (_, other) = check_edit(Fixture.overworld("light-torch"), Fixture.overworld("light-torch-removed"), .Some(glass), true, .None)
             assert !other.is_empty()
         }
     }
@@ -340,4 +394,42 @@ test "fixture palettes reject unknown states" {
     assert known.is_ok()
     let unknown = state_ids(["minecraft:stone", "minecraft:not_a_block"])
     assert unknown.err() == .Some("minecraft:not_a_block")
+}
+
+/// The vanilla oracle worlds of the worldgen lead: normal and amplified terrain, generated and
+/// lit by vanilla, in all three dimensions.
+priv fn oracle(kind: str, dim: str) -> Fixture {
+    let path = "oracle-world/$kind/world/dimensions/minecraft/$dim/region"
+    if dim == "overworld" { return Fixture { folder: path, height: Height { min_y: -64, sections: 24 }, sky: true } }
+    // 26.4.1 dimension types: the_end has has_skylight true, the_nether has it false.
+    Fixture { folder: path, height: Height { min_y: 0, sections: 16 }, sky: dim == "the_end" }
+}
+
+test "golden: light of generated vanilla terrain in all dimensions" {
+    provide { std.sys.Host } {
+        for kind in ["normal", "amplified"] {
+            for dim in ["overworld", "the_nether", "the_end"] {
+                let f = oracle(kind, dim)
+                let (checked, bad) = check_edit(f, f, .None, false, .None)
+                for b in bad { let _ = dbg("$kind $dim: $b") }
+                assert bad.is_empty()
+                let present = try { std.sys.Fs.exists(cache_path(f.folder))? } catch { std.sys.IoError { .. } => false }
+                assert !present || checked > 0
+            }
+        }
+    }
+}
+
+test "missing saved arrays stand for the values of the saved format" {
+    let top: Vec<u8> = Vec.filled(LAYER_BYTES, 0x77)
+    top[0] = 0x21
+    let column: Vec<Option<Vec<u8>>> = [.None, .Some(top.clone()), .None]
+    let sky = effective_layers(.Sky, column)
+    // Above the highest saved array: full sky light.
+    assert sky[2] == Vec.filled(LAYER_BYTES, 0xFF)
+    assert sky[1] == top
+    // Below a saved array: its bottom slice, 16 times.
+    assert sky[0][0] == 0x21 && sky[0][128] == 0x21 && sky[0][2047] == 0x77
+    let block = effective_layers(.Block, column)
+    assert block[0] == Vec.filled(LAYER_BYTES, 0) && block[2] == Vec.filled(LAYER_BYTES, 0)
 }

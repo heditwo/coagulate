@@ -5,10 +5,11 @@ from itertools import islice
 from pathlib import Path
 
 from harness.diff import plan
-from .parity_map import probes
+from .parity_map import BLOCK_VARIANTS, TIMED_BLOCK_VARIANTS, probes
 from .batch_reads import check_roster
 from .records import read_json, same_input
 from .results import TIME
+from .update_reads import check_update_lane
 
 
 def placement_batch(index, size, variant="placement"):
@@ -39,7 +40,10 @@ def check_batch(folder, rows, image):
     variant = rows[0]["variant"]
     for lane in ("java-ref", "coagulate"):
         result = read_json((folder / variant / lane / "result.json").read_text())
-        check_lane(rows, lane, result, variant)
+        if variant in TIMED_BLOCK_VARIANTS:
+            check_update_lane(rows, lane, result, folder / variant / lane / "traces/Probe.jsonl")
+        else:
+            check_lane(rows, lane, result, variant)
 
 
 def check_lane(rows, lane, result, variant="placement"):
@@ -105,7 +109,7 @@ def check_lane(rows, lane, result, variant="placement"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
-    parser.add_argument("--variant", choices=("placement", "debug"), default="placement")
+    parser.add_argument("--variant", choices=BLOCK_VARIANTS, default="placement")
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--batch", type=int)
     selection.add_argument("--state-ids", type=int, nargs="+")
@@ -120,7 +124,8 @@ def main():
         check_batch(args.folder, rows, args.candidate_image)
     except (OSError, KeyError, TypeError, ValueError, OverflowError) as error:
         parser.error(str(error))
-    print(f"Verified {len(rows)} frozen {args.variant} reads per lane. Saved worlds and parity remain unchecked.")
+    count = sum(len(row["details"]["ticks"]) for row in rows)
+    print(f"Verified {count} frozen {args.variant} reads per lane. Saved worlds and parity remain unchecked.")
 
 
 if __name__ == "__main__":

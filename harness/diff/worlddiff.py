@@ -117,15 +117,58 @@ def _per_position(path: tuple) -> bool:
     return len(path) >= 3 and path[0] == "sections" and path[2] in ("block_states", "biomes", "SkyLight", "BlockLight")
 
 
-def compare_types(scenario: str, reference: str, candidate: str, dimension: str, keys: set) -> list:
+def _bottom_padding(chunk):
+    from harness.joinkit.wire import Tag
+
+    fields = chunk.value
+    sections = fields.get("sections")
+    if (fields.get("status") != Tag("string", FULL) or fields.get("yPos") != Tag("int", -4)
+            or fields.get("isLightOn") != Tag("byte", 1) or not sections
+            or sections.type != "list" or sections.element != "compound" or not sections.value):
+        return None
+    rows = sections.value
+    padded = rows[0].value.get("Y") == Tag("byte", -5)
+    if padded:
+        if rows[0].value.keys() != {"Y", "SkyLight"}:
+            return None
+        sky = rows[0].value["SkyLight"]
+        if sky.type != "byte_array" or len(sky.value) != 2048 or any(sky.value):
+            return None
+        rows = rows[1:]
+    if len(rows) != 24 or any(row.value.get("Y") != Tag("byte", y) for y, row in enumerate(rows, -4)):
+        return None
+    sky = rows[0].value.get("SkyLight")
+    # The lowest 16 by 16 slice uses 128 bytes, two light values per byte.
+    if not sky or sky.type != "byte_array" or len(sky.value) != 2048 or any(sky.value[:128]):
+        return None
+    return padded
+
+
+def _compare_bottom_padding(scenario, typed, plain):
+    flags = [{key: _bottom_padding(chunk) for key, chunk in chunks.items()} for chunks in typed]
+    left, right = [{key for key, padded in side.items() if padded} for side in flags]
+    # Per-chunk masks can combine locations from different vanilla runs into an unseen total.
+    if len(left) != len(right):
+        return [diff(scenario, "world", "bottom sky padding", field="count",
+                     java=len(left), coagulate=len(right),
+                     cells=[cell("minecraft:overworld", len(left), len(right), show=True)])]
+    if not on("bottom_sky_padding"):
+        return []
+    moves = (left - right, right - left)
+    if any(flags[1 - side].get(key) is not False for side, keys in enumerate(moves) for key in keys):
+        return []
+    for side, keys in enumerate(moves):
+        for key in keys:
+            typed[side][key].value["sections"].value.pop(0)
+            plain[side][key]["sections"].pop(0)
+    return []
+
+
+def compare_types(scenario: str, typed, keys: set) -> list:
     """The typed value of every exact path where the two chunks differ in type or value. The value
     comparison (canonical_chunk) reads numbers without their width; these cells keep type and value
     together, so a vanilla run can mask a place only with the exact typed value that it wrote (reviewer
     #452, #468: a type from one vanilla run and a value from another never mask together)."""
-    try:
-        typed = [anvil.read_chunks(w, dimension, typed=True) for w in (reference, candidate)]
-    except anvil.AnvilError:
-        return []
     grouped = collections.defaultdict(list)
     for key in sorted(keys):
         if key not in typed[0] or key not in typed[1]:
@@ -194,6 +237,14 @@ def compare_worlds(scenario: str, reference: str, candidate: str, dimension: str
         full = {k for k, c in ref_chunks.items() if _status(c) == FULL} | {k for k, c in cand_chunks.items() if _status(c) == FULL}
     else:
         full = set(ref_chunks) | set(cand_chunks)
+    try:
+        typed = [anvil.read_chunks(w, dimension, typed=True) for w in (reference, candidate)]
+    except anvil.AnvilError as error:
+        return [diff(scenario, "world", "read typed chunks", detail=str(error))]
+    if dimension == "minecraft:overworld":
+        diffs += _compare_bottom_padding(scenario, typed, (ref_chunks, cand_chunks))
+    typed_diffs = compare_types(scenario, typed, full)
+    del typed
     grouped = collections.defaultdict(list)
     for key in sorted(full):
         if key not in ref_chunks or key not in cand_chunks:
@@ -217,7 +268,7 @@ def compare_worlds(scenario: str, reference: str, candidate: str, dimension: str
         diffs.append(diff(scenario, "world", what, field=field_name, count=len(chunks),
                           examples=[e for _, e, _ in items[:3]], chunks=[list(c) for c in chunks],
                           cells=[c for _, _, cells in items for c in cells]))
-    diffs += compare_types(scenario, reference, candidate, dimension, full)
+    diffs += typed_diffs
     diffs += compare_level(scenario, reference, candidate)
     from harness.diff import worldfiles
     diffs += worldfiles.compare_world_files(scenario, reference, candidate)

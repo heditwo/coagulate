@@ -3,6 +3,7 @@
 from copy import deepcopy
 import unittest
 
+from harness.config import render
 from harness.diff import parity_lab, parity_map, plan
 
 
@@ -38,6 +39,13 @@ class SummonTest(unittest.TestCase):
 
     def reads(self):
         return self.observe(self.scenario, self.owners, {"steps": self.steps})
+
+    def test_hostile_summons_keep_flat_online_settings_except_difficulty(self):
+        hostile = dict(self.probe, id="entity_type/blaze/summon", entry="minecraft:blaze", **{"class": "Blaze"})
+        scenario, _, _ = parity_lab.prepare([hostile])
+        self.assertEqual(render.read_overrides(scenario["profile"]),
+                         render.read_overrides("flat-online") | {"difficulty": "easy"})
+        self.assertIn({"rcon": "gamerule spawn_mobs false", "phase": "prelude"}, plan.steps(scenario))
 
     def test_all_four_windows(self):
         self.assertEqual(list(self.reads()), parity_map.planned_reads(self.probe))
@@ -78,6 +86,21 @@ class SummonTest(unittest.TestCase):
     def test_multiple_matches_cannot_be_hidden_by_limit(self):
         self.steps[max(self.owners) - 1]["output"] = "Test passed. Count: 2"
         self.assertEqual(len(self.reads()), 3)
+
+    def test_vehicle_label_must_match_the_summon_reply(self):
+        for kind, label in (("acacia_chest_boat", "Acacia Boat with Chest"), ("bamboo_raft", "Bamboo Raft")):
+            probe = dict(self.probe, id=f"entity_type/{kind}/summon", entry=f"minecraft:{kind}")
+            scenario, owners, observe = parity_lab.prepare([probe])
+            steps = self.responses(scenario)
+            for step in steps:
+                if "output" in step:
+                    step["output"] = step["output"].replace("Pig", label)
+            reads = observe(scenario, owners, {"steps": steps})
+            self.assertEqual(len(reads), 4)
+            last = steps[max(owners)]
+            last["output"] = last["output"].replace(label, "Pig")
+            del reads[probe["id"], "live", 20]
+            self.assertEqual(observe(scenario, owners, {"steps": steps}), reads)
 
     def test_changed_read_only_counted_once(self):
         lanes = {"java-ref": self.reads()}

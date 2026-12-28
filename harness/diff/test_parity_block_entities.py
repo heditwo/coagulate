@@ -1,0 +1,91 @@
+"""Checks for block entity identity and reads across a restart."""
+
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from harness.diff import parity_block_entities as entities, parity_map, plan
+
+
+class BlockEntityTest(unittest.TestCase):
+    def setUp(self):
+        self.probe = {"id": "block_entity_type/chest/save_reload", "entry": "minecraft:chest",
+                      "registry": "block_entity_type", "variant": "save_reload", "pos": [8, 65, 8],
+                      "details": {"client": False, "restart": True, "block": "minecraft:chest", "nbt": None,
+                                  "ticks": [0, 1, 4, 20], "seed": 123456789}}
+
+    def lane(self, reload):
+        scenario, owners = entities.scenario([self.probe], reload=reload)
+        result = {"scenario": scenario["name"], "steps": plan.expected(scenario)}
+        clock = 102 if reload else 54
+        for step in result["steps"]:
+            step["output"] = step.get("expect")
+            command = str(step["input"])
+            if command.startswith("tick step "):
+                clock += int(command.split()[-1])
+            if command == "time query gametime":
+                step["output"] = f"The game time is {clock} tick(s)"
+            if step["step"] in owners:
+                step["output"] = '8, 65, 8 has the following block data: {x:8,y:65,z:8,id:"minecraft:chest",Items:[]}'
+        return result["steps"], lambda: entities.observations(scenario, owners, result)
+
+    def test_reload_never_replaces_the_target(self):
+        live, before = self.lane(False)
+        reload, after = self.lane(True)
+        self.assertIn("setblock 8 65 8 minecraft:chest strict", [s["input"] for s in live])
+        self.assertEqual(reload[0]["input"], "tick freeze")
+        self.assertFalse(any(str(s["input"]).startswith("setblock") for s in reload))
+        self.assertEqual(list(before() | after()), parity_map.planned_reads(self.probe))
+
+    def test_wrong_clock_identity_and_coordinate_fail_each_phase(self):
+        for reload in (False, True):
+            for old, new in (("minecraft:chest", "minecraft:barrel"), ("x:8", "x:9"), ("8, 65", "9, 65")):
+                steps, observe = self.lane(reload)
+                row = next(s for s in steps if s["input"] == "data get block 8 65 8")
+                row["output"] = row["output"].replace(old, new)
+                with self.assertRaises(ValueError):
+                    observe()
+            steps, observe = self.lane(reload)
+            steps[-2]["output"] = "The game time is 155 tick(s)"
+            with self.assertRaisesRegex(ValueError, "clock"):
+                observe()
+
+    def test_invalid_fill_data_cannot_change_identity(self):
+        self.probe.update(variant="filled", id="block_entity_type/chest/filled")
+        for nbt in (None, "{}", "[]", "{x:0}", '{id:"minecraft:barrel"}', "{Items:[]}\nstop"):
+            self.probe["details"]["nbt"] = nbt
+            with self.assertRaises(ValueError):
+                entities.scenario([self.probe])
+
+    def test_fill_checks_typed_slot_and_item(self):
+        self.probe.update(variant="filled", id="block_entity_type/chest/filled")
+        item = '{Slot:0b,id:"minecraft:apple",count:1}'
+        self.probe["details"]["nbt"] = "{Items:[" + item + "]}"
+        steps, observe = self.lane(False)
+        initial = next(s for s in steps if s["input"] == "data get block 8 65 8")
+        original = initial["output"]
+        for value in ("", item.replace("0b", "0"), item.replace("apple", "stone")):
+            initial["output"] = original.replace("[]", "[" + value + "]")
+            with self.assertRaisesRegex(ValueError, "contents"):
+                observe()
+        initial["output"] = original.replace("[]", "[" + item + "]")
+        self.assertEqual(len(observe()), 4)
+
+    def test_saved_data_must_match_final_typed_read(self):
+        reads = self.lane(False)[1]()
+        live = entities.snbt.parse(reads[self.probe["id"], "live", 20])
+        saved = entities.component_value(live | {"keepPacked": "0b"}).value
+        with patch.object(entities.anvil, "read_chunks", return_value={}), \
+                patch.object(entities, "saved_container", return_value=saved):
+            entities.verify_save(Path("."), [self.probe], reads, "live")
+            flag = saved.pop("keepPacked")
+            with self.assertRaisesRegex(ValueError, "final read"):
+                entities.verify_save(Path("."), [self.probe], reads, "live")
+            for value in ("0", "1b"):
+                saved["keepPacked"] = entities.component_value(value)
+                with self.assertRaisesRegex(ValueError, "final read"):
+                    entities.verify_save(Path("."), [self.probe], reads, "live")
+            saved["keepPacked"] = flag
+            saved.pop("Items")
+            with self.assertRaisesRegex(ValueError, "final read"):
+                entities.verify_save(Path("."), [self.probe], reads, "live")

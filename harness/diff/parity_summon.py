@@ -56,7 +56,7 @@ def summon(probes):
         steps.append({"rcon": "time query gametime"})
         previous = tick
     steps.append({"save": True, "expect": "Saving the game (this may take a moment!)Saved the game"})
-    return {"name": "summon", "profile": "flat-online", "steps": steps}, owners
+    return {"name": "summon", "profile": "flat-summon", "steps": steps}, owners
 
 
 def observations(scenario, owners, result):
@@ -67,6 +67,7 @@ def observations(scenario, owners, result):
     reads = {}
     identities = {}
     uuid_owners = {}
+    vehicle_labels = {}
     for index, step in enumerate(result["steps"]):
         if step.get("error"):
             raise ValueError(f"failed step {index}")
@@ -75,8 +76,12 @@ def observations(scenario, owners, result):
         command, output = step["input"], step.get("output")
         if command == "tick freeze" and output != "The game is frozen":
             raise ValueError("summon clock did not freeze")
-        if command.startswith("summon ") and not (isinstance(output, str) and output.startswith("Summoned new ")):
-            raise ValueError(f"summon failed at step {index}")
+        if command.startswith("summon "):
+            prefix = "Summoned new "
+            if not isinstance(output, str) or not output.startswith(prefix) or not output[len(prefix):].strip():
+                raise ValueError(f"summon failed at step {index}")
+            if command.split()[1].endswith(("_boat", "_raft")):
+                vehicle_labels[owners[index]] = output.removeprefix(prefix)
         if command == "time query gametime":
             match = compare_runs.GAME_TIME.fullmatch(output) if isinstance(output, str) else None
             tick = next(clocks)
@@ -93,7 +98,7 @@ def observations(scenario, owners, result):
         if not isinstance(output, str):
             continue
         label, _, payload = output.partition(canon.ENTITY_DATA)
-        if not label or not payload:
+        if not label or not payload or label != vehicle_labels.get(owners[index], label):
             continue
         try:
             data = snbt.parse(payload)

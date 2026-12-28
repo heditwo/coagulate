@@ -201,6 +201,22 @@ def emit_extracted_misc(m, src):
     out.append(int_array("SYNCABLE", "u8", [1 if x["syncable"] else 0 for x in a], 40))
     sentiments = ["positive", "neutral", "negative"]
     out.append(int_array("SENTIMENT", "u8", [sentiments.index(x["sentiment"]) for x in a], 40))
+    effect_ids = m.by_name["minecraft:mob_effect"]["ids"]
+    pstart, peff, pdur, pamp, pflags = [0], [], [], [], []
+    for p in m.x_potions:
+        for e in p["effects"]:
+            peff.append(effect_ids[e["effect"]])
+            pdur.append(e["duration"])
+            pamp.append(e["amplifier"])
+            pflags.append((1 if e["ambient"] else 0) | (2 if e["visible"] else 0) | (4 if e["show_icon"] else 0))
+        pstart.append(len(peff))
+    out.append("\nnamespace vanilla.potion\n\n")
+    out.append(str_array("BASE_NAME", [p["base_name"] for p in m.x_potions], 4))
+    out.append(int_array("EFFECT_START", "u16", pstart, 24))
+    out.append(int_array("EFFECT", "u16", peff, 24))
+    out.append(int_array("DURATION", "i32", pdur, 16))
+    out.append(int_array("AMPLIFIER", "i32", pamp, 24))
+    out.append(int_array("FLAGS", "u8", pflags, 40))
     ef = m.x_effects
     out.append("\nnamespace vanilla.effect\n\n")
     ecats = sorted({x["category"] for x in ef}, key=sort_key)

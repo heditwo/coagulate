@@ -12,11 +12,12 @@ Portal travel between the levels, as vanilla 26.4.1 does it: nether portals, End
 | `exit.blood` | `closest_portal` (the choice among nether portal points of interest; `Search.Unloaded` when a candidate's chunk is not loaded), `relative_position` and `exit_target` (vanilla `PortalShape.getRelativePosition` and `NetherPortalBlock.createDimensionTransition`), `horizontal_axis` |
 | `processor.blood` | `enter`, `tick`, `Processor`: vanilla `Entity.setAsInsidePortal`, `Entity.handlePortal` and `PortalProcessor` (portal time, decay, cooldown); `transition_time` (the two nether portal delay game rules for players), `dimension_changing_delay`, `TickState`, `User` |
 | `end.blood` | `end_arrival` and `create_end_platform`: vanilla `EndPortalBlock.getPortalDestination` into the End and `EndPlatformFeature.createEndPlatform` |
+| `dragon_fight.blood` | `FightState` (vanilla `EnderDragonFight` saved fields, read and written as its CODEC), `RespawnStage`, `init_gateways` (the seeded gateway order), `next_gateway` and `gateway_position` (`spawnNewGateway`) |
 | `forcer.blood` | `create_portal`: vanilla `PortalForcer.createPortal` (spiral search, frame or fallback platform); `portal_chunk_box`: the chunks it reads and writes (-17 to +18 blocks along the portal axis, -17 to +17 across), which must be in the level; `spiral_columns`, `motion_blocking_height` |
 
 ## Status
 
-Started. Done: the creation of a new nether portal, the choice of an existing exit portal (the caller gives the points of interest in the square, radius 16 or 128) and the exit position before the collision-free adjustment. Done also: the entry timing and cooldown. Done also: the End arrival and platform. Next: the exit from the End, End gateways, the End fight state. The specification with source references is in the codegen lead's notes (`~/.cache/coagulate/scratch/codegen/dimension-spec.md`, not in Git).
+Started. Done: the creation of a new nether portal, the choice of an existing exit portal (the caller gives the points of interest in the square, radius 16 or 128) and the exit position before the collision-free adjustment. Done also: the entry timing and cooldown. Done also: the End arrival and platform. Done also: the End fight's saved state and the gateway order and positions. Next: the exit from the End, the gateway teleport (TheEndGatewayBlockEntity), the fight's tick with the dragon code. The specification with source references is in the codegen lead's notes (`~/.cache/coagulate/scratch/codegen/dimension-spec.md`, not in Git).
 
 ## Tests
 

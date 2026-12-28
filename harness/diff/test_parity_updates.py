@@ -1,0 +1,135 @@
+"""Controls for timed block changes."""
+
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from harness.diff import parity_lab, parity_map, plan
+
+SAND = "minecraft:sand"
+AIR = "minecraft:air"
+
+
+class UpdateTest(unittest.TestCase):
+    def setUp(self):
+        report = patch("harness.joinkit.decoders.blocks_report", return_value={"names": {0: AIR, 1: SAND}})
+        report.start()
+        self.addCleanup(report.stop)
+        self.probe = {"id": "block/1/gravity", "entry": SAND, "class": "SandBlock",
+                      "registry": "block", "variant": "gravity", "pos": [8, 65, 24],
+                      "details": {"seed": 123456789, "ticks": [0, 1, 4, 20], "client": True,
+                                  "state": SAND, "state_id": 1}}
+
+    def lane(self, probe):
+        scenario, owners, observe = parity_lab.prepare([probe])
+        steps = plan.expected(scenario)
+        tick = 0
+        for step in steps:
+            command = str(step["input"])
+            step["output"] = step.get("expect")
+            if command.startswith("tp Probe "):
+                step["output"] = "Teleported Probe to 8.500000, 68.000000, 24.500000"
+            if command.startswith("tick step "):
+                tick += int(command.split()[-1])
+            if command == "time query gametime":
+                step["output"] = f"The game time is {tick + 23} tick(s)"
+            if step["kind"] == "client_block":
+                step["output"] = SAND if tick < 4 else AIR
+                step["end_game_time"] = f"The game time is {tick + 23} tick(s)"
+        return steps, lambda: observe(scenario, owners, {"steps": steps})
+
+    def test_client_required_for_timed_block_reads(self):
+        for variant in ("update", "gravity", "water", "random_tick"):
+            probe = dict(self.probe, variant=variant, id=f"block/1/{variant}")
+            for flag in (False, None, 1, "true"):
+                with self.subTest(variant=variant, flag=flag), self.assertRaises(ValueError):
+                    parity_lab.prepare([dict(probe, details=dict(probe["details"], client=flag))])
+
+    def test_other_pad_or_failed_teleport_rejects_read(self):
+        with self.assertRaisesRegex(ValueError, "wrong block pad"):
+            parity_lab.prepare([dict(self.probe, pos=[24, 65, 8])])
+        steps, observe = self.lane(self.probe)
+        teleport = next(s for s in steps if str(s["input"]).startswith("tp Probe "))
+        teleport["output"] = "Teleported Probe to 24.500000, 68.000000, 8.500000"
+        with self.assertRaisesRegex(ValueError, "failed teleport"):
+            observe()
+
+    def test_gravity_checks_support_and_final_air(self):
+        steps, observe = self.lane(self.probe)
+        commands = [s["input"] for s in steps]
+        self.assertLess(commands.index("setblock 8 64 24 minecraft:air"), commands.index("tick step 1"))
+        reads = observe()
+        self.assertEqual(list(reads), parity_map.planned_reads(self.probe))
+        self.assertEqual(list(reads.values()), [SAND, SAND, AIR, AIR])
+        with tempfile.TemporaryDirectory() as folder, patch.object(parity_lab.anvil, "read_chunks", return_value={}), \
+                patch.object(parity_lab, "saved_state", side_effect=[AIR, SAND, None]):
+            diffs = []
+            for count in range(3):
+                parity_lab.verify_save(Path(folder), [self.probe], "java-ref", diffs, reads)
+                self.assertEqual(len(diffs), count)
+            self.assertEqual(diffs[0]["expected"], AIR)
+            self.assertEqual(diffs[0]["tick"], 20)
+            report = parity_map.batch_report([self.probe], {"java-ref": reads, "coagulate": reads}, diffs)
+            self.assertEqual(report["missing_reads"], [(self.probe["id"], "save", 20)])
+
+    def test_update_changes_neighbour_before_ticks_one_and_four(self):
+        probe = dict(self.probe, variant="update", id="block/1/update")
+        steps, observe = self.lane(probe)
+        commands = [s["input"] for s in steps]
+        indices = [commands.index(f"setblock 9 65 24 minecraft:{state}") for state in ("redstone_block", "air")]
+        self.assertEqual([commands[i + 1] for i in indices], ["tick step 1", "tick step 1"])
+        self.assertLess(indices[0], commands.index("tick step 2"))
+        self.assertLess(commands.index("tick step 2"), indices[1])
+        self.assertEqual(list(observe()), parity_map.planned_reads(probe))
+
+    def test_water_source_has_support_and_must_be_verified(self):
+        probe = dict(self.probe, variant="water", id="block/1/water")
+        steps, observe = self.lane(probe)
+        commands = [s["input"] for s in steps]
+        source = commands.index("setblock 9 65 24 minecraft:water")
+        self.assertLess(commands.index("setblock 9 64 24 minecraft:stone"), source)
+        self.assertEqual(commands[source + 1:source + 3],
+                         ["execute if block 9 65 24 minecraft:water[level=0]", "tick step 1"])
+        self.assertEqual(list(observe()), parity_map.planned_reads(probe))
+        steps[source + 1]["output"] = "Test failed"
+        with self.assertRaises(ValueError):
+            observe()
+
+    def test_random_ticks_start_after_initial_read_on_one_pad(self):
+        probe = dict(self.probe, variant="random_tick", id="block/1/random_tick")
+        steps, observe = self.lane(probe)
+        commands = [s["input"] for s in steps]
+        speed = commands.index("gamerule random_tick_speed 3")
+        self.assertLess(commands.index(["Probe", 8, 65, 24]), speed)
+        self.assertEqual(commands[speed + 1], "tick step 1")
+        self.assertEqual(list(observe()), parity_map.planned_reads(probe))
+        steps[speed]["output"] = "Unknown game rule"
+        with self.assertRaises(ValueError):
+            observe()
+        with self.assertRaisesRegex(ValueError, "one pad"):
+            parity_lab.prepare([probe, dict(probe, pos=[8, 65, 40])])
+
+    def test_failed_setup_or_clock_drift_rejects_lane(self):
+        for command in ("execute if block 8 65 24 minecraft:sand", "setblock 8 64 24 minecraft:air",
+                        "tick step 3", "time query gametime", ["Probe", 8, 65, 24]):
+            steps, observe = self.lane(self.probe)
+            step = next(s for s in steps if s["input"] == command and s["phase"] == "steps")
+            step["output"] = "The game time is 200 tick(s)" if command == "time query gametime" else AIR
+            with self.assertRaises(ValueError):
+                observe()
+
+    def test_client_barrier_must_match_the_frozen_window(self):
+        steps, observe = self.lane(self.probe)
+        last = next(s for s in reversed(steps) if s["kind"] == "client_block")
+        for clock in (None, "The game time is 42 tick(s)"):
+            last["end_game_time"] = clock
+            with self.assertRaisesRegex(ValueError, "wrong client clock"):
+                observe()
+
+    def test_unknown_or_unloaded_client_state_is_missing(self):
+        steps, observe = self.lane(self.probe)
+        last = next(s for s in reversed(steps) if s["kind"] == "client_block")
+        for value in (None, "123", "minecraft:unknown"):
+            last["output"] = value
+            self.assertEqual(list(observe()), parity_map.planned_reads(self.probe)[:-1])

@@ -1,0 +1,239 @@
+/// The vibration system shared by block listeners (sculk sensors, shriekers) and entity
+/// listeners (wardens, allays): vanilla GameEvent ids and radius, VibrationSystem frequencies and
+/// Data codec, VibrationInfo, VibrationSelector and the occlusion test. Entity-only parts
+/// (sources, entity listeners) stay in pkg/entity.
+namespace blocks
+
+/// The notification radius of most vanilla game events.
+pub const GAME_EVENT_RADIUS: i32 = 16
+
+priv fn game_event_registry() -> vanilla.Registry { vanilla.Registry.GAME_EVENT }
+
+/// The registry id of a game event, by its path (such as `step`).
+pub fn game_event(name: str) -> u32 { game_event_registry().entry_id("minecraft:${name}") ?? 0 }
+
+pub fn game_event_name(id: u32) -> str { game_event_registry().entry_name(id) ?? "minecraft:step" }
+
+/// `GameEvent.notificationRadius`: 10 for the jukebox events, else 16.
+pub fn game_event_radius(event: u32) -> i32 {
+    if event == game_event("jukebox_play") || event == game_event("jukebox_stop_play") { 10 } else { GAME_EVENT_RADIUS }
+}
+
+/// `VibrationSystem.getGameEventFrequency`: 0 for an event that has no frequency.
+pub fn game_event_frequency(event: u32) -> i32 { vanilla.game_event.vibration_frequency(event).to_i32() }
+
+/// `VibrationSystem.getRedstoneStrengthForDistance`.
+pub fn vibration_redstone_strength(distance: f32, listener_radius: i32) -> i32 {
+    let scale: f64 = 15.0 / listener_radius.to_f64()
+    std.num.max(1, 15 - core.floor(scale * distance.to_f64()))
+}
+
+/// `VibrationInfo`. The source and projectile owner are kept as UUIDs (saved) and, while the
+/// vibration was not saved and loaded, as the source entity id.
+@derive(Eq, Show)
+pub struct VibrationInfo {
+    pub event: u32
+    pub distance: f32
+    pub pos: core.Vec3
+    pub source: Option<core.Uuid> = .None
+    pub projectile_owner: Option<core.Uuid> = .None
+    pub entity: Option<i32> = .None
+}
+
+/// `VibrationSelector`: the candidate of one tick and that tick.
+@derive(Eq, Show)
+pub struct VibrationSelector {
+    pub current: Option<VibrationInfo> = .None
+    pub tick: i64 = -1
+}
+
+/// `VibrationSelector.addCandidate`.
+pub fn VibrationSelector.add_candidate(mut s: VibrationSelector, move v: VibrationInfo, time: i64) {
+    let replace = match s.current {
+        .None => true,
+        .Some(prev) => {
+            if time != s.tick {
+                false
+            } else if v.distance < prev.distance {
+                true
+            } else if v.distance > prev.distance {
+                false
+            } else {
+                game_event_frequency(v.event) > game_event_frequency(prev.event)
+            }
+        },
+    }
+    if replace {
+        s.current = .Some(v)
+        s.tick = time
+    }
+}
+
+/// `VibrationSelector.chosenCandidate`.
+pub fn VibrationSelector.chosen(s: VibrationSelector, time: i64) -> Option<VibrationInfo> {
+    let .Some(v) = s.current else { return .None }
+    if s.tick < time { .Some(v) } else { .None }
+}
+
+/// `VibrationSystem.Data`.
+@derive(Eq, Show)
+pub struct VibrationData {
+    pub current: Option<VibrationInfo> = .None
+    pub travel_time: i32 = 0
+    pub selector: VibrationSelector = VibrationSelector {}
+    pub reload_particle: bool = false
+}
+
+// ---- Codecs ----
+
+/// `UUIDUtil.CODEC`: four ints, most significant first.
+priv fn vibration_uuid_tag(u: core.Uuid) -> nbt.Tag {
+    nbt.Tag.IntArray { value: [(u.hi >> 32).to_i32(), u.hi.to_i32(), (u.lo >> 32).to_i32(), u.lo.to_i32()] }
+}
+
+priv fn vibration_uuid_of(t: nbt.Tag) -> Option<core.Uuid> {
+    let .IntArray { value } = t else { return .None }
+    if value.len() != 4 { return .None }
+    let hi = (value[0].to_u32().to_u64() << 32) | value[1].to_u32().to_u64()
+    let lo = (value[2].to_u32().to_u64() << 32) | value[3].to_u32().to_u64()
+    .Some(core.Uuid { hi, lo })
+}
+
+priv fn vibration_info_tag(v: VibrationInfo) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put_string("game_event", game_event_name(v.event))
+    c.put_float("distance", v.distance)
+    c.put("pos", nbt.Tag.list([nbt.Tag.Double { value: v.pos.x }, nbt.Tag.Double { value: v.pos.y }, nbt.Tag.Double { value: v.pos.z }]))
+    if v.source is .Some(u) { c.put("source", vibration_uuid_tag(u)) }
+    if v.projectile_owner is .Some(u) { c.put("projectile_owner", vibration_uuid_tag(u)) }
+    nbt.Tag.compound(c)
+}
+
+priv fn vibration_info_of(t: nbt.Tag) -> Option<VibrationInfo> {
+    let .Some(c) = t.as_compound() else { return .None }
+    let .Some(id) = game_event_registry().entry_id(c.get_str("game_event") ?? "") else { return .None }
+    let .Some(d) = c.get("distance") else { return .None }
+    let .Some(distance) = d.as_f64() else { return .None }
+    if distance < 0.0 { return .None }
+    let .Some(p) = c.get_list("pos") else { return .None }
+    if p.len() != 3 { return .None }
+    let xs: Vec<f64> = []
+    for x in p {
+        let .Some(v) = x.as_f64() else { return .None }
+        xs.push(v)
+    }
+    let v = VibrationInfo { event: id, distance: distance.to_f32(), pos: core.Vec3 { x: xs[0], y: xs[1], z: xs[2] } }
+    if c.get("source") is .Some(s) { v.source = vibration_uuid_of(s.to_owned()) }
+    if c.get("projectile_owner") is .Some(s) { v.projectile_owner = vibration_uuid_of(s.to_owned()) }
+    .Some(v)
+}
+
+/// `VibrationSystem.Data.CODEC` (the `listener` tag).
+pub fn vibration_data_tag(d: VibrationData) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    if d.current is .Some(v) { c.put("event", vibration_info_tag(v)) }
+    let s = nbt.Compound.new()
+    if d.selector.current is .Some(v) { s.put("event", vibration_info_tag(v)) }
+    s.put_long("tick", if d.selector.current.is_some() { d.selector.tick } else { -1 })
+    c.put("selector", nbt.Tag.compound(s))
+    c.put_int("event_delay", d.travel_time)
+    c
+}
+
+/// Reads the `listener` tag; `.None` when vanilla's codec fails (the selector is required).
+pub fn vibration_data_of(c: nbt.Compound) -> Option<VibrationData> {
+    let .Some(s) = c.get_compound("selector") else { return .None }
+    let .Some(tick) = s.get_i64("tick") else { return .None }
+    let selector = VibrationSelector {}
+    if s.get("event") is .Some(t) {
+        if vibration_info_of(t.to_owned()) is .Some(v) {
+            selector.current = .Some(v)
+            selector.tick = tick
+        }
+    }
+    let d = VibrationData { selector, reload_particle: true }
+    if c.get("event") is .Some(t) { d.current = vibration_info_of(t.to_owned()) }
+    let delay = c.get_i64("event_delay") ?? 0
+    if delay < 0 { return .None }
+    d.travel_time = delay.to_i32()
+    .Some(d)
+}
+
+// ---- Occlusion ----
+
+priv fn occludes_vibration(level: world.Level, x: i32, y: i32, z: i32) -> bool {
+    let reg = vanilla.Registry.BLOCK
+    let .Some(t) = vanilla.config.tag_index(reg, "minecraft:occludes_vibration_signals") else { return false }
+    vanilla.config.tag_entries(reg, t).contains(block_of(get(level, x, y, z)))
+}
+
+/// `Level.isBlockInLine` with a state test: true when a block on the line from `from` to `to`
+/// occludes vibrations.
+priv fn vibration_block_in_line(level: world.Level, from: core.Vec3, to: core.Vec3) -> bool {
+    if from.same(to) { return false }
+    let to_x = core.lerp(-0.0000001, to.x, from.x)
+    let to_y = core.lerp(-0.0000001, to.y, from.y)
+    let to_z = core.lerp(-0.0000001, to.z, from.z)
+    let from_x = core.lerp(-0.0000001, from.x, to.x)
+    let from_y = core.lerp(-0.0000001, from.y, to.y)
+    let from_z = core.lerp(-0.0000001, from.z, to.z)
+    let cx = core.floor(from_x)
+    let cy = core.floor(from_y)
+    let cz = core.floor(from_z)
+    if occludes_vibration(level, cx, cy, cz) { return true }
+    let ddx = to_x - from_x
+    let ddy = to_y - from_y
+    let ddz = to_z - from_z
+    let sx: i32 = if ddx > 0.0 { 1 } else if ddx < 0.0 { -1 } else { 0 }
+    let sy: i32 = if ddy > 0.0 { 1 } else if ddy < 0.0 { -1 } else { 0 }
+    let sz: i32 = if ddz > 0.0 { 1 } else if ddz < 0.0 { -1 } else { 0 }
+    let tdx = if sx == 0 { std.f64.MAX } else { sx.to_f64() / ddx }
+    let tdy = if sy == 0 { std.f64.MAX } else { sy.to_f64() / ddy }
+    let tdz = if sz == 0 { std.f64.MAX } else { sz.to_f64() / ddz }
+    let fx = from_x - core.lfloor(from_x).to_f64()
+    let fy = from_y - core.lfloor(from_y).to_f64()
+    let fz = from_z - core.lfloor(from_z).to_f64()
+    let tx = tdx * (if sx > 0 { 1.0 - fx } else { fx })
+    let ty = tdy * (if sy > 0 { 1.0 - fy } else { fy })
+    let tz = tdz * (if sz > 0 { 1.0 - fz } else { fz })
+    while tx <= 1.0 || ty <= 1.0 || tz <= 1.0 {
+        if tx < ty {
+            if tx < tz {
+                cx += sx
+                tx += tdx
+            } else {
+                cz += sz
+                tz += tdz
+            }
+        } else if ty < tz {
+            cy += sy
+            ty += tdy
+        } else {
+            cz += sz
+            tz += tdz
+        }
+        if occludes_vibration(level, cx, cy, cz) { return true }
+    }
+    false
+}
+
+/// `VibrationSystem.Listener.isOccluded`: occluded when every nudged line from the source hits
+/// an occluding block.
+pub fn vibration_occluded(level: world.Level, origin: core.Vec3, dest: core.Vec3) -> bool {
+    let from = core.Vec3 { x: core.floor(origin.x).to_f64() + 0.5, y: core.floor(origin.y).to_f64() + 0.5, z: core.floor(origin.z).to_f64() + 0.5 }
+    let to = core.Vec3 { x: core.floor(dest.x).to_f64() + 0.5, y: core.floor(dest.y).to_f64() + 0.5, z: core.floor(dest.z).to_f64() + 0.5 }
+    let nudge = 0.00001f32.to_f64()
+    let offsets: [(f64, f64, f64); 6] = [(0.0, -nudge, 0.0), (0.0, nudge, 0.0), (0.0, 0.0, -nudge), (0.0, 0.0, nudge), (-nudge, 0.0, 0.0), (nudge, 0.0, 0.0)]
+    for o in offsets {
+        if !vibration_block_in_line(level, from.add3(o.0, o.1, o.2), to) { return false }
+    }
+    true
+}
+
+/// `BlockPos.containing(a).distSqr(BlockPos.containing(b))`.
+pub fn block_dist_sqr(a: core.Vec3, b: core.Vec3) -> f64 {
+    let ddx = (core.floor(a.x) - core.floor(b.x)).to_f64()
+    let ddy = (core.floor(a.y) - core.floor(b.y)).to_f64()
+    let ddz = (core.floor(a.z) - core.floor(b.z)).to_f64()
+    ddx * ddx + ddy * ddy + ddz * ddz
+}

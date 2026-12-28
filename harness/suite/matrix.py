@@ -1,8 +1,11 @@
 """Generate one case at a time. All registry data stays outside Git."""
 
 import ast
+from functools import cache
 import itertools
 import re
+import subprocess
+import sys
 
 from .records import read_json
 from .scenario import CACHE, HARNESS
@@ -10,9 +13,28 @@ from .entity_inputs import scenarios as entity_scenarios
 from .gametest import exhaustive_cases, rotation_cases
 from .trees import tree_cases
 
-EXTRACT_SOURCE = "5b1cdf03059ee88eda253180cca8307fbf30c9301d97648fc41de80664e65833"
 EXTRACT_ROOT = CACHE / "extract/26.4.1/by-source"
-EXTRACT = EXTRACT_ROOT / "f40d60b6d9f73dc5"
+EXTRACT_PINS = {
+    "f91a28714d4791ac": "e77f80aea4b2998d65e08e12c07ca945dcac209b4b5e3a9aad9f769e3c7fc429",
+    "290cadbb35bc6cb3": "a11fc55451bd392d3daec1d607dc291806ba9e6da7d0fcdf91096f4a37f4153a",
+}
+
+
+@cache
+def extractor_pin():
+    code = """from gen import source_digest, source_files
+files = source_files('extractor')
+print(source_digest(files)[:16])
+print(source_digest([path for path in files if not path.endswith('.py')]))
+"""
+    output = subprocess.check_output([sys.executable, "-c", code], text=True,
+                                     cwd=HARNESS.parent / "tools/codegen")
+    directory, source = output.splitlines()
+    if EXTRACT_PINS.get(directory) != source:
+        raise ValueError(f"Unverified extractor sources: {directory} {source}")
+    return EXTRACT_ROOT / directory, source
+
+
 SUFFOCATING = 1 << 6
 
 ENVIRONMENTS = ("water", "lava", "powder_snow", "cobweb", "bubble_column", "ice",
@@ -191,12 +213,13 @@ FACES = ("5 63 5", "5 65 5", "5 64 4", "5 64 6", "4 64 5", "6 64 5")
 
 
 def extract_json(name):
-    stamp = EXTRACT / "stamp-extract.sha256"
-    if not stamp.is_file() or stamp.read_text().strip() != EXTRACT_SOURCE:
+    folder, source = extractor_pin()
+    stamp = folder / "stamp-extract.sha256"
+    if not stamp.is_file() or stamp.read_text().strip() != source:
         raise ValueError(f"Missing or mismatched extractor stamp: {stamp}")
-    data = read_json((EXTRACT / name).read_text())
+    data = read_json((folder / name).read_text())
     if not data:
-        raise ValueError(f"No records in {EXTRACT / name}")
+        raise ValueError(f"No records in {folder / name}")
     return data
 
 

@@ -412,6 +412,42 @@ class RuleTest(unittest.TestCase):
         self.same(trace_diffs(base + [chunk(0, 0), chunk(2, 2)], base + [chunk(2, 2), chunk(0, 0)]))
         self.differ(trace_diffs(base + [chunk(0, 0), chunk(1, 0)], base + [chunk(0, 0), chunk(2, 0)]))
         self.differ(trace_diffs(base + [chunk(0, 0, block=1)], base + [chunk(0, 0, block=2)]))
+        with mock.patch.object(canon, "DISABLED", {"chunk_order"}):
+            swapped = trace_diffs(base + [chunk(0, 0), chunk(1, 0)], base + [chunk(1, 0), chunk(0, 0)])
+            self.assertTrue(any(d["field"] == "chunk order" for d in swapped))
+
+    def test_light_update_order(self):
+        def update(x, value):
+            body = encode_varint(x) + encode_varint(0) + b"\x00\x01\x01"
+            body += b"\x00\x00\x00\x01" + encode_varint(2048) + bytes([value]) * 2048
+            return frame("play", "s2c", "light_update", body)
+
+        base = session() + [center(0, 0)]
+        first, second, changed = update(0, 1), update(1, 2), update(0, 3)
+        self.same(trace_diffs(base + [first, second], base + [first, second]))
+        swapped = trace_diffs(base + [first, second], base + [second, first])
+        self.assertEqual([d["field"] for d in swapped], ["chunk order"])
+        repeated = trace_diffs(base + [first, changed], base + [changed, first])
+        self.assertEqual([d["field"] for d in repeated], ["bytes:bytes"])
+
+        def check_boundaries():
+            boundary = center(1, 0)
+            for left, right in (([boundary, first, second], [second, first, boundary]),
+                                ([boundary, first, second], [first, second, boundary]),
+                                ([first, second, boundary], [first, boundary, second])):
+                mismatches = trace_diffs(base + left, base + right)
+                self.assertTrue(any(d["field"] == "chunk order" for d in mismatches))
+
+        check_boundaries()
+        self.enable_held("light_update_order")
+        check_boundaries()
+        self.same(trace_diffs(base + [first, second], base + [second, first]))
+        self.differ(trace_diffs(base + [first, second], base + [second, changed]))
+        self.differ(trace_diffs(base + [first, second], base + [second]))
+        self.differ(trace_diffs(base + [first, second], base + [second, first, update(0, 1)]))
+        self.differ(trace_diffs(base + [first, changed], base + [changed, first]))
+        self.differ(trace_diffs(base + [first, center(1, 0), second], base + [second, center(1, 0), first]))
+        self.differ(trace_diffs(base + [first, second, changed], base + [second, first, changed]))
 
     def test_unordered_heightmaps(self):
         base = session() + [center(0, 0)]
@@ -868,6 +904,10 @@ class RuleTest(unittest.TestCase):
 # World files -----------------------------------------------------------------------------------
 
 def nbt_payload(value) -> tuple[int, bytes]:
+    if isinstance(value, bytes):
+        return 7, struct.pack(">i", len(value)) + value
+    if isinstance(value, tuple) and value[0] == "byte":
+        return 1, struct.pack(">b", value[1])
     if isinstance(value, bool):
         return 1, struct.pack(">b", value)
     if isinstance(value, int):
@@ -1098,6 +1138,50 @@ class WorldRuleTest(unittest.TestCase):
             self.assertEqual([d["key"] for d in kept], ["chunk typed value"])
             kept, _ = compare_runs.mask_vanilla_unstable(worlddiff.compare_worlds("selftest", folders["ref"], folders["int"]), vanilla)
             self.assertEqual(kept, [])
+
+    def test_bottom_sky_padding(self):
+        padding = {"Y": ("byte", -5), "SkyLight": bytes(2048)}
+        bottom = dict(self.STONE_GRASS, Y=("byte", -4), SkyLight=bytes(128) + bytes([255]) * 1920)
+
+        def world(*chunks):
+            upper = [{"Y": ("byte", y)} for y in range(-3, 20)]
+            return {(x, 0): dict(chunk_nbt(x, 0, list(rows) + upper), isLightOn=True)
+                    for x, rows in enumerate(chunks)}
+
+        plain = [bottom]
+        padded = [padding, bottom]
+        left = world(padded, plain)
+        right = world(plain, padded)
+
+        def check_three_lanes():
+            vanilla = self.compare(left, right)
+            for count, candidate in ((0, world(plain, plain)), (2, world(padded, padded))):
+                kept, _ = compare_runs.mask_vanilla_unstable(self.compare(left, candidate), vanilla)
+                totals = [(d["java"], d["coagulate"]) for d in kept if d["key"] == "bottom sky padding"]
+                self.assertEqual(totals, [(1, count)])
+            return vanilla
+
+        self.assertTrue(check_three_lanes())
+        canon.PROOF_ENABLED.add("bottom_sky_padding")
+        self.addCleanup(canon.PROOF_ENABLED.discard, "bottom_sky_padding")
+        self.assertEqual(check_three_lanes(), [])
+        self.assertEqual(self.compare(right, left), [])
+        for other in (world(plain, plain), world(padded, padded)):
+            self.assertTrue(self.compare(left, other))
+            self.assertTrue(self.compare(other, left))
+        one = world(padded, plain, plain)
+        two = world(plain, padded, padded)
+        self.assertTrue(self.compare(one, two))
+        self.assertTrue(self.compare(two, one))
+        for bad in (dict(padding, SkyLight=bytes(2047) + b"\x01"), dict(padding, Y=("byte", -6)),
+                    dict(padding, Y=-5), dict(padding, SkyLight=bytes(2047)),
+                    dict(padding, BlockLight=bytes(2048)), dict(padding, SkyLight=[0] * 2048)):
+            self.assertTrue(self.compare(left, world(plain, [bad, bottom])))
+        for sky in (bytes(127) + b"\x10" + bytes(1920), bytes(2047)):
+            bad = dict(bottom, SkyLight=sky)
+            self.assertTrue(self.compare(world(padded, [bad]), world(plain, [padding, bad])))
+        self.assertTrue(self.compare(left, world(plain, [padding, padding, bottom])))
+        self.assertTrue(self.compare(left, world(plain, [padding, dict(bottom, extra=1)])))
 
     def test_world_section_list(self):
         """Reviewer #333: section Y values, missing and repeated sections are compared."""
@@ -1883,7 +1967,8 @@ class ChatBarrierTest(unittest.TestCase):
         from harness.joinkit.bot import BotError
         exact = lambda text: [b"\x00" + self.chat_body(text.split('"')[1])]
         bot, sent = self.bot(exact)
-        bot.sync(7, 1.0)
+        with mock.patch("time.monotonic_ns", side_effect=[120, 137]):
+            self.assertEqual(bot.sync(7, 1.0), 17)
         self.assertEqual(sent, ['tellraw Probe "harness-barrier-7"'])
         bot.sync(8, 1.0)
         # Reviewer #833: a value that arrived before the wait was armed, surrounding text, the action bar
@@ -2323,6 +2408,14 @@ class RunnerBarrierTest(unittest.TestCase):
             result = fake.run({"name": "timing", "prelude": [], "steps": [{"rcon": "list"}]})
         self.assertEqual(result["steps"][0]["timing_ns"],
                          {"action": 3, "settle": 10, "gametime": 5, "sync": {"Alice": 7}})
+
+    def test_marker_reply_times_are_per_player(self):
+        fake = self.runner(lambda _: "The game time is 7 tick(s)")
+        fake.bots = {"Alice": self.FakeBot(), "Bob": self.FakeBot()}
+        fake.bots["Alice"].sync = mock.Mock(return_value=8)
+        fake.bots["Bob"].sync = mock.Mock(return_value=21)
+        fake.barrier(2)
+        self.assertEqual(fake.barrier_timing["tellraw"], {"Alice": 8, "Bob": 21})
 
     def test_barrier_timeout_fails_the_lane(self):
         def timeout(text):

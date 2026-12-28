@@ -1,7 +1,12 @@
 namespace gametest
 
+@derive(Copy, Eq)
+priv enum Weather { Clear, Rain, Thunder }
+
 @derive(Eq)
 priv enum Setting {
+    Rules(Vec<(str, i64)>)
+    WeatherChange(Weather)
     Difficulty(u8)
     Clock { id: str, ticks: i64 }
 }
@@ -11,13 +16,18 @@ pub struct Environment {
     priv settings: Vec<Setting> = []
 }
 
-priv fn append_environment(mut env: Environment, value: std.json.Value, depth: u32) fails { InvalidInstance } {
-    if depth >= 32 { fail InvalidInstance { field: "environment" } }
+priv fn append_environment(mut env: Environment, value: std.json.Value, depth: u32,
+        registry: Environments, mut expansion: Expansion) fails { InvalidInstance } {
+    if depth >= 32 || expansion.remaining == 0 { fail InvalidInstance { field: "environment" } }
+    expansion.remaining -= 1
     if value.as_str() is .Some(name) {
         let .Some(id) = (try core.Identifier.parse(name)).ok() else { fail InvalidInstance { field: "environment" } }
-        let .Some(text) = vanilla.data.get("test_environment", id.text()) else { fail InvalidInstance { field: "environment" } }
-        let .Some(named) = (try std.json.Value.parse(text)).ok() else { fail InvalidInstance { field: "environment" } }
-        append_environment(mut env, named, depth + 1)?
+        let key = id.text()
+        if expansion.path.contains(key) { fail InvalidInstance { field: "environment" } }
+        let named = environment_definition(registry, key)?
+        expansion.path.push(key)
+        append_environment(mut env, named, depth + 1, registry, mut expansion)?
+        if (try expansion.path.pop()).is_err() { fail InvalidInstance { field: "environment" } }
         return
     }
     if !value.is_object() { fail InvalidInstance { field: "environment" } }
@@ -28,7 +38,7 @@ priv fn append_environment(mut env: Environment, value: std.json.Value, depth: u
             if !items.is_array() { fail InvalidInstance { field: "definitions" } }
             for i in 0..items.len() {
                 let .Some(item) = items.at_view(i) else { fail InvalidInstance { field: "definitions" } }
-                append_environment(mut env, item.to_owned(), depth + 1)?
+                append_environment(mut env, item.to_owned(), depth + 1, registry, mut expansion)?
             }
         },
         "minecraft:clock_time" => {
@@ -36,6 +46,20 @@ priv fn append_environment(mut env: Environment, value: std.json.Value, depth: u
             if vanilla.data.get("world_clock", id).is_none() { fail InvalidInstance { field: "clock" } }
             let ticks = bound(value, "time", -1, 0, 2147483647)?
             env.settings.push(.Clock { id, ticks: ticks.to_i64() })
+        },
+        "minecraft:game_rules" => {
+            let .Some(rules) = value.get_view("rules") else { fail InvalidInstance { field: "rules" } }
+            env.settings.push(.Rules(environment_rules(rules.to_owned())?))
+        },
+        "minecraft:weather" => {
+            let .Some(mode) = value.get_view("weather") else { fail InvalidInstance { field: "weather" } }
+            let weather: Weather = match mode.to_owned().as_str() {
+                .Some("clear") => .Clear,
+                .Some("rain") => .Rain,
+                .Some("thunder") => .Thunder,
+                _ => fail InvalidInstance { field: "weather" },
+            }
+            env.settings.push(.WeatherChange(weather))
         },
         "minecraft:difficulty" => {
             let .Some(level) = value.get_view("difficulty") else { fail InvalidInstance { field: "difficulty" } }
@@ -52,8 +76,31 @@ priv fn append_environment(mut env: Environment, value: std.json.Value, depth: u
     }
 }
 
-priv fn apply_setting<H: commands.Host>(mut host: H, setting: Setting) -> Setting {
+priv fn apply_weather<H: commands.Host>(mut host: H, weather: Weather) {
+    match weather {
+        .Clear => host.set_weather(100000, 0, false, false),
+        .Rain => host.set_weather(0, 100000, true, false),
+        .Thunder => host.set_weather(0, 100000, true, true),
+    }
+}
+
+priv fn apply_setting<H: commands.Host>(mut host: H, setting: Setting, dimension: str) -> Setting {
     match setting {
+        .Rules(rules) => {
+            let saved: Vec<(str, i64)> = []
+            for (name, value) in rules {
+                if host.rule(name) is .Some(old) {
+                    saved.push((name.clone(), old))
+                    host.set_rule(name, value)
+                }
+            }
+            .Rules(saved)
+        },
+        .WeatherChange(weather) => {
+            let (rain, thunder) = host.weather(dimension)
+            apply_weather(mut host, weather)
+            .WeatherChange(if thunder { .Thunder } else if rain { .Rain } else { .Clear })
+        },
         .Difficulty(level) => {
             let old = host.difficulty()
             host.set_difficulty(level)
@@ -68,24 +115,37 @@ priv fn apply_setting<H: commands.Host>(mut host: H, setting: Setting) -> Settin
 }
 
 pub fn Instance.resolve_environment(instance: Instance) -> Environment fails { InvalidInstance } {
-    if instance.inline_environment is .Some(env) { return env.clone() }
-    let .Some(text) = vanilla.data.get("test_environment", instance.environment) else { fail InvalidInstance { field: "environment" } }
-    let .Some(value) = (try std.json.Value.parse(text)).ok() else { fail InvalidInstance { field: "environment" } }
-    let env = Environment {}
-    append_environment(mut env, value, 0)?
-    env
+    if instance.resolved_environment is .Some(env) { return env.clone() }
+    let registry = Environments {}
+    expand_environment(registry, environment_definition(registry, instance.environment)?)?
 }
 
 pub struct Activation {
     priv saved: Vec<Setting> = []
 }
 
-pub fn Environment.activate<H: commands.Host>(env: Environment, mut host: H) -> Activation {
+priv fn validate_environment_host<H: commands.Host>(env: Environment, host: H) fails { InvalidInstance } {
+    for setting in env.settings {
+        if setting is .Rules(rules) {
+            for (name, _) in rules {
+                if host.rule(name).is_none() { fail InvalidInstance { field: name.clone() } }
+            }
+        }
+    }
+}
+
+pub fn Environment.activate<H: commands.Host>(env: Environment, mut host: H, dimension: str) -> Activation fails { InvalidInstance } {
+    validate_environment_host(env, host)?
     let active = Activation {}
-    for setting in env.settings { active.saved.push(apply_setting(mut host, setting)) }
+    for setting in env.settings { active.saved.push(apply_setting(mut host, setting, dimension)) }
     active
 }
 
 pub fn Activation.teardown<H: commands.Host>(mut active: Activation, mut host: H) {
-    while (try active.saved.pop()).ok() is .Some(old) { let _ = apply_setting(mut host, old) }
+    while (try active.saved.pop()).ok() is .Some(old) {
+        if old is .WeatherChange(weather) {
+            host.set_weather(0, 0, false, false)
+            apply_weather(mut host, weather)
+        } else { let _ = apply_setting(mut host, old, "") }
+    }
 }

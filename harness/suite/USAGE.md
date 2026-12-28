@@ -4,7 +4,9 @@ Run from the repository root. Use the x570 for every lab run. Use the lab images
 and cached data from the harness setup. Generate the local registry tables with
 `python3 tools/codegen/gen.py --no-extract` when the extractor cache is ready.
 Nightly and exhaustive matrices read `blocks.json` and `entities.json` from
-`~/.cache/coagulate/extract/26.4.1/by-source/f40d60b6d9f73dc5/`.
+`~/.cache/coagulate/extract/26.4.1/by-source/<source-id>/`.
+The suite uses the code generator to select the exact source ID and stamp
+for this worktree. It rejects unverified pairs.
 The suite checks the full extractor stamp. It checks the block entity
 captures and the lists of variable fields against the generated tables.
 Fast, restart and real-client runs do not load the generated matrix tables.
@@ -13,7 +15,7 @@ checks the source stamp. Before it selects shape or path examples, it checks
 the generated suffocation flag, raw path type, pathfinding flags and
 heightmap flags for every block state against
 the pinned extract. Keep this folder when other worktrees
-regenerate the shared files. Change `EXTRACT_SOURCE` in `matrix.py` only
+regenerate the shared files. Change `EXTRACT_PINS` in `matrix.py` only
 after you verify a new extractor against the matrix tests.
 For a local build, supply `harness/coagulate/bin/coagulate` from the guarded Blood
 build. The suite builds its own image from that binary. To test a lab image
@@ -165,6 +167,9 @@ Select the lowest tier that must run this case. Example:
   The separate query `execute if slots entity @e[tag=TAG,limit=1] saddle`
   must return `Test passed. Count: 1` on all four ticks. The empty slot
   exists before the player equips the pig.
+  The pig is silent in this control. Use `--match saddle-pig-audible`
+  for the same test with `Silent:0b`. Compare the sound packets separately
+  from the slot replies.
   For `dig` in 26.4.1 use action 0 to start and 3 to stop. Action 1 changes
   the destroy direction. For example: `{"dig":["Probe",4,64,4,3]}`.
   The suite checks the action, block coordinates, top face and positive
@@ -239,6 +244,19 @@ Use `--variant` to select one group of probes. The block variants are
 `debug`, `placement`, `update`, `water`, `gravity` and `random_tick`.
 Read the debug world at the specified coordinates. Use a separate flat
 world for each other variant. The pad coordinates repeat across variants.
+For `update`, `gravity`, `water` and `random_tick`, use a client and
+place the target on stone.
+Verify the full target state on the server and client at tick 0. For
+`update`, place a redstone block to the east before tick 1 and remove
+it before tick 4. For `gravity`, remove the support before tick 1.
+For `water`, also place stone under the east neighbour before you place
+the target. Before tick 1, put water in the east cell, verify that its
+level is 0 and leave it in place. For `random_tick`, use one target per
+run. Keep the support, move Probe above the target and restore
+`random_tick_speed` to 3 before tick 1. This does not prove that the
+server selected the target for a random tick.
+Read the client state at ticks 0, 1, 4 and 20 with the clock frozen.
+Compare the final state with the saved target separately.
 For entities, use `summon` for server commands. The `player` and
 `fishing_bobber` variants need a client.
 
@@ -387,12 +405,22 @@ Add `--variant debug` for the debug grid. The server must load each
 chunk once, wait 40 ticks and read the generated cells without
 `setblock`. In this preset the weather rule is already false.
 
+For `update`, `gravity`, `water` and `random_tick`, use a manifest with
+`client: true`. Use `--size 1` or one state ID for `random_tick`.
+The checker verifies the initial state, the planned block or game rule
+changes, and the clock before and after each group of
+reads. It replays chunk and block packets from the authenticated Probe
+trace up to the barrier before each client read. It rejects a reported
+state that differs from the packet data. This gives no saved-world credit.
+
 For summons, use
 `python3 -m harness.suite.summon_reads RUN --batch 0 --size 2`.
 Use the runner's batch number and size. Supply `--candidate-image`
 to check an independent image ID. This checks both result files,
 all setup replies, one match per selector, the UUIDs, and the typed
-position, motion and rotation at ticks 0, 1, 4 and 20. A successful
+position, motion and rotation at ticks 0, 1, 4 and 20. For boats and
+rafts, the summon reply and each read must use the same vehicle name
+as the vanilla capture. A successful
 check confirms the reads only. Entity data can still differ between
 lanes, and the saved worlds need a separate check.
 

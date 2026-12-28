@@ -22,6 +22,10 @@ class ParityMap(unittest.TestCase):
         self.assertEqual(rows[-1]["details"]["state"], "minecraft:lamp[n=6]")
         self.assertEqual(rows[-1]["details"]["ticks"], [0, 1, 4, 20])
         self.assertEqual(debug[-1]["details"]["ticks"], [0])
+        for row in rows:
+            timed = row["variant"] in ("update", "gravity", "water", "random_tick")
+            self.assertIs(row["details"]["client"], timed)
+            self.assertEqual(row["details"]["ticks"], [0, 1, 4, 20] if timed else [0])
 
     def test_entity_client_cases_and_class_mapping(self):
         names = ["item", "player", "fishing_bobber"]
@@ -45,6 +49,19 @@ class ParityMap(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(parity_map.entity_probes(names, ("summon",)))
 
+    def test_capture_labels_are_bound_to_their_own_translation_key(self):
+        keys = ["entity.minecraft.pig", "entity.minecraft.boat", "entity.minecraft.falling_block_type",
+                "block.minecraft.sand", "block.minecraft.air"]
+        source = 'const TEXT: [str; 5] = [\n    "Pig",\n    "Boat",\n    "Falling %s",\n    "Sand",\n    "Air",\n]\n'
+        with patch.object(matrix, "generated_tables", return_value=(keys,)), patch.object(matrix, "HARNESS") as root:
+            root.parent.__truediv__.return_value.read_text.return_value = source
+            parity_map.check_entity_labels({"minecraft:boat": "Boat", "minecraft:falling_block": "Falling Sand",
+                                            "minecraft:item": "Air"})
+            for name in ("minecraft:pig", "minecraft:missing", "minecraft:falling_block", "minecraft:item"):
+                with self.assertRaises(ValueError):
+                    parity_map.check_entity_labels({name: "Boat"})
+
+    @patch.object(parity_map, "check_entity_labels", new=lambda labels: None)
     def test_summon_captures_cover_only_summonable_types(self):
         data = [{"name": "minecraft:item", "can_summon": True}, {"name": "minecraft:player", "can_summon": False}]
         item = {"name": "minecraft:item", "text": "Item has the following entity data: {}", "varying": []}

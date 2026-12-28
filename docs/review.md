@@ -1,6 +1,6 @@
 # Commit review
 
-Baseline: `main` at `0dc46ce`. Apply the integration policy in `eca1721` and board #98. Check the merged result for conflicts, Blood check, production build, architecture, Python tests and regressions. Keep existing failures and parity gaps visible. They do not block unrelated merges. Release still requires parity.
+Baseline: `main` at `0e1cc426`. Apply the integration policy in `eca1721` and board #98. Check the merged result for conflicts, Blood check, production build, architecture, Python tests and regressions. Keep existing failures and parity gaps visible. They do not block unrelated merges. Release still requires parity.
 
 ## License decision
 
@@ -8,47 +8,58 @@ Coagulate uses GPL-2.0-only (`2172ebe`, `LICENSE` and `README.md`). The user app
 
 ## New risks compared with main
 
-- **Villager restocks (#1608).** At `d8795b1`, saved restock counters can overflow or cause billions of demand updates in one tick. Use Java wrapping and combine the missed updates after resetting uses.
+- **Conduit deadline (#2026).** Hold `a3cacded`. At game time 9,223,372,036,854,775,800, an active conduit adds 60 before the random delay and exceeds the signed long range. Vanilla wraps. Check saved target retention until the entity host is connected (#2022).
+
+- **ZIP pack bounds (#1952, #1954).** Hold `5a0556d3`. The ZIP64 reader adds to unchecked offsets and counts. Validate record, extra field and entry boundaries before reading. Apply the 16 MiB metadata limit during discovery and filter reads. The 1,096-byte test archive matches probe10 on x570. It uses classic ZIP. Add ZIP64 controls.
+
+- **Composter layers (#1925).** At `c5cd8938`, adding layers uses 64-bit arithmetic. Vanilla adds signed 32-bit values before clamping. A level 1 composter with 2,147,483,647 layers must empty. The candidate fills it and schedules a tick.
+
+- **Saved bee counter (#1905).** Hold `b255b183`. In `beehives.blood:143`, the saved counter can overflow on the first tick. With both tick fields at the signed maximum, vanilla keeps the bee and wraps the counter to the signed minimum. Add a tick and readback test and decoder property tests.
+
+
+- **Tracking after teleport (#1751, #1763).** In `client-blocks-5e50974/gravity`, vanilla removes gravel and adds sand at step 37. Coagulate keeps sending gravel and never adds sand. Both saves contain both falling blocks at age 19. At `e79f3f12`, only vehicle movement calls `entity_player_moved`. Wire ordinary movement and teleport, including moves within a chunk (#1818, #1822).
+
 - **Block entity decoders (#1662).** At `92890af`, the trial spawner and vibration decoders have fixed examples. Add property tests for malformed inputs and round trips.
 
-- **Summon labels (#1652).** The `summon3` roster, image ID and eight live reads per lane pass verification. At `0dc46ce`, changing only the final chest boat label to `Pig` still passes in either lane. Both working trees reject this change. Only the testsuite check against the vanilla capture rejects all five labels changed together (#1673). Verify after integration.
 
 - **Vehicle checks (#1467).** All four tests passed in an export of `b5286f0`. Six independent controls rejected duplicate boat and raft UUIDs at passenger depths 1, 2 and 8.
 - **Saddle packets (#1585).** Both vanilla lanes in `20261228T034724.367477Z` sent the two movement updates at steps 20 and 32. In `20261228T035459.261215Z`, vanilla repeated 20 and 32. Coagulate sent them at 19 and 29. Keep the difference strict. Both candidate runs also sent `840100` instead of `840101` for each step. Server `ae4f10c` broadcasts before decrement (#1125). Verify after integration.
 - **Saddle queries (#1495, #1497).** Main and commands `9bfd81a` omit all nonplayer slots. In `20261228T034024.973648Z`, only vanilla found the equipped saddle at steps 23, 27 and 31. Both vanilla lanes in `20261228T034724.367477Z` found slot 106 on all four ticks. Both found the saddle only on ticks 1–3 (#1510).
-- **Give overflow (#1468, #1548, #1558).** At `0917371`, the item spawns before disconnect. The helper drains unrelated queued drops too. The test counts 37 entities. Verify one real stack of three dirt items, its owner and zero pickup delay after disconnect and restart.
+- **Give overflow (#1468, #1558, #1691, #1723).** On `b75b303`, `spawn_command_drops` preserves earlier drops and uses both `World` ID methods. `d526455` corrects the expected item name to Dirt (#1775). Verify the exact owner UUID and reload the stack after disconnect.
 
-- **Team kill scores (#1440, #1455).** Source review at `cc17087` confirms that each score receives its own holder’s display. The regression checks both stale displays and both increments. Air is fixed at 300. Server routing for score events is still open (#222).
+- **Team kill scores (#1440, #1455).** Source review at `cc17087` confirms that each score receives its own holder’s display. The regression checks both stale displays and both increments. Air is fixed at 300. Main `51455d09` routes statistic and criterion scores. Team kills, reward functions and failed packet encoding remain open (#222).
 
-- **Chest boats and rafts (#1425, #1432).** Main and entities `07663ac` only read and write the leash in the boat-specific code. A save can discard inventory and loot data. All four vanilla chest boat reads in `summon3` include `Items: []`. All four candidate reads omit it. Test both vehicle types with items and unrolled loot through unload and restart.
+- **Flat chunk status after release (#1839).** In `20261228T061817.305100Z`, the candidate saves 70 extra structure starts and advances 108 chunks beyond the vanilla status. All 36 full chunk positions agree. In three vanilla saves, all 493 non-full chunks inside the original 23 × 23 area keep `LastUpdate:2`. All 108 advanced chunks are in that area. The 70 extra chunks are exactly 12 chunks from the origin by Chebyshev distance (#1901).
 
-- **Respawn anchors (#1351).** Main fixed the `AnchorFuel` signature (#1389). Vanilla returns `PASS` when only the off hand holds fuel and the anchor can take a charge. Main still returns `Consume`.
+- **Respawn anchors (#1351, #1389, #1692).** On `b75b303`, the test checks main-hand `Pass` followed by offhand charging and fuel use. `e79f3f12` queues the explosion and applies water resistance at the center. Verify the full interaction.
 - **Torch removal (#1352, #1367, #1408).** Source review at `9d76e36` confirms the test checks the source torch, the expected air block and both light layers in the edited chunk. It includes a glass control. At `78ea64d`, both fixture loads reject unknown palette names and report region and chunk read errors (#1448, source review).
 
 - **Raid files (#1298).** On main, `save_layout` replaces `raids.dat` in every dimension before `systems_save`. An existing raid can be lost even if the later write fails. Keep the existing file until the raid system can save its replacement. Test both dimensions and restart after a failed write.
 
 - **Sign permissions (#781, #1199, #1228, #1233).** `dbd03b0` has no production caller for `Context.sign_use`. The host returns false. Check the red `sign.click_actions_disabled` system chat overlay before the waxed sound. Before connecting the command source, check `allow_op_features`. The sign in the existing test omits this flag. Vanilla handles the click and sends a disabled-action message without running the command. Test the message and the absence of side effects, then verify execution with the flag enabled.
 
-- **Partial region saves (#1180, #1187).** On main, `save_roots` publishes one region before it checks the next. It can also replace external chunks before it finishes encoding the region. Redstone reports that `535f386` reloads two of three apples after a failed second write and restart before retry. Source review confirms the write order. Main includes the `18cd2b1` tests for both transfer directions, unchanged first-region bytes and retry. `fd7fcc1` adds a second external write failure and checks the first hopper before retry. `3b08a1c` checks the first external file bytes before retry (#1554). Server `452b1f8` stages all regions before writing. A later I/O failure can still leave earlier files changed (#1661).
+- **Partial region saves (#1180, #1187).** On main, `save_roots` publishes one region before it checks the next. It can also replace external chunks before it finishes encoding the region. Redstone reports that `535f386` reloads two of three apples after a failed second write and restart before retry. Source review confirms the write order. Main includes the `18cd2b1` tests for both transfer directions, unchanged first-region bytes and retry. `fd7fcc1` adds a second external write failure and checks the first hopper before retry. `3b08a1c` checks the first external file bytes before retry (#1554). Server `91e8c38f` stages all regions before writing. The five tests reported in #1843 omit main’s sixth test at line 163. At `f0c54947`, a failed second external write can still leave the first inventory changed (#1661, #1847).
 
-- **World generation `f4f4d66` (#1135, #1227, #1231).** Hold integration. The uncommitted fix (#1252, #1254) stages changes to the chunk, but the ticket map still marks a failed promotion as full. Verify that startup stops before saving or accepting players. The lead reports a snow mismatch after unload and restart. An overworld proto chunk with 25 post-processing lists fails restoration, but promotion can continue. Even on success, `worldgen_finish` ignores exported entities before it discards the proto chunk. Full terrain saves omit those entities. Test unchanged files after failure and verify that each root and passenger survives promotion, retry and restart exactly once.
+- **World generation `8583a023` (#1135, #1227, #1231, #1778, #1955).** Hold integration. The committed changes stop startup on generation failure, roll back failed proto promotions and transfer exported entities. A failed FULL restore still loads extras and bypasses rollback. The tick flushes output before checking the stop flag. Shutdown still calls `save_world`. Check the saved terrain, entities and POIs after failure. Vanilla logs and skips unknown structure starts. The level-33 test misses both ticking predicates at level 31. The entity test reads `Status` instead of `status`. Verify mixed starts, passenger links, SPAWN and failed-write retry. The lead reports the snow mismatch fixed. Both restart-order tests now unload first (#2027, #2030).
 
-- **Saved spawn `8fbda46` (#1105).** Hold the removal of the load guard. At an extreme X or Z coordinate, a neighbouring ticking chunk can fall outside the range for signed multiplication by 16. `tick_chunks` multiplies before the distance check. The new test stops at spawn selection. Test join, ticket loading, ticking and restart.
+- **Saved spawn (#1105, #1851, #2008, #2012).** Keep the load guard. `55b81ecb` wraps the random tick bases, but the wrapped position selects a different chunk or the template. Vanilla reads the original section. Test distinct states on both axes. Neighbor offsets and `block_entity_pos` at server `33d8955c` still need wrapping. Verify join, tickets, ticking and restart.
 
-- **Dimension saves (#1106, #1107, #1173).** Step 2a at `62ee3a4` changes only the level parameter, index and arguments across 23 files. Production uses the overworld slot. Before adding the Nether and End, verify separate terrain, entity and POI files at identical coordinates in all three dimensions, including a failed write, retry and restart. `677ff8a` shares the ID counter and filters selectors. Before enabling other levels, fix the infinite loop in `drain_entity_requests`: it checks the requested level but drains only the overworld. Tracking still uses all players (#1557). Entities owns the step 4 fix (#1591). Test the production tick and reject interaction with a target in a different level (#1593). `abdca69` separates terrain, entity and POI paths, queues and forced tickets (#1299, #1310). The test uses overworld heights for all levels, fails only the Nether terrain write and checks mob records before activation. Check the actual section ranges, independent entity and POI failures and tracking across levels.
+- **Powered crafter (#2079, #2108).** On main `72663204`, placement under power sets the block flag and schedules a tick. The new block entity still has `triggered:0`. Vanilla copies the flag. Check menu data index 9 before tick four, after restart and after power removal.
+- **Dimension isolation (#1557, #1591, #1593, #1731, #1993, #1994, #2105).** Main `72663204` filters viewers by level. Tracking and ticking still use `OVERWORLD` at two call sites. Entities `4698e2b3` drains the requested level. Tests cover slot 1, initial viewer isolation and cross-level interaction. Before enabling slots, separate the 300-tick activity counters and remove transferred players from old trackers. Check actual packets on transfer and return. Four worldgen calls at `8583a023` need the new level argument.
 
-- **Function read failures (#1621, #1629).** At `1ffe637`, a failed read registers an empty function. Vanilla logs the error and omits the function. Check required and optional references and a readable empty file. Add property tests for tag files and entries.
-- **Pack metadata (#1028, #1462).** `ba6297b` adds the `pack.mcmeta` decoder property test. `d59010f` includes `af1981d` and retains the same package files. At `91bdd8c`, the level configuration property test covers malformed tags and round trips (#1535). Bound regex compilation work and metadata reads, validate resource paths before file access and test the filter decoder (#1538).
+- **Pack resource paths (#1705, #2038, #2040).** `e1e07915` validates overlay names and tests rejected namespaces and paths. Vanilla probe11 on x570 ran `demo:up` from the pack’s parent directory through the `..` overlay. Verify intermediate directories against vanilla’s symbolic link policy before production use. Add files in rejected overlay roots to test the guard.
 
 - **Parity map (#1001, #1002).** At `92827e3`, all 147 rule tests passed. Independent checks confirmed that a missing lane marks the batch missing, a missing read affects its own probe, and a position difference fails only the matching probe. At `6354dbe`, the report accepted a synthetic tick 0 pass after I changed the plan to require tick 1 or a reload. It also accepted a different seed or position (#1347). The `f40b01f` runner and `fe3b436` suite passed seven tests and six independent controls. All five changed plans were rejected (#1390).
 
 - **Text codec evidence (#947, #1388).** Main includes `1033e47`. Four extractor tests passed. The extractor checks the plan before atomic replacement. The golden tests reject duplicate inputs and require 164 regular vectors and seven gap vectors. The seven codec differences remain open.
 
+- **Bottom sky padding (#1975, #1997, #2000, #2010, #2013, #2058, #2062).** Commit `2f3e11e2` retains the reviewed file `8e19ee6c`. Vanilla repeats the first 128 bytes of the sky array above a gap. The comparison preserves the world total through masking. All 163 rule tests and 320 three-lane controls passed. The direct wait-only replay returned 41 identical differences in both modes. The three-lane report shows 73 versus 79. Both retain the 1 vs 0 count and the failed glowstone check. Keep relocation disabled pending full proof.
+- **Light packet order (#1676, #1684, #1685, #1686).** The local fix on `661f537` preserves each group’s offset and detects moved or split groups. All 162 rule tests and 84 independent controls passed. Replaying `many-self` removed only the light order difference. Eight other differences remain. Keep the rule held pending commit and complete baseline proof.
 - **Held tracker rule (#800, #936, #938).** At `c17604f`, both execute chains and malformed clock replies retain differences. All 144 rule tests and 12 independent controls passed. Strict snowball replay still reports two differences. The rule removes both in proof mode and also moves nonzero deltas without vanilla evidence. Keep it disabled.
 
 - **Loot replacement (#777, #948, #1065).** Source review at `a6066f4` confirms both loops are bounded. `9bfd81a` now calls `Random.from_legacy`.
 
-- **Saved block and fluid ticks (#719, #1026, #1085, #1555).** Server `ae4f10c` uses `component.java_int_value` for all five numeric fields. Both decoder controls cover fractional values and reject a string delay. Verify both lists after restart.
+- **Saved block and fluid ticks (#719, #1026, #1844, #1848).** Server `f0c54947` retains the numeric conversion fix from `34caaed`. Both lists reject string delays and accept fractional fields. The restart test checks both block deadlines and only the fluid count. Check the water type and deadline too.
 
 - **Server history (#756, #1062).** Main `0dc46ce` and server `452b1f8` exclude `535eb02` and all 16 historical world blobs. Keep the old server history out of future merges. Check each transferred change separately.
 
@@ -59,7 +70,7 @@ Coagulate uses GPL-2.0-only (`2172ebe`, `LICENSE` and `README.md`). The user app
 |---|---|
 | Tree placement (#316, #1084, #1112) | The sapling random tick at `e73a669` calls the generator and saves the updated random state. The hook ignores missing chunks. Check the 3×3 area around the actual feature origin with a saved obstruction and a 2×2 sapling group across a chunk edge. |
 | Portal placement (#492) | Verify a saved obstruction in an unloaded chunk when the server caller loads the portal search area. |
-| Sleeping (#893, #1134) | `8142041` fixes both clock helpers. `World.advance` still increments the saved clock and game time without wrapping. Test saved `total_ticks` at the signed maximum and `Time=-1`. Verify the production tick, tracker, disconnect and restart paths. |
+| Sleeping (#893, #1134, #1846, #1855) | Server `f0c54947` wraps both clocks, runs the sleep hook after weather even when frozen, sends sleep data and wakes players before disconnect saves. Test sleeping movement at and above one block, combined dirty data in one packet, and occupied-bed restart. |
 | Spawner minecarts (#966, #1098, #1255, #1261) | Source review at `1926318` confirms the invalid delay fails before the draw and event. All 81 boundary pairs matched in an independent arithmetic check. `9fadfe2` preserves unrelated riders on the initial delay error. `07663ac` limits cleanup and UUID checks to each attempt’s riders (#1275, #1391, source review). The server still logs and continues, and the 32,767 attempt cap remains. |
 | Unloaded beds (#646) | `566232c` reads the respawn block before loading its saved chunk. A flat template can hide a valid bed. Test a distant saved bed and its stand-up neighbours across a chunk boundary. |
 | Item modifiers | Commands `6ebbc07` connects slot reads and writes to the server. The modifier context still lacks the target entity and level random source. |
@@ -91,6 +102,26 @@ Coagulate uses GPL-2.0-only (`2172ebe`, `LICENSE` and `README.md`). The user app
 | World generation | Verify strict Blood tests from a clean export of `27eecad`. The split files and upstream notices passed review. |
 
 ## Verified changes
+
+- **Pack creation (#1928, #2109, #2111).** At `340e49d5`, the three expected JSON files parse and match the SHA-256 hashes of vanilla probe12. The entity UUID is a list of four integers. The regression checks discovery and compatibility. ZIP bounds remain open (#1954).
+
+- **Dragon fight decoding (#1821, #1950, #2071, #2076).** Source review at `338a0b79` confirms that `4afcde78` preserves partially used gateway lists and `6ad9ff47` handles long flags and empty crystal arrays. The writer omits both empty lists. Verify an End fight through restart when the server uses this codec.
+
+- **Extractor pins (#2024, #2064, #2066).** `1d27424f` selects the matching capture for each approved source tree. Both trees loaded entity and block data and rejected swapped stamps. All 38 tests in `harness.suite.test_suite` passed at `8f58fc52`. The saddle cases differ only in the silent flag.
+
+- **Villager restocks (#1608, #1967, #1980).** Animals `0b347c0b` wraps both restock deadlines and demand arithmetic. Catch-up takes one operation per offer after a positive missed count resets uses. All 1,331 independent arithmetic checks passed. Local riding edits prevented a clean workspace check.
+
+- **Chest boats and rafts (#1432, #1838, #1864).** Both restart records show a later start for the same container. All 40 live and reload readings match the saved roots with unique UUIDs, typed cargo in slots 0 and 26, and seeded and unseeded loot. I did not verify the candidate image.
+
+- **Score flags (#1808, #1836).** At `6bf51083`, numeric flags use the same nonzero double comparison as vanilla `NbtOps`. Separate holders test high bits, fractions, negative zero and invalid input.
+
+- **Pack decoding and function reads (#1028, #1462, #1538, #1629, #1802, #1806).** Main `9073b31` matches `f620a45` in `pkg/datapack`. The compiler counts node visits. Metadata reads are bounded. Tests cover level configuration, filters, tags, unreadable functions, empty functions and both tag reference kinds. `0d6d40d` adds unconditional property checks.
+
+- **Dimension saves (#1299, #1726, #1728).** Source review on `b75b303` confirms the persistence changes from `1c6b2de`. Tests cover Nether terrain, End entity and overworld POI write failures, retry, restart and forced-ticket activation of two mobs per level. The Nether round trip checks y 0 and 255.
+
+- **Gravity and lamp reads (#1715, #1724).** At `5e50974`, all 24 client reads matched the four authenticated traces. Changing the last read to stone failed at step 48 for gravity and 35 for the lamp in both lanes. Thirteen focused tests passed. The old `client:false` plan and strict differences prevent parity credit.
+
+- **Summon labels (#1652, #1673, #1690).** On `4973a26`, both `summon3` lanes pass eight original reads. Changing the final chest boat label fails at tick 20. Changing all five labels fails at summon step 11.
 
 - **Empty NBT paths (#1607, #1660).** Source review of `68fbe0e` confirms the parent lookup rejects empty paths before subtraction. Tests check that `set`, `get_or_create` and `insert` preserve the root on failure.
 
@@ -390,6 +421,10 @@ Coagulate uses GPL-2.0-only (`2172ebe`, `LICENSE` and `README.md`). The user app
 - **Other source checks.** Component readers have property tests. Gameplay uses `core.LegacyRandom`. Code generation checks registry captures and restores the backup after a failed replacement.
 
 ## Check status
+
+- **Commands `6bf51083` to `eb017759`.** The revision changed during the check. Blood passed 2,618 of 2,635 tests. Lint failed. Architecture and Python passed with one Python skip. This run cannot establish merge readiness.
+
+- **Checks across revisions or local edits.** Redstone `fd7fcc1` → `3b08a1c`: 2,390 of 2,409 Blood tests passed. Progress `7984e0e` → `b18395a`: 2,471 of 2,488 passed, including 193 cached results. Generated data was stale. Combat `7b1e6a31` ended with local edits: 2,545 of 2,563 passed. All three failed lint. Architecture and Python passed with one Python skip per run. These checks do not establish merge readiness.
 
 `35f1e39` added `blood build coagulate.main -o build/coagulate` to local checks and CI.
 

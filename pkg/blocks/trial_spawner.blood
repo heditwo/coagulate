@@ -1,0 +1,1181 @@
+/// Trial spawners: vanilla TrialSpawnerConfig, TrialSpawnerStateData and TrialSpawnerState (server side).
+namespace blocks
+priv fn collection_items(t: nbt.Tag) -> Option<Vec<nbt.Tag>> {
+    match t {
+        .List { items, .. } => .Some(items.clone()),
+        .IntArray { value } => .Some(value.map { v => nbt.Tag.Int { value: v } }),
+        .ByteArray { value } => .Some(value.map { v => nbt.Tag.Byte { value: v.to_i8() } }),
+        .LongArray { value } => .Some(value.map { v => nbt.Tag.Long { value: v } }),
+        _ => .None,
+    }
+}
+priv fn codec_int(t: nbt.Tag) -> Option<i32> {
+    match t {
+        .Byte { value } => .Some(value.to_i32()),
+        .Short { value } => .Some(value.to_i32()),
+        .Int { value } => .Some(value),
+        .Long { value } => .Some(value.to_i32()),
+        .Float { value } => .Some(core.java_d2i(std.f64.floor(value.to_f64()))),
+        .Double { value } => .Some(core.java_d2i(std.f64.floor(value))),
+        _ => .None,
+    }
+}
+priv fn codec_long(t: nbt.Tag) -> Option<i64> {
+    match t {
+        .Byte { value } => .Some(value.to_i64()),
+        .Short { value } => .Some(value.to_i64()),
+        .Int { value } => .Some(value.to_i64()),
+        .Long { value } => .Some(value),
+        .Float { value } => .Some(core.java_d2l(std.f64.floor(value.to_f64()))),
+        .Double { value } => .Some(core.java_d2l(std.f64.floor(value))),
+        _ => .None,
+    }
+}
+priv fn codec_float(t: nbt.Tag) -> Option<f32> {
+    match t {
+        .Byte { value } => .Some(value.to_f32()),
+        .Short { value } => .Some(value.to_f32()),
+        .Int { value } => .Some(value.to_f32()),
+        .Long { value } => .Some(value.to_f32()),
+        .Float { value } => .Some(value),
+        .Double { value } => .Some(value.to_f32()),
+        _ => .None,
+    }
+}
+priv fn norm_f32(v: f32) -> f32 { if v == 0.0f32 { 0.0f32 } else { v } }
+priv fn same_f32(a: f32, b: f32) -> bool { std.f32.to_bits(a) == std.f32.to_bits(b) }
+priv fn codec_identifier(s: str) -> Option<str> {
+    .Some(core.Identifier.text((try core.Identifier.parse(s)).ok()?))
+}
+priv fn tag_identifier(t: nbt.Tag) -> Option<str> {
+    if t.as_str() is .Some(s) { return codec_identifier(s.to_owned()) }
+    .None
+}
+priv fn is_valid_range(v: i32, lo: i32, hi: i32) -> bool { v >= lo && v <= hi }
+priv fn is_valid_float_range(v: f32) -> bool { v >= 0.0f32 && v <= std.f32.MAX }
+/// `UUIDUtil.CODEC`: four ints, most significant first.
+pub fn trial_spawner_uuid_tag(u: core.Uuid) -> nbt.Tag {
+    nbt.Tag.IntArray { value: [(u.hi >> 32).to_i32(), u.hi.to_i32(), (u.lo >> 32).to_i32(), u.lo.to_i32()] }
+}
+priv fn int_stream(t: nbt.Tag) -> Option<Vec<i32>> {
+    match t {
+        .IntArray { value } => .Some(value.clone()),
+        .ByteArray { value } => .Some(value.map { b => b.to_i32() }),
+        .LongArray { value } => .Some(value.map { v => v.to_i32() }),
+        _ => {
+            let .Some(items) = t.as_list() else { return .None }
+            let out: Vec<i32> = []
+            for x in items {
+                let .Some(v) = codec_int(x) else { return .None }
+                out.push(v)
+            }
+            .Some(out)
+        }
+    }
+}
+pub fn trial_spawner_uuid_of_tag(t: nbt.Tag) -> Option<core.Uuid> {
+    let .Some(v) = int_stream(t) else { return .None }
+    if v.len() != 4 { return .None }
+    let hi = (v[0].to_u32().to_u64() << 32) | v[1].to_u32().to_u64()
+    let lo = (v[2].to_u32().to_u64() << 32) | v[3].to_u32().to_u64()
+    .Some(core.Uuid { hi, lo })
+}
+priv fn java_uuid_hash(u: core.Uuid) -> i32 {
+    let hilo = u.hi ^ u.lo
+    (hilo >> 32).to_i32() ^ hilo.to_i32()
+}
+/// A java.util.HashSet<UUID>: buckets of the spread hash, then insertion within a bucket.
+priv fn uuid_set_order(set: Vec<core.Uuid>) -> Vec<core.Uuid> {
+    let cap: u64 = 16
+    while set.len() * 4 > cap * 3 { cap *= 2 }
+    let out: Vec<core.Uuid> = []
+    for u in set {
+        let h = java_uuid_hash(u)
+        let b = (h ^ (h.to_u32() >> 16).to_i32()).to_u32().to_u64() & (cap - 1)
+        let at = out.len()
+        while at > 0 {
+            let o = out[at - 1]
+            let oh = java_uuid_hash(o)
+            let ob = (oh ^ (oh.to_u32() >> 16).to_i32()).to_u32().to_u64() & (cap - 1)
+            if ob <= b { break }
+            at -= 1
+        }
+        out.insert(at, u) ?? out.push(u)
+    }
+    out
+}
+priv fn uuid_set_of(t: nbt.Tag) -> Option<Vec<core.Uuid>> {
+    let .Some(items) = collection_items(t) else { return .None }
+    let out: Vec<core.Uuid> = []
+    for x in items {
+        let .Some(u) = trial_spawner_uuid_of_tag(x) else { return .None }
+        if !out.contains(u) { out.push(u) }
+    }
+    .Some(out)
+}
+priv fn uuid_set_tag(v: Vec<core.Uuid>) -> nbt.Tag {
+    let ordered = uuid_set_order(v)
+    if ordered.is_empty() { return nbt.Tag.empty_list(.End) }
+    let items: Vec<nbt.Tag> = ordered.map { u => trial_spawner_uuid_tag(u) }
+    nbt.Tag.list(items)
+}
+@derive(Copy, Eq, Show)
+pub struct TrialSpawnerLightRange {
+    pub min: i32 = 0
+    pub max: i32 = 15
+}
+@derive(Copy, Eq, Show)
+pub struct TrialSpawnerCustomSpawnRules {
+    pub block_light: TrialSpawnerLightRange = TrialSpawnerLightRange {}
+    pub sky_light: TrialSpawnerLightRange = TrialSpawnerLightRange {}
+}
+@derive(Eq, Show)
+pub struct TrialSpawnerEquipmentTable {
+    pub loot_table: str
+    pub drop_chances: Vec<(str, f32)> = []
+}
+@derive(Eq, Show)
+pub struct TrialSpawnerSpawnData {
+    pub entity: nbt.Compound = nbt.Compound.new()
+    pub custom_spawn_rules: Option<TrialSpawnerCustomSpawnRules> = .None
+    pub equipment: Option<TrialSpawnerEquipmentTable> = .None
+}
+@derive(Eq, Show)
+pub struct TrialSpawnerWeightedSpawnData {
+    pub data: TrialSpawnerSpawnData
+    pub weight: i32
+}
+@derive(Eq, Show)
+pub struct TrialSpawnerWeightedLootTable {
+    pub data: str
+    pub weight: i32
+}
+priv fn light_range_of(t: nbt.Tag) -> Option<TrialSpawnerLightRange> {
+    if codec_int(t) is .Some(n) { return .Some(TrialSpawnerLightRange { min: n, max: n }) }
+    let .Some(items) = collection_items(t) else { return .None }
+    if items.len() != 2 { return .None }
+    let .Some(lo) = codec_int(items[0]) else { return .None }
+    let .Some(hi) = codec_int(items[1]) else { return .None }
+    if lo > hi { return .None }
+    .Some(TrialSpawnerLightRange { min: lo, max: hi })
+}
+priv fn light_limit_of(c: nbt.Compound, key: str) -> Option<TrialSpawnerLightRange> {
+    let r: TrialSpawnerLightRange = match c.get(key) {
+        .Some(t) => light_range_of(t.to_owned()) ?? TrialSpawnerLightRange {},
+        .None => TrialSpawnerLightRange {},
+    }
+    if r.min < 0 || r.max > 15 { return .None }
+    .Some(r)
+}
+priv fn light_range_tag(r: TrialSpawnerLightRange) -> nbt.Tag {
+    if r.min == r.max { return nbt.Tag.Int { value: r.min } }
+    nbt.Tag.list([nbt.Tag.Int { value: r.min }, nbt.Tag.Int { value: r.max }])
+}
+priv fn custom_spawn_rules_of(c: nbt.Compound) -> Option<TrialSpawnerCustomSpawnRules> {
+    let .Some(block_light) = light_limit_of(c, "block_light_limit") else { return .None }
+    let .Some(sky_light) = light_limit_of(c, "sky_light_limit") else { return .None }
+    .Some(TrialSpawnerCustomSpawnRules { block_light, sky_light })
+}
+priv fn custom_spawn_rules_tag(r: TrialSpawnerCustomSpawnRules) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    let full = TrialSpawnerLightRange {}
+    if r.block_light != full { c.put("block_light_limit", light_range_tag(r.block_light)) }
+    if r.sky_light != full { c.put("sky_light_limit", light_range_tag(r.sky_light)) }
+    nbt.Tag.compound(c)
+}
+priv fn equipment_slot_name(i: u64) -> str { vanilla.java.equipment_slot.serialized_name(i.to_u32()) ?? "" }
+priv fn equipment_slot_index(name: str) -> bool {
+    match vanilla.java.equipment_slot.by_serialized_name(name) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+priv fn equipment_table_of(c: nbt.Compound) -> Option<TrialSpawnerEquipmentTable> {
+    let .Some(loot_table) = match c.get("loot_table") {
+        .Some(t) => tag_identifier(t.to_owned()),
+        .None => Option<str>.None,
+    } else { return .None }
+    let out = TrialSpawnerEquipmentTable { loot_table }
+    let .Some(dc) = c.get("slot_drop_chances") else { return .Some(out) }
+    if codec_float(dc.to_owned()) is .Some(f) {
+        for i in 0..8u64 { out.drop_chances.push((equipment_slot_name(i), f)) }
+        return .Some(out)
+    }
+    let .Some(m) = dc.as_compound() else { return .Some(out) }
+    for e in m.entries() {
+        if !equipment_slot_index(e.key) { continue }
+        let .Some(f) = codec_float(e.value) else { continue }
+        out.drop_chances.push((e.key.clone(), f))
+    }
+    .Some(out)
+}
+priv fn equipment_table_tag(e: TrialSpawnerEquipmentTable) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put_string("loot_table", e.loot_table)
+    if !e.drop_chances.is_empty() {
+        let first = e.drop_chances[0].1
+        let same = e.drop_chances.all { d => same_f32(d.1, first) }
+        let all_slots = e.drop_chances.len() == 8
+        if same && all_slots {
+            c.put_float("slot_drop_chances", norm_f32(first))
+        } else {
+            let m = nbt.Compound.new()
+            for d in e.drop_chances { m.put_float(d.0, norm_f32(d.1)) }
+            c.put("slot_drop_chances", nbt.Tag.compound(m))
+        }
+    }
+    nbt.Tag.compound(c)
+}
+priv fn normalized_entity(c: nbt.Compound) -> nbt.Compound {
+    let out = c.clone()
+    let id: Option<str> = match c.get("id") {
+        .Some(t) => tag_identifier(t.to_owned()),
+        .None => Option<str>.None,
+    }
+    match id {
+        .Some(v) => out.put_string("id", v),
+        .None => { let _ = out.remove("id") },
+    }
+    out
+}
+pub fn trial_spawner_spawn_data_of(t: nbt.Tag) -> Option<TrialSpawnerSpawnData> {
+    let .Some(c) = t.as_compound() else { return .None }
+    let .Some(et) = c.get("entity") else { return .None }
+    let .Some(entity) = et.as_compound() else { return .None }
+    let d = TrialSpawnerSpawnData { entity: normalized_entity(entity.to_owned()) }
+    if c.get("custom_spawn_rules") is .Some(rt) {
+        if rt.as_compound() is .Some(rc) { d.custom_spawn_rules = custom_spawn_rules_of(rc.to_owned()) }
+    }
+    if c.get("equipment") is .Some(eqt) {
+        if eqt.as_compound() is .Some(ec) { d.equipment = equipment_table_of(ec.to_owned()) }
+    }
+    .Some(d)
+}
+pub fn trial_spawner_spawn_data_tag(d: TrialSpawnerSpawnData) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put("entity", nbt.Tag.compound(d.entity.clone()))
+    if d.custom_spawn_rules is .Some(r) { c.put("custom_spawn_rules", custom_spawn_rules_tag(r)) }
+    if d.equipment is .Some(e) { c.put("equipment", equipment_table_tag(e)) }
+    nbt.Tag.compound(c)
+}
+priv fn weighted_spawn_list_of(t: nbt.Tag) -> Option<Vec<TrialSpawnerWeightedSpawnData>> {
+    let .Some(list) = collection_items(t) else { return .None }
+    let out: Vec<TrialSpawnerWeightedSpawnData> = []
+    let total: i64 = 0
+    for item in list {
+        let .Some(c) = item.as_compound() else { continue }
+        let .Some(dt) = c.get("data") else { continue }
+        let .Some(data) = trial_spawner_spawn_data_of(dt.to_owned()) else { continue }
+        let .Some(wt) = c.get("weight") else { continue }
+        let .Some(w) = codec_int(wt.to_owned()) else { continue }
+        if w < 0 { continue }
+        total += w.to_i64()
+        if total > 2147483647 { return .None }
+        out.push(TrialSpawnerWeightedSpawnData { data, weight: w })
+    }
+    .Some(out)
+}
+priv fn weighted_spawn_list_tag(v: Vec<TrialSpawnerWeightedSpawnData>) -> nbt.Tag {
+    if v.is_empty() { return nbt.Tag.empty_list(.End) }
+    let list: Vec<nbt.Tag> = []
+    for e in v {
+        let c = nbt.Compound.new()
+        c.put("data", trial_spawner_spawn_data_tag(e.data))
+        c.put_int("weight", e.weight)
+        list.push(nbt.Tag.compound(c))
+    }
+    nbt.Tag.list(list)
+}
+priv fn weighted_loot_list_of(t: nbt.Tag) -> Option<Vec<TrialSpawnerWeightedLootTable>> {
+    let .Some(list) = collection_items(t) else { return .None }
+    let out: Vec<TrialSpawnerWeightedLootTable> = []
+    let total: i64 = 0
+    for item in list {
+        let .Some(c) = item.as_compound() else { continue }
+        let .Some(dt) = c.get("data") else { continue }
+        let .Some(ds) = dt.as_str() else { continue }
+        let .Some(data) = codec_identifier(ds.to_owned()) else { continue }
+        let .Some(wt) = c.get("weight") else { continue }
+        let .Some(w) = codec_int(wt.to_owned()) else { continue }
+        if w < 0 { continue }
+        total += w.to_i64()
+        if total > 2147483647 { return .None }
+        out.push(TrialSpawnerWeightedLootTable { data, weight: w })
+    }
+    .Some(out)
+}
+priv fn weighted_loot_list_tag(v: Vec<TrialSpawnerWeightedLootTable>) -> nbt.Tag {
+    if v.is_empty() { return nbt.Tag.empty_list(.End) }
+    let list: Vec<nbt.Tag> = []
+    for e in v {
+        let c = nbt.Compound.new()
+        c.put_string("data", e.data)
+        c.put_int("weight", e.weight)
+        list.push(nbt.Tag.compound(c))
+    }
+    nbt.Tag.list(list)
+}
+@derive(Eq, Show)
+pub struct TrialSpawnerConfig {
+    pub spawn_range: i32 = 4
+    pub total_mobs: f32 = 6.0
+    pub simultaneous_mobs: f32 = 2.0
+    pub total_mobs_added_per_player: f32 = 2.0
+    pub simultaneous_mobs_added_per_player: f32 = 1.0
+    pub ticks_between_spawn: i32 = 40
+    pub spawn_potentials: Vec<TrialSpawnerWeightedSpawnData> = []
+    pub loot_tables_to_eject: Vec<TrialSpawnerWeightedLootTable> = []
+    pub items_to_drop_when_ominous: str = "minecraft:spawners/trial_chamber/items_to_drop_when_ominous"
+}
+pub fn TrialSpawnerConfig.default() -> TrialSpawnerConfig {
+    TrialSpawnerConfig {
+        loot_tables_to_eject: [
+            TrialSpawnerWeightedLootTable { data: "minecraft:spawners/trial_chamber/consumables", weight: 1 },
+            TrialSpawnerWeightedLootTable { data: "minecraft:spawners/trial_chamber/key", weight: 1 },
+        ],
+    }
+}
+pub fn TrialSpawnerConfig.calculate_target_total_mobs(c: TrialSpawnerConfig, additional_players: i32) -> i32 {
+    let v: f32 = c.total_mobs + c.total_mobs_added_per_player * additional_players.to_f32()
+    core.java_d2i(std.f64.floor(v.to_f64()))
+}
+pub fn TrialSpawnerConfig.calculate_target_simultaneous_mobs(c: TrialSpawnerConfig, additional_players: i32) -> i32 {
+    let v: f32 = c.simultaneous_mobs + c.simultaneous_mobs_added_per_player * additional_players.to_f32()
+    core.java_d2i(std.f64.floor(v.to_f64()))
+}
+pub fn TrialSpawnerConfig.ticks_between_item_spawners(c: TrialSpawnerConfig) -> i64 { 160 }
+priv fn config_eq(a: TrialSpawnerConfig, b: TrialSpawnerConfig) -> bool {
+    if a.spawn_range != b.spawn_range { return false }
+    if !same_f32(a.total_mobs, b.total_mobs) { return false }
+    if !same_f32(a.simultaneous_mobs, b.simultaneous_mobs) { return false }
+    if !same_f32(a.total_mobs_added_per_player, b.total_mobs_added_per_player) { return false }
+    if !same_f32(a.simultaneous_mobs_added_per_player, b.simultaneous_mobs_added_per_player) { return false }
+    if a.ticks_between_spawn != b.ticks_between_spawn { return false }
+    if a.spawn_potentials.len() != b.spawn_potentials.len() { return false }
+    for i in 0..a.spawn_potentials.len() {
+        if a.spawn_potentials[i].weight != b.spawn_potentials[i].weight { return false }
+        let x = a.spawn_potentials[i].data
+        let y = b.spawn_potentials[i].data
+        if x.entity != y.entity { return false }
+        if x.custom_spawn_rules != y.custom_spawn_rules { return false }
+        if x.equipment != y.equipment { return false }
+    }
+    if a.loot_tables_to_eject.len() != b.loot_tables_to_eject.len() { return false }
+    for i in 0..a.loot_tables_to_eject.len() {
+        if a.loot_tables_to_eject[i] != b.loot_tables_to_eject[i] { return false }
+    }
+    a.items_to_drop_when_ominous == b.items_to_drop_when_ominous
+}
+pub fn trial_spawner_config_tag(c: TrialSpawnerConfig) -> nbt.Compound {
+    let d = TrialSpawnerConfig.default()
+    let out = nbt.Compound.new()
+    if c.spawn_range != d.spawn_range { out.put_int("spawn_range", c.spawn_range) }
+    if !same_f32(c.total_mobs, d.total_mobs) { out.put("total_mobs", nbt.Tag.Float { value: norm_f32(c.total_mobs) }) }
+    if !same_f32(c.simultaneous_mobs, d.simultaneous_mobs) { out.put("simultaneous_mobs", nbt.Tag.Float { value: norm_f32(c.simultaneous_mobs) }) }
+    if !same_f32(c.total_mobs_added_per_player, d.total_mobs_added_per_player) { out.put("total_mobs_added_per_player", nbt.Tag.Float { value: norm_f32(c.total_mobs_added_per_player) }) }
+    if !same_f32(c.simultaneous_mobs_added_per_player, d.simultaneous_mobs_added_per_player) { out.put("simultaneous_mobs_added_per_player", nbt.Tag.Float { value: norm_f32(c.simultaneous_mobs_added_per_player) }) }
+    if c.ticks_between_spawn != d.ticks_between_spawn { out.put_int("ticks_between_spawn", c.ticks_between_spawn) }
+    if !c.spawn_potentials.is_empty() { out.put("spawn_potentials", weighted_spawn_list_tag(c.spawn_potentials)) }
+    if c.loot_tables_to_eject.len() != d.loot_tables_to_eject.len() {
+        out.put("loot_tables_to_eject", weighted_loot_list_tag(c.loot_tables_to_eject))
+    } else {
+        let same = loop (i: u64 = 0) {
+            if i >= d.loot_tables_to_eject.len() { break true }
+            if c.loot_tables_to_eject[i] != d.loot_tables_to_eject[i] { break false }
+            continue(i + 1)
+        }
+        if !same { out.put("loot_tables_to_eject", weighted_loot_list_tag(c.loot_tables_to_eject)) }
+    }
+    if c.items_to_drop_when_ominous != d.items_to_drop_when_ominous { out.put_string("items_to_drop_when_ominous", c.items_to_drop_when_ominous) }
+    out
+}
+pub fn trial_spawner_config_of(t: nbt.Tag) -> Option<TrialSpawnerConfig> {
+    let .Some(c) = t.as_compound() else { return .None }
+    let out = TrialSpawnerConfig.default()
+    if c.get("spawn_range") is .Some(v) {
+        let .Some(n) = codec_int(v.to_owned()) else { return .None }
+        if !is_valid_range(n, 1, 128) { return .None }
+        out.spawn_range = n
+    }
+    if c.get("total_mobs") is .Some(v) {
+        let .Some(n) = codec_float(v.to_owned()) else { return .None }
+        if !is_valid_float_range(n) { return .None }
+        out.total_mobs = n
+    }
+    if c.get("simultaneous_mobs") is .Some(v) {
+        let .Some(n) = codec_float(v.to_owned()) else { return .None }
+        if !is_valid_float_range(n) { return .None }
+        out.simultaneous_mobs = n
+    }
+    if c.get("total_mobs_added_per_player") is .Some(v) {
+        let .Some(n) = codec_float(v.to_owned()) else { return .None }
+        if !is_valid_float_range(n) { return .None }
+        out.total_mobs_added_per_player = n
+    }
+    if c.get("simultaneous_mobs_added_per_player") is .Some(v) {
+        let .Some(n) = codec_float(v.to_owned()) else { return .None }
+        if !is_valid_float_range(n) { return .None }
+        out.simultaneous_mobs_added_per_player = n
+    }
+    if c.get("ticks_between_spawn") is .Some(v) {
+        let .Some(n) = codec_int(v.to_owned()) else { return .None }
+        if n < 0 { return .None }
+        out.ticks_between_spawn = n
+    }
+    if c.get("spawn_potentials") is .Some(v) {
+        let .Some(list) = weighted_spawn_list_of(v.to_owned()) else { return .None }
+        out.spawn_potentials = list
+    }
+    if c.get("loot_tables_to_eject") is .Some(v) {
+        let .Some(list) = weighted_loot_list_of(v.to_owned()) else { return .None }
+        out.loot_tables_to_eject = list
+    }
+    if c.get("items_to_drop_when_ominous") is .Some(v) {
+        let .Some(s) = v.as_str() else { return .None }
+        let .Some(id) = codec_identifier(s.to_owned()) else { return .None }
+        out.items_to_drop_when_ominous = id
+    }
+    .Some(out)
+}
+@derive(Eq, Show)
+pub enum TrialSpawnerConfigHolder {
+    Direct(TrialSpawnerConfig)
+    Reference(str)
+}
+@derive(Eq, Show)
+pub struct TrialSpawnerFullConfig {
+    pub normal: TrialSpawnerConfigHolder
+    pub ominous: TrialSpawnerConfigHolder
+    pub target_cooldown_length: i32 = 36000
+    pub required_player_range: i32 = 14
+}
+pub fn TrialSpawnerFullConfig.default() -> TrialSpawnerFullConfig {
+    TrialSpawnerFullConfig {
+        normal: .Direct(TrialSpawnerConfig.default()),
+        ominous: .Direct(TrialSpawnerConfig.default()),
+    }
+}
+priv fn holder_is_default(h: TrialSpawnerConfigHolder) -> bool {
+    match h {
+        .Direct(c) => config_eq(c, TrialSpawnerConfig.default()),
+        .Reference(_) => false,
+    }
+}
+priv fn holder_tag(h: TrialSpawnerConfigHolder) -> nbt.Tag {
+    match h {
+        .Direct(c) => nbt.Tag.compound(trial_spawner_config_tag(c)),
+        .Reference(id) => nbt.Tag.string(id),
+    }
+}
+pub fn trial_spawner_full_config_tag(f: TrialSpawnerFullConfig) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    if !holder_is_default(f.normal) { out.put("normal_config", holder_tag(f.normal)) }
+    if !holder_is_default(f.ominous) { out.put("ominous_config", holder_tag(f.ominous)) }
+    if f.target_cooldown_length != 36000 { out.put_int("target_cooldown_length", f.target_cooldown_length) }
+    if f.required_player_range != 14 { out.put_int("required_player_range", f.required_player_range) }
+    out
+}
+priv fn holder_of(t: nbt.Tag) -> Option<TrialSpawnerConfigHolder> {
+    if t.as_str() is .Some(s) {
+        let .Some(id) = codec_identifier(s.to_owned()) else { return .None }
+        return .Some(.Reference(id))
+    }
+    let .Some(c) = trial_spawner_config_of(t) else { return .None }
+    .Some(.Direct(c))
+}
+priv fn full_config_parse(c: nbt.Compound) -> Option<TrialSpawnerFullConfig> {
+    let out = TrialSpawnerFullConfig.default()
+    if c.get("normal_config") is .Some(t) {
+        let .Some(h) = holder_of(t.to_owned()) else { return .None }
+        out.normal = h
+    }
+    if c.get("ominous_config") is .Some(t) {
+        let .Some(h) = holder_of(t.to_owned()) else { return .None }
+        out.ominous = h
+    }
+    if c.get("target_cooldown_length") is .Some(t) {
+        let .Some(n) = codec_int(t.to_owned()) else { return .None }
+        if n < 0 { return .None }
+        out.target_cooldown_length = n
+    }
+    if c.get("required_player_range") is .Some(t) {
+        let .Some(n) = codec_int(t.to_owned()) else { return .None }
+        if !is_valid_range(n, 1, 128) { return .None }
+        out.required_player_range = n
+    }
+    .Some(out)
+}
+pub fn trial_spawner_full_config_of(c: nbt.Compound) -> TrialSpawnerFullConfig {
+    full_config_parse(c) ?? TrialSpawnerFullConfig.default()
+}
+/// The resolved config of a holder; reference ids look up `configs`.
+pub fn trial_spawner_config_holder_value(h: TrialSpawnerConfigHolder, configs: [(str, TrialSpawnerConfig)]) -> Option<TrialSpawnerConfig> {
+    match h {
+        .Direct(c) => .Some(c.clone()),
+        .Reference(id) => {
+            for e in configs {
+                if e.0 == id { return .Some(e.1.clone()) }
+            }
+            Option<TrialSpawnerConfig>.None
+        }
+    }
+}
+@derive(Eq, Show)
+pub struct TrialSpawnerTickConfig {
+    pub normal: TrialSpawnerConfig
+    pub ominous: TrialSpawnerConfig
+    pub target_cooldown_length: i32 = 36000
+    pub required_player_range: i32 = 14
+}
+pub fn TrialSpawnerTickConfig.default() -> TrialSpawnerTickConfig {
+    TrialSpawnerTickConfig { normal: TrialSpawnerConfig.default(), ominous: TrialSpawnerConfig.default() }
+}
+pub fn trial_spawner_tick_config_from(full: TrialSpawnerFullConfig, configs: [(str, TrialSpawnerConfig)]) -> Option<TrialSpawnerTickConfig> {
+    let .Some(normal) = trial_spawner_config_holder_value(full.normal, configs) else { return .None }
+    let .Some(ominous) = trial_spawner_config_holder_value(full.ominous, configs) else { return .None }
+    .Some(TrialSpawnerTickConfig { normal, ominous, target_cooldown_length: full.target_cooldown_length, required_player_range: full.required_player_range })
+}
+@derive(Eq, Show)
+pub struct TrialSpawnerWeightedItem {
+    pub data: nbt.Compound
+    pub weight: i32
+}
+@derive(Eq, Show)
+pub struct TrialSpawnerStateData {
+    pub detected_players: Vec<core.Uuid> = []
+    pub current_mobs: Vec<core.Uuid> = []
+    pub cooldown_ends_at: i64 = 0
+    pub next_mob_spawns_at: i64 = 0
+    pub total_mobs_spawned: i32 = 0
+    pub next_spawn_data: Option<TrialSpawnerSpawnData> = .None
+    pub ejecting_loot_table: Option<str> = .None
+    pub display_entity: bool = false
+    pub dispensing: Option<Vec<TrialSpawnerWeightedItem>> = .None
+    pub spin: f64 = 0.0
+    pub o_spin: f64 = 0.0
+}
+pub fn TrialSpawnerStateData.new() -> TrialSpawnerStateData { TrialSpawnerStateData {} }
+pub fn TrialSpawnerStateData.reset(mut d: TrialSpawnerStateData) {
+    d.current_mobs = []
+    d.next_spawn_data = .None
+    d.reset_statistics()
+}
+pub fn TrialSpawnerStateData.reset_statistics(mut d: TrialSpawnerStateData) {
+    d.detected_players = []
+    d.total_mobs_spawned = 0
+    d.next_mob_spawns_at = 0
+    d.cooldown_ends_at = 0
+}
+pub fn TrialSpawnerStateData.count_additional_players(d: TrialSpawnerStateData) -> i32 {
+    std.num.max(0, d.detected_players.len().to_i32() - 1)
+}
+pub fn TrialSpawnerStateData.have_all_current_mobs_died(d: TrialSpawnerStateData) -> bool {
+    d.current_mobs.is_empty()
+}
+pub fn TrialSpawnerStateData.has_finished_spawning_all_mobs(d: TrialSpawnerStateData, config: TrialSpawnerConfig, additional_players: i32) -> bool {
+    d.total_mobs_spawned >= config.calculate_target_total_mobs(additional_players)
+}
+pub fn TrialSpawnerStateData.is_ready_to_spawn_next_mob(d: TrialSpawnerStateData, game_time: i64, config: TrialSpawnerConfig, additional_players: i32) -> bool {
+    game_time >= d.next_mob_spawns_at && d.current_mobs.len().to_i32() < config.calculate_target_simultaneous_mobs(additional_players)
+}
+pub fn TrialSpawnerStateData.is_cooldown_finished(d: TrialSpawnerStateData, game_time: i64) -> bool {
+    game_time >= d.cooldown_ends_at
+}
+@overflow(wrap)
+pub fn TrialSpawnerStateData.is_ready_to_open_shutter(d: TrialSpawnerStateData, game_time: i64, delay_before_open: f32, target_cooldown_length: i32) -> bool {
+    let started = d.cooldown_ends_at - target_cooldown_length.to_i64()
+    game_time.to_f32() >= started.to_f32() + delay_before_open
+}
+@overflow(wrap)
+pub fn TrialSpawnerStateData.is_ready_to_eject_items(d: TrialSpawnerStateData, game_time: i64, time_between_ejections: f32, target_cooldown_length: i32) -> bool {
+    let started = d.cooldown_ends_at - target_cooldown_length.to_i64()
+    (game_time - started).to_f32() % time_between_ejections == 0.0f32
+}
+priv fn weighted_spawn_has_positive(v: Vec<TrialSpawnerWeightedSpawnData>) -> bool {
+    let total: i64 = 0
+    for e in v { total += e.weight.to_i64() }
+    total > 0
+}
+priv fn pick_weighted_spawn(v: Vec<TrialSpawnerWeightedSpawnData>, mut r: core.RandomSource) -> Option<TrialSpawnerSpawnData> {
+    let total: i64 = 0
+    for e in v { total += e.weight.to_i64() }
+    if total <= 0 || total > 2147483647 { return .None }
+    let left: i32 = r.next_int_bound(total.to_i32())
+    for e in v {
+        let next = left - e.weight
+        if next < 0 { return .Some(e.data.clone()) }
+        left = next
+    }
+    .None
+}
+priv fn pick_weighted_loot(v: Vec<TrialSpawnerWeightedLootTable>, mut r: core.RandomSource) -> Option<str> {
+    let total: i64 = 0
+    for e in v { total += e.weight.to_i64() }
+    if total <= 0 || total > 2147483647 { return .None }
+    let left: i32 = r.next_int_bound(total.to_i32())
+    for e in v {
+        let next = left - e.weight
+        if next < 0 { return .Some(e.data.clone()) }
+        left = next
+    }
+    .None
+}
+priv fn pick_weighted_item(v: Vec<TrialSpawnerWeightedItem>, mut r: core.RandomSource) -> Option<nbt.Compound> {
+    let total: i64 = 0
+    for e in v { total += e.weight.to_i64() }
+    if total <= 0 || total > 2147483647 { return .None }
+    let left: i32 = r.next_int_bound(total.to_i32())
+    for e in v {
+        let next = left - e.weight
+        if next < 0 { return .Some(e.data.clone()) }
+        left = next
+    }
+    .None
+}
+priv fn next_spawn_or_create(mut d: TrialSpawnerStateData, config: TrialSpawnerConfig, mut r: core.RandomSource) -> (TrialSpawnerSpawnData, bool) {
+    if d.next_spawn_data is .Some(v) { return (v.clone(), false) }
+    let selected: Option<TrialSpawnerSpawnData> = if weighted_spawn_has_positive(config.spawn_potentials) {
+        pick_weighted_spawn(config.spawn_potentials, mut r)
+    } else {
+        .None
+    }
+    let data: TrialSpawnerSpawnData = selected ?? TrialSpawnerSpawnData {}
+    d.next_spawn_data = .Some(data.clone())
+    (data, true)
+}
+pub fn TrialSpawnerStateData.get_or_create_next_spawn_data(mut d: TrialSpawnerStateData, config: TrialSpawnerConfig, mut r: core.RandomSource) -> TrialSpawnerSpawnData {
+    let (data, _) = next_spawn_or_create(mut d, config, mut r)
+    data
+}
+pub fn TrialSpawnerStateData.has_mob_to_spawn(mut d: TrialSpawnerStateData, config: TrialSpawnerConfig, mut r: core.RandomSource) -> bool {
+    let (data, _) = next_spawn_or_create(mut d, config, mut r)
+    data.entity.get_str("id").is_some() || weighted_spawn_has_positive(config.spawn_potentials)
+}
+pub fn TrialSpawnerStateData.has_mob_to_spawn_changed(mut d: TrialSpawnerStateData, config: TrialSpawnerConfig, mut r: core.RandomSource) -> (bool, bool) {
+    let (data, created) = next_spawn_or_create(mut d, config, mut r)
+    (data.entity.get_str("id").is_some() || weighted_spawn_has_positive(config.spawn_potentials), created)
+}
+pub fn trial_spawner_state_data_of(c: nbt.Compound) -> TrialSpawnerStateData {
+    let d = TrialSpawnerStateData.new()
+    if c.get("registered_players") is .Some(t) {
+        if uuid_set_of(t.to_owned()) is .Some(v) { d.detected_players = v }
+    }
+    if c.get("current_mobs") is .Some(t) {
+        if uuid_set_of(t.to_owned()) is .Some(v) { d.current_mobs = v }
+    }
+    if c.get("cooldown_ends_at") is .Some(t) {
+        if codec_long(t.to_owned()) is .Some(v) { d.cooldown_ends_at = v }
+    }
+    if c.get("next_mob_spawns_at") is .Some(t) {
+        if codec_long(t.to_owned()) is .Some(v) { d.next_mob_spawns_at = v }
+    }
+    if c.get("total_mobs_spawned") is .Some(t) {
+        if codec_int(t.to_owned()) is .Some(v) && v >= 0 { d.total_mobs_spawned = v }
+    }
+    if c.get("spawn_data") is .Some(t) {
+        if trial_spawner_spawn_data_of(t.to_owned()) is .Some(v) { d.next_spawn_data = .Some(v) }
+    }
+    if c.get("ejecting_loot_table") is .Some(t) {
+        if t.as_str() is .Some(s) {
+            if codec_identifier(s.to_owned()) is .Some(id) { d.ejecting_loot_table = .Some(id) }
+        }
+    }
+    d
+}
+pub fn trial_spawner_state_data_tag(d: TrialSpawnerStateData) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    if !d.detected_players.is_empty() { out.put("registered_players", uuid_set_tag(d.detected_players)) }
+    if !d.current_mobs.is_empty() { out.put("current_mobs", uuid_set_tag(d.current_mobs)) }
+    if d.cooldown_ends_at != 0 { out.put_long("cooldown_ends_at", d.cooldown_ends_at) }
+    if d.next_mob_spawns_at != 0 { out.put_long("next_mob_spawns_at", d.next_mob_spawns_at) }
+    if d.total_mobs_spawned != 0 { out.put_int("total_mobs_spawned", d.total_mobs_spawned) }
+    if d.next_spawn_data is .Some(sd) { out.put("spawn_data", trial_spawner_spawn_data_tag(sd)) }
+    if d.ejecting_loot_table is .Some(t) { out.put_string("ejecting_loot_table", t) }
+    out
+}
+pub fn trial_spawner_dispensing_items(s: component.Schemas, drops: [nbt.Compound]) -> Vec<TrialSpawnerWeightedItem> {
+    let out: Vec<TrialSpawnerWeightedItem> = []
+    for drop in drops {
+        let weight: i32 = item_count(drop)
+        if weight < 0 { continue }
+        let stack = saved_stack(s, nbt.Tag.compound(with_count(drop, 1)))
+        out.push(TrialSpawnerWeightedItem { data: stack, weight })
+    }
+    out
+}
+@overflow(wrap)
+pub fn trial_spawner_low_resolution_seed(world_seed: i64, x: i32, y: i32, z: i32) -> i64 {
+    let fx: f32 = x.to_f32() / 30.0f32
+    let fy: f32 = y.to_f32() / 20.0f32
+    let fz: f32 = z.to_f32() / 30.0f32
+    let lx: i32 = core.java_d2i(std.f64.floor(fx.to_f64()))
+    let ly: i32 = core.java_d2i(std.f64.floor(fy.to_f64()))
+    let lz: i32 = core.java_d2i(std.f64.floor(fz.to_f64()))
+    world_seed + block_pos_as_long(lx, ly, lz)
+}
+@overflow(wrap)
+priv fn block_pos_as_long(x: i32, y: i32, z: i32) -> i64 {
+    ((x.to_i64() & 0x3FFFFFF) << 38) | ((z.to_i64() & 0x3FFFFFF) << 12) | (y.to_i64() & 0xFFF)
+}
+@derive(Eq, Show)
+pub struct TrialSpawnerSavedData {
+    pub state: TrialSpawnerStateData
+    pub config: TrialSpawnerFullConfig
+}
+pub fn TrialSpawnerSavedData.new() -> TrialSpawnerSavedData {
+    TrialSpawnerSavedData { state: TrialSpawnerStateData.new(), config: TrialSpawnerFullConfig.default() }
+}
+/// `TrialSpawnerBlockEntity.loadAdditional` (super.loadAdditional is in world.BlockEntity).
+pub fn trial_spawner_load(c: nbt.Compound) -> TrialSpawnerSavedData {
+    TrialSpawnerSavedData { state: trial_spawner_state_data_of(c), config: trial_spawner_full_config_of(c) }
+}
+/// `TrialSpawnerBlockEntity.saveAdditional` then the components field of BlockEntity.
+pub fn trial_spawner_store(c: nbt.Compound, saved: TrialSpawnerSavedData) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    let st = trial_spawner_state_data_tag(saved.state)
+    for e in st.entries() { out.put(e.key, e.value.clone()) }
+    let config = trial_spawner_full_config_tag(saved.config)
+    for e in config.entries() { out.put(e.key, e.value.clone()) }
+    let components = match c.get("components") {
+        .Some(t) => t.to_owned(),
+        .None => nbt.Tag.compound(nbt.Compound.new()),
+    }
+    out.put("components", components)
+    out
+}
+pub fn trial_spawner_block_load(mut level: world.Level, x: i32, y: i32, z: i32) -> Option<TrialSpawnerSavedData> {
+    let .Some(be) = level.block_entity(x, y, z) else { return .None }
+    .Some(trial_spawner_load(be.data))
+}
+pub fn trial_spawner_block_store(mut level: world.Level, x: i32, y: i32, z: i32, saved: TrialSpawnerSavedData) {
+    let .Some(be) = level.block_entity(x, y, z) else { return }
+    let data = trial_spawner_store(be.data, saved)
+    level.put_block_entity(x, y, z, world.BlockEntity { kind: be.kind.clone(), data })
+}
+@derive(Copy, Eq, Show)
+pub enum TrialSpawnerState {
+    Inactive
+    WaitingForPlayers
+    Active
+    WaitingForRewardEjection
+    EjectingReward
+    Cooldown
+}
+pub fn TrialSpawnerState.name(s: TrialSpawnerState) -> str {
+    match s {
+        .Inactive => "inactive",
+        .WaitingForPlayers => "waiting_for_players",
+        .Active => "active",
+        .WaitingForRewardEjection => "waiting_for_reward_ejection",
+        .EjectingReward => "ejecting_reward",
+        .Cooldown => "cooldown",
+    }
+}
+pub fn trial_spawner_state_of(name: str) -> Option<TrialSpawnerState> {
+    if name == "inactive" { return .Some(.Inactive) }
+    if name == "waiting_for_players" { return .Some(.WaitingForPlayers) }
+    if name == "active" { return .Some(.Active) }
+    if name == "waiting_for_reward_ejection" { return .Some(.WaitingForRewardEjection) }
+    if name == "ejecting_reward" { return .Some(.EjectingReward) }
+    if name == "cooldown" { return .Some(.Cooldown) }
+    .None
+}
+pub fn TrialSpawnerState.light_level(s: TrialSpawnerState) -> i32 {
+    match s { .Inactive | .Cooldown => 0, .WaitingForPlayers => 4, _ => 8 }
+}
+pub fn TrialSpawnerState.spinning_mob_speed(s: TrialSpawnerState) -> f64 {
+    match s {
+        .Inactive | .WaitingForRewardEjection | .EjectingReward | .Cooldown => -1.0,
+        .WaitingForPlayers => 200.0,
+        .Active => 1000.0,
+    }
+}
+pub fn TrialSpawnerState.has_spinning_mob(s: TrialSpawnerState) -> bool { s.spinning_mob_speed() >= 0.0 }
+pub fn TrialSpawnerState.is_capable_of_spawning(s: TrialSpawnerState) -> bool {
+    match s { .WaitingForPlayers | .Active => true, _ => false }
+}
+@derive(Eq, Show)
+pub struct TrialSpawnerPlayer {
+    pub uuid: core.Uuid
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub eye_x: f64 = 0.0
+    pub eye_y: f64 = 0.0
+    pub eye_z: f64 = 0.0
+    pub height: f32 = 1.8
+    pub alive: bool = true
+    pub creative: bool = false
+    pub spectator: bool = false
+    pub has_trial_omen: bool = false
+    pub has_bad_omen: bool = false
+    pub bad_omen_amplifier: i32 = 0
+}
+@derive(Copy, Eq, Show)
+pub struct TrialSpawnerMob {
+    pub uuid: core.Uuid
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub height: f32 = 0.0
+    pub block_x: i32 = 0
+    pub block_y: i32 = 0
+    pub block_z: i32 = 0
+    pub alive: bool = true
+    pub same_dimension: bool = true
+    pub is_mob: bool = false
+}
+pub struct TrialSpawnerTickInput {
+    pub spawner_x: i32 = 0
+    pub spawner_y: i32 = 0
+    pub spawner_z: i32 = 0
+    pub game_time: i64 = 0
+    pub can_spawn_in_level: bool = true
+    pub players: Vec<TrialSpawnerPlayer> = []
+    pub line_of_sight_players: Vec<core.Uuid> = []
+    pub nearby_players: Vec<core.Uuid> = []
+    pub mobs: Vec<TrialSpawnerMob> = []
+    pub known_entity_types: Vec<str> = []
+    pub spawn_mob_result: Option<core.Uuid> = .None
+    pub dispensing_loot_drops: Vec<nbt.Compound> = []
+}
+@derive(Eq, Show)
+pub enum TrialSpawnerEffect {
+    MarkUpdated
+    SetState { state: TrialSpawnerState }
+    SetOminous { ominous: bool }
+    LevelEvent { event: i32, x: i32, y: i32, z: i32, data: i32 }
+    Sound { sound: str, category: str, x: f64, y: f64, z: f64, volume: f32, pitch: f32 }
+    SpawnMob { spawn_data: TrialSpawnerSpawnData, is_ominous: bool, x: i32, y: i32, z: i32 }
+    EjectLoot { loot_table: str, x: i32, y: i32, z: i32 }
+    TransformBadOmen { player: core.Uuid, duration: i32 }
+    SpawnOminousItem { item: nbt.Compound, x: f64, y: f64, z: f64, spawn_item_after_ticks: i64 }
+    DiscardMob { uuid: core.Uuid, x: i32, y: i32, z: i32, drop_equipment: bool }
+}
+@derive(Eq, Show)
+pub struct TrialSpawnerTickResult {
+    pub state: TrialSpawnerState
+    pub is_ominous: bool
+    pub effects: Vec<TrialSpawnerEffect>
+}
+@derive(Copy, Eq, Show)
+pub enum TrialSpawnerOmen { TrialOmen, BadOmen }
+pub fn trial_spawner_find_player_with_ominous_effect(players: Vec<TrialSpawnerPlayer>, line_of_sight: Vec<core.Uuid>) -> Option<(TrialSpawnerPlayer, TrialSpawnerOmen)> {
+    let bad: Option<TrialSpawnerPlayer> = .None
+    for u in line_of_sight {
+        let .Some(p) = find_player(players, u) else { continue }
+        if p.has_trial_omen { return .Some((p, .TrialOmen)) }
+        if p.has_bad_omen { bad = .Some(p) }
+    }
+    bad.map { move p => (p, .BadOmen) }
+}
+priv fn find_player(players: Vec<TrialSpawnerPlayer>, u: core.Uuid) -> Option<TrialSpawnerPlayer> {
+    for p in players { if p.uuid == u { return .Some(p.clone()) } }
+    .None
+}
+priv fn find_mob(mobs: Vec<TrialSpawnerMob>, u: core.Uuid) -> Option<TrialSpawnerMob> {
+    for m in mobs { if m.uuid == u { return .Some(m) } }
+    .None
+}
+@overflow(wrap)
+priv fn add_i64(a: i64, b: i64) -> i64 { a + b }
+@overflow(wrap)
+priv fn add_i32(a: i32, b: i32) -> i32 { a + b }
+@overflow(wrap)
+priv fn mul_i32(a: i32, b: i32) -> i32 { a * b }
+priv fn dist_sqr(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    let dx = ax - bx
+    let dy = ay - by
+    let dz = az - bz
+    dx * dx + dy * dy + dz * dz
+}
+@overflow(wrap)
+priv fn try_detect_players(
+    mut d: TrialSpawnerStateData,
+    state: TrialSpawnerState,
+    is_ominous: bool,
+    config: TrialSpawnerTickConfig,
+    input: TrialSpawnerTickInput,
+    mut effects: Vec<TrialSpawnerEffect>,
+) -> (bool, bool) {
+    let pos_long = block_pos_as_long(input.spawner_x, input.spawner_y, input.spawner_z)
+    if (pos_long + input.game_time) % 20 != 0 { return (is_ominous, false) }
+    let ominous: bool = is_ominous
+    let became: bool = false
+    if state != .Cooldown || !is_ominous {
+        let los = input.line_of_sight_players
+        if !is_ominous && !los.is_empty() {
+            if trial_spawner_find_player_with_ominous_effect(input.players, los) is .Some((p, kind)) {
+                if kind is .BadOmen {
+                    let duration = mul_i32(18000, p.bad_omen_amplifier + 1)
+                    effects.push(.TransformBadOmen { player: p.uuid, duration })
+                }
+                effects.push(.LevelEvent { event: 3020, x: core.floor(p.eye_x), y: core.floor(p.eye_y), z: core.floor(p.eye_z), data: 0 })
+                effects.push(.SetOminous { ominous: true })
+                effects.push(.LevelEvent { event: 3020, x: input.spawner_x, y: input.spawner_y, z: input.spawner_z, data: 1 })
+                ominous = true
+                became = true
+                for u in uuid_set_order(d.current_mobs) {
+                    if find_mob(input.mobs, u) is .Some(m) {
+                        effects.push(.LevelEvent { event: 3012, x: m.block_x, y: m.block_y, z: m.block_z, data: 0 })
+                        effects.push(.DiscardMob { uuid: u, x: m.block_x, y: m.block_y, z: m.block_z, drop_equipment: m.is_mob })
+                    }
+                }
+                if weighted_spawn_has_positive(config.ominous.spawn_potentials) { d.next_spawn_data = .None }
+                d.total_mobs_spawned = 0
+                d.current_mobs = []
+                d.next_mob_spawns_at = add_i64(input.game_time, config.ominous.ticks_between_spawn.to_i64())
+                effects.push(.MarkUpdated)
+                d.cooldown_ends_at = add_i64(input.game_time, config.ominous.ticks_between_item_spawners())
+            }
+        }
+        if state != .Cooldown || became {
+            let first = d.detected_players.is_empty()
+            let found = if first { input.line_of_sight_players } else { input.nearby_players }
+            let changed: bool = false
+            for u in found {
+                if !d.detected_players.contains(u) { d.detected_players.push(u); changed = true }
+            }
+            if changed {
+                d.next_mob_spawns_at = std.num.max(add_i64(input.game_time, 40), d.next_mob_spawns_at)
+                if !became {
+                    let event: i32 = if ominous { 3019 } else { 3013 }
+                    effects.push(.LevelEvent { event, x: input.spawner_x, y: input.spawner_y, z: input.spawner_z, data: d.detected_players.len().to_i32() })
+                }
+            }
+        }
+    }
+    (ominous, became)
+}
+priv fn ominous_spawn_pos(
+    d: TrialSpawnerStateData,
+    config: TrialSpawnerTickConfig,
+    input: TrialSpawnerTickInput,
+    mut r: core.RandomSource,
+    clip_block: (f64, f64, f64, f64, f64, f64) -> (i32, i32, i32),
+    block_has_collision: (i32, i32, i32) -> bool,
+) -> Option<(f64, f64, f64)> {
+    let cx = input.spawner_x.to_f64() + 0.5
+    let cy = input.spawner_y.to_f64() + 0.5
+    let cz = input.spawner_z.to_f64() + 0.5
+    let range = config.required_player_range.to_f64()
+    let range_sq = range * range
+    let nearby_players: Vec<TrialSpawnerPlayer> = []
+    for u in uuid_set_order(d.detected_players) {
+        if find_player(input.players, u) is .Some(p) {
+            if !p.creative && !p.spectator && p.alive && dist_sqr(p.x, p.y, p.z, cx, cy, cz) <= range_sq {
+                nearby_players.push(p)
+            }
+        }
+    }
+    if nearby_players.is_empty() { return .None }
+    let nearby_mobs: Vec<TrialSpawnerMob> = []
+    for u in uuid_set_order(d.current_mobs) {
+        if find_mob(input.mobs, u) is .Some(m) {
+            if m.alive && dist_sqr(m.x, m.y, m.z, cx, cy, cz) <= range_sq { nearby_mobs.push(m) }
+        }
+    }
+    let use_mobs = r.next_bool()
+    let (ex, ey, ez, height): (f64, f64, f64, f32) = if use_mobs {
+        if nearby_mobs.is_empty() { return .None }
+        let n = if nearby_mobs.len() == 1 { 0u64 } else { r.next_int_bound(nearby_mobs.len().to_i32()).to_u64() }
+        let m = nearby_mobs[n]
+        (m.x, m.y, m.z, m.height)
+    } else {
+        if nearby_players.is_empty() { return .None }
+        let n = if nearby_players.len() == 1 { 0u64 } else { r.next_int_bound(nearby_players.len().to_i32()).to_u64() }
+        let p = nearby_players[n].clone()
+        (p.x, p.y, p.z, p.height)
+    }
+    let up: f32 = height + 2.0f32 + r.next_int_bound(4).to_f32()
+    let hit = clip_block(ex, ey, ez, ex, ey + up.to_f64(), ez)
+    if block_has_collision(hit.0, hit.1 - 1, hit.2) { return .None }
+    .Some((hit.0.to_f64() + 0.5, hit.1.to_f64() - 0.5, hit.2.to_f64() + 0.5))
+}
+priv fn active_config(config: TrialSpawnerTickConfig, ominous: bool) -> TrialSpawnerConfig {
+    if ominous { config.ominous.clone() } else { config.normal.clone() }
+}
+@overflow(wrap)
+pub fn TrialSpawnerState.tick_and_get_next(
+    state: TrialSpawnerState,
+    mut d: TrialSpawnerStateData,
+    config: TrialSpawnerTickConfig,
+    is_ominous_in: bool,
+    input: TrialSpawnerTickInput,
+    items: component.Schemas,
+    mut r: core.RandomSource,
+    clip_block: (f64, f64, f64, f64, f64, f64) -> (i32, i32, i32),
+    block_has_collision: (i32, i32, i32) -> bool,
+) -> TrialSpawnerTickResult {
+    let snapshot = active_config(config, is_ominous_in)
+    let effects: Vec<TrialSpawnerEffect> = []
+    let ominous: bool = is_ominous_in
+    let next: TrialSpawnerState = state
+    match state {
+        .Inactive => {
+            if d.display_entity {
+                next = .WaitingForPlayers
+            } else {
+                let got = next_spawn_or_create(mut d, snapshot, mut r)
+                if got.1 { effects.push(.MarkUpdated) }
+                let loadable = match got.0.entity.get_str("id") {
+                    .Some(id) => input.known_entity_types.contains(id.to_owned()),
+                    .None => false,
+                }
+                if loadable { d.display_entity = true; next = .WaitingForPlayers }
+            }
+        },
+        .WaitingForPlayers => {
+            if !input.can_spawn_in_level {
+                d.reset_statistics()
+                next = state
+            } else {
+                let check = d.has_mob_to_spawn_changed(snapshot, mut r)
+                if check.1 { effects.push(.MarkUpdated) }
+                if !check.0 {
+                    next = .Inactive
+                } else {
+                    let (ominous2, _) = try_detect_players(mut d, state, ominous, config, input, mut effects)
+                    ominous = ominous2
+                    next = if d.detected_players.is_empty() { state } else { .Active }
+                }
+            }
+        },
+        .Active => {
+            if !input.can_spawn_in_level {
+                d.reset_statistics()
+                next = .WaitingForPlayers
+            } else {
+                let check = d.has_mob_to_spawn_changed(snapshot, mut r)
+                if check.1 { effects.push(.MarkUpdated) }
+                if !check.0 {
+                    next = .Inactive
+                } else {
+                    next = .Active
+                    let additional = d.count_additional_players()
+                    let (ominous2, _) = try_detect_players(mut d, state, ominous, config, input, mut effects)
+                    ominous = ominous2
+                    if ominous {
+                        let list: Vec<TrialSpawnerWeightedItem> = if d.dispensing is .Some(v) {
+                            v.clone()
+                        } else {
+                            let built = trial_spawner_dispensing_items(items, input.dispensing_loot_drops)
+                            if !built.is_empty() { d.dispensing = .Some(built.clone()) }
+                            built
+                        }
+                        let chosen = pick_weighted_item(list, mut r) ?? nbt.Compound.new()
+                        if !is_empty_item(chosen) && input.game_time >= d.cooldown_ends_at {
+                            if ominous_spawn_pos(d, config, input, mut r, clip_block, block_has_collision) is .Some(pos) {
+                                let after: i64 = 60 + r.next_int_bound(61).to_i64()
+                                effects.push(.SpawnOminousItem { item: chosen.clone(), x: pos.0, y: pos.1, z: pos.2, spawn_item_after_ticks: after })
+                                let pitch: f32 = (r.next_float() - r.next_float()) * 0.2f32 + 1.0f32
+                                effects.push(.Sound { sound: "minecraft:block.trial_spawner.spawn_item_begin", category: "blocks", x: pos.0, y: pos.1, z: pos.2, volume: 1.0f32, pitch })
+                                d.cooldown_ends_at = add_i64(input.game_time, config.ominous.ticks_between_item_spawners())
+                            }
+                        }
+                    }
+                    if d.has_finished_spawning_all_mobs(snapshot, additional) {
+                        if d.have_all_current_mobs_died() {
+                            d.cooldown_ends_at = add_i64(input.game_time, config.target_cooldown_length.to_i64())
+                            d.total_mobs_spawned = 0
+                            d.next_mob_spawns_at = 0
+                            next = .WaitingForRewardEjection
+                        }
+                    } else if d.is_ready_to_spawn_next_mob(input.game_time, snapshot, additional) {
+                        let sd = d.next_spawn_data.clone() ?? TrialSpawnerSpawnData {}
+                        effects.push(.SpawnMob { spawn_data: sd, is_ominous: ominous, x: input.spawner_x, y: input.spawner_y, z: input.spawner_z })
+                        if input.spawn_mob_result is .Some(uuid) {
+                            if !d.current_mobs.contains(uuid) { d.current_mobs.push(uuid) }
+                            d.total_mobs_spawned = add_i32(d.total_mobs_spawned, 1)
+                            d.next_mob_spawns_at = add_i64(input.game_time, snapshot.ticks_between_spawn.to_i64())
+                            if pick_weighted_spawn(snapshot.spawn_potentials, mut r) is .Some(entry) {
+                                d.next_spawn_data = .Some(entry)
+                                effects.push(.MarkUpdated)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .WaitingForRewardEjection => {
+            if d.is_ready_to_open_shutter(input.game_time, 40.0f32, config.target_cooldown_length) {
+                effects.push(.Sound { sound: "minecraft:block.trial_spawner.open_shutter", category: "blocks", x: input.spawner_x.to_f64() + 0.5, y: input.spawner_y.to_f64() + 0.5, z: input.spawner_z.to_f64() + 0.5, volume: 1.0f32, pitch: 1.0f32 })
+                next = .EjectingReward
+            }
+        },
+        .EjectingReward => {
+            if !d.is_ready_to_eject_items(input.game_time, 30.0f32, config.target_cooldown_length) {
+                next = state
+            } else if d.detected_players.is_empty() {
+                effects.push(.Sound { sound: "minecraft:block.trial_spawner.close_shutter", category: "blocks", x: input.spawner_x.to_f64() + 0.5, y: input.spawner_y.to_f64() + 0.5, z: input.spawner_z.to_f64() + 0.5, volume: 1.0f32, pitch: 1.0f32 })
+                d.ejecting_loot_table = .None
+                next = .Cooldown
+            } else {
+                if d.ejecting_loot_table.is_none() {
+                    d.ejecting_loot_table = pick_weighted_loot(snapshot.loot_tables_to_eject, mut r)
+                }
+                if d.ejecting_loot_table is .Some(table) {
+                    effects.push(.EjectLoot { loot_table: table.clone(), x: input.spawner_x, y: input.spawner_y, z: input.spawner_z })
+                }
+                let order = uuid_set_order(d.detected_players)
+                if !order.is_empty() {
+                    let gone = order[0]
+                    let rest: Vec<core.Uuid> = []
+                    for u in d.detected_players { if u != gone { rest.push(u) } }
+                    d.detected_players = rest
+                }
+                next = state
+            }
+        },
+        .Cooldown => {
+            let (ominous2, _) = try_detect_players(mut d, state, ominous, config, input, mut effects)
+            ominous = ominous2
+            if !d.detected_players.is_empty() {
+                d.total_mobs_spawned = 0
+                d.next_mob_spawns_at = 0
+                next = .Active
+            } else if d.is_cooldown_finished(input.game_time) {
+                effects.push(.SetOminous { ominous: false })
+                ominous = false
+                d.reset()
+                next = .WaitingForPlayers
+            } else {
+                next = state
+            }
+        },
+    }
+    TrialSpawnerTickResult { state: next, is_ominous: ominous, effects }
+}
+@overflow(wrap)
+pub fn trial_spawner_tick_server(
+    mut d: TrialSpawnerStateData,
+    state: TrialSpawnerState,
+    config: TrialSpawnerTickConfig,
+    is_ominous: bool,
+    input: TrialSpawnerTickInput,
+    items: component.Schemas,
+    mut r: core.RandomSource,
+    clip_block: (f64, f64, f64, f64, f64, f64) -> (i32, i32, i32),
+    block_has_collision: (i32, i32, i32) -> bool,
+) -> TrialSpawnerTickResult {
+    let sx = input.spawner_x
+    let sy = input.spawner_y
+    let sz = input.spawner_z
+    let active = active_config(config, is_ominous)
+    let kept: Vec<core.Uuid> = []
+    for u in d.current_mobs {
+        let tracked = if find_mob(input.mobs, u) is .Some(m) {
+            m.alive && m.same_dimension && dist_sqr(m.block_x.to_f64(), m.block_y.to_f64(), m.block_z.to_f64(), sx.to_f64(), sy.to_f64(), sz.to_f64()) <= 2209.0
+        } else { false }
+        if tracked { kept.push(u) }
+    }
+    if kept.len() != d.current_mobs.len() {
+        d.current_mobs = kept
+        d.next_mob_spawns_at = add_i64(input.game_time, active.ticks_between_spawn.to_i64())
+    }
+    let result = state.tick_and_get_next(mut d, config, is_ominous, input, items, mut r, clip_block, block_has_collision)
+    if result.state != state {
+        result.effects.push(.SetState { state: result.state })
+    }
+    result
+}

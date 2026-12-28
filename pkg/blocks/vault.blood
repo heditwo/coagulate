@@ -1,0 +1,990 @@
+/// Vaults: vanilla VaultConfig, VaultServerData, VaultSharedData, VaultState and the server
+/// logic of VaultBlockEntity. The logic is pure: world events and loot rolls are inputs, and
+/// world changes come back as VaultEffect values in the order vanilla makes them.
+namespace blocks
+
+priv const DEFAULT_LOOT_TABLE: str = "minecraft:chests/trial_chambers/reward"
+priv const TRIAL_KEY_ID: str = "minecraft:trial_key"
+priv const VAULT_SOUND_INSERT_ITEM: str = "minecraft:block.vault.insert_item"
+priv const VAULT_SOUND_INSERT_ITEM_FAIL: str = "minecraft:block.vault.insert_item_fail"
+priv const VAULT_SOUND_REJECT_REWARDED_PLAYER: str = "minecraft:block.vault.reject_rewarded_player"
+priv const VAULT_SOUND_OPEN_SHUTTER: str = "minecraft:block.vault.open_shutter"
+priv const VAULT_SOUND_CLOSE_SHUTTER: str = "minecraft:block.vault.close_shutter"
+priv const VAULT_SOUND_EJECT_ITEM: str = "minecraft:block.vault.eject_item"
+priv const VAULT_LEVEL_EVENT_ACTIVATE: i32 = 3015
+priv const VAULT_LEVEL_EVENT_DEACTIVATE: i32 = 3016
+priv const VAULT_LEVEL_EVENT_EJECT: i32 = 3017
+priv const VAULT_UNLOCKING_DELAY_TICKS: i64 = 14
+priv const VAULT_DISPLAY_CYCLE_TICK_RATE: i64 = 20
+priv const VAULT_INSERT_FAIL_SOUND_BUFFER_TICKS: i64 = 15
+priv const VAULT_UPDATE_CONNECTED_PLAYERS_TICK_RATE: i64 = 20
+priv const VAULT_DELAY_BETWEEN_EJECTIONS_TICKS: i64 = 20
+priv const VAULT_DELAY_AFTER_LAST_EJECTION_TICKS: i64 = 20
+priv const VAULT_MAX_REWARD_PLAYERS: u64 = 128
+
+// ---- VaultConfig ----
+
+/// VaultConfig: a vault's loot table, activation ranges and key item.
+pub struct VaultConfig {
+    pub loot_table: str
+    pub activation_range: f64
+    pub deactivation_range: f64
+    pub key_item: nbt.Compound
+    pub override_loot_table_to_display: Option<str>
+}
+
+/// A stack in ItemStack.CODEC form: id, count and optional components.
+priv fn stack_compound(id: str, count: i32) -> nbt.Compound {
+    let c = nbt.Compound.new()
+    c.put_string("id", id)
+    c.put_int("count", count)
+    c
+}
+
+pub fn VaultConfig.new() -> VaultConfig {
+    VaultConfig {
+        loot_table: DEFAULT_LOOT_TABLE.clone(),
+        activation_range: 4.0,
+        deactivation_range: 4.5,
+        key_item: stack_compound(TRIAL_KEY_ID, 1),
+        override_loot_table_to_display: .None,
+    }
+}
+
+/// Identifier.CODEC (ResourceLocation.read): "namespace:path", default namespace minecraft.
+priv fn valid_identifier_path(path: str) -> bool {
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '/' || b == '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_identifier_namespace(ns: str) -> bool {
+    if ns == ".." { return false }
+    for i in 0..ns.len() {
+        let b = ns.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vault_identifier(text: str) -> Option<str> {
+    let colon = (try text.find(":")).ok()
+    match colon {
+        .Some(at) => {
+            let path: str = text[at + 1..].clone()
+            if !valid_identifier_path(path) { return .None }
+            if at == 0 { return .Some("minecraft:${path}") }
+            let ns: str = text[0..at].clone()
+            if !valid_identifier_namespace(ns) { return .None }
+            .Some("${ns}:${path}")
+        },
+        .None => {
+            if !valid_identifier_path(text) { return .None }
+            .Some("minecraft:${text}")
+        },
+    }
+}
+
+/// Codec.DOUBLE on an NBT number: Number.doubleValue for every numeric tag.
+priv fn vault_double_or(c: nbt.Compound, key: str, default: f64) -> f64 {
+    let .Some(t) = c.get(key) else { return default }
+    t.as_f64() ?? default
+}
+
+/// Codec.LONG on an NBT number: Number.longValue (truncating cast for float and double).
+priv fn vault_long_or(c: nbt.Compound, key: str, default: i64) -> i64 {
+    let .Some(t) = c.get(key) else { return default }
+    match t {
+        .Byte { value } => value.to_i64(),
+        .Short { value } => value.to_i64(),
+        .Int { value } => value.to_i64(),
+        .Long { value } => value,
+        .Float { value } => core.java_f2l(value),
+        .Double { value } => core.java_d2l(value),
+        _ => default,
+    }
+}
+
+/// Codec.INT on an NBT number: Number.intValue (floats truncate and saturate).
+priv fn vault_int_or(c: nbt.Compound, key: str, default: i32) -> i32 {
+    let .Some(t) = c.get(key) else { return default }
+    match t {
+        .Byte { value } => value.to_i32(),
+        .Short { value } => value.to_i32(),
+        .Int { value } => value,
+        .Long { value } => value.to_i32(),
+        .Float { value } => core.java_f2i(value),
+        .Double { value } => core.java_d2i(value),
+        _ => default,
+    }
+}
+
+pub fn VaultConfig.load(s: component.Schemas, c: nbt.Compound) -> VaultConfig {
+    let loot_table: str = match c.get_str("loot_table") {
+        .Some(text) => vault_identifier(text.to_owned()) ?? DEFAULT_LOOT_TABLE.clone(),
+        .None => DEFAULT_LOOT_TABLE.clone(),
+    }
+    let activation_range: f64 = vault_double_or(c, "activation_range", 4.0)
+    let deactivation_range: f64 = vault_double_or(c, "deactivation_range", 4.5)
+    let key_item: nbt.Compound = match c.get("key_item") {
+        .Some(t) => {
+            let st = saved_stack(s, t.clone())
+            if is_empty_item(st) { nbt.Compound.new() } else { st }
+        },
+        .None => nbt.Compound.new(),
+    }
+    let override_loot_table_to_display: Option<str> = match c.get_str("override_loot_table_to_display") {
+        .Some(text) => vault_identifier(text.to_owned()),
+        .None => .None,
+    }
+    let config = VaultConfig {
+        loot_table,
+        activation_range,
+        deactivation_range,
+        key_item,
+        override_loot_table_to_display,
+    }
+    if activation_range > deactivation_range { VaultConfig.new() } else { config }
+}
+
+pub fn VaultConfig.save(c: VaultConfig) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    if c.loot_table != DEFAULT_LOOT_TABLE { out.put_string("loot_table", c.loot_table) }
+    if c.activation_range != 4.0 { out.put_double("activation_range", c.activation_range) }
+    if c.deactivation_range != 4.5 { out.put_double("deactivation_range", c.deactivation_range) }
+    if !is_empty_item(c.key_item) { out.put("key_item", nbt.Tag.compound(c.key_item.clone())) }
+    if c.override_loot_table_to_display is .Some(table) { out.put_string("override_loot_table_to_display", table) }
+    out
+}
+
+priv fn vault_display_loot_table(c: VaultConfig) -> str {
+    match c.override_loot_table_to_display {
+        .Some(table) => table.clone(),
+        .None => c.loot_table.clone(),
+    }
+}
+
+// ---- UUID list and item list codecs ----
+
+priv fn vault_uuid_tag(u: core.Uuid) -> nbt.Tag {
+    .IntArray { value: [(u.hi >> 32).to_i32(), u.hi.to_i32(), (u.lo >> 32).to_i32(), u.lo.to_i32()] }
+}
+
+/// UUIDUtil.CODEC (Codec.INT_STREAM with exactly 4 ints).
+priv fn vault_uuid_of(t: nbt.Tag) -> Option<core.Uuid> {
+    match t {
+        .IntArray { value } => {
+            if value.len() != 4 { return .None }
+            .Some(core.Uuid {
+                hi: (value[0].to_u32().to_u64() << 32) | value[1].to_u32().to_u64(),
+                lo: (value[2].to_u32().to_u64() << 32) | value[3].to_u32().to_u64(),
+            })
+        },
+        .ByteArray { value } => {
+            if value.len() != 4 { return .None }
+            .Some(core.Uuid {
+                hi: (value[0].to_i8().to_i32().to_u32().to_u64() << 32) | value[1].to_i8().to_i32().to_u32().to_u64(),
+                lo: (value[2].to_i8().to_i32().to_u32().to_u64() << 32) | value[3].to_i8().to_i32().to_u32().to_u64(),
+            })
+        },
+        .LongArray { value } => {
+            if value.len() != 4 { return .None }
+            let a = value[0].to_i32()
+            let b = value[1].to_i32()
+            let c = value[2].to_i32()
+            let d = value[3].to_i32()
+            .Some(core.Uuid {
+                hi: (a.to_u32().to_u64() << 32) | b.to_u32().to_u64(),
+                lo: (c.to_u32().to_u64() << 32) | d.to_u32().to_u64(),
+            })
+        },
+        .List { items, .. } => {
+            if items.len() != 4 { return .None }
+            let nums: Vec<i32> = []
+            for item in items {
+                let n: i32 = match item {
+                    .Byte { value } => value.to_i32(),
+                    .Short { value } => value.to_i32(),
+                    .Int { value } => value,
+                    .Long { value } => value.to_i32(),
+                    .Float { value } => core.java_f2i(value),
+                    .Double { value } => core.java_d2i(value),
+                    _ => return .None,
+                }
+                nums.push(n)
+            }
+            .Some(core.Uuid {
+                hi: (nums[0].to_u32().to_u64() << 32) | nums[1].to_u32().to_u64(),
+                lo: (nums[2].to_u32().to_u64() << 32) | nums[3].to_u32().to_u64(),
+            })
+        },
+        _ => .None,
+    }
+}
+
+/// UUIDUtil.CODEC_LINKED_SET: a list of UUID int arrays; preserves list order and drops repeats.
+priv fn vault_uuid_set(c: nbt.Compound, key: str) -> Vec<core.Uuid> {
+    let out: Vec<core.Uuid> = []
+    let .Some(t) = c.get(key) else { return out }
+    let .Some(items) = t.as_list() else { return out }
+    for item in items {
+        let .Some(u) = vault_uuid_of(item) else { return [] }
+        if !out.contains(u) { out.push(u) }
+    }
+    out
+}
+
+priv fn vault_uuid_list_tag(set: [core.Uuid]) -> nbt.Tag {
+    let items: Vec<nbt.Tag> = []
+    for u in set {
+        items.push(vault_uuid_tag(u))
+    }
+    .List { kind: .IntArray, items }
+}
+
+/// ItemStack.CODEC.listOf(): every element must decode; one bad element makes the whole field
+/// the default empty list.
+priv fn vault_item_list(c: nbt.Compound, key: str, s: component.Schemas) -> Vec<nbt.Compound> {
+    let .Some(t) = c.get(key) else { return [] }
+    let .Some(items) = t.as_list() else { return [] }
+    let out: Vec<nbt.Compound> = []
+    for item in items {
+        let st = saved_stack(s, item)
+        if is_empty_item(st) { return [] }
+        out.push(st)
+    }
+    out
+}
+
+/// ItemStack.lenientOptionalFieldOf: missing or invalid is ItemStack.EMPTY.
+priv fn vault_optional_stack(c: nbt.Compound, key: str, s: component.Schemas) -> nbt.Compound {
+    let .Some(t) = c.get(key) else { return nbt.Compound.new() }
+    let st = saved_stack(s, t.clone())
+    if is_empty_item(st) { nbt.Compound.new() } else { st }
+}
+
+priv fn vault_item_list_tag(items: [nbt.Compound]) -> nbt.Tag {
+    let tags: Vec<nbt.Tag> = []
+    for item in items {
+        tags.push(nbt.Tag.compound(item.clone()))
+    }
+    .List { kind: .Compound, items: tags }
+}
+
+// ---- VaultServerData ----
+
+/// VaultServerData: rewarded players, the state update resume time, items to eject and ejection
+/// progress. last_insert_fail_timestamp and dirty are not saved.
+pub struct VaultServerData {
+    pub rewarded_players: Vec<core.Uuid>
+    pub state_updating_resumes_at: i64
+    pub items_to_eject: Vec<nbt.Compound>
+    pub last_insert_fail_timestamp: i64
+    pub total_ejections_needed: i32
+    pub dirty: bool
+}
+
+pub fn VaultServerData.new() -> VaultServerData {
+    VaultServerData {
+        rewarded_players: [],
+        state_updating_resumes_at: 0,
+        items_to_eject: [],
+        last_insert_fail_timestamp: 0,
+        total_ejections_needed: 0,
+        dirty: false,
+    }
+}
+
+pub fn VaultServerData.load(s: component.Schemas, c: nbt.Compound) -> VaultServerData {
+    let d = VaultServerData.new()
+    d.rewarded_players = vault_uuid_set(c, "rewarded_players")
+    d.state_updating_resumes_at = vault_long_or(c, "state_updating_resumes_at", 0)
+    d.items_to_eject = vault_item_list(c, "items_to_eject", s)
+    d.total_ejections_needed = vault_int_or(c, "total_ejections_needed", 0)
+    d
+}
+
+pub fn VaultServerData.save(d: VaultServerData) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    if !d.rewarded_players.is_empty() { out.put("rewarded_players", vault_uuid_list_tag(d.rewarded_players)) }
+    if d.state_updating_resumes_at != 0 { out.put_long("state_updating_resumes_at", d.state_updating_resumes_at) }
+    if !d.items_to_eject.is_empty() { out.put("items_to_eject", vault_item_list_tag(d.items_to_eject)) }
+    if d.total_ejections_needed != 0 { out.put_int("total_ejections_needed", d.total_ejections_needed) }
+    out
+}
+
+pub fn VaultServerData.set_last_insert_fail_timestamp(mut d: VaultServerData, timestamp: i64) {
+    d.last_insert_fail_timestamp = timestamp
+}
+
+pub fn VaultServerData.has_rewarded_player(d: VaultServerData, player: core.Uuid) -> bool {
+    d.rewarded_players.contains(player)
+}
+
+pub fn VaultServerData.add_to_rewarded_players(mut d: VaultServerData, player: core.Uuid) {
+    if !d.rewarded_players.contains(player) { d.rewarded_players.push(player) }
+    if d.rewarded_players.len() > VAULT_MAX_REWARD_PLAYERS {
+        let _ = d.rewarded_players.remove(0) catch { NotFound { .. } => core.Uuid.nil() }
+    }
+    d.dirty = true
+}
+
+pub fn VaultServerData.pause_state_updating_until(mut d: VaultServerData, timestamp: i64) {
+    d.state_updating_resumes_at = timestamp
+    d.dirty = true
+}
+
+pub fn VaultServerData.mark_ejection_finished(mut d: VaultServerData) {
+    d.total_ejections_needed = 0
+    d.dirty = true
+}
+
+pub fn VaultServerData.set_items_to_eject(mut d: VaultServerData, new_items: [nbt.Compound]) {
+    d.items_to_eject.clear()
+    for item in new_items {
+        d.items_to_eject.push(item.clone())
+    }
+    d.total_ejections_needed = d.items_to_eject.len().to_i32()
+    d.dirty = true
+}
+
+pub fn VaultServerData.get_next_item_to_eject(d: VaultServerData) -> nbt.Compound {
+    if d.items_to_eject.is_empty() { return nbt.Compound.new() }
+    let last = d.items_to_eject.len() - 1
+    d.items_to_eject[last].clone()
+}
+
+pub fn VaultServerData.pop_next_item_to_eject(mut d: VaultServerData) -> nbt.Compound {
+    if d.items_to_eject.is_empty() { return nbt.Compound.new() }
+    d.dirty = true
+    d.items_to_eject.pop() catch { NotFound { .. } => nbt.Compound.new() }
+}
+
+/// VaultServerData.set: copies the saved fields, not total_ejections_needed (vanilla quirk).
+pub fn VaultServerData.set_from(mut d: VaultServerData, from: VaultServerData) {
+    d.state_updating_resumes_at = from.state_updating_resumes_at
+    d.items_to_eject.clear()
+    for item in from.items_to_eject {
+        d.items_to_eject.push(item.clone())
+    }
+    d.rewarded_players.clear()
+    for player in from.rewarded_players {
+        d.rewarded_players.push(player)
+    }
+}
+
+/// Mth.inverseLerp(float, float, float).
+priv fn vault_inverse_lerp_f32(value: f32, min: f32, max: f32) -> f32 {
+    (value - min) / (max - min)
+}
+
+pub fn VaultServerData.ejection_progress(d: VaultServerData) -> f32 {
+    if d.total_ejections_needed == 1 { return 1.0f32 }
+    1.0f32 - vault_inverse_lerp_f32(d.items_to_eject.len().to_f32(), 1.0f32, d.total_ejections_needed.to_f32())
+}
+
+// ---- VaultSharedData ----
+
+/// VaultSharedData: the display item and connected players shared with clients.
+pub struct VaultSharedData {
+    pub display_item: nbt.Compound
+    pub connected_players: Vec<core.Uuid>
+    pub connected_particles_range: f64
+    pub dirty: bool
+}
+
+pub fn VaultSharedData.new() -> VaultSharedData {
+    VaultSharedData {
+        display_item: nbt.Compound.new(),
+        connected_players: [],
+        connected_particles_range: 4.5,
+        dirty: false,
+    }
+}
+
+pub fn VaultSharedData.load(s: component.Schemas, c: nbt.Compound) -> VaultSharedData {
+    let d = VaultSharedData.new()
+    d.display_item = vault_optional_stack(c, "display_item", s)
+    d.connected_players = vault_uuid_set(c, "connected_players")
+    d.connected_particles_range = vault_double_or(c, "connected_particles_range", 4.5)
+    d
+}
+
+pub fn VaultSharedData.save(d: VaultSharedData) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    if !is_empty_item(d.display_item) { out.put("display_item", nbt.Tag.compound(d.display_item.clone())) }
+    if !d.connected_players.is_empty() { out.put("connected_players", vault_uuid_list_tag(d.connected_players)) }
+    if d.connected_particles_range != 4.5 { out.put_double("connected_particles_range", d.connected_particles_range) }
+    out
+}
+
+pub fn VaultSharedData.has_display_item(d: VaultSharedData) -> bool {
+    !is_empty_item(d.display_item)
+}
+
+/// How many items are in a runtime ItemStack; an empty stack has count 0.
+priv fn vault_stack_count(item: nbt.Compound) -> i32 {
+    if is_empty_item(item) { 0 } else { item_count(item) }
+}
+
+/// ItemStack.matches: count, item and components.
+priv fn vault_stack_matches(a: nbt.Compound, b: nbt.Compound) -> bool {
+    if vault_stack_count(a) != vault_stack_count(b) { return false }
+    same_item_same_components(a, b)
+}
+
+pub fn VaultSharedData.set_display_item(mut d: VaultSharedData, stack: nbt.Compound) {
+    if !vault_stack_matches(d.display_item, stack) {
+        d.display_item = stack.clone()
+        d.dirty = true
+    }
+}
+
+pub fn VaultSharedData.has_connected_players(d: VaultSharedData) -> bool {
+    !d.connected_players.is_empty()
+}
+
+/// A java.util.HashSet<UUID> iteration order for the UUIDs added in this order.
+priv fn vault_uuid_set_order(values: [core.Uuid]) -> Vec<core.Uuid> {
+    let cap: u64 = 16
+    while values.len() * 4 > cap * 3 {
+        cap *= 2
+    }
+    let buckets: Vec<(u64, u64, core.Uuid)> = []
+    for i in 0..values.len() {
+        let u = values[i]
+        let hilo = u.hi ^ u.lo
+        let h = (hilo >> 32).to_i32() ^ hilo.to_i32()
+        let spread = h ^ (h.to_u32() >> 16).to_i32()
+        buckets.push((spread.to_u32().to_u64() & (cap - 1), i, u))
+    }
+    buckets.sort_by { (a: (u64, u64, core.Uuid), b: (u64, u64, core.Uuid)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+    let out: Vec<core.Uuid> = []
+    for b in buckets { out.push(b.2) }
+    out
+}
+
+priv fn vault_has_uuid(list: [core.Uuid], u: core.Uuid) -> bool {
+    for item in list {
+        if item == u { return true }
+    }
+    false
+}
+
+priv fn vault_uuid_set_equal(a: [core.Uuid], b: [core.Uuid]) -> bool {
+    if a.len() != b.len() { return false }
+    for u in a {
+        if !vault_has_uuid(b, u) { return false }
+    }
+    true
+}
+
+/// VaultSharedData.updateConnectedPlayersWithinRange. detected is the PlayerDetector result
+/// for the range, in its order; rewarded is VaultServerData.rewarded_players.
+pub fn VaultSharedData.update_connected_players_within_range(
+    mut d: VaultSharedData,
+    detected: [core.Uuid],
+    rewarded: [core.Uuid],
+) {
+    let filtered: Vec<core.Uuid> = []
+    for player in detected {
+        if vault_has_uuid(rewarded, player) { continue }
+        if filtered.contains(player) { continue }
+        filtered.push(player)
+    }
+    let next = vault_uuid_set_order(filtered)
+    if !vault_uuid_set_equal(d.connected_players, next) {
+        d.connected_players = next
+        d.dirty = true
+    }
+}
+
+/// VaultSharedData.set.
+pub fn VaultSharedData.set_from(mut d: VaultSharedData, from: VaultSharedData) {
+    d.display_item = from.display_item.clone()
+    d.connected_players.clear()
+    for player in from.connected_players {
+        d.connected_players.push(player)
+    }
+    d.connected_particles_range = from.connected_particles_range
+}
+
+// ---- VaultBlockData (VaultBlockEntity saveAdditional / loadAdditional) ----
+
+pub struct VaultBlockData {
+    pub config: VaultConfig
+    pub server_data: VaultServerData
+    pub shared_data: VaultSharedData
+}
+
+pub fn VaultBlockData.new() -> VaultBlockData {
+    VaultBlockData {
+        config: VaultConfig.new(),
+        server_data: VaultServerData.new(),
+        shared_data: VaultSharedData.new(),
+    }
+}
+
+/// VaultBlockEntity.saveAdditional: config, shared_data and server_data tags.
+pub fn VaultBlockData.save(d: VaultBlockData) -> nbt.Compound {
+    let out = nbt.Compound.new()
+    out.put("config", nbt.Tag.compound(VaultConfig.save(d.config)))
+    out.put("shared_data", nbt.Tag.compound(VaultSharedData.save(d.shared_data)))
+    out.put("server_data", nbt.Tag.compound(VaultServerData.save(d.server_data)))
+    out
+}
+
+/// VaultBlockEntity.loadAdditional on an existing block entity.
+pub fn VaultBlockData.load_additional(mut d: VaultBlockData, s: component.Schemas, c: nbt.Compound) {
+    if c.get("server_data") is .Some(t) {
+        if t is .Compound { value } {
+            let from = VaultServerData.load(s, value)
+            d.server_data.set_from(from)
+        }
+    }
+    if c.get("config") is .Some(t) {
+        if t is .Compound { value } {
+            d.config = VaultConfig.load(s, value)
+        } else {
+            d.config = VaultConfig.new()
+        }
+    } else {
+        d.config = VaultConfig.new()
+    }
+    if c.get("shared_data") is .Some(t) {
+        if t is .Compound { value } {
+            let from = VaultSharedData.load(s, value)
+            d.shared_data.set_from(from)
+        }
+    }
+}
+
+pub fn VaultBlockData.load(s: component.Schemas, c: nbt.Compound) -> VaultBlockData {
+    let d = VaultBlockData.new()
+    d.load_additional(s, c)
+    d
+}
+
+// ---- VaultState, inputs and effects ----
+
+@derive(Copy, Eq, Show)
+pub enum VaultState {
+    Inactive
+    Active
+    Unlocking
+    Ejecting
+}
+
+pub fn VaultState.serialized_name(s: VaultState) -> str {
+    match s {
+        .Inactive => "inactive",
+        .Active => "active",
+        .Unlocking => "unlocking",
+        .Ejecting => "ejecting",
+    }
+}
+
+pub fn VaultState.from_serialized_name(name: str) -> Option<VaultState> {
+    match name {
+        "inactive" => .Some(.Inactive),
+        "active" => .Some(.Active),
+        "unlocking" => .Some(.Unlocking),
+        "ejecting" => .Some(.Ejecting),
+        _ => .None,
+    }
+}
+
+pub fn VaultState.light_level(s: VaultState) -> i32 {
+    if s is .Inactive { 6 } else { 12 }
+}
+
+/// A side effect of the vault server logic that the caller applies to the world, in vanilla order.
+pub enum VaultEffect {
+    PlaySound { sound: str, source: str, pos: core.BlockPos, volume: f32, pitch: f32 }
+    LevelEvent { id: i32, data: i32, pos: core.BlockPos }
+    SetVaultState { pos: core.BlockPos, state: VaultState, ominous: bool }
+    EjectItem { item: nbt.Compound, x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64 }
+    CycleDisplayItem { loot_table: str, pos: core.BlockPos }
+    AwardStat { player: core.Uuid, kind: str, key: str, count: i32 }
+    ConsumeKeyItem { count: i32 }
+    SetChanged
+    SendBlockUpdated
+}
+
+pub struct VaultTickInput {
+    pub pos: core.BlockPos
+    pub game_time: i64
+    pub state: VaultState
+    pub ominous: bool
+    /// PlayerDetector result for the range this tick uses: activation_range for INACTIVE,
+    /// deactivation_range for ACTIVE and a finishing EJECTING state, ignored otherwise.
+    pub players_in_range: Vec<core.Uuid>
+    /// LootTable.getRandomItems of the display loot table when a display roll is needed; see
+    /// VaultBlockData.tick_display_loot_table.
+    pub display_loot: Vec<nbt.Compound>
+}
+
+pub struct VaultInsertInput {
+    pub pos: core.BlockPos
+    pub game_time: i64
+    pub state: VaultState
+    pub ominous: bool
+    pub player: core.Uuid
+    pub stack_to_insert: nbt.Compound
+    pub player_infinite_materials: bool
+    /// LootTable.getRandomItems of resolveItemsToEject.
+    pub reward_loot: Vec<nbt.Compound>
+    /// PlayerDetector result with config.deactivation_range.
+    pub players_in_range: Vec<core.Uuid>
+}
+
+priv fn vault_sound(sound: str, pos: core.BlockPos, volume: f32, pitch: f32) -> VaultEffect {
+    .PlaySound {
+        sound: sound.clone(),
+        source: "blocks",
+        pos,
+        volume,
+        pitch,
+    }
+}
+
+priv fn vault_level_event(id: i32, data: i32, pos: core.BlockPos) -> VaultEffect {
+    .LevelEvent { id, data, pos }
+}
+
+/// VaultBlockEntity.Server.canEjectReward.
+pub fn can_eject_reward(config: VaultConfig, vault_state: VaultState) -> bool {
+    !is_empty_item(config.key_item) && !(vault_state is .Inactive)
+}
+
+/// VaultBlockEntity.Server.isValidToInsert.
+pub fn is_valid_to_insert(config: VaultConfig, stack_to_insert: nbt.Compound) -> bool {
+    same_item_same_components(stack_to_insert, config.key_item)
+        && vault_stack_count(stack_to_insert) >= vault_stack_count(config.key_item)
+}
+
+/// VaultBlockEntity.Server.shouldCycleDisplayItem.
+pub fn should_cycle_display_item(game_time: i64, vault_state: VaultState) -> bool {
+    game_time % VAULT_DISPLAY_CYCLE_TICK_RATE == 0 && vault_state is .Active
+}
+
+/// VaultBlockEntity.Server.playInsertFailSound. The fail timestamp is in memory only.
+@overflow(wrap)
+pub fn play_insert_fail_sound(
+    mut server: VaultServerData,
+    pos: core.BlockPos,
+    game_time: i64,
+    sound: str,
+) -> Vec<VaultEffect> {
+    let effects: Vec<VaultEffect> = []
+    if game_time >= server.last_insert_fail_timestamp + VAULT_INSERT_FAIL_SOUND_BUFFER_TICKS {
+        effects.push(vault_sound(sound, pos, 1.0f32, 1.0f32))
+        server.set_last_insert_fail_timestamp(game_time)
+    }
+    effects
+}
+
+/// VaultBlockEntity.Server.cycleDisplayItemFromLootTable. display_loot is the already rolled
+/// loot table result list; the level random is only used for Util.getRandom.
+pub fn VaultBlockData.cycle_display_item_from_loot_table(
+    mut d: VaultBlockData,
+    vault_state: VaultState,
+    pos: core.BlockPos,
+    display_loot: [nbt.Compound],
+    mut r: core.RandomSource,
+) -> Vec<VaultEffect> {
+    let effects: Vec<VaultEffect> = []
+    if !can_eject_reward(d.config, vault_state) {
+        d.shared_data.set_display_item(nbt.Compound.new())
+    } else {
+        let table = vault_display_loot_table(d.config)
+        effects.push(.CycleDisplayItem { loot_table: table, pos })
+        let item: nbt.Compound = if display_loot.is_empty() {
+            nbt.Compound.new()
+        } else {
+            let index = r.next_int_bound(display_loot.len().to_i32()).to_u64()
+            display_loot[index].clone()
+        }
+        d.shared_data.set_display_item(item)
+    }
+    effects
+}
+
+/// VaultBlockEntity.Server.unlock: sets the items to eject and moves to UNLOCKING.
+@overflow(wrap)
+pub fn VaultBlockData.unlock(
+    mut d: VaultBlockData,
+    state: VaultState,
+    pos: core.BlockPos,
+    game_time: i64,
+    items_to_eject: [nbt.Compound],
+    ominous: bool,
+) -> Vec<VaultEffect> {
+    d.server_data.set_items_to_eject(items_to_eject)
+    let next_item = d.server_data.get_next_item_to_eject()
+    d.shared_data.set_display_item(next_item)
+    d.server_data.pause_state_updating_until(game_time + VAULT_UNLOCKING_DELAY_TICKS)
+    let effects: Vec<VaultEffect> = []
+    effects.push(.SetVaultState { pos, state: .Unlocking, ominous })
+    let exit_effects = state.on_exit(pos)
+    effects.append_move(move exit_effects)
+    effects.push(vault_sound(VAULT_SOUND_INSERT_ITEM, pos, 1.0f32, 1.0f32))
+    effects
+}
+
+/// ejectResultItem: DropItemDispenseBehavior.spawnItem with accuracy 2 and direction UP,
+/// level event 3017, then the eject sound. The level random draws are the same seven doubles.
+priv fn vault_eject_result_effects(
+    pos: core.BlockPos,
+    item: nbt.Compound,
+    ejection_sound_progress: f32,
+    mut r: core.RandomSource,
+) -> Vec<VaultEffect> {
+    let spawn_x: f64 = pos.x.to_f64() + 0.5
+    let spawn_y: f64 = (pos.y.to_f64() + 1.2) - 0.125
+    let spawn_z: f64 = pos.z.to_f64() + 0.5
+    let pow: f64 = r.next_double() * 0.1 + 0.2
+    let spread: f64 = 0.0172275 * 2.0
+    let dx: f64 = r.triangle(0.0 * pow, spread)
+    let dy: f64 = r.triangle(0.2, spread)
+    let dz: f64 = r.triangle(0.0 * pow, spread)
+    let effects: Vec<VaultEffect> = []
+    effects.push(.EjectItem { item: item.clone(), x: spawn_x, y: spawn_y, z: spawn_z, dx, dy, dz })
+    effects.push(vault_level_event(VAULT_LEVEL_EVENT_EJECT, 0, pos))
+    effects.push(vault_sound(VAULT_SOUND_EJECT_ITEM, pos, 1.0f32, 0.8f32 + 0.4f32 * ejection_sound_progress))
+    effects
+}
+
+/// VaultState.updateStateForConnectedPlayers.
+priv fn vault_update_state_for_connected_players(
+    mut d: VaultBlockData,
+    game_time: i64,
+    players_in_range: [core.Uuid],
+) -> VaultState {
+    let rewarded = d.server_data.rewarded_players.clone()
+    d.shared_data.update_connected_players_within_range(players_in_range, rewarded)
+    d.server_data.pause_state_updating_until(game_time + VAULT_UPDATE_CONNECTED_PLAYERS_TICK_RATE)
+    if d.shared_data.has_connected_players() { .Active } else { .Inactive }
+}
+
+/// VaultState.tickAndGetNext.
+@overflow(wrap)
+pub fn VaultState.tick_and_get_next(
+    s: VaultState,
+    mut d: VaultBlockData,
+    pos: core.BlockPos,
+    game_time: i64,
+    players_in_range: [core.Uuid],
+    mut r: core.RandomSource,
+) -> (VaultState, Vec<VaultEffect>) {
+    match s {
+        .Inactive => {
+            let next = vault_update_state_for_connected_players(mut d, game_time, players_in_range)
+            (next, [])
+        },
+        .Active => {
+            let next = vault_update_state_for_connected_players(mut d, game_time, players_in_range)
+            (next, [])
+        },
+        .Unlocking => {
+            d.server_data.pause_state_updating_until(game_time + VAULT_UPDATE_CONNECTED_PLAYERS_TICK_RATE)
+            (.Ejecting, [])
+        },
+        .Ejecting => {
+            if d.server_data.items_to_eject.is_empty() {
+                d.server_data.mark_ejection_finished()
+                let next = vault_update_state_for_connected_players(mut d, game_time, players_in_range)
+                (next, [])
+            } else {
+                let progress: f32 = d.server_data.ejection_progress()
+                let item = d.server_data.pop_next_item_to_eject()
+                let effects = vault_eject_result_effects(pos, item, progress, mut r)
+                let next_item = d.server_data.get_next_item_to_eject()
+                d.shared_data.set_display_item(next_item)
+                let is_last: bool = d.server_data.items_to_eject.is_empty()
+                let delay: i64 = if is_last {
+                    VAULT_DELAY_AFTER_LAST_EJECTION_TICKS
+                } else {
+                    VAULT_DELAY_BETWEEN_EJECTIONS_TICKS
+                }
+                d.server_data.pause_state_updating_until(game_time + delay)
+                (.Ejecting, effects)
+            }
+        },
+    }
+}
+
+/// VaultState.onExit.
+pub fn VaultState.on_exit(s: VaultState, pos: core.BlockPos) -> Vec<VaultEffect> {
+    let effects: Vec<VaultEffect> = []
+    if s is .Ejecting { effects.push(vault_sound(VAULT_SOUND_CLOSE_SHUTTER, pos, 1.0f32, 1.0f32)) }
+    effects
+}
+
+/// VaultState.onEnter.
+pub fn VaultState.on_enter(
+    s: VaultState,
+    mut d: VaultBlockData,
+    pos: core.BlockPos,
+    ominous: bool,
+    display_loot: [nbt.Compound],
+    mut r: core.RandomSource,
+) -> Vec<VaultEffect> {
+    let effects: Vec<VaultEffect> = []
+    match s {
+        .Inactive => {
+            d.shared_data.set_display_item(nbt.Compound.new())
+            effects.push(vault_level_event(VAULT_LEVEL_EVENT_DEACTIVATE, if ominous { 1 } else { 0 }, pos))
+        },
+        .Active => {
+            if !d.shared_data.has_display_item() {
+                let cycle = d.cycle_display_item_from_loot_table(.Active, pos, display_loot, mut r)
+                effects.append_move(move cycle)
+            }
+            effects.push(vault_level_event(VAULT_LEVEL_EVENT_ACTIVATE, if ominous { 1 } else { 0 }, pos))
+        },
+        .Unlocking => effects.push(vault_sound(VAULT_SOUND_INSERT_ITEM, pos, 1.0f32, 1.0f32)),
+        .Ejecting => effects.push(vault_sound(VAULT_SOUND_OPEN_SHUTTER, pos, 1.0f32, 1.0f32)),
+    }
+    effects
+}
+
+/// VaultState.onTransition: onExit of the old state, then onEnter of the new state.
+pub fn VaultState.on_transition(
+    from: VaultState,
+    to: VaultState,
+    mut d: VaultBlockData,
+    pos: core.BlockPos,
+    ominous: bool,
+    display_loot: [nbt.Compound],
+    mut r: core.RandomSource,
+) -> Vec<VaultEffect> {
+    let effects = from.on_exit(pos)
+    let enter = to.on_enter(mut d, pos, ominous, display_loot, mut r)
+    effects.append_move(move enter)
+    effects
+}
+
+/// VaultBlockEntity.Server.setVaultState: change the block state property, then run the
+/// transition effects.
+pub fn VaultBlockData.set_vault_state(
+    mut d: VaultBlockData,
+    current: VaultState,
+    next: VaultState,
+    pos: core.BlockPos,
+    ominous: bool,
+    display_loot: [nbt.Compound],
+    mut r: core.RandomSource,
+) -> Vec<VaultEffect> {
+    let effects: Vec<VaultEffect> = []
+    effects.push(.SetVaultState { pos, state: next, ominous })
+    let transition = current.on_transition(next, mut d, pos, ominous, display_loot, mut r)
+    effects.append_move(move transition)
+    effects
+}
+
+/// Whether a tick needs the display loot table roll, and which table. Call the loot table with
+/// the level random in this position before tick, then pass its items as display_loot.
+pub fn VaultBlockData.tick_display_loot_table(
+    d: VaultBlockData,
+    game_time: i64,
+    state: VaultState,
+    players_in_range: [core.Uuid],
+) -> Option<str> {
+    if should_cycle_display_item(game_time, state) {
+        if can_eject_reward(d.config, state) { return .Some(vault_display_loot_table(d.config)) }
+        return .None
+    }
+    if game_time < d.server_data.state_updating_resumes_at { return .None }
+    let enters_active: bool = match state {
+        .Inactive => vault_any_unrewarded(players_in_range, d.server_data.rewarded_players),
+        .Ejecting => d.server_data.items_to_eject.is_empty()
+            && vault_any_unrewarded(players_in_range, d.server_data.rewarded_players),
+        _ => false,
+    }
+    if enters_active && !d.shared_data.has_display_item() && can_eject_reward(d.config, .Active) {
+        .Some(vault_display_loot_table(d.config))
+    } else {
+        .None
+    }
+}
+
+priv fn vault_any_unrewarded(players: [core.Uuid], rewarded: [core.Uuid]) -> bool {
+    for p in players {
+        if !vault_has_uuid(rewarded, p) { return true }
+    }
+    false
+}
+
+/// VaultBlockEntity.Server.tick.
+pub fn VaultBlockData.tick(
+    mut d: VaultBlockData,
+    input: VaultTickInput,
+    mut r: core.RandomSource,
+) -> (VaultState, Vec<VaultEffect>) {
+    let effects: Vec<VaultEffect> = []
+    let current: VaultState = input.state
+    if should_cycle_display_item(input.game_time, current) {
+        let cycle = d.cycle_display_item_from_loot_table(current, input.pos, input.display_loot, mut r)
+        effects.append_move(move cycle)
+    }
+    let next: VaultState = current
+    if input.game_time >= d.server_data.state_updating_resumes_at {
+        let (after, state_effects) = current.tick_and_get_next(
+            mut d,
+            input.pos,
+            input.game_time,
+            input.players_in_range,
+            mut r,
+        )
+        next = after
+        effects.append_move(move state_effects)
+        if after != current {
+            let transition = d.set_vault_state(current, after, input.pos, input.ominous, input.display_loot, mut r)
+            effects.append_move(move transition)
+        }
+    }
+    if d.server_data.dirty || d.shared_data.dirty {
+        effects.push(.SetChanged)
+        if d.shared_data.dirty { effects.push(.SendBlockUpdated) }
+        d.server_data.dirty = false
+        d.shared_data.dirty = false
+    }
+    (next, effects)
+}
+
+/// VaultBlockEntity.Server.tryInsertKey.
+pub fn VaultBlockData.try_insert_key(mut d: VaultBlockData, input: VaultInsertInput) -> Vec<VaultEffect> {
+    if !can_eject_reward(d.config, input.state) { return [] }
+    if !is_valid_to_insert(d.config, input.stack_to_insert) {
+        return play_insert_fail_sound(mut d.server_data, input.pos, input.game_time, VAULT_SOUND_INSERT_ITEM_FAIL)
+    }
+    if d.server_data.has_rewarded_player(input.player) {
+        return play_insert_fail_sound(mut d.server_data, input.pos, input.game_time, VAULT_SOUND_REJECT_REWARDED_PLAYER)
+    }
+    if input.reward_loot.is_empty() { return [] }
+    let effects: Vec<VaultEffect> = []
+    effects.push(.AwardStat {
+        player: input.player,
+        kind: "used",
+        key: item_id(input.stack_to_insert),
+        count: 1,
+    })
+    if !input.player_infinite_materials {
+        effects.push(.ConsumeKeyItem { count: vault_stack_count(d.config.key_item) })
+    }
+    let unlock_effects = d.unlock(input.state, input.pos, input.game_time, input.reward_loot, input.ominous)
+    effects.append_move(move unlock_effects)
+    d.server_data.add_to_rewarded_players(input.player)
+    let rewarded = d.server_data.rewarded_players.clone()
+    d.shared_data.update_connected_players_within_range(input.players_in_range, rewarded)
+    effects
+}

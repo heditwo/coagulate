@@ -12,11 +12,16 @@ class VehicleEvidence(unittest.TestCase):
     def setUp(self):
         self.rows = {}
         self.entities = {}
+        labels = {}
+        stub = patch.object(vehicles, "restart_labels", return_value=labels)
+        stub.start()
+        self.addCleanup(stub.stop)
         for tag, entity, command, data in vehicles.vehicles():
+            labels[entity] = entity
             body = command.partition("{")[2]
             x, _, z = command.split()[2:5]
             self.rows[tag] = {"input": f"data get entity @e[tag={tag},limit=1]",
-                              "output": f"Boat has the following entity data: {{Pos:[{x}d,65.0d,{z}d],"
+                              "output": f"{entity} has the following entity data: {{Pos:[{x}d,65.0d,{z}d],"
                                         "Motion:[0d,0d,0d],Rotation:[0f,0f]," + body}
             self.entities[tag] = component_value(data | {"id": f'"{entity}"'})
             for key, kind, values in (("Pos", "double", [float(x), 65., float(z)]),
@@ -72,6 +77,12 @@ class VehicleEvidence(unittest.TestCase):
             self.assertEqual(self.saved(), "saved_vehicle.boat_cargo")
         duplicate.value["UUID"] = Tag("int_array", [1, 2, 3, 4])
         self.assertIsNone(self.saved(carrier(duplicate)))
+
+    def test_live_and_reloaded_labels_must_match_the_vehicle_type(self):
+        for tag, row in self.rows.items():
+            altered = "Pig has the following entity data: " + row["output"].partition(" has the following entity data: ")[2]
+            with self.subTest(tag=tag), patch.dict(row, output=altered), self.assertRaisesRegex(ValueError, "label"):
+                self.saved()
 
     def test_live_or_reloaded_inventory_must_preserve_types_and_slots(self):
         for tag, old, new in (("raft_cargo", "26b", "25b"), ("boat_cargo", "probe:1b", "probe:1"),

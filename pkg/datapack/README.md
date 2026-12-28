@@ -46,11 +46,14 @@ state.functions = datapack.load_function_library(mut resources, tree, function_p
 | `filter.blood`, `regex.blood` | `ResourceFilterSection`, `IdentifierPattern`; a `java.util.regex` subset with `find` |
 | `tags.blood` | `TagFile`, `TagEntry`, `TagLoader.load` and `build`, `DependencySorter` |
 | `functions.blood` | `ServerFunctionLibrary.reload` into `commands.FunctionLibrary` |
+| `pack_command.blood` | `DataPackCommand` (list, enable, disable), `ReloadCommand`, `Pack.getChatLink` |
+| `pack_create.blood` | `DataPackCommand.createPack`, `FileUtil` name checks, Gson pretty JSON |
 | `javahash.blood` | Java HashMap iteration order |
 | `configure.blood` | `DataPackConfig` (`PackConfig`), `WorldDataConfiguration`, `configurePackRepository` |
 
 ## Gaps
 
 - Zip packs are not read.
+- The regex subset has a compile budget and a match step budget; a filter pattern over a budget fails or does not match, where Java has no limit.
 - Symbolic links are refused without the `allowed_symlinks.txt` check.
 - Gson strict mode and std.json can differ on rare inputs (for example duplicate keys).

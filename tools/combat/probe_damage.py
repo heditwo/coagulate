@@ -87,6 +87,7 @@ def start_server():
             "generate-structures=false",
             "spawn-monsters=false",
             "motd=combat-probe",
+            "pause-when-empty-seconds=0",
             "",
         ])
     )
@@ -185,6 +186,38 @@ def run_cases(rcon):
     lines.append(f"CASE easy-mob 4: {before} -> {after} loss={before - after}")
 
     cmd("difficulty normal")
+    cmd("kill @e[type=minecraft:husk]")
+    cmd("summon minecraft:husk 0 100 0 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Tags:[\"gate\"]}")
+    cmd("attribute @e[tag=gate,limit=1] minecraft:armor base set 0")
+    gate = []
+    for amount in (4, 3, 6):
+        cmd(f"damage @e[tag=gate,limit=1] {amount} minecraft:generic")
+        gate.append(health_of(cmd("data get entity @e[tag=gate,limit=1] Health")))
+    lines.append(f"CASE gate 4,3,6: {gate}")
+    time.sleep(2)
+    cmd("effect give @e[tag=gate,limit=1] minecraft:instant_damage 1 0")
+    time.sleep(1)
+    lines.append(f"CASE husk instant_damage I heals: {health_of(cmd('data get entity @e[tag=gate,limit=1] Health'))}")
+    cmd("kill @e[tag=gate]")
+    cmd("summon minecraft:pig 0 100 0 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Tags:[\"pig\"],Health:2.0f}")
+    cmd("effect give @e[tag=pig,limit=1] minecraft:poison 10 3")
+    time.sleep(6)
+    lines.append(f"CASE pig poison IV from 2 for 6 s: {health_of(cmd('data get entity @e[tag=pig,limit=1] Health'))}")
+    cmd("effect give @e[tag=pig,limit=1] minecraft:instant_damage 1 0")
+    time.sleep(1)
+    lines.append(f"CASE pig instant_damage I: {cmd('data get entity @e[tag=pig,limit=1] Health')}")
+    for label, effect, seconds, amp in (("regen I 5s", "regeneration", 5, 0), ("regen amp 32 5s", "regeneration", 5, 32), ("wither I 4s", "wither", 4, 0)):
+        cmd("kill @e[tag=tick]")
+        cmd("summon minecraft:pig 2 100 2 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b,Tags:[\"tick\"],Health:2.0f}")
+        if effect == "wither":
+            cmd("data merge entity @e[tag=tick,limit=1] {Health:10.0f}")
+        cmd(f"effect give @e[tag=tick,limit=1] minecraft:{effect} {seconds} {amp}")
+        cmd("data get entity @e[tag=tick,limit=1] active_effects")
+        time.sleep(1)
+        cmd("data get entity @e[tag=tick,limit=1] Health")
+        cmd("data get entity @e[tag=tick,limit=1] active_effects")
+        time.sleep(seconds + 1)
+        lines.append(f"CASE pig {label}: {cmd('data get entity @e[tag=tick,limit=1] Health')}")
     cmd("summon minecraft:zombie 4 100 4 {NoAI:1b,NoGravity:1b,PersistenceRequired:1b}")
     deaths = [
         ("generic", "minecraft:generic", ""),

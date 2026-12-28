@@ -65,6 +65,7 @@ public final class Extract {
         entities(out.resolve("entities.json"));
         attributes(out.resolve("attributes.json"));
         effects(out.resolve("effects.json"));
+        potions(out.resolve("potions.json"));
         entityDetails(out.resolve("entity_details.json"));
         gameRules(out.resolve("game_rules.json"));
         componentsAndParticles(out.resolve("components_particles.json"));
@@ -515,6 +516,33 @@ public final class Extract {
                 } catch (ReflectiveOperationException e) {
                     throw new IllegalStateException(e);
                 }
+                w.endObject();
+            }
+            w.endArray();
+        }
+    }
+
+    /** Each potion registry entry: Potion.name() and its MobEffectInstances in order. */
+    private void potions(Path path) throws IOException {
+        try (JsonWriter w = new JsonWriter(new FileWriter(path.toFile()))) {
+            w.beginArray();
+            for (int id = 0; id < BuiltInRegistries.POTION.size(); id++) {
+                net.minecraft.world.item.alchemy.Potion p = BuiltInRegistries.POTION.byId(id);
+                w.beginObject();
+                w.name("name").value(BuiltInRegistries.POTION.getKey(p).toString());
+                w.name("base_name").value(p.name());
+                w.name("effects").beginArray();
+                for (net.minecraft.world.effect.MobEffectInstance e : p.getEffects()) {
+                    w.beginObject();
+                    w.name("effect").value(keyName(e.getEffect().unwrapKey().get()));
+                    w.name("duration").value(e.getDuration());
+                    w.name("amplifier").value(e.getAmplifier());
+                    w.name("ambient").value(e.isAmbient());
+                    w.name("visible").value(e.isVisible());
+                    w.name("show_icon").value(e.showIcon());
+                    w.endObject();
+                }
+                w.endArray();
                 w.endObject();
             }
             w.endArray();

@@ -278,8 +278,10 @@ class Runner:
         for name, bot in sorted(self.bots.items()):
             if bot.alive():
                 start = time.monotonic_ns()
-                bot.sync(BARRIER_PING + step, BARRIER_TIMEOUT)
+                tellraw_ns = bot.sync(BARRIER_PING + step, BARRIER_TIMEOUT)
                 self.barrier_timing["sync"][name] = time.monotonic_ns() - start
+                if tellraw_ns is not None:
+                    self.barrier_timing.setdefault("tellraw", {})[name] = tellraw_ns
         return reply
 
     def bot(self, name: str) -> Bot:

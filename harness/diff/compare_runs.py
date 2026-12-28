@@ -226,6 +226,19 @@ def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon
                 groups[event.key()][side].append(event)
         for key, (ea, eb) in sorted(groups.items()):
             name = key.rsplit("/", 1)[1]
+            if name in ("level_chunk_with_light", "light_update"):
+                diffs += _keyed_chunks(scenario, player, label, key, ea, eb)
+                if name == "light_update":
+                    oa, ob = _light_groups(ref_events), _light_groups(cand_events)
+                elif not canon.on("chunk_order"):
+                    oa = [(e.payload.get("x"), e.payload.get("z")) for e in ea]
+                    ob = [(e.payload.get("x"), e.payload.get("z")) for e in eb]
+                else:
+                    continue
+                if oa != ob:
+                    diffs.append(diff(scenario, "order", key, field="chunk order", player=player, step=label,
+                                      cells=[cell("", oa, ob)]))
+                continue
             ta, tb = [e.text() for e in ea], [e.text() for e in eb]
             if name in canon.PERIODIC and canon.on("timestamps"):
                 ta, tb = sorted(set(ta)), sorted(set(tb))
@@ -234,15 +247,6 @@ def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon
             if ta == tb:
                 continue
             first = (ea or eb)[0]
-            if name in ("level_chunk_with_light", "light_update"):
-                diffs += _keyed_chunks(scenario, player, label, key, ea, eb)
-                if not canon.on("chunk_order"):
-                    oa = [(e.payload.get("x"), e.payload.get("z")) for e in ea]
-                    ob = [(e.payload.get("x"), e.payload.get("z")) for e in eb]
-                    if oa != ob:
-                        diffs.append(diff(scenario, "order", key, field="chunk order", player=player, step=label,
-                                          cells=[cell("", oa, ob)]))
-                continue
             if len(ta) != len(tb):
                 missing = list((collections.Counter(ta) - collections.Counter(tb)).elements())
                 extra = list((collections.Counter(tb) - collections.Counter(ta)).elements())
@@ -281,6 +285,25 @@ def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon
     return diffs
 
 
+def _light_groups(events):
+    """Keep the offset in this step. A dropped or periodic frame also breaks adjacency."""
+    groups = []
+    previous = None
+    for index, event in enumerate(events):
+        if event.name != "light_update":
+            previous = None
+            continue
+        if previous is None or event.seq != previous + 1:
+            groups.append((index, []))
+        groups[-1][1].append((event.payload.get("x"), event.payload.get("z")))
+        previous = event.seq
+    if canon.on("light_update_order"):
+        for _, coords in groups:
+            if len(set(coords)) == len(coords) and all(None not in pair for pair in coords):
+                coords.sort()
+    return groups
+
+
 def _keyed_chunks(scenario: str, player: str, label: str, key: str, ea: list, eb: list) -> list:
     """Rule chunk_order: chunks are keyed by coordinates; report missing, extra and changed chunks."""
     def by_coords(events):
@@ -293,7 +316,7 @@ def _keyed_chunks(scenario: str, player: str, label: str, key: str, ea: list, eb
         return out
     a, b = by_coords(ea), by_coords(eb)
     groups = {"missing in coagulate": [], "only in coagulate": [], "count": []}
-    for coords in sorted(set(a) | set(b)):
+    for coords in sorted(set(a) | set(b), key=lambda c: (c[0] == "?", c)):
         if coords not in b:
             groups["missing in coagulate"].append(coords)
         elif coords not in a:

@@ -28,9 +28,16 @@ def authored(tier):
     if tier in ("nightly", "exhaustive"):
         yield "entities", vehicles.NAME, vehicles.case()
     for path in sorted((HARNESS / "scenarios/suite").glob("*/*.json")):
-        case = read_json(path.read_text())
+        text = path.read_text()
+        case = read_json(text)
         if TIERS.index(case.pop("tier")) <= TIERS.index(tier):
             yield path.parent.name, path.stem, case
+            if path.parent.name == "gameplay" and path.stem == "saddle-pig":
+                if text.count("Silent:1b") != 1:
+                    raise ValueError("Missing saddle sound control")
+                audible = read_json(text.replace("Silent:1b", "Silent:0b"))
+                del audible["tier"]
+                yield "gameplay", "saddle-pig-audible", audible
 
 
 def structure(value):

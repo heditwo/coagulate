@@ -7,7 +7,8 @@ import math
 from . import block_entity_map, command_map, data_map, gametest_map, matrix, recipe_map, world_map
 
 SEED = 123456789
-BLOCK_VARIANTS = ("debug", "placement", "update", "water", "gravity", "random_tick")
+TIMED_BLOCK_VARIANTS = ("update", "water", "gravity", "random_tick")
+BLOCK_VARIANTS = ("debug", "placement", *TIMED_BLOCK_VARIANTS)
 ENTITY_VARIANTS = ("summon", "player", "fishing_bobber")
 ITEM_VARIANTS = ("air", "block", "entity")
 GROUPS = {"blocks": BLOCK_VARIANTS, "entities": ENTITY_VARIANTS,
@@ -50,13 +51,40 @@ def block_probes(blocks, variants):
                     pos = [2 * x + 1, 70, 2 * z + 1]
                 else:
                     pos = pad(index, width, 16)
-                ticks = [0] if variant in ("debug", "placement") else [0, 1, 4, 20]
+                timed = variant in TIMED_BLOCK_VARIANTS
+                ticks = [0, 1, 4, 20] if timed else [0]
                 yield probe("block", index, entry, block["class"], variant, pos, ticks,
-                            state=spec, state_id=index)
+                            state=spec, state_id=index, client=timed)
 
 
 def summon_nbt(name, tag):
     return '{Tags:["' + tag + '"]' + matrix.entity_payload(name) + '}'
+
+
+def check_entity_labels(labels):
+    keys, = matrix.generated_tables("lang_data.blood", "KEY")
+    source = (matrix.HARNESS.parent / "pkg/vanilla/lang_data.blood").read_text()
+    header = f"const TEXT: [str; {len(keys)}] = [\n"
+    if source.count(header) != 1 or len(keys) != len(set(keys)):
+        raise ValueError("Invalid generated language table")
+    lines = source.split(header)[1].split("\n]", 1)[0].splitlines()
+    translations = dict(zip(keys, lines, strict=True))
+
+    def translation(key):
+        line = translations.get(key, "")
+        if not line.endswith(","):
+            raise ValueError(f"Missing language entry: {key}")
+        return json.loads(line[:-1])
+
+    for name, label in labels.items():
+        if name == "minecraft:falling_block":
+            expected = translation("entity.minecraft.falling_block_type").replace("%s", translation("block.minecraft.sand"))
+        elif name == "minecraft:item":
+            expected = translation("block.minecraft.air")
+        else:
+            expected = translation("entity." + name.replace(":", "."))
+        if label != expected:
+            raise ValueError(f"Wrong summon capture label: {name}")
 
 
 def check_summons(data):
@@ -74,6 +102,8 @@ def check_summons(data):
         if not label or not text or not isinstance(row.get("varying"), list):
             raise ValueError("Invalid summon capture")
         rows.append({"text": text, "varying": row["varying"]})
+    check_entity_labels({name: row["text"].partition(" has the following entity data: ")[0]
+                         for name, row in by_name.items()})
     starts, = matrix.generated_tables("extracted_data.blood", "SUMMON_VARYING_START")
     source = (matrix.HARNESS.parent / "pkg/vanilla/extracted_data.blood").read_text()
     matrix.check_captures("SUMMON_NBT", "SUMMON_VARYING", rows, source, starts)

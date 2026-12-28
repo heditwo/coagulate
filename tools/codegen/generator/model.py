@@ -547,5 +547,7 @@ def load_extract(m, extract_dir):
     m.x_recipes = load_json(os.path.join(extract_dir, "recipes.json"))
     check([x["display"] for x in m.x_recipes] == list(range(len(m.x_recipes))), "recipe display ids are not dense")
     m.x_effects = load_json(os.path.join(extract_dir, "effects.json"))
+    m.x_potions = load_json(os.path.join(extract_dir, "potions.json"))
+    check([x["name"] for x in m.x_potions] == m.by_name["minecraft:potion"]["entries"], "potions.json and the potion registry differ")
     check([x["name"] for x in m.x_effects] == m.by_name["minecraft:mob_effect"]["entries"],
           "extracted effect order differs")

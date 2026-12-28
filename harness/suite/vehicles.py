@@ -1,8 +1,9 @@
 """Container state of chest boats and chest rafts across a save and reload."""
 
+from functools import cache
 import zlib
 
-from harness.diff import anvil, snbt
+from harness.diff import anvil, canon, snbt
 from harness.joinkit.wire import DecodeError, Tag
 from .entity_data import tagged_entity_data
 from .saved import RELEASE_ARENA, component_value
@@ -38,12 +39,37 @@ def inventory(data):
     return {key: component_value(data[key]) for key in FIELDS if key in data}
 
 
+def captured_labels(entries):
+    from .matrix import extract_json
+
+    labels = {}
+    for capture in extract_json("entity_nbt.json")["entities"]:
+        name = capture["name"]
+        if name not in entries:
+            continue
+        label, separator, _ = capture["text"].partition(canon.ENTITY_DATA)
+        if name in labels or not separator or not label.strip():
+            raise ValueError(f"Invalid vehicle label: {name}")
+        labels[name] = label
+    if labels.keys() != set(entries):
+        raise ValueError("Missing vehicle label")
+    return labels
+
+
+@cache
+def restart_labels():
+    return captured_labels({entity for _, entity, _, _ in vehicles()})
+
+
 def reading(tag, row):
     output = row["output"]
     if row["input"] != f"data get entity @e[tag={tag},limit=1]" or not tagged_entity_data(tag, output):
         raise ValueError(f"Missing vehicle {tag}")
-    data = snbt.parse(output.partition(" has the following entity data: ")[2])
-    _, _, command, expected = next(row for row in vehicles() if row[0] == tag)
+    _, entity, command, expected = next(row for row in vehicles() if row[0] == tag)
+    label, _, body = output.partition(canon.ENTITY_DATA)
+    if label != restart_labels()[entity]:
+        raise ValueError(f"Wrong vehicle label: {tag}")
+    data = snbt.parse(body)
     x, _, z = command.split()[2:5]
     if (data["UUID"] != expected["UUID"] or data["Tags"] != expected["Tags"]
             or data["Pos"] != [x + "d", "65.0d", z + "d"] or inventory(data) != inventory(expected)):
