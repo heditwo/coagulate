@@ -82,9 +82,16 @@ the position and uses the supplied world direction.
 Use `Structure.get_block_entity` with a predicate on the registered
 type name. `Structure.check_block_entity_data` checks the data after
 the type check. Both report the relative and absolute error position.
+For `Structure.place_at`, the supplied stack selects the action and
+receives credit in the item statistics. The action consumes or damages
+the main hand. A separate stack can supply a block, flint and steel,
+a fire charge, honeycomb or bone meal.
 Use `Structure.use_held_item_on_block` when the specified item is in
-the main hand. It moves the player to the bottom center of the block
-and aims at its center before item use.
+the main hand. Supply the block context and entity world for the test
+level. It moves the player to the bottom center of the block and aims
+at its center. Bottles and empty buckets can hit fluid sources. Filled
+buckets use the block outline. The helper ignores the replacement
+stack returned by item use.
 For `Structure.tick_precipitation`, supply a relative position to tick
 one column. Use `None` for all columns in the structure. Supply the
 level's biome weather data, rain state and snow accumulation limit.
@@ -105,8 +112,12 @@ the previous visible weather with a duration of 100000 ticks.
 For setup or teardown functions, use `Environment.activate_with_commands`
 and `CommandActivation.teardown`. Supply the command state, tree and a list
 for the names of functions that could not run. The source runs at level 2
-in the test dimension with output suppressed. The command ticker still
-rejects these environments before setup.
+in the test dimension with output suppressed. For command runs, give
+`TestTicker.set_environment_commands` the command state and tree before
+the run. Call it with `None` after the run to get the state back.
+The ticker rejects a change during a run. Call `take_missing_functions`
+after commands and ticks to log the names of unavailable functions.
+Without a binding, the ticker rejects function environments before placement.
 
 Call `select_groups` with the instances selected by the command. A manual
 test runs only if all selected tests are manual. Use `Group.batches` to
@@ -271,8 +282,11 @@ the runner starts. Pass this value and the current clock value to
 `server_tick_log`. For the final log, read the clock after the reporter
 finishes. The standalone server still needs a host entry point.
 
-Use `Reporter.for_launch` with the UTC start timestamp. Call `record`
-in completion order with the elapsed milliseconds and the original
-test error, if any. Send each returned warning or error to the log.
+Set `TestTicker.reporter` with `Reporter.for_launch` and the UTC start
+timestamp. After each tick, call `ticker.reporter.take_logs()` and send
+each warning or error to the log. The ticker records completed tests
+in order. It skips intermediate flaky attempts. For a runner outside
+the ticker, call `record` with the elapsed milliseconds and the original
+test error, if any.
 With `--report`, call `finish` with the total elapsed milliseconds
 and write the returned UTF-8 XML to the report path.

@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from harness.diff import plan
-from .placement_reads import check_batch, check_lane, placement_batch, selected_states
+from .placement_reads import check_batch, check_lane, check_saved_cells, placement_batch, selected_states
 
 
 class PlacementReads(unittest.TestCase):
@@ -93,6 +93,33 @@ class PlacementReads(unittest.TestCase):
                           (10, {"input": steps[9]["input"]}), (11, {"output": "The game time is 50 tick(s)"})]:
             with self.subTest(step=i), patch.dict(steps[i], change), self.assertRaises(ValueError):
                 check_lane(rows, "java-ref", result, "debug")
+
+    def test_saved_debug_cells_require_the_report_and_the_exact_world_positions(self):
+        rows = [row | {"id": f"block/{i}/debug", "pos": [1, 70, z]}
+                for i, (row, z) in enumerate(zip(self.rows, (1, 3)))]
+        expected = {r["id"]: r["entry"] for r in rows}
+        packed = [0] * 256
+        packed[6 * 16 + 3] = 1 << 4
+        states = {"palette": ["minecraft:air", "minecraft:stone"], "data": packed}
+        section = {"Y": 4, "block_states": states}
+        chunk = {"xPos": 0, "zPos": 0, "status": "minecraft:full", "sections": [section]}
+        with tempfile.TemporaryDirectory() as tmp, patch("harness.diff.worlddiff.defaults", return_value={}), \
+                patch("harness.diff.anvil.read_chunks", return_value={(0, 0): chunk}) as read:
+            folder = Path(tmp)
+            report = folder / "saved-blocks.json"
+            report.write_text(json.dumps(expected))
+            check_saved_cells(folder, rows)
+            read.assert_called_once_with(folder / "world")
+            for change in ({"xPos": 1}, {"status": "minecraft:empty"}, {"sections": [section, section]}):
+                with patch.dict(chunk, change), self.assertRaises(ValueError):
+                    check_saved_cells(folder, rows)
+            for data in (packed[:-1], [0] * 256):
+                with patch.dict(states, data=data), self.assertRaises(ValueError):
+                    check_saved_cells(folder, rows)
+            for wrong in ({}, expected | {"extra": "minecraft:air"}, expected | {"block/1/debug": "minecraft:air"}):
+                report.write_text(json.dumps(wrong))
+                with self.assertRaisesRegex(ValueError, "report"):
+                    check_saved_cells(folder, rows)
 
     def test_explicit_states_bind_order_image_and_both_result_files(self):
         rows = [row | {"id": f"block/{i}/placement", "details": row["details"] | {"state_id": i},

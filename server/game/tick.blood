@@ -3,6 +3,8 @@
 namespace coagulate.tick
 
 pub const TICK_NS: u64 = 50000000
+/// The part of a tick that waiting chunk generation may use.
+pub const GENERATION_BUDGET_NS: u64 = 40000000
 /// Like vanilla, a loop more than 2 s late drops the missed ticks instead of running them.
 pub const MAX_LAG_NS: u64 = 2000000000
 
@@ -249,6 +251,11 @@ priv fn report_players(mut link: Link, before: u64) {
     }
 }
 
+/// PrepareSpawnTask.tick after the level ticks: SpawnReady once for each spawn area that filled.
+fn send_ready_spawns(mut link: Link) {
+    for conn in link.world.ready_spawns() { send_reply(mut link, .SpawnReady { conn }) }
+}
+
 fn write_pending_files(mut files: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } fails { std.sys.IoError } {
     if files.is_empty() { return }
     let seen: Set<str> = Set.new()
@@ -260,15 +267,7 @@ fn write_pending_files(mut files: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } fail
         latest.push((move path, move data))
     }
     latest.reverse()
-    let failure: Option<std.sys.IoError> = .None
-    for item in move latest {
-        let batch: Vec<(str, Vec<u8>)> = [move item]
-        if (try coagulate.game.write_files(batch)) is .Err(e) {
-            for pending in move batch { files.push(move pending) }
-            if failure.is_none() { failure = .Some(e) }
-        }
-    }
-    if failure is .Some(e) { fail e }
+    if coagulate.game.write_files_keeping(latest, mut files) is .Some(e) { fail e }
 }
 
 priv fn flush_files(mut link: Link, force: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -387,7 +386,7 @@ priv fn publish_tags(mut link: Link) {
     send_reply(mut link, .Tags(body))
 }
 
-priv fn finish_command(mut link: Link) -> str needs { blocks.GameplayHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn finish_command(mut link: Link) -> str needs { blocks.Host, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     // The file part of /datapack and /reload; its messages follow the command's in the reply.
     link.world.commands.reply = ""
     link.world.finish_pack_commands()
@@ -400,6 +399,9 @@ priv fn finish_command(mut link: Link) -> str needs { blocks.GameplayHost, std.s
     // snapshot cannot overwrite a file whose entries still have to be merged.
     white_list_files(mut link)
     if link.world.core.save_request > 0 {
+        let settled: Vec<coagulate.game.Outgoing> = []
+        link.world.settle_queued_work(mut settled)
+        flush(mut link, settled)
         let saved = save_world(mut link)
         reply.push(link.world.finish_save_command(saved))
     }
@@ -457,7 +459,9 @@ pub fn handle(mut link: Link, move request: Request) -> bool needs { blocks.Host
             } else {
                 link.world.cancel_player_spawn(conn)
             }
-            send_reply(mut link, .SpawnReady { conn })
+            // Without a prepared spawn, Join reports the read failure; otherwise the spawn area
+            // must be full first (ready_spawns after each tick).
+            if !link.world.prepared_spawns.contains(conn) { send_reply(mut link, .SpawnReady { conn }) }
             false
         },
         .CancelSpawn { conn } => {
@@ -577,6 +581,13 @@ pub fn run(move link: Link) -> Completion needs { blocks.Host, std.sys.Clock, st
         link.world.core.zone_offset = coagulate.timefmt.offset(coagulate.timefmt.now())
         let started = std.sys.Clock.now()
         link.world.tick(now_ms(), mut out)
+        // Vanilla generates chunks on worker threads beside the server thread. A level with a
+        // world generator raises its waiting chunks here, one at a time, until most of the tick's
+        // time is used, so keep-alives and chunk sending go on while a large area fills.
+        while link.world.has_pending_chunks() && std.sys.Clock.now() < started + GENERATION_BUDGET_NS {
+            if !link.world.raise_next_pending(1) { break }
+        }
+        send_ready_spawns(mut link)
         // A function that ran /reload or /datapack in this tick.
         link.world.finish_pack_commands()
         publish_pack_offer(mut link)
@@ -629,9 +640,7 @@ pub fn run(move link: Link) -> Completion needs { blocks.Host, std.sys.Clock, st
     }
     let out: Vec<coagulate.game.Outgoing> = []
     link.world.kick_all(coagulate.game.translated("multiplayer.disconnect.server_shutdown"), mut out)
-    // Block code that ran since the last tick (a command, then Shutdown) queued entity work that
-    // vanilla did at once: the drops of a destroyed container must be in the saved world.
-    link.world.drain_all_entity_requests(mut out)
+    link.world.settle_queued_work(mut out)
     flush(mut link, out)
     // Vanilla saves everything when it stops, also with save-off.
     coagulate.log.info("Server thread", "Stopping server")

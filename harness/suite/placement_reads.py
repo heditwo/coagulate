@@ -4,7 +4,7 @@ import argparse
 from itertools import islice
 from pathlib import Path
 
-from harness.diff import plan
+from harness.diff import anvil, plan
 from .parity_map import BLOCK_VARIANTS, TIMED_BLOCK_VARIANTS, probes
 from .batch_reads import check_roster
 from .block_pads import compact_batch
@@ -88,7 +88,27 @@ def compact_rows(folder, rows):
     return placed
 
 
-def check_batch(folder, rows, image, *, compact=False):
+def check_saved_cells(folder, rows):
+    from harness.diff.parity_lab import saved_state
+
+    recorded = read_json((folder / "saved-blocks.json").read_text())
+    expected = {row["id"]: row["details"]["state"] for row in rows}
+    if len(expected) != len(rows) or not same_input(recorded, expected):
+        raise ValueError(f"{folder.name}: saved block report differs from the probe roster")
+    try:
+        chunks = anvil.read_chunks(folder / "world")
+        for row in rows:
+            actual = saved_state(chunks, row["pos"])
+            key = row["id"]
+            if actual != expected[key]:
+                raise ValueError(f"{folder.name}: {key} at {row['pos']}: expected {expected[key]}, saved {actual}")
+    except (anvil.AnvilError, AttributeError, TypeError) as error:
+        raise ValueError(f"{folder.name}: invalid saved block data: {error}") from error
+
+
+def check_batch(folder, rows, image, *, compact=False, saved_cells=False):
+    if saved_cells and rows[0]["variant"] not in ("placement", "debug"):
+        raise ValueError("Saved cell checks require placement or debug probes")
     if compact:
         rows = compact_rows(folder, rows)
     check_roster(folder, rows, image)
@@ -99,6 +119,8 @@ def check_batch(folder, rows, image, *, compact=False):
             check_update_lane(rows, lane, result, folder / variant / lane / "traces/Probe.jsonl", compact=compact)
         else:
             check_lane(rows, lane, result, variant)
+            if saved_cells:
+                check_saved_cells(folder / variant / lane, rows)
 
 
 def check_lane(rows, lane, result, variant="placement", *, failed=None):
@@ -182,17 +204,19 @@ def main():
     parser.add_argument("--size", type=int)
     parser.add_argument("--candidate-image")
     parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--saved-cells", action="store_true", help="Check placement or debug cells in both saved worlds")
     args = parser.parse_args()
     if (args.size is None) != (args.batch is None):
         parser.error("Use --size with --batch only")
     try:
         rows = (selected_states(args.state_ids, args.variant) if args.state_ids
                 else placement_batch(args.batch, args.size, args.variant))
-        check_batch(args.folder, rows, args.candidate_image, compact=args.compact)
+        check_batch(args.folder, rows, args.candidate_image, compact=args.compact, saved_cells=args.saved_cells)
     except (OSError, KeyError, TypeError, ValueError, OverflowError) as error:
         parser.error(str(error))
     count = sum(len(row["details"]["ticks"]) for row in rows)
-    print(f"Verified {count} frozen {args.variant} reads per lane. Saved worlds and parity remain unchecked.")
+    cells = " and saved cells" if args.saved_cells else ""
+    print(f"Verified {count} frozen {args.variant} reads{cells} per lane. Full worlds and parity remain unchecked.")
 
 
 if __name__ == "__main__":

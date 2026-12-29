@@ -1151,6 +1151,22 @@ class WorldRuleTest(unittest.TestCase):
         full = chunk_nbt(0, 0, [self.STONE_GRASS])
         self.assertNotEqual(self.compare({(0, 0): full, (1, 0): partial}, {(0, 0): full}), [])
 
+    def test_single_state_keeps_saved_encoding_and_validates_packed_indices(self):
+        from harness.diff import anvil
+
+        state = {"id": "test:block", "properties": {"b": "2", "a": "1"}}
+        container = {"palette": [state]}
+        chunk = {"sections": [{"Y": -1, "block_states": container}]}
+        for words in (None, [0] * 256):
+            if words is not None:
+                container["data"] = words
+            decoded = worlddiff.canonical_chunk(chunk)
+            self.assertEqual(decoded["blocks/-1"], ["test:block[a=1,b=2]"] * 4096)
+            self.assertEqual(decoded["block_encoding/-1"], container)
+        container["data"][-1] = 1 << 60
+        with self.assertRaisesRegex(anvil.AnvilError, "palette index"):
+            worlddiff.canonical_chunk(chunk)
+
     def test_masked_block_does_not_hide_unseen_encoding(self):
         palette = ["minecraft:stone", "minecraft:dirt"]
         for y in (-4, 0, 15):

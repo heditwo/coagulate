@@ -1,0 +1,272 @@
+/// The chunk distance trackers of vanilla's DistanceManager: DynamicGraphMinFixedPoint with its
+/// LeveledPriorityQueue, specialised as ChunkTracker. Each chunk gets the lowest level of its
+/// sources plus its Chebyshev distance to them. The level map is a fastutil Long2ByteOpenHashMap
+/// that is filled and emptied in the queue's order, so its iteration order is vanilla's order of
+/// the ticking chunks (SimulationChunkTracker) and of the spawning chunks (the natural spawn
+/// chunk counter).
+namespace world
+
+/// ChunkPos.INVALID_CHUNK_POS: the source node of every tracker.
+priv const SOURCE_NODE: i64 = (1875066i64 & 0xFFFFFFFF) | ((1875066i64 & 0xFFFFFFFF) << 32)
+priv const NO_COMPUTED_LEVEL: i32 = 255
+
+/// One level of LeveledPriorityQueue: a LongLinkedOpenHashSet used as a FIFO (add keeps the place
+/// of a node that is queued already).
+priv struct LevelQueue {
+    items: Vec<i64> = []
+    head: u64 = 0
+    /// The index in `items` of each queued node.
+    live: Map<i64, u64> = Map.new()
+}
+
+priv fn LevelQueue.add(mut q: LevelQueue, node: i64) {
+    if q.live.contains(node) { return }
+    q.live.insert(node, q.items.len())
+    q.items.push(node)
+}
+
+priv fn LevelQueue.remove(mut q: LevelQueue, node: i64) {
+    let _ = q.live.remove(node)
+    if q.live.len() == 0 {
+        q.items.clear()
+        q.head = 0
+    }
+}
+
+priv fn LevelQueue.is_empty(q: LevelQueue) -> bool { q.live.len() == 0 }
+
+/// removeFirstLong: the oldest queued node. The queue must not be empty.
+priv fn LevelQueue.pop_first(mut q: LevelQueue) -> i64 {
+    loop {
+        let node = q.items[q.head]
+        let at = q.head
+        q.head += 1
+        if q.live.lookup(node) == .Some(at) {
+            q.remove(node)
+            return node
+        }
+    }
+}
+
+/// What a tracker's source levels mean and when a chunk leaves its level map.
+@derive(Copy, Eq, Show)
+pub enum TrackerKind {
+    /// SimulationChunkTracker: 34 levels, the lowest simulation ticket level of a chunk is its
+    /// source level (ChunkLevel.MAX_LEVEL + 1 without one), and levels 33 and up are not kept.
+    Simulation
+    /// DistanceManager.FixedPlayerDistanceChunkTracker(max): max + 2 levels, a chunk with a player is
+    /// a source at 0, and levels above max are not kept.
+    PlayerDistance { max: i32 }
+}
+
+pub struct ChunkTracker {
+    kind: TrackerKind
+    level_count: i32
+    queues: Vec<LevelQueue>
+    first_queued: i32
+    computed: Map<i64, i32> = Map.new()
+    /// The source level of each chunk that has one (tickets or players), as the caller sets it.
+    sources: Map<i64, i32> = Map.new()
+    /// The kept levels, in vanilla's map layout.
+    pub levels: core.FastutilLongBytes
+}
+
+pub fn ChunkTracker.new(kind: TrackerKind) -> ChunkTracker {
+    let level_count: i32 = match kind {
+        .Simulation => 34,
+        .PlayerDistance { max } => max + 2,
+    }
+    let levels = core.FastutilLongBytes.new()
+    levels.missing = match kind {
+        .Simulation => 33u8,
+        .PlayerDistance { max } => (max + 2).to_u8(),
+    }
+    let queues: Vec<LevelQueue> = []
+    for _ in 0..level_count { queues.push(LevelQueue {}) }
+    ChunkTracker { kind, level_count, queues, first_queued: level_count, levels }
+}
+
+priv fn clamp_level(t: ChunkTracker, v: i64) -> i32 {
+    std.num.clamp(v, 0i64, (t.level_count - 1).to_i64()).to_i32()
+}
+
+pub fn ChunkTracker.level(t: ChunkTracker, node: i64) -> i32 { t.levels.get(node).to_i32() }
+
+priv fn ChunkTracker.set_level(mut t: ChunkTracker, node: i64, level: i32) {
+    let keep = match t.kind {
+        .Simulation => level < 33,
+        .PlayerDistance { max } => level <= max,
+    }
+    if keep { let _ = t.levels.put(node, level.to_u8()) } else { let _ = t.levels.remove(node) }
+}
+
+priv fn ChunkTracker.source_level(t: ChunkTracker, node: i64) -> i32 {
+    match t.sources.lookup(node) {
+        .Some(l) => l,
+        .None => match t.kind {
+            .Simulation => LEVEL_MAX + 1,
+            .PlayerDistance { .. } => 2147483647,
+        },
+    }
+}
+
+/// ChunkTracker.computeLevelFromNeighbor.
+@overflow(wrap)
+priv fn ChunkTracker.from_neighbor(t: ChunkTracker, from: i64, to: i64, from_level: i32) -> i32 {
+    if from == SOURCE_NODE { t.source_level(to) } else { from_level + 1 }
+}
+
+priv fn queue_priority(t: ChunkTracker, level: i32, computed: i32) -> i32 {
+    std.num.min(std.num.min(level, computed), t.level_count - 1)
+}
+
+priv fn ChunkTracker.check_first_queued(mut t: ChunkTracker, upper: i32) {
+    let old = t.first_queued
+    t.first_queued = upper
+    for i in (old + 1)..upper {
+        if !t.queues[i.to_u64()].is_empty() {
+            t.first_queued = i
+            break
+        }
+    }
+}
+
+priv fn ChunkTracker.dequeue(mut t: ChunkTracker, node: i64, key: i32, upper: i32) {
+    t.queues[key.to_u64()].remove(node)
+    if t.queues[key.to_u64()].is_empty() && t.first_queued == key { t.check_first_queued(upper) }
+}
+
+priv fn ChunkTracker.enqueue(mut t: ChunkTracker, node: i64, key: i32) {
+    t.queues[key.to_u64()].add(node)
+    if t.first_queued > key { t.first_queued = key }
+}
+
+priv fn ChunkTracker.queue_empty(t: ChunkTracker) -> bool { t.first_queued >= t.level_count }
+
+priv fn unpack(node: i64) -> (i32, i32) { (node.to_i32(), (node >> 32).to_i32()) }
+
+/// ChunkTracker.getComputedLevel.
+priv fn ChunkTracker.computed_level(t: ChunkTracker, node: i64, parent: i64, from_parent: i32) -> i32 {
+    let level = from_parent
+    let (x, z) = unpack(node)
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 {
+            let n = chunk_pos_pack(x + dx, z + dz)
+            let neighbor = if n == node { SOURCE_NODE } else { n }
+            if neighbor != parent {
+                let cost = t.from_neighbor(neighbor, node, t.level(neighbor))
+                if level > cost { level = cost }
+                if level == 0 { return level }
+            }
+        }
+    }
+    level
+}
+
+/// DynamicGraphMinFixedPoint.checkEdge with the stored levels.
+priv fn ChunkTracker.check_edge_with(mut t: ChunkTracker, from: i64, to: i64, level_from: i32, level_to: i32, old_computed: i32, only_decreased: bool) {
+    if to == SOURCE_NODE { return }
+    let new_from = clamp_level(t, level_from.to_i64())
+    let to_level = clamp_level(t, level_to.to_i64())
+    let consistent = old_computed == NO_COMPUTED_LEVEL
+    let old = if consistent { to_level } else { old_computed }
+    let new_computed = if only_decreased { std.num.min(old, new_from) } else { clamp_level(t, t.computed_level(to, from, new_from).to_i64()) }
+    let old_priority = queue_priority(t, to_level, old)
+    if to_level != new_computed {
+        let new_priority = queue_priority(t, to_level, new_computed)
+        if old_priority != new_priority && !consistent { t.dequeue(to, old_priority, new_priority) }
+        t.enqueue(to, new_priority)
+        t.computed.insert(to, new_computed)
+    } else if !consistent {
+        t.dequeue(to, old_priority, t.level_count)
+        let _ = t.computed.remove(to)
+    }
+}
+
+priv fn ChunkTracker.stored_computed(t: ChunkTracker, node: i64) -> i32 { t.computed.lookup(node) ?? NO_COMPUTED_LEVEL }
+
+priv fn ChunkTracker.check_edge(mut t: ChunkTracker, from: i64, to: i64, level_from: i32, only_decreased: bool) {
+    t.check_edge_with(from, to, level_from, t.level(to), t.stored_computed(to), only_decreased)
+}
+
+/// DynamicGraphMinFixedPoint.checkNeighbor.
+priv fn ChunkTracker.check_neighbor(mut t: ChunkTracker, from: i64, to: i64, level: i32, only_decreased: bool) {
+    let stored = t.stored_computed(to)
+    let level_from = clamp_level(t, t.from_neighbor(from, to, level).to_i64())
+    if only_decreased {
+        t.check_edge_with(from, to, level_from, t.level(to), stored, only_decreased)
+        return
+    }
+    let consistent = stored == NO_COMPUTED_LEVEL
+    let old = if consistent { clamp_level(t, t.level(to).to_i64()) } else { stored }
+    if level_from == old {
+        t.check_edge_with(from, to, t.level_count - 1, if consistent { old } else { t.level(to) }, stored, only_decreased)
+    }
+}
+
+/// ChunkTracker.checkNeighborsAfterUpdate.
+priv fn ChunkTracker.check_neighbors(mut t: ChunkTracker, node: i64, level: i32, only_decrease: bool) {
+    if only_decrease && level >= t.level_count - 2 { return }
+    let (x, z) = unpack(node)
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 {
+            let n = chunk_pos_pack(x + dx, z + dz)
+            if n != node { t.check_neighbor(node, n, level, only_decrease) }
+        }
+    }
+}
+
+/// ChunkTracker.update: a source level of `node` changed (TicketStorage's listener, or
+/// DistanceManager.addPlayer and removePlayer). The caller sets `sources` first.
+pub fn ChunkTracker.update(mut t: ChunkTracker, node: i64, new_level_from: i32, only_decreased: bool) {
+    t.check_edge(SOURCE_NODE, node, new_level_from, only_decreased)
+}
+
+/// Sets (or with `.None` clears) the source level of a chunk and runs vanilla's update call for it:
+/// a lower level is TicketStorage.addTicket's update(node, level, true), a higher or no level is
+/// removeTicket's update(node, levelAt, false).
+pub fn ChunkTracker.set_source(mut t: ChunkTracker, node: i64, level: Option<i32>) {
+    let old = t.sources.lookup(node)
+    match level {
+        .Some(l) => {
+            if old == .Some(l) { return }
+            t.sources.insert(node, l)
+            let lower = match old {
+                .Some(o) => l < o,
+                .None => true,
+            }
+            t.update(node, l, lower)
+        },
+        .None => {
+            if old.is_none() { return }
+            let _ = t.sources.remove(node)
+            t.update(node, t.source_level(node), false)
+        },
+    }
+}
+
+/// runUpdates(Integer.MAX_VALUE).
+pub fn ChunkTracker.run_all(mut t: ChunkTracker) {
+    while !t.queue_empty() {
+        let node = t.queues[t.first_queued.to_u64()].pop_first()
+        if t.queues[t.first_queued.to_u64()].is_empty() { t.check_first_queued(t.level_count) }
+        let level = clamp_level(t, t.level(node).to_i64())
+        let computed = t.computed.remove(node) ?? NO_COMPUTED_LEVEL
+        if computed < level {
+            t.set_level(node, computed)
+            t.check_neighbors(node, computed, true)
+        } else if computed > level {
+            t.set_level(node, t.level_count - 1)
+            if computed != t.level_count - 1 {
+                t.enqueue(node, queue_priority(t, t.level_count - 1, computed))
+                t.computed.insert(node, computed)
+            }
+            t.check_neighbors(node, level, false)
+        }
+    }
+}
+
+/// The chunks of the level map in its iteration order, as (x, z).
+pub fn ChunkTracker.chunks_in_order(t: ChunkTracker) -> Vec<(i32, i32)> {
+    t.levels.keys_in_order().map({ k => unpack(k) })
+}

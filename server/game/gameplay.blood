@@ -273,6 +273,7 @@ pub fn World.gameplay_sync(mut w: World, i: u64) {
     p.on_ground = q.on_ground
     p.game_mode = q.game_mode
     p.client_loaded = q.loaded
+    p.dimension = w.levels[li].level.dimension.name.clone()
     p.op_level = w.player_op_level(i)
     sync_player_team(w.commands.state, q.name, mut p)
     // Only a loaded chunk answers: Level.biome_at would make a template chunk, which then hides
@@ -476,6 +477,7 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
     w.sync_entity_boxes()
     w.gameplay.refresh_block_caches(mut w.levels[li].level)
     let player = gp_id(w, i)
+    w.gameplay.recheck_menu_block(player, mut w.levels[li].level)
     let mark = w.level_event_mark(li)
     let r = protocol.Reader.new(body)
     if packet_id == sb("container_click") {
@@ -502,7 +504,7 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
             w.gameplay.handle_use_item(mut w.levels[li].blocks, mut w.levels[li].level, player, used)
         }
     } else if packet_id == sb("set_carried_item") {
-        if (try r.i16()).ok() is .Some(slot) { w.gameplay.set_carried_item(player, slot.to_i32()) }
+        if (try r.i16()).ok() is .Some(slot) { w.handle_set_carried_item(i, player, slot.to_i32()) }
     } else if packet_id == sb("container_button_click") {
         let .Some(container) = (try r.var_int()).ok() else { return }
         let .Some(button) = (try r.var_int()).ok() else { return }
@@ -520,7 +522,9 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
     } else if packet_id == sb("set_beacon") {
         let .Some(primary) = (try optional_effect(mut r)).ok() else { return }
         let .Some(secondary) = (try optional_effect(mut r)).ok() else { return }
-        w.gameplay.set_beacon(player, primary, secondary)
+        if !w.gameplay.set_beacon(player, primary, secondary) {
+            w.disconnect_player(i, translated("multiplayer.disconnect.generic"), "Disconnected")
+        }
     } else if packet_id == sb("container_slot_state_changed") {
         let .Some(slot) = (try r.var_int()).ok() else { return }
         let .Some(container) = (try r.var_int()).ok() else { return }
@@ -613,6 +617,20 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
     w.gameplay_end_failed(mut out)
 }
 
+/// handleSetCarriedItem: a new hotbar slot stops a main-hand use; a slot outside the hotbar
+/// only logs a warning.
+priv fn World.handle_set_carried_item(mut w: World, i: u64, player: u64, slot: i32) {
+    if slot < 0 || slot >= 9 {
+        w.core.warnings.push("${w.players[i].name} tried to set an invalid carried item")
+        return
+    }
+    if w.gameplay.players.get_view(player) is .Some(p) {
+        let offhand_use = p.using_item && !p.using_main_hand
+        if p.inventory.selected != slot.to_u64() && !offhand_use { w.gameplay.stop_using_item_by_id(player) }
+    }
+    w.gameplay.set_carried_item(player, slot)
+}
+
 /// The whole packet as vanilla's PacketDecoder reads it for this player: the packet's stream
 /// codec (Set Creative Mode Slot with ItemStack.validatedStreamCodec) and no bytes left over.
 priv fn World.gameplay_decode(w: World, i: u64, packet_id: i32, body: [u8]) -> Result<(), DecodeFailure> {
@@ -694,24 +712,20 @@ pub fn World.gameplay_level_tick(mut w: World, li: u64, mut out: Vec<Outgoing>) 
     w.sync_entity_boxes()
     w.gameplay.now_ms = w.core.wall_ms
     w.gameplay_sync_rules()
-    // Coagulate gap: gameplay's block entity caches have no level in their keys, so only the
-    // overworld runs them; in another level they would read and write the wrong blocks.
-    let caches = li == OVERWORLD
-    if caches { w.gameplay.refresh_block_caches(mut w.levels[li].level) }
+    w.gameplay.refresh_block_caches(mut w.levels[li].level)
     let mark = w.level_event_mark(li)
     for i in 0..w.players.len() {
         if w.players[i].level != li || w.players[i].won_game { continue }
         w.players[i].tick_client_load_timeout()
         w.gameplay_sync(i)
+        w.sync_player_vehicle(i)
         w.gameplay.player_level_tick(mut w.levels[li].blocks, mut w.levels[li].level, gp_id(w, i))
         // A menu that closed in the player's tick stops the opening of its containers there.
         w.gameplay.apply_block_actions(mut w.levels[li].blocks, mut w.levels[li].level)
     }
     // ServerLevel.tick: block entities tick after the entities.
-    if caches {
-        w.gameplay.tick_block_entities(mut w.levels[li].blocks, mut w.levels[li].level)
-        w.gameplay.save_block_containers(mut w.levels[li].level)
-    }
+    w.gameplay.tick_block_entities(mut w.levels[li].blocks, mut w.levels[li].level)
+    w.gameplay.save_block_containers(mut w.levels[li].level)
     w.gameplay_level_events(li, mark, mut out)
     w.gameplay_flush(mut out)
     w.gameplay_end_failed(mut out)
@@ -864,6 +878,10 @@ priv fn World.event_deliveries(mut w: World, e: gameplay.Event) -> Vec<(u64, Vec
         w.player_shoot(player, shot)
         return []
     }
+    if e is .ThrowProjectile { player, throw } {
+        w.player_throw(player, throw)
+        return []
+    }
     if e is .AttackerBlockedByItem { attacker, player, damage, fully } {
         w.attacker_blocked_by_item(attacker, player, damage, fully)
         return []
@@ -896,7 +914,7 @@ priv fn World.event_deliveries(mut w: World, e: gameplay.Event) -> Vec<(u64, Vec
     if e is .World(we) { return w.world_event_deliveries(we) }
     let out: Vec<(u64, Vec<u8>)> = []
     let to_trackers = match e {
-        .LivingFlags { .. } | .Swing { .. } | .LivingData { .. } | .PlayerMotion { .. } | .DamageEvent { .. } | .EntityEventToOthers { .. } | .Animate { .. } | .UpdateAttributes { .. } => true,
+        .LivingFlags { .. } | .SharedFlags { .. } | .Swing { .. } | .LivingData { .. } | .PlayerMotion { .. } | .DamageEvent { .. } | .EntityEventToOthers { .. } | .Animate { .. } | .UpdateAttributes { .. } => true,
         _ => false,
     }
     let to_self = match e {

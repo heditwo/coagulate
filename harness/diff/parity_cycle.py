@@ -19,6 +19,33 @@ from harness.diff import parity_lab, parity_map, parity_sample, parity_schedule
 from harness.suite import batch_reads, block_pads, parity_report
 from harness.suite.parity_map import TIMED_BLOCK_VARIANTS
 
+MIN_AVAILABLE_KIB = 2 * 1024**2
+
+
+def available_memory_kib():
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            _, value, unit = line.split()
+            if unit == "kB" and value.isdecimal():
+                return int(value)
+            break
+    raise ValueError("Cannot read MemAvailable in KiB")
+
+
+def ready_for_batch(deadline):
+    waiting = False
+    while time.time() < deadline:
+        available = available_memory_kib()
+        if available >= MIN_AVAILABLE_KIB:
+            if waiting:
+                print(f"Resuming with {available} KiB available", flush=True)
+            return True
+        if not waiting:
+            print(f"Waiting for memory: {available} KiB available, need {MIN_AVAILABLE_KIB} KiB", flush=True)
+            waiting = True
+        time.sleep(max(0, min(15, deadline - time.time())))
+    return False
+
 
 def write(path, data):
     temp = path.with_suffix(".tmp")
@@ -29,7 +56,7 @@ def write(path, data):
 def verify_binary(image, digest):
     result = subprocess.check_output(["docker", "run", "--rm", "--network", "none", "--pull", "never",
                                       "--entrypoint", "sha256sum", image, "/usr/local/bin/coagulate"],
-                                     text=True, timeout=60)
+                                     text=True, timeout=parity_lab.orchestrate.remaining_time(None, limit=60))
     if result.split() != [digest, "/usr/local/bin/coagulate"]:
         raise ValueError("candidate binary differs from the main build")
 
@@ -72,7 +99,7 @@ def run(out, commit, deadline):
             missing[probe["id"]] = {"reason": "unstarted", "batch": number}
     stopped = "queues_exhausted"
     for number, (queue, index, probes) in enumerate(ordered):
-        if time.time() >= deadline:
+        if not ready_for_batch(deadline):
             stopped = "deadline"
             break
         if shutil.disk_usage(out).free < 15 * 1024**3:
@@ -120,7 +147,7 @@ def run(out, commit, deadline):
             else:
                 del missing[key]
     counts = Counter(row["reason"] for row in missing.values())
-    if stopped == "queues_exhausted" and counts["unstarted"]:
+    if not parity_sample.valid_stop(stopped, counts["unstarted"]):
         raise RuntimeError("Scheduled probe counts disagree with the sample")
     write(out / "missing.json", missing)
     if not any(status != "missing" for status in statuses.values()):

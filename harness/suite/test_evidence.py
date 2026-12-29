@@ -3,14 +3,16 @@
 import hashlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from argparse import Namespace
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from harness.project_lock import lock_project
 from harness.suite import __main__ as suite, lab, proof
 from harness.suite.scenario import CONTROL_REPLIES
 from harness.suite.results import count_observations, verify
@@ -35,9 +37,89 @@ class EvidenceControls(unittest.TestCase):
         if self.teardown_error:
             raise subprocess.CalledProcessError(3, "coverage")
 
+    def test_suite_reserves_run_but_allows_orchestrator_to_lock_project(self):
+        from harness.diff import orchestrate
+
+        harness = self.out / "harness"
+        harness.mkdir()
+        run = self.out / "run"
+        run.mkdir()
+        with patch.dict(os.environ, COAGULATE_LOCK_DIR=str(self.out / "locks")), \
+                patch.object(lab, "AGENTS", self.out), patch.object(lab, "HARNESS", harness), \
+                patch.object(lab.render, "render", return_value="config"), \
+                patch.object(lab.subprocess, "run") as call, redirect_stderr(io.StringIO()):
+            with lock_project(lab.PROJECT), self.assertRaisesRegex(RuntimeError, "busy"):
+                with lab.lab(run, False, True):
+                    self.fail("entered a busy lab")
+            call.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "teardown failed"), lab.lab(run, False, True) as env:
+                (self.out / "lab.lock").unlink()
+                with self.assertRaisesRegex(RuntimeError, "busy"):
+                    with lab.lab(run, False, True):
+                        self.fail("entered a second suite after cache replacement")
+                with patch.object(orchestrate, "project_name", return_value=env["COMPOSE_PROJECT_NAME"]), \
+                        patch.object(orchestrate, "run_locked", return_value=0) as driver:
+                    self.assertEqual(orchestrate.run(Namespace(out=str(run / "output"))), 0)
+                    driver.assert_called_once()
+                call.side_effect = RuntimeError("teardown failed")
+            with lock_project(lab.PROJECT + "-suite"), lock_project(lab.PROJECT):
+                pass
+
+    def test_restart_cleanup_holds_scenario_lock_even_on_failure(self):
+        from harness.diff import orchestrate
+        from .restart import with_cleanup
+
+        def run(args, out, env):
+            raise RuntimeError("restart failed")
+
+        def cleanup(*cmd, env):
+            self.assertIsNone(lock_project(lab.PROJECT))
+            self.assertEqual(cmd, ("rm", "-sfv", "coagulate"))
+
+        args = Namespace(out=str(self.folder))
+        with patch.dict(os.environ, COAGULATE_LOCK_DIR=str(self.out / "locks")), \
+                patch.object(orchestrate, "project_name", return_value=lab.PROJECT), \
+                patch.object(orchestrate, "run_locked", with_cleanup(run)), \
+                patch.object(orchestrate, "compose", side_effect=cleanup) as execute, redirect_stderr(io.StringIO()):
+            with lock_project(lab.PROJECT):
+                self.assertEqual(orchestrate.run(args), 3)
+            execute.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "restart failed"):
+                orchestrate.run(args)
+            execute.assert_called_once()
+
+    def test_coverage_dump_holds_scenario_lock_and_releases_on_error(self):
+        from harness.diff import orchestrate
+        from .coverage.driver import with_recording
+
+        def run(args, out, env):
+            self.assertIsNone(lock_project(lab.PROJECT))
+            return 1
+
+        def dump(*cmd, env):
+            self.assertIsNone(lock_project(lab.PROJECT))
+            self.assertEqual(cmd[0], "exec")
+            self.assertEqual(cmd[-1], "/record/review--evidence.exec")
+
+        args = Namespace(out=str(self.folder))
+        with patch.dict(os.environ, COAGULATE_LOCK_DIR=str(self.out / "locks")), \
+                patch.object(orchestrate, "project_name", return_value=lab.PROJECT), \
+                patch.object(orchestrate, "run_locked", with_recording(run)), \
+                patch.object(orchestrate, "compose", side_effect=dump) as execute, redirect_stderr(io.StringIO()):
+            with lock_project(lab.PROJECT):
+                self.assertEqual(orchestrate.run(args), 3)
+            execute.assert_not_called()
+            self.assertEqual(orchestrate.run(args), 1)
+            execute.assert_called_once()
+            execute.side_effect = RuntimeError("dump failed")
+            with self.assertRaisesRegex(RuntimeError, "dump failed"):
+                orchestrate.run(args)
+            with lock_project(lab.PROJECT) as free:
+                self.assertFalse(free.closed)
+
     def driver(self, cmd, **kwargs):
-        if cmd[0] == "docker":
-            return subprocess.CompletedProcess(cmd, 0)
+        if self.coverage:
+            self.assertEqual(cmd[2], "harness.suite.coverage.driver")
         self.folder = cmd[cmd.index("--out") + 1]
         self.assertEqual(self.folder, self.out / Path(cmd[3]).stem)
         self.case = self.folder / self.folder.name
@@ -95,7 +177,8 @@ class EvidenceControls(unittest.TestCase):
     def test_lab_container_limits(self):
         harness = self.out / "harness"
         harness.mkdir()
-        with patch.object(lab, "HARNESS", harness), patch.object(lab.render, "render", return_value="config"), \
+        with patch.dict(os.environ, COAGULATE_LOCK_DIR=str(self.out / "locks")), \
+                patch.object(lab, "HARNESS", harness), patch.object(lab.render, "render", return_value="config"), \
                 patch.object(lab.subprocess, "run"):
             for real_client in (False, True):
                 run = self.out / str(real_client)

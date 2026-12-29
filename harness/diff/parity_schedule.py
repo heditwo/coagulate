@@ -52,10 +52,10 @@ def partition(group, probe):
     return None
 
 
-def timed_batches(rows, limit):
+def spaced_batches(rows, limit):
     pending = {(row["pos"][0], row["pos"][2]): row for row in rows}
     if len(pending) != len(rows):
-        raise ValueError("duplicate timed pad")
+        raise ValueError("duplicate block pad")
     # A teleport covers 32 blocks. Closer pads cannot share a world.
     offsets = [(x, z) for x in range(-32, 33, 16) for z in range(-32, 33, 16) if max(abs(x), abs(z)) == 32]
 
@@ -86,24 +86,18 @@ def block_batches(rows, variant):
         return x >> 8, z >> 8, x >> 6, z >> 6, x, z
 
     ordered = sorted(rows, key=region)
-    if variant in ("gravity", "water", "update"):
-        yield from timed_batches(ordered, limit)
+    if variant == "debug":
+        for start in range(0, len(ordered), limit):
+            yield ordered[start:start + limit]
         return
-    batch = []
+    shared = []
     for row in ordered:
         # These blocks disappear on the unsupported placement pads and can leave ticks or drops.
         if variant == "placement" and row["entry"] in ("minecraft:fire", "minecraft:redstone_wire"):
             yield [row]
             continue
-        x, _, z = row["pos"]
-        adjacent = variant != "debug" and any(
-            max(abs(x - other["pos"][0]), abs(z - other["pos"][2])) < 32 for other in batch)
-        if len(batch) == limit or adjacent:
-            yield batch
-            batch = []
-        batch.append(row)
-    if batch:
-        yield batch
+        shared.append(row)
+    yield from spaced_batches(shared, limit)
 
 
 def compact_batches(rows, variant):
@@ -142,14 +136,13 @@ def queues(plan, seed=0, *, unsupported=None, compact=False):
         del probe["group"]
         by_input[group, variant, inputs].append(probe)
     result = defaultdict(list)
-    random = Random(seed)
     for (group, variant, _), rows in by_input.items():
         if compact and group == "blocks" and variant in TIMED_BLOCK_VARIANTS:
             result[f"{group}/{variant}"].extend(compact_batches(rows, variant))
             continue
         if group == "blocks" and variant != "random_tick":
             parts = list(block_batches(rows, variant))
-            random.shuffle(parts)
+            Random(f"{seed}:{group}/{variant}").shuffle(parts)
             result[f"{group}/{variant}"].extend(parts)
             continue
         size = 256

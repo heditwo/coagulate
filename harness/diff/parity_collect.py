@@ -1,4 +1,4 @@
-"""Collect a finished sample even if SSH disconnected during the lab run."""
+"""Retry archive and report transfers without restarting the lab."""
 
 import argparse
 from pathlib import Path
@@ -7,15 +7,24 @@ import sys
 import time
 
 
+def upload(run, remote, deadline):
+    command = ["rsync", "--mkpath", "--timeout=60", "-a", str(run / "source.tar"), f"hedi@x570:{remote}/"]
+    return transfer(command, min(deadline, time.time() + 300), "Archive")
+
+
 def collect(run, remote, status, deadline):
     if status not in (0, 255):
         return status
     sources = [f"hedi@x570:{remote}/results/{name}.json" for name in ("latest", "sample")]
     command = ["rsync", "--timeout=60", "-a", *sources, str(run) + "/"]
-    # The remote process can outlive SSH. Only the collector may retry.
+    # The remote process can outlive SSH and finish writing the reports later.
     until = deadline + 2700
     if status == 0:
         until = min(until, time.time() + 300)
+    return transfer(command, until, "Report", wait_for_reports=status == 255)
+
+
+def transfer(command, until, label, *, wait_for_reports=False):
     code = 30
     while True:
         remaining = until - time.time()
@@ -25,11 +34,11 @@ def collect(run, remote, status, deadline):
             code = subprocess.run(command, timeout=min(90, remaining)).returncode
         except subprocess.TimeoutExpired:
             code = 30
-        if code not in (10, 12, 30, 35, 255) and not (status == 255 and code == 23):
+        if code not in (10, 12, 30, 35, 255) and not (wait_for_reports and code == 23):
             return code
         if time.time() + 60 >= until:
             return code
-        print(f"Report transfer failed ({code}); retry in 60 seconds", file=sys.stderr, flush=True)
+        print(f"{label} transfer failed ({code}); retry in 60 seconds", file=sys.stderr, flush=True)
         time.sleep(60)
 
 
@@ -37,7 +46,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("remote")
-    parser.add_argument("status", type=int)
+    parser.add_argument("status", help="upload or the remote lab exit code")
     parser.add_argument("deadline", type=int)
     args = parser.parse_args()
-    sys.exit(collect(args.run, args.remote, args.status, args.deadline))
+    if args.status == "upload":
+        sys.exit(upload(args.run, args.remote, args.deadline))
+    sys.exit(collect(args.run, args.remote, int(args.status), args.deadline))

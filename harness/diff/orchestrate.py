@@ -50,16 +50,16 @@ def ensure_rcon_password():
             handle.write(secrets.token_urlsafe(32))
 
 
-def remaining_time(env, *, cleanup=False):
+def remaining_time(env, *, cleanup=False, limit=None):
     deadline = (env if env is not None else os.environ).get("COAGULATE_CYCLE_DEADLINE")
     if deadline is None:
-        return None
+        return limit
     if cleanup:
         return 120
     remaining = float(deadline) - time.time()
     if remaining <= 0:
         raise TimeoutError("sampling deadline reached")
-    return remaining
+    return remaining if limit is None else min(remaining, limit)
 
 
 def compose(*args, check=True, capture=False, env=None, stdin=None):

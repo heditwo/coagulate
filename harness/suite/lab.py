@@ -9,6 +9,7 @@ import sys
 from contextlib import contextmanager
 
 from harness.config import render
+from harness.project_lock import lock_project
 from .records import read_json
 from .coverage.recording import check_sessions, session
 from .coverage.report import check_gaps, report_data
@@ -47,16 +48,39 @@ def run_folder(stamp):
         work.rename(target)
 
 
+def require_lock(name):
+    lock = lock_project(name)
+    if lock is None:
+        raise RuntimeError(f"Compose project {name} is busy")
+    return lock
+
+
 @contextmanager
 def lab(out, coverage, self_test, image=None, real_client=False):
     with (AGENTS / "lab.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with project(out, coverage, self_test, image, real_client) as env:
+        # Older checkouts use lab.lock, but a cache sync can replace its inode.
+        with require_lock(PROJECT + "-suite"), project(out, coverage, self_test, image, real_client) as env:
             yield env
 
 
 @contextmanager
 def project(out, coverage, self_test, image, real_client):
+    with require_lock(PROJECT):
+        env, compose = prepare_project(out, coverage, self_test, image, real_client)
+    try:
+        # Each orchestrator takes the project lock for its own scenario.
+        yield env
+    finally:
+        with require_lock(PROJECT):
+            subprocess.run([*compose, "down", "-v"], env=env, check=True)
+    if coverage:
+        check_recordings(out / "record")
+        subprocess.run([sys.executable, "-m", "harness.suite.coverage.report", out / "record"], check=True)
+        check_coverage(out / "record", EVIDENCE_VERSION)
+
+
+def prepare_project(out, coverage, self_test, image, real_client):
     secret = HARNESS / ".secrets/rcon_password"
     secret.parent.mkdir(mode=0o700, exist_ok=True)
     if not secret.exists() or not secret.stat().st_size:
@@ -108,13 +132,10 @@ def project(out, coverage, self_test, image, real_client):
                                                 image or f"{PROJECT}/coagulate:local"], text=True)
             (out / "candidate.txt").write_text(identity)
             print("Coagulate:", identity.strip())
-        yield env
-    finally:
+        return env, compose
+    except BaseException:
         subprocess.run([*compose, "down", "-v"], env=env, check=True)
-    if coverage:
-        check_recordings(out / "record")
-        subprocess.run([sys.executable, "-m", "harness.suite.coverage.report", out / "record"], check=True)
-        check_coverage(out / "record", EVIDENCE_VERSION)
+        raise
 
 
 def check_recordings(directory):
@@ -178,6 +199,8 @@ def execute(out, scenario, env, self_test, verify_agent=False, coverage=False):
     path.write_text(json.dumps(scenario))
     folder = out / scenario["name"]
     driver = "harness.suite.verify_agent" if verify_agent else "harness.diff.orchestrate"
+    if coverage:
+        driver = "harness.suite.coverage.driver"
     if scenario.get("restart"):
         driver = "harness.suite.restart"
     cmd = [sys.executable, "-m", driver, path, "--out", folder]
@@ -198,10 +221,6 @@ def execute(out, scenario, env, self_test, verify_agent=False, coverage=False):
                             joined=any("join" in step for step in scenario["steps"]))
         (folder / "agent-sites.json").write_text(json.dumps(sites))
         if coverage:
-            subprocess.run(["docker", "compose", "exec", "-T", "-u", str(os.getuid()), "java-ref", "java", "-Xmx64m",
-                            "-jar", "/suite/cli.jar", "dump", "--address", "127.0.0.1",
-                           "--destfile", f"/record/{scenario['name']}.exec"], env=env, check=True,
-                           stdout=log, stderr=subprocess.STDOUT)
             recording = out / "record" / f"{scenario['name']}.exec"
             if not recording.is_file() or not recording.stat().st_size:
                 raise RuntimeError("Missing or empty JaCoCo recording")

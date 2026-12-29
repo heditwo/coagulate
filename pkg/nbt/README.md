@@ -59,11 +59,11 @@ The `write_*` functions append to `out`. If they fail, `out` keeps its old lengt
 
 Presets: `Options.network()` (2 MiB), `Options.uncompressed()` (100 MiB), `Options.file()` (no quota). The decoder always checks a length against the remaining input before it allocates, also with no quota.
 
-Quota units, as in vanilla: compound 48, compound entry 36, list 37 + 4 for each item, string 36 + 2 for each UTF-16 unit (keys too), byte 9, short 10, int 12, long 16, float 12, double 16, arrays 24 + item size for each item.
+Quota units, as in vanilla: compound 48, compound entry 36 (once for each distinct key), compound key 28 + 2 for each UTF-16 unit, list 36 + 4 for each item, string 36 + 2 for each UTF-16 unit, byte 9, short 10, int 12, long 16, float 12, double 16, arrays 24 + item size for each item.
 
 The decoder never traps. Each failure is an `Error { at, fault }`, where `at` is the byte offset. Faults: `UnexpectedEnd`, `InvalidTagType`, `MissingListType` (list of `End` with items), `NegativeLength`, `DepthLimit`, `QuotaExceeded`, `MalformedString`, `TrailingBytes`.
 
-The encoder refuses a string longer than 65,535 modified UTF-8 bytes, a list with items of the wrong type, an `End` tag in a list or compound, more than 2,147,483,647 items, and more than 512 levels.
+The file form (`encode_named`, `write_named`) writes a string or key longer than 65,535 modified UTF-8 bytes as the empty string, as vanilla `NbtIo.write` does. The network form refuses it. The encoder refuses a list with items of the wrong type, an `End` tag in a list or compound, more than 2,147,483,647 items, and more than 512 levels.
 
 ## Modified UTF-8
 
@@ -102,8 +102,8 @@ Notes:
 
 ## Decisions
 
-- Duplicate compound keys: the last value wins, at the position of the first key. The decoder finds duplicates with a sort when the compound ends, so hostile input cannot make it slow. Vanilla counts 36 quota units only for a new key; this decoder counts 36 for each entry, so input with duplicate keys can reach the quota sooner than in vanilla.
-- A list with an element type that is not 0 to 12 is refused also when its length is 0. Vanilla accepts it.
+- Duplicate compound keys: the last value wins, at the position of the first key. The decoder finds duplicates with a sort when the compound ends, so hostile input cannot make it slow. Then it counts the 36 entry units for each distinct key. Vanilla counts them after each new key, but the count only grows, so the same inputs exceed the quota.
+- A list with an element type that is not 0 to 12 is accepted when its length is 0, as in vanilla. It becomes an empty list.
 - The root name of a file tag is read and checked as modified UTF-8, but it is not counted in the quota, as in vanilla.
 - A lone surrogate is replaced by default, because vanilla accepts such strings.
 - Recursion depth is the nesting depth, which `max_depth` limits.

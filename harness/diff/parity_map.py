@@ -141,12 +141,18 @@ def batch_report(probes: list, lanes: dict, differences: list) -> dict:
     counts = dict.fromkeys(plan, 0)
     diffs = list(differences)
     validate_attribution(diffs, expected)
-    missing = {(d["probe_id"], "save", d.get("tick", 0)) for d in diffs
-               if d.get("key") == "saved block" and d.get("actual") is None}
+    servers = ("java-ref", "coagulate")
+    missing_by_server = {server: set() for server in servers}
+    for d in diffs:
+        if d.get("key") == "saved block" and d.get("actual") is None:
+            server = d.get("server")
+            if server not in servers:
+                server = "unknown"
+            missing_by_server.setdefault(server, set()).add((d["probe_id"], "save", d.get("tick", 0)))
     compared = {(d["probe_id"], d["phase"], d["tick"]) for d in diffs
                 if d.get("kind") == "observation" and d.get("field") == "output"
                 and {"probe_id", "phase", "tick"} <= d.keys()}
-    for server in ("java-ref", "coagulate"):
+    for server in servers:
         if server not in lanes:
             diffs.append({"kind": "run", "server": server, "error": "missing lane"})
             continue
@@ -158,9 +164,11 @@ def batch_report(probes: list, lanes: dict, differences: list) -> dict:
                 continue
             diffs.append({"kind": "run", "server": server, "error": "unexpected read", "read": key})
     for key in sorted(expected):
-        values = [lanes.get(server, {}).get(key) for server in ("java-ref", "coagulate")]
+        values = [lanes.get(server, {}).get(key) for server in servers]
         if None in values:
-            missing.add(key)
+            for server, value in zip(servers, values):
+                if value is None:
+                    missing_by_server[server].add(key)
             continue
         left, right = [json.dumps(value, sort_keys=True, allow_nan=False) for value in values]
         if key not in compared and left != right:
@@ -179,6 +187,7 @@ def batch_report(probes: list, lanes: dict, differences: list) -> dict:
             counts[owner] += 1
 
     failed = any(d["kind"] == "run" for d in diffs)
+    missing = set().union(*missing_by_server.values())
     unread = {key[0] for key in missing}
     rows = []
     for probe in probes:
@@ -190,7 +199,8 @@ def batch_report(probes: list, lanes: dict, differences: list) -> dict:
         else:
             status = "pass"
         rows.append(dict(deepcopy(probe), status=status, diffs=counts[key]))
-    return {"parity": rows, "differences": diffs, "unassigned": unassigned, "missing_reads": sorted(missing)}
+    return {"parity": rows, "differences": diffs, "unassigned": unassigned, "missing_reads": sorted(missing),
+            "missing_reads_by_server": {server: sorted(keys) for server, keys in missing_by_server.items()}}
 
 
 def main() -> None:

@@ -227,19 +227,23 @@ def main():
     )
     files, names = plan(files)
     project_lock = lock_project(args.project)
-    check_project(args.project)
-    run_dir = start_run(args.out, names)
-    lab = Lab(args.project)
-    lab.up()
+    # The lock is closed explicitly, also when a step or the cleanup raises: a kept traceback holds
+    # the file object, so the kernel would not release it before the process ends.
     try:
-        lab.wait_for_area()
-        # Random ticks use the level random, which no replay can follow.
-        lab.rcon("gamerule random_tick_speed 0")
-        for f in files:
-            run_scenario(lab, os.path.abspath(f), run_dir)
+        check_project(args.project)
+        run_dir = start_run(args.out, names)
+        lab = Lab(args.project)
+        try:
+            lab.up()
+            lab.wait_for_area()
+            # Random ticks use the level random, which no replay can follow.
+            lab.rcon("gamerule random_tick_speed 0")
+            for f in files:
+                run_scenario(lab, os.path.abspath(f), run_dir)
+        finally:
+            if not args.keep:
+                lab.down()
     finally:
-        if not args.keep:
-            lab.down()
         project_lock.close()
 
 

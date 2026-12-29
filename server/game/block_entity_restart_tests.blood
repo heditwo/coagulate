@@ -1,0 +1,102 @@
+namespace coagulate.game
+
+priv fn be_save_world(difficulty: u8) -> World {
+    World.new(Settings { seed: 5, max_players: 20, view_distance: 2, simulation_distance: 2, difficulty, motd: "m", world_dir: "w", level_name: "w" }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+}
+
+/// Saves, then starts a new world from the save with chunk 0 0 of the overworld loaded.
+priv fn be_restart(mut w: World, difficulty: u8) -> World needs { std.sys.Fs, blocks.Host } fails { std.sys.IoError, coagulate.persist.ChunkSaveError, coagulate.persist.WorldDataError } {
+    let _ = w.save(1000)?
+    let fresh = be_save_world(difficulty)
+    let defaults = fresh.info()
+    let .Some(info) = coagulate.persist.load_info("w", defaults, "stamp")? else { return fresh }
+    fresh.apply_info(info)
+    for li in [OVERWORLD, END, NETHER] { let _ = fresh.load_chunks(li)? }
+    fresh.sync_forced_tickets(OVERWORLD)
+    fresh
+}
+
+priv fn be_item_count(w: World, item: u32) -> (u64, i32) {
+    let n: u64 = 0
+    let total: i32 = 0
+    for id in w.levels[OVERWORLD].entities.tick_order {
+        let .Some(e) = w.levels[OVERWORLD].entities.get(id) else { continue }
+        if e.is_removed() || e.type_id != vanilla.id.entity_type.ITEM { continue }
+        let st = entity.item_stack(e)
+        if st.item == item {
+            n += 1
+            total += st.count
+        }
+    }
+    (n, total)
+}
+
+test "a vault saved during its ejection gives its pending stack once across a restart" {
+    provide { coagulate.game.EntityHost } {
+        provide { std.sys.MemFs } {
+            let out: Vec<Outgoing> = []
+            let w = be_save_world(2)
+            let _ = w.perform_command("forceload add 0 0")
+            for k in 0..2 { w.tick(50 + k * 50, mut out) }
+            let block = "vault[vault_state=ejecting]{server_data:{items_to_eject:[{id:\"minecraft:diamond\",count:3}],total_ejections_needed:1,state_updating_resumes_at:0L}}"
+            assert w.perform_command("setblock 2 -60 2 ${block}") == "Changed the block at 2, -60, 2"
+            w.tick(200, mut out)
+            assert be_item_count(w, vanilla.id.item.DIAMOND) == (1, 3)
+            let fresh = be_restart(mut w, 2)?
+            for k in 0..3 { fresh.tick(5000 + k * 50, mut out) }
+            assert be_item_count(fresh, vanilla.id.item.DIAMOND) == (1, 3)
+            let .Some(be) = fresh.levels[OVERWORLD].level.block_entity(2, -60, 2) else { assert false; return }
+            let .Some(server) = be.data.get_compound("server_data") else { assert false; return }
+            assert !server.contains("items_to_eject")
+        }
+    }
+}
+
+test "an active trial spawner keeps its progress across a restart and its first ticks" {
+    provide { coagulate.game.EntityHost } {
+        provide { std.sys.MemFs } {
+            let out: Vec<Outgoing> = []
+            let w = be_save_world(2)
+            let _ = w.perform_command("forceload add 0 0")
+            for k in 0..2 { w.tick(50 + k * 50, mut out) }
+            let block = "trial_spawner[trial_spawner_state=active]{normal_config:\"minecraft:trial_chamber/melee/husk/normal\",registered_players:[[I;1,2,3,4]],total_mobs_spawned:3,next_mob_spawns_at:100000L}"
+            assert w.perform_command("setblock 2 -60 2 ${block}") == "Changed the block at 2, -60, 2"
+            w.tick(200, mut out)
+            let fresh = be_restart(mut w, 2)?
+            for k in 0..3 { fresh.tick(5000 + k * 50, mut out) }
+            let state = fresh.levels[OVERWORLD].level.block_at(2, -60, 2)
+            assert (vanilla.block.value(state, "trial_spawner_state") ?? "") == "active"
+            let .Some(be) = fresh.levels[OVERWORLD].level.block_entity(2, -60, 2) else { assert false; return }
+            assert be.data.get("total_mobs_spawned") == .Some(nbt.Tag.Int { value: 3 })
+            assert be.data.get("next_mob_spawns_at") == .Some(nbt.Tag.Long { value: 100000 })
+            let .Some(players) = be.data.get_list("registered_players") else { assert false; return }
+            assert players.len() == 1
+            assert players[0] == nbt.Tag.IntArray { value: [1, 2, 3, 4] }
+        }
+    }
+}
+
+test "a chest destroyed by a command and saved before the next tick is air, one chest and 64 stone after a restart" {
+    provide { coagulate.game.EntityHost } {
+        provide { std.sys.MemFs } {
+            let out: Vec<Outgoing> = []
+            let w = be_save_world(2)
+            let _ = w.perform_command("forceload add 0 0")
+            for k in 0..2 { w.tick(50 + k * 50, mut out) }
+            assert w.perform_command("setblock 2 -60 2 chest{Items:[{Slot:0b,id:\"minecraft:stone\",count:64}]}") == "Changed the block at 2, -60, 2"
+            w.tick(200, mut out)
+            assert w.perform_command("setblock 2 -60 2 air destroy") == "Changed the block at 2, -60, 2"
+            w.settle_queued_work(mut out)
+            let (n0, c0) = be_item_count(w, vanilla.id.item.STONE)
+            // Containers.dropItemStack splits the stack into random parts.
+            assert n0 >= 1 && c0 == 64
+            let fresh = be_restart(mut w, 2)?
+            for k in 0..3 { fresh.tick(5000 + k * 50, mut out) }
+            assert vanilla.block.name(vanilla.block.block_of(fresh.levels[OVERWORLD].level.block_at(2, -60, 2)) ?? 0) == .Some("minecraft:air")
+            let (n1, c1) = be_item_count(fresh, vanilla.id.item.STONE)
+            // Item entities near each other merge while they tick.
+            assert n1 >= 1 && n1 <= n0 && c1 == 64
+            assert be_item_count(fresh, vanilla.id.item.CHEST) == (1, 1)
+        }
+    }
+}

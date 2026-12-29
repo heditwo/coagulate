@@ -56,8 +56,25 @@ class ParityScheduleTest(unittest.TestCase):
             for batch in batches:
                 for a, b in combinations(batch, 2):
                     self.assertGreaterEqual(max(abs(x - y) for x, y in zip(a["pos"], b["pos"])), 32)
-            with self.assertRaisesRegex(ValueError, "duplicate timed pad"):
+            with self.assertRaisesRegex(ValueError, "duplicate block pad"):
                 queues(rows + [rows[0] | {"id": "duplicate"}])
+
+    def test_adjacent_placements_can_fill_later_batches(self):
+        rows = [{"id": str(i), "entry": "test:block", "pos": [8, 65, 8 + 16 * i],
+                 "group": "blocks", "variant": "placement"} for i in range(16)]
+        batches = queues(rows, 42)
+        self.assertEqual(batches, queues(rows[::-1], 42))
+        self.assertEqual([len(batch) for batch in batches["blocks/placement"]], [8, 8])
+        for _, _, batch in checked_schedule(rows, batches, {}):
+            for left, right in combinations(batch, 2):
+                self.assertGreaterEqual(abs(left["pos"][2] - right["pos"][2]), 32)
+
+    def test_placement_batch_count_does_not_change_debug_order(self):
+        rows = [{"id": str(i), "entry": "test:block", "pos": [8, 65, 8 + 16 * i],
+                 "group": "blocks", "variant": "placement"} for i in range(80)]
+        debug = [{"group": "blocks", "variant": "debug", "id": f"d{i}", "pos": [i * 2, 70, 1]}
+                 for i in range(400)]
+        self.assertEqual(queues(rows + debug, 42)["blocks/debug"], queues(debug, 42)["blocks/debug"])
 
     def test_compact_update_isolates_observed_cleanup_failure(self):
         rows = [{"id": f"block/{i}/update", "group": "blocks", "variant": "update",

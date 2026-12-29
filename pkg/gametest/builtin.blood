@@ -42,13 +42,13 @@ pub struct BuiltinTests {
     priv optional_failed: i32 = 0
     priv total: i32
     priv environment: Environment
-    priv activation: Activation = Activation {}
+    priv activation: BatchActivation = BatchActivation {}
     priv active: Vec<Active> = []
     priv events: Vec<TestEvent> = []
     priv batch_index: i32 = 0
 }
 
-priv fn start_batch<H: commands.Host>(mut tests: BuiltinTests, mut host: H) -> bool fails { InvalidInstance } {
+priv fn start_batch<H: commands.Host>(mut tests: BuiltinTests, mut host: H, mut runtime: EnvironmentRuntime) -> bool fails { InvalidInstance } {
     let batch = match tests.batches.next() {
         .Some(next) => next.clone(),
         .None => {
@@ -113,8 +113,8 @@ priv fn start_batch<H: commands.Host>(mut tests: BuiltinTests, mut host: H) -> b
         tests.events.push(.Loaded { name: name.text(), pos: placement.pos, rotation: placement.data.rotation })
         tests.active.push(Active { index, placement, run })
     }
-    tests.activation.teardown(mut host)
-    tests.activation = tests.environment.activate(mut host, batch.dimension)?
+    end_environment(mut tests.activation, mut host, mut runtime)
+    begin_environment(mut tests.activation, mut host, mut runtime, tests.environment, batch.dimension)?
     tests.events.push(.BatchStarting { environment: batch.environment.clone(), index: batch.index, size: batch.tests.len() })
     let message = commands.translatable("commands.test.batch.starting", [.Str(batch.environment.clone()), .Int(batch.index.to_i64())])
     tests.source.success(mut host, message, true)
@@ -123,10 +123,11 @@ priv fn start_batch<H: commands.Host>(mut tests: BuiltinTests, mut host: H) -> b
 
 priv fn start_builtin<H: commands.Host>(mut host: H, source: commands.Source, names: [core.Identifier], instances: [Instance],
         rotation: Rotation, copies: i32, per_row: i32, retries: RetryOptions, verify: bool) -> Option<BuiltinTests> fails { InvalidInstance } {
-    start_selection(mut host, source, names, instances, rotation, copies, per_row, retries, verify, [])?
+    let runtime = EnvironmentRuntime {}
+    start_selection(mut host, mut runtime, source, names, instances, rotation, copies, per_row, retries, verify, [])?
 }
 
-priv fn start_selection<H: commands.Host>(mut host: H, source: commands.Source, names: [core.Identifier], instances: [Instance],
+priv fn start_selection<H: commands.Host>(mut host: H, mut runtime: EnvironmentRuntime, source: commands.Source, names: [core.Identifier], instances: [Instance],
         rotation: Rotation, copies: i32, per_row: i32, retries: RetryOptions, verify: bool,
         existing: [(core.BlockPos, Rotation)]) -> Option<BuiltinTests> fails { InvalidInstance } {
     if !existing.is_empty() && existing.len() != instances.len() { fail InvalidInstance { field: "locations" } }
@@ -158,7 +159,7 @@ priv fn start_selection<H: commands.Host>(mut host: H, source: commands.Source, 
         let group = groups[groups.len() - 1 - i]
         let origin = if existing.is_empty() { command_origin(host, source, group.dimension)? } else { existing[group.tests[0]].0 }
         let environment = instances[group.tests[0]].resolve_environment()?
-        validate_environment_host(environment, host)?
+        validate_settings(environment, host, runtime.binding.is_some())?
         let batches = group.batches(if verify { 1 } else { copies })
         if verify {
             batches.verifying = true
@@ -174,25 +175,33 @@ priv fn start_selection<H: commands.Host>(mut host: H, source: commands.Source, 
         retries, total: count.to_i32(),
     }
     if !verify { source.success(mut host, commands.translatable("commands.test.run.running", [.Int(count)]), false) }
-    let _ = start_batch(mut tests, mut host)?
+    let _ = start_batch(mut tests, mut host, mut runtime)?
     .Some(tests)
 }
 
 pub fn BuiltinTests.tick<H: commands.Host>(mut tests: BuiltinTests, mut host: H) -> bool fails { InvalidInstance } {
-    tick_batch(mut tests, mut host, TestFunctions {}, { run, _, ready => run.advance(ready, Signals {}) })?
+    let reporter = Reporter {}
+    let runtime = EnvironmentRuntime {}
+    tick_batch(mut tests, mut host, mut runtime, mut reporter, TestFunctions {}, { run, _, ready => run.advance(ready, Signals {}) })?
 }
 
-priv fn tick_batch<H: commands.Host>(mut tests: BuiltinTests, mut host: H, functions: TestFunctions,
+priv fn tick_batch<H: commands.Host>(mut tests: BuiltinTests, mut host: H, mut runtime: EnvironmentRuntime,
+        mut reporter: Reporter, functions: TestFunctions,
         advance: (mut Run, mut H, bool) -> RunStep) -> bool fails { InvalidInstance } {
     tests.events.clear()
+    reporter.logs.clear()
     if tests.active.is_empty() { return false }
-    for i in 0..tests.active.len() { tick_attempt(mut tests, mut host, i, functions, advance)? }
-    if tests.batches.verifying && (tests.required_failed != 0 || tests.optional_failed != 0) {
-        tests.activation.teardown(mut host)
-        let dimension = tests.batches.group.dimension
-        for (x, z) in host.forced_chunks(dimension) {
-            let _ = host.set_chunk_forced(dimension, x, z, false)
+    let halting = false
+    for i in 0..tests.active.len() {
+        tick_attempt(mut tests, mut host, mut reporter, i, functions, advance)?
+        let progress = tests.active[i].run.progress()
+        if tests.batches.verifying && progress.done && progress.failed {
+            end_environment(mut tests.activation, mut host, mut runtime)
+            release_chunks(mut host, tests.batches.group.dimension)
+            halting = true
         }
+    }
+    if halting {
         tests.active.clear()
         return false
     }
@@ -201,20 +210,17 @@ priv fn tick_batch<H: commands.Host>(mut tests: BuiltinTests, mut host: H, funct
     }
     tests.events.push(.BatchFinished { environment: tests.batches.group.environment.clone(), index: tests.batch_index })
     if !tests.batches.verifying { tests.active.clear() }
-    let dim = tests.batches.group.dimension
-    for (x, z) in host.forced_chunks(dim) {
-        let _ = host.set_chunk_forced(dim, x, z, false)
-    }
-    if start_batch(mut tests, mut host)? { return true }
+    release_chunks(mut host, tests.batches.group.dimension)
+    if start_batch(mut tests, mut host, mut runtime)? { return true }
     if !tests.scheduled.is_empty() {
-        tests.activation.teardown(mut host)
+        end_environment(mut tests.activation, mut host, mut runtime)
         tests.reruns = std.mem.take(mut tests.scheduled)
         tests.group_start = 0
         while (try tests.scheduled_groups.pop()).ok() is .Some(plan) { tests.pending.push(plan) }
-        return start_batch(mut tests, mut host)?
+        return start_batch(mut tests, mut host, mut runtime)?
     }
     tests.active.clear()
-    tests.activation.teardown(mut host)
+    end_environment(mut tests.activation, mut host, mut runtime)
     let summary = commands.translatable("commands.test.summary", [.Int(tests.total.to_i64())]).with_color("white")
     tests.source.success(mut host, summary, true)
     if tests.required_failed != 0 {
@@ -226,4 +232,10 @@ priv fn tick_batch<H: commands.Host>(mut tests: BuiltinTests, mut host: H, funct
         tests.source.send_system(mut host, commands.translatable("commands.test.summary.optional_failed", [.Int(tests.optional_failed.to_i64())]))
     }
     false
+}
+
+priv fn release_chunks<H: commands.Host>(mut host: H, dimension: str) {
+    for (x, z) in host.forced_chunks(dimension) {
+        let _ = host.set_chunk_forced(dimension, x, z, false)
+    }
 }

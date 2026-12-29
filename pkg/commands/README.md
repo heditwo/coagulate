@@ -66,9 +66,9 @@ execute: as, at, positioned, rotated, facing, align, anchored, in, store (score,
 
 ## Known gaps (failing parity until fixed)
 
-- debug, perf and jfr: the commands exist; the profiling Host ops (profiler, metrics, JFR, trace file) have default no-op bodies until the server wires them. perf stop delivers the stopped and report messages during the command, not from the next tick and IO thread as vanilla does.
-- waypoint: connections use the transmitter icon without the team colour that `Waypoint.Icon.cloneAndAssignStyle` adds when the icon has no colour; transmitters and receivers iterate in insertion order, while vanilla iterates HashSets.
-- Not yet ported: datapack, reload, fetchprofile (vanilla answers it later, from another thread), place.
+- perf and jfr: the commands exist; the metrics recording and JFR Host ops have default no-op bodies (the server wires only the /debug profiler, the trace file and the filename stamp). perf stop delivers the stopped and report messages during the command, not from the next tick and IO thread as vanilla does.
+- waypoint: transmitters and receivers iterate in insertion order, while vanilla iterates HashSets.
+- Not yet ported: fetchprofile (vanilla answers it later, from another thread), place.
 - loot: kill sees only the type, position, tags and score holder of the entities.
 - compute, data modify ... compute and execute if predicate: entities in the loot context have only their type, position, tags and score holder (the server's full loot data is not wired yet); clocks and locations are not in the context.
 - item: slots of entities other than players answer nothing until the entities lead's slots exist; item modifiers get no this_entity loot data and no level random yet.

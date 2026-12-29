@@ -9,6 +9,30 @@ from unittest.mock import patch
 from harness.diff import parity_cycle as cycle
 
 
+class MemoryTest(unittest.TestCase):
+    def test_available_memory_is_not_free_memory_or_swap(self):
+        with patch.object(Path, "read_text", return_value="MemFree: 123 kB\nMemAvailable:  456 kB\nSwapFree: 789 kB"):
+            self.assertEqual(cycle.available_memory_kib(), 456)
+        for text in ("MemFree: 100 kB", "MemAvailable: 1 MB", "MemAvailable: -1 kB"):
+            with patch.object(Path, "read_text", return_value=text), self.assertRaises(ValueError):
+                cycle.available_memory_kib()
+
+    def test_pressure_clears_before_deadline(self):
+        with (patch.object(cycle, "available_memory_kib", side_effect=[100, cycle.MIN_AVAILABLE_KIB]),
+              patch.object(cycle, "time") as clock):
+            clock.time.side_effect = [0, 0, 15]
+            self.assertTrue(cycle.ready_for_batch(60))
+            clock.sleep.assert_called_once_with(15)
+
+    def test_pressure_exhausts_only_remaining_budget(self):
+        with (patch.object(cycle, "available_memory_kib", return_value=0) as memory,
+              patch.object(cycle, "time") as clock):
+            clock.time.side_effect = [20, 21, 23]
+            self.assertFalse(cycle.ready_for_batch(23))
+            clock.sleep.assert_called_once_with(2)
+            memory.assert_called_once()
+
+
 class CycleTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -16,6 +40,7 @@ class CycleTest(unittest.TestCase):
         binary.parent.mkdir(parents=True)
         binary.write_bytes(b"test")
         self.enterContext(patch.dict(cycle.os.environ))
+        self.enterContext(patch.object(cycle, "available_memory_kib", return_value=cycle.MIN_AVAILABLE_KIB))
         self.enterContext(patch.object(cycle.parity_lab, "PROJECT", "test"))
         self.enterContext(patch.object(cycle.parity_lab.orchestrate, "HARNESS", str(root)))
         self.enterContext(patch.object(cycle.shutil, "disk_usage", return_value=type("Disk", (), {"free": 2**40})))
@@ -28,6 +53,32 @@ class CycleTest(unittest.TestCase):
                 cycle.run(out, "12345678", float("inf"))
             draw.assert_not_called()
         self.assertFalse(out.exists())
+
+    def test_candidate_checks_respect_the_remaining_budget(self):
+        lab = cycle.parity_lab
+        image = "sha256:" + "a" * 64
+        with (patch.object(lab.orchestrate, "compose") as compose,
+              patch.object(cycle.subprocess, "check_output") as check,
+              patch.object(cycle.time, "time", return_value=100)):
+            compose.return_value.stdout = b"b" * 64
+            for deadline, limits in ((None, [15, 60]), ("130", [15, 30]), ("100.5", [0.5, 0.5])):
+                with self.subTest(deadline=deadline):
+                    if deadline is None:
+                        cycle.os.environ.pop("COAGULATE_CYCLE_DEADLINE", None)
+                    else:
+                        cycle.os.environ["COAGULATE_CYCLE_DEADLINE"] = deadline
+                    check.reset_mock()
+                    check.side_effect = [image, "digest  /usr/local/bin/coagulate"]
+                    self.assertEqual(lab.candidate_image_id(dict(cycle.os.environ)), image)
+                    cycle.verify_binary(image, "digest")
+                    self.assertEqual([call.kwargs["timeout"] for call in check.call_args_list], limits)
+            check.reset_mock()
+            cycle.os.environ["COAGULATE_CYCLE_DEADLINE"] = "100"
+            with self.assertRaisesRegex(TimeoutError, "sampling deadline"):
+                lab.candidate_image_id(dict(cycle.os.environ))
+            with self.assertRaisesRegex(TimeoutError, "sampling deadline"):
+                cycle.verify_binary(image, "digest")
+            check.assert_not_called()
 
     def test_only_current_verified_batches_count(self):
         def row(key, group):
@@ -135,8 +186,11 @@ class CycleTest(unittest.TestCase):
         with (patch.object(cycle.parity_report, "all_probes", return_value=rows),
               patch.object(cycle.parity_lab, "run", side_effect=run),
               patch.object(cycle, "verify_binary"),
-              patch.object(cycle.time, "time", side_effect=[1, 2, 3])):
+              patch.object(cycle, "available_memory_kib", side_effect=[cycle.MIN_AVAILABLE_KIB] * 2 + [0]),
+              patch.object(cycle, "time") as clock):
+            clock.time.side_effect = [1, 2, 2.5, 2.5, 3]
             cycle.run(out, "12345678", 3)
+            clock.sleep.assert_called_once_with(0.5)
         data = json.loads((out / "latest.json").read_text())
         self.assertEqual(data["stop_reason"], "deadline")
         selected = json.loads((out / "selection.json").read_text())["probes"]

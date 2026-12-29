@@ -35,7 +35,12 @@ x570-run python3 -m harness.suite fast --real-client
 ~~~
 
 Use Java 25 and Docker Compose. Run one suite at a time. The private project
-is `coagulate-testsuite`. The lab uses an internal network and a 1 GiB vanilla
+is `coagulate-testsuite`. The suite holds the machine-local suite lock
+from setup through cleanup. Setup, each scenario and cleanup take the
+Compose lock separately. A coverage run keeps the scenario lock until
+the JaCoCo dump ends. If a lock is busy, the operation fails before it
+can change another runner's containers.
+The lab uses an internal network and a 1 GiB vanilla
 heap. Each lane starts with a new world. The suite uses the harness profiles,
 prelude, proxy, trace checks and comparison rules. The runner has a time
 limit of five minutes for joinkit or ten minutes for a real client, plus
@@ -380,6 +385,11 @@ For `gametests`, use a fresh flat world for each rotation. Run the setup
 commands with the clock frozen. Read the test instance block at each
 specified tick. Verify its test ID, rotation and status. A finished test
 with an error message is a failure. A missing block is also a failure.
+To check a scheduled batch, run
+`python3 -m harness.suite.gametest_reads "$results/0015" 180 --candidate-image "$image"`.
+Use the scheduled folder, rotation and expected Docker image ID. The
+reader checks the selection, schedule, both scenarios, six reads per
+lane and the saved test blocks. It does not change the score.
 Run the same four command cases on two vanilla servers with
 `x570-run python3 -m harness.suite nightly --self --area commands --match 'always-pass-*'`.
 Use `--match always-pass` to check the default rotation without optional
@@ -460,6 +470,9 @@ saved worlds, candidate identity or overall parity.
 Add `--variant debug` for the debug grid. The server must load each
 chunk once, wait 40 ticks and read the generated cells without
 `setblock`. In this preset the weather rule is already false.
+For debug and placement runs, add `--saved-cells` to read each target
+from both saved worlds. The state must match the probe and the lane's
+`saved-blocks.json`. This check covers only the selected positions.
 
 For `update`, `gravity`, `water` and `random_tick`, use a manifest with
 `client: true`. Use `--size 1` or one state ID for a standard `random_tick` run.

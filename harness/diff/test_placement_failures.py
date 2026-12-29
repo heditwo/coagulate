@@ -120,7 +120,20 @@ class PlacementFailuresTest(unittest.TestCase):
             with self.subTest(servers=servers):
                 report = self.report(servers)
                 self.assertEqual(report["missing_reads"], [(self.middle, "live", 0)])
+                self.assertEqual(report["missing_reads_by_server"],
+                                 {s: [(self.middle, "live", 0)] if s in servers else []
+                                  for s in ("java-ref", "coagulate")})
                 self.assertEqual([row["status"] for row in report["parity"]], ["pass", "missing", "pass"])
+
+    def test_missing_saves_keep_lane_identity_without_guessing(self):
+        absent = {"kind": "world", "key": "saved block", "probe_id": self.middle, "actual": None}
+        report = self.report(("coagulate",), absent, absent | {"server": "java-ref"},
+                             absent | {"server": "java-ref"})
+        live = (self.middle, "live", 0)
+        saved = (self.middle, "save", 0)
+        self.assertEqual(report["missing_reads"], [live, saved])
+        self.assertEqual(report["missing_reads_by_server"],
+                         {"java-ref": [saved], "coagulate": [live], "unknown": [saved]})
 
     def test_unassigned_world_difference_still_fails_neighbors(self):
         world = {"kind": "world", "key": "chunk", "field": "block_ticks"}

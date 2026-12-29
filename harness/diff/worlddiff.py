@@ -69,8 +69,11 @@ def canonical_chunk(chunk: dict) -> dict:
                     if skey == "block_states":
                         out[f"block_encoding/{y}"] = svalue
                         states = anvil.unpack_palette(svalue, 4096, 4)
-                        names = {id(entry): full_state(entry) for entry in svalue["palette"]}
-                        out[f"blocks/{y}"] = [names[id(state)] for state in states]
+                        if len(svalue["palette"]) == 1:
+                            out[f"blocks/{y}"] = [full_state(states[0])] * len(states)
+                        else:
+                            names = {id(entry): full_state(entry) for entry in svalue["palette"]}
+                            out[f"blocks/{y}"] = [names[id(state)] for state in states]
                     elif skey == "biomes":
                         out[f"biome_encoding/{y}"] = svalue
                         out[f"biomes/{y}"] = anvil.unpack_palette(svalue, anvil.biome_entries(svalue), 1)

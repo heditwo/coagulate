@@ -93,6 +93,13 @@ pub struct Player {
     flying: bool = false
     /// A move packet came since the last client_tick_end.
     moved_this_tick: bool = false
+    /// ServerGamePacketListenerImpl.firstGoodX/Y/Z: the position at the start of the connection tick.
+    first_good_x: f64 = 0.0
+    first_good_y: f64 = 0.0
+    first_good_z: f64 = 0.0
+    /// receivedMovePacketCount and knownMovePacketCount.
+    received_moves: u64 = 0
+    known_moves: u64 = 0
     /// Ticks played (play_time and the other time statistics).
     stats_ticks: u64 = 0
     teleport_seq: i32 = 0
@@ -492,6 +499,7 @@ pub fn World.join_saved(mut w: World, conn: u64, joined: coagulate.session.Joine
         entity_id, hardcore: s.hardcore, max_players: s.max_players.to_i32(),
         view_distance: s.view_distance.to_i32(), simulation_distance: s.simulation_distance.to_i32(),
         dimension_type: w.level_dimension_type_id(li), dimension: w.levels[li].key.clone(), game_mode: mode, is_flat: w.is_flat_world(), sea_level: w.level_sea_level(li),
+        reduced_debug_info: w.core.rules.flag("reduced_debug_info"), show_death_screen: !w.core.rules.flag("immediate_respawn"), limited_crafting: w.core.rules.flag("limited_crafting"),
     }))
     payloads.push(coagulate.packets.change_difficulty(s.difficulty, s.difficulty_locked))
     payloads.push(coagulate.packets.player_abilities(abilities_flags(mode, p.flying), 0.05, 0.1))
@@ -697,6 +705,51 @@ priv fn await_teleport(mut p: Player, m: coagulate.inbound.Move, mut payloads: V
     }
 }
 
+/// ServerGamePacketListenerImpl.resetPosition.
+pub fn Player.reset_good_position(mut p: Player) {
+    p.first_good_x = p.x
+    p.first_good_y = p.y
+    p.first_good_z = p.z
+}
+
+/// handlePlayerPositionChange: clampHorizontal and clampVertical, and the angles wrapped.
+priv fn clamped(m: coagulate.inbound.Move) -> coagulate.inbound.Move {
+    let c = m
+    if c.has_pos {
+        c.x = std.f64.clamp(c.x, -3.0e7, 3.0e7)
+        c.y = std.f64.clamp(c.y, -2.0e7, 2.0e7)
+        c.z = std.f64.clamp(c.z, -3.0e7, 3.0e7)
+    }
+    if c.has_rot {
+        c.yaw = core.wrap_degrees(c.yaw)
+        c.pitch = core.wrap_degrees(c.pitch)
+    }
+    c
+}
+
+/// handlePlayerPositionChange's speed check: more than 100 square blocks per move packet
+/// beyond the expected movement since the start of the tick teleports the player back.
+/// Coagulate gap: the expected movement (getDeltaMovement) is zero and elytra flight is not modeled.
+priv fn World.moved_too_quickly(mut w: World, i: u64, m: coagulate.inbound.Move, mut payloads: Vec<Vec<u8>>) -> bool {
+    if w.players[i].connection_ticks == 0 { w.players[i].reset_good_position() }
+    if w.core.frozen { return false }
+    w.players[i].received_moves += 1
+    let delta = std.num.max(1u64, w.players[i].received_moves - w.players[i].known_moves)
+    let packets = if delta > 5 { 1u64 } else { delta }
+    if !w.core.rules.flag("player_movement_check") || !m.has_pos { return false }
+    let (gx, gy, gz) = (w.players[i].first_good_x, w.players[i].first_good_y, w.players[i].first_good_z)
+    let (dx, dy, dz) = (m.x - gx, m.y - gy, m.z - gz)
+    if dx * dx + dy * dy + dz * dz <= 100.0 * packets.to_f64() { return false }
+    w.core.warnings.push("${w.players[i].name} moved too quickly! ${java_double(dx)},${java_double(dy)},${java_double(dz)}")
+    let id = if w.players[i].teleport_seq + 1 == std.i32.MAX { 0 } else { w.players[i].teleport_seq + 1 }
+    w.players[i].teleport_seq = id
+    w.players[i].pending_teleport = id
+    w.players[i].awaiting_since = w.players[i].connection_ticks
+    let p = w.players[i]
+    payloads.push(coagulate.packets.player_position(coagulate.packets.Teleport { id, x: p.x, y: p.y, z: p.z, yaw: p.yaw, pitch: p.pitch }))
+    true
+}
+
 priv fn apply_move(w: Core, slot: LevelSlot, mut p: Player, m: coagulate.inbound.Move, mut payloads: Vec<Vec<u8>>) {
     // Vanilla ignores movement until the client confirms the last teleport.
     if p.pending_teleport != 0 {
@@ -795,11 +848,20 @@ pub fn World.play(mut w: World, conn: u64, packet: coagulate.inbound.PlayIn, now
                     if w.players[i].pending_teleport != 0 {
                         await_teleport(mut w.players[i], m, mut payloads)
                     } else if !w.sleeping_move(i, m, mut payloads) {
-                        let (fx, fy, fz, was_on_ground) = (w.players[i].x, w.players[i].y, w.players[i].z, w.players[i].on_ground)
+                        let c = clamped(m)
                         let li = w.players[i].level
-                        apply_move(w.core, w.levels[li], mut w.players[i], m, mut payloads)
-                        w.player_moved(i, fx, fy, fz, was_on_ground)
-                        w.gameplay_flush(mut out)
+                        if w.levels[li].entities.player_ride(w.players[i].entity_id).is_some() {
+                            // A passenger only turns: its position follows the vehicle.
+                            if c.has_rot {
+                                w.players[i].yaw = c.yaw
+                                w.players[i].pitch = c.pitch
+                            }
+                        } else if !w.moved_too_quickly(i, c, mut payloads) {
+                            let (fx, fy, fz, was_on_ground) = (w.players[i].x, w.players[i].y, w.players[i].z, w.players[i].on_ground)
+                            apply_move(w.core, w.levels[li], mut w.players[i], c, mut payloads)
+                            w.player_moved(i, fx, fy, fz, was_on_ground)
+                            w.gameplay_flush(mut out)
+                        }
                     }
                 }
             }
@@ -834,7 +896,11 @@ pub fn World.play(mut w: World, conn: u64, packet: coagulate.inbound.PlayIn, now
             w.gameplay_sync(i)
         },
         .ChangeGameMode(mode) => w.game_mode_switch(i, mode),
-        .Gameplay { id, body } => w.gameplay_packet(i, id, body, mut out),
+        .Gameplay { id, body } => {
+            w.gameplay_packet(i, id, body, mut out)
+            // Level.addFreshEntity: the drops of a packet (broken blocks, Q, menus) join the level at once.
+            w.take_gameplay_drops(mut out)
+        },
         .Raw { id, body } => w.systems_packet(i, id, body, now_ms, mut out),
         .Ignored => {},
     }
@@ -957,7 +1023,10 @@ pub fn World.tick(mut w: World, now_ms: u64, mut out: Vec<Outgoing>) needs { blo
     let connection_ticks: Vec<Vec<Vec<u8>>> = []
     for i in 0..w.players.len() {
         let own: Vec<Vec<u8>> = []
+        // ServerPlayer.doTick: baseTick handles the portal, aiStep then finds the portal blocks.
+        w.player_portal_handle(i, mut out)
         w.gameplay_connection_tick(i, mut own, mut out)
+        w.player_portal_scan(i, mut out)
         connection_ticks.push(own)
     }
     let k: u64 = 0

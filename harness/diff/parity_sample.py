@@ -10,6 +10,12 @@ from random import Random
 SAMPLE_SIZE = 2500
 
 
+def valid_stop(reason, unstarted):
+    if reason == "queues_exhausted":
+        return unstarted == 0
+    return reason in ("deadline", "disk_space") and unstarted > 0
+
+
 def sample_digest(sample):
     return hashlib.sha256(json.dumps(sample, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 

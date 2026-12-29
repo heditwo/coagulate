@@ -59,6 +59,16 @@ def persistent_data(directory):
     return override
 
 
+def with_cleanup(run):
+    def clean(args, out, env):
+        try:
+            return run(args, out, env)
+        finally:
+            orchestrate.compose("rm", "-sfv", "coagulate", env=env)
+
+    return clean
+
+
 if __name__ == "__main__":
     path = Path(sys.argv[1])
     orchestrate.copy_world = restart_after(orchestrate.copy_world, path)
@@ -67,7 +77,5 @@ if __name__ == "__main__":
     else:
         with tempfile.TemporaryDirectory(dir=path.parent.parent) as work:
             os.environ["COMPOSE_FILE"] += ":" + str(persistent_data(Path(work)))
-            try:
-                orchestrate.main()
-            finally:
-                orchestrate.compose("rm", "-sfv", "coagulate", env=os.environ)
+            orchestrate.run_locked = with_cleanup(orchestrate.run_locked)
+            orchestrate.main()

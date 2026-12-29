@@ -104,6 +104,19 @@ class PublishTest(unittest.TestCase):
             self.publish()
         self.assertFalse(self.output.exists())
 
+    def test_stop_reason_matches_unstarted_count(self):
+        for reason, unstarted in (("deadline", 0), ("disk_space", 0), ("queues_exhausted", 1)):
+            with (self.subTest(reason=reason), patch.dict(self.latest, stop_reason=reason, unsupported=1 - unstarted),
+                  patch.dict(self.latest["missing_by_reason"], unsupported=1 - unstarted, unstarted=unstarted),
+                  self.assertRaisesRegex(ValueError, "missing probe counts")):
+                self.publish()
+        self.ledger.assert_not_called()
+        self.assertFalse(self.output.exists())
+        for reason, unstarted in (("deadline", 1), ("disk_space", 1), ("queues_exhausted", 0)):
+            with (self.subTest(reason=reason), patch.dict(self.latest, stop_reason=reason, unsupported=1 - unstarted),
+                  patch.dict(self.latest["missing_by_reason"], unsupported=1 - unstarted, unstarted=unstarted)):
+                publisher.validate_execution(self.latest, self.binary)
+
     def test_inconsistent_missing_reasons_do_not_publish(self):
         for change in ({"batch_error": False}, {"unsupported": 0}, {"extra": 0},
                        {"unstarted": 1, "batch_error": -1}, {"incomplete_evidence": 1}):

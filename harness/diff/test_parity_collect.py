@@ -12,14 +12,20 @@ from harness.diff import parity_collect
 
 class LauncherTest(unittest.TestCase):
     def test_transfer_helper_stays_separate_from_the_pinned_source(self):
-        for archived, busy in ((False, ""), (True, ""), (True, "edge"), (True, "spawn")):
+        for archived, busy in ((False, ""), (True, ""), ("old", ""), (True, "edge"), (True, "spawn"),
+                               (True, "upload")):
             with self.subTest(archived=archived, busy=busy), TemporaryDirectory() as directory:
                 root = Path(directory)
                 tools = root / ".local/share/coagulate/bin"
                 tools.mkdir(parents=True)
                 for name, command in {
                     "git": 'case "$*" in *--show-toplevel*) pwd;; archive*) tar -C archive -cf - .;; *) echo 12345678;; esac',
-                    "blood": 'touch "$4"',
+                    "blood": """
+                        set -eu
+                        touch "$4"
+                        printf 'exit 99\n' >> "$HOME/launcher.sh"
+                        echo 'raise SystemExit(98)' > "$HOME/harness/diff/parity_collect.py"
+                    """,
                     "x570-run": """
                         set -eu
                         mkdir -p "$HOME/$5" "$HOME/locks"
@@ -31,7 +37,7 @@ class LauncherTest(unittest.TestCase):
                         fi
                         exec "$@"
                     """,
-                    "rsync": 'echo "$*" >> "$HOME/transfers"',
+                    "rsync": 'echo "$*" >> "$HOME/transfers"; if [[ "$BUSY" == upload ]]; then exit 23; fi',
                 }.items():
                     executable = tools / name
                     executable.write_text("#!/bin/bash\n" + command + "\n")
@@ -48,20 +54,27 @@ class LauncherTest(unittest.TestCase):
                     'from pathlib import Path\nPath("../published").touch()\n')
                 (root / "harness/diff").mkdir(parents=True)
                 helper = Path("harness/diff/parity_collect.py")
-                shutil.copyfile(parity_collect.__file__, (source if archived else root) / helper)
-                script = Path(parity_collect.__file__).with_name("parity_cycle.sh").resolve()
+                shutil.copyfile(parity_collect.__file__, root / helper)
+                if archived == "old":
+                    (source / helper).write_text("raise SystemExit(99)")
+                elif archived:
+                    shutil.copyfile(parity_collect.__file__, source / helper)
+                script = root / "launcher.sh"
+                shutil.copyfile(Path(parity_collect.__file__).with_name("parity_cycle.sh"), script)
                 result = subprocess.run(["bash", script], cwd=root, timeout=10,
                                         env={"HOME": str(root), "PATH": "/usr/bin:/bin", "MISE_QUIET": "1", "BUSY": busy})
                 run, = (root / ".cache/coagulate/scratch/harness/parity-cycle").glob("*-12345678")
-                self.assertEqual(result.returncode, 75 if busy else 0)
+                self.assertEqual(result.returncode, 23 if busy == "upload" else 75 if busy else 0)
                 self.assertEqual((root / "started").exists(), not busy)
                 if busy:
                     self.assertFalse((run / "published").exists())
                     self.assertEqual(len((root / "transfers").read_text().splitlines()), 1)
                     continue
                 self.assertTrue((run / "published").exists())
-                self.assertEqual((run / "source" / helper).exists(), archived)
-                self.assertEqual((run / helper.name).exists(), not archived)
+                self.assertEqual((run / "source" / helper).exists(), bool(archived))
+                self.assertEqual((run / helper.name).exists(), archived is not True)
+                if archived == "old":
+                    self.assertEqual((run / "source" / helper).read_text(), "raise SystemExit(99)")
                 upload, download = (root / "transfers").read_text().splitlines()
                 self.assertIn("source.tar", upload)
                 self.assertIn("results/latest.json", download)
@@ -76,6 +89,20 @@ class CollectionTest(unittest.TestCase):
 
     def collect(self, status):
         return parity_collect.collect(Path("run"), "archive", status, 200)
+
+    def test_upload_retries_only_the_pinned_archive_until_the_deadline(self):
+        self.clock.time.side_effect = [100, 100, 110, 170]
+        self.transfer.side_effect = [subprocess.CompletedProcess([], code) for code in (255, 0)]
+        self.assertEqual(parity_collect.upload(Path("run"), "archive", 200), 0)
+        self.clock.sleep.assert_called_once_with(60)
+        self.assertEqual([call.kwargs["timeout"] for call in self.transfer.call_args_list], [90, 30])
+        for call in self.transfer.call_args_list:
+            self.assertEqual(call.args[0], ["rsync", "--mkpath", "--timeout=60", "-a",
+                                            "run/source.tar", "hedi@x570:archive/"])
+
+    def test_expired_upload_never_starts(self):
+        self.assertEqual(parity_collect.upload(Path("run"), "archive", 100), 30)
+        self.transfer.assert_not_called()
 
     def test_disconnect_waits_for_both_reports_without_restarting(self):
         self.transfer.side_effect = [subprocess.CompletedProcess([], code) for code in (255, 23, 0)]

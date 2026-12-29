@@ -15,6 +15,7 @@ import time
 
 from harness.diff.runner import Rcon
 from harness.joinkit.bot import Bot, BotError
+from harness.load.report import stage_counts, validate
 
 TICK_QUERY = re.compile(r"Average time per tick: ([0-9.]+)ms.*P50: ([0-9.]+)ms P95: ([0-9.]+)ms P99: ([0-9.]+)ms",
                         re.S)
@@ -27,7 +28,12 @@ def parse_tick_query(text: str) -> dict | None:
     match = TICK_QUERY.search(text or "")
     if not match:
         return None
-    mean, p50, p95, p99 = (float(v) for v in match.groups())
+    try:
+        mean, p50, p95, p99 = (float(v) for v in match.groups())
+    except ValueError:
+        return None
+    if not all(map(math.isfinite, (mean, p50, p95, p99))):
+        return None
     return {"mean_ms": mean, "p50_ms": p50, "p95_ms": p95, "p99_ms": p99}
 
 
@@ -69,10 +75,14 @@ class Walker(threading.Thread):
 
 def sample(rcon: Rcon, started: float, bots: list, walkers: list) -> dict:
     times = os.times()
-    return {"t": round(time.monotonic() - started, 1), "bots": len(bots),
-            "alive": sum(1 for b in bots if b.alive()), "tick": parse_tick_query(rcon.command("tick query")),
-            "swarm_cpu_s": round(times.user + times.system, 2),
-            "late_ticks": sum(w.late for w in walkers), "moves": sum(w.moves for w in walkers)}
+    result = {"t": round(time.monotonic() - started, 1), "bots": len(bots),
+              "alive": sum(1 for b in bots if b.alive()), "swarm_cpu_s": round(times.user + times.system, 2)}
+    reply = rcon.command("tick query")
+    result["tick"] = parse_tick_query(reply)
+    if result["tick"] is None:
+        result["tick_reply"] = reply
+    result.update(late_ticks=sum(w.late for w in walkers), moves=sum(w.moves for w in walkers))
+    return result
 
 
 def run(args) -> dict:
@@ -81,7 +91,7 @@ def run(args) -> dict:
     started = time.monotonic()
     report = {"server": args.server, "seed": args.seed, "stages": [], "joins": [], "errors": []}
     bots, walkers = [], []
-    for stage in [int(s) for s in args.stages.split(",")]:
+    for stage in stage_counts(args.stages):
         while len(bots) < stage:
             name = f"{args.prefix}{len(bots):03d}"
             bot = Bot(args.server, args.port, name, label=args.server, view_distance=args.view_distance)
@@ -134,6 +144,10 @@ def main() -> None:
     print(json.dumps({"server": args.server, "stages": [
         {"bots": s["bots"], "mean_ms": [x["tick"]["mean_ms"] for x in s["samples"] if x["tick"]]}
         for s in report["stages"]], "errors": report["errors"][:3]}))
+    try:
+        validate(report, args.server, stage_counts(args.stages))
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
 
 
 if __name__ == "__main__":

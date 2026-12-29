@@ -125,7 +125,7 @@ def candidate_image_id(env):
     if not re.fullmatch(r"[0-9a-f]{12,64}", container):
         raise ValueError("expected one running candidate container")
     image = subprocess.check_output(["docker", "container", "inspect", "--format", "{{.Image}}", container],
-                                    text=True, env=env, timeout=15).strip()
+                                    text=True, env=env, timeout=orchestrate.remaining_time(env, limit=15)).strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise ValueError("invalid candidate image ID")
     return image

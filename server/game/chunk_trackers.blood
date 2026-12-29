@@ -1,0 +1,167 @@
+// The level's DistanceManager trackers whose map order vanilla iterates in
+// ServerChunkCache.tickChunks: the natural spawn chunk counter (spawning chunks) and the
+// simulation chunk tracker (ticking chunks).
+namespace coagulate.game
+
+/// What the trackers of one level know: the trackers, and the sources they were last given.
+pub struct ChunkTrackers {
+    /// DistanceManager.simulationChunkTracker.
+    simulation: world.ChunkTracker = world.ChunkTracker.new(.Simulation)
+    /// DistanceManager.naturalSpawnChunkCounter (FixedPlayerDistanceChunkTracker(8)).
+    spawn_counter: world.ChunkTracker = world.ChunkTracker.new(.PlayerDistance { max: 8 })
+    /// The section each counted player was last added at (DistanceManager.addPlayer), by entity id.
+    sections: Map<i32, (i32, i32, i32)> = Map.new()
+    /// DistanceManager.playersPerChunk sizes, by ChunkPos.pack.
+    players_per_chunk: Map<i64, u64> = Map.new()
+    /// The forced chunks the simulation tracker has, by ChunkPos.pack.
+    forced: Set<i64> = Set.new()
+    /// The lowest level of the other simulation tickets (portal, dragon) of each chunk, by ChunkPos.pack.
+    others: Map<i64, i32> = Map.new()
+    /// The PLAYER_SIMULATION ticket level the player chunks have.
+    player_level: i32 = 0
+}
+
+/// ChunkMap.FORCED_TICKET_LEVEL.
+priv const FORCED_SIMULATION_LEVEL: i32 = 31
+
+/// TicketStorage.getTicketLevelAt(chunk, true) for the simulation tickets modelled here.
+priv fn ChunkTrackers.simulation_level(t: ChunkTrackers, node: i64) -> Option<i32> {
+    let player: Option<i32> = if (t.players_per_chunk.lookup(node) ?? 0) > 0 { .Some(t.player_level) } else { .None }
+    let forced: Option<i32> = if t.forced.contains(node) { .Some(FORCED_SIMULATION_LEVEL) } else { .None }
+    let lowest: Option<i32> = match (player, forced) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a, b)),
+        (.Some(a), .None) => .Some(a),
+        (.None, b) => b,
+    }
+    match (lowest, t.others.lookup(node)) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a, b)),
+        (.Some(a), .None) => .Some(a),
+        (.None, b) => b,
+    }
+}
+
+priv fn ChunkTrackers.refresh_simulation(mut t: ChunkTrackers, node: i64) {
+    t.simulation.set_source(node, t.simulation_level(node))
+}
+
+/// DistanceManager.removePlayer.
+priv fn ChunkTrackers.remove_player(mut t: ChunkTrackers, section: (i32, i32, i32)) {
+    let node = world.chunk_pos_pack(section.0, section.2)
+    let left = (t.players_per_chunk.lookup(node) ?? 1) - 1
+    if left > 0 {
+        t.players_per_chunk.insert(node, left)
+        return
+    }
+    let _ = t.players_per_chunk.remove(node)
+    t.spawn_counter.set_source(node, .None)
+    t.refresh_simulation(node)
+}
+
+/// DistanceManager.addPlayer.
+priv fn ChunkTrackers.add_player(mut t: ChunkTrackers, section: (i32, i32, i32)) {
+    let node = world.chunk_pos_pack(section.0, section.2)
+    t.players_per_chunk.insert(node, (t.players_per_chunk.lookup(node) ?? 0) + 1)
+    t.spawn_counter.set_source(node, .Some(0))
+    t.refresh_simulation(node)
+}
+
+/// Brings the trackers of level `li` to the players and forced chunks of this tick, with the
+/// calls that vanilla makes as they change (ChunkMap.move: removePlayer, then addPlayer, when the
+/// section changes), then runs their updates (ServerChunkCache.runDistanceManagerUpdates).
+pub fn World.sync_chunk_trackers(mut w: World, li: u64) {
+    let t = std.mem.replace(mut w.levels[li].chunks.trackers, ChunkTrackers {})
+    // DistanceManager.getPlayerTicketLevel: max(0, 31 - simulation distance).
+    let level = std.num.max(0, world.LEVEL_ENTITY_TICKING - std.num.clamp(w.core.settings.simulation_distance.to_i32(), 2, 32))
+    if level != t.player_level {
+        // TicketStorage.replaceTicketLevelOfType for PLAYER_SIMULATION.
+        t.player_level = level
+        for node in t.players_per_chunk.keys() { t.refresh_simulation(node) }
+    }
+    let spectators = w.core.rules.flag("spectators_generate_chunks")
+    let present: Map<i32, (i32, i32, i32)> = Map.new()
+    let order: Vec<i32> = []
+    for p in w.players {
+        // ChunkMap.skipPlayer, and a player in the credits has left the level.
+        if p.level != li || p.won_game || (p.game_mode == 3 && !spectators) { continue }
+        present.insert(p.entity_id, (chunk_of(p.x), (p.y.floor().to_i64() >> 4).to_i32(), chunk_of(p.z)))
+        order.push(p.entity_id)
+    }
+    for id in t.sections.keys() {
+        if !present.contains(id) {
+            let .Some(old) = t.sections.remove(id) else { continue }
+            t.remove_player(old)
+        }
+    }
+    for id in order {
+        let .Some(now) = present.lookup(id) else { continue }
+        match t.sections.lookup(id) {
+            .Some(old) => if old != now {
+                t.remove_player(old)
+                t.add_player(now)
+                t.sections.insert(id, now)
+            },
+            .None => {
+                t.add_player(now)
+                t.sections.insert(id, now)
+            },
+        }
+    }
+    let forced: Set<i64> = Set.new()
+    for key in w.levels[li].forced { let _ = forced.insert(world.chunk_pos_pack(world.key_x(key), world.key_z(key))) }
+    for node in t.forced.items_view().to_vec() {
+        if !forced.contains(node) {
+            let _ = t.forced.remove(node)
+            t.refresh_simulation(node)
+        }
+    }
+    for key in w.levels[li].forced {
+        let node = world.chunk_pos_pack(world.key_x(key), world.key_z(key))
+        if t.forced.insert(node) { t.refresh_simulation(node) }
+    }
+    let others: Map<i64, i32> = Map.new()
+    let others_order: Vec<i64> = []
+    for ticket in w.levels[li].chunks.map.tickets {
+        if !ticket.simulates || ticket.kind == .Forced { continue }
+        let node = world.chunk_pos_pack(ticket.x, ticket.z)
+        match others.lookup(node) {
+            .Some(l) => if ticket.level < l { others.insert(node, ticket.level) },
+            .None => {
+                others.insert(node, ticket.level)
+                others_order.push(node)
+            },
+        }
+    }
+    for node in t.others.keys() {
+        if !others.contains(node) {
+            let _ = t.others.remove(node)
+            t.refresh_simulation(node)
+        }
+    }
+    for node in others_order {
+        let level = others.lookup(node) ?? 0
+        if t.others.lookup(node) != .Some(level) {
+            t.others.insert(node, level)
+            t.refresh_simulation(node)
+        }
+    }
+    t.spawn_counter.run_all()
+    t.simulation.run_all()
+    w.levels[li].chunks.trackers = t
+}
+
+/// ChunkMap.collectSpawningChunks before its filter: the natural spawn chunk counter's chunks in
+/// its map order.
+pub fn World.spawn_candidate_chunks(w: World, li: u64) -> Vec<(i32, i32)> {
+    w.levels[li].chunks.trackers.spawn_counter.chunks_in_order()
+}
+
+/// DistanceManager.forEachEntityTickingChunk: the simulation tracker's chunks at entity-ticking
+/// levels, in its map order.
+pub fn World.entity_ticking_chunks(w: World, li: u64) -> Vec<(i32, i32)> {
+    let t = w.levels[li].chunks.trackers.simulation
+    let out: Vec<(i32, i32)> = []
+    for (x, z) in t.chunks_in_order() {
+        if t.level(world.chunk_pos_pack(x, z)) <= world.LEVEL_ENTITY_TICKING { out.push((x, z)) }
+    }
+    out
+}

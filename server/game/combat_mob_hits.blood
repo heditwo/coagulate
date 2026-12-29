@@ -76,7 +76,7 @@ priv fn World.push_player(mut w: World, gp: u64, d: core.Vec3) {
 /// when the hit hurt.
 pub fn World.apply_player_out(mut w: World, li: u64, o: entity.Out, mut failed: Vec<(i32, i32)>, mut deliveries: Vec<(u64, Vec<u8>)>) -> Option<entity.Out> {
     match o {
-        .PlayerAttacked { player, attacker, kind, amount, knockback, kx, kz } => {
+        .PlayerAttacked { player, attacker, kind, amount, knockback, kx, kz, throw_power } => {
             let .Some(j) = w.player_index_by_entity(player) else { return .None }
             let gp = gp_id(w, j)
             let src = w.gameplay_damage_source(li, entity.DamageSource { kind, entity: .Some(attacker), direct: .Some(attacker) })
@@ -98,6 +98,8 @@ pub fn World.apply_player_out(mut w: World, li: u64, o: entity.Out, mut failed: 
                 w.levels[li].entities.put(m)
             }
             w.apply_target_effects(li, effects)
+            // HoglinBase.hurtAndThrowTarget: the throw after the post-attack effects.
+            if throw_power > 0.0 { w.throw_player(li, gp, attacker, throw_power.to_f64()) }
             .None
         },
         .PlayerHurt { player, source, amount, push, resisted } => {
@@ -138,10 +140,22 @@ pub fn World.apply_player_out(mut w: World, li: u64, o: entity.Out, mut failed: 
             if name.is_empty() { return .None }
             let .Some(taken) = w.gameplay.take_player(gp) else { return .None }
             let p = taken
-            let from: Option<u64> = if source != 0 { .Some(source.to_u64()) } else { .None }
+            let from: Option<loot.EntityInfo> = if source != 0 { w.loot_entity_info(source.to_u64()) } else { .None }
             let _ = w.gameplay.add_player_effect_from(mut p, combat.visible_effect(name, duration, amplifier), from)
             w.gameplay.flush_living(mut p)
             w.gameplay.put_player(p)
+            .None
+        },
+        .PlayerIgnite { player, attacker, seconds, chance } => {
+            let .Some(j) = w.player_index_by_entity(player) else { return .None }
+            if chance is .Some(c) {
+                // Zombie.doHurtTarget: the roll only follows a hit that hurt, with the zombie's random.
+                if failed.contains((attacker, player)) { return .None }
+                if !w.levels[li].entities.roll_ignite_chance(attacker, c) { return .None }
+            }
+            // Coagulate gap: a burning arrow or small fireball whose hurt the player refuses keeps
+            // the fire; vanilla restores the old fire time.
+            w.gameplay.ignite_player(gp_id(w, j), seconds)
             .None
         },
         .EffectAroundPlayers { source, pos, radius, effect, display_limit, game_event } => {
@@ -170,6 +184,7 @@ priv fn World.effect_around_players(mut w: World, li: u64, source: i32, pos: cor
         .Some(e) => w.team_name_of(e.uuid.text()),
         .None => .None,
     }
+    let source_info: Option<loot.EntityInfo> = if source != 0 { w.loot_entity_info(source.to_u64()) } else { .None }
     for j in 0..w.players.len() {
         if w.players[j].level != li { continue }
         // Entity.isAlliedTo: the source and the player are on the same team.
@@ -191,8 +206,7 @@ priv fn World.effect_around_players(mut w: World, li: u64, source: i32, pos: cor
         }
         if survival && wants {
             let copy = combat.new_effect(name, effect.duration, effect.amplifier, combat.EffectShow { ambient: effect.ambient, particles: effect.visible, icon: effect.show_icon })
-            let from: Option<u64> = if source != 0 { .Some(source.to_u64()) } else { .None }
-            let _ = w.gameplay.add_player_effect_from(mut p, copy, from)
+            let _ = w.gameplay.add_player_effect_from(mut p, copy, source_info)
             affected.push(w.players[j].conn)
         }
         w.gameplay.flush_living(mut p)
@@ -209,8 +223,40 @@ priv fn World.team_name_of(w: World, holder: str) -> Option<str> {
 }
 
 /// LivingEntity.blockedByItem overrides of the ravager (stun or strong knockback) and the hoglin
-/// and zoglin (HoglinBase.throwTarget) when a player's shield blocks them. Coagulate gap: the
-/// entity code has no hook for them yet (#3370), so the player gets no push.
+/// and zoglin (HoglinBase.throwTarget) when a player's shield blocks them. Coagulate gap: vanilla
+/// runs them inside the hurt, before the hurt knockback; here they follow the hurt.
 pub fn World.attacker_blocked_by_item(mut w: World, attacker: i32, player: u64, damage: f32, fully: bool) {
-    let _ = (attacker, player, damage, fully)
+    let _ = (damage, fully)
+    let .Some(j) = w.player_index_by_entity(player.to_i32()) else { return }
+    let li = w.players[j].level
+    let gp = gp_id(w, j)
+    match w.levels[li].entities.mob_blocked_by_player_shield(attacker, player.to_i32()) {
+        .Push(v) => w.push_player(gp, v),
+        .Throw(power) => w.throw_player(li, gp, attacker, power.to_f64()),
+        .Nothing => {},
+    }
+}
+
+/// HoglinBase.throwTarget on a player: the attack knockback less the player's knockback
+/// resistance, the push angle and scales from the level random.
+priv fn World.throw_player(mut w: World, li: u64, gp: u64, attacker: i32, power: f64) {
+    let .Some(m) = w.levels[li].entities.get(attacker) else { return }
+    let (ax, az) = (m.pos.x, m.pos.z)
+    let .Some(p) = w.gameplay.players.get_view(gp) else { return }
+    let (px, pz) = (p.x, p.z)
+    let effective = power - w.gameplay.attribute_value(gp, "minecraft:knockback_resistance")
+    if effective <= 0.0 { return }
+    let xd = px - ax
+    let zd = pz - az
+    let r = w.levels[li].entities.random
+    let angle = (r.next_int_bound(21) - 10).to_f32()
+    let horizontal = effective * (r.next_float() * 0.5 + 0.2).to_f64()
+    let dist = std.f64.sqrt(xd * xd + zd * zd)
+    let (nx, nz): (f64, f64) = if dist < 1.0E-5f32.to_f64() { (0.0, 0.0) } else { (xd / dist * horizontal, zd / dist * horizontal) }
+    // Vec3.yRot takes the angle in radians; throwTarget passes degrees.
+    let cos = core.mth_cos(angle.to_f64()).to_f64()
+    let sin = core.mth_sin(angle.to_f64()).to_f64()
+    let vertical = effective * r.next_float().to_f64() * 0.5
+    w.levels[li].entities.random = r
+    w.push_player(gp, core.Vec3 { x: nx * cos + nz * sin, y: vertical, z: nz * cos - nx * sin })
 }

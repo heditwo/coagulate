@@ -66,7 +66,6 @@ def validate_execution(latest, binary):
     started = datetime.fromisoformat(latest["started_at"])
     verified, unsupported = latest.get("verified_rows"), latest.get("unsupported")
     if (started.tzinfo is None or started > datetime.fromisoformat(latest["at"])
-            or latest.get("stop_reason") not in ("queues_exhausted", "deadline", "disk_space")
             or type(verified) is not int or type(unsupported) is not int
             or not 0 <= unsupported <= latest["missing"]
             or not latest["sampled"] - latest["missing"] <= verified <= latest["sampled"] - unsupported):
@@ -78,7 +77,7 @@ def validate_execution(latest, binary):
             or sum(reasons.values()) != latest["missing"]
             or reasons["unsupported"] != unsupported
             or reasons["incomplete_evidence"] != verified - (latest["sampled"] - latest["missing"])
-            or (latest["stop_reason"] == "queues_exhausted" and reasons["unstarted"])):
+            or not parity_sample.valid_stop(latest.get("stop_reason"), reasons["unstarted"])):
         raise ValueError("Invalid missing probe counts")
 
 

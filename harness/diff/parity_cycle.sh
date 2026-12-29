@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Parse the whole cycle before the build. The worktree can change during a run.
+{
 set -euo pipefail
 export MISE_QUIET=1 PYTHONDONTWRITEBYTECODE=1
 export PATH="$HOME/.local/share/coagulate/bin:$HOME/.blood/bin:$PATH"
@@ -15,8 +17,8 @@ run="$base/$stamp"
 mkdir "$run" "$run/source"
 git archive "$commit" | tar -xC "$run/source"
 collector="$run/source/harness/diff/parity_collect.py"
-if [[ ! -f "$collector" ]]; then
-    # Older main archives predate the standalone transfer helper.
+if ! cmp -s harness/diff/parity_collect.py "$collector"; then
+    # Keep the launcher's transfer interface outside older pinned archives.
     collector="$run/parity_collect.py"
     cp harness/diff/parity_collect.py "$collector"
 fi
@@ -32,7 +34,7 @@ checksum=$(sha256sum "$run/source.tar" | cut -d' ' -f1)
 # The trace guard requires scratch. x570-run excludes build directories on return.
 remote=".cache/coagulate/scratch/harness/parity-cycle/build/$stamp"
 printf '%s\n' "hedi@x570:$remote" >"$run/evidence-location"
-rsync --mkpath -a "$run/source.tar" "hedi@x570:$remote/"
+python3 "$collector" "$run" "$remote" upload "$deadline"
 status=0
 x570-run bash -c '
     export MISE_QUIET=1 PYTHONDONTWRITEBYTECODE=1
@@ -56,4 +58,5 @@ x570-run bash -c '
 ' cycle "$remote" "$checksum" "$short" "$deadline" || status=$?
 cd "$run/source"
 python3 "$collector" "$run" "$remote" "$status" "$deadline"
-python3 -m harness.diff.parity_publish "$run" "$short"
+exec python3 -m harness.diff.parity_publish "$run" "$short"
+}

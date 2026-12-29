@@ -63,6 +63,49 @@ class LockProjectTest(unittest.TestCase):
             held.close()
 
 
+class LockReleaseTest(unittest.TestCase):
+    def run_main_failing(self, d, **failures):
+        real = run_scenarios.lock_project
+        lab = mock.Mock()
+        for step, error in failures.items():
+            if step in ("up", "down", "wait_for_area"):
+                getattr(lab, step).side_effect = error
+        patches = [
+            mock.patch.object(run_scenarios, "lock_project", side_effect=lambda p: real(p, d)),
+            mock.patch.object(run_scenarios, "check_project", side_effect=failures.get("check_project")),
+            mock.patch.object(run_scenarios, "start_run", side_effect=failures.get("start_run"), return_value=d),
+            mock.patch.object(run_scenarios, "Lab", side_effect=failures.get("Lab"), return_value=lab),
+            mock.patch.object(run_scenarios, "run_scenario"),
+            mock.patch.object(sys, "argv", ["run_scenarios.py", "x/a.txt"]),
+        ]
+        for patch in patches:
+            patch.start()
+        kept = None
+        try:
+            run_scenarios.main()
+        except BaseException as e:  # noqa: BLE001
+            kept = e
+        finally:
+            for patch in patches:
+                patch.stop()
+        self.assertIsNotNone(kept)
+        return kept
+
+    def test_the_lock_is_free_after_any_failure_while_the_traceback_is_kept(self):
+        for step in ["check_project", "start_run", "Lab", "up", "wait_for_area", "down"]:
+            with tempfile.TemporaryDirectory() as d:
+                kept = self.run_main_failing(d, **{step: RuntimeError(step)})
+                self.assertIsNotNone(kept.__traceback__)
+                again = run_scenarios.lock_project("coagulate-blocks", d)
+                again.close()
+
+    def test_the_lock_is_free_when_the_run_and_the_cleanup_both_fail(self):
+        with tempfile.TemporaryDirectory() as d:
+            kept = self.run_main_failing(d, wait_for_area=RuntimeError("area"), down=RuntimeError("down"))
+            self.assertIsNotNone(kept.__traceback__)
+            run_scenarios.lock_project("coagulate-blocks", d).close()
+
+
 class SharedLockTest(unittest.TestCase):
     def test_the_harness_runner_and_this_runner_exclude_each_other(self):
         from harness.diff import orchestrate
