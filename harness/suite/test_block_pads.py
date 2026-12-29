@@ -1,8 +1,12 @@
 import itertools
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from .block_pads import CAPACITY, compact_batch
+from .placement_reads import compact_rows
 from .test_update_reads import sample
 from .update_reads import check_update_lane
 
@@ -41,6 +45,62 @@ def compact_lane(rows):
 
 
 class BlockPads(unittest.TestCase):
+    def test_cycle_layout_binds_original_inputs_and_ordered_execution_positions(self):
+        rows = targets(3)
+        placed = compact_batch(rows)
+        sample = [row | {"group": "blocks"} for row in reversed(rows)]
+        pads = [{"id": row["id"], "pos": row["pos"]} for row in placed]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "0008"
+            selection = folder.parent / "selection.json"
+            layout = folder.parent / "0008-layout.json"
+            self.assertEqual(compact_rows(folder, rows), placed)
+            selection.write_text(json.dumps({"probes": sample}))
+            with self.assertRaisesRegex(ValueError, "Missing compact"):
+                compact_rows(folder, rows)
+            for bad in (pads[::-1], pads[:-1], [pads[0] | {"pos": [8.0, 65, 8]}, *pads[1:]],
+                        [pads[0], pads[1] | {"pos": rows[1]["pos"]}, pads[2]]):
+                layout.write_text(json.dumps(bad))
+                with self.assertRaisesRegex(ValueError, "layout"):
+                    compact_rows(folder, rows)
+            layout.write_text(json.dumps(pads))
+            self.assertEqual(compact_rows(folder, rows), placed)
+            for bad in (sample[:-1], sample + sample[:1], [sample[0] | {"group": "items"}, *sample[1:]],
+                        [sample[0] | {"pos": placed[2]["pos"]}, *sample[1:]]):
+                selection.write_text(json.dumps({"probes": bad}))
+                with self.assertRaisesRegex(ValueError, "sample"):
+                    compact_rows(folder, rows)
+            selection.unlink()
+            with self.assertRaisesRegex(ValueError, "Missing compact"):
+                compact_rows(folder, rows)
+
+    def test_scheduled_batch_requires_the_same_slot_queue_index_and_probe_order(self):
+        rows = targets(2)
+        placed = compact_batch(rows)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "0002"
+            sample = [row | {"group": "blocks"} for row in targets(3)]
+            (folder.parent / "selection.json").write_text(json.dumps({"probes": sample}))
+            pads = [{"id": row["id"], "pos": row["pos"]} for row in placed]
+            (folder.parent / "0002-layout.json").write_text(json.dumps(pads))
+            path = folder.parent / "schedule.json"
+            batch = dict(queue="blocks/random_tick", index=1, probes=[r["id"] for r in rows])
+            earlier = [dict(queue="blocks/update", index=0, probes=["block/4/update"]),
+                       dict(queue=batch["queue"], index=0, probes=[sample[-1]["id"]])]
+            path.write_text(json.dumps([*earlier, batch]))
+            self.assertEqual(compact_rows(folder, rows), placed)
+            reordered = [*earlier, batch | {"index": 2}, batch | {"probes": ["isolated"]}]
+            path.write_text(json.dumps(reordered))
+            self.assertEqual(compact_rows(folder, rows), placed)
+            for bad in (earlier, [*earlier, batch, batch], [*earlier, batch | {"index": True}],
+                        [*earlier, batch, batch | {"index": 2, "probes": ["a", "b", "c"]}],
+                        [*earlier, batch | {"index": 0}], [*earlier, batch | {"index": 2}],
+                        [*earlier, batch | {"queue": "blocks/water"}],
+                        [*earlier, batch | {"probes": batch["probes"][::-1]}]):
+                path.write_text(json.dumps(bad))
+                with self.assertRaises(ValueError):
+                    compact_rows(folder, rows)
+
     def test_one_view_keeps_each_probe_and_leaves_a_chunk_between_targets(self):
         rows = targets(CAPACITY)
         placed = compact_batch(rows)

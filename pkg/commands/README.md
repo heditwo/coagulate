@@ -10,10 +10,10 @@ Dependencies: `vanilla`, `nbt`, `component`, `item`, `loot`. Caps: none.
 // once, at start
 let tree = commands.Tree.vanilla()
 let state = commands.State {}
-state.load_scoreboard(scoreboard_dat)          // data/scoreboard.dat ("data" compound), if present
-state.load_storage(namespace, compound)        // each data/command_storage_<namespace>.dat
-state.load_timers(level_dat_scheduled_events)  // ScheduledEvents of level.dat
-state.load_bossbars(level_dat_custom_boss_events)
+state.load_scoreboard(scoreboard_dat)          // data/minecraft/scoreboard.dat ("data" compound), if present
+state.load_storage(namespace, compound)        // each data/<namespace>/command_storage.dat
+state.load_timers(scheduled_events_data)       // data/minecraft/scheduled_events.dat
+state.load_bossbars(custom_boss_events_data)   // data/minecraft/custom_boss_events.dat
 state.load_functions(tree, files, tags, 2)     // data pack functions: (id, text), function tags: (tag, ids)
 
 // for each command line (RCON, console, a player's chat_command / chat "/..." line)
@@ -69,7 +69,7 @@ execute: as, at, positioned, rotated, facing, align, anchored, in, store (score,
 - debug, perf and jfr: the commands exist; the profiling Host ops (profiler, metrics, JFR, trace file) have default no-op bodies until the server wires them. perf stop delivers the stopped and report messages during the command, not from the next tick and IO thread as vanilla does.
 - waypoint: connections use the transmitter icon without the team colour that `Waypoint.Icon.cloneAndAssignStyle` adds when the icon has no colour; transmitters and receivers iterate in insertion order, while vanilla iterates HashSets.
 - Not yet ported: datapack, reload, fetchprofile (vanilla answers it later, from another thread), place.
-- loot: the world keeps random sequences in memory, but does not load or save `random_sequences.dat` yet; kill sees only the type, position, tags and score holder of the entities.
+- loot: kill sees only the type, position, tags and score holder of the entities.
 - compute, data modify ... compute and execute if predicate: entities in the loot context have only their type, position, tags and score holder (the server's full loot data is not wired yet); clocks and locations are not in the context.
 - item: slots of entities other than players answer nothing until the entities lead's slots exist; item modifiers get no this_entity loot data and no level random yet.
 - Most entity and player commands are tested against vanilla only for their errors; their effects need the server's `Host` and are tested with the real client after the server integration.
@@ -79,4 +79,4 @@ execute: as, at, positioned, rotated, facing, align, anchored, in, store (score,
 - SNBT: a string with a lone surrogate escape (such as `"\uD83D"`) becomes U+FFFD, because `nbt` strings cannot hold lone surrogates.
 - Compound key order in `data get` follows a fresh Java HashMap with the keys put in insertion order (with the resize when a bin gets 9 entries). A command storage compound that lost keys keeps a larger table in vanilla; that history is not tracked.
 - Suggestions: text components, styles and NBT give no suggestions yet; data pack registries other than advancements, recipes, functions and storage use only the built-in vanilla data.
-- Save files: the server does not save or load the command state yet (systems_save / systems_load); stopwatches have no saved form. The files are `data/minecraft/scoreboard.dat`, `custom_boss_events.dat`, `data/<namespace>/command_storage.dat` and `data/minecraft/scheduled_events.dat`; the API gives the content of `data` (the caller adds the root with `DataVersion`). Vanilla keeps one holder's scores in an identity map, so their order changes between vanilla runs (Coagulate uses creation order). A team that once had more than 12 members keeps a larger Java HashSet in vanilla; the member order after removals can then differ.
+- Save files: the server saves and loads `data/minecraft/scoreboard.dat`, `data/minecraft/custom_boss_events.dat`, `data/minecraft/scheduled_events.dat`, `data/minecraft/stopwatches.dat`, `data/minecraft/random_sequences.dat` and `data/<namespace>/command_storage.dat` in systems_save / systems_load. The API gives the content of `data` (the caller adds the root with `DataVersion`). Vanilla keeps one holder's scores in an identity map, so their order changes between vanilla runs (Coagulate uses creation order). A team that once had more than 12 members keeps a larger Java HashSet in vanilla; the member order after removals can then differ.

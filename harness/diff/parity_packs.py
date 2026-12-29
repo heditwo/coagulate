@@ -105,7 +105,7 @@ def strings(names):
     return Tag("list", [Tag("string", name) for name in names], "string")
 
 
-def verify_save(folder, probe):
+def verify_save(folder, probe, reads=None, *, phase="live"):
     try:
         root = anvil.read_nbt_file(folder / "world/level.dat", typed=True)
     except (EOFError, DecodeError, zlib.error, struct.error) as error:
@@ -117,8 +117,18 @@ def verify_save(folder, probe):
     disabled = sorted(BUILT_INS.keys() - set(enabled))
     if data.value.get("DataPacks") != Tag("compound", {"Enabled": strings(enabled), "Disabled": strings(disabled)}):
         raise ValueError("wrong saved data packs")
-    features = strings("minecraft:" + name for name in enabled) if probe["entry"] in BUILT_INS and len(enabled) > 1 else None
-    if data.value.get("enabled_features") != features:
+    features = data.value.get("enabled_features")
+    if probe["entry"] in BUILT_INS and len(enabled) > 1:
+        expected = ["minecraft:" + name for name in enabled]
+        if (features is None or features.type != "list" or features.element != "string"
+                or any(item.type != "string" for item in features.value)
+                or sorted(item.value for item in features.value) != sorted(expected)):
+            raise ValueError("wrong saved world feature flags")
+        # Feature order can differ from pack order. Compare the saved order between lanes.
+        key = (probe["id"], phase, 0)
+        if reads is not None and key in reads:
+            reads[key]["enabled_features"] = [item.value for item in features.value]
+    elif features is not None:
         raise ValueError("wrong saved world feature flags")
     if probe["entry"] not in BUILT_INS:
         verify_source(folder, probe["details"])
@@ -186,7 +196,7 @@ def restart_batch(probes, out, env, lanes, diffs):
                 lanes[server].update(observations(case, owners, result))
             except parity_lab.LAB_ERRORS as error:
                 diffs.append({"kind": "run", "phase": "reload", "server": server, "error": str(error)})
-            verify_save(lane, probes[0])
+            verify_save(lane, probes[0], lanes.get(server), phase="reload")
         except parity_lab.LAB_ERRORS as error:
             diffs.append({"kind": "run", "phase": "reload", "server": server, "error": str(error)})
     comparison = compare_runs.compare_scenario(str(folder))

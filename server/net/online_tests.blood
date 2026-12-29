@@ -98,17 +98,28 @@ test "online login checks proof and identity and switches both streams at Option
         let expected = std.bytes.Bytes.new()
         assert coagulate.session.push_configuration_start(c.game, r.policy, mut expected)
         let compression = c.game.compression
-        assert coagulate.session.push_payload(mut r.assets.known, coagulate.packets.finish_configuration(), compression)
+        r.assets.known.push_bytes(b"KNOWN")
         expected.push_bytes(r.assets.known.view_of())
-        for packet in [protocol.ConfigurationServerbound.KnownPacks(protocol.KnownPacks.vanilla()), protocol.ConfigurationServerbound.AcknowledgeFinish] {
-            assert coagulate.session.push_payload(mut c.inbox, packet.payload()?, compression)
-        }
+        assert coagulate.session.push_payload(mut c.inbox, protocol.ConfigurationServerbound.KnownPacks(protocol.KnownPacks.vanilla()).payload()?, compression)
         let length = c.inbox.len()
         let input = c.inbox.slice_mut(0, length)
         streams.outbound.encrypt_in_place(mut input)
         auth.decrypt(9, mut c.inbox, 0)
         assert feed_game(r, mut auth, 9, mut c, mut events) == .Open
-        assert c.game.state == .Play && c.game.known_core
+        assert c.game.state == .PreparingSpawn && c.game.known_core
+        assert events.len() == 1 && events[0] is .PrepareSpawn
+        events.clear()
+        let finish = std.bytes.Bytes.new()
+        assert c.game.spawn_ready(0, mut finish) == .Open
+        expected.push_bytes(finish.view_of())
+        auth.push_game(9, mut c.outbox, finish.view_of())
+        assert coagulate.session.push_payload(mut c.inbox, protocol.ConfigurationServerbound.AcknowledgeFinish.payload()?, compression)
+        let length2 = c.inbox.len()
+        let input2 = c.inbox.slice_mut(0, length2)
+        streams.outbound.encrypt_in_place(mut input2)
+        auth.decrypt(9, mut c.inbox, 0)
+        assert feed_game(r, mut auth, 9, mut c, mut events) == .Open
+        assert c.game.state == .Play
         assert events.len() == 1
         let .Join(joined) = events[0] else { assert false; return }
         assert joined.uuid == uuid && joined.properties == props
@@ -122,9 +133,65 @@ test "online login checks proof and identity and switches both streams at Option
         let output = c.outbox.slice_mut(0, total)
         streams.inbound.decrypt_in_place(mut output)
         assert c.outbox.view_of().eq(expected.view_of())
-        let original = std.bytes.Bytes.new()
-        assert coagulate.session.push_payload(mut original, coagulate.packets.finish_configuration(), compression)
-        assert r.assets.known.view_of().eq(original.view_of())
+        assert r.assets.known.view_of().eq(b"KNOWN")
+    }
+}
+
+test "configuration starts spawn preparation and closing cancels it" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let r = auth_reactor()
+        let c = auth_conn()
+        c.game.state = .KnownPacks
+        c.game.name = "Alex"
+        let uuid = core.offline_uuid("Alex")
+        c.game.uuid = uuid
+        let known = protocol.ConfigurationServerbound.KnownPacks(protocol.KnownPacks { packs: [] })
+        assert coagulate.session.push_payload(mut c.inbox, known.payload()?, c.game.compression)
+        let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(8)
+        defer std.sync.Channel.release(move requests)
+        process(mut r, 7, mut c, requests)
+        assert c.preparing_spawn && c.game.state == .PreparingSpawn
+        let .Ok(.PrepareSpawn { conn: 7, name: "Alex", uuid: got_uuid }) = requests.try_recv() else { assert false; return }
+        assert got_uuid == uuid
+        c.closed = true
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        settle(mut r, mut poll, 7, move c)
+        assert r.deferred.len() == 1
+        flush_requests(mut r, requests)
+        assert requests.try_recv() is .Ok(.CancelSpawn { conn: 7 })
+    }
+}
+
+test "spawn ready sends Finish Configuration and leaves the connection in FinishAck" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let ip = std.sys.Ipv4Addr.from_bits(2130706433)
+        let listener = std.sys.Net.listen(.V4 { ip, port: 0 }, std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(.V4 { ip, port }, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move client)
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        let peer = std.sys.Net.accept_nonblocking(listener)?
+        let fd = std.os.into_raw(move peer)
+        let r = auth_reactor()
+        let c = auth_conn()
+        c.fd = fd
+        c.game.state = .PreparingSpawn
+        c.game.name = "Alex"
+        c.game.uuid = core.offline_uuid("Alex")
+        r.conns.insert(7, move c)
+        let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(8)
+        defer std.sync.Channel.release(move requests)
+        on_reply(mut r, mut poll, .SpawnReady { conn: 7 }, requests)
+        assert r.conns.get_view(7) is .Some(conn) && conn.game.state == .FinishAck
+        let expected = protocol.frame(coagulate.packets.finish_configuration(), protocol.Compression.disabled())?
+        let got = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(client, mut got, 65536)?
+        assert n == expected.len() && got.view_of().eq(expected.view_of())
+        let .Some(conn) = r.conns.remove(7) else { assert false; return }
+        close_fd(conn.fd)
     }
 }
 

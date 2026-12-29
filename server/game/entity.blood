@@ -36,6 +36,16 @@ pub fn World.sync_simulation_ticking(mut w: World, li: u64) {
     for key in w.levels[li].forced {
         chunks.insert(key)
     }
+    // The PORTAL and DRAGON tickets simulate too (TicketType flags): entity ticking where the
+    // ticket level plus the distance stays at 31 or below.
+    for t in w.levels[li].chunks.map.tickets {
+        if !w.simulating_ticket(t) { continue }
+        let reach = t.radius + world.LEVEL_ENTITY_TICKING - t.level
+        if reach < 0 { continue }
+        for dx in -reach..=reach {
+            for dz in -reach..=reach { chunks.insert(world.chunk_key(t.x + dx, t.z + dz)) }
+        }
+    }
     w.levels[li].entities.simulation_ticking = .Some(chunks)
 }
 
@@ -200,6 +210,7 @@ priv fn World.entity_out_deliveries(mut w: World, li: u64) -> Vec<(u64, Vec<u8>)
             .OutputSignalChanged { pos } => w.levels[li].entities.pending_output_signals.push(pos),
             .DragonFight(r) => w.apply_end_fight_request(li, r),
             .VanillaCrash { entity, reason } => w.core.logs.push("Entity ${entity}: ${reason} (vanilla stops the server here)"),
+            .GameEvent(post) => w.post_block_game_event(li, post),
             other => {
                 // Combat applies the mob hits on players; the other player outputs are the entity lead's.
                 if w.apply_player_out(li, other, mut failed_hits, mut out) is .Some(rest) { let _ = w.apply_entity_player_out(li, rest) }
@@ -260,6 +271,31 @@ priv fn World.moon_brightness(w: World, li: u64) -> f32 {
     1.0f32
 }
 
+/// Lends the server's loot state to the entity world of level li for entity work: the world seed,
+/// gameplay's item schemas (a copy, once) and the one RandomSequences of the server (vanilla
+/// shares the overworld's sequences with every level). Another level that holds the sequences
+/// gives them back first.
+pub fn World.lend_entity_loot(mut w: World, li: u64) {
+    if !w.levels[li].entities.loot_env.server_schemas {
+        w.levels[li].entities.loot_env.schemas = .Some(w.gameplay.items.clone())
+        w.levels[li].entities.loot_env.server_schemas = true
+    }
+    w.levels[li].entities.loot_env.world_seed = w.gameplay.world_seed
+    if w.levels[li].entities.loot_env.lent { return }
+    for lj in 0..w.levels.len() {
+        if lj != li { w.return_entity_loot(lj) }
+    }
+    w.levels[li].entities.loot_env.sequences = std.mem.replace(mut w.gameplay.random_sequences, loot.RandomSequences {})
+    w.levels[li].entities.loot_env.lent = true
+}
+
+/// Gives the random sequences that level li holds back to gameplay.
+pub fn World.return_entity_loot(mut w: World, li: u64) {
+    if !w.levels[li].entities.loot_env.lent { return }
+    w.gameplay.random_sequences = std.mem.replace(mut w.levels[li].entities.loot_env.sequences, loot.RandomSequences {})
+    w.levels[li].entities.loot_env.lent = false
+}
+
 /// `runs`: the tick runs normally (not frozen); `active`: the level is not empty for 300 ticks.
 pub fn World.tick_entities_phase(mut w: World, li: u64, runs: bool, active: bool, mut out: Vec<Outgoing>) needs { blocks.Host } {
     w.sync_entity_env()
@@ -276,12 +312,54 @@ pub fn World.tick_entities_phase(mut w: World, li: u64, runs: bool, active: bool
     if active {
         w.levels[li].entities.frozen = !runs
         w.levels[li].entities.tick_entities(mut w.levels[li].level, mut w.levels[li].blocks)
+        w.store_hive_entries(li)
     }
     w.give_entity_ids(li)
     w.levels[li].entities.publish_boxes(mut w.levels[li].level)
     w.flush_entity_out(li, mut out)
 }
 
+/// `BeehiveBlockEntity.addOccupant` for the bees that entered a hive in the entity loop: a hive
+/// with room stores the bee, then the bee is discarded.
+priv fn World.store_hive_entries(mut w: World, li: u64) needs { blocks.Host } {
+    for q in w.levels[li].entities.take_hive_entries() {
+        let stored = w.levels[li].blocks.beehive_add_occupant(mut w.levels[li].level, q.hive.x, q.hive.y, q.hive.z, q.data, q.flower, q.bee)
+        if !stored { continue }
+        let .Some(taken) = w.levels[li].entities.take(q.bee) else { continue }
+        let bee = taken
+        bee.discard()
+        w.levels[li].entities.put(bee)
+    }
+}
+
+/// `ConduitBlockEntity.applyEffects`: the players in AABB(pos).inflate(range).expandTowards(0,
+/// level height, 0) whose block position is closer than `range` to the conduit and that are in
+/// water or rain get Conduit Power for 260 ticks (amplifier 0, ambient, visible).
+/// Coagulate gap: "in water" is the fluid at the feet block, not the touching-water flag.
+priv fn World.conduit_power(mut w: World, li: u64, x: i32, y: i32, z: i32, range: i32) needs { blocks.Host } {
+    let r = range.to_f64()
+    let height = w.levels[li].level.dimension.height.to_f64()
+    let box = core.aabb(x.to_f64() - r, y.to_f64() - r, z.to_f64() - r, x.to_f64() + 1.0 + r, y.to_f64() + 1.0 + r + height, z.to_f64() + 1.0 + r)
+    for i in 0..w.players.len() {
+        let p = w.players[i]
+        if p.level != li || p.dead { continue }
+        let pb = core.aabb(p.x - 0.3, p.y, p.z - 0.3, p.x + 0.3, p.y + 1.8, p.z + 0.3)
+        if !(pb.min_x < box.max_x && pb.max_x > box.min_x && pb.min_y < box.max_y && pb.max_y > box.min_y && pb.min_z < box.max_z && pb.max_z > box.min_z) { continue }
+        let bx = p.x.floor().to_i32()
+        let by = p.y.floor().to_i32()
+        let bz = p.z.floor().to_i32()
+        let dx = (bx - x).to_f64()
+        let dy = (by - y).to_f64()
+        let dz = (bz - z).to_f64()
+        if !(dx * dx + dy * dy + dz * dz < r * r) { continue }
+        let feet = peek_block(w.levels[li].level, bx, by, bz)
+        let in_water = w.levels[li].blocks.data.fluid(feet).kind is .Water
+        let top = (p.y + 1.8).floor().to_i32()
+        let in_rain = blocks.WorldHost.raining_at(w.levels[li].level, bx, by, bz) || blocks.WorldHost.raining_at(w.levels[li].level, bx, top, bz)
+        if !in_water && !in_rain { continue }
+        let _ = w.gameplay.add_effect(gp_id(w, i), "minecraft:conduit_power", 0, 260, true, true)
+    }
+}
 /// After the block entities and their entity pushes (vanilla's entityManager.tick and
 /// ChunkMap's sendEntityChanges): tracking follows the moved entities and their changes go out.
 pub fn World.entity_management(mut w: World, mut out: Vec<Outgoing>) {
@@ -291,6 +369,8 @@ pub fn World.entity_management(mut w: World, mut out: Vec<Outgoing>) {
         w.sync_entity_tracking(li, w.entity_player_views(li))
         w.levels[li].entities.send_changes(mut w.levels[li].tracking)
         w.flush_entity_out(li, mut out)
+        // An entity call that took the ids without giving them back still returns the sequences.
+        w.return_entity_loot(li)
     }
 }
 
@@ -350,7 +430,9 @@ pub layer EntityHooks: blocks.EntityHost {
         0
     }
     fn item_frame_signal(level: world.Level, x: i32, y: i32, z: i32, dir: u64) -> i32 { level.item_frame_signal(x, y, z, direction_of(dir)) ?? -2147483648 }
-    fn game_event(mut level: world.Level, event: str, x: i32, y: i32, z: i32, source: i32) {}
+    fn game_event(mut level: world.Level, event: str, x: i32, y: i32, z: i32, source: i32) {
+        level.request_entity(.GameEvent { event: event.clone(), x, y, z, source })
+    }
     fn arrow_in(level: world.Level, state: u32, x: i32, y: i32, z: i32) -> bool {
         let .Some(bounds) = outline_bounds(state) else { return false }
         for b in level.entity_boxes_in(bounds.offset(x.to_f64(), y.to_f64(), z.to_f64())) {
@@ -444,11 +526,27 @@ pub layer EntityHooks: blocks.EntityHost {
     fn spawn_item_with_velocity(mut level: world.Level, x: f64, y: f64, z: f64, item: nbt.Compound, vx: f64, vy: f64, vz: f64) {
         level.request_entity(.SpawnItemVelocity { x, y, z, item: item.clone(), vx, vy, vz })
     }
-    fn hive_create_occupant(mut level: world.Level, entity_data: nbt.Compound, ticks_in_hive: i32, hx: i32, hy: i32, hz: i32, flower: Option<(i32, i32, i32)>, honey_delivered: bool) -> blocks.HiveEntity { blocks.HiveEntity { entity: -1 } }
-    fn hive_add_entity(mut level: world.Level, entity: i32, snap: Option<(f64, f64, f64)>) -> bool { false }
-    fn hive_anger(mut level: world.Level, entity: i32, player: i32, sedated: bool) {}
+    // The entity takes its id now, as vanilla's constructor does; it is made when the request
+    // drains, right after the block entity tick.
+    fn hive_create_occupant(mut level: world.Level, entity_data: nbt.Compound, ticks_in_hive: i32, hx: i32, hy: i32, hz: i32, flower: Option<(i32, i32, i32)>, honey_delivered: bool) -> blocks.HiveEntity {
+        let .Some(plan) = entity.hive_occupant_plan(entity_data, ticks_in_hive) else { return blocks.HiveEntity { entity: -1 } }
+        let id = level.entities.allocate_id()
+        let saved: Option<(i32, i32, i32)> = .None
+        if plan.bee && !plan.has_flower {
+            if flower is .Some(f) {
+                if level.rng.next_float() < 0.9f32 { saved = .Some(f) }
+            }
+        }
+        level.request_entity(.HiveOccupant { id, entity_data: entity_data.clone(), ticks_in_hive, hive: (hx, hy, hz), flower: saved, honey_delivered })
+        blocks.HiveEntity { entity: id, bee: plan.bee, width: plan.width, height: plan.height }
+    }
+    fn hive_add_entity(mut level: world.Level, entity: i32, snap: Option<(f64, f64, f64)>) -> bool {
+        level.request_entity(.HiveAdd { id: entity, snap })
+        true
+    }
+    fn hive_anger(mut level: world.Level, entity: i32, player: i32, sedated: bool) { level.request_entity(.HiveAnger { entity, player, sedated }) }
     fn anger_nearby_bees(mut level: world.Level, x: i32, y: i32, z: i32) {}
-    fn spawner_tick(mut level: world.Level, x: i32, y: i32, z: i32) {}
+    fn spawner_tick(mut level: world.Level, x: i32, y: i32, z: i32) { level.request_entity(.SpawnerTick { x, y, z }) }
     fn shrieker_player(level: world.Level, entity: Option<i32>, source: Option<core.Uuid>, projectile_owner: Option<core.Uuid>) -> i32 { -1 }
     fn warden_try_warn(mut level: world.Level, x: i32, y: i32, z: i32, player: i32) -> i32 { -1 }
     fn wardens_may_respond(level: world.Level) -> bool { false }
@@ -460,9 +558,9 @@ pub layer EntityHooks: blocks.EntityHost {
     fn creaking_status(level: world.Level, entity: i32) -> Option<blocks.CreakingStatus> { .None }
     fn creaking_remove(mut level: world.Level, entity: i32, how: blocks.CreakingRemoval) {}
     fn creaking_make_sound(mut level: world.Level, entity: i32, sound: str) {}
-    fn conduit_power(mut level: world.Level, x: i32, y: i32, z: i32, range: i32) {}
+    fn conduit_power(mut level: world.Level, x: i32, y: i32, z: i32, range: i32) { level.request_entity(.ConduitPower { x, y, z, range }) }
     fn conduit_attack(mut level: world.Level, x: i32, y: i32, z: i32, target: Option<core.Uuid>, hunting: bool) -> Option<core.Uuid> { if hunting { target } else { .None } }
-    fn trial_spawner_can_spawn(level: world.Level) -> bool { false }
+    fn trial_spawner_can_spawn(level: world.Level) -> bool { level.trial_spawners_spawn }
     fn trial_spawner_players(level: world.Level, x: i32, y: i32, z: i32, range: f64, line_of_sight: bool) -> Vec<core.Uuid> { [] }
     fn trial_spawner_player(level: world.Level, uuid: core.Uuid) -> Option<blocks.TrialSpawnerPlayer> { .None }
     fn trial_spawner_transform_bad_omen(mut level: world.Level, uuid: core.Uuid) {}
@@ -511,6 +609,7 @@ priv fn World.drain_entity_requests_once(mut w: World, li: u64, mut out: Vec<Out
     let requests = w.levels[li].level.take_entity_requests()
     if requests.is_empty() { return }
     w.take_entity_ids(li)
+    let hive_pending: Vec<entity.Entity> = []
     for r in requests {
         match r {
             .DropBlock { x, y, z, state, be } => {
@@ -649,6 +748,13 @@ priv fn World.drain_entity_requests_once(mut w: World, li: u64, mut out: Vec<Out
             },
             .RaidersGlow { ids, x, y, z } => w.levels[li].entities.raiders_glow(ids, x, y, z),
             .SetItem { id, item } => w.levels[li].entities.set_item_from_hopper(id, item),
+            .DispenseProjectile { type_id, item, x, y, z, sx, sy, sz, mx, my, mz, power, uncertainty, flight } => {
+                let .Some(st) = entity.item_stack_of_tag(nbt.Tag.compound(item.clone())) else { continue }
+                let step = entity.v3(sx, sy, sz)
+                let motion = entity.v3(mx, my, mz)
+                if w.levels[li].entities.dispensed_projectile(type_id, st, x, y, z, step, motion, power, uncertainty, flight) is .Some(e) { w.add_entity(li, e, mut out) }
+            },
+            .DispenserShear { id, x, y, z } => w.levels[li].entities.dispenser_shear(mut w.levels[li].level, id, x, y, z),
             .SetContainerItems { id, items } => w.levels[li].entities.set_container_items_from_block(id, items),
             .SulfurNausea { sx, sy, sz } => w.levels[li].entities.sulfur_nausea_at(mut w.levels[li].level, sx, sy, sz),
             .GeyserLaunch { x, y, z, water_blocks, force_height } => {
@@ -658,6 +764,26 @@ priv fn World.drain_entity_requests_once(mut w: World, li: u64, mut out: Vec<Out
                 if w.levels[li].entities.new_item_with_velocity(x, y, z, item, vx, vy, vz) is .Some(e) { w.add_entity(li, e, mut out) }
             },
             .HiveAnger { entity, player, sedated } => w.levels[li].entities.hive_anger(entity, player, sedated),
+            .HiveOccupant { id, entity_data, ticks_in_hive, hive, flower, honey_delivered } => {
+                let before = w.levels[li].entities.last_id
+                let made = w.levels[li].entities.create_hive_occupant(entity_data, ticks_in_hive, hive.0, hive.1, hive.2, flower, honey_delivered)
+                // The id was taken in block code; creating the entity here must not take another.
+                w.levels[li].entities.last_id = before
+                let .Some(m) = made else { continue }
+                let e = m
+                e.id = id
+                hive_pending.push(e)
+            },
+            .HiveAdd { id, snap } => {
+                let .Some(k) = hive_pending.find_index({ p => p.id == id }) else { continue }
+                let .Some(taken) = hive_pending.try_remove(k) else { continue }
+                let e = taken
+                if snap is .Some(p) { entity.hive_snap_entity(mut e, p.0, p.1, p.2) }
+                w.add_entity(li, e, mut out)
+            },
+            .SpawnerTick { x, y, z } => w.block_spawner_tick(li, x, y, z),
+            .GameEvent { event, x, y, z, source } => w.block_code_game_event(li, event, x, y, z, source),
+            .ConduitPower { x, y, z, range } => w.conduit_power(li, x, y, z, range),
         }
     }
     w.give_entity_ids(li)

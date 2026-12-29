@@ -1,0 +1,428 @@
+// Serverbound Jigsaw Generate: ServerGamePacketListenerImpl.handleJigsawGenerate and
+// JigsawBlockEntity.generate -> JigsawPlacement.generateJigsaw on a live level.
+namespace coagulate.game
+
+priv struct LiveJigsawCtx {
+    pools: worldgen.PoolRegistry
+    templates: worldgen.TemplateCache
+    data: worldgen.FeatureData
+    min_y: i32
+    height: i32
+    seed: i64
+    gen: Option<worldgen.NoiseGenerator>
+}
+
+@derive(Copy)
+priv struct LivePieceState {
+    piece: u64
+    free: u64
+    depth: i32
+    priority: i32
+    seq: u64
+}
+
+priv fn live_seq_less(a: LivePieceState, b: LivePieceState) -> bool {
+    a.priority > b.priority || (a.priority == b.priority && a.seq < b.seq)
+}
+
+priv fn live_first_free_height(ctx: LiveJigsawCtx, level: world.Level, x: i32, z: i32) -> i32 {
+    if ctx.gen is .Some(g) {
+        return g.first_free_height(x, z, worldgen.HM_WORLD_SURFACE_WG)
+    }
+    level.height_at(world.HM_WORLD_SURFACE_WG, x, z) ?? ctx.min_y
+}
+
+priv fn live_jigsaw_piece(pool: u32, element: u32, pos: worldgen.Pos, gld: i32, rot: i32, bb: worldgen.BBox) -> worldgen.Piece {
+    let p = worldgen.Piece.new("minecraft:jigsaw", 0, bb)
+    p.pos = pos
+    p.pool = pool
+    p.element = element
+    p.ground_level_delta = gld
+    p.rotation = rot
+    p
+}
+
+priv fn live_ctx(w: World, li: u64) -> Option<LiveJigsawCtx> {
+    let dim = w.levels[li].key.clone()
+    if w.worldgen.get_view(dim) is .Some(p) {
+        return .Some(LiveJigsawCtx {
+            pools: p.wg.structures.pools.clone(),
+            templates: p.wg.structures.templates.clone(),
+            data: p.data.clone(),
+            min_y: p.wg.structures.min_y,
+            height: p.wg.structures.height,
+            seed: p.wg.structures.seed,
+            gen: .Some(p.wg.structures.gen.clone()),
+        })
+    }
+    let built: Result<LiveJigsawCtx, worldgen.DataError> = try {
+        let pools = worldgen.PoolRegistry.from_pack(worldgen.DataPack.vanilla())?
+        let data = worldgen.FeatureData.new(worldgen.DataPack.vanilla(), [], w.core.settings.seed)?
+        LiveJigsawCtx {
+            pools,
+            templates: worldgen.TemplateCache.new(),
+            data,
+            min_y: w.levels[li].level.dimension.min_y,
+            height: w.levels[li].level.dimension.height.to_i32(),
+            seed: w.core.settings.seed,
+            gen: .None,
+        }
+    }
+    match built {
+        .Ok(ctx) => .Some(ctx),
+        .Err(_) => .None,
+    }
+}
+
+/// JigsawPlacement.addPieces for generateJigsaw: the pieces, before placement, and the start
+/// position (the jigsaw block's front position).
+priv fn live_jigsaw_pieces(mut ctx: LiveJigsawCtx, level: world.Level, pool_id: str, target_id: str, max_depth: i32, position: worldgen.Pos) -> Option<Vec<worldgen.Piece>> {
+    let .Some(pool_index) = ctx.pools.find(pool_id) else { return .None }
+    let center_pool = ctx.pools.pools[pool_index.to_u64()].clone()
+    if center_pool.templates.is_empty() { return .None }
+    let random = worldgen.Random.worldgen(worldgen.Random.legacy(0))
+    random.set_large_feature_seed(ctx.seed, position.x >> 4, position.z >> 4)
+    let center_rotation = worldgen.random_rotation(mut random)
+    let eindex = center_pool.templates[random.next_int_bound(center_pool.templates.len().to_i32()).to_u64()]
+    let center_element = center_pool.elements[eindex.to_u64()].clone()
+    if center_element.kind == worldgen.PE_EMPTY { return .None }
+    let anchored: Option<worldgen.Pos> = .None
+    for j in worldgen.element_jigsaws(center_element, mut ctx.templates, position, center_rotation, mut random) {
+        if anchored.is_none() && j.name == target_id { anchored = .Some(j.pos) }
+    }
+    let .Some(anchor) = anchored else { return .None }
+    let local = worldgen.Pos.of(anchor.x - position.x, anchor.y - position.y, anchor.z - position.z)
+    let adjusted = worldgen.Pos.of(position.x - local.x, position.y - local.y, position.z - local.z)
+    let center_bb0 = worldgen.element_bbox(center_element, mut ctx.templates, adjusted, center_rotation)
+    let center = live_jigsaw_piece(pool_index, eindex, adjusted, 1, center_rotation, center_bb0)
+    let center_x = (center_bb0.max_x + center_bb0.min_x) / 2
+    let center_z = (center_bb0.max_z + center_bb0.min_z) / 2
+    let bottom_y = adjusted.y
+    let old_ground = center_bb0.min_y + center.ground_level_delta
+    center.move_by(0, bottom_y - old_ground, 0)
+    let center_y = bottom_y + local.y
+    let center_box = center.bb
+    let pieces: Vec<worldgen.Piece> = [center]
+    if max_depth > 0 {
+        let outer = worldgen.BBox.new(
+            center_x - 128,
+            std.num.max(center_y - 128, ctx.min_y),
+            center_z - 128,
+            center_x + 128,
+            std.num.min(center_y + 128, ctx.min_y + ctx.height - 1),
+            center_z + 128,
+        )
+        let frees: Vec<worldgen.FreeSpace> = [worldgen.FreeSpace { outer, holes: [center_box] }]
+        let queue: Vec<LivePieceState> = []
+        let seq: u64 = 0
+        live_place_children(mut ctx, level, max_depth, mut pieces, mut frees, mut queue, mut seq, 0, 0, 0, mut random)
+        loop {
+            if queue.is_empty() { break }
+            let best: u64 = 0
+            for i in 1..queue.len() {
+                if live_seq_less(queue[i], queue[best]) { best = i }
+            }
+            let s = queue[best]
+            let _ = queue.remove(best) catch { std.NotFound { .. } => break }
+            live_place_children(mut ctx, level, max_depth, mut pieces, mut frees, mut queue, mut seq, s.piece, s.free, s.depth, mut random)
+        }
+    }
+    .Some(pieces)
+}
+
+priv fn live_place_children(mut ctx: LiveJigsawCtx, level: world.Level, max_depth: i32, mut pieces: Vec<worldgen.Piece>, mut frees: Vec<worldgen.FreeSpace>, mut queue: Vec<LivePieceState>, mut seq: u64, source: u64, context_free: u64, depth: i32, mut random: worldgen.Random) {
+    let sp = pieces[source]
+    let source_element = ctx.pools.pools[sp.pool.to_u64()].elements[sp.element.to_u64()].clone()
+    let source_pos = sp.pos
+    let source_rot = sp.rotation
+    let source_rigid = source_element.rigid
+    let source_bb = sp.bb
+    let source_gld = sp.ground_level_delta
+    let source_box_y = source_bb.min_y
+    let source_free: i64 = -1
+    for sj in worldgen.element_jigsaws(source_element, mut ctx.templates, source_pos, source_rot, mut random) {
+        let target_jigsaw_pos = sj.pos.relative(sj.front)
+        let source_local_y = sj.pos.y - source_box_y
+        let base_height = std.i32.MIN
+        let .Some(target_pool) = ctx.pools.find(sj.pool) else { continue }
+        let tp = ctx.pools.pools[target_pool.to_u64()].clone()
+        if tp.templates.is_empty() && sj.pool != "minecraft:empty" { continue }
+        let .Some(fallback_index) = ctx.pools.find(tp.fallback) else { continue }
+        let fp = ctx.pools.pools[fallback_index.to_u64()].clone()
+        if fp.templates.is_empty() && tp.fallback != "minecraft:empty" { continue }
+        let children_free = if source_bb.is_inside(target_jigsaw_pos) {
+            if source_free < 0 {
+                frees.push(worldgen.FreeSpace { outer: source_bb, holes: [] })
+                source_free = (frees.len() - 1).to_i64()
+            }
+            source_free.to_u64()
+        } else {
+            context_free
+        }
+        let candidates: Vec<(u32, u32)> = []
+        if depth != max_depth {
+            let order = tp.templates.clone()
+            worldgen.shuffle_u32(mut order, mut random)
+            for e in order { candidates.push((target_pool, e)) }
+        }
+        let forder = fp.templates.clone()
+        worldgen.shuffle_u32(mut forder, mut random)
+        for e in forder { candidates.push((fallback_index, e)) }
+        let placed = false
+        for cand in candidates {
+            if placed { break }
+            let (cpool, cindex) = cand
+            let target_element = ctx.pools.pools[cpool.to_u64()].elements[cindex.to_u64()].clone()
+            if target_element.kind == worldgen.PE_EMPTY { break }
+            for target_rot in worldgen.shuffled_rotations(mut random) {
+                if placed { break }
+                let target_jigsaws = worldgen.element_jigsaws(target_element, mut ctx.templates, worldgen.Pos.of(0, 0, 0), target_rot, mut random)
+                for tj in target_jigsaws {
+                    if placed { break }
+                    if !worldgen.jigsaw_can_attach(sj, tj) { continue }
+                    let raw_pos = worldgen.Pos.of(target_jigsaw_pos.x - tj.pos.x, target_jigsaw_pos.y - tj.pos.y, target_jigsaw_pos.z - tj.pos.z)
+                    let raw_bb = worldgen.element_bbox(target_element, mut ctx.templates, raw_pos, target_rot)
+                    let raw_y = raw_bb.min_y
+                    let target_rigid = target_element.rigid
+                    let target_local_y = tj.pos.y
+                    let delta_y = source_local_y - target_local_y + worldgen.dir_step_y(sj.front)
+                    let target_box_y = if source_rigid && target_rigid {
+                        source_box_y + delta_y
+                    } else {
+                        if base_height == std.i32.MIN { base_height = live_first_free_height(ctx, level, sj.pos.x, sj.pos.z) }
+                        base_height - target_local_y
+                    }
+                    let y_offset = target_box_y - raw_y
+                    let target_bb = raw_bb.moved(0, y_offset, 0)
+                    let target_pos = worldgen.Pos.of(raw_pos.x, raw_pos.y + y_offset, raw_pos.z)
+                    if !frees[children_free].fits(target_bb) { continue }
+                    let target_gld = if target_rigid { source_gld - delta_y } else { 1 }
+                    frees[children_free].holes.push(target_bb)
+                    let tpiece = live_jigsaw_piece(cpool, cindex, target_pos, target_gld, target_rot, target_bb)
+                    let junction_y = if source_rigid {
+                        source_box_y + source_local_y
+                    } else if target_rigid {
+                        target_box_y + target_local_y
+                    } else {
+                        if base_height == std.i32.MIN { base_height = live_first_free_height(ctx, level, sj.pos.x, sj.pos.z) }
+                        base_height + delta_y / 2
+                    }
+                    pieces[source].junctions.push(worldgen.Junction {
+                        x: target_jigsaw_pos.x,
+                        ground_y: junction_y - source_local_y + source_gld,
+                        z: target_jigsaw_pos.z,
+                        delta_y,
+                        rigid: target_rigid,
+                    })
+                    tpiece.junctions.push(worldgen.Junction {
+                        x: sj.pos.x,
+                        ground_y: junction_y - target_local_y + target_gld,
+                        z: sj.pos.z,
+                        delta_y: -delta_y,
+                        rigid: source_rigid,
+                    })
+                    pieces.push(tpiece)
+                    if depth + 1 <= max_depth {
+                        queue.push(LivePieceState { piece: pieces.len() - 1, free: children_free, depth: depth + 1, priority: sj.placement_priority, seq })
+                        seq += 1
+                    }
+                    placed = true
+                }
+            }
+        }
+    }
+}
+
+priv fn live_element_has_feature(e: worldgen.PoolElement) -> bool {
+    if e.kind == worldgen.PE_FEATURE { return true }
+    if e.kind == worldgen.PE_LIST {
+        for c in e.children { if live_element_has_feature(c) { return true } }
+    }
+    false
+}
+
+priv fn live_chunk_bounds(bb: worldgen.BBox, feature: bool) -> (i32, i32, i32) {
+    let pad: i32 = if feature { 16 } else { 1 }
+    let min_cx = (bb.min_x.wrapping_sub(pad)) >> 4
+    let max_cx = (bb.max_x.wrapping_add(pad)) >> 4
+    let min_cz = (bb.min_z.wrapping_sub(pad)) >> 4
+    let max_cz = (bb.max_z.wrapping_add(pad)) >> 4
+    let center_x = (min_cx + max_cx) / 2
+    let center_z = (min_cz + max_cz) / 2
+    let rx = std.num.max(center_x - min_cx, max_cx - center_x)
+    let rz = std.num.max(center_z - min_cz, max_cz - center_z)
+    (center_x, center_z, std.num.max(rx, rz))
+}
+
+priv fn live_proto_from_level(level: world.Level, cx: i32, cz: i32) -> worldgen.ProtoChunk {
+    let c = worldgen.proto_from_level(level, cx, cz)
+    if level.chunks.get_view(world.chunk_key(cx, cz)) is .Some(chunk) {
+        for s in 0..chunk.sections.len() {
+            for i in 0..4096u64 {
+                c.biomes[s * 4096 + i] = chunk.sections[s].biomes.get(i)
+            }
+        }
+    }
+    c
+}
+
+priv fn live_element_settings(mut fw: worldgen.FeatureWorld, e: worldgen.PoolElement, rot: i32, keep_jigsaws: bool) -> worldgen.PlaceSettings fails { worldgen.DataError } {
+    let s = worldgen.PlaceSettings.new()
+    s.rotation = rot
+    s.known_shape = true
+    s.finalize_entities = true
+    let ignore = if e.liquid_override >= 0 { e.liquid_override == 1 } else { false }
+    s.waterlogging = !ignore
+    if e.kind != worldgen.PE_LEGACY { s.processors.push(worldgen.Processor.ignore(["minecraft:structure_block"])) }
+    if !keep_jigsaws { s.processors.push(worldgen.Processor.from_kind(worldgen.SPR_JIGSAW_REPLACEMENT)) }
+    let list = if e.processors.is_empty() { e.inline_processors } else { fw.data.pack.parse("worldgen/processor_list", e.processors)? }
+    for p in move worldgen.parse_processor_list(list, fw.data.pack, mut fw.data.palette, mut fw.data.tags)? { s.processors.push(p) }
+    if !e.rigid {
+        let g = worldgen.Processor.ignore([])
+        g.kind = worldgen.SPR_GRAVITY
+        g.heightmap = worldgen.HM_WORLD_SURFACE_WG
+        g.offset = -1
+        s.processors.push(g)
+    }
+    if e.kind == worldgen.PE_LEGACY { s.processors.push(worldgen.Processor.ignore(["minecraft:air", "minecraft:structure_block"])) }
+    s
+}
+
+priv fn live_heightmap_kinds() -> Vec<u64> {
+    [
+        worldgen.HM_WORLD_SURFACE_WG, worldgen.HM_WORLD_SURFACE, worldgen.HM_OCEAN_FLOOR_WG,
+        worldgen.HM_OCEAN_FLOOR, worldgen.HM_MOTION_BLOCKING, worldgen.HM_MOTION_BLOCKING_NO_LEAVES,
+    ].to_vec()
+}
+
+priv fn live_refresh_heightmaps(mut fw: worldgen.FeatureWorld) {
+    let tags = fw.data.tags.clone()
+    let kinds = live_heightmap_kinds()
+    for i in 0..fw.level.chunks.len() {
+        fw.level.chunks[i].prime_heightmaps(tags, kinds)
+    }
+}
+
+priv fn live_place_element(mut fw: worldgen.FeatureWorld, mut tcache: worldgen.TemplateCache, mut sout: worldgen.StructureOutput, e: worldgen.PoolElement, position: worldgen.Pos, reference: worldgen.Pos, rot: i32, live_bb: worldgen.BBox, keep_jigsaws: bool, mut random: worldgen.Random, finalize_entity: (nbt.Compound, u32, Vec<str>, bool, mut worldgen.Random) -> Vec<nbt.Compound>) -> bool fails { worldgen.DataError } {
+    if e.kind == worldgen.PE_EMPTY { return true }
+    if e.kind == worldgen.PE_LIST {
+        for c in e.children {
+            if !live_place_element(mut fw, mut tcache, mut sout, c, position, reference, rot, live_bb, keep_jigsaws, mut random, finalize_entity)? { return false }
+        }
+        return true
+    }
+    if e.kind == worldgen.PE_FEATURE {
+        live_refresh_heightmaps(mut fw)
+        let placed = fw.data.placed_json(e.feature)?
+        return worldgen.place_placed(mut fw, placed, mut random, position.x, position.y, position.z, .None)?
+    }
+    live_refresh_heightmaps(mut fw)
+    let ti = tcache.load(e.location)
+    let tpl = tcache.list[ti.to_u64()].clone()
+    let settings = live_element_settings(mut fw, e, rot, keep_jigsaws)?
+    worldgen.place_template_with(mut fw, mut sout, tpl, position, reference, settings, mut random, 18, .Some(live_bb), finalize_entity)?
+}
+
+priv fn live_apply_block_entities(mut w: World, li: u64, entities: Vec<(worldgen.Pos, nbt.Compound)>) {
+    for e in entities {
+        let (p, tag) = e
+        let name = worldgen.block_name_of(w.levels[li].level.block_at(p.x, p.y, p.z))
+        let .Some(kind) = world.kind_of(name) else { continue }
+        let be_data = world.default_data(kind, w.levels[li].level.game_time)
+        if (tag.get_str("id") ?? "") == "DUMMY" { continue }
+        for entry in tag.entries() {
+            if entry.key != "id" && entry.key != "x" && entry.key != "y" && entry.key != "z" {
+                be_data.put(entry.key, entry.value.clone())
+            }
+        }
+        w.levels[li].level.put_block_entity(p.x, p.y, p.z, world.BlockEntity { kind: kind.clone(), data: be_data })
+    }
+}
+
+priv fn World.place_live_jigsaw_pieces(mut w: World, li: u64, mut ctx: LiveJigsawCtx, pieces: Vec<worldgen.Piece>, reference: worldgen.Pos, keep_jigsaws: bool, mut out: Vec<Outgoing>) -> bool {
+    for p in pieces {
+        let element = ctx.pools.pools[p.pool.to_u64()].elements[p.element.to_u64()].clone()
+        let (center_x, center_z, radius) = live_chunk_bounds(p.bb, live_element_has_feature(element))
+        let missing = false
+        for cx in (center_x - radius)..=(center_x + radius) {
+            for cz in (center_z - radius)..=(center_z + radius) {
+                if !w.levels[li].level.ensure(cx, cz) { missing = true }
+            }
+        }
+        if missing { return false }
+    }
+    let min_y = w.levels[li].level.dimension.min_y
+    let max_depth = w.levels[li].level.dimension.height.to_i32()
+    let kinds = live_heightmap_kinds()
+    let level_random = worldgen.Random.from_core(core.RandomSource.from_legacy(w.levels[li].level.rng))
+    for p in pieces {
+        let element = ctx.pools.pools[p.pool.to_u64()].elements[p.element.to_u64()].clone()
+        let feature = live_element_has_feature(element)
+        let (center_x, center_z, radius) = live_chunk_bounds(p.bb, feature)
+        let chunks: Vec<worldgen.ProtoChunk> = []
+        let before: Vec<Vec<u32>> = []
+        for cx in (center_x - radius)..=(center_x + radius) {
+            for cz in (center_z - radius)..=(center_z + radius) {
+                let c = live_proto_from_level(w.levels[li].level, cx, cz)
+                c.status = worldgen.STATUS_FEATURES
+                c.prime_heightmaps(ctx.data.tags, kinds)
+                before.push(c.blocks.clone())
+                chunks.push(c)
+            }
+        }
+        let area = worldgen.Region {
+            center_x, center_z, radius, write_radius: radius,
+            seed: w.core.settings.seed,
+            chunks,
+            tags: ctx.data.tags.clone(),
+            sea_level: w.levels[li].level.sea_level,
+        }
+        let anchors = worldgen.Anchors { min_y, height: max_depth, sea_level: w.levels[li].level.sea_level }
+        let fw_random = level_random.clone()
+        let fw = worldgen.FeatureWorld { level: area, data: ctx.data.clone(), anchors, random: fw_random }
+        let sout = worldgen.StructureOutput.new()
+        let placed = try {
+            live_place_element(mut fw, mut ctx.templates, mut sout, element, p.pos, reference, p.rotation, p.bb, keep_jigsaws, mut level_random, {
+                tag, biome, structures, finalize, mut random => w.finalize_structure_entity(li, tag, biome, structures, finalize, mut random)
+            })?
+        } catch { worldgen.DataError { .. } => false }
+        let worldgen.FeatureWorld { level: decorated, data: back_data, .. } = fw
+        ctx.data = back_data
+        if !placed { continue }
+        for k in 0..decorated.chunks.len() {
+            let c = decorated.chunks[k]
+            for i in 0..c.blocks.len() {
+                if c.blocks[i] == before[k][i] { continue }
+                let ly = (i / 256).to_i32() + min_y
+                let lz = ((i / 16) % 16).to_i32()
+                let lx = (i % 16).to_i32()
+                let _ = w.levels[li].level.set_block(c.x * 16 + lx, ly, c.z * 16 + lz, c.blocks[i], 18)
+            }
+        }
+        live_apply_block_entities(mut w, li, sout.block_entities)
+        w.add_world_gen_chunk_entities(li, sout.entities, mut out)
+    }
+    w.levels[li].level.rng = level_random.to_core().to_legacy() ?? w.levels[li].level.rng
+    true
+}
+
+/// handleJigsawGenerate: JigsawBlockEntity.generate(level, packet.levels, packet.keepJigsaws).
+pub fn World.handle_jigsaw_generate(mut w: World, i: u64, p: protocol.JigsawGenerate, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    let .Some(player) = w.gameplay.players.get_view(w.players[i].entity_id.to_u64()) else { return }
+    if !player.can_use_game_master_blocks() { return }
+    let li = w.players[i].level
+    let .Some(found) = w.levels[li].level.block_entity(p.pos.x, p.pos.y, p.pos.z) else { return }
+    if found.kind != "minecraft:jigsaw" { return }
+    let pool_id = found.data.get_str("pool") ?? "minecraft:empty"
+    let target_id = found.data.get_str("target") ?? "minecraft:empty"
+    let state = w.levels[li].level.block_at(p.pos.x, p.pos.y, p.pos.z)
+    let (front, _) = worldgen.jigsaw_orientation(state)
+    let position = worldgen.Pos.of(
+        p.pos.x + worldgen.dir_step_x(front),
+        p.pos.y + worldgen.dir_step_y(front),
+        p.pos.z + worldgen.dir_step_z(front),
+    )
+    let .Some(ctx) = live_ctx(w, li) else { return }
+    let .Some(pieces) = live_jigsaw_pieces(mut ctx, w.levels[li].level, pool_id, target_id, p.levels, position) else { return }
+    let _ = w.place_live_jigsaw_pieces(li, mut ctx, pieces, position, p.keep_jigsaws, mut out)
+}

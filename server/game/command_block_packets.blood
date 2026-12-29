@@ -1,0 +1,115 @@
+// Serverbound Set Command Block and Set Command Minecart (ServerGamePacketListenerImpl).
+namespace coagulate.game
+
+priv fn command_block_state(p: protocol.SetCommandBlock, facing: str) -> u32 {
+    let base = match p.mode {
+        .Sequence => vanilla.id.block.CHAIN_COMMAND_BLOCK,
+        .Auto => vanilla.id.block.REPEATING_COMMAND_BLOCK,
+        .Redstone => vanilla.id.block.COMMAND_BLOCK,
+    }
+    let state = vanilla.block.default_state(base) ?? return 0
+    let state = vanilla.block.with_value(state, "facing", facing) ?? state
+    vanilla.block.with_value(state, "conditional", if p.conditional { "true" } else { "false" }) ?? state
+}
+
+priv fn command_block_mode_of(state: u32) -> protocol.CommandBlockMode {
+    match vanilla.block.block_of(state) {
+        .Some(b) if b == vanilla.id.block.CHAIN_COMMAND_BLOCK => .Sequence,
+        .Some(b) if b == vanilla.id.block.REPEATING_COMMAND_BLOCK => .Auto,
+        _ => .Redstone,
+    }
+}
+
+priv fn command_block_mark_condition(mut level: world.Level, mut data: nbt.Compound, x: i32, y: i32, z: i32, state: u32) {
+    let met = true
+    if blocks.prop(state, "conditional") == "true" {
+        let dir = blocks.facing(state)
+        let back = blocks.opposite(dir)
+        let (bx, by, bz) = (x + blocks.dx(back), y + blocks.dy(back), z + blocks.dz(back))
+        let behind = level.block_at(bx, by, bz)
+        met = vanilla.block.block_of(behind) is .Some(b) && (b == vanilla.id.block.COMMAND_BLOCK || b == vanilla.id.block.CHAIN_COMMAND_BLOCK || b == vanilla.id.block.REPEATING_COMMAND_BLOCK)
+            && match level.block_entity(bx, by, bz) { .Some(be) => (be.data.get_i64("SuccessCount") ?? 0) > 0, .None => false }
+    }
+    data.put_bool("conditionMet", met)
+}
+
+priv fn command_block_schedule_tick(mut level: world.Level, mut data: nbt.Compound, x: i32, y: i32, z: i32, state: u32) {
+    command_block_mark_condition(mut level, mut data, x, y, z, state)
+    level.schedule_block_tick(x, y, z, vanilla.block.block_of(state) ?? vanilla.id.block.COMMAND_BLOCK, 1, world.PRIORITY_NORMAL)
+}
+
+/// handleSetCommandBlock for player i.
+pub fn World.handle_set_command_block(mut w: World, i: u64, p: protocol.SetCommandBlock) needs { blocks.Host } {
+    let .Some(player) = w.gameplay.players.get_view(gp_id(w, i)) else { return }
+    if !player.can_use_game_master_blocks() {
+        w.send_system_chat(i, commands.translatable("advMode.notAllowed", []))
+        return
+    }
+    let li = w.players[i].level
+    let x = p.pos.x
+    let y = p.pos.y
+    let z = p.pos.z
+    let .Some(found) = w.levels[li].level.block_entity(x, y, z) else { return }
+    if found.kind != "minecraft:command_block" { return }
+    let old_state = w.levels[li].level.block_at(x, y, z)
+    let old_mode = command_block_mode_of(old_state)
+    let facing = blocks.prop(old_state, "facing")
+    let state = command_block_state(p, facing)
+    if state == 0 { return }
+    let data = found.data.clone()
+    if state != old_state {
+        let _ = w.levels[li].blocks.set(mut w.levels[li].level, x, y, z, state, blocks.UPDATE_CLIENTS)
+        w.levels[li].level.put_block_entity(x, y, z, world.BlockEntity { kind: "minecraft:command_block", data: data.clone() })
+    }
+    data.put_string("Command", p.command)
+    data.put_int("SuccessCount", 0)
+    data.put_bool("TrackOutput", p.track_output)
+    if !p.track_output { let _ = data.remove("LastOutput") }
+    let previous_auto = (data.get_i64("auto") ?? 0) != 0
+    let powered = (data.get_i64("powered") ?? 0) != 0
+    data.put_bool("auto", p.automatic)
+    if !previous_auto && p.automatic && !powered && p.mode != .Sequence {
+        command_block_schedule_tick(mut w.levels[li].level, mut data, x, y, z, state)
+    }
+    if old_mode != p.mode && p.mode == .Auto && (powered || p.automatic) {
+        command_block_schedule_tick(mut w.levels[li].level, mut data, x, y, z, state)
+    }
+    w.levels[li].blocks.block_entity_set_changed(mut w.levels[li].level, x, y, z, data)
+    let enabled = w.core.rules.flag("command_blocks_work")
+    if enabled { w.levels[li].level.send_block_updated(x, y, z) }
+    if !p.command.is_empty() {
+        let key = if enabled { "advMode.setCommand.success" } else { "advMode.setCommand.disabled" }
+        w.send_system_chat(i, commands.translatable(key, [.Str(p.command.clone())]))
+    }
+}
+
+/// handleSetCommandMinecart for player i.
+pub fn World.handle_set_command_minecart(mut w: World, i: u64, p: protocol.SetCommandMinecart) {
+    let .Some(player) = w.gameplay.players.get_view(gp_id(w, i)) else { return }
+    if !player.can_use_game_master_blocks() {
+        w.send_system_chat(i, commands.translatable("advMode.notAllowed", []))
+        return
+    }
+    let li = w.players[i].level
+    let .Some(taken) = w.levels[li].entities.take(p.entity_id) else { return }
+    let e = taken
+    let .Minecart(s) = e.kind else { w.levels[li].entities.put(e); return }
+    if e.type_id != vanilla.id.entity_type.COMMAND_BLOCK_MINECART { w.levels[li].entities.put(e); return }
+    let st = s.clone()
+    st.command.command = p.command.clone()
+    st.command.success_count = 0
+    st.command.track_output = p.track_output
+    if !p.track_output { st.command.last_output = .None }
+    let enabled = w.core.rules.flag("command_blocks_work")
+    if enabled {
+        e.data.set(entity.data_of(e, "DATA_ID_COMMAND_NAME"), entity.DataValue.String(st.command.command.clone()))
+        let last = match st.command.last_output { .Some(t) => t.clone(), .None => nbt.Tag.string("") }
+        e.data.set(entity.data_of(e, "DATA_ID_LAST_OUTPUT"), entity.DataValue.Component(last))
+    }
+    e.kind = .Minecart(st)
+    w.levels[li].entities.put(e)
+    if !p.command.is_empty() {
+        let key = if enabled { "advMode.setCommand.success" } else { "advMode.setCommand.disabled" }
+        w.send_system_chat(i, commands.translatable(key, [.Str(p.command.clone())]))
+    }
+}

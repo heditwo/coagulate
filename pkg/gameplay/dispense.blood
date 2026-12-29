@@ -2,9 +2,9 @@
 // minecraft:dispense_behavior registry list, its actions on blocks and on the dispenser's
 // container, and their level events and sounds.
 //
-// Coagulate gaps: the behaviours that need entities (shoot_projectile, place_boat,
+// Coagulate gaps: the behaviours that need entities (place_boat,
 // place_minecart, place_armor_stand, spawn_mob, equip, equip_chest, equip_sulfur_cube,
-// shear, brush_armadillo, spawn_wither_from_wither_skeleton_skull) leave the stack unchanged and
+// brush_armadillo, spawn_wither_from_wither_skeleton_skull) leave the stack unchanged and
 // play the failure events. The item
 // enabled-features check of DispenserBlock.getDispenseMethods is also a gap: all item features
 // are enabled. IgniteDispenseBehavior's SulfurCube check is a gap too.
@@ -22,6 +22,8 @@ priv enum BehaviorKind {
     InsertIntoContainer
     DropItem
     SpawnTnt
+    ShootProjectile
+    Shear
     FillBottle
     FillBucket
     EmptyBucket
@@ -31,6 +33,8 @@ priv enum BehaviorKind {
 priv struct Behavior {
     kind: BehaviorKind
     transformer: str = ""
+    /// The behaviour's fields (offset, scale, power, uncertainty and sound of shoot_projectile).
+    spec: nbt.Compound = nbt.Compound.new()
 }
 
 priv enum DispenseResult {
@@ -52,6 +56,8 @@ priv fn behavior_from(kind_name: str, transformer: str) -> Behavior {
         "minecraft:insert_into_container" => .InsertIntoContainer,
         "minecraft:drop_item" => .DropItem,
         "minecraft:spawn_tnt" => .SpawnTnt,
+        "minecraft:shoot_projectile" => .ShootProjectile,
+        "minecraft:shear" => .Shear,
         "minecraft:fill_bottle" => .FillBottle,
         "minecraft:fill_bucket" => .FillBucket,
         "minecraft:empty_bucket" => .EmptyBucket,
@@ -67,7 +73,9 @@ priv fn behaviors_from_tag(tag: nbt.Tag) -> Vec<Behavior> {
             let .Some(c) = item.as_compound() else { continue }
             let kind_name: str = if c.get_str("type") is .Some(k) { k.to_owned() } else { "" }
             let transformer: str = if kind_name == "minecraft:transform_block" && c.get_str("transformer") is .Some(t) { t.to_owned() } else { "" }
-            out.push(behavior_from(kind_name, transformer))
+            let b = behavior_from(kind_name, transformer)
+            b.spec = c.to_owned()
+            out.push(b)
         }
     }
     out
@@ -108,11 +116,12 @@ pub fn dispense_from(s: component.Schemas, recipes: Recipes, mut cx: blocks.Cont
     while index < behaviors.len() {
         let b_kind = behaviors[index].kind
         let b_transformer = behaviors[index].transformer
-        let result = execute_behavior(b_kind, b_transformer, s, recipes, mut cx, mut level, mem, mut inv, slot_u, x, y, z, facing, held)
+        let b_spec = behaviors[index].spec.clone()
+        let result = execute_behavior(b_kind, b_transformer, b_spec.clone(), s, recipes, mut cx, mut level, mem, mut inv, slot_u, x, y, z, facing, held)
         match result {
             .Success(out) => {
                 play_dispense_animation(b_kind, mut level, x, y, z, facing)
-                play_dispense_success_sound(b_kind, mut level, x, y, z, facing)
+                play_dispense_success_sound(b_kind, b_spec, mut level, x, y, z, facing)
                 set_container_item(s, recipes, mut cx, mut level, mut inv, Inv.none(), slot_u, out)
                 return
             },
@@ -132,7 +141,7 @@ pub fn dispense_from(s: component.Schemas, recipes: Recipes, mut cx: blocks.Cont
     set_container_item(s, recipes, mut cx, mut level, mut inv, Inv.none(), slot_u, original)
 }
 
-priv fn execute_behavior(kind: BehaviorKind, transformer: str, s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, mut inv: Inv, slot: u64, x: i32, y: i32, z: i32, facing: u8, stack: component.Stack) -> DispenseResult needs { blocks.Host } {
+priv fn execute_behavior(kind: BehaviorKind, transformer: str, spec: nbt.Compound, s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, mut inv: Inv, slot: u64, x: i32, y: i32, z: i32, facing: u8, stack: component.Stack) -> DispenseResult needs { blocks.Host } {
     let (tx, ty, tz) = rel(x, y, z, facing)
     match kind {
         .GrowPlant => {
@@ -240,6 +249,43 @@ priv fn execute_behavior(kind: BehaviorKind, transformer: str, s: component.Sche
             blocks.EntityHost.game_event(mut level, "minecraft:entity_place", tx, ty, tz, -1)
             .Success(stack.with_count(stack.count - 1))
         },
+        .ShootProjectile => {
+            let .Some(type_id) = projectile_type(stack.item) else { return .Failure }
+            let (dx, dy, dz) = face_step(facing)
+            let scale = spec_f64(spec, "scale", 0.7)
+            let (ox, oy, oz) = spec_offset(spec)
+            let px = x.to_f64() + 0.5 + scale * dx.to_f64() + ox
+            let py = y.to_f64() + 0.5 + scale * dy.to_f64() + oy
+            let pz = z.to_f64() + 0.5 + scale * dz.to_f64() + oz
+            // FireChargeItem and WindChargeItem.asProjectile draw their direction from the level
+            // random; their shoot does nothing.
+            let (mx, my, mz): (f64, f64, f64) = if type_id == vanilla.id.entity_type.SMALL_FIREBALL || type_id == vanilla.id.entity_type.WIND_CHARGE {
+                let rx = level.rng.triangle(dx.to_f64(), 0.11485000000000001)
+                let ry = level.rng.triangle(dy.to_f64(), 0.11485000000000001)
+                let rz = level.rng.triangle(dz.to_f64(), 0.11485000000000001)
+                (rx, ry, rz)
+            } else { (0.0, 0.0, 0.0) }
+            let flight: i32 = match s.get(stack, vanilla.id.data_component_type.FIREWORKS) {
+                .Some(t) => match t.as_compound() {
+                    .Some(c) => (c.get_i64("flight_duration") ?? 0).to_i32(),
+                    .None => 0,
+                },
+                .None => 0,
+            }
+            level.request_entity(.DispenseProjectile {
+                type_id, item: stack_compound(s, stack.with_count(1)), x: px, y: py, z: pz,
+                sx: dx.to_f64(), sy: dy.to_f64(), sz: dz.to_f64(), mx, my, mz,
+                power: spec_f64(spec, "power", 1.1).to_f32(), uncertainty: spec_f64(spec, "uncertainty", 6.0).to_f32(), flight,
+            })
+            .Success(stack.with_count(stack.count - 1))
+        },
+        .Shear => {
+            // Coagulate gap: tryShearBeehive (honeycomb from a full hive) does not run.
+            let area = core.aabb(tx.to_f64(), ty.to_f64(), tz.to_f64(), (tx + 1).to_f64(), (ty + 1).to_f64(), (tz + 1).to_f64())
+            let .Some(b) = level.entity_boxes_in(area).find { b => b.shear } else { return .Failure }
+            level.request_entity(.DispenserShear { id: b.id, x: tx, y: ty, z: tz })
+            .Success(damage_dispensed_stack(s, mut level, stack, 1))
+        },
         .FillBottle => {
             // Coagulate gap: a beehive with honey level 5 does not release its bees and give honey.
             if !(cx.fluid_at(level, tx, ty, tz).kind is .Water) { return .Failure }
@@ -276,8 +322,12 @@ priv fn play_dispense_animation(kind: BehaviorKind, mut level: world.Level, x: i
     level.emit(.Level { event: 2000, x, y, z, data: facing.to_i32(), global: false, except: 0 })
 }
 
-priv fn play_dispense_success_sound(kind: BehaviorKind, mut level: world.Level, x: i32, y: i32, z: i32, facing: u8) {
+priv fn play_dispense_success_sound(kind: BehaviorKind, spec: nbt.Compound, mut level: world.Level, x: i32, y: i32, z: i32, facing: u8) {
     if kind == .InsertIntoContainer { return }
+    if kind == .ShootProjectile {
+        shoot_projectile_sound(spec, mut level, x, y, z, facing)
+        return
+    }
     if kind == .FillBottle {
         let (dx, dy, dz) = face_step(facing)
         emit_sound_at(mut level, "minecraft:item.bottle.fill", SOUND_BLOCKS, x.to_f64() + 0.5 + 0.5 * dx.to_f64(), y.to_f64() + 0.5 + 0.5 * dy.to_f64(), z.to_f64() + 0.5 + 0.5 * dz.to_f64(), 1.0, 1.0)
@@ -387,4 +437,86 @@ pub fn spawn_dispensed_item(s: component.Schemas, mut level: world.Level, st: co
     let vy = level.rng.triangle(0.2, spread)
     let vz = level.rng.triangle(dz.to_f64() * pow, spread)
     blocks.EntityHost.spawn_item_with_velocity(mut level, px, py, pz, stack_compound(s, st), vx, vy, vz)
+}
+
+/// The entity type of a ProjectileItem (ProjectileItem.asProjectile), or none for other items.
+priv fn projectile_type(item: u32) -> Option<u32> {
+    let name = vanilla.Registry.ITEM.entry_name(item) ?? ""
+    match name {
+        "minecraft:arrow" => .Some(vanilla.id.entity_type.ARROW),
+        "minecraft:tipped_arrow" => .Some(vanilla.id.entity_type.ARROW),
+        "minecraft:spectral_arrow" => .Some(vanilla.id.entity_type.SPECTRAL_ARROW),
+        "minecraft:snowball" => .Some(vanilla.id.entity_type.SNOWBALL),
+        "minecraft:ice_ball" => .Some(vanilla.id.entity_type.ICE_BALL),
+        "minecraft:egg" => .Some(vanilla.id.entity_type.EGG),
+        "minecraft:blue_egg" => .Some(vanilla.id.entity_type.EGG),
+        "minecraft:brown_egg" => .Some(vanilla.id.entity_type.EGG),
+        "minecraft:splash_potion" => .Some(vanilla.id.entity_type.SPLASH_POTION),
+        "minecraft:lingering_potion" => .Some(vanilla.id.entity_type.LINGERING_POTION),
+        "minecraft:experience_bottle" => .Some(vanilla.id.entity_type.EXPERIENCE_BOTTLE),
+        "minecraft:fire_charge" => .Some(vanilla.id.entity_type.SMALL_FIREBALL),
+        "minecraft:wind_charge" => .Some(vanilla.id.entity_type.WIND_CHARGE),
+        "minecraft:firework_rocket" => .Some(vanilla.id.entity_type.FIREWORK_ROCKET),
+        _ => .None,
+    }
+}
+
+priv fn spec_f64(spec: nbt.Compound, key: str, default: f64) -> f64 {
+    match spec.get(key) {
+        .Some(v) => v.as_f64() ?? default,
+        .None => default,
+    }
+}
+
+/// The "offset" vector of shoot_projectile (Builder default 0, 0.1, 0).
+priv fn spec_offset(spec: nbt.Compound) -> (f64, f64, f64) {
+    let .Some(list) = spec.get_list("offset") else { return (0.0, 0.1, 0.0) }
+    if list.len() < 3 { return (0.0, 0.1, 0.0) }
+    (list[0].as_f64() ?? 0.0, list[1].as_f64() ?? 0.0, list[2].as_f64() ?? 0.0)
+}
+
+/// FloatProvider.sample of a constant, uniform or trapezoid value, with the level random.
+priv fn sample_float(t: Option<view nbt.Tag>, default: f32, mut level: world.Level) -> f32 {
+    let .Some(tag) = t else { return default }
+    if tag.as_f64() is .Some(v) { return v.to_f32() }
+    let .Some(c) = tag.as_compound() else { return default }
+    let kind = component.full_id((c.get_str("type") ?? "").to_owned())
+    if kind == "minecraft:uniform" {
+        let min = compound_f32(c, "min_inclusive")
+        let max = compound_f32(c, "max_exclusive")
+        return min + level.rng.next_float() * (max - min)
+    }
+    if kind == "minecraft:trapezoid" {
+        let min = compound_f32(c, "min")
+        let range = compound_f32(c, "max") - min
+        let start = (range - compound_f32(c, "plateau")) / 2.0f32
+        let end = range - start
+        return min + level.rng.next_float() * end + level.rng.next_float() * start
+    }
+    if kind == "minecraft:constant" { return compound_f32(c, "value") }
+    default
+}
+
+priv fn compound_f32(c: nbt.Compound, key: str) -> f32 {
+    match c.get(key) {
+        .Some(v) => (v.as_f64() ?? 0.0).to_f32(),
+        .None => 0.0f32,
+    }
+}
+
+/// ShootProjectileDispenseBehavior.playSuccessSound: the behaviour's sound (default
+/// dispenser.launch, volume 1, pitch 1.2) half a block out of the facing side.
+priv fn shoot_projectile_sound(spec: nbt.Compound, mut level: world.Level, x: i32, y: i32, z: i32, facing: u8) {
+    let (dx, dy, dz) = face_step(facing)
+    let px = x.to_f64() + 0.5 + 0.5 * dx.to_f64()
+    let py = y.to_f64() + 0.5 + 0.5 * dy.to_f64()
+    let pz = z.to_f64() + 0.5 + 0.5 * dz.to_f64()
+    let .Some(sound) = spec.get_compound("sound") else {
+        emit_sound_at(mut level, "minecraft:block.dispenser.launch", SOUND_BLOCKS, px, py, pz, 1.0, 1.2)
+        return
+    }
+    let name = component.full_id((sound.get_str("sound") ?? "").to_owned())
+    let volume = sample_float(sound.get("volume"), 1.0, mut level)
+    let pitch = sample_float(sound.get("pitch"), 1.0, mut level)
+    emit_sound_at(mut level, name, SOUND_BLOCKS, px, py, pz, volume, pitch)
 }

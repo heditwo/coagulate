@@ -130,6 +130,27 @@ class UpdateTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             observe()
 
+    def test_compact_batch_keeps_tick_barriers_and_one_teleport(self):
+        from harness.diff import parity_updates
+        from harness.suite.block_pads import CAPACITY, compact_batch
+        from harness.suite.test_block_pads import compact_lane
+
+        for variant in parity_updates.VARIANTS:
+            rows = compact_batch([self.probe | {"id": f"block/{i}/{variant}", "variant": variant,
+                                  "details": self.probe["details"] | {"state_id": i}} for i in range(CAPACITY)])
+            case, owners = parity_updates.scenario(rows, compact=True)
+            steps = plan.steps(case)
+            reads = [owners[i] for i, step in enumerate(steps) if "client_block" in step]
+            self.assertEqual(reads, [row["id"] for row in rows] * 4)
+            self.assertEqual([step["settle"] for step in steps if step.get("rcon", "").startswith("tp ")], [2])
+            self.assertTrue(all(step["settle"] == 0 for step in steps if "client_block" in step))
+            with self.assertRaisesRegex(ValueError, "compact block positions"):
+                parity_updates.scenario(rows[::-1], compact=True)
+            if variant == "random_tick":
+                records = compact_lane(rows)["steps"]
+                self.assertEqual([(s["kind"], s["input"]) for s in plan.expected(case)],
+                                 [(s["kind"], s["input"]) for s in records])
+
     def test_random_ticks_start_after_initial_read_on_one_pad(self):
         probe = dict(self.probe, variant="random_tick", id="block/1/random_tick")
         steps, observe = self.lane(probe)

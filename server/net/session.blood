@@ -21,6 +21,8 @@ pub enum State {
     CodeOfConduct
     /// The server resource pack is offered; waiting for the client's final answer.
     ResourcePack
+    /// PrepareSpawnTask runs on the game thread; Finish Configuration is not sent yet.
+    PreparingSpawn
     /// Finish Configuration is sent; waiting for the acknowledgement.
     FinishAck
     Play
@@ -57,6 +59,7 @@ pub struct JoinPolicy {
     server_links: Vec<protocol.ServerLink> = []
     online_mode: bool = false
     accepts_transfers: bool = false
+    allowed_connection_ids: str = ""
     check_duplicates: bool = false
     /// `network-compression-threshold`; a negative value turns compression off.
     compression_threshold: i32 = 256
@@ -101,19 +104,22 @@ pub struct Joined {
     text_filtering: bool = false
     allow_listing: bool = false
     skin_parts: u8 = 0x7F
+    main_hand: protocol.MainHand = .Right
     /// The client's address as vanilla logs it ("/127.0.0.1:54321").
     address: str = ""
+    /// The login came from a Transfer intention (CommonListenerCookie.transferred).
+    transferred: bool = false
 }
 
 pub enum Event {
+    PrepareSpawn
     Join(Joined)
     Play(coagulate.inbound.PlayIn)
 }
 
 pub struct Session {
     heartbeat: Heartbeat = Heartbeat {}
-    /// Packets decoded and delivered to the packet listener (Connection.receivedPackets).
-    received_packets: u64 = 0
+    rate: protocol.RateKick = protocol.RateKick.new(0)
     state: State = .Handshaking
     protocol: i32 = 0
     failed_packet: str = ""
@@ -131,6 +137,8 @@ pub struct Session {
     legacy_checked: bool = false
     status_sent: bool = false
     status_snapshot: str = ""
+    /// ServerCommonPacketListenerImpl.closedListenerTime: send time of Finish Configuration.
+    terminal_sent_ms: Option<u64> = .None
     compression: protocol.Compression = protocol.Compression.disabled()
     name: str = ""
     uuid: core.Uuid = core.Uuid.nil()
@@ -139,9 +147,12 @@ pub struct Session {
     text_filtering: bool = false
     allow_listing: bool = false
     skin_parts: u8 = 0x7F
+    main_hand: protocol.MainHand = .Right
     known_core: bool = false
     /// True while vanilla has ServerLoginPacketListenerImpl (after a valid login handshake).
     login_listener: bool = false
+    /// True when the login handshake used the Transfer intention.
+    transferred: bool = false
     /// Monotonic nanoseconds when the login listener was created.
     login_started_ns: u64 = 0
     /// The username from ServerboundHelloPacket, for Login getUserName().
@@ -352,9 +363,29 @@ pub fn push_configuration_start(s: Session, policy: JoinPolicy, mut out: std.byt
         && push_payload(mut out, coagulate.packets.select_known_packs(packs), s.compression)
 }
 
+
+/// `DedicatedServerProperties.acceptsConnectionId`: comma-separated ids, trimmed, empty parts skipped.
+pub fn accepts_connection_id(allowed: str, id: Option<str>) -> bool {
+    if allowed.is_empty() { return true }
+    let .Some(want) = id else { return false }
+    for part in allowed.split(",") {
+        let entry = part.trim()
+        if !entry.is_empty() && entry == want { return true }
+    }
+    false
+}
+
+priv fn handshake_allowed(policy: JoinPolicy, host: str) -> bool {
+    if policy.allowed_connection_ids.is_empty() { return true }
+    let details = protocol.ServerConnectionDetails.from_intent_packet(host, 0)
+    let .Ok(id) = try details.properties.get("_id") else { return false }
+    accepts_connection_id(policy.allowed_connection_ids, id)
+}
+
 priv fn handle_handshake(mut s: Session, body: [u8], info: StatusInfo, policy: JoinPolicy, mut out: std.bytes.Bytes) -> Outcome {
     let decoded = try protocol.Handshake.from_payload(body)
     let .Some(h) = decoded.ok() else { return .Drop }
+    if !handshake_allowed(policy, h.server_address) { return .Drop }
     s.protocol = h.protocol_version
     match h.intent {
         .Status => {
@@ -367,6 +398,7 @@ priv fn handle_handshake(mut s: Session, body: [u8], info: StatusInfo, policy: J
         },
         .Login | .Transfer => {
             s.state = .Login
+            s.transferred = h.intent == .Transfer
             if h.intent == .Transfer && !policy.accepts_transfers {
                 return refuse_login(s, mut out, json_translate("multiplayer.disconnect.transfers_disabled", []))
             }
@@ -489,8 +521,8 @@ priv fn declined_required(mut s: Session, policy: JoinPolicy, answer: protocol.R
 }
 
 /// The optional Configuration tasks from `from` on (addOptionalTasks: the code of conduct, then
-/// the server resource pack), then Finish Configuration.
-priv fn next_task(mut s: Session, policy: JoinPolicy, from: State, mut out: std.bytes.Bytes) -> Outcome {
+/// the server resource pack), then PrepareSpawnTask.
+priv fn next_task(mut s: Session, policy: JoinPolicy, from: State, now_ms: u64, mut out: std.bytes.Bytes, mut events: Vec<Event>) -> Outcome {
     if from == .CodeOfConduct && policy.conducts.for_language(s.language) is .Some(text) {
         let packet = protocol.ConfigurationClientbound.CodeOfConduct(protocol.CodeOfConduct { text })
         if !((try packet.payload()) is .Ok(payload) && push_payload(mut out, payload, s.compression)) {
@@ -507,10 +539,18 @@ priv fn next_task(mut s: Session, policy: JoinPolicy, from: State, mut out: std.
         s.state = .ResourcePack
         return .Open
     }
+    s.state = .PreparingSpawn
+    events.push(.PrepareSpawn)
+    .Open
+}
+
+pub fn Session.spawn_ready(mut s: Session, now_ms: u64, mut out: std.bytes.Bytes) -> Outcome {
+    if s.state != .PreparingSpawn { return .Open }
     if !push_payload(mut out, coagulate.packets.finish_configuration(), s.compression) {
         return encoding_failure(mut s, mut out, .Configuration, "minecraft:finish_configuration")
     }
     s.state = .FinishAck
+    s.terminal_sent_ms = .Some(now_ms)
     .Open
 }
 
@@ -523,6 +563,7 @@ priv fn handle_configuration(mut s: Session, policy: JoinPolicy, body: [u8], ass
             s.chat_mode = info.chat_mode
             s.text_filtering = info.text_filtering
             s.allow_listing = info.allow_server_listings
+            s.main_hand = info.main_hand
             s.language = info.locale.clone()
         },
         .CookieResponse(_) => {
@@ -530,36 +571,36 @@ priv fn handle_configuration(mut s: Session, policy: JoinPolicy, body: [u8], ass
             return outcome_of(push_disconnect(mut out, .Configuration, coagulate.game.translated(UNEXPECTED_QUERY), s.compression), .Finish)
         },
         .KeepAlive(reply) => if !s.heartbeat.accept(reply.id, policy.now_ms) {
-            s.disconnect_reason = .Some(vanilla.lang.format("disconnect.timeout", []))
-            return configuration_timeout(s, mut out)
+            return configuration_timeout(mut s, mut out)
         },
         .KnownPacks(packs) => {
             if s.state != .KnownPacks { return configuration_error(mut s, mut out) }
             // SynchronizeRegistriesTask: known entries go without data only when the client accepts the whole offer.
             s.known_core = packs == s.requested_packs
             let sync = if s.known_core { assets.known.view_of() } else { assets.full.view_of() }
+            out.push_bytes(sync[..sync.len() - std.num.min(assets.finish_len, sync.len())])
             if policy.conducts.texts.is_empty() && policy.resource_pack.is_none() {
-                out.push_bytes(sync)
-                s.state = .FinishAck
+                s.state = .PreparingSpawn
+                events.push(.PrepareSpawn)
                 return .Open
             }
-            out.push_bytes(sync[..sync.len() - std.num.min(assets.finish_len, sync.len())])
-            return next_task(mut s, policy, .CodeOfConduct, mut out)
+            return next_task(mut s, policy, .CodeOfConduct, policy.now_ms, mut out, mut events)
         },
         .AcknowledgeFinish => {
             if s.state != .FinishAck { return configuration_error(mut s, mut out) }
             s.state = .Play
-            events.push(.Join(Joined { latency_ms: s.heartbeat.latency_ms, name: s.name.clone(), uuid: s.uuid, view_distance: s.view_distance, skin_parts: s.skin_parts, chat_mode: s.chat_mode, text_filtering: s.text_filtering, allow_listing: s.allow_listing }))
+            s.terminal_sent_ms = .None
+            events.push(.Join(Joined { latency_ms: s.heartbeat.latency_ms, name: s.name.clone(), uuid: s.uuid, view_distance: s.view_distance, skin_parts: s.skin_parts, main_hand: s.main_hand, chat_mode: s.chat_mode, text_filtering: s.text_filtering, allow_listing: s.allow_listing, transferred: s.transferred }))
         },
         .AcceptCodeOfConduct => {
             if s.state != .CodeOfConduct { return configuration_error(mut s, mut out) }
-            return next_task(mut s, policy, .ResourcePack, mut out)
+            return next_task(mut s, policy, .ResourcePack, policy.now_ms, mut out, mut events)
         },
         .ResourcePack(answer) => {
             if declined_required(mut s, policy, answer) { return outcome_of(push_disconnect(mut out, .Configuration, coagulate.game.translated(REQUIRED_PACK), s.compression), .Finish) }
             if answer.action == .Accepted || answer.action == .Downloaded { return .Open }
             if s.state != .ResourcePack { return configuration_error(mut s, mut out) }
-            return next_task(mut s, policy, .FinishAck, mut out)
+            return next_task(mut s, policy, .FinishAck, policy.now_ms, mut out, mut events)
         },
         .PluginMessage(m) => if s.debug.accept(m) is .Some(error) {
             s.handler_errors.push(error)
@@ -595,7 +636,7 @@ pub fn handle_packet(mut s: Session, body: [u8], info: StatusInfo, policy: JoinP
             }
             .Open
         },
-        .KnownPacks | .CodeOfConduct | .ResourcePack | .FinishAck => handle_configuration(mut s, policy, body, assets, mut out, mut events),
+        .KnownPacks | .CodeOfConduct | .ResourcePack | .PreparingSpawn | .FinishAck => handle_configuration(mut s, policy, body, assets, mut out, mut events),
         .Play => {
             let name = packet_name(.Play, body)
             if name == .Some("minecraft:ping_request") || name == .Some("minecraft:cookie_response") || name == .Some("minecraft:configuration_acknowledged") {
@@ -647,8 +688,12 @@ pub fn Session.max_frame(s: Session) -> u64 {
 pub fn feed(mut s: Session, mut inbox: std.bytes.Bytes, info: StatusInfo, policy: JoinPolicy, assets: Assets, mut out: std.bytes.Bytes, mut events: Vec<Event>) -> Outcome {
     if s.state == .Handshaking && !s.legacy_checked && !inbox.is_empty() {
         s.legacy_checked = true
-        if info.enable_status && info.enable_legacy_status && (legacy_request(inbox.view_of()) ?? false) {
-            return legacy_ping(inbox, info, mut out)
+        if info.enable_status && info.enable_legacy_status {
+            match legacy_decision(inbox.view_of(), policy.allowed_connection_ids) {
+                .Ping => return legacy_ping(inbox, info, mut out),
+                .Rejected => return .Drop,
+                .NotLegacy => {},
+            }
         }
     }
     loop {
@@ -660,7 +705,7 @@ pub fn feed(mut s: Session, mut inbox: std.bytes.Bytes, info: StatusInfo, policy
                 let decoded = try protocol.decode_frame_body(inbox.view_of()[start..end], s.compression)
                 inbox.consume(end)
                 let .Some(payload) = decoded.ok() else { break .Drop }
-                s.received_packets += 1
+                s.rate.on_received()
                 let outcome = handle_packet(mut s, payload, info, policy, assets, mut out, mut events)
                 if outcome != .Open {
                     break outcome

@@ -160,6 +160,138 @@ test "legacy pings get both legacy forms" {
     assert out.view_of().eq(want)
 }
 
+priv fn handshake_intent(host: str, intent: protocol.Intent) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let h = protocol.Handshake { protocol_version: PROTOCOL_VERSION, server_address: host.clone(), server_port: 25565, intent }
+    let payload = h.payload() ?? []
+    assert push_payload(mut out, payload, protocol.Compression.disabled())
+    out
+}
+
+priv fn legacy_16(host: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0xFE)
+    out.push_byte(0x01)
+    out.push_byte(0xFA)
+    out.push_u16_be(11)
+    for c in "MC|PingHost".chars() { out.push_u16_be(c.to_u16()) }
+    let host_units = protocol.utf16_units(std.bytes.of_str(host))
+    out.push_u16_be((1 + 2 + host_units * 2 + 4).to_u16())
+    out.push_byte(74)
+    out.push_u16_be(host_units.to_u16())
+    for c in host.chars() { out.push_u16_be(c.to_u16()) }
+    out.push_u32_be(25565)
+    out
+}
+
+test "connection id matching trims parts and skips empty entries" {
+    assert accepts_connection_id("", .None)
+    assert accepts_connection_id(" 42 , 7,,99 ", .Some("42"))
+    assert accepts_connection_id(" 42 , 7,,99 ", .Some("7"))
+    assert !accepts_connection_id(" 42 , 7,,99 ", .Some("4"))
+    assert !accepts_connection_id(" 42 , 7,,99 ", .None)
+    assert !accepts_connection_id(" , ", .Some(""))
+    assert accepts_connection_id(" ,42", .Some("42"))
+}
+
+test "allowed connection ids filter handshakes by _id" {
+    let policy = JoinPolicy { allowed_connection_ids: " 42, 7,,99 ", compression_threshold: -1 }
+    let s = Session {}
+    let inbox = handshake_intent("localhost?_id=42", .Login)
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    assert feed(mut s, mut inbox, info(), policy, Assets.empty(), mut out, mut events) == .Open
+    assert s.login_listener
+    assert out.is_empty()
+
+    let decoded = Session {}
+    let inbox_decoded = handshake_intent("localhost?_id=a%20b", .Login)
+    let decoded_out = std.bytes.Bytes.new()
+    let decoded_events: Vec<Event> = []
+    let decoded_policy = JoinPolicy { allowed_connection_ids: "a b", compression_threshold: -1 }
+    assert feed(mut decoded, mut inbox_decoded, info(), decoded_policy, Assets.empty(), mut decoded_out, mut decoded_events) == .Open
+    assert decoded.login_listener
+
+    let rejected = Session {}
+    let inbox_rejected = handshake_intent("localhost", .Login)
+    let rejected_out = std.bytes.Bytes.new()
+    let rejected_events: Vec<Event> = []
+    assert feed(mut rejected, mut inbox_rejected, info(), policy, Assets.empty(), mut rejected_out, mut rejected_events) == .Drop
+    assert !rejected.login_listener
+    assert rejected_out.is_empty()
+
+    let wrong = Session {}
+    let inbox_wrong = handshake_intent("localhost?_id=1", .Status)
+    let wrong_out = std.bytes.Bytes.new()
+    let wrong_events: Vec<Event> = []
+    assert feed(mut wrong, mut inbox_wrong, info(), policy, Assets.empty(), mut wrong_out, mut wrong_events) == .Drop
+    assert wrong_out.is_empty()
+}
+
+test "malformed handshake query is ignored when the allow list is empty" {
+    let s = Session {}
+    let inbox = handshake_intent("localhost?_id=%ZZ", .Status)
+    inbox.push_bytes(b"\x01\x00")
+    let out = std.bytes.Bytes.new()
+    assert run(mut s, mut inbox, info(), mut out) == .Open
+    assert out.view_of().eq(expected_status().view_of())
+    let blocked = Session {}
+    let blocked_inbox = handshake_intent("localhost?_id=%ZZ", .Status)
+    let blocked_out = std.bytes.Bytes.new()
+    let blocked_events: Vec<Event> = []
+    let policy = JoinPolicy { allowed_connection_ids: "42" }
+    assert feed(mut blocked, mut blocked_inbox, info(), policy, Assets.empty(), mut blocked_out, mut blocked_events) == .Drop
+    assert blocked_out.is_empty()
+}
+
+test "allowed connection ids filter legacy pings" {
+    let policy = JoinPolicy { allowed_connection_ids: "42" }
+    let s = Session {}
+    let inbox = legacy_16("localhost?_id=42")
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    assert feed(mut s, mut inbox, info(), policy, Assets.empty(), mut out, mut events) == .Finish
+    assert out.view_of()[0] == 0xFF
+
+    let wrong = Session {}
+    let wrong_inbox = legacy_16("localhost?_id=7")
+    let wrong_out = std.bytes.Bytes.new()
+    let wrong_events: Vec<Event> = []
+    assert feed(mut wrong, mut wrong_inbox, info(), policy, Assets.empty(), mut wrong_out, mut wrong_events) == .Drop
+    assert wrong_out.is_empty()
+
+    let lone = Session {}
+    let lone_inbox = bytes_of(b"\xfe")
+    let lone_out = std.bytes.Bytes.new()
+    let lone_events: Vec<Event> = []
+    assert feed(mut lone, mut lone_inbox, info(), policy, Assets.empty(), mut lone_out, mut lone_events) == .Drop
+    assert lone_out.is_empty()
+
+    let bad_query = legacy_16("localhost?_id=%ZZ")
+    assert legacy_decision(bad_query.view_of(), "42") == .NotLegacy
+    let good_query = legacy_16("localhost?_id=42")
+    assert legacy_decision(good_query.view_of(), "") == .Ping
+    let no_id = legacy_16("localhost")
+    assert legacy_decision(no_id.view_of(), "42") == .Rejected
+    let short = bytes_of(b"\xfe\x01")
+    assert legacy_decision(short.view_of(), "42") == .Rejected
+}
+
+
+test "feed counts each handled packet for the rate limit" {
+    let s = Session { state: .Play, rate: protocol.RateKick.new(2) }
+    assert !s.rate.tick()
+    let inbox = std.bytes.Bytes.new()
+    for _ in 0..10 { inbox.push_bytes(b"\x09\x26\x00\x00\x00\x00\x7a\x10\x00\x07") }
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    assert feed(mut s, mut inbox, info(), JoinPolicy {}, Assets.empty(), mut out, mut events) == .Open
+    assert events.is_empty()
+    for _ in 0..19 { assert !s.rate.tick() }
+    assert s.rate.tick()
+    assert s.rate.average_received() == 2.5f32
+}
+
 test "split delivery gives the same answer" (seed: u64, mut t: std.Tape) {
     let whole = std.bytes.Bytes.new()
     whole.push_bytes(STATUS_HANDSHAKE)
@@ -267,6 +399,35 @@ priv fn client_info_body(view: i8) -> Vec<u8> {
     w.into_vec()
 }
 
+
+test "configuration keeps the main hand and skin parts for the Join event" {
+    let s = Session { state: .FinishAck }
+    let inbox = std.bytes.Bytes.new()
+    let body = protocol.Writer.new()
+    body.string("en_us", 16) ?? ()
+    body.i8(2)
+    body.var_int(0)
+    body.bool(true)
+    body.u8(0)
+    body.var_int(0)
+    body.bool(false)
+    body.bool(true)
+    body.var_int(0)
+    c2s(mut inbox, .Configuration, "client_information", body.view_of(), protocol.Compression.disabled())
+    c2s(mut inbox, .Configuration, "finish_configuration", [], protocol.Compression.disabled())
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    assert step(mut s, mut inbox, JoinPolicy {}, mut out, mut events) == .Open
+    assert events.len() == 1
+    match events[0] {
+        .Join(j) => {
+            assert j.main_hand == .Left
+            assert j.skin_parts == 0
+        },
+        _ => assert false,
+    }
+}
+
 test "an offline login reaches play" {
     let s = Session {}
     let policy = JoinPolicy { session_id: core.Uuid { hi: 7, lo: 8 } }
@@ -299,10 +460,18 @@ test "an offline login reaches play" {
     c2s(mut config, .Configuration, "client_information", client_info_body(6), z)
     c2s(mut config, .Configuration, "select_known_packs", known_packs_body("26.4.1"), z)
     assert step(mut s, mut config, policy, mut out, mut events) == .Open
-    assert s.state == .FinishAck
+    assert s.state == .PreparingSpawn
     assert s.known_core
     assert s.view_distance == 6
     assert out.view_of().eq(b"KNOWN")
+    assert events.len() == 1 && events[0] is .PrepareSpawn
+    events.clear()
+    out.clear()
+    assert s.spawn_ready(0, mut out) == .Open
+    assert s.state == .FinishAck
+    let finish_expected = std.bytes.Bytes.new()
+    assert push_payload(mut finish_expected, coagulate.packets.finish_configuration(), z)
+    assert out.view_of().eq(finish_expected.view_of())
     out.clear()
     let finish = std.bytes.Bytes.new()
     c2s(mut finish, .Configuration, "finish_configuration", [], z)
@@ -409,13 +578,35 @@ test "compression off sends no Setup Compression" {
     assert s.compression.threshold == -1
 }
 
+test "a transfer login carries the transferred flag into the Join event" {
+    let h = protocol.Handshake { protocol_version: PROTOCOL_VERSION, server_address: "localhost", server_port: 25565, intent: .Transfer }
+    let inbox = std.bytes.Bytes.new()
+    assert push_payload(mut inbox, h.payload() ?? [], protocol.Compression.disabled())
+    c2s(mut inbox, .Login, "hello", hello_body("Steve"), protocol.Compression.disabled())
+    c2s(mut inbox, .Login, "login_acknowledged", [], protocol.Compression.disabled())
+    c2s(mut inbox, .Configuration, "select_known_packs", known_packs_body("26.4.1"), protocol.Compression.with_threshold(256))
+    let s = Session {}
+    let out = std.bytes.Bytes.new()
+    let events: Vec<Event> = []
+    assert step(mut s, mut inbox, JoinPolicy { accepts_transfers: true }, mut out, mut events) == .Open
+    assert s.state == .PreparingSpawn && events.len() == 1 && events[0] is .PrepareSpawn
+    let ready = std.bytes.Bytes.new()
+    assert s.spawn_ready(0, mut ready) == .Open
+    c2s(mut inbox, .Configuration, "finish_configuration", [], protocol.Compression.with_threshold(256))
+    assert step(mut s, mut inbox, JoinPolicy {}, mut out, mut events) == .Open
+    assert s.state == .Play
+    match events[1] {
+        .Join(player) => assert player.transferred,
+        _ => assert false,
+    }
+}
+
 test "split delivery of a whole join gives the same result" (seed: u64, mut t: std.Tape) {
     let z = protocol.Compression.with_threshold(256)
     let first_part = login_handshake(PROTOCOL_VERSION)
     c2s(mut first_part, .Login, "hello", hello_body("Steve"), protocol.Compression.disabled())
     c2s(mut first_part, .Login, "login_acknowledged", [], protocol.Compression.disabled())
     c2s(mut first_part, .Configuration, "select_known_packs", known_packs_body("26.4.1"), z)
-    c2s(mut first_part, .Configuration, "finish_configuration", [], z)
     let s = Session {}
     let inbox = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
@@ -429,14 +620,21 @@ test "split delivery of a whole join gives the same result" (seed: u64, mut t: s
         last = step(mut s, mut inbox, JoinPolicy {}, mut out, mut events)
     }
     assert last == .Open
+    assert s.state == .PreparingSpawn
+    assert events.len() == 1 && events[0] is .PrepareSpawn
+    let ready = std.bytes.Bytes.new()
+    assert s.spawn_ready(0, mut ready) == .Open
+    let finish = std.bytes.Bytes.new()
+    c2s(mut finish, .Configuration, "finish_configuration", [], z)
+    assert step(mut s, mut finish, JoinPolicy {}, mut out, mut events) == .Open
     assert s.state == .Play
-    assert events.len() == 1
+    assert events.len() == 2 && events[1] is .Join(_)
 }
 
 test "feed never traps after login" (seed: u64, mut t: std.Tape) {
     let z = protocol.Compression.with_threshold(256)
-    let states: Vec<State> = [.LoginAck, .KnownPacks, .FinishAck, .Play]
-    let s = Session { state: states[t.pick(4)], compression: if t.bool() { z } else { protocol.Compression.disabled() } }
+    let states: Vec<State> = [.LoginAck, .KnownPacks, .PreparingSpawn, .FinishAck, .Play]
+    let s = Session { state: states[t.pick(5)], compression: if t.bool() { z } else { protocol.Compression.disabled() } }
     let inbox = std.bytes.Bytes.new()
     inbox.push_bytes(t.bytes(80))
     let out = std.bytes.Bytes.new()
@@ -484,7 +682,7 @@ test "unsolicited query answers and cookies disconnect in the current protocol b
             assert d.reason_json == json_translate(reason, [])
         }
     }
-    for state in [State.KnownPacks, State.FinishAck, State.Play] {
+    for state in [State.KnownPacks, State.PreparingSpawn, State.FinishAck, State.Play] {
         let phase = if state == .Play { vanilla.packet.State.Play } else { vanilla.packet.State.Configuration }
         let s = Session { state, compression: protocol.Compression.with_threshold(1) }
         let inbox = std.bytes.Bytes.new()
@@ -554,6 +752,18 @@ test "configuration keep alive uses compression, checks the challenge and carrie
     }
 }
 
+
+test "Finish Configuration is terminal and times out 15 seconds after it is sent" {
+    let s = Session { state: .FinishAck, terminal_sent_ms: .Some(1000) }
+    let out = std.bytes.Bytes.new()
+    assert s.configuration_heartbeat(15000, mut out) == .Open && out.is_empty()
+    assert s.configuration_heartbeat(15999, mut out) == .Open && out.is_empty()
+    assert s.configuration_heartbeat(16000, mut out) == .Finish
+    assert s.disconnect_reason == .Some("Timed out")
+    let reason = coagulate.packets.disconnect(.Configuration, coagulate.game.translated("disconnect.timeout"))?
+    assert out.view_of().eq(protocol.frame(reason, s.compression)?)
+}
+
 test "configuration timeout starts when the server sends its keep alive" {
     let s = Session { state: .FinishAck }
     let out = std.bytes.Bytes.new()
@@ -561,12 +771,26 @@ test "configuration timeout starts when the server sends its keep alive" {
     out.clear()
     assert s.configuration_heartbeat(29999, mut out) == .Open && out.is_empty()
     assert s.configuration_heartbeat(30000, mut out) == .Finish
+    assert s.disconnect_reason == .Some("Timed out")
     let reason = coagulate.packets.disconnect(.Configuration, coagulate.game.translated("disconnect.timeout"))?
     assert out.view_of().eq(protocol.frame(reason, s.compression)?)
 }
 
+test "a keep alive acknowledgement before the deadline prevents the timeout reason" {
+    let s = Session { state: .FinishAck }
+    let out = std.bytes.Bytes.new()
+    assert s.configuration_heartbeat(15000, mut out) == .Open
+    assert s.heartbeat.pending
+    assert s.heartbeat.accept(15000, 29000)
+    assert s.disconnect_reason.is_none()
+    out.clear()
+    assert s.configuration_heartbeat(30000, mut out) == .Open
+    assert s.disconnect_reason.is_none()
+    assert out.len() > 0
+}
+
 test "zero and overlong frame prefixes disconnect in the active protocol" {
-    for state in [State.Login, State.LoginAck, State.KnownPacks, State.FinishAck, State.Play] {
+    for state in [State.Login, State.LoginAck, State.KnownPacks, State.PreparingSpawn, State.FinishAck, State.Play] {
         for zero in [false, true] {
             let s = Session { state }
             let out = std.bytes.Bytes.new()
@@ -685,10 +909,10 @@ test "legacy request decoding is bounded" (seed: u64, mut t: std.Tape) {
     let data = bytes_of(b"\xfe\x01\xfa\x00\x0b\x00M\x00C\x00|\x00P\x00i\x00n\x00g\x00H\x00o\x00s\x00t")
     let tail = t.bytes(128)
     data.push_bytes(tail)
-    let valid = legacy_request(data.view_of()) ?? false
+    let valid = legacy_decision(data.view_of(), "") == .Ping
     assert !valid || (tail.len() >= 9 && tail[0] == 0 && tail[1].to_u64() == tail.len() - 2 && tail[2] >= 73)
     data.push_byte(0)
-    assert !valid || !(legacy_request(data.view_of()) ?? false)
+    assert !valid || legacy_decision(data.view_of(), "") != .Ping
 }
 
 priv fn feature_offer() -> PackOffer {
@@ -733,12 +957,17 @@ test "known registry entries skip their data only when the client accepts the wh
     let events: Vec<Event> = []
     assert step(mut accepted, mut inbox, policy, mut out, mut events) == .Open
     assert accepted.known_core && out.view_of().eq(b"KNOWN")
+    assert accepted.state == .PreparingSpawn && accepted.terminal_sent_ms.is_none()
+    assert events.len() == 1 && events[0] is .PrepareSpawn
+    assert accepted.spawn_ready(0, mut out) == .Open
+    assert accepted.state == .FinishAck && accepted.terminal_sent_ms == .Some(0)
     let partial = Session { state: .KnownPacks, requested_packs: feature_offer().known }
     let core_only = std.bytes.Bytes.new()
     c2s(mut core_only, .Configuration, "select_known_packs", known_packs_body("26.4.1"), partial.compression)
     out.clear()
     assert step(mut partial, mut core_only, policy, mut out, mut events) == .Open
     assert !partial.known_core && out.view_of().eq(b"FULL")
+    assert partial.state == .PreparingSpawn
 }
 
 test "the reply is compared with the offer that this connection sent, not a later one" {
@@ -748,7 +977,7 @@ test "the reply is compared with the offer that this connection sent, not a late
     let out = std.bytes.Bytes.new()
     let events: Vec<Event> = []
     assert step(mut s, mut inbox, JoinPolicy { packs: feature_offer() }, mut out, mut events) == .Open
-    assert s.known_core && out.view_of().eq(b"KNOWN")
+    assert s.known_core && out.view_of().eq(b"KNOWN") && s.state == .PreparingSpawn
 }
 
 test "a code of conduct in the client's language comes after the registries and holds Finish Configuration" {
@@ -779,6 +1008,8 @@ test "a code of conduct in the client's language comes after the registries and 
     out.clear()
     c2s(mut inbox, .Configuration, "accept_code_of_conduct", [], z)
     let _ = feed(mut s, mut inbox, StatusInfo { motd: "", max_players: 1, online_players: 0 }, policy, assets, mut out, mut events)
+    assert s.state == .PreparingSpawn && out.is_empty() && events.len() == 1 && events[0] is .PrepareSpawn
+    assert s.spawn_ready(0, mut out) == .Open
     assert s.state == .FinishAck && out.view_of().eq(finish.view_of())
     out.clear()
     c2s(mut inbox, .Configuration, "accept_code_of_conduct", [], z)
@@ -837,6 +1068,8 @@ test "the server resource pack is a Configuration task that ends on a final answ
     let _ = feed(mut s, mut inbox, info, policy, assets, mut out, mut events)
     let finish = std.bytes.Bytes.new()
     assert push_payload(mut finish, coagulate.packets.finish_configuration(), z)
+    assert s.state == .PreparingSpawn && out.is_empty()
+    assert s.spawn_ready(0, mut out) == .Open
     assert s.state == .FinishAck && out.view_of().eq(finish.view_of())
     out.clear()
     // A final answer with no pack task running is a packet handling error.
@@ -861,7 +1094,8 @@ test "declining a required pack disconnects in Configuration and Play; an option
     out.clear()
     c2s(mut inbox, .Configuration, "resource_pack", pack_answer(1), z)
     let _ = feed(mut optional, mut inbox, info, pack_policy(false), finish_assets(z), mut out, mut events)
-    assert optional.state == .FinishAck
+    assert optional.state == .PreparingSpawn && events.len() == 1 && events[0] is .PrepareSpawn
+    events.clear()
     let playing = Session { state: .Play, compression: z }
     out.clear()
     c2s(mut inbox, .Play, "resource_pack", pack_answer(1), z)

@@ -7,6 +7,7 @@ from pathlib import Path
 from harness.diff import plan
 from .parity_map import BLOCK_VARIANTS, TIMED_BLOCK_VARIANTS, probes
 from .batch_reads import check_roster
+from .block_pads import compact_batch
 from .records import read_json, same_input
 from .update_reads import check_update_lane
 
@@ -34,10 +35,62 @@ def selected_states(ids, variant="placement"):
     raise ValueError("Unknown state ID")
 
 
+def check_scheduled_batch(folder, rows, schedule):
+    if not isinstance(schedule, list) or not folder.name.isascii() or not folder.name.isdecimal():
+        raise ValueError("Invalid compact schedule or batch number")
+    number = int(folder.name)
+    if folder.name != f"{number:04d}" or number >= len(schedule):
+        raise ValueError("Invalid compact batch number")
+    queue = "blocks/" + rows[0]["variant"]
+    ids = [row["id"] for row in rows]
+    indices = []
+    order = []
+    for i, batch in enumerate(schedule):
+        if not isinstance(batch, dict) or not isinstance(batch.get("probes"), list):
+            raise ValueError("Invalid scheduled batch")
+        if i == number:
+            if not same_input(batch, dict(queue=queue, index=batch.get("index"), probes=ids)):
+                raise ValueError("Wrong scheduled compact batch")
+        elif any(probe in ids for probe in batch["probes"]):
+            raise ValueError("Repeated scheduled compact probe")
+        if batch.get("queue") == queue:
+            index = batch.get("index")
+            if type(index) is not int:
+                raise ValueError("Invalid scheduled queue index")
+            indices.append(index)
+            order.append((-len(batch["probes"]), index))
+    # After the first wave, larger batches can run before smaller ones.
+    if sorted(indices) != list(range(len(indices))) or indices[0] != 0 or order[1:] != sorted(order[1:]):
+        raise ValueError("Invalid scheduled queue indices")
+
+
+def compact_rows(folder, rows):
+    placed = compact_batch(rows)
+    selection = folder.parent / "selection.json"
+    layout = folder.parent / f"{folder.name}-layout.json"
+    schedule = folder.parent / "schedule.json"
+    if not any(path.exists() for path in (selection, layout, schedule, folder.parent / "candidate.json")):
+        return placed
+    if not selection.is_file() or not layout.is_file():
+        raise ValueError("Missing compact selection or layout")
+    expected = [{"id": row["id"], "pos": row["pos"]} for row in placed]
+    if not same_input(read_json(layout.read_text()), expected):
+        raise ValueError("Wrong compact batch layout")
+    if schedule.exists():
+        check_scheduled_batch(folder, rows, read_json(schedule.read_text()))
+    selected = read_json(selection.read_text())["probes"]
+    by_id = {row["id"]: row for row in selected}
+    if len(by_id) != len(selected):
+        raise ValueError("Repeated sample ID")
+    for row in rows:
+        if not same_input(by_id.get(row["id"]), row | {"group": "blocks"}):
+            raise ValueError(f"Wrong sampled block: {row['id']}")
+    return placed
+
+
 def check_batch(folder, rows, image, *, compact=False):
     if compact:
-        from .block_pads import compact_batch
-        rows = compact_batch(rows)
+        rows = compact_rows(folder, rows)
     check_roster(folder, rows, image)
     variant = rows[0]["variant"]
     for lane in ("java-ref", "coagulate"):

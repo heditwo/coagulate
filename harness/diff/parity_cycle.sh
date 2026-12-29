@@ -14,6 +14,12 @@ stamp="$(date -u +%Y%m%dT%H%M%SZ)-$short"
 run="$base/$stamp"
 mkdir "$run" "$run/source"
 git archive "$commit" | tar -xC "$run/source"
+collector="$run/source/harness/diff/parity_collect.py"
+if [[ ! -f "$collector" ]]; then
+    # Older main archives predate the standalone transfer helper.
+    collector="$run/parity_collect.py"
+    cp harness/diff/parity_collect.py "$collector"
+fi
 (
     cd "$run/source"
     python3 tools/codegen/gen.py --no-datagen
@@ -27,6 +33,7 @@ checksum=$(sha256sum "$run/source.tar" | cut -d' ' -f1)
 remote=".cache/coagulate/scratch/harness/parity-cycle/build/$stamp"
 printf '%s\n' "hedi@x570:$remote" >"$run/evidence-location"
 rsync --mkpath -a "$run/source.tar" "hedi@x570:$remote/"
+status=0
 x570-run bash -c '
     export MISE_QUIET=1 PYTHONDONTWRITEBYTECODE=1
     set -euo pipefail
@@ -37,8 +44,16 @@ x570-run bash -c '
     cd source
     lock=$(python3 -c "from harness.diff.orchestrate import lock_folder; print(lock_folder())")
     mkdir -p "$lock"
-    flock "$lock/compose-coagulate-harness-edge.lock" flock "$lock/compose-coagulate-harness-spawn.lock" \
-        python3 -m harness.diff.parity_cycle "$HOME/$1/results" "$3" "$4" >../lab.log 2>&1
-' cycle "$remote" "$checksum" "$short" "$deadline"
-rsync -a "hedi@x570:$remote/results/"{latest.json,sample.json} "$run/"
-(cd "$run/source"; python3 -m harness.diff.parity_publish "$run" "$short")
+    exec 8>>"$lock/compose-coagulate-harness-edge.lock"
+    exec 9>>"$lock/compose-coagulate-harness-spawn.lock"
+    for fd in 8 9; do
+        remaining=$(($4 - $(date +%s)))
+        (( remaining > 0 )) || exit 75
+        flock -E 75 -w "$remaining" "$fd"
+    done
+    (( $(date +%s) < $4 )) || exit 75
+    exec python3 -m harness.diff.parity_cycle "$HOME/$1/results" "$3" "$4" >../lab.log 2>&1
+' cycle "$remote" "$checksum" "$short" "$deadline" || status=$?
+cd "$run/source"
+python3 "$collector" "$run" "$remote" "$status" "$deadline"
+python3 -m harness.diff.parity_publish "$run" "$short"

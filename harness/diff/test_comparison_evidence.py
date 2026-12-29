@@ -19,6 +19,24 @@ def result(server):
 
 
 class ComparisonEvidenceTest(unittest.TestCase):
+    def test_reference_volume_failure_stops_before_startup(self):
+        env = {"COMPOSE_PROJECT_NAME": "test-cycle", "DOCKER_CONTEXT": "test"}
+        with (patch.object(orchestrate, "compose") as compose,
+              patch.object(orchestrate, "project_name", return_value="test-cycle"),
+              patch.object(orchestrate.subprocess, "run") as remove):
+            remove.return_value.returncode = 1
+            remove.return_value.stderr = b"volume is in use"
+            with self.assertRaisesRegex(RuntimeError, "test-cycle_java-data .*volume is in use"):
+                orchestrate.fresh_server("java-ref", env)
+            compose.assert_called_once_with("rm", "-sfv", "java-ref", env=env)
+            self.assertEqual(remove.call_args.args[0], ["docker", "volume", "rm", "-f", "test-cycle_java-data"])
+            self.assertIs(remove.call_args.kwargs["env"], env)
+            remove.return_value.returncode = 0
+            orchestrate.fresh_server("java-ref", env)
+            self.assertEqual(compose.call_args.args, ("up", "-d", "--wait", "java-ref"))
+            orchestrate.fresh_server("coagulate", env)
+            self.assertEqual(remove.call_count, 2)
+
     def test_packet_fields_preserve_json_types_and_missing_keys(self):
         def trace(payload):
             return canon.Canonical([canon.Event(0, "s2c", "play", "test", payload, 1)])
@@ -51,6 +69,11 @@ class ComparisonEvidenceTest(unittest.TestCase):
             now.return_value = 101
             with self.assertRaises(TimeoutError):
                 orchestrate.compose("up", "-d", env=env)
+            for server in orchestrate.SERVERS:
+                orchestrate.compose("ps", "--all", "-q", server, capture=True, env=env)
+                self.assertEqual(run.call_args.kwargs["timeout"], 15)
+            with self.assertRaises(TimeoutError):
+                orchestrate.compose("ps", "-q", "coagulate", capture=True, env=env)
             orchestrate.compose("--profile", "diff", "down", "-v", env=env)
             self.assertEqual(run.call_args.kwargs["timeout"], 120)
             orchestrate.compose("up", "-d", env={})

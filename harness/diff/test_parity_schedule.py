@@ -3,7 +3,7 @@
 import unittest
 from itertools import combinations
 
-from harness.diff.parity_schedule import queues, schedule
+from harness.diff.parity_schedule import checked_schedule, queues, schedule
 
 
 def inventory(name, *items):
@@ -15,6 +15,16 @@ def inventory(name, *items):
 
 
 class ParityScheduleTest(unittest.TestCase):
+    def test_schedule_partitions_selected_ids_exactly_once(self):
+        a, b = {"id": "a"}, {"id": "b"}
+        selected = [row | {"group": "items"} for row in (a, b)]
+        self.assertEqual(checked_schedule(selected, {"items/air": [[a]]}, {"b": "no runner"}),
+                         [("items/air", 0, [a])])
+        for batches, unsupported in (([[a], [a]], {}), ([[a]], {}), ([[a], [b]], {"a": "no runner"}),
+                                     ([[a]], {"unknown": "no runner"}), ([[], [a, b]], {})):
+            with self.subTest(batches=batches, unsupported=unsupported), self.assertRaises(ValueError):
+                checked_schedule(selected, {"items/air": batches}, unsupported)
+
     def test_debug_batch_limit(self):
         plan = [{"group": "blocks", "variant": "debug", "id": str(i), "pos": [i * 2, 70, 1]} for i in range(257)]
         batches = queues(plan)["blocks/debug"]
@@ -48,6 +58,15 @@ class ParityScheduleTest(unittest.TestCase):
                     self.assertGreaterEqual(max(abs(x - y) for x, y in zip(a["pos"], b["pos"])), 32)
             with self.assertRaisesRegex(ValueError, "duplicate timed pad"):
                 queues(rows + [rows[0] | {"id": "duplicate"}])
+
+    def test_compact_update_isolates_observed_cleanup_failure(self):
+        rows = [{"id": f"block/{i}/update", "group": "blocks", "variant": "update",
+                 "details": {"state": "minecraft:stone"}} for i in range(26)]
+        rows[12]["details"]["state"] = "minecraft:piston[extended=true,facing=east]"
+        batches = queues(rows, compact=True)["blocks/update"]
+        self.assertEqual([len(batch) for batch in batches], [1, 25])
+        self.assertEqual(batches[0][0]["id"], rows[12]["id"])
+        self.assertCountEqual([p["id"] for batch in batches for p in batch], [p["id"] for p in rows])
 
     def test_isolated_probes(self):
         for group, variant in (("items", "air"), ("items", "block"), ("items", "entity"),

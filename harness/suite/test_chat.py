@@ -12,7 +12,7 @@ from harness.joinkit.wire import encode_string, offline_uuid
 from harness.suite.chat import chat_inputs
 from harness.suite.client_profile import online
 from harness.suite.real_client import Client, ClientRunner, configure_client_hosts
-from harness.suite.trace import complete_trace
+from harness.suite.trace import complete_trace, step_frames
 
 
 class SignedInput(unittest.TestCase):
@@ -148,12 +148,27 @@ class SignedInput(unittest.TestCase):
         self.assertEqual(self.failures(self.session, bad, sent, received), [0])
 
     def test_join_without_chat_still_needs_authentication(self):
-        start = '{"type":"header"}\n{"type":"frame","seq":0,"len":1,"hex":"01"}\n'
+        start = '{"type":"header"}\n' + json.dumps(dict(type="frame", seq=0, len=1, hex="00", id=0,
+                                                       dir="c2s", state="handshake", name="intention")) + "\n"
         for flag in (None, False, "true", 1, True):
             end = {"type": "end", "frames": 1, "errors": [], "encryption": {"authenticated": flag}}
             self.path.write_text(start + json.dumps(end))
             self.assertTrue(complete_trace(self.path))
             self.assertEqual(complete_trace(self.path, authenticated=True), flag is True)
+
+    def test_malformed_encryption_and_non_object_trace_records(self):
+        header = dict(type="header")
+        frame = dict(type="frame", seq=0, len=1, hex="00", id=0, dir="c2s", state="handshake", name="intention")
+        end = dict(type="end", frames=1, errors=[], encryption={"authenticated": True})
+        for value in (None, [], False, "bad"):
+            for records in ([value, frame, end], [header, value, end], [header, frame, value]):
+                with self.subTest(records=records):
+                    self.path.write_text("\n".join(map(json.dumps, records)))
+                    self.assertFalse(complete_trace(self.path, authenticated=True))
+            with self.subTest(encryption=value):
+                self.path.write_text("\n".join(map(json.dumps, [header, frame, end | {"encryption": value}])))
+                self.assertFalse(complete_trace(self.path, authenticated=True))
+                self.assertEqual(list(step_frames(self.path, [], "c2s", set(), authenticated=True)), [])
 
     def test_unsigned_or_mistimed(self):
         first = self.reply(0, 0, "hello", 1.2)

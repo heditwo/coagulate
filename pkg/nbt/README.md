@@ -73,7 +73,7 @@ The decoder accepts what Java `DataInput.readUTF` accepts: overlong 2-byte and 3
 
 ## SNBT
 
-`to_snbt(tag)` gives compact text, for example `{name:"Bananrama",count:3b}`. `to_snbt_pretty(tag, indent)` adds line breaks. `Tag` and `Compound` implement `std.Show` with the compact form.
+`to_snbt(tag)` gives compact text, for example `{name:"Bananrama",count:3b}`. `to_snbt_pretty(tag, indent)` gives the form of vanilla's `SnbtPrinterTagVisitor`: sorted keys with the structure-template key order, indentation of `indent` spaces, and compact structure paths. `Tag` and `Compound` implement `std.Show` with the compact form.
 
 The SNBT parser is the vanilla 26.4.1 `SnbtGrammar`. It is the only SNBT parser in Coagulate: commands and test fixtures use it.
 

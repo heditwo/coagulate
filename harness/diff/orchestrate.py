@@ -22,6 +22,7 @@ import time
 
 from harness.config import render
 from harness.diff import plan
+from harness.project_lock import lock_folder, lock_project
 from harness.suite.records import read_json, same_input
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -64,9 +65,12 @@ def remaining_time(env, *, cleanup=False):
 def compose(*args, check=True, capture=False, env=None, stdin=None):
     ensure_rcon_password()
     command = ["docker", "compose", *args]
+    # Failure diagnostics must still find stopped containers after the sampling deadline.
+    diagnostic = len(args) == 4 and args[:3] == ("ps", "--all", "-q") and args[3] in SERVERS
+    timeout = 15 if diagnostic else remaining_time(env, cleanup="down" in args)
     result = subprocess.run(command, cwd=HARNESS, env=env, check=False, text=not capture,
                             stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-                            stderr=subprocess.PIPE, input=stdin, timeout=remaining_time(env, cleanup="down" in args))
+                            stderr=subprocess.PIPE, input=stdin, timeout=timeout)
     if check and result.returncode != 0:
         error = result.stderr if isinstance(result.stderr, str) else result.stderr.decode(errors="replace")
         raise RuntimeError(f"docker compose {' '.join(args)} failed: {error.strip()[-800:]}")
@@ -78,39 +82,15 @@ def project_name(env) -> str:
     return json.loads(out)["name"]
 
 
-def lock_folder() -> str:
-    # Machine-local and not synced between machines: flock only protects processes on one machine.
-    return os.environ.get("COAGULATE_LOCK_DIR") or os.path.join(
-        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "coagulate", "locks")
-
-
-def lock_project(project: str):
-    """Takes the lock of one Compose project for the whole run, or returns None when another process has
-    it. Every reset (rm, volume rm, --force-recreate) happens under this lock, so two runs can never reset
-    each other's servers. The kernel releases it when the process ends, also after a crash."""
-    os.makedirs(lock_folder(), exist_ok=True)
-    handle = open(os.path.join(lock_folder(), f"compose-{project}.lock"), "a+")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        handle.seek(0)
-        owner = handle.read().strip()
-        handle.close()
-        print(f"orchestrate: Compose project {project} is in use by another run ({owner or 'unknown'})",
-              file=sys.stderr)
-        return None
-    handle.seek(0)
-    handle.truncate()
-    handle.write(f"pid {os.getpid()} since {datetime.datetime.now(datetime.timezone.utc).isoformat()}\n")
-    handle.flush()
-    return handle
-
-
 def fresh_server(server: str, env) -> None:
     compose("rm", "-sfv", server, env=env)
     if server == "java-ref":
-        subprocess.run(["docker", "volume", "rm", "-f", f"{project_name(env)}_java-data"], check=False,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=remaining_time(env))
+        volume = f"{project_name(env)}_java-data"
+        removed = subprocess.run(["docker", "volume", "rm", "-f", volume], env=env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=remaining_time(env))
+        if removed.returncode:
+            detail = removed.stderr.decode(errors="replace").strip()[-800:]
+            raise RuntimeError(f"Cannot reset {volume} (exit {removed.returncode}): {detail}")
     compose("up", "-d", "--wait", server, env=env)
 
 

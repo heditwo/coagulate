@@ -95,6 +95,12 @@ pub layer GameplayHooks: blocks.GameplayHost needs { blocks.EntityHost, blocks.W
         items
     }
     fn container_users(level: world.Level, x: i32, y: i32, z: i32) -> i32 { 0 }
+    fn hopper_minecart_take(mut cx: blocks.Context, mut level: world.Level, x: i32, y: i32, z: i32, minecart: i32) -> bool {
+        let held = std.sync.Shared.new(data.with { o => gameplay.take_block_data(mut o) })
+        let moved = provide { blocks.GameplayHost = GameplayHooks.Held(held.share(), mem.share()) } { blocks.GameplayHost.hopper_minecart_take(mut cx, mut level, x, y, z, minecart) }
+        data.with { o => gameplay.return_block_data(mut o, held) }
+        moved
+    }
     fn reload_data(files: Vec<(str, nbt.Tag)>, registries: loot.RegistryData) {
         data.with { o =>
             let held = gameplay.take_block_data(mut o)
@@ -166,6 +172,11 @@ pub layer GameplayHooks.Held(move block_data: std.sync.Shared<gameplay.BlockData
         block_data.with { d => gameplay.removed_container_loot(d.items, mut level, mem, x, y, z, saved, size) }
     }
     fn container_users(level: world.Level, x: i32, y: i32, z: i32) -> i32 { 0 }
+    fn hopper_minecart_take(mut cx: blocks.Context, mut level: world.Level, x: i32, y: i32, z: i32, minecart: i32) -> bool {
+        provide { blocks.GameplayHost = GameplayHooks.Held(block_data.share(), mem.share()) } {
+            block_data.with { d => gameplay.hopper_minecart_take(d.items, d.recipes, mut cx, mut level, mem, x, y, z, minecart) }
+        }
+    }
     fn reload_data(files: Vec<(str, nbt.Tag)>, registries: loot.RegistryData) {}
     fn hopper_item_inside(mut cx: blocks.Context, mut level: world.Level, x: i32, y: i32, z: i32, state: u32, item: nbt.Compound) -> Option<nbt.Compound> {
         provide { blocks.GameplayHost = GameplayHooks.Held(block_data.share(), mem.share()) } {
@@ -225,9 +236,13 @@ pub fn gameplay_owns(packet_id: i32) -> bool {
         || packet_id == sb("place_recipe")
         || packet_id == sb("recipe_book_seen_recipe") || packet_id == sb("recipe_book_change_settings") || packet_id == sb("seen_advancements")
         || packet_id == sb("pick_item_from_block") || packet_id == sb("pick_item_from_entity")
-        || packet_id == sb("set_structure_block") || packet_id == sb("set_jigsaw_block")
+        || packet_id == sb("set_structure_block") || packet_id == sb("set_jigsaw_block") || packet_id == sb("jigsaw_generate")
         || packet_id == sb("set_game_rule") || packet_id == sb("change_difficulty") || packet_id == sb("lock_difficulty")
         || packet_id == sb("set_test_block") || packet_id == sb("spectator_action")
+        || packet_id == sb("teleport_to_entity") || packet_id == sb("test_instance_block_action")
+        || packet_id == sb("block_entity_tag_query") || packet_id == sb("entity_tag_query")
+        || packet_id == sb("set_command_block") || packet_id == sb("set_command_minecart")
+        || packet_id == sb("debug_subscription_request")
 }
 
 /// The packet id and the body of a raw Play payload.
@@ -257,6 +272,7 @@ pub fn World.gameplay_sync(mut w: World, i: u64) {
     p.pitch = q.pitch
     p.on_ground = q.on_ground
     p.game_mode = q.game_mode
+    p.client_loaded = q.loaded
     p.op_level = w.player_op_level(i)
     sync_player_team(w.commands.state, q.name, mut p)
     // Only a loaded chunk answers: Level.biome_at would make a template chunk, which then hides
@@ -383,6 +399,33 @@ pub fn World.gameplay_leave(mut w: World, gone: Player, mut out: Vec<Outgoing>) 
     let _ = w.gameplay.take_player(gone.entity_id.to_u64())
 }
 
+/// Item.getPlayerPOVHitResult for a Use Item packet: the view of the packet's rotation from the
+/// eyes over the block interaction range, with ClipContext.Block.OUTLINE, for the fluid modes
+/// NONE and SOURCE_ONLY.
+priv fn World.with_view_hits(mut w: World, i: u64, li: u64, u: gameplay.UseItem) -> gameplay.UseItem {
+    let .Some(p) = w.gameplay.players.get_cloned(gp_id(w, i)) else { return u }
+    let x_rad = gameplay.wrap_degrees(u.pitch) * 0.017453292f32
+    let y_rad = -gameplay.wrap_degrees(u.yaw) * 0.017453292f32
+    let y_cos = core.mth_cos(y_rad.to_f64())
+    let y_sin = core.mth_sin(y_rad.to_f64())
+    let x_cos = core.mth_cos(x_rad.to_f64())
+    let x_sin = core.mth_sin(x_rad.to_f64())
+    let view = entity.v3((y_sin * x_cos).to_f64(), (-x_sin).to_f64(), (y_cos * x_cos).to_f64())
+    let from = entity.v3(p.x, p.y + p.eye_height(), p.z)
+    let to = from.add(view.scale(p.attribute("minecraft:block_interaction_range")))
+    let out = u
+    out.hit_none = view_hit(w.levels[li].entities.clip(mut w.levels[li].level, from, to, .Outline, .None))
+    out.hit_source_only = view_hit(w.levels[li].entities.clip(mut w.levels[li].level, from, to, .Outline, .SourceOnly))
+    out
+}
+
+priv fn view_hit(h: entity.BlockHit) -> gameplay.ViewHit {
+    gameplay.ViewHit {
+        x: h.x, y: h.y, z: h.z, face: h.direction.ordinal().to_u8(),
+        lx: h.location.x, ly: h.location.y, lz: h.location.z, miss: h.miss, inside: h.inside,
+    }
+}
+
 /// handlePunch: the arm swing of a left click.
 pub fn World.gameplay_punch(mut w: World, i: u64, mut out: Vec<Outgoing>) {
     w.gameplay.punch(gp_id(w, i))
@@ -422,12 +465,12 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
         return
     }
     if packet_id == sb("player_command") {
-        w.sleep_player_command(i, body, mut out)
+        if w.players[i].loaded { w.sleep_player_command(i, body, mut out) }
         return
     }
     // hasClientLoaded: vanilla ignores these until the client says it has loaded.
     let gated = packet_id == sb("player_action") || packet_id == sb("use_item_on") || packet_id == sb("use_item")
-    if gated && !w.players[i].loaded { return }
+    if gated && !w.players[i].client_loaded() { return }
     w.gameplay_sync_rules()
     w.gameplay_sync(i)
     w.sync_entity_boxes()
@@ -454,7 +497,10 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
     } else if packet_id == sb("use_item_on") {
         if (try decode_use_on(mut r)).ok() is .Some(u) { w.gameplay.handle_use_item_on(mut w.levels[li].blocks, mut w.levels[li].level, player, u) }
     } else if packet_id == sb("use_item") {
-        if (try decode_use(mut r)).ok() is .Some(u) { w.gameplay.handle_use_item(mut w.levels[li].level, player, u) }
+        if (try decode_use(mut r)).ok() is .Some(u) {
+            let used = w.with_view_hits(i, li, u)
+            w.gameplay.handle_use_item(mut w.levels[li].blocks, mut w.levels[li].level, player, used)
+        }
     } else if packet_id == sb("set_carried_item") {
         if (try r.i16()).ok() is .Some(slot) { w.gameplay.set_carried_item(player, slot.to_i32()) }
     } else if packet_id == sb("container_button_click") {
@@ -496,6 +542,10 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
         if (try protocol.SetJigsawBlock.decode(mut r)).ok() is .Some(p) {
             w.handle_set_jigsaw_block(i, p)
         }
+    } else if packet_id == sb("jigsaw_generate") {
+        if (try protocol.JigsawGenerate.decode(mut r)).ok() is .Some(p) {
+            w.handle_jigsaw_generate(i, p, mut out)
+        }
     } else if packet_id == sb("set_game_rule") {
         if (try protocol.SetGameRule.decode(mut r)).ok() is .Some(p) {
             w.handle_set_game_rule(i, p)
@@ -517,9 +567,37 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
             let target: Option<i32> = if raw == 0 { .None } else { .Some(raw.wrapping_sub(1)) }
             w.handle_spectator_action(i, target)
         }
+    } else if packet_id == sb("teleport_to_entity") {
+        if (try protocol.TeleportToEntity.decode(mut r)).ok() is .Some(p) {
+            w.handle_teleport_to_entity(i, p.uuid, mut out)
+        }
+    } else if packet_id == sb("test_instance_block_action") {
+        if (try protocol.TestInstanceBlockAction.decode(mut r)).ok() is .Some(p) {
+            w.handle_test_instance_block_action(i, p, mut out)
+        }
     } else if packet_id == sb("pick_item_from_entity") {
         if (try protocol.PickItemFromEntity.decode(mut r)).ok() is .Some(p) {
             w.pick_item_from_entity(i, p.entity_id, p.include_data)
+        }
+    } else if packet_id == sb("block_entity_tag_query") {
+        if (try protocol.BlockEntityTagQuery.decode(mut r)).ok() is .Some(p) {
+            w.handle_block_entity_tag_query(i, p)
+        }
+    } else if packet_id == sb("entity_tag_query") {
+        if (try protocol.EntityTagQuery.decode(mut r)).ok() is .Some(p) {
+            w.handle_entity_tag_query(i, p)
+        }
+    } else if packet_id == sb("debug_subscription_request") {
+        if (try protocol.DebugSubscriptionRequest.decode(mut r)).ok() is .Some(p) {
+            w.handle_debug_subscription_request(i, p)
+        }
+    } else if packet_id == sb("set_command_block") {
+        if (try protocol.SetCommandBlock.decode(mut r)).ok() is .Some(p) {
+            w.handle_set_command_block(i, p)
+        }
+    } else if packet_id == sb("set_command_minecart") {
+        if (try protocol.SetCommandMinecart.decode(mut r)).ok() is .Some(p) {
+            w.handle_set_command_minecart(i, p)
         }
     }
     w.gameplay_merchant_requests(li)
@@ -556,6 +634,7 @@ priv fn World.gameplay_decode(w: World, i: u64, packet_id: i32, body: [u8]) -> R
 }
 
 /// How vanilla's decoding of a packet failed.
+@derive(Copy)
 priv enum DecodeFailure {
     /// SkipPacketDecoderException: the connection stays and the packet is ignored.
     Skipped
@@ -615,18 +694,24 @@ pub fn World.gameplay_level_tick(mut w: World, li: u64, mut out: Vec<Outgoing>) 
     w.sync_entity_boxes()
     w.gameplay.now_ms = w.core.wall_ms
     w.gameplay_sync_rules()
-    w.gameplay.refresh_block_caches(mut w.levels[li].level)
+    // Coagulate gap: gameplay's block entity caches have no level in their keys, so only the
+    // overworld runs them; in another level they would read and write the wrong blocks.
+    let caches = li == OVERWORLD
+    if caches { w.gameplay.refresh_block_caches(mut w.levels[li].level) }
     let mark = w.level_event_mark(li)
     for i in 0..w.players.len() {
         if w.players[i].level != li || w.players[i].won_game { continue }
+        w.players[i].tick_client_load_timeout()
         w.gameplay_sync(i)
         w.gameplay.player_level_tick(mut w.levels[li].blocks, mut w.levels[li].level, gp_id(w, i))
         // A menu that closed in the player's tick stops the opening of its containers there.
         w.gameplay.apply_block_actions(mut w.levels[li].blocks, mut w.levels[li].level)
     }
     // ServerLevel.tick: block entities tick after the entities.
-    w.gameplay.tick_block_entities(mut w.levels[li].blocks, mut w.levels[li].level)
-    w.gameplay.save_block_containers(mut w.levels[li].level)
+    if caches {
+        w.gameplay.tick_block_entities(mut w.levels[li].blocks, mut w.levels[li].level)
+        w.gameplay.save_block_containers(mut w.levels[li].level)
+    }
     w.gameplay_level_events(li, mark, mut out)
     w.gameplay_flush(mut out)
     w.gameplay_end_failed(mut out)
@@ -775,6 +860,14 @@ priv fn World.event_deliveries(mut w: World, e: gameplay.Event) -> Vec<(u64, Vec
     }
     if e is .PlayerPosition { .. } { return w.player_position_deliveries(e) }
     if e is .OpenCommandBlock { player, x, y, z } { return w.command_block_deliveries(player, x, y, z) }
+    if e is .ShootProjectile { player, shot } {
+        w.player_shoot(player, shot)
+        return []
+    }
+    if e is .AttackerBlockedByItem { attacker, player, damage, fully } {
+        w.attacker_blocked_by_item(attacker, player, damage, fully)
+        return []
+    }
     if e is .MerchantOffers { player, container, offers, level, xp, show_progress, can_restock } {
         // The same Merchant Offers packet as the entity side's sendMerchantOffers.
         let .Some(i) = w.players.find_index({ q => q.entity_id.to_u64() == player }) else { return [] }

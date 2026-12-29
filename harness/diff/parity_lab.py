@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 from harness.diff import anvil, orchestrate, parity_advancements, parity_client_entities, parity_updates, plan, worlddiff
@@ -14,6 +15,7 @@ from harness.diff import parity_block_entities as block_entities
 from harness.suite.records import read_json
 
 PROJECT = "coagulate-parity"
+CYCLE_PROJECT = "coagulate-harness-cycle"
 LAB_ERRORS = (OSError, RuntimeError, ValueError, KeyError, IndexError, anvil.AnvilError, subprocess.CalledProcessError)
 STATE = re.compile(r"minecraft:[a-z0-9_]+(?:\[[a-z0-9_]+=[a-z0-9_]+(?:,[a-z0-9_]+=[a-z0-9_]+)*\])?")
 
@@ -161,8 +163,24 @@ def capture_failures(folder, image, diffs, env):
             print(f"Could not save {server} diagnostics: {error}", file=sys.stderr)
 
 
-def prepare(probes):
+def validate_block_inputs(probes, variant):
     from harness.joinkit.decoders import blocks_report
+
+    names = blocks_report().get("names", {})
+    for probe in probes:
+        details = probe["details"]
+        state = details.get("state_id")
+        if type(state) is not int or state not in names or names[state] != details["state"]:
+            raise ValueError(f"state does not match the local blocks report: {probe['id']}")
+        x, z = divmod(state, math.isqrt(len(names) - 1) + 1)
+        if variant == "debug":
+            if probe["pos"] != [2 * x + 1, 70, 2 * z + 1]:
+                raise ValueError(f"wrong debug cell: {probe['id']}")
+        elif probe["pos"] != [16 * x + 8, 65, 16 * z + 8]:
+            raise ValueError(f"wrong block pad: {probe['id']}")
+
+
+def prepare(probes):
     from harness.diff import parity_gametests, parity_items, parity_packs, parity_portals, parity_summon
 
     if probes and probes[0]["registry"] == "recipe":
@@ -231,30 +249,18 @@ def prepare(probes):
     else:
         scenario, owners = placement(probes)
         observe = observations
-    names = blocks_report().get("names", {})
-    for probe in probes:
-        details = probe["details"]
-        if type(details.get("state_id")) is not int or names.get(details["state_id"]) != details["state"]:
-            raise ValueError(f"state does not match the local blocks report: {probe['id']}")
-        if scenario["name"] == "placement" or scenario["name"] in parity_updates.VARIANTS:
-            x, z = divmod(details["state_id"], math.isqrt(len(names) - 1) + 1)
-            if probe["pos"] != [16 * x + 8, 65, 16 * z + 8]:
-                raise ValueError(f"wrong block pad: {probe['id']}")
-        elif scenario["name"] == "debug":
-            x, z = divmod(details["state_id"], math.isqrt(len(names) - 1) + 1)
-            if probe["pos"] != [2 * x + 1, 70, 2 * z + 1]:
-                raise ValueError(f"wrong debug cell: {probe['id']}")
+    validate_block_inputs(probes, scenario["name"])
     return scenario, owners, observe
 
 
-def verify_block_lane(folder, probes, result, server, diffs, reads):
+def verify_block_lane(folder, probes, result, server, diffs, reads, *, compact=False):
     from harness.suite.placement_reads import check_lane
     from harness.suite.update_reads import check_update_lane
 
     variant = probes[0]["variant"]
     if variant in parity_updates.VARIANTS:
         verify_save(folder, probes, server, diffs, reads)
-        check_update_lane(probes, server, result, folder / "traces/Probe.jsonl")
+        check_update_lane(probes, server, result, folder / "traces/Probe.jsonl", compact=compact)
     else:
         verify_save(folder, probes, server, diffs)
         failed = set()
@@ -301,8 +307,37 @@ def comparison_differences(path, name, code):
     return diffs
 
 
-def run(probes, out):
-    scenario, owners, observe = prepare(probes)
+class BatchTimeout(subprocess.TimeoutExpired):
+    def __init__(self, error, differences):
+        super().__init__(error.cmd, error.timeout, output=error.output, stderr=error.stderr)
+        self.differences = differences
+
+
+class ShutdownError(RuntimeError):
+    def __init__(self, error, differences):
+        super().__init__(str(error))
+        self.differences = differences
+
+
+def shutdown(out, env, differences):
+    cycle = env["COMPOSE_PROJECT_NAME"] == CYCLE_PROJECT
+    # Only final disposal can use a short grace period. Restart checks need a normal save.
+    options = ("--timeout", "5") if cycle else ()
+    start = time.monotonic()
+    try:
+        orchestrate.compose("--profile", "diff", "down", "-v", *options, env=env)
+    except (*LAB_ERRORS, subprocess.TimeoutExpired) as error:
+        raise ShutdownError(error, differences) from error
+    if cycle:
+        print(f"{out.name} final shutdown: {time.monotonic() - start:.3f}s", flush=True)
+
+
+def run(probes, out, *, compact=False):
+    if compact:
+        scenario, owners = parity_updates.scenario(probes, compact=True)
+        observe = parity_updates.observations
+    else:
+        scenario, owners, observe = prepare(probes)
     name = scenario["name"]
     problem = orchestrate.output_folder_problem(out)
     if problem:
@@ -384,7 +419,7 @@ def run(probes, out):
                             diffs.append({"kind": "run", "server": server, "probe_id": probes[0]["id"],
                                           "error": str(error)})
                         if probes[0]["registry"] == "data_pack":
-                            parity_packs.verify_save(folder, probes[0])
+                            parity_packs.verify_save(folder, probes[0], lanes.get(server))
                         else:
                             parity_gametests.verify_save(folder, probes[0], lanes.get(server))
                         continue
@@ -412,7 +447,7 @@ def run(probes, out):
                     elif probes[0]["registry"] == "item":
                         verify_item_lane(folder, probes, result, server, diffs, lanes[server])
                     elif probes[0]["registry"] == "block" and probes[0]["variant"] != "transfer":
-                        verify_block_lane(folder, probes, result, server, diffs, lanes[server])
+                        verify_block_lane(folder, probes, result, server, diffs, lanes[server], compact=compact)
                     elif name == "summon":
                         from harness.diff import parity_summon_save
                         parity_summon_save.verify_save(folder, probes, server, lanes[server], diffs)
@@ -424,11 +459,14 @@ def run(probes, out):
                 elif pack_restart:
                     parity_packs.restart_batch(probes, out, env, lanes, diffs)
             image = candidate_image_id(env)
+        except subprocess.TimeoutExpired as error:
+            diffs.append({"kind": "run", "error": str(error)})
+            raise BatchTimeout(error, diffs) from error
         except LAB_ERRORS as error:
             diffs.append({"kind": "run", "error": str(error)})
         finally:
             try:
                 capture_failures(out / name, image, diffs, env)
             finally:
-                orchestrate.compose("--profile", "diff", "down", "-v", env=env)
+                shutdown(out, env, diffs)
     return lanes, diffs, image

@@ -207,6 +207,32 @@ class BuiltInPackTest(unittest.TestCase):
                     with patch.dict(values, {name: bad}), self.assertRaisesRegex(ValueError, name.split(":")[1]):
                         packs.verify_save(Path("."), row)
 
+    def test_saved_feature_order_is_compared_independently_of_pack_order(self):
+        from harness.diff.parity_map import batch_report
+
+        row = self.rows[2] | {"pos": [0, 0, 0]}
+        enabled = row["details"]["enabled"]
+        book = {"Enabled": packs.strings(enabled), "Disabled": packs.strings(sorted(set(packs.BUILT_INS) - set(enabled)))}
+        data = {"DataVersion": Tag("int", 5141), "DataPacks": Tag("compound", book)}
+        root = Tag("compound", {"Data": Tag("compound", data)})
+        saved = ["minecraft:redstone_experiments", "minecraft:vanilla"]
+        key = row["id"], "live", 0
+
+        def lane(order):
+            data["enabled_features"] = packs.strings(order)
+            reads = {key: {}}
+            with patch.object(packs.anvil, "read_nbt_file", return_value=root):
+                packs.verify_save(Path("."), row, reads)
+            return reads
+
+        reference = lane(saved)
+        self.assertEqual(reference[key]["enabled_features"], saved)
+        for order, status in ((saved, "pass"), (saved[::-1], "fail")):
+            report = batch_report([row], {"java-ref": reference, "coagulate": lane(order)}, [])
+            self.assertEqual(report["parity"][0]["status"], status)
+        with self.assertRaisesRegex(ValueError, "feature flags"):
+            lane([saved[0], saved[0]])
+
     def test_typed_saved_pack_order_and_default_feature_omission(self):
         def names(*items):
             return Tag("list", [Tag("string", item) for item in items], "string")

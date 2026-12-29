@@ -76,6 +76,7 @@ pub struct Player {
     on_ground: bool = false
     requested_view: u8
     skin_parts: u8 = 0x7F
+    main_hand: protocol.MainHand = .Right
     center_x: i32
     center_z: i32
     /// The id of a teleport that the client has not accepted yet; 0 when none waits
@@ -106,9 +107,15 @@ pub struct Player {
     /// Packets that commands made for this player, sent on the next tick.
     outbox: Vec<Vec<u8>> = []
     failure: Option<QueueFailure> = .None
+    /// The client load timer has reached 0: Player Loaded came, or 60 ticks passed. See
+    /// Player.client_loaded.
     loaded: bool = false
+    /// ServerGamePacketListenerImpl.clientLoadedTimeoutTimer: 60 ticks, or until Player Loaded.
+    client_load_timer: u8 = 60
     /// The packets vanilla sends on the tick after the join are still due.
     fresh: bool = true
+    /// ServerPlayer.requestedDebugSubscriptions, in request order without duplicates.
+    debug_subscriptions: Vec<u32> = []
     /// ServerPlayer.camera: None means the player itself.
     camera: Option<i32> = .None
     sent: Set<i64> = Set.new()
@@ -263,6 +270,18 @@ pub struct World {
     packs: PackSystem = PackSystem {}
     /// Waypoint packets waiting to go to the receiver entity id that owns each one.
     waypoint_out: Vec<(u64, Vec<u8>)> = []
+    /// Framed packets that commands queue for connections, such as cross-level teleports.
+    pending_out: Vec<Outgoing> = []
+    /// The level whose blocks a loot slot source reads or writes.
+    slot_level: u64 = 0
+    /// PrepareSpawnTask results waiting for the client's Finish Configuration.
+    prepared_spawns: Map<u64, PreparedSpawn> = Map.new()
+    /// The player whose test instance block action is being handled, for TemplateHost feedback.
+    test_template_feedback: Option<u64> = .None
+    /// The template save queued by TestTicker.save_block; the handler runs the structure host.
+    test_template_save: Option<gametest.TemplateSave> = .None
+    /// Last tick end time for the DebugSubscription tick-time sample (vanilla lastTickNanos).
+    debug_tick_last_ns: u64 = 0
 }
 
 pub fn World.new_seeded(move settings: Settings, move flat: coagulate.flat.World, seeds: Seeds) -> World {
@@ -312,7 +331,7 @@ pub fn World.index_of(w: World, conn: u64) -> Option<u64> {
 
 /// A disconnect packet, then the connection closes.
 pub fn World.kick(mut w: World, conn: u64, reason: protocol.Text, mut out: Vec<Outgoing>) {
-    let text = coagulate.session.component_text(reason.tag.clone())
+    let text = coagulate.session.component_text(reason.tag)
     out.push(disconnect_packet(w.core, conn, reason))
     w.leave_because(conn, text, mut out)
 }
@@ -419,20 +438,27 @@ pub fn World.join_saved(mut w: World, conn: u64, joined: coagulate.session.Joine
     w.send_state_changes(mut out)
     // Players take ids from the level's entity counter, shared with all entities as in vanilla.
     let entity_id = w.allocate_entity_id()
-    let (x, y, z) = match save.state {
-        .Some(s) => (s.x, s.y, s.z),
-        .None => w.find_player_spawn(),
-    }
-    // PrepareSpawnTask: the saved level when the server has it, else the level of the world spawn.
-    let li = match save.state {
-        .Some(s) => match s.dimension { .Some(d) => w.level_index(d) ?? OVERWORLD, .None => OVERWORLD },
-        .None => OVERWORLD,
+    let prepared = w.prepared_spawns.remove(conn)
+    // A saved position comes from the same read as the inventory; the prepared spawn is only
+    // the new-player search result.
+    let (x, y, z, li) = match save.state {
+        .Some(s) => {
+            let li = match s.dimension { .Some(d) => w.level_index(d) ?? OVERWORLD, .None => OVERWORLD }
+            (s.x, s.y, s.z, li)
+        },
+        .None => match prepared {
+            .Some(p) => (p.x, p.y, p.z, p.level),
+            .None => {
+                let (x, y, z) = w.find_player_spawn()
+                (x, y, z, OVERWORLD)
+            },
+        },
     }
     let p = Player {
         conn, entity_id, peer_ip: joined.peer_ip.clone(), name: joined.name.clone(), uuid: joined.uuid, x, y, z,
         chat: chat.State.with_mode(coagulate.chat_wire.visibility(joined.chat_mode)),
         properties: joined.properties.clone(), text_filtering: joined.text_filtering, allow_listing: joined.allow_listing,
-        requested_view: joined.view_distance, skin_parts: joined.skin_parts, center_x: chunk_of(x), center_z: chunk_of(z),
+        requested_view: joined.view_distance, skin_parts: joined.skin_parts, main_hand: joined.main_hand, center_x: chunk_of(x), center_z: chunk_of(z),
         pending_teleport: FIRST_TELEPORT_ID, teleport_seq: FIRST_TELEPORT_ID, game_mode: w.core.settings.game_mode, heartbeat: coagulate.session.Heartbeat { sent_ms: now_ms, latency_ms: joined.latency_ms }, last_action_ms: now_ms,
         tracking: Tracking.start(x, y, z, 0.0, 0.0), level: li,
     }
@@ -491,17 +517,32 @@ pub fn World.join_saved(mut w: World, conn: u64, joined: coagulate.session.Joine
     w.gameplay.update_sleeping_players()
     w.systems_join_scoreboard(mut payloads)
     payloads.push(coagulate.packets.player_position(coagulate.packets.Teleport { id: FIRST_TELEPORT_ID, x, y, z, yaw: yaw0, pitch: pitch0 }))
-    payloads.push(coagulate.packets.server_data(s.motd, w.core.status_icon))
+    if !joined.transferred {
+        payloads.push(coagulate.packets.server_data(s.motd, w.core.status_icon))
+    }
     let others: Vec<coagulate.packets.InfoEntry> = []
     for o in w.players {
         others.push(coagulate.packets.InfoEntry { properties: o.properties.clone(), chat: o.chat_session(w.core.wall_ms), uuid: o.uuid, name: o.name.clone(), game_mode: o.game_mode.to_i32() })
     }
     payloads.push(coagulate.packets.player_info_add(others))
+    let old_name: Option<str> = .None
+    for entry in w.core.usercache {
+        if entry.uuid == joined.uuid { old_name = .Some(entry.name.clone()) }
+    }
     w.cache_profile(joined.uuid, joined.name)
     w.core.logs.push("${joined.name}[${joined.address}] logged in with entity id ${entity_id} at (${java_double(x)}, ${java_double(y)}, ${java_double(z)})")
-    w.core.logs.push("System chat: ${joined.name} joined the game")
+    let old_text: str = match old_name {
+        .Some(n) => n.clone(),
+        .None => joined.name.clone(),
+    }
+    let renamed = old_text.lower() != joined.name.lower()
+    let join_key = if renamed { "multiplayer.player.joined.renamed" } else { "multiplayer.player.joined" }
+    let display_component = player_display_name_with(w.commands.state, joined.name, joined.uuid)
+    let display_text = protocol.Text.from_tag(commands.Component.to_tag(display_component))
+    let log_args: Vec<commands.Arg> = if renamed { [.Text(display_component), .Str(old_text.clone())] } else { [.Text(display_component)] }
+    w.core.logs.push("System chat: ${commands.translatable(join_key, log_args).plain()}")
     // The others hear of the new player before it is in the player list, so it does not.
-    let joined_text = coagulate.packets.player_join_text("multiplayer.player.joined", joined.name, joined.uuid)
+    let joined_text = coagulate.packets.player_join_text(join_key, display_text, if renamed { .Some(old_text) } else { .None })
     for o in w.players {
         send(w.core, mut out, o.conn, [joined_text.clone()])
     }
@@ -550,6 +591,21 @@ priv fn World.spawn_saved_parent_vehicle(mut w: World, i: u64, root_tag: nbt.Com
     w.track_loaded_entities(li, added, mut out)
 }
 
+/// ServerGamePacketListenerImpl.hasClientLoaded: not waiting for a respawn after death, and the
+/// load timer is done.
+pub fn Player.client_loaded(p: Player) -> bool {
+    p.loaded && !p.dead
+}
+
+/// ServerGamePacketListenerImpl.tickClientLoadTimeout, the first step of ServerPlayer.tick (the
+/// level's entity tick, not the connection tick).
+pub fn Player.tick_client_load_timeout(mut p: Player) {
+    if p.client_load_timer > 0 {
+        p.client_load_timer -= 1
+        if p.client_load_timer == 0 && !p.dead { p.loaded = true }
+    }
+}
+
 /// Removes a player whose connection ended. Other players see them leave the tab list.
 pub fn World.leave(mut w: World, conn: u64, mut out: Vec<Outgoing>) {
     w.leave_because(conn, "Disconnected", mut out)
@@ -594,8 +650,10 @@ pub fn World.leave_because(mut w: World, conn: u64, reason: str, mut out: Vec<Ou
         let li = gone.level
         w.levels[li].entities.detach_leaving_player(mut w.levels[li].level, gone.entity_id)
         w.core.logs.push("${gone.name} lost connection: ${reason}")
-        w.core.logs.push("System chat: ${gone.name} left the game")
-        let left = coagulate.packets.player_join_text("multiplayer.player.left", gone.name, gone.uuid)
+        let display_component = player_display_name_with(w.commands.state, gone.name, gone.uuid)
+        let display_text = protocol.Text.from_tag(commands.Component.to_tag(display_component))
+        w.core.logs.push("System chat: ${commands.translatable("multiplayer.player.left", [.Text(display_component)]).plain()}")
+        let left = coagulate.packets.player_join_text("multiplayer.player.left", display_text, .None)
         let remove = coagulate.packets.remove_entities([gone.entity_id])
         for k in 0..w.players.len() {
             let c = w.players[k].conn
@@ -690,6 +748,7 @@ priv fn World.sync_one_level_view(mut w: World, li: u64) {
     let spawning_monsters = w.core.rules.flag("spawn_mobs") && w.core.rules.flag("spawn_monsters")
     w.levels[li].level.monster_spawn_difficulty = if spawning_monsters { w.core.settings.difficulty.to_i32() } else { 0 }
     w.levels[li].level.spectators_generate_chunks = w.core.rules.flag("spectators_generate_chunks")
+    w.levels[li].level.trial_spawners_spawn = w.core.rules.flag("spawner_blocks_work") && w.core.settings.difficulty.to_i32() != 0 && w.core.rules.flag("spawn_mobs")
     let spots: Vec<world.PlayerSpot> = []
     for p in w.players {
         if p.level != li || p.won_game { continue }
@@ -732,7 +791,7 @@ pub fn World.play(mut w: World, conn: u64, packet: coagulate.inbound.PlayIn, now
                 if m.has_pos {
                     w.players[i].moved_this_tick = true
                 }
-                if w.players[i].loaded {
+                if w.players[i].client_loaded() {
                     if w.players[i].pending_teleport != 0 {
                         await_teleport(mut w.players[i], m, mut payloads)
                     } else if !w.sleeping_move(i, m, mut payloads) {
@@ -745,10 +804,18 @@ pub fn World.play(mut w: World, conn: u64, packet: coagulate.inbound.PlayIn, now
                 }
             }
         },
-        .ClientTickEnd => w.players[i].moved_this_tick = false,
+        .ClientTickEnd => {
+            // handleClientTickEnd: no movement this client tick leaves no known movement.
+            if !w.players[i].moved_this_tick { w.gameplay.set_known_movement(gp_id(w, i), 0.0, 0.0, 0.0) }
+            w.players[i].moved_this_tick = false
+        },
         .InvalidMove => kick_reason = .Some("multiplayer.disconnect.invalid_player_movement"),
         .KeepAlive(id) => kick = !w.players[i].heartbeat.accept(id, now_ms),
-        .PlayerLoaded => w.players[i].loaded = true,
+        .PlayerLoaded => {
+            w.players[i].client_load_timer = 0
+            if !w.players[i].dead { w.players[i].loaded = true }
+            w.gameplay_sync(i)
+        },
         .ClientInfo { view, info } => {
             let vd = view
             if vd != w.players[i].requested_view {
@@ -841,13 +908,14 @@ priv fn next_chunks(mut slot: LevelSlot, mut p: Player, mut payloads: Vec<Vec<u8
 /// The packets vanilla sends on the tick after the join.
 priv fn after_join(w: Core, p: Player, mut payloads: Vec<Vec<u8>>) {
     // The first tick completes the recipes/decorations/crafting_table advancement.
-    payloads.push(coagulate.packets.player_entity_data(p.entity_id, 20.0, p.skin_parts))
+    payloads.push(coagulate.packets.player_entity_data(p.entity_id, 20.0, p.main_hand, p.skin_parts))
     // The join tick's attribute update from gameplay (ServerEntity.sendDirtyEntityData).
     if !p.tracking.first_attributes.is_empty() { payloads.push(p.tracking.first_attributes.clone()) }
 }
 
 /// One game tick: time, keep alives, and chunk batches.
 pub fn World.tick(mut w: World, now_ms: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    w.refresh_spawn_tickets()
     if w.packs.recipes_dirty {
         w.packs.recipes_dirty = false
         blocks.GameplayHost.reload_data(w.packs.recipe_files, w.packs.loot_data)
@@ -860,6 +928,7 @@ pub fn World.tick(mut w: World, now_ms: u64, mut out: Vec<Outgoing>) needs { blo
     }
     // MinecraftServer.tickChildren: the server functions run first, while the game runs normally.
     w.systems_server_tick(!w.core.frozen || w.core.step_remaining > 0, mut out)
+    w.drain_command_out(mut out)
     // A frozen game still serves its connections; only game time stops.
     let advanced = w.advance(mut out)
     for li in 0..w.levels.len() { w.chunk_tick(li, now_ms.to_i64()) }
@@ -875,6 +944,7 @@ pub fn World.tick(mut w: World, now_ms: u64, mut out: Vec<Outgoing>) needs { blo
         broadcast(w, mut out, coagulate.packets.set_time(w.core.game_time, none))
     }
     w.systems_level_tick(advanced, mut out)
+    w.drain_command_out(mut out)
     w.systems_entity_management(advanced, mut out)
     if advanced { w.tick_game_tests() }
     // The level tick sends entity changes before the players tick.
@@ -933,6 +1003,7 @@ pub fn World.tick(mut w: World, now_ms: u64, mut out: Vec<Outgoing>) needs { blo
         }
         broadcast(w, mut out, coagulate.packets.player_info_latency(entries))
     }
+    w.drain_command_out(mut out)
 }
 
 pub fn World.names(w: World) -> Vec<str> {

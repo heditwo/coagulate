@@ -37,5 +37,81 @@ class StartRunTest(unittest.TestCase):
                 run_scenarios.start_run(out, ["a", "b"])
 
 
+class LockProjectTest(unittest.TestCase):
+    def test_a_second_run_of_the_same_project_waits_for_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            first = run_scenarios.lock_project("coagulate-blocks", d)
+            with self.assertRaises(SystemExit):
+                run_scenarios.lock_project("coagulate-blocks", d)
+            other = run_scenarios.lock_project("coagulate-blocks-2", d)
+            other.close()
+            first.close()
+            run_scenarios.lock_project("coagulate-blocks", d).close()
+
+    def test_a_concurrent_run_stops_before_its_check_while_the_first_holds_the_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            held = run_scenarios.lock_project("coagulate-blocks", d)
+            real = run_scenarios.lock_project
+            with mock.patch.object(run_scenarios, "lock_project", side_effect=lambda p: real(p, d)), \
+                    mock.patch.object(run_scenarios, "check_project") as check, \
+                    mock.patch.object(run_scenarios, "Lab") as lab, \
+                    mock.patch.object(sys, "argv", ["run_scenarios.py", "--keep", "x/a.txt"]):
+                with self.assertRaises(SystemExit):
+                    run_scenarios.main()
+                check.assert_not_called()
+                lab.assert_not_called()
+            held.close()
+
+
+class SharedLockTest(unittest.TestCase):
+    def test_the_harness_runner_and_this_runner_exclude_each_other(self):
+        from harness.diff import orchestrate
+        with tempfile.TemporaryDirectory() as d:
+            for project in ["coagulate-blocks", "coagulate-parity", "coagulate-harness-cycle"]:
+                harness_lock = orchestrate.lock_project(project, d)
+                self.assertIsNotNone(harness_lock)
+                with self.assertRaises(SystemExit):
+                    run_scenarios.lock_project(project, d)
+                harness_lock.close()
+                ours = run_scenarios.lock_project(project, d)
+                self.assertIsNone(orchestrate.lock_project(project, d))
+                ours.close()
+
+
+class CheckProjectTest(unittest.TestCase):
+    def fake_docker(self, containers="", volumes=""):
+        def run(args, check=True, env=None):
+            out = containers if args[1] == "ps" else volumes
+            return mock.Mock(stdout=out)
+        return mock.patch.object(run_scenarios, "sh", side_effect=run)
+
+    def test_the_reserved_lab_project_is_refused(self):
+        with self.fake_docker(), self.assertRaises(SystemExit):
+            run_scenarios.check_project("coagulate-lab")
+
+    def test_a_project_with_containers_is_refused(self):
+        with self.fake_docker(containers="abc123\n"), self.assertRaises(SystemExit):
+            run_scenarios.check_project("coagulate-blocks")
+
+    def test_a_project_with_a_kept_volume_is_refused(self):
+        with self.fake_docker(volumes="coagulate-blocks_java-data\n"), self.assertRaises(SystemExit):
+            run_scenarios.check_project("coagulate-blocks")
+
+    def test_a_fresh_project_is_accepted(self):
+        with self.fake_docker():
+            run_scenarios.check_project("coagulate-blocks")
+
+    def test_main_checks_the_project_before_any_compose_call(self):
+        with self.fake_docker(containers="abc123\n"), tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(run_scenarios, "lock_project", side_effect=lambda p, real=run_scenarios.lock_project: real(p, d)), \
+                mock.patch.object(run_scenarios, "Lab") as lab, \
+                mock.patch.object(run_scenarios, "start_run") as start, \
+                mock.patch.object(sys, "argv", ["run_scenarios.py", "--keep", "x/a.txt"]):
+            with self.assertRaises(SystemExit):
+                run_scenarios.main()
+            lab.assert_not_called()
+            start.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

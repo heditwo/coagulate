@@ -12,11 +12,17 @@ pub enum Request {
     Command { conn: u64, request_id: i32, line: str }
     /// A line of the server console (DedicatedServer's console handler).
     Console { line: str }
+    /// PrepareSpawnTask starts for a Configuration connection.
+    PrepareSpawn { conn: u64, name: str, uuid: core.Uuid }
+    /// A Configuration connection ended before it joined.
+    CancelSpawn { conn: u64 }
     /// A client finished configuration.
     Join { conn: u64, joined: coagulate.session.Joined }
     Play { conn: u64, packet: coagulate.inbound.PlayIn }
     /// A connection of a joined player ended.
     Leave { conn: u64 }
+    /// The reactor closed a joined connection for exceeding the packet rate limit.
+    Kick { conn: u64 }
     Shutdown
 }
 
@@ -31,6 +37,7 @@ pub enum Reply {
     /// assets with it).
     Tags(Vec<u8>)
     LoginReady { conn: u64 }
+    SpawnReady { conn: u64 }
     /// Framed packets for a game connection; `close` ends it after them.
     Send { conn: u64, bytes: Vec<u8>, close: bool }
     Stopped { ticks: u64 }
@@ -409,7 +416,7 @@ priv fn finish_command(mut link: Link) -> str needs { blocks.GameplayHost, std.s
     reply
 }
 
-fn handle(mut link: Link, move request: Request) -> bool needs { blocks.Host, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+pub fn handle(mut link: Link, move request: Request) -> bool needs { blocks.Host, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let before = link.world.players.len()
     let out: Vec<coagulate.game.Outgoing> = []
     let stop = match request {
@@ -435,17 +442,42 @@ fn handle(mut link: Link, move request: Request) -> bool needs { blocks.Host, st
             link.world.disconnect_duplicates(uuid, mut out)
             false
         },
+        .PrepareSpawn { conn, name: _, uuid } => {
+            link.world.core.wall_ms = wall_ms()
+            let readable = true
+            if player_save_pending(link, uuid) {
+                flush_files(mut link, true)
+                if player_save_pending(link, uuid) { readable = false }
+            }
+            if readable {
+                match try saved_player(link.world.core.settings.world_dir, uuid) {
+                    .Ok(save) => link.world.prepare_player_spawn(conn, save.state),
+                    .Err(_) => link.world.cancel_player_spawn(conn),
+                }
+            } else {
+                link.world.cancel_player_spawn(conn)
+            }
+            send_reply(mut link, .SpawnReady { conn })
+            false
+        },
+        .CancelSpawn { conn } => {
+            link.world.cancel_player_spawn(conn)
+            false
+        },
         .Join { conn, joined } => {
             link.world.core.wall_ms = wall_ms()
             if player_save_pending(link, joined.uuid) { flush_files(mut link, true) }
             if link.world.reject_join(conn, joined) is .Some(rejected) {
+                link.world.cancel_player_spawn(conn)
                 out.push(rejected)
             } else if player_save_pending(link, joined.uuid) {
+                link.world.cancel_player_spawn(conn)
                 link.world.kick(conn, coagulate.game.translated("multiplayer.disconnect.invalid_player_data"), mut out)
             } else {
                 match try saved_player(link.world.core.settings.world_dir, joined.uuid) {
                     .Ok(save) => link.world.join_saved(conn, joined, save, now_ms(), mut out),
                     .Err(e) => {
+                        link.world.cancel_player_spawn(conn)
                         coagulate.log.error("Server thread", "Cannot load player data: ${e}")
                         link.world.kick(conn, coagulate.game.translated("multiplayer.disconnect.invalid_player_data"), mut out)
                     },
@@ -466,6 +498,10 @@ fn handle(mut link: Link, move request: Request) -> bool needs { blocks.Host, st
             link.world.leave(conn, mut out)
             false
         },
+        .Kick { conn } => {
+            link.world.leave_because(conn, vanilla.lang.format("disconnect.exceeded_packet_rate", []), mut out)
+            false
+        },
         .Services(services) => {
             link.world.profile_services = .Some(services.clone())
             if link.world.chat.settings.online { link.world.chat.settings.keys = services.keys.player_certificates.clone() }
@@ -475,6 +511,7 @@ fn handle(mut link: Link, move request: Request) -> bool needs { blocks.Host, st
     }
     link.world.command_profiles.clear()
     link.world.chat.drain_commands(mut out)
+    link.world.drain_command_out(mut out)
     // Vanilla's suggestion tasks run after the network input that came with them.
     if link.requests.len() == 0 { link.world.run_suggestion_tasks(mut out) }
     flush(mut link, out)
@@ -528,6 +565,7 @@ pub fn run(move link: Link) -> Completion needs { blocks.Host, std.sys.Clock, st
     link.world.core.zone_offset = coagulate.timefmt.offset(coagulate.timefmt.now())
     send_reply(mut link, .Players { online: link.world.players.len(), max: link.world.core.settings.max_players })
 
+    link.world.debug_tick_last_ns = std.sys.Clock.now()
     let ticks = loop (deadline: u64 = std.sys.Clock.now() + TICK_NS, ticks: u64 = 0) {
         let stop = run_requests(mut link, deadline)
         if stop {
@@ -581,11 +619,19 @@ pub fn run(move link: Link) -> Completion needs { blocks.Host, std.sys.Clock, st
         }
         let ended = std.sys.Clock.now()
         link.world.record_tick_time(ended - started)
+        let last = link.world.debug_tick_last_ns
+        link.world.debug_tick_last_ns = ended
+        let sample_out: Vec<coagulate.game.Outgoing> = []
+        link.world.send_debug_tick_time((ended - last).to_i64(), (ended - started).to_i64(), 0, 0, mut sample_out)
+        if !sample_out.is_empty() { flush(mut link, sample_out) }
         let schedule = next_deadline(deadline, ended, tick_interval(link))
         continue(schedule.deadline, ticks + 1)
     }
     let out: Vec<coagulate.game.Outgoing> = []
     link.world.kick_all(coagulate.game.translated("multiplayer.disconnect.server_shutdown"), mut out)
+    // Block code that ran since the last tick (a command, then Shutdown) queued entity work that
+    // vanilla did at once: the drops of a destroyed container must be in the saved world.
+    link.world.drain_all_entity_requests(mut out)
     flush(mut link, out)
     // Vanilla saves everything when it stops, also with save-off.
     coagulate.log.info("Server thread", "Stopping server")

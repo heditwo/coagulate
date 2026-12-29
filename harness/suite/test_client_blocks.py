@@ -8,6 +8,7 @@ from unittest.mock import patch
 from harness.diff.plan import BARRIER_PING
 from harness.joinkit import decoders, wire
 from .client_blocks import replay_chunk, verify_client_blocks
+from .trace import complete_trace
 
 
 def packet(name, payload):
@@ -60,7 +61,7 @@ class ClientBlocks(unittest.TestCase):
                         dict(kind="leave", input="Probe")]
         self.update = packet("block_update", bytes(8) + b"\x01")
 
-    def replay(self, frames, authenticated=True, *, protocol=779):
+    def replay(self, frames, authenticated=True, *, protocol=779, suffix="", end=None):
         world = decoders.World()
         world.registries["minecraft:dimension_type"] = [("minecraft:overworld", {"min_y": 0, "height": 16})]
         world.chunks.add((0, 0))
@@ -68,7 +69,8 @@ class ClientBlocks(unittest.TestCase):
         rows = [dict(type="header", server="java-ref", protocol=protocol),
                 *(frame | {"seq": i} for i, frame in enumerate(frames)),
                 dict(type="end", frames=len(frames), errors=[], encryption={"authenticated": authenticated})]
-        self.path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        rows[-1].update(end or {})
+        self.path.write_text("".join(json.dumps(row) + "\n" for row in rows) + suffix)
         with patch.object(decoders, "World", return_value=world), patch.object(
                 decoders, "blocks_report", return_value={"count": 2, "names": {0: "minecraft:air", 1: "minecraft:stone"}}):
             verify_client_blocks(self.path, "java-ref", self.records, "Probe", 0)
@@ -81,12 +83,40 @@ class ClientBlocks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.replay(frames)
 
+    def test_contradictory_updates_cannot_hide_behind_invalid_packet_metadata(self):
+        air = packet("block_update", bytes(9))
+        for first, second, value in ((self.update, air, "minecraft:stone"), (air, self.update, "minecraft:air")):
+            self.records[1]["output"] = value
+            self.replay([first, marker(0), marker(1)])
+            with self.assertRaisesRegex(ValueError, "client block differs"):
+                self.replay([first, second, marker(0), marker(1)])
+            for change in ({"dir": "unknown"}, {"dir": None}, {"dir": "c2s"}, {"state": "bogus"},
+                           {"state": None}, {"state": "login"}, {"name": "login"}, {"id": 0}):
+                with self.subTest(value=value, change=change):
+                    with self.assertRaisesRegex(ValueError, "Invalid packet identity"):
+                        self.replay([first, second | change, marker(0), marker(1)])
+                    self.assertFalse(complete_trace(self.path, authenticated=True))
+
     def test_protocol_and_packet_ids_require_integers(self):
         frames = [self.update, marker(0), marker(1)]
         with self.subTest(field="protocol"), self.assertRaises(ValueError):
             self.replay(frames, protocol=779.0)
         with self.subTest(field="id"), self.assertRaises(ValueError):
             self.replay([self.update | {"id": float(self.update["id"])}, *frames[1:]])
+
+    def test_all_frames_and_the_authenticated_end_are_required_after_the_last_read(self):
+        frames = [self.update, marker(0), marker(1)]
+        for extra in (marker(2), marker(1), packet("pong_response", bytes(8)),
+                      self.update | {"len": 0}, self.update | {"error": "bad"}):
+            with self.assertRaises(ValueError):
+                self.replay([*frames, extra])
+        for end in ({"frames": 3.0}, {"frames": 2}, {"errors": ["failed"]}, {"type": "other"}):
+            with self.assertRaises(ValueError):
+                self.replay(frames, end=end)
+        with self.assertRaises(ValueError):
+            self.replay(frames, suffix="{}\n")
+        with self.assertRaises(ValueError):
+            self.replay(frames[:-1])
 
     def test_trace_and_read_must_match(self):
         frames = [self.update, marker(0), marker(1)]

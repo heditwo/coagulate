@@ -469,6 +469,12 @@ state IDs in execution order. The checker assigns the first target to
 It checks the recorded positions against this layout. Probe moves once,
 above the first target. For compact `random_tick` runs, set the speed
 to 3 once after all initial reads and before the first tick.
+For a scheduled batch, keep `selection.json` and the numbered layout
+file beside the batch directory. For example, `0008-layout.json` goes
+beside `0008/`. The checker compares the original probes with the
+selection and the ordered positions with the layout. When the cycle
+includes `schedule.json`, it also checks the batch number, queue,
+queue index and probe order. It rejects a probe repeated in another batch.
 The checker verifies the initial state, the planned block or game rule
 changes, and the clock before and after each group of
 reads. It replays chunk and block packets from the authenticated Probe

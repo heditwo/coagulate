@@ -19,6 +19,8 @@ pub struct PackSystem {
     recipe_files: Vec<(str, nbt.Tag)> = []
     /// The loot registries of the selected packs, for the blocks host at server start.
     loot_data: loot.RegistryData = loot.RegistryData {}
+    /// World-start registries loaded from the packs at startup (not reloaded on /reload).
+    world_registries: loot.RegistryData = loot.RegistryData {}
     /// The blocks host does not have the recipes of the selected packs yet (the first tick gives them).
     recipes_dirty: bool = false
     /// The world's data configuration; `.None` until the packs loaded.
@@ -111,16 +113,57 @@ pub fn load_server_packs(world_dir: str, player_dir: str, start: PackStart) -> P
     }
     for l in data.functions.errors { load.result.errors.push(l.clone()) }
     for l in data.tag_log { load.result.errors.push(l.clone()) }
+    let world_registries = load_world_registries(mut resources, mut load.result)
+    if load.result.problem.is_some() { return load }
     load.test_registries = load_game_test_registries(mut resources, mut load.result)
     if load.result.problem.is_some() { return load }
     let tags = data.tags.clone()
-    let loot_data = data.loot.clone()
+    let loot_data = merge_registry_data(data.loot.clone(), world_registries.clone())
     load.tags = tags
     let recipe_files = data.recipe_files.clone()
     load.advancements = gameplay.Advancements.node_count(data.advancements.clone())
-    load.system = PackSystem { repo, config: .Some(configured.config), function_level: start.function_level, pending_functions: .None, pending: [], tags: load.tags.clone(), recipe_files, loot_data, recipes_dirty: true }
+    load.system = PackSystem { repo, config: .Some(configured.config), function_level: start.function_level, pending_functions: .None, pending: [], tags: load.tags.clone(), recipe_files, loot_data, world_registries, recipes_dirty: true }
     load.data = .Some(data)
     load
+}
+
+priv fn decode_world_registry(registry: str, id: str, value: std.json.Value) -> Option<str> {
+    let _ = id
+    if registry != "minecraft:trial_spawner" { return .Some("Unsupported registry") }
+    let parsed: Option<nbt.Tag> = try { .Some(component.parse_json_tag(value.encode())?) } catch { std.json.Bad { .. } => .None }
+    let .Some(tag) = parsed else { return .Some("Invalid JSON") }
+    if blocks.trial_spawner_config_of(tag).is_none() { return .Some("Invalid trial spawner config") }
+    .None
+}
+
+priv fn load_world_registries(mut resources: datapack.ResourceManager, mut result: PackStartResult) -> loot.RegistryData needs { std.sys.Fs } {
+    let l = datapack.load_registries(mut resources, ["minecraft:trial_spawner"], { registry, id, value => decode_world_registry(registry, id, value) })
+    for line in l.log { result.errors.push(line.clone()) }
+    if l.failed() {
+        for line in datapack.registry_error_report(l.errors) { result.errors.push(line.clone()) }
+        result.problem = .Some("Failed to load registries due to errors")
+        return loot.RegistryData {}
+    }
+    datapack.build_loot_registries(l)
+}
+
+priv fn merge_registry_data(move base: loot.RegistryData, extra: loot.RegistryData) -> loot.RegistryData {
+    let d = base
+    for kind in extra.entries.keys_view() {
+        for id in extra.entry_ids(kind.clone()) {
+            if extra.entry(kind.clone(), id.clone()) is .Some(tag) { d.put(kind.clone(), id, tag) }
+        }
+    }
+    for kind in extra.hidden.keys_view() {
+        let .Some(ids) = extra.hidden.get_cloned(kind.clone()) else { continue }
+        for id in ids { d.hide(kind.clone(), id) }
+    }
+    for registry in extra.tags.keys_view() {
+        for (tag, members) in extra.tag_overrides(registry.clone()) {
+            d.put_tag(registry.clone(), tag, members.clone())
+        }
+    }
+    d
 }
 
 /// Puts the loaded packs into the world: the functions, recipes and advancements.
@@ -133,7 +176,7 @@ pub fn World.apply_server_packs(mut w: World, move load: PackLoad) {
     w.gameplay.recipes = data.recipes
     let displays = gameplay.build_recipe_displays(w.gameplay.recipes)
     w.gameplay.displays = displays
-    w.gameplay.loot_registries = data.loot
+    w.gameplay.loot_registries = w.packs.loot_data.clone()
     for li in 0..w.levels.len() {
         w.levels[li].blocks.set_loot_registries(w.gameplay.loot_registries.clone())
         w.levels[li].entities.loot_registries = w.gameplay.loot_registries.clone()
@@ -295,8 +338,29 @@ pub fn World.reload_packs(mut w: World, selection: Vec<str>) -> bool needs { std
     }
     for l in data.functions.errors { w.core.logs.push(l.clone()) }
     for l in data.tag_log { w.core.logs.push(l.clone()) }
+    // PlayerList.saveAll before the new advancement tree: snapshot the advancements saved under
+    // the old tree first. A protected file was not written by the old tree, so read its original
+    // text back; if that fails, decline reload before installing the new pack state.
+    let saved: Vec<(u64, str)> = []
+    for i in 0..w.players.len() {
+        let id = w.players[i].entity_id
+        let adv = w.gameplay_advancements(id)
+        if adv.is_empty() && !w.core.settings.world_dir.is_empty() {
+            let path = coagulate.game.player_advancements_path(w.core.settings.world_dir, w.players[i].uuid)
+            match try std.sys.Fs.read(path) {
+                .Ok(bytes) => saved.push((id.to_u64(), std.text.from_utf8_lossy(bytes))),
+                .Err(e) => {
+                    w.core.logs.push("Couldn't access player advancements in ${path}: ${e.kind}")
+                    w.core.logs.push("Failed to execute reload")
+                    return false
+                },
+            }
+        } else {
+            saved.push((id.to_u64(), adv.clone()))
+        }
+    }
     let tags = data.tags.clone()
-    let loot_data = data.loot.clone()
+    let loot_data = merge_registry_data(data.loot.clone(), w.packs.world_registries.clone())
     w.packs.tags = tags
     w.packs.tags_dirty = true
     w.packs.repo.set_selected(selection)
@@ -304,6 +368,8 @@ pub fn World.reload_packs(mut w: World, selection: Vec<str>) -> bool needs { std
     let features = w.pack_features()
     w.packs.config = .Some(datapack.WorldDataConfiguration { data_packs: packs_config, features })
     w.packs.pending_functions = .Some(data.functions)
+    w.packs.recipe_files = data.recipe_files.clone()
+    w.packs.loot_data = loot_data.clone()
     blocks.GameplayHost.reload_data(data.recipe_files, loot_data)
     w.packs.recipes_dirty = false
     w.gameplay.recipes = data.recipes
@@ -315,13 +381,7 @@ pub fn World.reload_packs(mut w: World, selection: Vec<str>) -> bool needs { std
         w.levels[li].entities.loot_registries = w.gameplay.loot_registries.clone()
         w.levels[li].entities.tags.set_loot_data(w.gameplay.loot_registries.clone())
     }
-    // PlayerList.saveAll before the new advancement tree: write the player files, snapshot the
-    // advancements saved under the old tree, then PlayerAdvancements.reload from that form.
-    let saved: Vec<(u64, str)> = []
     for i in 0..w.players.len() {
-        let id = w.players[i].entity_id
-        let adv = w.gameplay_advancements(id)
-        saved.push((id.to_u64(), adv.clone()))
         let files = w.player_files(i)
         match try write_files(files) {
             .Ok(()) => {},

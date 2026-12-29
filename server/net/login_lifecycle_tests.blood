@@ -111,6 +111,26 @@ test "an online login that stalls after Hello times out before the key exchange"
     assert lost_connection_log(c) == .Some("Alex (/127.0.0.1:25565) lost connection: Took too long to log in")
 }
 
+
+test "log-ips false hides addresses in login and join logs" {
+    let c = lt_conn()
+    assert loggable_address(c) == "/127.0.0.1:25565"
+    c.log_ips = false
+    assert loggable_address(c) == "IP hidden"
+    c.game.state = .Login
+    c.game.login_listener = true
+    c.game.requested_name = .Some("Alex")
+    assert login_user_name(c) == "Alex (IP hidden)"
+    assert server_disconnect_log(c).is_none()
+    c.game.disconnect_explicit = true
+    c.game.disconnect_reason = .Some("Took too long to log in")
+    assert server_disconnect_log(c) == .Some("Disconnecting Alex (IP hidden): Took too long to log in")
+    assert lost_connection_log(c) == .Some("Alex (IP hidden) lost connection: Took too long to log in")
+    let local = lt_conn()
+    local.peer_ip = ""
+    assert loggable_address(local) == "local"
+}
+
 test "pre-Play lost connection lines use vanilla names, UUID and fallback reason" {
     let login = lt_conn()
     login.game.state = .Login
@@ -131,4 +151,161 @@ test "pre-Play lost connection lines use vanilla names, UUID and fallback reason
     play.game.state = .Play
     play.game.name = "Alex"
     assert lost_connection_log(play).is_none()
+}
+
+test "the reactor ticks game connection rates and reports rate-limited tokens" {
+    let r = lt_reactor(false)
+    r.settings.rate_limit = 2
+    let c = lt_conn()
+    c.game.state = .Play
+    c.game.rate = protocol.RateKick.new(2)
+    r.conns.insert(1, move c)
+    assert r.tick_connection_rates().is_empty()
+    let .Some(held) = r.conns.remove(1) else { assert false; return }
+    let c = held
+    for _ in 0..10 { c.game.rate.on_received() }
+    r.conns.insert(1, move c)
+    for _ in 0..19 { assert r.tick_connection_rates().is_empty() }
+    assert r.tick_connection_rates() == [1]
+}
+
+test "a configuration timeout records the reason for the lost connection log" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        let r = lt_reactor(false)
+        let c = lt_conn()
+        c.game.state = .FinishAck
+        c.game.terminal_sent_ms = .Some(1000)
+        c.game.name = "Alex"
+        c.game.uuid = core.offline_uuid("Alex")
+        r.conns.insert(7, move c)
+        sweep(mut r, mut poll, 16000 * 1000000)
+        assert r.logs.any { l => l.0 == "Server thread" && l.1 == "Alex (${core.offline_uuid("Alex").text()}) lost connection: Timed out" }
+    }
+}
+
+test "a rate-limit kick of a joined player sends its reason, logs it and saves the inventory" {
+    provide { blocks.Host.Quiet, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, std.sys.Net.Live } {
+        let ip = std.sys.Ipv4Addr.from_bits(2130706433)
+        let listener = std.sys.Net.listen(.V4 { ip, port: 0 }, std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(.V4 { ip, port }, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move client)
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        let peer = std.sys.Net.accept_nonblocking(listener)?
+        let fd = std.os.into_raw(move peer)
+        let r = lt_reactor(false)
+        r.settings.rate_limit = 2
+        let uuid = core.offline_uuid("Alex")
+        let c = lt_conn()
+        c.fd = fd
+        c.joined = true
+        c.game.state = .Play
+        c.game.name = "Alex"
+        c.game.uuid = uuid
+        c.game.rate = protocol.RateKick.new(2)
+        r.conns.insert(7, move c)
+        let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move requests)
+        assert requests.try_send(.Leave { conn: 1 }).is_ok()
+        assert r.backlog.send(requests, 7, .Play { conn: 7, packet: .KeepAlive(1) })
+        assert r.tick_connection_rates().is_empty()
+        let .Some(held) = r.conns.remove(7) else { assert false; return }
+        let c = held
+        for _ in 0..10 { c.game.rate.on_received() }
+        r.conns.insert(7, move c)
+        for _ in 0..19 { assert r.tick_connection_rates().is_empty() }
+        kick_rate_limited(mut r, mut poll)
+        let expected = std.bytes.Bytes.new()
+        assert coagulate.session.push_payload(mut expected, coagulate.packets.disconnect(.Play, coagulate.game.translated("disconnect.exceeded_packet_rate"))?, protocol.Compression.disabled())
+        let got = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(client, mut got, 65536)?
+        assert n == expected.len() && got.view_of().eq(expected.view_of())
+        assert r.deferred.len() == 1
+        assert requests.try_recv() is .Ok(.Leave { conn: 1 })
+        flush_requests(mut r, requests)
+        assert requests.try_recv() is .Ok(.Play { conn: 7, packet: .KeepAlive(1) })
+        flush_requests(mut r, requests)
+        let .Ok(.Kick { conn: 7 }) = requests.try_recv() else { assert false; return }
+
+        let world = coagulate.game.World.new(coagulate.game.Settings { seed: 42, max_players: 4, world_dir: "/world" }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        let out: Vec<coagulate.game.Outgoing> = []
+        world.join(7, coagulate.session.Joined { name: "Alex", uuid, view_distance: 2 }, 0, mut out)
+        let id = world.players[0].entity_id.to_u64()
+        let .Some(p) = world.gameplay.take_player(id) else { assert false; return }
+        p.inventory.set(0, component.Stack.of(world.gameplay.items.item_id("minecraft:stone") ?? 1, 3))
+        world.gameplay.put_player(p)
+        let replies: std.sync.Channel<coagulate.tick.Reply> = std.sync.Channel.new(16)
+        defer std.sync.Channel.release(move replies)
+        let link_requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(8)
+        defer std.sync.Channel.release(move link_requests)
+        let link = coagulate.tick.Link {
+            requests: link_requests.with_receiver { rx => rx.share() },
+            replies: replies.sink(),
+            waker: poll.waker(std.sys.Token { raw: 1 })?,
+            world: world,
+        }
+        defer coagulate.tick.Link.release(move link)
+        assert !coagulate.tick.handle(mut link, .Kick { conn: 7 })
+        let log = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert log.contains("Alex lost connection: Kicked for exceeding packet rate limit")
+        let path = coagulate.game.player_data_path("/world", uuid)
+        let saved = std.sys.Fs.read(path)?
+        let .Some(player) = coagulate.game.read_player(saved) else { assert false; return }
+        let .Some(items) = player.data.get_list("Inventory") else { assert false; return }
+        let has_stone = items.any { item => match item.as_compound() {
+            .Some(c) => c.get_str("id") == .Some("minecraft:stone") && c.get_i64("count") == .Some(3),
+            .None => false,
+        } }
+        assert has_stone
+    }
+}
+
+test "log-ips controls the address of a successful join driven by the reactor event and log drain" {
+    for masked in [true, false] {
+        provide { blocks.Host.Quiet, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess } {
+            let r = lt_reactor(false)
+            r.settings.log_ips = !masked
+            let c = lt_conn()
+            c.peer_ip = "192.0.2.10"
+            c.peer_port = 25565
+            c.log_ips = r.settings.log_ips
+            c.game.state = .FinishAck
+            c.game.name = "Alex"
+            c.game.uuid = core.offline_uuid("Alex")
+            let join = protocol.Writer.new()
+            join.var_int(vanilla.packet.configuration.serverbound.FINISH_CONFIGURATION.to_i32())
+            assert coagulate.session.push_payload(mut c.inbox, join.view_of(), c.game.compression)
+            let requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(8)
+            defer std.sync.Channel.release(move requests)
+            process(mut r, 7, mut c, requests)
+            let .Ok(.Join { conn: 7, joined }) = requests.try_recv() else { assert false; return }
+            assert joined.address == if masked { "IP hidden" } else { "/192.0.2.10:25565" }
+            let world = coagulate.game.World.new(coagulate.game.Settings { seed: 42, max_players: 4, world_dir: "/world" }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+            let replies: std.sync.Channel<coagulate.tick.Reply> = std.sync.Channel.new(16)
+            defer std.sync.Channel.release(move replies)
+            let link_requests: std.sync.Channel<coagulate.tick.Request> = std.sync.Channel.new(8)
+            defer std.sync.Channel.release(move link_requests)
+            let poll = std.sys.Poll.open()?
+            let link = coagulate.tick.Link {
+                requests: link_requests.with_receiver { rx => rx.share() },
+                replies: replies.sink(),
+                waker: poll.waker(std.sys.Token { raw: 1 })?,
+                world: world,
+            }
+            defer coagulate.tick.Link.release(move link)
+            assert !coagulate.tick.handle(mut link, .Join { conn: 7, joined })
+            let log = std.sys.Stdio.Capture.stdout_text() ?? ""
+            if masked {
+                assert !log.contains("192.0.2.10")
+                assert log.contains("[Server thread/INFO]: Alex[IP hidden] logged in with entity id ")
+            } else {
+                assert log.contains("[Server thread/INFO]: Alex[/192.0.2.10:25565] logged in with entity id ")
+            }
+            std.sys.Poll.close(mut poll)?
+        }
+    }
 }

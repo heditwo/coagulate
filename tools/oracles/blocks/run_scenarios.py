@@ -31,6 +31,9 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.a
 HARNESS = os.path.join(REPO, "harness")
 CACHE = os.environ.get("COAGULATE_CACHE", os.path.expanduser("~/.cache/coagulate"))
 
+sys.path.insert(0, REPO)
+from harness.project_lock import lock_project as shared_lock_project  # noqa: E402
+
 
 def sh(args, check=True, env=None):
     return subprocess.run(args, check=check, capture_output=True, text=True, env=env)
@@ -107,6 +110,33 @@ class Lab:
         for name in os.listdir(tmp):
             shutil.move(os.path.join(tmp, name), os.path.join(dest, name))
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+# Projects that belong to other jobs: a run must never start, reuse or remove them.
+RESERVED_PROJECTS = {"coagulate-lab"}
+
+
+def lock_project(project, lock_dir=None):
+    """The machine-local Compose project lock that every lab runner shares (harness.project_lock),
+    for the whole run (from the check to the cleanup). A second run with the same project, from this
+    runner or another one, stops here instead of sharing the server."""
+    handle = shared_lock_project(project, lock_dir)
+    if handle is None:
+        raise SystemExit(f"another lab run uses the compose project {project}; wait for it or choose another --project")
+    return handle
+
+
+def check_project(project):
+    """Refuses a reserved project and a project that has containers or volumes already (a server
+    left by --keep, or another job): the run removes its volumes at the end and its scenarios
+    remove entities, so it must own a fresh project."""
+    if project in RESERVED_PROJECTS:
+        raise SystemExit(f"the compose project {project} is reserved for another job; choose another --project")
+    containers = sh(["docker", "ps", "-a", "-q", "--filter", f"label=com.docker.compose.project={project}"]).stdout.strip()
+    volumes = sh(["docker", "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={project}"]).stdout.strip()
+    if containers or volumes:
+        raise SystemExit(f"the compose project {project} is in use (containers or volumes exist); "
+                         f"stop it with: docker compose -p {project} down -v, or choose another --project")
 
 
 def run_scenario(lab, path, out_root):
@@ -196,6 +226,8 @@ def main():
         if n.endswith(".txt")
     )
     files, names = plan(files)
+    project_lock = lock_project(args.project)
+    check_project(args.project)
     run_dir = start_run(args.out, names)
     lab = Lab(args.project)
     lab.up()
@@ -208,6 +240,7 @@ def main():
     finally:
         if not args.keep:
             lab.down()
+        project_lock.close()
 
 
 if __name__ == "__main__":

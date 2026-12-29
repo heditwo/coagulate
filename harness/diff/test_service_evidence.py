@@ -48,6 +48,33 @@ class ServiceEvidenceTest(unittest.TestCase):
         self.assertEqual((self.root / "inspect-error.log").read_bytes(), b"inspect failed")
         self.assertEqual((self.root / "service.stderr.log").read_bytes(), b"fatal\n")
 
+    def test_sample_shortens_only_final_shutdown_after_diagnostics(self):
+        scenario = {"name": "debug", "steps": []}
+        calls = []
+        self.compose.side_effect = lambda *args, **kwargs: calls.append(args)
+        with (patch.object(lab, "PROJECT", lab.CYCLE_PROJECT),
+              patch.object(lab, "prepare", return_value=(scenario, {}, None)),
+              patch.object(lab.orchestrate, "lock_project"),
+              patch.object(lab.orchestrate, "run_locked", side_effect=RuntimeError("service stopped")),
+              patch.object(lab, "capture_failures", side_effect=lambda *args: calls.append("diagnostics"))):
+            lab.run([], self.root / "batch")
+        self.assertEqual(calls, [("build", "coagulate"), "diagnostics",
+                                 ("--profile", "diff", "down", "-v", "--timeout", "5")])
+
+    def test_runner_timeout_survives_a_second_timeout_at_shutdown(self):
+        runner = subprocess.TimeoutExpired("runner", 20)
+        cleanup = subprocess.TimeoutExpired("down", 120)
+        self.compose.side_effect = [None, cleanup]
+        with (patch.object(lab, "prepare", return_value=({"name": "demo", "steps": []}, {}, None)),
+              patch.object(lab.orchestrate, "lock_project"),
+              patch.object(lab.orchestrate, "run_locked", side_effect=runner),
+              patch.object(lab, "capture_failures") as capture,
+              self.assertRaises(lab.ShutdownError) as raised):
+            lab.run([], self.root / "batch")
+        self.assertIs(raised.exception.__cause__, cleanup)
+        self.assertEqual(raised.exception.differences, [{"kind": "run", "error": str(runner)}])
+        self.assertEqual(capture.call_args.args[2], raised.exception.differences)
+
     def test_stop_before_image_check_still_tears_down(self):
         scenario = {"name": "debug", "steps": []}
         with (patch.object(lab, "prepare", return_value=(scenario, {}, None)),

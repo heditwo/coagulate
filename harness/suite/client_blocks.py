@@ -1,9 +1,8 @@
 """Replay client block observations from the authenticated packet stream."""
 
-from harness.diff import plan
 from harness.joinkit import decoders, wire
-from .records import read_json, same_input
-from .trace import barrier_failure, complete_trace
+from .records import same_input
+from .trace import chat_barrier, checked_frames, trace_record
 
 
 WORLD_PACKETS = {
@@ -38,12 +37,11 @@ def replay_chunk(reader, world, cache):
 
 
 def verify_client_blocks(path, lane, records, player, joined):
-    if not complete_trace(path, authenticated=True):
+    if not path.is_file():
         raise ValueError(f"{lane}: incomplete authenticated trace")
-    steps = [{s["kind"]: s["input"]} for s in records]
-    failed = barrier_failure(path, steps, player, joined, chat=True)
-    if failed is not None:
-        raise ValueError(f"{lane}: invalid barrier at step {failed}")
+    end = next((i for i in range(joined, len(records))
+                if records[i]["kind"] == "leave" and records[i]["input"] == player), len(records))
+    index = joined
     world = decoders.World()
     world.keep_blocks = True
     chunks = {}
@@ -51,11 +49,17 @@ def verify_client_blocks(path, lane, records, player, joined):
     reads = {i: row for i, row in enumerate(records) if row["kind"] == "client_block"}
     if not reads:
         raise ValueError(f"{lane}: missing client reads")
-    with path.open() as stream:
-        header = read_json(next(stream))
-        if header.get("server") != lane or not same_input(header.get("protocol"), 779):
+    with path.open("rb") as stream:
+        first = next(stream, None)
+        if first is None:
+            raise ValueError(f"{lane}: incomplete authenticated trace")
+        header = trace_record(first)
+        if header.get("type") != "header" or header.get("server") != lane or not same_input(header.get("protocol"), 779):
             raise ValueError(f"{lane}: wrong trace header")
-        for frame in map(read_json, stream):
+        for frame in checked_frames(stream, authenticated=True):
+            if frame.get("state") == "play" and frame.get("name") in ("ping_request", "pong_response"):
+                raise ValueError(f"{lane}: unexpected ping exchange in block trace")
+            barrier = chat_barrier(frame, "harness", index, end)
             if frame.get("dir") != "s2c" or frame["state"] not in ("play", "configuration"):
                 continue
             raw = bytes.fromhex(frame["hex"])
@@ -72,8 +76,8 @@ def verify_client_blocks(path, lane, records, player, joined):
                         chunks.clear()
                     decoders.DECODERS[state, name](reader, world)
                     reader.end(name)
-                elif name == "system_chat" and (marker := wire.barrier_marker(raw)):
-                    index = marker[1] - plan.BARRIER_PING + 1
+                elif barrier:
+                    index += 1
                     if index in reads:
                         record = reads.pop(index)
                         target, x, y, z = record["input"]
@@ -82,5 +86,7 @@ def verify_client_blocks(path, lane, records, player, joined):
                             raise ValueError(f"{lane}: client block differs from trace at step {index}")
             except wire.DecodeError as error:
                 raise ValueError(f"{lane}: invalid world packet at frame {frame['seq']}") from error
+    if index != end:
+        raise ValueError(f"{lane}: invalid barrier at step {index}")
     if reads:
         raise ValueError(f"{lane}: unverified client blocks")

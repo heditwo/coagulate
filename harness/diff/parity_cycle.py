@@ -1,6 +1,8 @@
 """Measure a fresh stratified sample of the main parity map."""
 
 import argparse
+from collections import Counter
+from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -14,7 +16,8 @@ import time
 import traceback
 
 from harness.diff import parity_lab, parity_map, parity_sample, parity_schedule
-from harness.suite import batch_reads, parity_report
+from harness.suite import batch_reads, block_pads, parity_report
+from harness.suite.parity_map import TIMED_BLOCK_VARIANTS
 
 
 def write(path, data):
@@ -31,13 +34,19 @@ def verify_binary(image, digest):
         raise ValueError("candidate binary differs from the main build")
 
 
+def run_errors(differences):
+    fields = ("server", "key", "phase", "probe_id", "detail", "error")
+    return [{key: diff[key] for key in fields if isinstance(diff.get(key), str)}
+            for diff in differences if isinstance(diff, dict) and diff.get("kind") == "run"]
+
+
 def run(out, commit, deadline):
     problem = parity_lab.orchestrate.output_folder_problem(out)
     if problem:
         raise ValueError(problem)
     started = datetime.now(timezone.utc)
     out.mkdir()
-    parity_lab.PROJECT = "coagulate-harness-cycle"
+    parity_lab.PROJECT = parity_lab.CYCLE_PROJECT
     os.environ["COAGULATE_MOCKSESSION_DIR"] = str(out / "mocksession")
     if math.isfinite(deadline):
         os.environ["COAGULATE_CYCLE_DEADLINE"] = str(deadline)
@@ -50,13 +59,19 @@ def run(out, commit, deadline):
     selected, populations = parity_sample.draw(parity_report.all_probes(), parity_sample.SAMPLE_SIZE, seed)
     write(out / "selection.json", {"seed": seed, "populations": populations, "probes": selected})
     unsupported = {}
-    batches = parity_schedule.queues(selected, seed, unsupported=unsupported)
+    batches = parity_schedule.queues(deepcopy(selected), seed, unsupported=unsupported, compact=True)
+    ordered = parity_schedule.checked_schedule(selected, batches, unsupported)
+    write(out / "schedule.json", [{"queue": queue, "index": index, "probes": [row["id"] for row in rows]}
+                                  for queue, index, rows in ordered])
     write(out / "unsupported.json", unsupported)
     write(out / "planned.json", {key: len(parts) for key, parts in batches.items()})
     statuses = {}
-    batch_errors = 0
+    missing = {key: {"reason": "unsupported"} for key in unsupported}
+    for number, (_, _, probes) in enumerate(ordered):
+        for probe in probes:
+            missing[probe["id"]] = {"reason": "unstarted", "batch": number}
     stopped = "queues_exhausted"
-    for number, (queue, index, probes) in enumerate(parity_schedule.schedule(batches)):
+    for number, (queue, index, probes) in enumerate(ordered):
         if time.time() >= deadline:
             stopped = "deadline"
             break
@@ -65,8 +80,15 @@ def run(out, commit, deadline):
             break
         folder = out / f"{number:04d}"
         print(folder, queue, index, len(probes), flush=True)
+        diffs = []
         try:
-            lanes, diffs, image = parity_lab.run(probes, folder)
+            if probes[0]["registry"] == "block" and probes[0]["variant"] in TIMED_BLOCK_VARIANTS:
+                parity_lab.validate_block_inputs(probes, probes[0]["variant"])
+                probes = block_pads.compact_batch(probes)
+                write(out / f"{number:04d}-layout.json", [{"id": p["id"], "pos": p["pos"]} for p in probes])
+                lanes, diffs, image = parity_lab.run(probes, folder, compact=True)
+            else:
+                lanes, diffs, image = parity_lab.run(probes, folder)
             if image is None:
                 raise ValueError("no running candidate image")
             if image not in verified:
@@ -79,26 +101,35 @@ def run(out, commit, deadline):
             batch_reads.check_roster(folder, probes, image)
             batch = {row["id"]: row["status"] for row in report["parity"]}
         except (*parity_lab.LAB_ERRORS, subprocess.TimeoutExpired, TypeError, AttributeError, StopIteration) as error:
-            batch_errors += len(probes)
+            if isinstance(error, (parity_lab.BatchTimeout, parity_lab.ShutdownError)):
+                diffs = error.differences
+            cause = error.__cause__ if isinstance(error, parity_lab.BatchTimeout) else error
+            for probe in probes:
+                missing[probe["id"]]["reason"] = "batch_error"
             write(out / f"{number:04d}-error.json", {"queue": queue, "index": index,
                   "probes": [probe["id"] for probe in probes], "error": str(error),
-                  "type": type(error).__name__, "traceback": traceback.format_exc()})
+                  "type": type(cause).__name__, "traceback": traceback.format_exc(),
+                  "run_errors": run_errors(diffs)})
             continue
         if statuses.keys() & batch.keys():
             raise RuntimeError("repeated batch probe")
         statuses.update(batch)
+        for key, status in batch.items():
+            if status == "missing":
+                missing[key]["reason"] = "incomplete_evidence"
+            else:
+                del missing[key]
+    counts = Counter(row["reason"] for row in missing.values())
+    if stopped == "queues_exhausted" and counts["unstarted"]:
+        raise RuntimeError("Scheduled probe counts disagree with the sample")
+    write(out / "missing.json", missing)
     if not any(status != "missing" for status in statuses.values()):
         raise RuntimeError("no candidate evidence; keep the previous report")
     latest, sample = parity_sample.report(commit, seed, populations, selected, statuses)
-    unstarted = len(selected) - len(unsupported) - len(statuses) - batch_errors
-    if unstarted < 0 or (stopped == "queues_exhausted" and unstarted):
-        raise RuntimeError("Scheduled probe counts disagree with the sample")
-    latest["missing_by_reason"] = {
-        "unsupported": len(unsupported),
-        "batch_error": batch_errors,
-        "unstarted": unstarted,
-        "incomplete_evidence": sum(status == "missing" for status in statuses.values()),
-    }
+    if missing.keys() != {row["id"] for row in sample if row["status"] == "missing"}:
+        raise RuntimeError("Missing probe IDs disagree with the sample")
+    latest["missing_by_reason"] = {reason: counts[reason] for reason in
+                                   ("unsupported", "batch_error", "unstarted", "incomplete_evidence")}
     latest.update(candidate_sha256=digest, started_at=started.isoformat(), stop_reason=stopped,
                   unsupported=len(unsupported), verified_rows=len(statuses))
     write(out / "sample.json", sample)

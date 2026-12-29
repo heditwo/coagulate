@@ -50,6 +50,8 @@ class CycleTest(unittest.TestCase):
                 cycle.run(out, "12345678", float("inf"))
         self.assertFalse((out / "latest.json").exists())
         self.assertEqual(set(json.loads((out / "unsupported.json").read_text())), {"unrun"})
+        self.assertEqual(json.loads((out / "missing.json").read_text()),
+                         {"a": {"reason": "batch_error", "batch": 0}, "unrun": {"reason": "unsupported"}})
         with (patch.object(cycle, "verify_binary"),
               patch.object(cycle.parity_lab, "run", side_effect=lambda probes, folder: (folder.mkdir() or {}, [], image)),
               self.assertRaisesRegex(RuntimeError, "no candidate evidence")):
@@ -68,8 +70,55 @@ class CycleTest(unittest.TestCase):
         self.assertEqual((data["unsupported"], data["verified_rows"], data["stop_reason"]), (1, 1, "queues_exhausted"))
         self.assertEqual(data["missing_by_reason"],
                          dict(unsupported=1, batch_error=0, unstarted=0, incomplete_evidence=0))
+        self.assertEqual(json.loads((out / "missing.json").read_text()), {"unrun": {"reason": "unsupported"}})
         self.assertEqual([data[k] for k in ("sampled", "passed", "failed", "missing")], [2, 1, 1, 1])
         self.assertEqual(data["groups"]["portals"], {"population": 1, "sampled": 1, "passed": 0, "failed": 1, "missing": 1})
+
+    def test_timed_layout_keeps_original_selection_and_replays_execution_positions(self):
+        names = {i: f"test:{i}" for i in range(26)}
+        rows = [{"group": "blocks", "registry": "block", "id": f"block/{i}/random_tick", "class": "Block",
+                 "entry": name, "variant": "random_tick", "pos": [8 + 16 * (i // 6), 65, 8 + 16 * (i % 6)],
+                 "details": {"state_id": i, "state": name, "ticks": [0, 1, 4, 20], "seed": 123456789, "client": True}}
+                for i, name in names.items()]
+        original = {row["id"]: row["pos"].copy() for row in rows}
+        out = self.root / "results"
+
+        def run(probes, folder, *, compact):
+            self.assertTrue(compact)
+            folder.mkdir()
+            lane = {key: p["entry"] for p in probes for key in cycle.parity_map.planned_reads(p)}
+            return {"java-ref": lane, "coagulate": lane}, [], "sha256:" + "a" * 64
+
+        with (patch.object(cycle.parity_report, "all_probes", return_value=rows),
+              patch("harness.joinkit.decoders.blocks_report", return_value={"names": names}),
+              patch.object(cycle.parity_lab, "run", side_effect=run), patch.object(cycle, "verify_binary")):
+            cycle.run(out, "12345678", float("inf"))
+            with self.assertRaisesRegex(ValueError, "wrong block pad"):
+                cycle.parity_lab.validate_block_inputs([rows[1] | {"pos": [8, 65, 8]}], "random_tick")
+        selected = json.loads((out / "selection.json").read_text())["probes"]
+        self.assertEqual({p["id"]: p["pos"] for p in selected}, original)
+        self.assertEqual(json.loads((out / "latest.json").read_text())["passed"], 26)
+        for number, batch in enumerate((selected[:25], selected[25:])):
+            placed = cycle.block_pads.compact_batch(batch)
+            layout = json.loads((out / f"{number:04d}-layout.json").read_text())
+            self.assertEqual(layout, [{"id": p["id"], "pos": p["pos"]} for p in placed])
+            replay = json.loads((out / f"{number:04d}/parity.json").read_text())
+            self.assertEqual([p["pos"] for p in replay], [p["pos"] for p in placed])
+
+    def test_invalid_schedule_stops_before_starting_the_lab(self):
+        rows = [{"group": "items", "id": key, "variant": "air", "details": {"ticks": [0]}} for key in ("a", "b")]
+
+        def changed(plan, *args, **kwargs):
+            plan[0]["details"]["ticks"][0] = False
+            return {"items/air": [[{k: v for k, v in p.items() if k != "group"}] for p in plan]}
+
+        with (patch.object(cycle.parity_report, "all_probes", return_value=rows),
+              patch.object(cycle.parity_schedule, "queues", side_effect=changed),
+              patch.object(cycle.parity_lab, "run") as lab,
+              self.assertRaisesRegex(ValueError, "changed scheduled probe")):
+            cycle.run(self.root / "results", "12345678", float("inf"))
+        lab.assert_not_called()
+        self.assertIs(type(rows[0]["details"]["ticks"][0]), int)
 
     def test_deadline_separates_unstarted_from_incomplete_evidence(self):
         rows = [{"group": "items", "registry": "item", "id": key, "entry": key,
@@ -90,8 +139,94 @@ class CycleTest(unittest.TestCase):
             cycle.run(out, "12345678", 3)
         data = json.loads((out / "latest.json").read_text())
         self.assertEqual(data["stop_reason"], "deadline")
+        selected = json.loads((out / "selection.json").read_text())["probes"]
+        self.assertEqual(json.loads((out / "schedule.json").read_text()),
+                         [{"queue": "items/air", "index": i, "probes": [p["id"]]} for i, p in enumerate(selected)])
         self.assertEqual(data["missing_by_reason"],
                          dict(unsupported=0, batch_error=0, unstarted=1, incomplete_evidence=1))
+        self.assertEqual(json.loads((out / "missing.json").read_text()),
+                         {selected[1]["id"]: {"reason": "incomplete_evidence", "batch": 1},
+                          selected[2]["id"]: {"reason": "unstarted", "batch": 2}})
+
+    def test_image_timeout_keeps_comparison_and_lane_errors_after_shutdown(self):
+        lab = cycle.parity_lab
+        row = {"group": "items", "registry": "item", "id": "a", "variant": "air"}
+        case = {"name": "demo", "steps": []}
+        for failure in (None, cycle.subprocess.TimeoutExpired("down", 120)):
+            out = self.root / type(failure).__name__
+            timeout = cycle.subprocess.TimeoutExpired("inspect", 15)
+            differences = [{"kind": "run", "key": "coagulate/error", "detail": "connection closed"}]
+            with (self.subTest(failure=failure),
+                  patch.object(cycle.parity_report, "all_probes", return_value=[row]),
+                  patch.object(lab, "prepare", return_value=(case, {}, None)),
+                  patch.object(lab.orchestrate, "lock_project"),
+                  patch.object(lab.orchestrate, "compose", side_effect=[None, failure]),
+                  patch.object(lab.orchestrate, "run_locked", return_value=1),
+                  patch.object(lab, "comparison_differences", return_value=differences),
+                  patch.object(lab, "candidate_image_id", side_effect=timeout),
+                  patch.object(lab, "capture_failures") as capture,
+                  self.assertRaisesRegex(RuntimeError, "no candidate evidence")):
+                cycle.run(out, "12345678", float("inf"))
+            record = json.loads((out / "0000-error.json").read_text())
+            self.assertEqual(record["run_errors"], cycle.run_errors(capture.call_args.args[2]))
+            self.assertEqual(len(record["run_errors"]), 4)
+            self.assertEqual(record["run_errors"][-1], {"error": str(timeout)})
+            self.assertEqual(record["type"], "ShutdownError" if failure else "TimeoutExpired")
+            self.assertEqual(record["error"], str(failure or timeout))
+            self.assertFalse((out / "latest.json").exists())
+            self.assertFalse((out / "sample.json").exists())
+
+    def test_shutdown_failure_preserves_earlier_run_errors(self):
+        lab = cycle.parity_lab
+        row = {"group": "items", "registry": "item", "id": "a", "variant": "air"}
+        case = {"name": "demo", "steps": []}
+        for failure in (None, RuntimeError("compose down failed"), cycle.subprocess.TimeoutExpired("down", 120)):
+            out = self.root / type(failure).__name__
+            with (self.subTest(failure=failure),
+                  patch.object(cycle.parity_report, "all_probes", return_value=[row]),
+                  patch.object(lab, "prepare", return_value=(case, {}, None)),
+                  patch.object(lab.orchestrate, "lock_project"),
+                  patch.object(lab.orchestrate, "compose", side_effect=[None, failure]),
+                  patch.object(lab.orchestrate, "run_locked", side_effect=RuntimeError("RCON connection closed")),
+                  patch.object(lab, "capture_failures") as capture,
+                  self.assertRaisesRegex(RuntimeError, "no candidate evidence")):
+                cycle.run(out, "12345678", float("inf"))
+            capture.assert_called_once()
+            record = json.loads((out / "0000-error.json").read_text())
+            self.assertEqual(record["run_errors"], [{"error": "RCON connection closed"}])
+            self.assertEqual(record["error"], str(failure) if failure else "no running candidate image")
+            self.assertFalse((out / "latest.json").exists())
+
+    def test_stopped_candidate_keeps_run_errors_without_scoring_or_reusing_them(self):
+        rows = [{"group": "items", "registry": "item", "id": key, "entry": key,
+                 "variant": "air", "class": "Item", "pos": [0, 0, 0], "details": {"ticks": [0]}}
+                for key in ("a", "b", "c")]
+        errors = [{"server": "coagulate", "key": "coagulate/error", "detail": "RCON connection closed"},
+                  {"server": "coagulate", "key": "coagulate/plan", "detail": "169 planned steps did not run"},
+                  {"error": "expected one running candidate container"}]
+
+        def run(probes, folder):
+            folder.mkdir()
+            lane = {(probes[0]["id"], "live", 0): "stone"}
+            lanes = {"java-ref": lane, "coagulate": lane}
+            if folder.name == "0000":
+                diffs = [dict(error, kind="run") for error in errors]
+                return lanes, diffs + [{"kind": "world", "key": "chunks"}], None
+            if folder.name == "0001":
+                raise ValueError("setup failed")
+            return lanes, [], "sha256:" + "a" * 64
+
+        out = self.root / "results"
+        with (patch.object(cycle.parity_report, "all_probes", return_value=rows),
+              patch.object(cycle.parity_lab, "run", side_effect=run), patch.object(cycle, "verify_binary")):
+            cycle.run(out, "12345678", float("inf"))
+        first = json.loads((out / "0000-error.json").read_text())
+        self.assertEqual(first["error"], "no running candidate image")
+        self.assertEqual(first["run_errors"], errors)
+        self.assertEqual(json.loads((out / "0001-error.json").read_text())["run_errors"], [])
+        self.assertFalse((out / "0000/batch.json").exists())
+        self.assertEqual([row["status"] for row in json.loads((out / "sample.json").read_text())],
+                         ["missing", "missing", "pass"])
 
     def test_bad_batch_does_not_erase_independent_evidence(self):
         rows = [{"group": "items", "registry": "item", "id": key, "entry": key,

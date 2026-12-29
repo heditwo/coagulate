@@ -9,8 +9,13 @@ Use `TestFunctions.load` to register a generated group of tests with
 one callback ID. Use `GeneratedTest.single` for one test. Call
 `TestFunctions.start` for a registered test. At `RunStep.Invoke`, run the
 callback once. Call `Run.succeed` or `Run.fail_function` when it finishes.
-Read `Run.error` for the original error. The command adapter currently
-executes only the built-in function. For a registered function with
+Read `Run.error` for the original error. For command runs, call
+`TestTicker.tick_with_functions` each tick with the same registry and
+a host that implements `commands.Host` and `FunctionHost`. The runner
+publishes the running status before the first callback. Use
+`callbacks.placement` to get the test name, dimension and structure.
+The default `TestTicker.tick` uses only built-in functions.
+For a registered function with
 scheduled actions, use `Run.tick_function` in place of `Run.advance`.
 Implement `FunctionHost.invoke` to handle the start and scheduled actions.
 The host can schedule an action for tick zero during the start call.
@@ -261,7 +266,10 @@ For the standalone test server, use `ServerOptions.plan` with registry
 names and instances in the same order. It excludes manual tests. Only
 an explicit selection enables repeats or verification. Verification
 uses two batches of 50 per rotation. Use `server_start` with the level
-random source. The standalone server still needs a host entry point.
+random source. Read the monotonic clock in nanoseconds just before
+the runner starts. Pass this value and the current clock value to
+`server_tick_log`. For the final log, read the clock after the reporter
+finishes. The standalone server still needs a host entry point.
 
 Use `Reporter.for_launch` with the UTC start timestamp. Call `record`
 in completion order with the elapsed milliseconds and the original

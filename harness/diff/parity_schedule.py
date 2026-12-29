@@ -5,6 +5,9 @@ from itertools import zip_longest
 from random import Random
 
 from harness.diff import parity_advancements, parity_map, parity_recipe_unlocks
+from harness.suite.block_pads import CAPACITY
+from harness.suite.parity_map import TIMED_BLOCK_VARIANTS
+from harness.suite.records import same_input
 
 
 def partition(group, probe):
@@ -103,7 +106,22 @@ def block_batches(rows, variant):
         yield batch
 
 
-def queues(plan, seed=0, *, unsupported=None):
+def compact_batches(rows, variant):
+    batch = []
+    for row in rows:
+        # In bb6c333b batch 0008 both lanes rejected the cleanup step for this input.
+        if variant == "update" and row["details"]["state"] == "minecraft:piston[extended=true,facing=east]":
+            yield [row]
+            continue
+        batch.append(row)
+        if len(batch) == CAPACITY:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def queues(plan, seed=0, *, unsupported=None, compact=False):
     by_input = defaultdict(list)
     for row in plan:
         group = row["group"]
@@ -126,6 +144,9 @@ def queues(plan, seed=0, *, unsupported=None):
     result = defaultdict(list)
     random = Random(seed)
     for (group, variant, _), rows in by_input.items():
+        if compact and group == "blocks" and variant in TIMED_BLOCK_VARIANTS:
+            result[f"{group}/{variant}"].extend(compact_batches(rows, variant))
+            continue
         if group == "blocks" and variant != "random_tick":
             parts = list(block_batches(rows, variant))
             random.shuffle(parts)
@@ -159,3 +180,23 @@ def schedule(batches):
             else:
                 remaining.append((key, index, rows))
     yield from sorted(remaining, key=lambda part: -len(part[2]))
+
+
+def checked_schedule(selected, batches, unsupported):
+    remaining = {row["id"]: row for row in selected}
+    if len(remaining) != len(selected) or unsupported.keys() - remaining.keys():
+        raise ValueError("Invalid selection or unsupported IDs")
+    for key in unsupported:
+        del remaining[key]
+    ordered = list(schedule(batches))
+    for queue, index, rows in ordered:
+        if not rows:
+            raise ValueError(f"Empty batch: {queue} {index}")
+        group = queue.split("/", 1)[0]
+        for row in rows:
+            original = remaining.pop(row["id"], None)
+            if original is None or "group" in row or not same_input({"group": group, **row}, original):
+                raise ValueError(f"Repeated or changed scheduled probe: {row['id']}")
+    if remaining:
+        raise ValueError(f"Unscheduled probe: {next(iter(remaining))}")
+    return ordered

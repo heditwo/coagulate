@@ -1,0 +1,284 @@
+// Bows and crossbows in a player's hands (BowItem, CrossbowItem, ProjectileWeaponItem and
+// Player.getProjectile). Gameplay draws the ammunition, wears the weapon and plays the sounds;
+// the server spawns each projectile from a ShootProjectile event.
+namespace gameplay
+
+pub const RANGED_USE_DURATION: i32 = 72000
+priv const ARROW_POWER: f32 = 3.15
+priv const FIREWORK_POWER: f32 = 1.6
+
+/// One projectile that a player's weapon fires.
+pub struct Shot {
+    pub projectile: component.Stack
+    /// The weapon as it was when the projectile was made (AbstractArrow.firedFromWeapon).
+    pub weapon: component.Stack
+    pub power: f32
+    pub uncertainty: f32
+    /// The yaw offset of multishot, in degrees.
+    pub angle: f32
+    pub crit: bool
+    /// EnchantmentHelper.getPiercingCount of the weapon and the ammunition.
+    pub pierce: i32
+    pub crossbow: bool
+    pub eye_x: f64
+    pub eye_y: f64
+    pub eye_z: f64
+    pub x_rot: f32
+    pub y_rot: f32
+    /// Entity.getKnownMovement and onGround for shootFromRotation.
+    pub known_motion: (f64, f64, f64)
+    pub on_ground: bool
+}
+
+/// Where Player.getProjectile found the ammunition.
+@derive(Copy)
+pub enum Ammo { None, Slot(u64), Infinite }
+
+pub fn is_bow(st: component.Stack) -> bool { !st.is_empty() && (vanilla.item.item_class(st.item) ?? "") == "BowItem" }
+
+pub fn is_crossbow(st: component.Stack) -> bool { !st.is_empty() && (vanilla.item.item_class(st.item) ?? "") == "CrossbowItem" }
+
+pub fn is_firework(st: component.Stack) -> bool { st.item == vanilla.id.item.FIREWORK_ROCKET && !st.is_empty() }
+
+/// ProjectileWeaponItem.ARROW_ONLY, and ARROW_OR_FIREWORK for what a crossbow takes from the hands.
+priv fn is_ammo(st: component.Stack, firework: bool) -> bool {
+    item_is(st, "minecraft:arrows") || (firework && is_firework(st))
+}
+
+/// Player.getProjectile: the hands first (off hand, then main hand), then the inventory in slot
+/// order, then the arrow that infinite materials give.
+pub fn Game.find_projectile(g: Game, p: PlayerState, weapon: component.Stack) -> Ammo {
+    let crossbow = is_crossbow(weapon)
+    if !crossbow && !is_bow(weapon) { return .None }
+    if is_ammo(p.inventory.get(SLOT_OFFHAND), crossbow) { return .Slot(SLOT_OFFHAND) }
+    if is_ammo(p.inventory.selected_stack(), crossbow) { return .Slot(p.inventory.selected) }
+    for i in 0..CONTAINER_SIZE {
+        if is_ammo(p.inventory.get(i), false) { return .Slot(i) }
+    }
+    if p.has_infinite_materials() { .Infinite } else { .None }
+}
+
+priv fn ammo_stack(p: PlayerState, ammo: Ammo) -> component.Stack {
+    match ammo {
+        .None => component.Stack.empty(),
+        .Slot(i) => p.inventory.get(i),
+        .Infinite => component.Stack.of(vanilla.id.item.ARROW, 1),
+    }
+}
+
+/// ProjectileWeaponItem.draw: the projectiles that one shot or one crossbow load takes.
+pub fn Game.draw_projectiles(mut g: Game, mut p: PlayerState, weapon: component.Stack, ammo: Ammo) -> Vec<component.Stack> {
+    let drawn: Vec<component.Stack> = []
+    let projectile = ammo_stack(p, ammo)
+    if projectile.is_empty() { return drawn }
+    let count = std.num.max(0, core.java_f2i(g.shooter_weapon_value(mut p, weapon, "minecraft:projectile_count", 1.0)))
+    let copy = projectile.clone()
+    for i in 0..count {
+        let st = if i == 0 {
+            let first = projectile.clone()
+            let used = g.use_ammo(mut p, weapon, mut first, false)
+            if ammo is .Slot(slot) { p.inventory.set(slot, if first.is_empty() { component.Stack.empty() } else { first }) }
+            used
+        } else {
+            g.use_ammo(mut p, weapon, mut copy, true)
+        }
+        if !st.is_empty() { drawn.push(st) }
+    }
+    drawn
+}
+
+/// ProjectileWeaponItem.useAmmo: infinity and infinite materials give an intangible copy.
+priv fn Game.use_ammo(mut g: Game, mut p: PlayerState, weapon: component.Stack, mut projectile: component.Stack, force_infinite: bool) -> component.Stack {
+    let to_use = if !force_infinite && !p.has_infinite_materials() { core.java_f2i(g.ammo_weapon_value(weapon, projectile, "minecraft:ammo_use", 1.0)) } else { 0 }
+    if to_use > projectile.count { return component.Stack.empty() }
+    if to_use == 0 {
+        let copy = projectile.with_count(1)
+        g.items.set(mut copy, vanilla.id.data_component_type.INTANGIBLE_PROJECTILE, nbt.Tag.compound(nbt.Compound.new()))
+        return copy
+    }
+    let used = projectile.with_count(to_use)
+    projectile.count -= to_use
+    used
+}
+
+/// ProjectileWeaponItem.shoot from the hand that holds the weapon.
+priv fn Game.shoot_projectiles(mut g: Game, mut p: PlayerState, main_hand: bool, move projectiles: Vec<component.Stack>, power: f32, uncertainty: f32, crit: bool) {
+    let slot = if main_hand { p.inventory.selected } else { SLOT_OFFHAND }
+    let hand: EquipmentSlot = if main_hand { .MainHand } else { .OffHand }
+    let weapon = p.inventory.get(slot)
+    let crossbow = is_crossbow(weapon)
+    let max_angle = std.f32.max(0.0, g.shooter_weapon_value(mut p, weapon, "minecraft:projectile_spread", 0.0))
+    let n = projectiles.len()
+    let step: f32 = if n == 1 { 0.0 } else { 2.0 * max_angle / (n - 1).to_f32() }
+    let offset = ((n - 1) % 2).to_f32() * step / 2.0
+    let direction: f32 = 1.0
+    for i in 0..n {
+        let projectile = projectiles[i].clone()
+        if projectile.is_empty() { continue }
+        let angle = offset + direction * ((i + 1) / 2).to_f32() * step
+        direction = -direction
+        let current = p.inventory.get(slot)
+        let pierce = std.num.max(0, core.java_f2i(g.ammo_weapon_value(current, projectile, "minecraft:projectile_piercing", 0.0)))
+        let shot = Shot {
+            projectile: projectile.clone(), weapon: current.clone(), power, uncertainty, angle, crit, pierce, crossbow,
+            eye_x: p.x, eye_y: p.y + p.eye_height(), eye_z: p.z, x_rot: p.pitch, y_rot: p.yaw,
+            known_motion: (p.combat.known_motion_x, p.combat.known_motion_y, p.combat.known_motion_z), on_ground: p.on_ground,
+        }
+        g.emit(.ShootProjectile { player: p.id, shot })
+        if crossbow {
+            // CrossbowItem.shootProjectile: the shot sound with the shooter's random.
+            let pitch = if i == 0 { 1.0 } else {
+                let range: f32 = if (i & 1) == 1 { 0.63 } else { 0.43 }
+                1.0 / (p.random.next_float() * 0.5 + 1.8) + range
+            }
+            if sound_id_of("minecraft:item.crossbow.shoot") is .Some(sid) { g.sound_at_player(p, sid, 1.0, pitch, 0) }
+        }
+        g.hurt_and_break_slot(mut p, hand, if is_firework(projectile) { 3 } else { 1 })
+        if p.inventory.get(slot).is_empty() { break }
+    }
+}
+
+/// BowItem.use and CrossbowItem.use. None when the stack is not a bow or a crossbow.
+pub fn Game.ranged_weapon_use(mut g: Game, mut p: PlayerState, slot: u64, main_hand: bool) -> Option<Interaction> {
+    let st = p.inventory.get(slot)
+    if is_bow(st) {
+        let found = !(g.find_projectile(p, st) is .None)
+        if !p.has_infinite_materials() && !found { return .Some(.Fail) }
+        g.start_using_item(mut p, main_hand)
+        return .Some(.Consume)
+    }
+    if !is_crossbow(st) { return .None }
+    let charged = charged_projectiles(g.items, st)
+    if !charged.is_empty() {
+        let power = if charged.any({ c => is_firework(c) }) { FIREWORK_POWER } else { ARROW_POWER }
+        g.crossbow_perform_shooting(mut p, main_hand, power, 1.0)
+        return .Some(.Consume)
+    }
+    if g.find_projectile(p, st) is .None { return .Some(.Fail) }
+    g.crossbow_start_sound_played = false
+    g.crossbow_mid_sound_played = false
+    g.start_using_item(mut p, main_hand)
+    .Some(.Consume)
+}
+
+/// BowItem.releaseUsing (CrossbowItem.releaseUsing changes nothing).
+pub fn Game.ranged_weapon_release(mut g: Game, mut p: PlayerState, main_hand: bool, remaining: i32) {
+    let slot = if main_hand { p.inventory.selected } else { SLOT_OFFHAND }
+    let weapon = p.inventory.get(slot)
+    if !is_bow(weapon) { return }
+    let ammo = g.find_projectile(p, weapon)
+    if ammo is .None { return }
+    let power = bow_power_for_time(RANGED_USE_DURATION - remaining)
+    if power.to_f64() < 0.1 { return }
+    let drawn = g.draw_projectiles(mut p, weapon, ammo)
+    if !drawn.is_empty() { g.shoot_projectiles(mut p, main_hand, drawn, power * 3.0, 1.0, power == 1.0) }
+    let pitch = 1.0 / (g.random.next_float() * 0.4 + 1.2) + power * 0.5
+    if sound_id_of("minecraft:entity.arrow.shoot") is .Some(sid) { g.sound_at_player(p, sid, 1.0, pitch, 0) }
+    g.award_used(mut p, weapon)
+}
+
+/// BowItem.getPowerForTime.
+pub fn bow_power_for_time(ticks: i32) -> f32 {
+    let pow = ticks.to_f32() / 20.0
+    pow = (pow * pow + pow * 2.0) / 3.0
+    if pow > 1.0 { 1.0 } else { pow }
+}
+
+/// CrossbowItem.performShooting.
+priv fn Game.crossbow_perform_shooting(mut g: Game, mut p: PlayerState, main_hand: bool, power: f32, uncertainty: f32) {
+    let slot = if main_hand { p.inventory.selected } else { SLOT_OFFHAND }
+    let weapon = p.inventory.get(slot)
+    let charged = charged_projectiles(g.items, weapon)
+    g.items.set(mut weapon, vanilla.id.data_component_type.CHARGED_PROJECTILES, nbt.Tag.list([]))
+    p.inventory.set(slot, weapon.clone())
+    if charged.is_empty() { return }
+    g.shoot_projectiles(mut p, main_hand, charged, power, uncertainty, true)
+    let after = p.inventory.get(slot)
+    g.fire(mut p, "minecraft:shot_crossbow", .Item { stack: after })
+    g.award_used(mut p, weapon)
+}
+
+/// The charged_projectiles of a crossbow.
+pub fn charged_projectiles(s: component.Schemas, st: component.Stack) -> Vec<component.Stack> {
+    let out: Vec<component.Stack> = []
+    let .Some(t) = s.get(st, vanilla.id.data_component_type.CHARGED_PROJECTILES) else { return out }
+    let .Some(list) = t.as_list() else { return out }
+    // The component codec checked every entry when the stack was made.
+    for e in list {
+        let one = component.Stack.from_codec(s, e) catch { component.Invalid { .. } => continue }
+        if !one.is_empty() { out.push(one) }
+    }
+    out
+}
+
+/// CrossbowItem.getChargeDuration.
+pub fn Game.crossbow_charge_duration(mut g: Game, mut p: PlayerState, crossbow: component.Stack) -> i32 {
+    let time = std.f32.max(0.0, g.unfiltered_weapon_value(mut p.random, crossbow, "minecraft:crossbow_charge_time", 1.25))
+    core.java_f2i((time * 20.0).floor())
+}
+
+/// CrossbowItem.onUseTick: the loading sounds, and the load when the charge is full.
+pub fn Game.crossbow_use_tick(mut g: Game, mut p: PlayerState, slot: u64, remaining: i32) {
+    let weapon = p.inventory.get(slot)
+    let (start, mid, end) = g.crossbow_charging_sounds(weapon)
+    let percent = (RANGED_USE_DURATION - remaining).to_f32() / g.crossbow_charge_duration(mut p, weapon).to_f32()
+    if percent < 0.2 {
+        g.crossbow_start_sound_played = false
+        g.crossbow_mid_sound_played = false
+    }
+    if percent >= 0.2 && !g.crossbow_start_sound_played {
+        g.crossbow_start_sound_played = true
+        if start is .Some(sid) { g.sound_at_player(p, sid, 0.5, 1.0, 0) }
+    }
+    if percent >= 0.5 && !g.crossbow_mid_sound_played {
+        g.crossbow_mid_sound_played = true
+        if mid is .Some(sid) { g.sound_at_player(p, sid, 0.5, 1.0, 0) }
+    }
+    if percent >= 1.0 && charged_projectiles(g.items, weapon).is_empty() && g.crossbow_load(mut p, slot) {
+        if end is .Some(sid) {
+            let pitch = 1.0 / (g.random.next_float() * 0.5 + 1.0) + 0.2
+            g.sound_at_player(p, sid, 1.0, pitch, 0)
+        }
+    }
+}
+
+/// CrossbowItem.tryLoadProjectiles.
+priv fn Game.crossbow_load(mut g: Game, mut p: PlayerState, slot: u64) -> bool {
+    let weapon = p.inventory.get(slot)
+    let ammo = g.find_projectile(p, weapon)
+    let drawn = g.draw_projectiles(mut p, weapon, ammo)
+    if drawn.is_empty() { return false }
+    let tags: Vec<nbt.Tag> = []
+    for st in drawn { tags.push(st.to_codec(g.items)) }
+    let loaded = p.inventory.get(slot)
+    g.items.set(mut loaded, vanilla.id.data_component_type.CHARGED_PROJECTILES, nbt.Tag.list(tags))
+    p.inventory.set(slot, loaded.clone())
+    p.use_item = loaded
+    true
+}
+
+/// CrossbowItem.getChargingSounds: the crossbow_charging_sounds of the highest enchantment level
+/// (EnchantmentHelper.pickHighestLevel), else the default loading sounds.
+priv fn Game.crossbow_charging_sounds(g: Game, crossbow: component.Stack) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let best: Option<(Vec<nbt.Tag>, i32)> = .None
+    for e in enchantments_on(g.items, crossbow) {
+        let list = enchantment_effects(e.data, "minecraft:crossbow_charging_sounds")
+        if list.is_empty() { continue }
+        let better = match best {
+            .Some((_, level)) => e.level > level,
+            .None => true,
+        }
+        if better { best = .Some((list, e.level)) }
+    }
+    let .Some((list, level)) = best else {
+        return (sound_id_of("minecraft:item.crossbow.loading_start"), sound_id_of("minecraft:item.crossbow.loading_middle"), sound_id_of("minecraft:item.crossbow.loading_end"))
+    }
+    let k = std.num.min(level.to_u64(), list.len()) - 1
+    let .Some(c) = list[k].as_compound() else { return (.None, .None, .None) }
+    (sound_field(c.to_owned(), "start"), sound_field(c.to_owned(), "mid"), sound_field(c.to_owned(), "end"))
+}
+
+priv fn sound_field(c: nbt.Compound, name: str) -> Option<u32> {
+    let .Some(t) = c.get(name) else { return .None }
+    sound_holder_id(t.to_owned())
+}
