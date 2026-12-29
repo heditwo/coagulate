@@ -1,0 +1,424 @@
+// PlaceCommand.placeTemplate on a live level: StructureTemplateManager.get and
+// StructureTemplate.placeInWorld with live block updates.
+namespace coagulate.game
+
+/// StructurePlaceSettings of PlaceCommand.placeTemplate and StructureBlockEntity.placeStructure.
+@derive(Copy)
+pub struct TemplatePlacement {
+    pub rotation: i32 = 0
+    pub mirror: i32 = 0
+    /// Below 1: BlockRotProcessor with its own createRandom(seed).
+    pub integrity: f32 = 1.0f32
+    /// StructureBlockEntity.createRandom: 0 means the current time in milliseconds.
+    pub seed: i64 = 0
+    /// Known shape and flags 818 instead of 2.
+    pub strict: bool = false
+    pub ignore_entities: bool = false
+}
+
+/// StructureTemplateManager.get: the first lookup of an id is kept, also when no source has it.
+pub fn World.structure_template(mut w: World, id: str) -> Option<worldgen.Template> needs { std.sys.Fs } {
+    let full = worldgen.full_id(id)
+    if w.templates.lookup(full) is .Some(known) { return known.clone() }
+    let found = w.load_template(full)
+    w.templates.insert(full, found.clone())
+    found
+}
+
+/// StructureTemplateManager.store: the template answers later lookups of `id`.
+pub fn World.store_structure_template(mut w: World, id: str, move t: worldgen.Template) {
+    w.templates.insert(worldgen.full_id(id), .Some(t))
+}
+
+/// StructureTemplateManager.save: writes the kept template to
+/// <world>/generated/<ns>/structure/<path>.nbt through the queued server files. False when no
+/// template is kept for `id` or it cannot be encoded.
+pub fn World.save_structure_template(mut w: World, id: str) -> bool {
+    let full = worldgen.full_id(id)
+    let .Some(kept) = w.templates.lookup(full) else { return false }
+    let .Some(t) = kept.clone() else { return false }
+    let colon = try { full.find(":")? } catch { std.NotFound { .. } => return false }
+    let ns = full[0..colon].clone()
+    let path = full[colon + 1..full.len()].clone()
+    if !core.valid_namespace(ns) || !core.valid_path(path) { return false }
+    let dir = std.path.join(std.path.join(std.path.join(w.core.settings.world_dir, "generated"), ns), "structure")
+    let file = std.path.join(dir, "$path.nbt")
+    let .Some(bytes) = (try anvil.write_gzip_nbt("", nbt.Tag.compound(structure_template_nbt(t)))).ok() else {
+        w.core.logs.push("Failed to save structure file $full to $file")
+        return false
+    }
+    w.core.files.push((file, bytes))
+    true
+}
+
+/// StructureBlockEntity.saveStructure: StructureTemplate.createFromWorld (structure voids and
+/// `ignore_blocks` are left out), StructureTemplateManager.store, then save when `to_disk`.
+pub fn World.save_structure(mut w: World, li: u64, id: str, origin: core.BlockPos, size: core.BlockPos, ignore_entities: bool, to_disk: bool, ignore_blocks: [u32]) -> bool {
+    let ignored: Vec<u32> = ignore_blocks.to_vec()
+    ignored.push(blocks.block_of(vanilla.block.parse_state("minecraft:structure_void") ?? 0))
+    let t = w.capture_structure_template(li, worldgen.full_id(id), origin, size, !ignore_entities, ignored)
+    w.store_structure_template(id, move t)
+    if !to_disk { return true }
+    w.save_structure_template(id)
+}
+
+/// StructureTemplate.fillFromWorld: the blocks of the box that are not in `ignore_blocks` (block
+/// ids), with the block entity data (saveWithId), and the non-player entities when asked.
+/// A size below 1 on an axis gives the empty template.
+fn World.capture_structure_template(mut w: World, li: u64, id: str, origin: core.BlockPos, size: core.BlockPos, include_entities: bool, ignore_blocks: [u32]) -> worldgen.Template {
+    if size.x < 1 || size.y < 1 || size.z < 1 {
+        return worldgen.Template { id: id.clone(), size: worldgen.Pos.of(0, 0, 0), palettes: [], entities: [] }
+    }
+    let corner = core.BlockPos { x: origin.x + size.x - 1, y: origin.y + size.y - 1, z: origin.z + size.z - 1 }
+    let min = core.BlockPos { x: std.num.min(origin.x, corner.x), y: std.num.min(origin.y, corner.y), z: std.num.min(origin.z, corner.z) }
+    let max = core.BlockPos { x: std.num.max(origin.x, corner.x), y: std.num.max(origin.y, corner.y), z: std.num.max(origin.z, corner.z) }
+    let states: Vec<u32> = []
+    let blocks_out: Vec<nbt.Tag> = []
+    for y in min.y..=max.y {
+        for z in min.z..=max.z {
+            for x in min.x..=max.x {
+                let state = w.levels[li].level.block_at(x, y, z)
+                let block = blocks.block_of(state)
+                if ignore_blocks.any({ b => b == block }) { continue }
+                let index = match states.find_index({ s => s == state }) {
+                    .Some(k) => k,
+                    .None => {
+                        states.push(state)
+                        states.len() - 1
+                    },
+                }
+                let b = nbt.Compound.new()
+                b.put("pos", int_list([x - min.x, y - min.y, z - min.z]))
+                b.put_int("state", index.to_i32())
+                if peek_block_entity(w.levels[li].level, x, y, z) is .Some(tag) {
+                    let saved = tag.clone()
+                    for k in ["x", "y", "z"] { let _ = saved.remove(k) }
+                    b.put("nbt", nbt.Tag.compound(saved))
+                }
+                blocks_out.push(nbt.Tag.compound(b))
+            }
+        }
+    }
+    let root = nbt.Compound.new()
+    root.put("size", int_list([size.x, size.y, size.z]))
+    root.put("palette", nbt.Tag.list([block_state_nbt(s) for s in states]))
+    root.put("blocks", nbt.Tag.list(blocks_out))
+    let entities: Vec<nbt.Tag> = []
+    if include_entities {
+        let box = core.Aabb {
+            min_x: min.x.to_f64(), min_y: min.y.to_f64(), min_z: min.z.to_f64(),
+            max_x: (max.x + 1).to_f64(), max_y: (max.y + 1).to_f64(), max_z: (max.z + 1).to_f64(),
+        }
+        for eid in w.levels[li].entities.entities_in(box, -1) {
+            let .Some(found) = w.levels[li].entities.get(eid) else { continue }
+            let e = found.to_owned()
+            let tag = w.levels[li].entities.save_entity_nbt(e)
+            let (px, py, pz) = (e.pos.x - min.x.to_f64(), e.pos.y - min.y.to_f64(), e.pos.z - min.z.to_f64())
+            // Painting.getPos is its hanging block; other entities use the block at their position.
+            let block_pos = match tag.get("block_pos") {
+                .Some(.IntArray { value }) => if (tag.get_str("id") ?? "") == "minecraft:painting" && value.len() == 3 {
+                    [value[0] - min.x, value[1] - min.y, value[2] - min.z].to_vec()
+                } else {
+                    [px.floor().to_i32(), py.floor().to_i32(), pz.floor().to_i32()].to_vec()
+                },
+                _ => [px.floor().to_i32(), py.floor().to_i32(), pz.floor().to_i32()].to_vec(),
+            }
+            let info = nbt.Compound.new()
+            info.put("pos", nbt.Tag.list([nbt.Tag.Double { value: px }, nbt.Tag.Double { value: py }, nbt.Tag.Double { value: pz }]))
+            info.put("blockPos", int_list(block_pos))
+            info.put("nbt", nbt.Tag.compound(tag))
+            entities.push(nbt.Tag.compound(info))
+        }
+    }
+    root.put("entities", nbt.Tag.list(entities))
+    worldgen.template_from_nbt(id, root)
+}
+
+/// StructureTemplate.save: blocks of the first palette with the ids of its SimplePalette, the
+/// palette (or every palette), entities, size and DataVersion.
+fn structure_template_nbt(t: worldgen.Template) -> nbt.Compound {
+    let root = nbt.Compound.new()
+    if t.palettes.is_empty() {
+        root.put("blocks", nbt.Tag.list([]))
+        root.put("palette", nbt.Tag.list([]))
+    } else {
+        let main: Vec<u32> = []
+        let others: Vec<Vec<Option<u32>>> = [[] for _ in 1..t.palettes.len()]
+        let blocks: Vec<nbt.Tag> = []
+        let first = t.palettes[0].blocks
+        for i in 0..first.len() {
+            let b = first[i]
+            let id = match main.find_index({ s => s == b.state }) {
+                .Some(k) => k,
+                .None => {
+                    main.push(b.state)
+                    main.len() - 1
+                },
+            }
+            let tag = nbt.Compound.new()
+            tag.put("pos", int_list([b.pos.x, b.pos.y, b.pos.z]))
+            tag.put_int("state", id.to_i32())
+            if b.nbt is .Some(n) { tag.put("nbt", nbt.Tag.compound(n.clone())) }
+            blocks.push(nbt.Tag.compound(tag))
+            for p in 1..t.palettes.len() {
+                if others[p - 1].len() <= id {
+                    others[p - 1].reserve(id + 1 - others[p - 1].len())
+                    while others[p - 1].len() <= id { others[p - 1].push(.None) }
+                }
+                let other = t.palettes[p].blocks
+                if i < other.len() { others[p - 1][id] = .Some(other[i].state) }
+            }
+        }
+        root.put("blocks", nbt.Tag.list(blocks))
+        if t.palettes.len() == 1 {
+            root.put("palette", nbt.Tag.list([block_state_nbt(s) for s in main]))
+        } else {
+            let lists: Vec<nbt.Tag> = [nbt.Tag.list([block_state_nbt(s) for s in main])]
+            for o in others {
+                let states: Vec<nbt.Tag> = []
+                for s in o { if s is .Some(x) { states.push(block_state_nbt(x)) } }
+                lists.push(nbt.Tag.list(states))
+            }
+            root.put("palettes", nbt.Tag.list(lists))
+        }
+    }
+    let entities: Vec<nbt.Tag> = []
+    for e in t.entities {
+        let tag = nbt.Compound.new()
+        tag.put("pos", nbt.Tag.list([nbt.Tag.Double { value: e.x }, nbt.Tag.Double { value: e.y }, nbt.Tag.Double { value: e.z }]))
+        tag.put("blockPos", int_list([e.block_pos.x, e.block_pos.y, e.block_pos.z]))
+        tag.put("nbt", nbt.Tag.compound(e.nbt.clone()))
+        entities.push(nbt.Tag.compound(tag))
+    }
+    root.put("entities", nbt.Tag.list(entities))
+    root.put("size", int_list([t.size.x, t.size.y, t.size.z]))
+    root.put_int("DataVersion", vanilla.DATA_VERSION)
+    root
+}
+
+priv fn int_list(values: [i32]) -> nbt.Tag { nbt.Tag.list([nbt.Tag.Int { value: v } for v in values]) }
+
+/// NbtUtils.writeBlockState: the block id, then its properties when it has any.
+priv fn block_state_nbt(state: u32) -> nbt.Tag {
+    let block = blocks.block_of(state)
+    let tag = nbt.Compound.new()
+    tag.put_string("id", vanilla.block.name(block) ?? "minecraft:air")
+    let count = vanilla.block.property_count(block)
+    if count > 0 {
+        let props = nbt.Compound.new()
+        for k in 0..count {
+            let name = vanilla.block.property_name(block, k) ?? ""
+            props.put_string(name, vanilla.block.value(state, name) ?? "")
+        }
+        tag.put("properties", nbt.Tag.compound(props))
+    }
+    nbt.Tag.compound(tag)
+}
+
+/// StructureTemplateManager.remove: the next lookup of `id` reads the sources again.
+pub fn World.forget_structure_template(mut w: World, id: str) {
+    let _ = w.templates.remove(worldgen.full_id(id))
+}
+
+/// StructureTemplateManager.tryLoad: the world's generated folder first, then the packs (the
+/// vanilla pack last). A source that cannot read its file is skipped, as vanilla catches the
+/// exception.
+priv fn World.load_template(mut w: World, full: str) -> Option<worldgen.Template> needs { std.sys.Fs } {
+    let colon = try { full.find(":")? } catch { std.NotFound { .. } => return .None }
+    let ns = full[0..colon].clone()
+    let path = full[colon + 1..full.len()].clone()
+    if !core.valid_namespace(ns) || !core.valid_path(path) { return .None }
+    let file = std.path.join(std.path.join(std.path.join(std.path.join(w.core.settings.world_dir, "generated"), ns), "structure"), "$path.nbt")
+    if read_template_file(file) is .Some(root) { return .Some(worldgen.template_from_nbt(full, root)) }
+    let gz = w.pack_structure_template(full)?
+    let root = template_root(gz)?
+    .Some(worldgen.template_from_nbt(full, root))
+}
+
+/// NbtIo.readCompressed of a template file.
+priv fn read_template_file(file: str) -> Option<nbt.Compound> needs { std.sys.Fs } {
+    let gz = try { std.sys.Fs.read(file)? } catch { std.sys.IoError { .. } => return .None }
+    template_root(gz)
+}
+
+priv fn template_root(gz: Vec<u8>) -> Option<nbt.Compound> {
+    let .Some(raw) = (try std.compress.gzip.decompress(gz, 67108864)).ok() else { return .None }
+    let root = try { nbt.decode_named(raw, nbt.Options.file())?.tag } catch { nbt.Error { .. } => return .None }
+    let .Some(c) = root.as_compound() else { return .None }
+    .Some(c.to_owned())
+}
+
+/// PlaceCommand.placeTemplate after checkLoaded: `.None` when no template has this id
+/// (ERROR_TEMPLATE_INVALID), `.Some(false)` when placeInWorld places nothing
+/// (ERROR_TEMPLATE_FAILED).
+pub fn World.place_live_template(mut w: World, li: u64, template: str, pos: worldgen.Pos, rotation: i32, mirror: i32, integrity: f32, seed: i32, strict: bool, mut out: Vec<Outgoing>) -> Option<bool> needs { blocks.Host, std.sys.Fs } {
+    let t = w.structure_template(template)?
+    .Some(w.place_template_at(li, t, pos, TemplatePlacement { rotation, mirror, integrity, seed: seed.to_i64(), strict }, mut out))
+}
+
+/// StructureTemplate.placeInWorld(level, pos, pos, settings, createRandom(seed), flags) with the
+/// settings that PlaceCommand and StructureBlockEntity build: false when nothing is placed.
+pub fn World.place_template_at(mut w: World, li: u64, t: worldgen.Template, pos: worldgen.Pos, place: TemplatePlacement, mut out: Vec<Outgoing>) -> bool needs { blocks.Host } {
+    let .Some(ctx) = live_ctx(w, li) else { return false }
+    // Rotation and mirror turn the template around pos, so the box covers every turn.
+    let bb = worldgen.BBox.new(pos.x - t.size.x, pos.y, pos.z - t.size.z, pos.x + t.size.x, pos.y + t.size.y, pos.z + t.size.z)
+    if !w.live_region_loaded(li, bb, false) { return false }
+    let settings = worldgen.PlaceSettings.new()
+    settings.rotation = place.rotation
+    settings.mirror = place.mirror
+    settings.known_shape = place.strict
+    settings.ignore_entities = place.ignore_entities
+    let seed_value = if place.seed == 0 { w.core.wall_ms } else { place.seed }
+    let settings_random: Option<worldgen.Random> = if place.integrity < 1.0f32 {
+        settings.processors.push(worldgen.Processor.rot(place.integrity))
+        settings.shared_random = true
+        .Some(worldgen.Random.legacy(seed_value))
+    } else {
+        .None
+    }
+    let random = worldgen.Random.legacy(seed_value)
+    let flags: u32 = if place.strict { 818 } else { 2 }
+    let area = w.open_live_region(li, bb, false, ctx.data.clone(), random.clone())
+    w.place_in_world(li, mut area, t, pos, settings, settings_random, mut random, flags, mut out)
+}
+
+/// StructureTemplate.placeInWorld on the live level. The processors read the region copy of
+/// the level, as processBlockInfos runs before any block is set.
+priv fn World.place_in_world(mut w: World, li: u64, mut area: LiveRegion, t: worldgen.Template, pos: worldgen.Pos, s: worldgen.PlaceSettings, move settings_random: Option<worldgen.Random>, mut random: worldgen.Random, flags: u32, mut out: Vec<Outgoing>) -> bool needs { blocks.Host } {
+    if t.palettes.is_empty() { return false }
+    let shared = settings_random ?? worldgen.Random.legacy(0)
+    let palette_index = if settings_random.is_some() { shared.next_int_bound(t.palettes.len().to_i32()).to_u64() } else { t.palette_index(pos) }
+    let palette = t.palettes[palette_index].clone()
+    if palette.blocks.is_empty() && (s.ignore_entities || t.entities.is_empty()) { return false }
+    if t.size.x < 1 || t.size.y < 1 || t.size.z < 1 { return false }
+    let processed = try { worldgen.process_block_infos(mut area.fw, pos, pos, s, palette.blocks, mut shared)? } catch { worldgen.DataError { .. } => return false }
+    let barrier = vanilla.block.parse_state("minecraft:barrier") ?? 0
+    let to_fill: Vec<worldgen.Pos> = []
+    let locked: Vec<worldgen.Pos> = []
+    let placed: Vec<worldgen.Pos> = []
+    let min = worldgen.Pos.of(std.i32.MAX, std.i32.MAX, std.i32.MAX)
+    let max = worldgen.Pos.of(std.i32.MIN, std.i32.MIN, std.i32.MIN)
+    for info in processed {
+        let p = info.pos
+        if s.bb is .Some(b) {
+            if !b.is_inside(p) { continue }
+        }
+        let previous = if s.waterlogging { w.levels[li].level.block_at(p.x, p.y, p.z) } else { vanilla.block_state.AIR }
+        let state = worldgen.rotate_state(worldgen.mirror_state(info.state, s.mirror), s.rotation)
+        if info.nbt.is_some() { let _ = w.levels[li].blocks.set(mut w.levels[li].level, p.x, p.y, p.z, barrier, 820) }
+        if !w.levels[li].blocks.set(mut w.levels[li].level, p.x, p.y, p.z, state, flags) { continue }
+        min = worldgen.Pos.of(std.num.min(min.x, p.x), std.num.min(min.y, p.y), std.num.min(min.z, p.z))
+        max = worldgen.Pos.of(std.num.max(max.x, p.x), std.num.max(max.y, p.y), std.num.max(max.z, p.z))
+        placed.push(p)
+        if info.nbt is .Some(n) {
+            if w.levels[li].level.block_entity(p.x, p.y, p.z).is_some() {
+                let tag = n.clone()
+                if live_randomizable_container(state) {
+                    tag.put("LootTableSeed", nbt.Tag.Long { value: random.next_long() })
+                    if tag.contains("LootTable") { let _ = tag.remove("Items") }
+                }
+                live_apply_block_entities(mut w, li, [(p, tag)])
+            }
+        }
+        if s.waterlogging {
+            if live_fluid_is_source(state) {
+                locked.push(p)
+            } else if live_liquid_container(state) {
+                let _ = w.live_place_liquid(li, p, state, previous)
+                if !live_fluid_is_source(previous) { to_fill.push(p) }
+            }
+        }
+    }
+    let filled = true
+    let dirs: Vec<i32> = [worldgen.DIR_UP, worldgen.DIR_NORTH, worldgen.DIR_EAST, worldgen.DIR_SOUTH, worldgen.DIR_WEST]
+    while filled && !to_fill.is_empty() {
+        filled = false
+        let keep: Vec<worldgen.Pos> = []
+        for p in to_fill {
+            let here = w.levels[li].level.block_at(p.x, p.y, p.z)
+            let source: Option<u32> = if live_fluid_is_source(here) { .Some(here) } else { .None }
+            for d in dirs {
+                if source.is_some() { break }
+                let n = p.relative(d)
+                let ns = w.levels[li].level.block_at(n.x, n.y, n.z)
+                if live_fluid_is_source(ns) && !locked.contains(n) { source = .Some(ns) }
+            }
+            if source is .Some(fluid) && live_liquid_container(here) && w.live_place_liquid(li, p, here, fluid) {
+                filled = true
+            } else {
+                keep.push(p)
+            }
+        }
+        to_fill = keep
+    }
+    if min.x <= max.x && !s.known_shape {
+        let shape = worldgen.ShapeGrid.new(min.x, min.y, min.z, max.x - min.x + 1, max.y - min.y + 1, max.z - min.z + 1)
+        for p in placed { shape.fill_at(p.x, p.y, p.z) }
+        w.live_update_shape_at_edge(li, flags, shape)
+        for p in placed {
+            let state = w.levels[li].level.block_at(p.x, p.y, p.z)
+            let ns = w.levels[li].blocks.update_from_neighbour_shapes(mut w.levels[li].level, state, p.x, p.y, p.z)
+            if ns != state { let _ = w.levels[li].blocks.set(mut w.levels[li].level, p.x, p.y, p.z, ns, (flags & 0xFFFF_FFFE) | 16) }
+            w.levels[li].blocks.update_neighbors_at(mut w.levels[li].level, p.x, p.y, p.z, blocks.block_of(ns))
+        }
+    }
+    if !s.ignore_entities && !t.entities.is_empty() {
+        // Only the entities: the blocks are already in the level.
+        let only_entities = worldgen.Template { id: t.id.clone(), size: t.size, palettes: [worldgen.TemplatePalette { blocks: [], jigsaws: [] }], entities: t.entities.clone() }
+        let entity_settings = s.clone()
+        entity_settings.shared_random = false
+        let _ = try {
+            worldgen.place_template_with(mut area.fw, mut area.out, only_entities, pos, pos, entity_settings, mut random, flags.to_i32(), .None, {
+                tag, biome, structures, finalize, mut r => w.finalize_structure_entity(li, tag, biome, structures, finalize, mut r)
+            })?
+        } catch { worldgen.DataError { .. } => false }
+        let entities = area.out.entities.clone()
+        w.add_world_gen_chunk_entities(li, entities, mut out)
+    }
+    true
+}
+
+/// StructureTemplate.updateShapeAtEdge on the live level.
+priv fn World.live_update_shape_at_edge(mut w: World, li: u64, flags: u32, shape: worldgen.ShapeGrid) needs { blocks.Host } {
+    for f in shape.all_faces() {
+        let (d, lx, ly, lz) = f
+        let dir = d.to_u64()
+        let x = shape.min_x + lx
+        let y = shape.min_y + ly
+        let z = shape.min_z + lz
+        let (nx, ny, nz) = (x + blocks.dx(dir), y + blocks.dy(dir), z + blocks.dz(dir))
+        let state = w.levels[li].level.block_at(x, y, z)
+        let neighbor = w.levels[li].level.block_at(nx, ny, nz)
+        let ns = w.levels[li].blocks.update_shape(mut w.levels[li].level, state, x, y, z, dir, nx, ny, nz, neighbor)
+        if ns != state { let _ = w.levels[li].blocks.set(mut w.levels[li].level, x, y, z, ns, flags & 0xFFFF_FFFE) }
+        let nn = w.levels[li].blocks.update_shape(mut w.levels[li].level, neighbor, nx, ny, nz, blocks.opposite(dir), x, y, z, ns)
+        if nn != neighbor { let _ = w.levels[li].blocks.set(mut w.levels[li].level, nx, ny, nz, nn, flags & 0xFFFF_FFFE) }
+    }
+}
+
+/// LiquidBlockContainer.placeLiquid for a water source (SimpleWaterloggedBlock): true when the
+/// block took the water.
+priv fn World.live_place_liquid(mut w: World, li: u64, p: worldgen.Pos, state: u32, fluid_state: u32) -> bool needs { blocks.Host } {
+    let .Some(v) = vanilla.block.value(state, "waterlogged") else { return false }
+    if v != "false" || !worldgen.is_water_source(fluid_state) { return false }
+    let wet = vanilla.block.with_value(state, "waterlogged", "true") ?? state
+    let _ = w.levels[li].blocks.set(mut w.levels[li].level, p.x, p.y, p.z, wet, 3)
+    // WaterFluid.getTickDelay is 5.
+    w.levels[li].level.schedule_fluid_tick(p.x, p.y, p.z, worldgen.fluid_id("minecraft:water"), 5)
+    true
+}
+
+priv fn live_randomizable_container(state: u32) -> bool {
+    let name = worldgen.block_name_of(state)
+    (name.ends_with("chest") && name != "minecraft:ender_chest") || name == "minecraft:barrel" || name == "minecraft:crafter"
+        || name == "minecraft:decorated_pot" || name == "minecraft:dispenser" || name == "minecraft:dropper" || name == "minecraft:hopper"
+        || name.ends_with("shulker_box")
+}
+
+priv fn live_liquid_container(state: u32) -> bool {
+    if vanilla.block.value(state, "waterlogged").is_some() { return true }
+    let name = worldgen.block_name_of(state)
+    name == "minecraft:kelp" || name == "minecraft:kelp_plant" || name == "minecraft:seagrass" || name == "minecraft:tall_seagrass"
+}
+
+priv fn live_fluid_is_source(state: u32) -> bool { vanilla.block.fluid(state) != 0 && vanilla.block.flag(state, .FluidSource) }

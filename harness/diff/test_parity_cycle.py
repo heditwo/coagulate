@@ -193,14 +193,32 @@ class CycleTest(unittest.TestCase):
             clock.sleep.assert_called_once_with(0.5)
         data = json.loads((out / "latest.json").read_text())
         self.assertEqual(data["stop_reason"], "deadline")
+        self.assertEqual(data["cycle_id"], out.parent.name)
         selected = json.loads((out / "selection.json").read_text())["probes"]
         self.assertEqual(json.loads((out / "schedule.json").read_text()),
                          [{"queue": "items/air", "index": i, "probes": [p["id"]]} for i, p in enumerate(selected)])
         self.assertEqual(data["missing_by_reason"],
                          dict(unsupported=0, batch_error=0, unstarted=1, incomplete_evidence=1))
         self.assertEqual(json.loads((out / "missing.json").read_text()),
-                         {selected[1]["id"]: {"reason": "incomplete_evidence", "batch": 1},
+                         {selected[1]["id"]: {"reason": "incomplete_evidence", "batch": 1,
+                                              "missing_reads_by_server": {"java-ref": [["live", 0]],
+                                                                          "coagulate": [["live", 0]]},
+                                              "batch_run_error_indices": [0, 1]},
                           selected[2]["id"]: {"reason": "unstarted", "batch": 2}})
+
+    def test_missing_index_keeps_server_and_probe_attribution(self):
+        report = {"parity": [{"id": key, "status": "missing"} for key in ("a", "b", "c")],
+                  "differences": [{"kind": "expect"}, {"kind": "run"}],
+                  "missing_reads_by_server": {"java-ref": [("a", "live", 4), ("a", "live", 20)],
+                                              "unknown": [("b", "save", 0)]}}
+        details = cycle.incomplete_evidence(report)
+        self.assertEqual(details["a"]["missing_reads_by_server"], {"java-ref": [["live", 4], ["live", 20]]})
+        self.assertEqual(details["b"]["missing_reads_by_server"], {"unknown": [["save", 0]]})
+        self.assertEqual(details["c"]["missing_reads_by_server"], {})
+        for detail in details.values():
+            self.assertEqual(detail["batch_run_error_indices"], [1])
+        report["differences"].pop()
+        self.assertNotIn("batch_run_error_indices", cycle.incomplete_evidence(report)["a"])
 
     def test_image_timeout_keeps_comparison_and_lane_errors_after_shutdown(self):
         lab = cycle.parity_lab
@@ -215,7 +233,8 @@ class CycleTest(unittest.TestCase):
                   patch.object(lab, "prepare", return_value=(case, {}, None)),
                   patch.object(lab.orchestrate, "lock_project"),
                   patch.object(lab.orchestrate, "compose", side_effect=[None, failure]),
-                  patch.object(lab.orchestrate, "run_locked", return_value=1),
+                  patch.object(lab.orchestrate, "run_locked",
+                               side_effect=lambda args, *_: args.current_services.update(lab.orchestrate.SERVERS) or 1),
                   patch.object(lab, "comparison_differences", return_value=differences),
                   patch.object(lab, "candidate_image_id", side_effect=timeout),
                   patch.object(lab, "capture_failures") as capture,
@@ -281,6 +300,98 @@ class CycleTest(unittest.TestCase):
         self.assertFalse((out / "0000/batch.json").exists())
         self.assertEqual([row["status"] for row in json.loads((out / "sample.json").read_text())],
                          ["missing", "missing", "pass"])
+
+    def test_runner_changes_do_not_change_expected_inputs_or_error_ids(self):
+        rows = [{"group": "items", "registry": "item", "id": key, "entry": key,
+                 "variant": "air", "class": "Item", "pos": [0, 0, 0], "details": {"ticks": [0]}}
+                for key in ("pos", "entry", "id", "details", "control")]
+        out = self.root / "results"
+
+        def run(probes, folder):
+            folder.mkdir()
+            probe = probes[0]
+            key = probe["id"]
+            if key == "pos":
+                probe["pos"][0] = 16
+            elif key == "details":
+                probe["details"]["ticks"][0] = False
+            elif key != "control":
+                probe[key] = "changed"
+            lane = {(probe["id"], "live", 0): "ok"}
+            return {"java-ref": lane, "coagulate": lane}, [], "sha256:" + "a" * 64
+
+        with (patch.object(cycle.parity_report, "all_probes", return_value=rows),
+              patch.object(cycle.parity_lab, "run", side_effect=run), patch.object(cycle, "verify_binary")):
+            cycle.run(out, "12345678", float("inf"))
+        missing = json.loads((out / "missing.json").read_text())
+        self.assertEqual(set(missing), {"pos", "entry", "id", "details"})
+        for key, info in missing.items():
+            self.assertEqual(info["reason"], "batch_error")
+            error = json.loads((out / f"{info['batch']:04d}-error.json").read_text())
+            self.assertEqual(error["probes"], [key])
+            self.assertEqual(error["error"], "Runner changed the probe roster")
+        self.assertEqual([json.loads(p.read_text())[0]["id"] for p in out.rglob("parity.json")], ["control"])
+        self.assertEqual(json.loads((out / "latest.json").read_text())["passed"], 1)
+
+    def test_interrupted_batch_publication_keeps_only_diagnostics(self):
+        original = Path.replace
+        image = "sha256:" + "a" * 64
+        rows = [{"group": "items", "registry": "item", "id": "a", "entry": "a", "variant": "air",
+                 "class": "Item", "pos": [0, 0, 0], "details": {"ticks": [0]}}]
+        lane = {("a", "live", 0): "ok"}
+        report = cycle.parity_map.batch_report(rows, {"java-ref": lane, "coagulate": lane}, [])
+        report["candidate_image_id"] = image
+        for name in ("parity.json", "batch.json"):
+            folder = self.root / name / "0000"
+            folder.mkdir(parents=True)
+
+            def interrupt(source, target):
+                if target == folder / name:
+                    raise OSError("interrupted publication")
+                return original(source, target)
+
+            with (self.subTest(name=name), patch.object(Path, "replace", interrupt),
+                  self.assertRaisesRegex(OSError, "interrupted publication")):
+                cycle.write_checked_batch(folder, report, rows, image)
+            self.assertEqual({p.name for p in folder.iterdir()}, {"rejected-batch.json", "rejected-parity.json"})
+            self.assertEqual(json.loads((folder / "rejected-batch.json").read_text()), report)
+            self.assertEqual(json.loads((folder / "rejected-parity.json").read_text()), report["parity"])
+
+    def test_rejected_roster_never_appears_as_a_finished_batch(self):
+        rows = [{"group": "items", "registry": "item", "id": key, "entry": key,
+                 "variant": "air", "class": "Item", "pos": [0, 0, 0], "details": {"ticks": [0]}}
+                for key in ("a", "b")]
+        out = self.root / "results"
+        image = "sha256:" + "a" * 64
+
+        def run(probes, folder):
+            folder.mkdir()
+            lane = {(probes[0]["id"], "live", 0): "ok"}
+            return {"java-ref": lane, "coagulate": lane}, [], image
+
+        original = cycle.parity_map.batch_report
+
+        def changed(probes, lanes, diffs):
+            report = original(probes, lanes, diffs)
+            if probes[0]["id"] == "a":
+                report["parity"][0]["pos"][0] = 1
+            return report
+
+        with (patch.object(cycle.parity_report, "all_probes", return_value=rows),
+              patch.object(cycle.parity_lab, "run", side_effect=run), patch.object(cycle, "verify_binary"),
+              patch.object(cycle.parity_map, "batch_report", side_effect=changed)):
+            cycle.run(out, "12345678", float("inf"))
+        order = [batch["probes"][0] for batch in json.loads((out / "schedule.json").read_text())]
+        good = out / f"{order.index('b'):04d}"
+        bad = out / f"{order.index('a'):04d}"
+        self.assertEqual(list(out.rglob("parity.json")), [good / "parity.json"])
+        self.assertEqual(list(out.rglob("batch.json")), [good / "batch.json"])
+        rejected = json.loads((bad / "rejected-batch.json").read_text())["parity"]
+        self.assertEqual(rejected, json.loads((bad / "rejected-parity.json").read_text()))
+        self.assertEqual(rejected[0]["pos"], [1, 0, 0])
+        self.assertEqual(json.loads((out / "missing.json").read_text()),
+                         {"a": {"reason": "batch_error", "batch": order.index("a")}})
+        self.assertEqual(json.loads((out / "latest.json").read_text())["passed"], 1)
 
     def test_bad_batch_does_not_erase_independent_evidence(self):
         rows = [{"group": "items", "registry": "item", "id": key, "entry": key,

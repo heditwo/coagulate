@@ -153,8 +153,10 @@ def capture_service(folder, server, env):
                            env=env, timeout=15, check=True)
 
 
-def capture_failures(folder, image, diffs, env):
+def capture_failures(folder, image, diffs, env, current_services):
     for server in orchestrate.SERVERS:
+        if server not in current_services:
+            continue
         if image is not None and not any(d.get("kind") == "run" and d.get("server", server) == server for d in diffs):
             continue
         try:
@@ -292,6 +294,7 @@ def comparison_differences(path, name, code):
 
     report = read_json(path.read_text())
     if (not isinstance(report, dict) or type(code) is not int or code not in (0, 1)
+            or report.get("self_test") is not False
             or report.get("ok") is not (code == 0) or report.get("stale_known") != []
             or not isinstance(report.get("scenarios"), list) or len(report["scenarios"]) != 1):
         raise ValueError("invalid batch comparison report")
@@ -367,7 +370,7 @@ def run(probes, out, *, compact=False):
                    COMPOSE_FILE=f"{harness}/compose.yaml:{override}",
                    HOST_UID=str(os.getuid()), HOST_GID=str(os.getgid()))
         args = SimpleNamespace(scenarios=[str(path)], servers="java-ref,coagulate",
-                               self=False, verbose=False, lab_profile=None)
+                               self=False, verbose=False, lab_profile=None, current_services=set())
         try:
             pack_restart = bool(probes) and probes[0]["registry"] == "data_pack" and probes[0]["variant"] == "restart"
             if name in block_entities.VARIANTS or pack_restart:
@@ -458,7 +461,8 @@ def run(probes, out, *, compact=False):
                     block_entities.reload_batch(probes, out, env, lanes, diffs)
                 elif pack_restart:
                     parity_packs.restart_batch(probes, out, env, lanes, diffs)
-            image = candidate_image_id(env)
+            if "coagulate" in args.current_services:
+                image = candidate_image_id(env)
         except subprocess.TimeoutExpired as error:
             diffs.append({"kind": "run", "error": str(error)})
             raise BatchTimeout(error, diffs) from error
@@ -466,7 +470,7 @@ def run(probes, out, *, compact=False):
             diffs.append({"kind": "run", "error": str(error)})
         finally:
             try:
-                capture_failures(out / name, image, diffs, env)
+                capture_failures(out / name, image, diffs, env, args.current_services)
             finally:
                 shutdown(out, env, diffs)
     return lanes, diffs, image

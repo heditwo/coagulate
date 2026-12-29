@@ -16,7 +16,7 @@ class BatchComparisonTest(unittest.TestCase):
     def setUp(self):
         self.path = Path(self.enterContext(TemporaryDirectory())) / "report.json"
         self.entry = {"scenario": "placement", "ok": True, "unknown": []}
-        self.report = {"ok": True, "stale_known": [], "scenarios": [self.entry]}
+        self.report = {"ok": True, "self_test": False, "stale_known": [], "scenarios": [self.entry]}
 
     def read(self, code=0):
         self.path.write_text(json.dumps(self.report))
@@ -35,6 +35,14 @@ class BatchComparisonTest(unittest.TestCase):
         for code in (1, False, -1, 2):
             with self.subTest(code=code), self.assertRaises(ValueError):
                 self.read(code)
+
+    def test_candidate_batch_requires_explicit_comparison_mode(self):
+        for value in (True, None, 0, "false"):
+            with self.subTest(value=value), patch.dict(self.report, self_test=value), self.assertRaises(ValueError):
+                self.read()
+        del self.report["self_test"]
+        with self.assertRaises(ValueError):
+            self.read()
 
     def test_differences_need_identity_before_assignment(self):
         diff = {"scenario": "placement", "kind": "world", "key": "saved block"}

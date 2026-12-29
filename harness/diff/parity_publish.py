@@ -83,6 +83,8 @@ def validate_execution(latest, binary):
 
 def publish(run, commit):
     latest = read_json((run / "latest.json").read_text())
+    if not isinstance(latest, dict) or latest.get("cycle_id") != run.resolve().name:
+        raise ValueError("Report does not belong to this cycle")
     sample = read_json((run / "sample.json").read_text())
     validate(latest, sample, commit)
     validate_execution(latest, run / "source/harness/coagulate/bin/coagulate")

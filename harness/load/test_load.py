@@ -3,8 +3,12 @@
 import os
 from pathlib import Path
 import subprocess
+from threading import Event
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, mock_open, patch
 
+from harness.load import swarm
 from harness.load.swarm import parse_tick_query
 
 VANILLA = ("The game is running normallyTarget tick rate: 20.0 per second.\nAverage time per tick: 2.4ms "
@@ -15,6 +19,76 @@ class LoadLauncherTest(unittest.TestCase):
     def test_mocked_load_runs(self):
         subprocess.run(["bash", Path(__file__).with_name("test_run.sh")], check=True, timeout=60,
                        env={"PATH": os.environ["PATH"], "MISE_QUIET": "1"})
+
+
+class WalkerTest(unittest.TestCase):
+    def simulate(self, error=None, *, hold=0.01, interval=0.02, stages="1", disconnect=None):
+        args = SimpleNamespace(rcon_password_file="unused", server="test", rcon_port=1, port=2,
+                               stages=stages, prefix="load", view_distance=4, seed=1, radius=24,
+                               hold=hold, interval=interval)
+        bots = []
+        attempts = []
+
+        def connect(*args, **kwargs):
+            attempted = Event()
+            attempts.append(attempted)
+
+            def move(*args, **kwargs):
+                attempted.set()
+                if error:
+                    raise error
+
+            bot = Mock()
+            bot.alive.return_value = True
+            bot.move.side_effect = move
+            bots.append(bot)
+            return bot
+
+        def query(command):
+            if disconnect is not None:
+                bots[disconnect].alive.return_value = False
+            return VANILLA
+
+        def advance(interval):
+            for attempted in attempts:
+                self.assertTrue(attempted.wait(2))
+            clock.monotonic.return_value += interval
+
+        with (patch("builtins.open", mock_open()), patch.object(swarm, "Bot", side_effect=connect),
+              patch.object(swarm, "Rcon") as rcon, patch.object(swarm, "time") as clock):
+            clock.monotonic.return_value = 0
+            clock.sleep.side_effect = advance
+            rcon.return_value.command.side_effect = query
+            return swarm.run(args)
+
+    def test_normal_shutdown_keeps_valid_run(self):
+        report = self.simulate(stages="2")
+        swarm.validate(report, "test", [2])
+
+    def test_disconnect_during_final_query_names_the_bot(self):
+        for index in (0, 1):
+            with self.subTest(index=index):
+                report = self.simulate(stages="2", disconnect=index)
+                self.assertEqual(report["stages"][0]["samples"][-1]["alive"], 1)
+                name = f"load{index:03d}"
+                self.assertEqual(report["errors"], [f"{name}: disconnected before shutdown"])
+                with self.assertRaisesRegex(ValueError, name):
+                    swarm.validate(report, "test", [2])
+
+    def test_each_stage_samples_at_its_deadline(self):
+        for hold, expected in ((1, [[1], [2]]), (5, [[5], [10]]), (6, [[5, 6], [11, 12]])):
+            with self.subTest(hold=hold):
+                report = self.simulate(hold=hold, interval=5, stages="1,1")
+                self.assertEqual([[s["t"] for s in stage["samples"]] for stage in report["stages"]], expected)
+
+    def test_failed_movement_with_connected_bot_invalidates_run(self):
+        report = self.simulate(OSError("send failed"))
+        sample = report["stages"][0]["samples"][0]
+        self.assertEqual(sample["alive"], 1)
+        self.assertEqual(sample["moves"], 0)
+        self.assertEqual(report["errors"], ["load000: movement failed: OSError: send failed"])
+        with self.assertRaisesRegex(ValueError, "load000"):
+            swarm.validate(report, "test", [1])
 
 
 class TickQueryTest(unittest.TestCase):

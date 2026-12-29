@@ -1,0 +1,126 @@
+// A live level area as a worldgen.FeatureWorld: the chunks around a box are copied into proto
+// chunks, worldgen code places into them, and the changed blocks go back into the level.
+namespace coagulate.game
+
+struct LiveRegion {
+    fw: worldgen.FeatureWorld
+    out: worldgen.StructureOutput
+    before: Vec<Vec<u32>>
+}
+
+/// How the changed blocks go back into the level.
+@derive(Copy)
+enum LiveWrite {
+    /// Level.set_block with these flags and no block updates: the placement did its own.
+    Raw(u32),
+    /// The block updater with these flags (Level.setBlock as placeInWorld calls it).
+    Updated(u32),
+}
+
+fn live_chunk_bounds(bb: worldgen.BBox, feature: bool) -> (i32, i32, i32) {
+    let pad: i32 = if feature { 16 } else { 1 }
+    let min_cx = (bb.min_x.wrapping_sub(pad)) >> 4
+    let max_cx = (bb.max_x.wrapping_add(pad)) >> 4
+    let min_cz = (bb.min_z.wrapping_sub(pad)) >> 4
+    let max_cz = (bb.max_z.wrapping_add(pad)) >> 4
+    let center_x = (min_cx + max_cx) / 2
+    let center_z = (min_cz + max_cz) / 2
+    let rx = std.num.max(center_x - min_cx, max_cx - center_x)
+    let rz = std.num.max(center_z - min_cz, max_cz - center_z)
+    (center_x, center_z, std.num.max(rx, rz))
+}
+
+fn live_proto_from_level(level: world.Level, cx: i32, cz: i32) -> worldgen.ProtoChunk {
+    let c = worldgen.proto_from_level(level, cx, cz)
+    if level.chunks.get_view(world.chunk_key(cx, cz)) is .Some(chunk) {
+        for s in 0..chunk.sections.len() {
+            for i in 0..4096u64 {
+                c.biomes[s * 4096 + i] = chunk.sections[s].biomes.get(i)
+            }
+        }
+    }
+    c
+}
+
+/// True when every chunk that a placement in `bb` can touch is loaded or can be loaded.
+fn World.live_region_loaded(mut w: World, li: u64, bb: worldgen.BBox, feature: bool) -> bool {
+    let (center_x, center_z, radius) = live_chunk_bounds(bb, feature)
+    let all = true
+    for cx in (center_x - radius)..=(center_x + radius) {
+        for cz in (center_z - radius)..=(center_z + radius) {
+            if !w.levels[li].level.ensure(cx, cz) { all = false }
+        }
+    }
+    all
+}
+
+fn World.open_live_region(w: World, li: u64, bb: worldgen.BBox, feature: bool, move data: worldgen.FeatureData, move random: worldgen.Random) -> LiveRegion {
+    let (center_x, center_z, radius) = live_chunk_bounds(bb, feature)
+    let chunks: Vec<worldgen.ProtoChunk> = []
+    let before: Vec<Vec<u32>> = []
+    for cx in (center_x - radius)..=(center_x + radius) {
+        for cz in (center_z - radius)..=(center_z + radius) {
+            let c = live_proto_from_level(w.levels[li].level, cx, cz)
+            c.status = worldgen.STATUS_FEATURES
+            before.push(c.blocks.clone())
+            chunks.push(c)
+        }
+    }
+    let area = worldgen.Region {
+        center_x, center_z, radius, write_radius: radius,
+        seed: w.core.settings.seed,
+        chunks,
+        tags: data.tags.clone(),
+        sea_level: w.levels[li].level.sea_level,
+    }
+    let min_y = w.levels[li].level.dimension.min_y
+    let height = w.levels[li].level.dimension.height.to_i32()
+    let anchors = worldgen.Anchors { min_y, height, sea_level: w.levels[li].level.sea_level }
+    LiveRegion { fw: worldgen.FeatureWorld { level: area, data, anchors, random }, out: worldgen.StructureOutput.new(), before }
+}
+
+fn LiveRegion.into_data(move r: LiveRegion) -> worldgen.FeatureData {
+    let LiveRegion { fw, .. } = r
+    let worldgen.FeatureWorld { data, .. } = fw
+    data
+}
+
+/// Writes the changed blocks, the block entities and the entities of the region into the level,
+/// and gives back the feature data.
+fn World.commit_live_region(mut w: World, li: u64, move r: LiveRegion, write: LiveWrite, mut out: Vec<Outgoing>) -> worldgen.FeatureData needs { blocks.Host } {
+    let LiveRegion { fw, out: placed, before } = r
+    let worldgen.FeatureWorld { level: decorated, data, .. } = fw
+    let min_y = w.levels[li].level.dimension.min_y
+    for k in 0..decorated.chunks.len() {
+        let c = decorated.chunks[k]
+        for i in 0..c.blocks.len() {
+            if c.blocks[i] == before[k][i] { continue }
+            let y = (i / 256).to_i32() + min_y
+            let z = c.z * 16 + ((i / 16) % 16).to_i32()
+            let x = c.x * 16 + (i % 16).to_i32()
+            let _ = match write {
+                .Raw(flags) => w.levels[li].level.set_block(x, y, z, c.blocks[i], flags),
+                .Updated(flags) => w.levels[li].blocks.set(mut w.levels[li].level, x, y, z, c.blocks[i], flags),
+            }
+        }
+    }
+    live_apply_block_entities(mut w, li, placed.block_entities)
+    w.add_world_gen_chunk_entities(li, placed.entities, mut out)
+    data
+}
+
+fn live_apply_block_entities(mut w: World, li: u64, entities: Vec<(worldgen.Pos, nbt.Compound)>) {
+    for e in entities {
+        let (p, tag) = e
+        let name = worldgen.block_name_of(w.levels[li].level.block_at(p.x, p.y, p.z))
+        let .Some(kind) = world.kind_of(name) else { continue }
+        let be_data = world.default_data(kind, w.levels[li].level.game_time)
+        if (tag.get_str("id") ?? "") == "DUMMY" { continue }
+        for entry in tag.entries() {
+            if entry.key != "id" && entry.key != "x" && entry.key != "y" && entry.key != "z" {
+                be_data.put(entry.key, entry.value.clone())
+            }
+        }
+        w.levels[li].level.put_block_entity(p.x, p.y, p.z, world.BlockEntity { kind: kind.clone(), data: be_data })
+    }
+}

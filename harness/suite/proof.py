@@ -9,7 +9,7 @@ import re
 
 from .records import read_json
 from .lab import PROJECT, agent_sites, check_coverage
-from .results import (EVIDENCE_VERSION, candidate_lane, comparison, count_observations,
+from .results import (EVIDENCE_VERSION, candidate_lane, suite_comparison, count_observations,
                       observation_output, same_input, verify)
 from .scenario import CONTROL_FIELDS, matches_profile
 
@@ -148,7 +148,6 @@ def _check(folder, rows, self_test=True):
         raise ValueError(f"Wrong scenario in {folder.name}")
     case = folder / entry["scenario"]
     scenario = read_json((case / "scenario.json").read_text())
-    diffs, passed = comparison(report, scenario["name"])
     selection = folder.parent / "selection.json"
     driver = folder / "driver.json"
     current = "evidence_version" in report or driver.exists()
@@ -159,6 +158,7 @@ def _check(folder, rows, self_test=True):
     reported_version = report.get("evidence_version", 1)
     if type(reported_version) is not int or reported_version != version:
         raise ValueError("The report and selection use different evidence versions")
+    diffs, passed = suite_comparison(report, scenario["name"], self_test=self_test, version=version)
     if current or "evidence_version" in options:
         driver_record = read_json(driver.read_text())
         exit_code = driver_record["exit_code"]

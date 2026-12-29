@@ -60,7 +60,7 @@ Entities and players are `u64` handles that the host chooses (for example the en
 
 ## Implemented commands
 
-seed, list, stop, kill, difficulty, gamemode, defaultgamemode, setblock, fill, forceload, time, weather, gamerule, tick, save-all, save-on, save-off, teleport/tp, op, deop, scoreboard, trigger, team, schedule, function, return, data, tag, random, version, worldborder, kick, ban, ban-ip, banlist, pardon, pardon-ip, whitelist, say, me, msg/tell/w, teammsg/tm, tellraw, title, bossbar, help, setworldspawn, spawnpoint, setidletimeout, effect, experience/xp, ride, rotate, spectate, transfer, summon, damage, playsound, stopsound, give, clear, recipe, advancement, attribute, particle, enchant, swing, dialog, stopwatch, clone, fillbiome, locate, spreadplayers, compute, waypoint.
+seed, list, stop, kill, difficulty, gamemode, defaultgamemode, setblock, fill, forceload, time, weather, gamerule, tick, save-all, save-on, save-off, teleport/tp, op, deop, scoreboard, trigger, team, schedule, function, return, data, tag, random, version, worldborder, kick, ban, ban-ip, banlist, pardon, pardon-ip, whitelist, say, me, msg/tell/w, teammsg/tm, tellraw, title, bossbar, help, fetchprofile, place, setworldspawn, spawnpoint, setidletimeout, effect, experience/xp, ride, rotate, spectate, transfer, summon, damage, playsound, stopsound, give, clear, recipe, advancement, attribute, particle, enchant, swing, dialog, stopwatch, clone, fillbiome, locate, spreadplayers, compute, waypoint.
 
 execute: as, at, positioned, rotated, facing, align, anchored, in, store (score, block, entity, storage, bossbar), if/unless (block, blocks, data, dimension, entity, function, loaded, score), run.
 
@@ -68,7 +68,7 @@ execute: as, at, positioned, rotated, facing, align, anchored, in, store (score,
 
 - perf and jfr: the commands exist; the metrics recording and JFR Host ops have default no-op bodies (the server wires only the /debug profiler, the trace file and the filename stamp). perf stop delivers the stopped and report messages during the command, not from the next tick and IO thread as vanilla does.
 - waypoint: transmitters and receivers iterate in insertion order, while vanilla iterates HashSets.
-- Not yet ported: fetchprofile (vanilla answers it later, from another thread), place.
+- place: the server does not place features or structures yet (Host.place_feature and place_structure answer failure). The template size for the loaded check comes from the built-in templates only. fetchprofile name and id answer nothing: vanilla resolves the profile on the IO pool and sends the result from a later server task.
 - loot: kill sees only the type, position, tags and score holder of the entities.
 - compute, data modify ... compute and execute if predicate: entities in the loot context have only their type, position, tags and score holder (the server's full loot data is not wired yet); clocks and locations are not in the context.
 - item: slots of entities other than players answer nothing until the entities lead's slots exist; item modifiers get no this_entity loot data and no level random yet.

@@ -90,6 +90,32 @@ def main():
             cmd(f"execute if entity @e[type={kind}]")
             cmd(f"clear Bob minecraft:{item} 0")
             cmd(f"kill @e[type={kind}]")
+
+        print("CASE fishing", flush=True)
+        cmd("clear Bob")
+        cmd("give Bob minecraft:fishing_rod")
+        time.sleep(0.3)
+        bot.use_item(0)
+        time.sleep(2.0)
+        cmd("execute if entity @e[type=fishing_bobber]")
+        cmd("data get entity @e[type=fishing_bobber,limit=1] OnGround")
+        bot.use_item(0)
+        time.sleep(0.3)
+        cmd("execute if entity @e[type=fishing_bobber]")
+        cmd("data get entity Bob SelectedItem")
+
+        print("CASE pearl", flush=True)
+        cmd("clear Bob")
+        cmd("effect give Bob minecraft:instant_health 1 10")
+        cmd("give Bob minecraft:ender_pearl 1")
+        x, y, z = bot.position[:3]
+        cmd(f"tp Bob {x} {y} {z} 0 60")
+        time.sleep(1.0)
+        bot.use_item(0)
+        time.sleep(3.0)
+        cmd("data get entity Bob Health")
+        pos = cmd("data get entity Bob Pos")
+        print("PEARL moved", pos, flush=True)
     finally:
         if bot is not None:
             bot.close()

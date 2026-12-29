@@ -2593,8 +2593,10 @@ class ParityMapTest(unittest.TestCase):
         out = Path(self.root) / "debug-run"
 
         def capture(args, path, env):
+            args.current_services.update(lab.SERVERS)
             entry = {"scenario": "debug", "ok": True, "unknown": []}
-            (out / "report.json").write_text(json.dumps({"ok": True, "stale_known": [], "scenarios": [entry]}))
+            (out / "report.json").write_text(json.dumps({"ok": True, "self_test": False,
+                                                         "stale_known": [], "scenarios": [entry]}))
             for server in lab.SERVERS:
                 folder = out / "debug" / server
                 folder.mkdir(parents=True)
@@ -3049,9 +3051,7 @@ class OutputFolderTest(unittest.TestCase):
             os.makedirs(lane)
             with open(os.path.join(lane, "result.json"), "w") as handle:
                 json.dump({"steps": [{"step": 0}], "bots": {}}, handle)
-            failed = types.SimpleNamespace(stdout=b"log")
-            with mock.patch.object(orchestrate, "compose", lambda *a, **k: failed):
-                orchestrate.lane_failed(os.path.join(root, "join"), "coagulate", "coagulate", "runner failed (exit 1)", {})
+            orchestrate.lane_failed(os.path.join(root, "join"), "coagulate", "coagulate", "runner failed (exit 1)")
             with open(os.path.join(lane, "result.json")) as handle:
                 result = json.load(handle)
             self.assertEqual((result["error"], result["steps"]), ("runner failed (exit 1)", []))

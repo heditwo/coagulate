@@ -775,7 +775,7 @@ def main() -> None:
     known = load_known(args.known)
     folders = sorted(os.path.join(args.run, d) for d in os.listdir(args.run)
                      if os.path.isfile(os.path.join(args.run, d, "scenario.json")))
-    report = {"run": args.run, "scenarios": [], "stale_known": []}
+    report = {"run": args.run, "self_test": args.self, "scenarios": [], "stale_known": []}
     # A run folder without scenarios compared nothing: that is a failure, not a pass.
     all_ok = bool(folders)
     if not folders:
@@ -817,7 +817,8 @@ def main() -> None:
 
 
 def print_summary(report: dict) -> None:
-    print(f"== Differential run: {report['run']}")
+    label = "Reference self-test" if report["self_test"] else "Differential run"
+    print(f"== {label}: {report['run']}")
     for entry in report["scenarios"]:
         state = "PASS" if entry["ok"] else "FAIL"
         if entry.get("negative_control"):

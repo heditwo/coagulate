@@ -8,7 +8,8 @@ import time
 
 
 def upload(run, remote, deadline):
-    command = ["rsync", "--mkpath", "--timeout=60", "-a", str(run / "source.tar"), f"hedi@x570:{remote}/"]
+    command = ["rsync", "--mkpath", "--timeout=60", "-a", "--checksum",
+               str(run / "source.tar"), f"hedi@x570:{remote}/"]
     return transfer(command, min(deadline, time.time() + 300), "Archive")
 
 
@@ -16,7 +17,7 @@ def collect(run, remote, status, deadline):
     if status not in (0, 255):
         return status
     sources = [f"hedi@x570:{remote}/results/{name}.json" for name in ("latest", "sample")]
-    command = ["rsync", "--timeout=60", "-a", *sources, str(run) + "/"]
+    command = ["rsync", "--timeout=60", "-a", "--checksum", *sources, str(run) + "/"]
     # The remote process can outlive SSH and finish writing the reports later.
     until = deadline + 2700
     if status == 0:

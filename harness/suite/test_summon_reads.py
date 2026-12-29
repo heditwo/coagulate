@@ -1,8 +1,12 @@
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from harness.diff import parity_summon, plan
-from .summon_reads import check_lane, summon_batch
+from harness.joinkit.wire import Tag
+from .summon_reads import check_lane, scheduled_rows, summon_batch
 
 
 class SummonReads(unittest.TestCase):
@@ -77,6 +81,54 @@ class SummonReads(unittest.TestCase):
                          ("1,2,3,4", "1,2,3,5")):
             with patch.dict(step, output=step["output"].replace(old, new)), self.assertRaises(ValueError):
                 check_lane(self.rows, "java-ref", self.result)
+
+    def test_saved_vectors_require_exact_final_float_bits_and_identity(self):
+        def vector(kind, *values):
+            return Tag("list", [Tag(kind, v) for v in values], kind)
+
+        final = self.steps[-3]
+        final["output"] = final["output"].replace("0f,0f", "0f,-88.962364f")
+        fields = dict(id=Tag("string", "minecraft:pig"), UUID=Tag("int_array", [1, 2, 3, 4]),
+                      Tags=vector("string", "parity_0"), Pos=vector("double", 16.5, 65., 16.5),
+                      Motion=vector("double", 0., 0., 0.), Rotation=vector("float", 0., -88.96236419677734))
+        entity = Tag("compound", fields)
+        records = [entity]
+        chunk = Tag("compound", dict(Position=Tag("int_array", [1, 1]), Entities=Tag("list", records, "compound")))
+        with patch("harness.suite.summon_reads.anvil.read_chunks", return_value={(1, 1): chunk}):
+            self.assertEqual(check_lane(self.rows, "java-ref", self.result, world="world"), 4)
+            for change in (dict(Rotation=vector("float", 0., -88.96237182617188)),
+                           dict(Rotation=vector("double", 0., -88.96236419677734)),
+                           dict(Motion=vector("double", -0., 0., 0.)), dict(Pos=vector("double", 16., 65., 16.5)),
+                           dict(UUID=Tag("int_array", [1, 2, 3, 5])), dict(Tags=vector("string", "other")),
+                           dict(id=Tag("string", "minecraft:cow"))):
+                with self.subTest(change=change), patch.dict(fields, change), self.assertRaises(ValueError):
+                    check_lane(self.rows, "java-ref", self.result, world="world")
+            with patch.dict(chunk.value, Position=Tag("int_array", [1, 2])), self.assertRaises(ValueError):
+                check_lane(self.rows, "java-ref", self.result, world="world")
+            records.append(Tag("compound", dict(Passengers=Tag("list", [entity], "compound"))))
+            with self.assertRaisesRegex(ValueError, "one saved entity"):
+                check_lane(self.rows, "java-ref", self.result, world="world")
+
+    def test_scheduled_summon_requires_original_manifest_and_both_scenarios(self):
+        ordered = [("entities/summon", 0, self.rows)]
+        with tempfile.TemporaryDirectory() as tmp, patch("harness.suite.cycle_reads.plan",
+                return_value=(ordered, [], 0)), patch("harness.suite.summon_reads.probes", return_value=self.rows):
+            folder = Path(tmp) / "0000"
+            case = json.dumps(parity_summon.summon(self.rows)[0])
+            for path in (folder / "cases/summon.json", folder / "summon/scenario.json"):
+                path.parent.mkdir(parents=True)
+                path.write_text(case)
+            self.assertEqual(scheduled_rows(folder, "digest"), self.rows)
+            path.write_text("{}")
+            with self.assertRaisesRegex(ValueError, "scenario"):
+                scheduled_rows(folder, "digest")
+            path.write_text(case)
+            ordered[0] = ("entities/summon", 0, [self.rows[0] | {"pos": [32, 65, 16]}])
+            with self.assertRaisesRegex(ValueError, "inputs"):
+                scheduled_rows(folder, "digest")
+            (folder.parent / "0000-error.json").write_text("{}")
+            with self.assertRaisesRegex(ValueError, "slot"):
+                scheduled_rows(folder, "digest")
 
     def test_short_last_batch_and_invalid_indices(self):
         with patch("harness.suite.summon_reads.probes", return_value=self.rows * 3):

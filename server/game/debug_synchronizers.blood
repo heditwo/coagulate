@@ -1,0 +1,276 @@
+// LevelDebugSynchronizers: the debug values that a permitted player
+// (ServerDebugSubscribers.hasRequiredPermissions) gets for the chunks it tracks. Vanilla sends a
+// POI value when a POI is added, removed or its tickets change, and polls the chunk values
+// (structures, raids) every tick; here the POI updates come from the difference between the POIs
+// of the tracked chunks and the POIs that were last sent.
+namespace coagulate.game
+
+/// The debug synchronizer state of one level.
+struct DebugSync {
+    /// The POIs last sent for the chunks that POI or village section subscribers track.
+    pois: Map<i64, Vec<world.PoiRecord>> = Map.new()
+    /// The chunks each subscriber has had its initial values for, by debug_initial_key.
+    initial: Map<i64, Set<i64>> = Map.new()
+    /// SourceSynchronizer.ValueSource.lastSyncedValue of the chunk sources, by
+    /// debug_initial_key(subscription, 0) and chunk.
+    chunk_values: Map<i64, Map<i64, protocol.DebugValue>> = Map.new()
+}
+
+priv fn debug_initial_key(subscription: u32, entity_id: i32) -> i64 {
+    (subscription.to_i64() << 32) | (entity_id.to_i64() & 0xFFFFFFFF)
+}
+
+priv fn debug_chunk_pois(l: world.Level, cx: i32, cz: i32) -> Vec<world.PoiRecord> {
+    let out: Vec<world.PoiRecord> = []
+    for sy in l.poi.min_section_y..=l.poi.max_section_y {
+        let key = (try core.SectionPos { x: cx, y: sy, z: cz }.pack()).ok() ?? 0
+        if l.poi.sections.get_view(key) is .Some(records) {
+            for r in records { out.push(r) }
+        }
+    }
+    out
+}
+
+priv fn debug_poi_update(r: world.PoiRecord) -> protocol.DebugUpdate {
+    protocol.DebugUpdate { subscription: vanilla.id.debug_subscription.POIS, value: .Some(.Poi(protocol.DebugPoi { pos: r.pos, poi_type: r.kind, free_tickets: r.free_tickets })) }
+}
+
+priv fn debug_block_value(pos: core.BlockPos, move update: protocol.DebugUpdate) -> Vec<u8> {
+    coagulate.packets.play_out(.DebugBlockValue(protocol.DebugBlockValue { pos, update }))
+}
+
+priv fn debug_chunk_value(c: i64, move update: protocol.DebugUpdate) -> Vec<u8> {
+    let pos = core.ChunkPos { x: world.key_x(c), z: world.key_z(c) }
+    coagulate.packets.play_out(.DebugChunkValue(protocol.DebugChunkValue { pos, update }))
+}
+
+/// VillageSectionSynchronizer.forEachVillageSectionUpdate: the 27 sections around the POI's
+/// section, z outermost, then x, then y.
+priv fn World.village_section_packets(w: World, li: u64, poi: core.BlockPos) -> Vec<(core.BlockPos, Vec<u8>)> {
+    let out: Vec<(core.BlockPos, Vec<u8>)> = []
+    let (sx, sy, sz) = (poi.x >> 4, poi.y >> 4, poi.z >> 4)
+    for dz in -1i32..=1 {
+        for dx in -1i32..=1 {
+            for dy in -1i32..=1 {
+                let center = core.BlockPos { x: ((sx + dx) << 4) + 8, y: ((sy + dy) << 4) + 8, z: ((sz + dz) << 4) + 8 }
+                let value: Option<protocol.DebugValue> = if w.levels[li].level.poi.is_village(center) { .Some(.VillageSection) } else { .None }
+                let update = protocol.DebugUpdate { subscription: vanilla.id.debug_subscription.VILLAGE_SECTIONS, value }
+                out.push((center, debug_block_value(center, update)))
+            }
+        }
+    }
+    out
+}
+
+priv fn World.debug_subscribed(w: World, i: u64, subscription: u32) -> bool {
+    w.players[i].debug_subscriptions.contains(subscription) && w.debug_subscriber_permitted(i)
+}
+
+priv fn World.debug_subscribers(w: World, li: u64, subscription: u32) -> Vec<u64> {
+    [i for i in 0..w.players.len() if w.players[i].level == li && w.debug_subscribed(i, subscription)]
+}
+
+/// The chunks of `players[i].sent` that were not in the subscriber's initial set, and the
+/// new initial set (TrackingDebugSynchronizer.startTrackingChunk and addSubscriber).
+priv fn World.debug_newly_tracked(mut w: World, li: u64, subscription: u32, i: u64) -> Vec<i64> {
+    let key = debug_initial_key(subscription, w.players[i].entity_id)
+    let had: Set<i64> = match w.debug_sync[li].initial.get_view(key) { .Some(s) => s.to_owned(), .None => Set.new() }
+    let now: Set<i64> = Set.new()
+    let fresh: Vec<i64> = []
+    for c in w.players[i].sent.items_view() {
+        let _ = now.insert(c)
+        if !had.contains(c) { fresh.push(c) }
+    }
+    w.debug_sync[li].initial.insert(key, now)
+    fresh
+}
+
+/// LevelDebugSynchronizers.tick for every level.
+pub fn World.tick_debug_synchronizers(mut w: World, mut out: Vec<Outgoing>) {
+    while w.debug_sync.len() < w.levels.len() { w.debug_sync.push(DebugSync {}) }
+    let handled = [
+        vanilla.id.debug_subscription.POIS, vanilla.id.debug_subscription.VILLAGE_SECTIONS,
+        vanilla.id.debug_subscription.STRUCTURES, vanilla.id.debug_subscription.RAIDS,
+    ]
+    for li in 0..w.levels.len() {
+        let awake = handled.any({ s => !w.debug_subscribers(li, s).is_empty() })
+        if !awake {
+            w.debug_sync[li] = DebugSync {}
+            continue
+        }
+        w.sync_debug_pois(li, mut out)
+        w.sync_debug_chunk_source(li, vanilla.id.debug_subscription.STRUCTURES, mut out)
+        w.sync_debug_chunk_source(li, vanilla.id.debug_subscription.RAIDS, mut out)
+        let live: Vec<i64> = []
+        for s in handled {
+            for i in w.debug_subscribers(li, s) { live.push(debug_initial_key(s, w.players[i].entity_id)) }
+        }
+        let gone: Vec<i64> = [k for k in w.debug_sync[li].initial.keys() if !live.contains(k)]
+        for k in gone { let _ = w.debug_sync[li].initial.remove(k) }
+    }
+}
+
+/// PoiSynchronizer and VillageSectionSynchronizer.
+priv fn World.sync_debug_pois(mut w: World, li: u64, mut out: Vec<Outgoing>) {
+    let pois_id = vanilla.id.debug_subscription.POIS
+    let village_id = vanilla.id.debug_subscription.VILLAGE_SECTIONS
+    let poi_watchers = w.debug_subscribers(li, pois_id)
+    let village_watchers = w.debug_subscribers(li, village_id)
+    if poi_watchers.is_empty() && village_watchers.is_empty() {
+        w.debug_sync[li].pois = Map.new()
+        return
+    }
+    let tracked: Set<i64> = Set.new()
+    for i in poi_watchers { for c in w.players[i].sent.items_view() { let _ = tracked.insert(c) } }
+    for i in village_watchers { for c in w.players[i].sent.items_view() { let _ = tracked.insert(c) } }
+    let changes: Vec<(core.BlockPos, Option<world.PoiRecord>)> = []
+    for c in tracked.items_view() {
+        let now = debug_chunk_pois(w.levels[li].level, world.key_x(c), world.key_z(c))
+        if w.debug_sync[li].pois.get_view(c) is .Some(before) {
+            for b in before {
+                if !now.any({ n => n.pos == b.pos }) { changes.push((b.pos, .None)) }
+            }
+            for n in now {
+                if !before.any({ b => b == n }) { changes.push((n.pos, .Some(n))) }
+            }
+        }
+        w.debug_sync[li].pois.insert(c, now)
+    }
+    let stale: Vec<i64> = [k for k in w.debug_sync[li].pois.keys() if !tracked.contains(k)]
+    for k in stale { let _ = w.debug_sync[li].pois.remove(k) }
+    for i in poi_watchers {
+        let packets: Vec<Vec<u8>> = []
+        let key = debug_initial_key(pois_id, w.players[i].entity_id)
+        let known = w.debug_sync[li].initial.contains(key)
+        for (pos, record) in changes {
+            let c = world.chunk_key(pos.x >> 4, pos.z >> 4)
+            if !known || !w.players[i].sent.contains(c) { continue }
+            let update = match record {
+                .Some(r) => debug_poi_update(r),
+                .None => protocol.DebugUpdate { subscription: pois_id, value: .None },
+            }
+            packets.push(debug_block_value(pos, update))
+        }
+        for c in w.debug_newly_tracked(li, pois_id, i) {
+            for r in debug_chunk_pois(w.levels[li].level, world.key_x(c), world.key_z(c)) {
+                packets.push(debug_block_value(r.pos, debug_poi_update(r)))
+            }
+        }
+        if !packets.is_empty() { send(w.core, mut out, w.players[i].conn, packets) }
+    }
+    for i in village_watchers {
+        let packets: Vec<Vec<u8>> = []
+        let key = debug_initial_key(village_id, w.players[i].entity_id)
+        let known = w.debug_sync[li].initial.contains(key)
+        for (pos, _) in changes {
+            if !known { break }
+            for (center, p) in w.village_section_packets(li, pos) {
+                if w.players[i].sent.contains(world.chunk_key(center.x >> 4, center.z >> 4)) { packets.push(p.clone()) }
+            }
+        }
+        for c in w.debug_newly_tracked(li, village_id, i) {
+            for r in debug_chunk_pois(w.levels[li].level, world.key_x(c), world.key_z(c)) {
+                for (_, p) in w.village_section_packets(li, r.pos) { packets.push(p.clone()) }
+            }
+        }
+        if !packets.is_empty() { send(w.core, mut out, w.players[i].conn, packets) }
+    }
+}
+
+/// LevelChunk.registerDebugValues: the structure starts of the chunk (only a chunk with starts
+/// has the source), or the centers of the level's raids in the chunk (every chunk).
+priv fn World.debug_chunk_source_value(w: World, li: u64, subscription: u32, c: i64) -> Option<protocol.DebugValue> {
+    let (cx, cz) = (world.key_x(c), world.key_z(c))
+    if subscription == vanilla.id.debug_subscription.RAIDS {
+        let centers: Vec<core.BlockPos> = []
+        for r in w.levels[li].entities.raids.list {
+            if (r.center.x >> 4) == cx && (r.center.z >> 4) == cz { centers.push(r.center) }
+        }
+        return .Some(.Raids(centers))
+    }
+    let .Some(chunk) = w.levels[li].level.chunks.get_view(c) else { return .None }
+    let .Some(structures) = chunk.structures else { return .None }
+    let .Some(starts) = structures.get_compound("starts") else { return .None }
+    let out: Vec<protocol.DebugStructure> = []
+    for e in starts.entries() {
+        let .Some(start) = e.value.as_compound() else { continue }
+        if (start.get_str("id") ?? "") == "INVALID" { continue }
+        let pieces: Vec<protocol.DebugStructurePiece> = []
+        if start.get_list("Children") is .Some(children) {
+            for child in children {
+                let .Some(pc) = child.as_compound() else { continue }
+                let .Some(bb) = debug_bounds(pc) else { continue }
+                pieces.push(protocol.DebugStructurePiece { bounds: bb, is_start: pieces.is_empty() })
+            }
+        }
+        if pieces.is_empty() { continue }
+        let bounds = protocol.BoundingBox { min: pieces[0].bounds.min, max: pieces[0].bounds.max }
+        for p in pieces {
+            bounds.min = core.BlockPos { x: std.num.min(bounds.min.x, p.bounds.min.x), y: std.num.min(bounds.min.y, p.bounds.min.y), z: std.num.min(bounds.min.z, p.bounds.min.z) }
+            bounds.max = core.BlockPos { x: std.num.max(bounds.max.x, p.bounds.max.x), y: std.num.max(bounds.max.y, p.bounds.max.y), z: std.num.max(bounds.max.z, p.bounds.max.z) }
+        }
+        // Structure.adjustBoundingBox: a structure with terrain adaptation grows by 12.
+        if structure_adapts_terrain(e.key) {
+            bounds.min = core.BlockPos { x: bounds.min.x - 12, y: bounds.min.y - 12, z: bounds.min.z - 12 }
+            bounds.max = core.BlockPos { x: bounds.max.x + 12, y: bounds.max.y + 12, z: bounds.max.z + 12 }
+        }
+        out.push(protocol.DebugStructure { bounds, pieces })
+    }
+    if out.is_empty() { return .None }
+    .Some(.Structures(out))
+}
+
+priv fn debug_bounds(c: nbt.Compound) -> Option<protocol.BoundingBox> {
+    let .Some(.IntArray { value }) = c.get("BB") else { return .None }
+    if value.len() != 6 { return .None }
+    .Some(protocol.BoundingBox {
+        min: core.BlockPos { x: value[0], y: value[1], z: value[2] },
+        max: core.BlockPos { x: value[3], y: value[4], z: value[5] },
+    })
+}
+
+priv fn structure_adapts_terrain(id: str) -> bool {
+    let .Some(text) = vanilla.data.get("worldgen/structure", worldgen.full_id(id)) else { return false }
+    let adaptation = (try { std.json.Cursor.new(std.bytes.of_str(text)).field("terrain_adaptation")?.as_str()? }).ok() ?? "none"
+    adaptation != "none"
+}
+
+/// SourceSynchronizer for a chunk source: each tick a changed value goes to the subscribers that
+/// track the chunk, and a newly tracked chunk sends the last value.
+priv fn World.sync_debug_chunk_source(mut w: World, li: u64, subscription: u32, mut out: Vec<Outgoing>) {
+    let watchers = w.debug_subscribers(li, subscription)
+    let store = debug_initial_key(subscription, 0)
+    if watchers.is_empty() {
+        let _ = w.debug_sync[li].chunk_values.remove(store)
+        return
+    }
+    let last: Map<i64, protocol.DebugValue> = match w.debug_sync[li].chunk_values.get_view(store) { .Some(m) => m.to_owned(), .None => Map.new() }
+    let tracked: Set<i64> = Set.new()
+    for i in watchers { for c in w.players[i].sent.items_view() { let _ = tracked.insert(c) } }
+    let changed: Vec<i64> = []
+    for c in tracked.items_view() {
+        let .Some(value) = w.debug_chunk_source_value(li, subscription, c) else { continue }
+        let same = match last.get_view(c) { .Some(old) => old.to_owned() == value, .None => false }
+        if !same {
+            last.insert(c, value)
+            changed.push(c)
+        }
+    }
+    for i in watchers {
+        let packets: Vec<Vec<u8>> = []
+        let key = debug_initial_key(subscription, w.players[i].entity_id)
+        let known = w.debug_sync[li].initial.contains(key)
+        let fresh = w.debug_newly_tracked(li, subscription, i)
+        for c in changed {
+            if !known || fresh.contains(c) || !w.players[i].sent.contains(c) { continue }
+            let .Some(v) = last.get_view(c) else { continue }
+            packets.push(debug_chunk_value(c, protocol.DebugUpdate { subscription, value: .Some(v.to_owned()) }))
+        }
+        for c in fresh {
+            let .Some(v) = last.get_view(c) else { continue }
+            packets.push(debug_chunk_value(c, protocol.DebugUpdate { subscription, value: .Some(v.to_owned()) }))
+        }
+        if !packets.is_empty() { send(w.core, mut out, w.players[i].conn, packets) }
+    }
+    w.debug_sync[li].chunk_values.insert(store, last)
+}

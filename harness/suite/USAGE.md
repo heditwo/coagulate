@@ -501,15 +501,59 @@ to check an independent image ID. This checks both result files,
 all setup replies, one match per selector, the UUIDs, and the typed
 position, motion and rotation at ticks 0, 1, 4 and 20. For boats and
 rafts, the summon reply and each read must use the same vehicle name
-as the vanilla capture. A successful
-check confirms the reads only. Entity data can still differ between
-lanes, and the saved worlds need a separate check.
+as the vanilla capture.
+
+For a scheduled summon, replace `--batch` and `--size` with
+`--selection-sha256 SELECTION_SHA256`. Use the pinned scheduler and
+the numbered batch folder. The check rebuilds the schedule and verifies
+the probe inputs and both copies of the scenario.
+
+Add `--saved-vectors` to check each lane against its own tick 20 read.
+The saved entity must be in the correct chunk and have the same type,
+UUID and tags. The check compares the exact NBT types and bits for
+position, motion and rotation. It rejects duplicate matches, including
+passengers. A successful check does not establish equality between lanes.
 
 Use `python3 -m harness.suite.parity_report all RUN1/parity.json RUN2/parity.json`
 to check all groups together. Supply results from each batch once.
 The report counts omitted groups as missing. It adds registry and group
 totals. Entry names include the registry, so an item and a block with
 the same name have separate results. Class totals include every group.
+
+For a scheduled command, use the scheduler from the pinned commit:
+
+```
+python3 -m harness.suite.command_reads RESULTS/0011 --selection-sha256 SELECTION_SHA256 --candidate-image IMAGE_ID
+```
+
+Use the SHA-256 of the original `selection.json` file and the expected
+Docker image ID. The reader checks the generated command, both scenarios,
+frozen clocks, login, trace barriers and saved players. It prints the
+original status and both raw RCON replies. A stored pass requires
+complete reads, equal normalized replies and no differences.
+An empty reference reply is
+shown only for a recorded missing read. Exit 1 means missing evidence.
+Exit 0 confirms the evidence check. The batch can still have differences.
+
+To check an active cycle, use the scheduler from the pinned commit:
+
+```
+python3 -m harness.suite.cycle_reads RESULTS SELECTION_SHA256 --through 67
+```
+
+Supply the SHA-256 of the original `selection.json` file and the last
+completed slot (inclusive, starting at zero). The audit rebuilds the
+schedule, checks compact layouts and compares both result rosters.
+It checks each recorded status and difference count against the missing
+read lists, run errors and difference owners. Missing evidence takes
+precedence. A direct failure has at least one difference assigned to
+the probe. A shared failure has only batch-wide differences.
+A batch error takes precedence over any results in the same slot.
+Later slots count as unstarted. The earliest slot below 10% missing
+assumes complete evidence from all later batches. A null value means
+that the remaining batches cannot reach the target. The audit checks
+image ID format only. It does not verify binaries, replay traces or
+publish scores.
 
 ## Select coverage
 
@@ -669,6 +713,12 @@ tick before the query counts as compared or equal. If either tick-0 clock
 is invalid, no observations count. A later invalid clock excludes that tick.
 The game time must be a signed 64-bit integer in decimal form with
 ASCII digits. Leading zeros, a plus sign and negative zero are invalid.
+
+From evidence version 11, each comparison report must contain the JSON
+Boolean `self_test`. It must be true for two reference lanes and false
+for a candidate run. Older recordings can omit this field. If present,
+it must agree with the requested mode.
+
 Version 10 uses the joinkit main-thread barrier. Each player must receive
 one ordered System Chat packet with the exact `harness-barrier-` step ID
 from join until leave. Reserve this prefix for the driver. A Pong cannot

@@ -1,5 +1,6 @@
 """Check recovery without running a lab or waiting for a network connection."""
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,7 +14,8 @@ from harness.diff import parity_collect
 class LauncherTest(unittest.TestCase):
     def test_transfer_helper_stays_separate_from_the_pinned_source(self):
         for archived, busy in ((False, ""), (True, ""), ("old", ""), (True, "edge"), (True, "spawn"),
-                               (True, "upload")):
+                               (True, "upload"), (True, "retry"), (True, "killed"), (True, "compile"),
+                               (True, "expired")):
             with self.subTest(archived=archived, busy=busy), TemporaryDirectory() as directory:
                 root = Path(directory)
                 tools = root / ".local/share/coagulate/bin"
@@ -22,15 +24,31 @@ class LauncherTest(unittest.TestCase):
                     "git": 'case "$*" in *--show-toplevel*) pwd;; archive*) tar -C archive -cf - .;; *) echo 12345678;; esac',
                     "blood": """
                         set -eu
+                        echo "$PWD" >> "$HOME/builds"
+                        if [[ "$BUSY" == compile ]]; then exit 1; fi
+                        if [[ "$BUSY" == killed || "$BUSY" == expired ||
+                              ( "$BUSY" == retry && ! -f "$HOME/first" ) ]]; then
+                            touch "$HOME/first"
+                            echo partial > "$4"
+                            exit 137
+                        fi
+                        test ! -e "$4"
                         touch "$4"
                         printf 'exit 99\n' >> "$HOME/launcher.sh"
                         echo 'raise SystemExit(98)' > "$HOME/harness/diff/parity_collect.py"
+                    """,
+                    "date": """
+                        if [[ "$BUSY" == expired && -e "$HOME/first" && "$1" == +%s ]]; then
+                            echo 9999999999
+                        else
+                            exec /usr/bin/date "$@"
+                        fi
                     """,
                     "x570-run": """
                         set -eu
                         mkdir -p "$HOME/$5" "$HOME/locks"
                         cp "$HOME"/.cache/coagulate/scratch/harness/parity-cycle/*/source.tar "$HOME/$5/"
-                        if [[ -n "$BUSY" ]]; then
+                        if [[ "$BUSY" == edge || "$BUSY" == spawn ]]; then
                             exec 7>>"$HOME/locks/compose-coagulate-harness-$BUSY.lock"
                             flock -n 7
                             exec "${@:1:7}" "$(($(date +%s) + 1))"
@@ -64,9 +82,16 @@ class LauncherTest(unittest.TestCase):
                 result = subprocess.run(["bash", script], cwd=root, timeout=10,
                                         env={"HOME": str(root), "PATH": "/usr/bin:/bin", "MISE_QUIET": "1", "BUSY": busy})
                 run, = (root / ".cache/coagulate/scratch/harness/parity-cycle").glob("*-12345678")
-                self.assertEqual(result.returncode, 23 if busy == "upload" else 75 if busy else 0)
-                self.assertEqual((root / "started").exists(), not busy)
-                if busy:
+                attempts = 2 if busy in ("retry", "killed") else 1
+                self.assertEqual((root / "builds").read_text().splitlines(), [str(run / "source")] * attempts)
+                expected = {"upload": 23, "edge": 75, "spawn": 75, "killed": 137, "compile": 1, "expired": 124}
+                self.assertEqual(result.returncode, expected.get(busy, 0))
+                self.assertEqual((root / "started").exists(), busy not in expected)
+                if busy in ("killed", "compile", "expired"):
+                    self.assertFalse((root / "transfers").exists())
+                    self.assertFalse((run / "published").exists())
+                    continue
+                if busy in expected:
                     self.assertFalse((run / "published").exists())
                     self.assertEqual(len((root / "transfers").read_text().splitlines()), 1)
                     continue
@@ -79,6 +104,33 @@ class LauncherTest(unittest.TestCase):
                 self.assertIn("source.tar", upload)
                 self.assertIn("results/latest.json", download)
                 self.assertIn("results/sample.json", download)
+
+
+@unittest.skipUnless(shutil.which("rsync"), "requires rsync")
+class TransferContentsTest(unittest.TestCase):
+    def test_equal_sizes_and_timestamps_do_not_hide_stale_files(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        local, remote = root / "local", root / "remote"
+        local.mkdir()
+        (remote / "results").mkdir(parents=True)
+        pairs = [(local / "source.tar", remote / "source.tar")]
+        pairs.extend((remote / "results" / name, local / name) for name in ("latest.json", "sample.json"))
+        for source, target in pairs:
+            source.write_bytes(b"current")
+            target.write_bytes(b"expired")
+            for path in (source, target):
+                os.utime(path, (1000, 1000))
+
+        run = subprocess.run
+
+        def local_rsync(command, **options):
+            return run([arg.removeprefix("hedi@x570:") for arg in command], **options)
+
+        with patch.object(parity_collect.subprocess, "run", side_effect=local_rsync):
+            self.assertEqual(parity_collect.upload(local, remote, float("inf")), 0)
+            self.assertEqual(parity_collect.collect(local, remote, 0, float("inf")), 0)
+        for source, target in pairs:
+            self.assertEqual(target.read_bytes(), source.read_bytes())
 
 
 class CollectionTest(unittest.TestCase):
@@ -97,7 +149,7 @@ class CollectionTest(unittest.TestCase):
         self.clock.sleep.assert_called_once_with(60)
         self.assertEqual([call.kwargs["timeout"] for call in self.transfer.call_args_list], [90, 30])
         for call in self.transfer.call_args_list:
-            self.assertEqual(call.args[0], ["rsync", "--mkpath", "--timeout=60", "-a",
+            self.assertEqual(call.args[0], ["rsync", "--mkpath", "--timeout=60", "-a", "--checksum",
                                             "run/source.tar", "hedi@x570:archive/"])
 
     def test_expired_upload_never_starts(self):
@@ -110,7 +162,7 @@ class CollectionTest(unittest.TestCase):
         self.assertEqual(self.clock.sleep.call_count, 2)
         self.assertEqual(self.transfer.call_count, 3)
         for attempt in self.transfer.call_args_list:
-            self.assertEqual(attempt.args[0], ["rsync", "--timeout=60", "-a",
+            self.assertEqual(attempt.args[0], ["rsync", "--timeout=60", "-a", "--checksum",
                              "hedi@x570:archive/results/latest.json", "hedi@x570:archive/results/sample.json", "run/"])
 
     def test_lab_failure_and_incomplete_success_do_not_retry(self):

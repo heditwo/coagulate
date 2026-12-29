@@ -26,8 +26,18 @@ fi
     cd "$run/source"
     python3 tools/codegen/gen.py --no-datagen
     mkdir -p harness/coagulate/bin
-    blood build coagulate.main -o harness/coagulate/bin/coagulate
-    sha256sum harness/coagulate/bin/coagulate
+    binary=harness/coagulate/bin/coagulate
+    for attempt in 1 2; do
+        remaining=$((deadline - $(date +%s)))
+        (( remaining > 0 )) || exit 124
+        status=0
+        timeout "$remaining" blood build coagulate.main -o "$binary" || status=$?
+        if (( status == 0 )); then break; fi
+        echo "Build attempt $attempt exited with status $status" >&2
+        if (( status != 137 || attempt == 2 )); then exit "$status"; fi
+        rm -f "$binary"
+    done
+    sha256sum "$binary"
 ) >"$run/build.log" 2>&1
 tar -C "$run/source" -cf "$run/source.tar" .
 checksum=$(sha256sum "$run/source.tar" | cut -d' ' -f1)

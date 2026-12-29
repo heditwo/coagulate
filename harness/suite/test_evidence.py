@@ -131,7 +131,7 @@ class EvidenceControls(unittest.TestCase):
         self.case.mkdir()
         (self.case / "scenario.json").write_text(json.dumps(scenario))
         entry = {"scenario": scenario["name"], "ok": True, "unknown": []}
-        report = {"ok": True, "scenarios": [entry]}
+        report = {"ok": True, "self_test": "--self" in cmd, "scenarios": [entry]}
         (self.folder / "report.json").write_text(json.dumps(report))
         for lane in ("java-ref", "coagulate"):
             (self.evidence / f"sites-{lane}.txt").write_text("\n".join(sorted(lab.REQUIRED_SEED_SITES)))
@@ -201,6 +201,45 @@ class EvidenceControls(unittest.TestCase):
         self.assertEqual(lab.lane_seconds(scenario), 319)
         self.assertEqual(lab.lane_seconds(scenario | {"client": "vanilla"}), 619)
 
+    def test_live_mode_must_match_both_drivers(self):
+        for self_test in (True, False):
+            for value in (not self_test, 0, 1, None, "false", "absent"):
+                with self.subTest(self_test=self_test, value=value), tempfile.TemporaryDirectory() as tmp:
+                    self.out = Path(tmp)
+
+                    def corrupt():
+                        if not self_test:
+                            (self.evidence / "sites-coagulate.txt").unlink()
+                            self.change_lane("coagulate", lambda data: data.update(server="coagulate"))
+                        path = self.folder / "report.json"
+                        report = json.loads(path.read_text())
+                        if value == "absent":
+                            del report["self_test"]
+                        else:
+                            report["self_test"] = value
+                        path.write_text(json.dumps(report))
+
+                    self.corrupt = corrupt
+                    self.assertNotEqual(self.run_case(self_test=self_test), 0)
+                    self.assertIn("Wrong comparison mode", (self.out / "results.jsonl").read_text())
+
+    def assert_replay_mode(self, image=None):
+        path = self.folder / "report.json"
+        saved = path.read_text()
+        report = json.loads(saved)
+        self.assertIs(report.pop("self_test"), image is None)
+        for change in ({}, {"self_test": image is not None}, {"self_test": 0}, {"self_test": 1},
+                       {"self_test": None}, {"self_test": "true"}):
+            path.write_text(json.dumps(report | change))
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Wrong comparison mode"):
+                proof.check_run(self.out, candidate_image=image)
+        path.write_text(saved)
+
+    def test_self_replay_requires_explicit_reference_mode(self):
+        self.assertEqual(self.run_case(), 0)
+        self.assert_replay_mode()
+        self.assertEqual(proof.check_run(self.out)["review"]["observations"], 2)
+
     def test_candidate_replay_requires_image_seed_and_distinct_servers(self):
         image = "sha256:" + "1" * 64
 
@@ -217,6 +256,7 @@ class EvidenceControls(unittest.TestCase):
         result = proof.check_run(self.out, candidate_image=image)
         self.assertEqual(result["candidate_image"], image)
         self.assertEqual(result["areas"]["review"]["observations"], 2)
+        self.assert_replay_mode(image)
         for wrong in (None, "sha256:1", "sha256:" + "2" * 64):
             with self.assertRaises(ValueError):
                 proof.check_run(self.out, candidate_image=wrong)
@@ -699,6 +739,13 @@ class EvidenceControls(unittest.TestCase):
         with patch.object(suite, "EVIDENCE_VERSION", 10), patch.object(lab, "EVIDENCE_VERSION", 10), \
                 patch.object(proof, "EVIDENCE_VERSION", 10):
             self.assertEqual(self.run_case(), 0)
+            report = self.folder / "report.json"
+            legacy = json.loads(report.read_text())
+            del legacy["self_test"]
+            report.write_text(json.dumps(legacy | {"self_test": False}))
+            with self.assertRaisesRegex(ValueError, "Wrong comparison mode"):
+                proof.check_run(self.out)
+            report.write_text(json.dumps(legacy))
             self.assertEqual(proof.check_run(self.out)["review"]["observations"], 2)
             for driver in ({"exit_code": 0}, {"exit_code": 0, "barrier": "suite"}):
                 (self.folder / "driver.json").write_text(json.dumps(driver))

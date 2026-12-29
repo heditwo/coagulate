@@ -6,6 +6,13 @@ from pathlib import Path
 import sys
 
 
+def positive_seconds(text):
+    seconds = float(text)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("Expected a finite, positive duration")
+    return seconds
+
+
 def stage_counts(text):
     counts = [int(value) for value in text.split(",")]
     if counts[0] <= 0 or counts != sorted(counts):
@@ -21,6 +28,7 @@ def validate(data, server, counts):
     stages = data["stages"]
     if not isinstance(stages, list) or len(stages) != len(counts):
         raise ValueError(f"Expected stages {counts}")
+    previous_late = 0
     for index, (stage, count) in enumerate(zip(stages, counts), 1):
         if type(stage["bots"]) is not int or stage["bots"] != count:
             raise ValueError(f"Expected {count} bots")
@@ -32,6 +40,9 @@ def validate(data, server, counts):
             late = sample.get("late_ticks") if isinstance(sample, dict) else None
             if type(late) is not int or late < 0:
                 raise ValueError(f"Invalid late_ticks in stage {index}")
+            if late < previous_late:
+                raise ValueError(f"late_ticks decreased in stage {index}")
+            previous_late = late
             for field in ("bots", "alive"):
                 if type(sample[field]) is not int or sample[field] != count:
                     raise ValueError(f"Expected {count} active bots, got {field}={sample[field]}")
@@ -53,13 +64,24 @@ def validate(data, server, counts):
         raise ValueError("Expected distinct bot names in the join report")
 
 
-def summarize(out, servers, counts):
+def summarize(out, servers, counts, *, require_exit=False):
     # Only the host has the suite modules. The swarm container shares validate().
     from harness.suite.records import read_json
 
     summary = {}
     failed = False
     for server in servers:
+        errors = []
+        path = out / f"{server}.exit"
+        if require_exit or path.exists():
+            try:
+                code = read_json(path.read_text())
+                if type(code) is not int or not 0 <= code <= 255:
+                    raise ValueError("Invalid runner exit code")
+                if code:
+                    errors.append(f"Load runner exited with code {code}")
+            except (OSError, ValueError) as error:
+                errors.append(str(error))
         try:
             data = read_json((out / f"{server}.json").read_text())
             validate(data, server, counts)
@@ -70,10 +92,11 @@ def summarize(out, servers, counts):
                  "alive": [s["alive"] for s in stage["samples"]],
                  "late_ticks": stage["samples"][-1]["late_ticks"]}
                 for stage in data["stages"]]
-            summary[server + "_errors"] = []
         except (OSError, ValueError, TypeError, KeyError, OverflowError) as error:
+            errors.append(str(error))
+        summary[server + "_errors"] = errors
+        for error in errors:
             failed = True
-            summary[server + "_errors"] = [str(error)]
             print(f"{server}: {error}", file=sys.stderr)
     text = json.dumps(summary, indent=1, allow_nan=False)
     (out / "summary.json").write_text(text + "\n")
@@ -82,4 +105,4 @@ def summarize(out, servers, counts):
 
 
 if __name__ == "__main__":
-    sys.exit(summarize(Path(sys.argv[1]), sys.argv[3:], stage_counts(sys.argv[2])))
+    sys.exit(summarize(Path(sys.argv[1]), sys.argv[3:], stage_counts(sys.argv[2]), require_exit=True))

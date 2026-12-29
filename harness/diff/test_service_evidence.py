@@ -75,11 +75,49 @@ class ServiceEvidenceTest(unittest.TestCase):
         self.assertEqual(raised.exception.differences, [{"kind": "run", "error": str(runner)}])
         self.assertEqual(capture.call_args.args[2], raised.exception.differences)
 
+    def test_failed_reset_does_not_inspect_previous_container(self):
+        self.check_failed_reset(None)
+
+    def test_only_current_startup_failure_has_diagnostics(self):
+        self.check_failed_reset("coagulate")
+
+    def check_failed_reset(self, current):
+        def compose(*command, **options):
+            if command[0] == "rm" and command[-1] != current:
+                raise RuntimeError("reset failed")
+            if command[0] == "up":
+                self.assertEqual(command[-1], current)
+                raise RuntimeError("startup failed")
+
+        def observe(*args):
+            raise ValueError("no observations")
+
+        self.compose.side_effect = compose
+        with (patch.object(lab, "prepare", return_value=({"name": "demo", "steps": []}, {}, observe)),
+              patch.object(lab.orchestrate, "lock_project"),
+              patch.object(lab.orchestrate.render, "render", return_value="test"),
+              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1)),
+              patch.object(lab, "comparison_differences", return_value=[{"kind": "run", "key": "startup"}]),
+              patch.object(lab, "candidate_image_id", return_value=None) as inspect,
+              patch.object(lab, "capture_service") as capture):
+            _, differences, image = lab.run([{"registry": "item"}], self.root / "batch")
+        self.assertEqual([c.args[2] for c in self.compose.call_args_list if c.args[0] == "rm"],
+                         list(lab.orchestrate.SERVERS))
+        self.assertEqual(inspect.call_count, int(current == "coagulate"))
+        self.assertEqual([c.args[1] for c in capture.call_args_list], [current] if current else [])
+        self.assertIsNone(image)
+        self.assertTrue(differences)
+        self.assertEqual(self.compose.call_args.args, ("--profile", "diff", "down", "-v"))
+
     def test_stop_before_image_check_still_tears_down(self):
+        def stop(args, *_):
+            args.current_services.update(lab.orchestrate.SERVERS)
+            raise RuntimeError("service stopped")
+
         scenario = {"name": "debug", "steps": []}
         with (patch.object(lab, "prepare", return_value=(scenario, {}, None)),
               patch.object(lab.orchestrate, "lock_project"),
-              patch.object(lab.orchestrate, "run_locked", side_effect=RuntimeError("service stopped")),
+              patch.object(lab.orchestrate, "run_locked", side_effect=stop),
               patch.object(lab, "capture_service", side_effect=[OSError("no logs"), None]) as capture,
               patch.object(lab.sys, "stderr")):
             lanes, differences, image = lab.run([], self.root / "batch")

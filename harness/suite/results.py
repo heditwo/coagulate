@@ -22,7 +22,7 @@ from .sound import SADDLE_CASES, command_pitch, pitches, saddle_sounds
 from .trace import barrier_failure, client_barrier_failure, complete_trace
 from .trees import check_tree, compare_trees, setup_reply, tree_box
 
-EVIDENCE_VERSION = 10 if hasattr(wire, "barrier_marker") else 9
+EVIDENCE_VERSION = 11 if hasattr(wire, "barrier_marker") else 9
 POSITIVE_COUNT = re.compile(r"Test passed\. Count: [1-9][0-9]*")
 SETUP_ENTITY = re.compile(r"execute if entity @e\[type=(?:minecraft:)?[a-z0-9_]+,tag=[a-zA-Z0-9_-]+\]")
 TAGGED_ENTITY = re.compile(r"data get entity @e\[tag=([a-zA-Z0-9_-]+),limit=1\]")
@@ -133,6 +133,12 @@ def candidate_lane(folder):
     if not (folder / "coagulate").exists() and (folder / "coagula").is_dir():
         return "coagula"
     return "coagulate"
+
+
+def suite_comparison(report, name, *, self_test, version):
+    if (version >= 11 or "self_test" in report) and report.get("self_test") is not self_test:
+        raise ValueError(f"Wrong comparison mode for {name}")
+    return comparison(report, name)
 
 
 def comparison(report, name):

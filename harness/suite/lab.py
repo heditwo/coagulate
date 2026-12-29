@@ -13,7 +13,7 @@ from harness.project_lock import lock_project
 from .records import read_json
 from .coverage.recording import check_sessions, session
 from .coverage.report import check_gaps, report_data
-from .results import EVIDENCE_VERSION, comparison, same_input
+from .results import EVIDENCE_VERSION, same_input, suite_comparison
 from .scenario import CACHE, HARNESS, HERE
 
 AGENTS = CACHE / "suite"
@@ -232,7 +232,7 @@ def execute(out, scenario, env, self_test, verify_agent=False, coverage=False):
         raise ValueError("The harness used a different scenario")
     report_path = folder / "report.json"
     report = read_json(report_path.read_text())
-    diffs, passed = comparison(report, scenario["name"])
+    diffs, passed = suite_comparison(report, scenario["name"], self_test=self_test, version=EVIDENCE_VERSION)
     if passed and not result.returncode:
         report["evidence_version"] = EVIDENCE_VERSION
         report_path.write_text(json.dumps(report, indent=2))

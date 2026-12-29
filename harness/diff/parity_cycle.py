@@ -12,12 +12,14 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 import time
 import traceback
 
 from harness.diff import parity_lab, parity_map, parity_sample, parity_schedule
 from harness.suite import batch_reads, block_pads, parity_report
 from harness.suite.parity_map import TIMED_BLOCK_VARIANTS
+from harness.suite.records import same_input
 
 MIN_AVAILABLE_KIB = 2 * 1024**2
 
@@ -53,6 +55,24 @@ def write(path, data):
     temp.replace(path)
 
 
+def write_checked_batch(folder, report, probes, image):
+    # A recursive scan of results must not find unverified parity.json files.
+    with TemporaryDirectory(dir=folder.parent.parent, prefix=".pending-batch-") as directory:
+        pending = Path(directory)
+        batch = pending / "batch.json"
+        parity = pending / "parity.json"
+        write(batch, report)
+        write(parity, report["parity"])
+        try:
+            batch_reads.check_roster(pending, probes, image)
+            batch = batch.replace(folder / "batch.json")
+            parity.replace(folder / "parity.json")
+        except Exception:
+            batch.replace(folder / "rejected-batch.json")
+            parity.replace(folder / "rejected-parity.json")
+            raise
+
+
 def verify_binary(image, digest):
     result = subprocess.check_output(["docker", "run", "--rm", "--network", "none", "--pull", "never",
                                       "--entrypoint", "sha256sum", image, "/usr/local/bin/coagulate"],
@@ -65,6 +85,21 @@ def run_errors(differences):
     fields = ("server", "key", "phase", "probe_id", "detail", "error")
     return [{key: diff[key] for key in fields if isinstance(diff.get(key), str)}
             for diff in differences if isinstance(diff, dict) and diff.get("kind") == "run"]
+
+
+def incomplete_evidence(report):
+    details = {row["id"]: {"reason": "incomplete_evidence", "missing_reads_by_server": {}}
+               for row in report["parity"] if row["status"] == "missing"}
+    if not details:
+        return details
+    for server, reads in report["missing_reads_by_server"].items():
+        for key, phase, tick in reads:
+            details[key]["missing_reads_by_server"].setdefault(server, []).append([phase, tick])
+    failures = [i for i, diff in enumerate(report["differences"]) if diff["kind"] == "run"]
+    if failures:
+        for detail in details.values():
+            detail["batch_run_error_indices"] = failures
+    return details
 
 
 def run(out, commit, deadline):
@@ -109,23 +144,25 @@ def run(out, commit, deadline):
         print(folder, queue, index, len(probes), flush=True)
         diffs = []
         try:
-            if probes[0]["registry"] == "block" and probes[0]["variant"] in TIMED_BLOCK_VARIANTS:
+            compact = probes[0]["registry"] == "block" and probes[0]["variant"] in TIMED_BLOCK_VARIANTS
+            if compact:
                 parity_lab.validate_block_inputs(probes, probes[0]["variant"])
                 probes = block_pads.compact_batch(probes)
                 write(out / f"{number:04d}-layout.json", [{"id": p["id"], "pos": p["pos"]} for p in probes])
-                lanes, diffs, image = parity_lab.run(probes, folder, compact=True)
-            else:
-                lanes, diffs, image = parity_lab.run(probes, folder)
+            execution = deepcopy(probes)
+            options = {"compact": True} if compact else {}
+            lanes, diffs, image = parity_lab.run(execution, folder, **options)
+            if not same_input(execution, probes):
+                raise ValueError("Runner changed the probe roster")
             if image is None:
                 raise ValueError("no running candidate image")
             if image not in verified:
                 verify_binary(image, digest)
                 verified.add(image)
-            report = parity_map.batch_report(probes, lanes, diffs)
+            report = parity_map.batch_report(execution, lanes, diffs)
             report["candidate_image_id"] = image
-            write(folder / "batch.json", report)
-            write(folder / "parity.json", report["parity"])
-            batch_reads.check_roster(folder, probes, image)
+            incomplete = incomplete_evidence(report)
+            write_checked_batch(folder, report, probes, image)
             batch = {row["id"]: row["status"] for row in report["parity"]}
         except (*parity_lab.LAB_ERRORS, subprocess.TimeoutExpired, TypeError, AttributeError, StopIteration) as error:
             if isinstance(error, (parity_lab.BatchTimeout, parity_lab.ShutdownError)):
@@ -143,7 +180,7 @@ def run(out, commit, deadline):
         statuses.update(batch)
         for key, status in batch.items():
             if status == "missing":
-                missing[key]["reason"] = "incomplete_evidence"
+                missing[key].update(incomplete[key])
             else:
                 del missing[key]
     counts = Counter(row["reason"] for row in missing.values())
@@ -157,7 +194,8 @@ def run(out, commit, deadline):
         raise RuntimeError("Missing probe IDs disagree with the sample")
     latest["missing_by_reason"] = {reason: counts[reason] for reason in
                                    ("unsupported", "batch_error", "unstarted", "incomplete_evidence")}
-    latest.update(candidate_sha256=digest, started_at=started.isoformat(), stop_reason=stopped,
+    latest.update(cycle_id=out.resolve().parent.name, candidate_sha256=digest,
+                  started_at=started.isoformat(), stop_reason=stopped,
                   unsupported=len(unsupported), verified_rows=len(statuses))
     write(out / "sample.json", sample)
     write(out / "latest.json", latest)

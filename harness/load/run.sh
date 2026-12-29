@@ -3,7 +3,7 @@
 # time, flat lab profile) in stages and walks; RCON 'tick query' and 'docker stats' are sampled.
 # Run it on the x570: x570-run harness/load/run.sh
 # Output: ~/.cache/coagulate/scratch/harness/load/<UTC time>-<suffix>/ (<server>.json, <server>-stats.txt,
-# summary.json). The folder is under scratch/, which x570-run does not sync.
+# <server>.exit, summary.json). The folder is under scratch/, which x570-run does not sync.
 #
 # Environment:
 #   LOAD_SERVERS="java-ref coagulate"   servers, one at a time
@@ -30,7 +30,18 @@ case "${servers[*]}" in
   *) echo "Expected java-ref or coagulate once each" >&2; exit 2 ;;
 esac
 stages="${LOAD_STAGES:-1,5,10,20}"
-python3 -c 'from harness.load.report import stage_counts; import sys; stage_counts(sys.argv[1])' "$stages"
+hold="${LOAD_HOLD:-60}"
+python3 - "$stages" "$hold" <<'PY'
+import sys
+from harness.load.report import positive_seconds, stage_counts
+
+for name, parse, value in (("LOAD_STAGES", stage_counts, sys.argv[1]), ("LOAD_HOLD", positive_seconds, sys.argv[2])):
+    try:
+        parse(value)
+    except ValueError as error:
+        print(f"Invalid {name}: {error}", file=sys.stderr)
+        sys.exit(2)
+PY
 lock_dir="$(python3 -c 'from harness.project_lock import lock_folder; print(lock_folder())')"
 mkdir -p "$lock_dir"
 lock="$lock_dir/compose-$project.lock"
@@ -64,9 +75,12 @@ for server in "${servers[@]}"; do
   ( while docker stats --no-stream --format '{{.CPUPerc}} {{.MemUsage}}' "$container" >> "$out/$server-stats.txt" 2>/dev/null; do
       sleep 5; done ) 9>&- &
   sampler=$!
+  runner_status=0
   compose --profile load run --rm -T load-runner --server "$server" --out "/out/$server.json" \
-    --stages "$stages" --hold "${LOAD_HOLD:-60}" || status=1
+    --stages "$stages" --hold "$hold" || runner_status=$?
   kill "$sampler" 2>/dev/null || true
+  printf '%s\n' "$runner_status" > "$out/$server.exit"
+  if (( runner_status != 0 )); then status=1; fi
   compose logs --no-color "$server" > "$out/$server.log" 2>&1 || true
   compose stop "$server" >/dev/null
 done

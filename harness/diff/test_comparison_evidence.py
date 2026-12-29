@@ -2,7 +2,9 @@
 
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -19,6 +21,98 @@ def result(server):
 
 
 class ComparisonEvidenceTest(unittest.TestCase):
+    def test_only_startup_failures_can_have_current_container_logs(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        source = root / "demo.json"
+        source.write_text(json.dumps({"steps": []}))
+        args = SimpleNamespace(scenarios=[str(source)], servers="coagulate",
+                               self=False, lab_profile=None, verbose=False)
+        for failure in ("rm", "up", "timeout"):
+            out = root / failure
+            lane = out / "demo/coagulate"
+            calls = []
+
+            def compose(*command, **options):
+                calls.append(command[0])
+                if failure == "timeout" and command[0] == "rm":
+                    raise subprocess.TimeoutExpired(command, 5)
+                if command[0] == failure:
+                    raise RuntimeError(f"{failure} failed")
+                if command[0] == "logs":
+                    options["log_file"].write(b"CURRENT" if "up" in calls else b"PREVIOUS")
+
+            with (self.subTest(failure=failure), patch.object(orchestrate, "compose", side_effect=compose),
+                  patch.object(orchestrate.render, "render", return_value="test"),
+                  patch.object(orchestrate.subprocess, "run", return_value=subprocess.CompletedProcess([], 1))):
+                if failure == "timeout":
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        orchestrate.run_locked(args, str(out), {})
+                    self.assertNotIn("logs", calls)
+                    continue
+                self.assertEqual(orchestrate.run_locked(args, str(out), {}), 1)
+                self.assertIn(f"{failure} failed", json.loads((lane / "result.json").read_text())["error"])
+                if failure == "rm":
+                    self.assertNotIn("logs", calls)
+                    self.assertFalse((lane / "server.log").exists())
+                else:
+                    self.assertEqual((lane / "server.log").read_bytes(), b"CURRENT")
+
+    def test_server_logs_are_saved_before_each_lane_is_replaced(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        source = root / "demo.json"
+        source.write_text(json.dumps({"steps": [], "reference_runs": 2}))
+        out = root / "out"
+        args = SimpleNamespace(scenarios=[str(source)], servers="java-ref,coagulate",
+                               self=False, lab_profile=None, verbose=False)
+        labels = ["java-ref", "java-ref-2", "coagulate"]
+        calls = []
+
+        def start(server, env):
+            calls.append(("start", server))
+            if len(calls) == 3:
+                raise RuntimeError("startup failed")
+
+        def compose(*command, **options):
+            if command[0] == "logs":
+                calls.append(("log", command[-1]))
+                options["log_file"].write(f"log {len(calls)}".encode())
+            elif "diff-runner" in command:
+                lane = out / "demo" / Path(command[-1]).name
+                lane.mkdir()
+                data = result(lane.name)
+                if lane.name == "coagulate":
+                    data["steps"][0]["error"] = "lost connection"
+                (lane / "result.json").write_text(json.dumps(data))
+                return subprocess.CompletedProcess(command, 0)
+
+        with (patch.object(orchestrate, "fresh_server", side_effect=start),
+              patch.object(orchestrate, "compose", side_effect=compose),
+              patch.object(orchestrate.render, "render", return_value="test"),
+              patch.object(orchestrate, "collect_traces"),
+              patch.object(orchestrate.subprocess, "run", return_value=subprocess.CompletedProcess([], 1))):
+            self.assertEqual(orchestrate.run_locked(args, str(out), {}), 1)
+        self.assertEqual(calls, [(action, server) for server in ("java-ref", "java-ref", "coagulate")
+                                 for action in ("start", "log")])
+        for number, label in enumerate(labels, 1):
+            self.assertEqual((out / "demo" / label / "server.log").read_text(), f"log {number * 2}")
+
+    def test_log_timeout_retains_partial_output_after_deadline(self):
+        lane = Path(self.enterContext(TemporaryDirectory())) / "coagulate"
+        env = {"COAGULATE_CYCLE_DEADLINE": "1"}
+
+        def timeout(command, **options):
+            self.assertEqual(command, ["docker", "compose", "logs", "--no-color", "coagulate"])
+            self.assertEqual(options["timeout"], 15)
+            self.assertIs(options["env"], env)
+            options["stdout"].write(b"partial")
+            raise subprocess.TimeoutExpired(command, 15)
+
+        with (patch.object(orchestrate, "ensure_rcon_password"),
+              patch.object(orchestrate.subprocess, "run", side_effect=timeout)):
+            orchestrate.save_server_log(lane, "coagulate", env)
+        self.assertEqual((lane / "server.log").read_bytes(), b"partial")
+        self.assertIn("timed out", (lane / "server-log-error.txt").read_text())
+
     def test_reference_volume_failure_stops_before_startup(self):
         env = {"COMPOSE_PROJECT_NAME": "test-cycle", "DOCKER_CONTEXT": "test"}
         with (patch.object(orchestrate, "compose") as compose,
@@ -127,6 +221,8 @@ class ComparisonEvidenceTest(unittest.TestCase):
                     compare_runs.main()
                 self.assertEqual(exit_status.exception.code, code)
                 self.assertEqual(read.call_count, 2)
+                report = json.loads((Path(root) / "report.json").read_text())
+                self.assertIs(report["self_test"], "--self" in args)
 
     def compare(self, reference, candidate, *, extra=None, self_test=False):
         with TemporaryDirectory() as root:

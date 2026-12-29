@@ -38,7 +38,7 @@ Dependencies: `component` (stacks and data components), `item` (stack rules), `w
 | Advancements: tree, layout, visibility, listeners in HashMap order, rewards, Update Advancements | done; first tick byte-equal to vanilla |
 | Recipe book: Recipe Book Add with vanilla entry bodies | done; first tick byte-equal to vanilla |
 | Advancements file (`advancement_file.blood`): save and load in vanilla's order and Gson format | done; criteria and progress order follow Java HashMap, LinkedHashMap and fastutil set order |
-| Location trigger (`trigger_location`, every 20 ticks): biome from the server, block states from the level | done; light, sky and structures are not given to the predicates (Coagulate gap) |
+| Location trigger (`location_trigger.blood`, every 20 ticks): biome and structures from the server, block state, light, sky and smoke from the level | done; Coagulate gap: the biome of the feet block is used for the blocks below the feet |
 | Recipe book in the player data (`recipe_book.blood`): `recipeBook` and the join Recipe Book Settings and Recipe Book Add | done; Coagulate gap: vanilla keeps recipes in identity hash sets with an order that changes between runs, Coagulate keeps the order they came in |
 | Food tick, natural regeneration, set_health, experience and set_experience | done |
 | Use item: books (open_book), equippable swap, eating and drinking | done; bows, crossbows, tridents and the other item uses missing |

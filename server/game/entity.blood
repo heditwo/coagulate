@@ -95,6 +95,7 @@ pub fn World.player_info_of(w: World, p: Player) -> entity.PlayerInfo {
         let .Some(id) = reg.entry_id(e.id) else { continue }
         if id < 64 { info.effect_mask = info.effect_mask | (1u64 << id.to_u64()) }
         if id == vanilla.id.mob_effect.INVISIBILITY { info.invisible = true }
+        if id == vanilla.id.mob_effect.BAD_OMEN { info.bad_omen_amplifier = e.amplifier }
     }
     info
 }
@@ -208,6 +209,8 @@ priv fn World.entity_out_deliveries(mut w: World, li: u64) -> Vec<(u64, Vec<u8>)
             },
             .World(ev) => w.levels[li].level.emit(ev),
             .OutputSignalChanged { pos } => w.levels[li].entities.pending_output_signals.push(pos),
+            // The heart runs with the blocks context when the level's requests drain.
+            .CreakingHeartHurt { pos } => w.levels[li].level.request_entity(.CreakingHeartHurt { x: pos.x, y: pos.y, z: pos.z }),
             .DragonFight(r) => w.apply_end_fight_request(li, r),
             .VanillaCrash { entity, reason } => w.core.logs.push("Entity ${entity}: ${reason} (vanilla stops the server here)"),
             .GameEvent(post) => w.post_block_game_event(li, post),
@@ -510,7 +513,7 @@ pub layer EntityHooks: blocks.EntityHost {
         level.request_entity(.SpawnInfestation { x, y, z })
     }
     fn spawn_ghastling(mut level: world.Level, x: i32, y: i32, z: i32, facing: u64) {}
-    fn anger_nearby_piglins(mut level: world.Level, player: i32) {}
+    fn anger_nearby_piglins(mut level: world.Level, player: i32) { level.request_entity(.AngerPiglins { player, only_if_seen: false }) }
     fn spawn_hatchling(mut level: world.Level, entity: str, x: f64, y: f64, z: f64, yaw: f32, hx: i32, hy: i32, hz: i32) {
         level.request_entity(.SpawnHatchling { entity: entity.clone(), x, y, z, yaw, hx, hy, hz })
     }
@@ -555,11 +558,19 @@ pub layer EntityHooks: blocks.EntityHost {
     fn wardens_may_respond(level: world.Level) -> bool { false }
     fn summon_warden(mut level: world.Level, x: i32, y: i32, z: i32) -> bool { false }
     fn warden_darkness(mut level: world.Level, x: i32, y: i32, z: i32) {}
-    fn monsters_spawn(level: world.Level) -> bool { false }
+    // ServerLevel.isSpawningMonsters and not peaceful: the server sets the level field each tick.
+    fn monsters_spawn(level: world.Level) -> bool { level.monster_spawn_difficulty != 0 }
     fn creaking_spawn_protector(mut level: world.Level, x: i32, y: i32, z: i32) -> i32 { -1 }
     fn creaking_by_uuid(level: world.Level, uuid: core.Uuid) -> i32 { -1 }
     fn creaking_status(level: world.Level, entity: i32) -> Option<blocks.CreakingStatus> { .None }
-    fn creaking_remove(mut level: world.Level, entity: i32, how: blocks.CreakingRemoval) {}
+    fn creaking_remove(mut level: world.Level, entity: i32, how: blocks.CreakingRemoval) {
+        let (kind, by): (i32, i32) = match how {
+            .TearDown => (0, -1),
+            .PlayerAttack { player } => (1, player),
+            .Explosion { source } => (2, source),
+        }
+        level.request_entity(.CreakingRemove { entity, how: kind, by })
+    }
     fn creaking_make_sound(mut level: world.Level, entity: i32, sound: str) {}
     fn conduit_power(mut level: world.Level, x: i32, y: i32, z: i32, range: i32) { level.request_entity(.ConduitPower { x, y, z, range }) }
     fn conduit_attack(mut level: world.Level, x: i32, y: i32, z: i32, target: Option<core.Uuid>, hunting: bool) -> Option<core.Uuid> { if hunting { target } else { .None } }
@@ -787,6 +798,17 @@ priv fn World.drain_entity_requests_once(mut w: World, li: u64, mut out: Vec<Out
             .SpawnerTick { x, y, z } => w.block_spawner_tick(li, x, y, z),
             .GameEvent { event, x, y, z, source, state } => w.block_code_game_event(li, event, x, y, z, source, state),
             .ConduitPower { x, y, z, range } => w.conduit_power(li, x, y, z, range),
+            .CreakingHeartHurt { x, y, z } => w.levels[li].blocks.creaking_heart_hurt(mut w.levels[li].level, x, y, z),
+            .CreakingRemove { entity: id, how, by } => {
+                let src: Option<entity.DamageSource> = if how == 1 {
+                    .Some(entity.DamageSource { kind: .PlayerAttack, entity: .Some(by), direct: .Some(by) })
+                } else if how == 2 {
+                    .Some(entity.DamageSource { kind: .Explosion, entity: if by >= 0 { .Some(by) } else { .None }, direct: if by >= 0 { .Some(by) } else { .None } })
+                } else { .None }
+                w.levels[li].entities.creaking_remove(mut w.levels[li].level, id, src)
+            },
+            .AngerPiglins { player, only_if_seen } => w.levels[li].entities.anger_nearby_piglins(player, only_if_seen),
+            .PlaceEndCrystal { x, y, z, player } => { let _ = w.levels[li].entities.place_end_crystal(mut w.levels[li].level, x, y, z, player) },
             .SpawnFromItem { x, y, z, item, user, dispenser, try_move_down, moved_up } => {
                 let reason: entity.SpawnReason = if dispenser { .Dispenser } else { .SpawnItemUse }
                 let _ = w.levels[li].entities.spawn_from_item(mut w.levels[li].level, item, user, core.BlockPos { x, y, z }, reason, try_move_down, moved_up)
@@ -1053,4 +1075,23 @@ pub fn World.unload_entity_chunk(mut w: World, li: u64, cx: i32, cz: i32, mut ou
     w.sync_entity_tracking(li, views)
     w.levels[li].entities.publish_boxes(mut w.levels[li].level)
     w.flush_entity_out(li, mut out)
+}
+
+/// `tick_block_entities` with the level's entity world lent to EntityHooks.Held, so that the
+/// block entity ops that answer at once (trial spawners) see the live entities.
+pub fn World.tick_block_entities_held(mut w: World, li: u64, run: bool) needs { blocks.Host } {
+    w.take_entity_ids(li)
+    let spawn = w.spawn_light(li)
+    let min_y = w.levels[li].level.dimension.min_y
+    let height = w.levels[li].level.dimension.height.to_i32()
+    let ents = std.mem.replace(mut w.levels[li].entities, entity.EntityWorld.new(min_y, height, 0))
+    let held = std.sync.Shared.new_mutex(HeldEntities { entities: ents, spawn })
+    provide { blocks.EntityHost = EntityHooks.Held(held.share()) } {
+        w.levels[li].blocks.tick_block_entities(mut w.levels[li].level, run)
+    }
+    match held.try_unwrap_mutex() {
+        .Ok(h) => w.levels[li].entities = h.entities,
+        .Err(rest) => rest.release_mutex_with({ move h => w.levels[li].entities = h.entities }),
+    }
+    w.give_entity_ids(li)
 }

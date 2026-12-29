@@ -62,17 +62,21 @@ def remaining_time(env, *, cleanup=False, limit=None):
     return remaining if limit is None else min(remaining, limit)
 
 
-def compose(*args, check=True, capture=False, env=None, stdin=None):
+def compose(*args, check=True, capture=False, env=None, stdin=None, log_file=None):
     ensure_rcon_password()
     command = ["docker", "compose", *args]
     # Failure diagnostics must still find stopped containers after the sampling deadline.
     diagnostic = len(args) == 4 and args[:3] == ("ps", "--all", "-q") and args[3] in SERVERS
+    diagnostic |= len(args) == 3 and args[:2] == ("logs", "--no-color") and args[2] in SERVERS
     timeout = 15 if diagnostic else remaining_time(env, cleanup="down" in args)
     result = subprocess.run(command, cwd=HARNESS, env=env, check=False, text=not capture,
-                            stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
-                            stderr=subprocess.PIPE, input=stdin, timeout=timeout)
+                            stdout=subprocess.PIPE if capture else log_file or subprocess.DEVNULL,
+                            stderr=subprocess.STDOUT if log_file is not None else subprocess.PIPE,
+                            input=stdin, timeout=timeout)
     if check and result.returncode != 0:
-        error = result.stderr if isinstance(result.stderr, str) else result.stderr.decode(errors="replace")
+        error = result.stderr or f"exit {result.returncode}"
+        if isinstance(error, bytes):
+            error = error.decode(errors="replace")
         raise RuntimeError(f"docker compose {' '.join(args)} failed: {error.strip()[-800:]}")
     return result
 
@@ -82,7 +86,11 @@ def project_name(env) -> str:
     return json.loads(out)["name"]
 
 
-def fresh_server(server: str, env) -> None:
+class ServerResetError(RuntimeError):
+    pass
+
+
+def reset_server(server: str, env) -> None:
     compose("rm", "-sfv", server, env=env)
     if server == "java-ref":
         volume = f"{project_name(env)}_java-data"
@@ -91,6 +99,13 @@ def fresh_server(server: str, env) -> None:
         if removed.returncode:
             detail = removed.stderr.decode(errors="replace").strip()[-800:]
             raise RuntimeError(f"Cannot reset {volume} (exit {removed.returncode}): {detail}")
+
+
+def fresh_server(server: str, env) -> None:
+    try:
+        reset_server(server, env)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as error:
+        raise ServerResetError(f"server reset failed: {error}") from error
     compose("up", "-d", "--wait", server, env=env)
 
 
@@ -106,16 +121,26 @@ def output_folder_problem(out: str) -> str | None:
     return None
 
 
-def lane_failed(folder: str, label: str, server: str, error: str, env) -> None:
-    """Writes the result of a lane that could not run, with the server log next to it."""
+def lane_failed(folder: str, label: str, server: str, error: str) -> None:
+    """Write the result of a lane that could not run."""
     lane = os.path.join(folder, label)
     os.makedirs(lane, exist_ok=True)
     with open(os.path.join(lane, "result.json"), "w") as handle:
         json.dump({"scenario": os.path.basename(folder), "server": server, "error": error[-2000:], "steps": [],
                    "bots": {}}, handle, indent=1)
-    log = compose("logs", "--no-color", server, check=False, capture=True, env=env)
-    with open(os.path.join(lane, "server.log"), "wb") as handle:
-        handle.write(log.stdout or b"")
+
+
+def save_server_log(lane, server, env):
+    try:
+        lane.mkdir(exist_ok=True)
+        with (lane / "server.log").open("xb") as handle:
+            compose("logs", "--no-color", server, env=env, log_file=handle)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f"  server log incomplete for {lane}: {error}", file=sys.stderr)
+        try:
+            (lane / "server-log-error.txt").write_text(f"{error}\n")
+        except OSError as failure:
+            print(f"  cannot write log diagnostic: {failure}", file=sys.stderr)
 
 
 def stable_world_archive(server: str, env, attempts: int = COPY_ATTEMPTS, wait: float = COPY_WAIT):
@@ -249,6 +274,7 @@ def run(args) -> int:
 def run_locked(args, out: str, env: dict) -> int:
     from harness.diff.compare_runs import read_result
 
+    current_services = getattr(args, "current_services", set())
     os.makedirs(out, exist_ok=True)
     scenarios = []
     for item in args.scenarios or [os.path.join(HARNESS, "scenarios")]:
@@ -280,39 +306,53 @@ def run_locked(args, out: str, env: dict) -> int:
             scenario_lanes.insert(extra - 1, (f"java-ref-{extra}", "java-ref"))
         for label, server in scenario_lanes:
             print(f"-- {name} on {server}" + (f" (as {label})" if label != server else ""), flush=True)
+            current_services.discard(server)
+            reset_failed = False
             try:
-                fresh_server(server, env)
-            except RuntimeError as error:
-                # A server that does not start fails this lane (run failure in the comparison), not the run.
-                lane_failed(folder, label, server, f"server did not start: {error}", env)
-                print(f"  {server} did not start", file=sys.stderr)
-                continue
-            lane_started = time.time()
-            relative = os.path.relpath(path, os.path.join(HARNESS, "scenarios"))
-            completed = compose("--profile", "diff", "run", "--rm", "-T", "diff-runner",
-                                "--scenario", f"/scenarios/{relative}", "--server", server,
-                                "--via", f"diff-proxy-{server}", "--out", f"/out/{name}/{label}",
-                                check=False, capture=True, env=env)
-            result_path = os.path.join(folder, label, "result.json")
-            if completed.returncode != 0 or not os.path.isfile(result_path):
-                error = completed.stderr.decode(errors="replace")[-2000:]
-                print(f"  runner failed: {error[-600:]}", file=sys.stderr)
-                lane_failed(folder, label, server, f"runner failed (exit {completed.returncode}): {error}", env)
-                continue
-            try:
-                result = read_result(result_path, name, server)
-            except (OSError, ValueError, RecursionError) as error:
-                print(f"  invalid result on {label}: {error}", file=sys.stderr)
-            else:
-                collect_traces(out, server, result, label, lane_started)
-            if any("save" in step for step in definition["steps"]):
-                error = copy_world(server, os.path.join(folder, label, "world"), env)
-                if error:
-                    # No world folder: compare_runs reports the saved world as missing (a run failure).
-                    shutil.rmtree(os.path.join(folder, label, "world"), ignore_errors=True)
-                    with open(os.path.join(folder, label, "world-copy-error.txt"), "w") as handle:
-                        handle.write(error + "\n")
-                    print(f"  world copy failed on {server}: {error}", file=sys.stderr)
+                try:
+                    fresh_server(server, env)
+                except ServerResetError as error:
+                    reset_failed = True
+                    if not isinstance(error.__cause__, RuntimeError):
+                        raise error.__cause__
+                    lane_failed(folder, label, server, str(error))
+                    print(f"  {server} reset failed", file=sys.stderr)
+                    continue
+                except RuntimeError as error:
+                    # A server that does not start fails this lane (run failure in the comparison), not the run.
+                    lane_failed(folder, label, server, f"server did not start: {error}")
+                    print(f"  {server} did not start", file=sys.stderr)
+                    continue
+                lane_started = time.time()
+                relative = os.path.relpath(path, os.path.join(HARNESS, "scenarios"))
+                completed = compose("--profile", "diff", "run", "--rm", "-T", "diff-runner",
+                                    "--scenario", f"/scenarios/{relative}", "--server", server,
+                                    "--via", f"diff-proxy-{server}", "--out", f"/out/{name}/{label}",
+                                    check=False, capture=True, env=env)
+                result_path = os.path.join(folder, label, "result.json")
+                if completed.returncode != 0 or not os.path.isfile(result_path):
+                    error = completed.stderr.decode(errors="replace")[-2000:]
+                    print(f"  runner failed: {error[-600:]}", file=sys.stderr)
+                    lane_failed(folder, label, server, f"runner failed (exit {completed.returncode}): {error}")
+                    continue
+                try:
+                    result = read_result(result_path, name, server)
+                except (OSError, ValueError, RecursionError) as error:
+                    print(f"  invalid result on {label}: {error}", file=sys.stderr)
+                else:
+                    collect_traces(out, server, result, label, lane_started)
+                if any("save" in step for step in definition["steps"]):
+                    error = copy_world(server, os.path.join(folder, label, "world"), env)
+                    if error:
+                        # No world folder: compare_runs reports the saved world as missing (a run failure).
+                        shutil.rmtree(os.path.join(folder, label, "world"), ignore_errors=True)
+                        with open(os.path.join(folder, label, "world-copy-error.txt"), "w") as handle:
+                            handle.write(error + "\n")
+                        print(f"  world copy failed on {server}: {error}", file=sys.stderr)
+            finally:
+                if not reset_failed:
+                    current_services.add(server)
+                    save_server_log(Path(folder) / label, server, env)
     unmatched = os.path.join(out, "proxy-traces", "unmatched")
     if os.path.isdir(unmatched):
         shutil.move(unmatched, os.path.join(out, "unmatched-traces"))

@@ -15,7 +15,7 @@ import time
 
 from harness.diff.runner import Rcon
 from harness.joinkit.bot import Bot, BotError
-from harness.load.report import stage_counts, validate
+from harness.load.report import positive_seconds, stage_counts, validate
 
 TICK_QUERY = re.compile(r"Average time per tick: ([0-9.]+)ms.*P50: ([0-9.]+)ms P95: ([0-9.]+)ms P99: ([0-9.]+)ms",
                         re.S)
@@ -46,8 +46,15 @@ class Walker(threading.Thread):
         self.stop = threading.Event()
         self.late = 0
         self.moves = 0
+        self.error = None
 
     def run(self) -> None:
+        try:
+            self.walk()
+        except Exception as error:
+            self.error = f"{type(error).__name__}: {error}"
+
+    def walk(self) -> None:
         x, y, z = SPAWN
         heading = self.random.uniform(0, 360)
         next_tick = time.monotonic()
@@ -59,10 +66,7 @@ class Walker(threading.Thread):
             if abs(x) > self.radius or abs(z) > self.radius:
                 heading += 180
                 x, z = max(-self.radius, min(self.radius, x)), max(-self.radius, min(self.radius, z))
-            try:
-                self.bot.move(x, y, z, yaw=heading % 360, pitch=0.0)
-            except OSError:
-                return
+            self.bot.move(x, y, z, yaw=heading % 360, pitch=0.0)
             self.moves += 1
             next_tick += TICK
             delay = next_tick - time.monotonic()
@@ -70,14 +74,15 @@ class Walker(threading.Thread):
                 self.late += 1
                 next_tick = time.monotonic()
             else:
-                time.sleep(delay)
+                self.stop.wait(delay)
 
 
 def sample(rcon: Rcon, started: float, bots: list, walkers: list) -> dict:
     times = os.times()
     result = {"t": round(time.monotonic() - started, 1), "bots": len(bots),
-              "alive": sum(1 for b in bots if b.alive()), "swarm_cpu_s": round(times.user + times.system, 2)}
+              "swarm_cpu_s": round(times.user + times.system, 2)}
     reply = rcon.command("tick query")
+    result["alive"] = sum(1 for bot in bots if bot.alive())
     result["tick"] = parse_tick_query(reply)
     if result["tick"] is None:
         result["tick_reply"] = reply
@@ -109,15 +114,26 @@ def run(args) -> dict:
             walkers.append(walker)
         samples = []
         until = time.monotonic() + args.hold
-        while time.monotonic() < until:
-            time.sleep(args.interval)
+        while (remaining := until - time.monotonic()) > 0:
+            time.sleep(min(args.interval, remaining))
             samples.append(sample(rcon, started, bots, walkers))
         report["stages"].append({"bots": len(bots), "samples": samples})
         if len(bots) < stage:
             break
     for walker in walkers:
         walker.stop.set()
-    for bot in bots:
+    deadline = time.monotonic() + 2
+    for join, walker in zip(report["joins"], walkers, strict=True):
+        walker.join(max(0, deadline - time.monotonic()))
+        if walker.is_alive():
+            report["errors"].append(f"{join['bot']}: movement worker did not stop")
+        elif walker.error:
+            report["errors"].append(f"{join['bot']}: movement failed: {walker.error}")
+        elif not walker.moves:
+            report["errors"].append(f"{join['bot']}: no movement recorded")
+    for join, bot in zip(report["joins"], bots, strict=True):
+        if not bot.alive():
+            report["errors"].append(f"{join['bot']}: disconnected before shutdown")
         bot.stopping.set()
         bot.close()
     return report
@@ -130,8 +146,8 @@ def main() -> None:
     parser.add_argument("--rcon-port", type=int, default=25575)
     parser.add_argument("--rcon-password-file", default="/run/secrets/rcon_password")
     parser.add_argument("--stages", default="1,5,10,20", help="bot counts, one stage each")
-    parser.add_argument("--hold", type=float, default=60.0, help="seconds per stage")
-    parser.add_argument("--interval", type=float, default=5.0, help="seconds between samples")
+    parser.add_argument("--hold", type=positive_seconds, default=60.0, help="seconds per stage")
+    parser.add_argument("--interval", type=positive_seconds, default=5.0, help="seconds between samples")
     parser.add_argument("--radius", type=float, default=24.0, help="walk area around the spawn")
     parser.add_argument("--view-distance", type=int, default=4)
     parser.add_argument("--seed", type=int, default=1)

@@ -31,7 +31,7 @@ class PublishTest(unittest.TestCase):
         self.binary = self.run / "source/harness/coagulate/bin/coagulate"
         self.binary.parent.mkdir(parents=True)
         self.binary.write_bytes(b"pinned build")
-        self.latest.update(candidate_sha256=hashlib.sha256(self.binary.read_bytes()).hexdigest(),
+        self.latest.update(cycle_id=self.run.name, candidate_sha256=hashlib.sha256(self.binary.read_bytes()).hexdigest(),
                            started_at="1999-01-01T00:00:00+00:00", stop_reason="queues_exhausted",
                            unsupported=1, verified_rows=2,
                            missing_by_reason=dict(unsupported=1, batch_error=0, unstarted=0, incomplete_evidence=0))
@@ -80,6 +80,17 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(latest, self.latest)
         self.assertEqual((latest["failed"], latest["missing"]), (2, 1))
         self.assertAlmostEqual(latest["estimate_pct"], 100 * 4 / 9)
+
+    def test_same_build_cannot_publish_another_cycles_reports(self):
+        for cycle_id in ("other-run", None, False):
+            with self.subTest(cycle_id=cycle_id), patch.dict(self.latest, cycle_id=cycle_id):
+                with self.assertRaisesRegex(ValueError, "cycle"):
+                    self.publish()
+        del self.latest["cycle_id"]
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            self.publish()
+        self.ledger.assert_not_called()
+        self.assertFalse(self.output.exists())
 
     def test_reordered_sample_cannot_reuse_the_seeded_digest(self):
         self.sample.reverse()
@@ -253,6 +264,7 @@ class PublishTest(unittest.TestCase):
     def test_all_missing(self):
         selected, populations = parity_sample.draw(self.plan, 3, 42)
         self.latest, self.sample = parity_sample.report(self.commit, 42, populations, selected, {})
+        self.latest["cycle_id"] = self.run.name
         with self.assertRaisesRegex(ValueError, "missing"):
             self.publish()
         self.assertFalse(self.output.exists())

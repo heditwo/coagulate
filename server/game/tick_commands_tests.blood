@@ -8,6 +8,23 @@ priv fn rcon_world(ops_path: str) -> coagulate.game.World {
     coagulate.game.World.new(settings, coagulate.flat.World.new(coagulate.flat.default_settings()))
 }
 
+/// The packet payloads of the Send replies to `conn` waiting in `replies`.
+priv fn sent_payloads(replies: std.sync.Channel<Reply>, conn: u64) -> Vec<Vec<u8>> {
+    let found: Vec<Vec<u8>> = []
+    while replies.try_recv().ok() is .Some(reply) {
+        let .Send { conn: to, bytes, .. } = reply else { continue }
+        if to != conn { continue }
+        let at: u64 = 0
+        while at < bytes.len() {
+            let split = (try protocol.split_frame(bytes[at..])).ok() ?? .NeedMore
+            let .Frame { start, end } = split else { break }
+            found.push(bytes[at + start..at + end].to_vec())
+            at += end
+        }
+    }
+    found
+}
+
 /// Runs the lines as RCON commands, then stop, and gives the command replies.
 priv fn run_rcon(move world: coagulate.game.World, lines: Vec<str>) -> Vec<str> needs { blocks.Host, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let poll = std.sys.Poll.open() ?? return []
@@ -172,7 +189,7 @@ test "a player gets the actual save-all result after a failed write and a retry"
             let poll = std.sys.Poll.open()?
             let waker = poll.waker(std.sys.Token { raw: 1 })?
             let requests: std.sync.Channel<Request> = std.sync.Channel.new(8)
-            let replies: std.sync.Channel<Reply> = std.sync.Channel.new(8)
+            let replies: std.sync.Channel<Reply> = std.sync.Channel.new(64)
             defer std.sync.Channel.release(move requests)
             defer std.sync.Channel.release(move replies)
             let world = rcon_world("")
@@ -186,11 +203,14 @@ test "a player gets the actual save-all result after a failed write and a retry"
             std.sys.Fs.write("/blocked", std.bytes.of_str("x"))?
             for attempt in 0..2 {
                 link.world.players[0].outbox.clear()
+                let _ = replies.drain(mut Vec.new())
                 let id = vanilla.packet.play.serverbound.CHAT_COMMAND.to_i32()
                 let body: Vec<u8> = [8]
                 body.push_bytes(std.bytes.of_str("save-all"))
                 assert !handle(mut link, .Play { conn: 7, packet: .Raw { id, body } })
-                let messages = link.world.players[0].outbox
+                // The feedback leaves with the request, before the next tick.
+                assert link.world.players[0].outbox.is_empty()
+                let messages = sent_payloads(replies, 7).filter({ m => (try protocol.decode_play_clientbound(m)).ok() is .Some(.SystemChat(_)) })
                 assert messages.len() == 2
                 let .SystemChat(start) = protocol.decode_play_clientbound(messages[0])? else { assert false; return }
                 assert start.content.tag == commands.tr("commands.save.saving").to_tag()
@@ -307,6 +327,33 @@ test "RCON ban and pardon changes precede the response and survive restart" {
             assert output[0].contains("10.0.0.7 was banned by Rcon: Banned by an operator.")
             assert std.bytes.to_str(std.sys.Fs.read("banned-players.json")?)? == "[]"
             assert std.bytes.to_str(std.sys.Fs.read("banned-ips.json")?)? == "[]"
+        }
+    }
+}
+
+test "an RCON tellraw reaches the player with the request, before the next tick" {
+    provide { blocks.Host.Quiet } {
+        provide { std.sys.Clock.Live, std.sys.Poll.Live, std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess } {
+            let poll = std.sys.Poll.open()?
+            let waker = poll.waker(std.sys.Token { raw: 1 })?
+            let requests: std.sync.Channel<Request> = std.sync.Channel.new(8)
+            let replies: std.sync.Channel<Reply> = std.sync.Channel.new(64)
+            defer std.sync.Channel.release(move requests)
+            defer std.sync.Channel.release(move replies)
+            let world = rcon_world("")
+            let out: Vec<coagulate.game.Outgoing> = []
+            world.join(7, coagulate.session.Joined { name: "Alex", uuid: core.offline_uuid("Alex"), view_distance: 2 }, 0, mut out)
+            let link = Link { requests: requests.with_receiver { rx => rx.share() }, replies: replies.sink(), waker, world }
+            defer Link.release(move link)
+            link.world.players[0].outbox.clear()
+            let _ = replies.drain(mut Vec.new())
+            let ticks = link.world.core.game_time
+            assert !handle(mut link, .Command { conn: 4, request_id: 1, line: "tellraw @a \"marker\"" })
+            assert link.world.core.game_time == ticks
+            assert link.world.players[0].outbox.is_empty()
+            let chats = sent_payloads(replies, 7).filter({ m => (try protocol.decode_play_clientbound(m)).ok() is .Some(.SystemChat(_)) })
+            assert chats.len() == 1
+            let _ = try std.sys.Poll.close(mut poll)
         }
     }
 }
