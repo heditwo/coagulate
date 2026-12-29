@@ -253,6 +253,176 @@ pub fn World.apply_target_effects(mut w: World, li: u64, effects: Vec<gameplay.T
         }
     }
 }
+/// The combat part of a player's connection tick: the riptide touch, then the enchantment world
+/// effects of the player tick (location_changed and tick effects).
+pub fn World.player_combat_tick(mut w: World, i: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    w.player_spin_touch(i, mut out)
+    let effects = w.gameplay.take_world_effects()
+    if effects.is_empty() { return }
+    let li = w.players[i].level
+    for te in effects {
+        if te.effect is .Data { effect, level } {
+            let kind = effect_type(effect)
+            if kind == "minecraft:replace_disk" {
+                w.replace_disk(li, te.target, effect, level)
+                continue
+            }
+            if kind == "minecraft:spawn_particles" {
+                w.enchantment_particles(li, te.target, effect)
+                continue
+            }
+        }
+        w.apply_target_effects(li, [te.clone()])
+    }
+    w.flush_entity_out(li, mut out)
+}
+
+priv fn effect_type(effect: nbt.Tag) -> str {
+    let .Some(c) = effect.as_compound() else { return "" }
+    let k = (c.get_str("type") ?? "").to_owned()
+    if k.contains(":") { k } else { "minecraft:$k" }
+}
+
+/// ReplaceDisk.apply for a player (no mob griefing check): every position of the disk that passes
+/// the predicate gets the state, then the game event.
+priv fn World.replace_disk(mut w: World, li: u64, target: i32, effect: nbt.Tag, level: i32) needs { blocks.Host } {
+    let .Some(j) = player_with_entity(w, target) else { return }
+    let .Some(c) = effect.as_compound() else { return }
+    let (x, y, z) = (w.players[j].x, w.players[j].y, w.players[j].z)
+    let (ox, oy, oz) = int_triple(c, "offset")
+    let radius = core.java_f2i(gameplay.level_field(c.to_owned(), "radius", level)).to_f32()
+    let height = core.java_f2i(gameplay.level_field(c.to_owned(), "height", level)).to_f32()
+    let .Some(state) = provider_state(c.get("block_state")) else { return }
+    let event = (c.get_str("trigger_game_event") ?? "").to_owned()
+    for (bx, by, bz) in combat.replace_disk_positions(x, y, z, ox, oy, oz, radius, height) {
+        if c.get_compound("predicate") is .Some(p) {
+            if !w.block_predicate(li, p.to_owned(), bx, by, bz) { continue }
+        }
+        if !w.levels[li].blocks.set_block(mut w.levels[li].level, bx, by, bz, state, world.UPDATE_ALL, 512) { continue }
+        if !event.is_empty() { blocks.EntityHost.game_event(mut w.levels[li].level, event, bx, by, bz, target) }
+    }
+}
+
+priv fn int_triple(c: nbt.Compound, key: str) -> (i32, i32, i32) {
+    let .Some(l) = c.get_list(key) else { return (0, 0, 0) }
+    if l.len() < 3 { return (0, 0, 0) }
+    ((l[0].as_i64() ?? 0).to_i32(), (l[1].as_i64() ?? 0).to_i32(), (l[2].as_i64() ?? 0).to_i32())
+}
+
+/// A block state provider in codec form ({id, properties}, or a simple_state_provider with a
+/// state): the state it gives.
+priv fn provider_state(t: Option<view nbt.Tag>) -> Option<u32> {
+    let .Some(v) = t else { return .None }
+    let c0 = v.as_compound()?
+    let c = if c0.get_compound("state") is .Some(s) { s } else { c0 }
+    let name = (c.get_str("id") ?? c.get_str("Name") ?? "").to_owned()
+    let block = vanilla.Registry.BLOCK.entry_id(name)?
+    let state = vanilla.block.default_state(block)?
+    for key in ["properties", "Properties"] {
+        if c.get_compound(key) is .Some(p) {
+            for en in p.entries() {
+                let value = (en.value.as_str() ?? "").to_owned()
+                state = vanilla.block.with_value(state, en.key, value) ?? state
+            }
+        }
+    }
+    .Some(state)
+}
+
+/// The block predicates that enchantment effects use (frost walker): all_of, any_of, not, true,
+/// matching_blocks, matching_block_tag, matching_fluids and unobstructed. Others fail.
+priv fn World.block_predicate(w: World, li: u64, p: nbt.Compound, x: i32, y: i32, z: i32) -> bool {
+    let kind = effect_type(nbt.Tag.compound(p.clone()))
+    if kind == "minecraft:all_of" || kind == "minecraft:any_of" {
+        let all = kind == "minecraft:all_of"
+        let .Some(list) = p.get_list("predicates") else { return all }
+        for q in list {
+            let .Some(qc) = q.as_compound() else { continue }
+            let ok = w.block_predicate(li, qc.to_owned(), x, y, z)
+            if all && !ok { return false }
+            if !all && ok { return true }
+        }
+        return all
+    }
+    if kind == "minecraft:not" {
+        let .Some(q) = p.get_compound("predicate") else { return false }
+        return !w.block_predicate(li, q.to_owned(), x, y, z)
+    }
+    if kind == "minecraft:true" { return true }
+    let (ox, oy, oz) = int_triple(p, "offset")
+    let (bx, by, bz) = (x + ox, y + oy, z + oz)
+    if kind == "minecraft:unobstructed" {
+        let b = core.Aabb { min_x: bx.to_f64(), min_y: by.to_f64(), min_z: bz.to_f64(), max_x: bx.to_f64() + 1.0, max_y: by.to_f64() + 1.0, max_z: bz.to_f64() + 1.0 }
+        for id in w.levels[li].entities.entities_in(b, 0) {
+            if w.levels[li].entities.get(id) is .Some(e) {
+                if e.is_living() && !e.is_removed() { return false }
+            }
+        }
+        for k in 0..w.players.len() {
+            if w.players[k].level != li { continue }
+            if w.levels[li].entities.player_by_id(w.players[k].entity_id) is .Some(info) {
+                if info.bb.intersects(b) { return false }
+            }
+        }
+        return true
+    }
+    let state = peek_block(w.levels[li].level, bx, by, bz)
+    if kind == "minecraft:matching_block_tag" {
+        let tag = (p.get_str("tag") ?? "").to_owned()
+        return w.levels[li].blocks.tags.has(if tag.starts_with("#") { tag[1..].clone() } else { tag }, state)
+    }
+    if kind == "minecraft:matching_blocks" {
+        let block_name = vanilla.Registry.BLOCK.entry_name(vanilla.block.block_of(state) ?? 0) ?? ""
+        return holder_matches(p.get("blocks"), block_name, { t => w.levels[li].blocks.tags.has(t, state) })
+    }
+    if kind == "minecraft:matching_fluids" {
+        let f = w.levels[li].blocks.data.fluid(state)
+        let name = match f.kind {
+            .Water => if f.source { "minecraft:water" } else { "minecraft:flowing_water" },
+            .Lava => if f.source { "minecraft:lava" } else { "minecraft:flowing_lava" },
+            .Empty => "minecraft:empty",
+        }
+        if !holder_matches(p.get("fluids"), name, { _t => false }) { return false }
+        if p.get_compound("state") is .Some(sp) {
+            if (sp.get_str("source") ?? "") == "true" && !f.source { return false }
+            if (sp.get_str("source") ?? "") == "false" && f.source { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// A holder set in codec form (an id, a #tag or a list of ids) contains `name`.
+priv fn holder_matches(t: Option<view nbt.Tag>, name: str, in_tag: str -> bool) -> bool {
+    let .Some(v) = t else { return false }
+    if v.as_str() is .Some(s) {
+        if s.starts_with("#") { return in_tag(s[1..].clone()) }
+        return s == name
+    }
+    if v.as_list() is .Some(list) {
+        for x in list {
+            if (x.as_str() ?? "") == name { return true }
+        }
+    }
+    false
+}
+
+/// SpawnParticlesEffect for a player target: the particle at the planned position and velocity.
+priv fn World.enchantment_particles(mut w: World, li: u64, target: i32, effect: nbt.Tag) {
+    let .Some(j) = player_with_entity(w, target) else { return }
+    let _ = li
+    let .Some(taken) = w.gameplay.take_player(gp_id(w, j)) else { return }
+    let p = taken
+    let src = combat.ParticleSource { width: 0.6, height: if p.crouching { 1.5 } else { 1.8 }, mx: p.combat.known_motion_x, my: p.combat.known_motion_y, mz: p.combat.known_motion_z }
+    let r = p.random
+    let plan = combat.spawn_particles_plan(effect, src, p.x, p.y, p.z, mut r)
+    p.random = r
+    w.gameplay.put_player(p)
+    let .Some(pl) = plan else { return }
+    let name = if pl.particle.as_compound() is .Some(pc) { (pc.get_str("type") ?? "").to_owned() } else { (pl.particle.as_str() ?? "").to_owned() }
+    w.gameplay.emit(.Particles { particle: name, x: pl.x, y: pl.y, z: pl.z, count: 0, dx: pl.vx, dy: pl.vy, dz: pl.vz, speed: pl.speed.to_f64() })
+}
+
 /// LivingEntity.checkAutoSpinAttack for a spinning player: the first living entity in the box
 /// that the player swept since the last client movement takes Player.attack, and the spin ends.
 /// Coagulate gaps: players in the way are not hit, a wall does not end the spin, and the -0.2

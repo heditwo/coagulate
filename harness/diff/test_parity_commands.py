@@ -70,6 +70,23 @@ class CommandTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             parity_lab.prepare([self.row])
 
+    def test_clearthese_requires_an_empty_pad_and_exact_input(self):
+        self.row.update(entry="test", id="command/test/361/execute/execute")
+        self.row["details"]["command"] = "test clearthese"
+        unsupported = {}
+        other = [dict(self.row, id=f"other-{i}", details=dict(self.row["details"], command=command))
+                 for i, command in enumerate(("test clearthese 1", "test clearall", "test clearthese "))]
+        batches = parity_schedule.queues([dict(row, group="commands") for row in [self.row, *other]],
+                                         unsupported=unsupported)
+        self.assertEqual(batches["commands/execute"], [[self.row]])
+        self.assertEqual(set(unsupported), {row["id"] for row in other})
+        self.prepare_lane()
+        self.assertEqual(self.steps[self.index]["input"], "test clearthese")
+        self.assertEqual(self.read(self.case, self.owners, self.result),
+                         {(self.row["id"], "live", 0): "Could not find any tests to clear"})
+        with patch.dict(self.steps[self.index], output="Cleared 1 structure(s)"), self.assertRaises(ValueError):
+            self.read(self.case, self.owners, self.result)
+
     def test_created_instance_size_status_floor_and_spawn(self):
         self.row["entry"] = "test"
         self.row["details"]["command"] = "test create suite:probe 1 1 1"

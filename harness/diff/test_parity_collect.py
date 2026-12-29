@@ -15,7 +15,8 @@ class LauncherTest(unittest.TestCase):
     def test_transfer_helper_stays_separate_from_the_pinned_source(self):
         for archived, busy in ((False, ""), (True, ""), ("old", ""), (True, "edge"), (True, "spawn"),
                                (True, "upload"), (True, "retry"), (True, "killed"), (True, "compile"),
-                               (True, "expired")):
+                               (True, "expired"), (True, "unsuffixed"), (True, "missing_archive_dir"),
+                               (True, "worktree")):
             with self.subTest(archived=archived, busy=busy), TemporaryDirectory() as directory:
                 root = Path(directory)
                 tools = root / ".local/share/coagulate/bin"
@@ -48,6 +49,14 @@ class LauncherTest(unittest.TestCase):
                         set -eu
                         mkdir -p "$HOME/$5" "$HOME/locks"
                         cp "$HOME"/.cache/coagulate/scratch/harness/parity-cycle/*/source.tar "$HOME/$5/"
+                        test "$X570_MIRROR_SUFFIX" = "cycle-${5##*/}"
+                        if [[ "$BUSY" == missing_archive_dir ]]; then mv "$HOME/$5" "$HOME/displaced"; fi
+                        mirror="$HOME/Work/worktrees/coagulate/harness"
+                        if [[ "$BUSY" != unsuffixed ]]; then mirror+="-$X570_MIRROR_SUFFIX"; fi
+                        mkdir -p "$mirror"
+                        cd "$mirror"
+                        touch marker
+                        if [[ "$BUSY" == worktree ]]; then touch .git; fi
                         if [[ "$BUSY" == edge || "$BUSY" == spawn ]]; then
                             exec 7>>"$HOME/locks/compose-coagulate-harness-$BUSY.lock"
                             flock -n 7
@@ -84,8 +93,17 @@ class LauncherTest(unittest.TestCase):
                 run, = (root / ".cache/coagulate/scratch/harness/parity-cycle").glob("*-12345678")
                 attempts = 2 if busy in ("retry", "killed") else 1
                 self.assertEqual((root / "builds").read_text().splitlines(), [str(run / "source")] * attempts)
-                expected = {"upload": 23, "edge": 75, "spawn": 75, "killed": 137, "compile": 1, "expired": 124}
+                expected = {"upload": 23, "edge": 75, "spawn": 75, "killed": 137, "compile": 1, "expired": 124,
+                            "unsuffixed": 1, "missing_archive_dir": 1, "worktree": 1}
                 self.assertEqual(result.returncode, expected.get(busy, 0))
+                mirrors = root / "Work/worktrees/coagulate"
+                isolated = mirrors / f"harness-cycle-{run.name}"
+                if busy == "worktree":
+                    self.assertTrue((isolated / "marker").exists())
+                else:
+                    self.assertFalse(isolated.exists())
+                if busy == "unsuffixed":
+                    self.assertTrue((mirrors / "harness/marker").exists())
                 self.assertEqual((root / "started").exists(), busy not in expected)
                 if busy in ("killed", "compile", "expired"):
                     self.assertFalse((root / "transfers").exists())
@@ -108,6 +126,35 @@ class LauncherTest(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
 class TransferContentsTest(unittest.TestCase):
+    def test_disconnect_waits_for_remote_latest_despite_stale_local_report(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        local, remote = root / "local", root / "remote"
+        local.mkdir()
+        results = remote / "results"
+        results.mkdir(parents=True)
+        (local / "latest.json").write_text("old")
+        (results / "sample.json").write_text("sample")
+        run = subprocess.run
+        codes = []
+
+        def local_rsync(command, **options):
+            result = run([arg.removeprefix("hedi@x570:") for arg in command], capture_output=True, **options)
+            codes.append(result.returncode)
+            return result
+
+        def finish_report(seconds):
+            self.assertEqual(seconds, 60)
+            self.assertEqual(codes, [23])
+            self.assertEqual((local / "latest.json").read_text(), "old")
+            (results / "latest.json").write_text("new")
+
+        with (patch.object(parity_collect.subprocess, "run", side_effect=local_rsync),
+              patch.object(parity_collect.time, "sleep", side_effect=finish_report)):
+            self.assertEqual(parity_collect.collect(local, remote, 255, float("inf")), 0)
+        self.assertEqual(codes, [23, 0])
+        self.assertEqual((local / "latest.json").read_text(), "new")
+        self.assertEqual((local / "sample.json").read_text(), "sample")
+
     def test_equal_sizes_and_timestamps_do_not_hide_stale_files(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         local, remote = root / "local", root / "remote"

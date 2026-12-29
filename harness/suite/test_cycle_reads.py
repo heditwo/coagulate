@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 from .cycle_reads import audit
+from .difference_ranking import DifferenceRanking, path_part
 
 
 class CycleReads(unittest.TestCase):
@@ -50,6 +51,49 @@ class CycleReads(unittest.TestCase):
         result = audit(self.root, self.digest, 9)
         self.assertEqual(result["missing_by_reason"]["incomplete_evidence"], 1)
         self.assertIsNone(result["earliest_below_ten_percent"])
+
+    def test_ranking_preserves_totals_and_skips_failed_slots(self):
+        for i in range(3):
+            self.record(i, [self.rows[i]], "fail")
+            path = f"{i:04d}/batch.json"
+            batch = json.loads((self.root / path).read_text())
+            batch["differences"] = [dict(kind="packet", key="play/s2c/block_update", field="count")]
+            self.write(path, batch)
+        self.write("0000-error.json", self.schedule[0])
+        result = audit(self.root, self.digest, 2, top=1)
+        self.assertEqual(result.pop("ranking"), [
+            dict(kind="packet", name="play/s2c/block_update", field="count", probes=2,
+                 example=dict(slot=1, difference=0, probe="item/1"))])
+        self.assertEqual(result, audit(self.root, self.digest, 2))
+        with self.assertRaises(ValueError):
+            audit(self.root, self.digest, 2, top=-1)
+
+    def test_ranking_preserves_typed_properties_and_chunk_coordinates(self):
+        for part in (["chunk", -2, 0], ["length"], ["keys"], ["element"], ["bytes"], ["duplicate", 3]):
+            self.assertEqual(path_part(part), part)
+        for part in (["chunk", True, 0], ["chunk", 0, None], [], [1], ["unknown"], None):
+            with self.assertRaises(ValueError):
+                path_part(part)
+
+    def test_rank_once_per_failed_owner_and_group_only_numeric_path_indices(self):
+        packet = dict(kind="packet", key="play/s2c/block_update", field="count")
+        cells = [[["tickets.dat", ["data", i, "pos"]], "left", "right"] for i in (0, 1, "1")]
+        saved = dict(kind="world", key="file tickets.dat", cells=cells)
+        batch = dict(parity=self.rows[:3], unassigned=[1, 2, 3],
+                     differences=[packet | dict(probe_id="item/0"), packet, saved, saved,
+                                  packet | dict(probe_id="item/1", field="value"),
+                                  packet | dict(probe_id="item/2", field="missing")])
+        ranking = DifferenceRanking()
+        ranking.add(7, batch, {"item/0": "direct", "item/1": "direct", "item/2": "missing"})
+        rows = ranking.top(10)
+        self.assertEqual([r["probes"] for r in rows], [2, 2, 2, 1])
+        self.assertEqual([r["field"] for r in rows], ["count", ["data", "1", "pos"],
+                                                     ["data", None, "pos"], "value"])
+        self.assertEqual(rows[-1]["example"], dict(slot=7, difference=4, probe="item/1"))
+        for loc in ([], ["wrong.dat"], ["tickets.dat", [True]], ["tickets.dat", "data"]):
+            cells[0][0] = loc
+            with self.subTest(loc=loc), self.assertRaises(ValueError):
+                DifferenceRanking().add(7, batch, {"item/0": "direct"})
 
     def test_failed_slot_overrides_stale_success_only_for_matching_roster(self):
         self.record(0, self.rows[:1])

@@ -6,6 +6,7 @@ comparison expects them in every lane's result. Standard library only."""
 import json
 import os
 import re
+from threading import TIMEOUT_MAX
 
 _GAME_TIME = re.compile(r"The game time is (0|-?[1-9][0-9]{0,18}) tick\(s\)")
 PRELUDE = [
@@ -17,8 +18,7 @@ PRELUDE = [
 ]
 OPTIONS = ("expect", "settle", "note", "phase")
 
-# Ping Request value base of the step barrier: the runner sends BARRIER_PING + step index after each step,
-# and canon uses the Ping Request and Pong Response with these values as exact step boundaries in a trace.
+# The runner and trace reader must use the same step identifiers for chat markers and ping replies.
 BARRIER_PING = 0x7A100000
 
 
@@ -86,6 +86,30 @@ def runs_folder() -> str:
     sync from another machine during a run would replace trace files that the proxy still writes."""
     cache = os.environ.get("COAGULATE_CACHE", os.path.expanduser("~/.cache/coagulate"))
     return os.environ.get("COAGULATE_RUNS", os.path.join(cache, "scratch", "harness", "runs"))
+
+
+def view_distance(scenario: dict) -> int:
+    distance = scenario.get("view_distance", 4)
+    if type(distance) is not int or not 2 <= distance <= 32:
+        raise ValueError("view_distance must be an integer from 2 to 32")
+    return distance
+
+
+def validate_scenario(scenario: dict) -> None:
+    if not isinstance(scenario, dict) or not isinstance(scenario.get("steps"), list):
+        raise ValueError("expected a scenario with a list of steps")
+    view_distance(scenario)
+    prelude = scenario.get("prelude", PRELUDE)
+    if not isinstance(prelude, list) or not all(isinstance(command, str) for command in prelude):
+        raise ValueError("expected a list of prelude commands")
+    for index, step in enumerate(scenario["steps"]):
+        if not isinstance(step, dict) or len(step.keys() - OPTIONS) != 1:
+            raise ValueError(f"step {index}: expected one action")
+        if "phase" in step:
+            raise ValueError(f"step {index}: phase is reserved for the harness")
+        settle = step.get("settle", 0)
+        if type(settle) not in (int, float) or not 0 <= settle <= TIMEOUT_MAX:
+            raise ValueError(f"step {index}: invalid settle time")
 
 
 def steps(scenario: dict) -> list:

@@ -69,6 +69,64 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(result["servers"]["coagulate"]["resources"], offline["resources"])
         self.assertFalse(self.check(self.report | {"online_mode": False})["ok"])
 
+    def test_movement_counts_are_per_line_and_per_server(self):
+        self.lane("java-ref-2")
+        log = self.root / "java-ref/server.log"
+        log.write_text("smoke moved wrongly! moved wrongly!\nsmoke moved too quickly! 1,2,3\nsmoke moved wrongly!\n")
+        lanes = summary.summarize(self.root, ["java-ref", "java-ref-2"], 0)["servers"]
+        self.assertEqual(lanes["java-ref"]["movement"],
+                         {"moved_wrongly": 2, "moved_too_quickly": 1, "player_position_after_join": None})
+        self.assertTrue(lanes["java-ref"]["ok"])
+        self.assertEqual(lanes["java-ref-2"]["movement"]["moved_wrongly"], 0)
+        log.unlink()
+        lane = self.check(self.report)["servers"]["java-ref"]
+        self.assertFalse(lane["ok"])
+        self.assertIsNone(lane["movement"]["moved_wrongly"])
+
+    def test_world_and_chunk_save_errors_fail_complete_and_partial_logs(self):
+        self.lane("coagulate")
+        folder = self.root / "coagulate"
+        for partial in (False, True):
+            if partial:
+                (folder / "server-log-error.txt").touch()
+            for target in ("the world", "chunks"):
+                with self.subTest(partial=partial, target=target):
+                    (folder / "server.log").write_text(f"[Server thread/ERROR]: Cannot save {target}: I/O error\n")
+                    lane, _ = summary.lane_summary(folder, "coagulate")
+                    self.assertFalse(lane["ok"])
+                    self.assertIn("1 server save errors", lane["errors"])
+                    self.assertEqual("incomplete server log" in lane["errors"], partial)
+
+    def test_player_save_warnings_fail_even_with_existing_profiles(self):
+        self.lane("coagulate")
+        for label in ("java-ref", "coagulate"):
+            folder = self.root / label
+            for partial in (False, True):
+                if partial:
+                    (folder / "server-log-error.txt").touch()
+                for detail in (" for smoke", ": I/O error"):
+                    warning = f"[Server thread/WARN]: Failed to save player data{detail}\n"
+                    for count in (1, 2):
+                        with self.subTest(label=label, partial=partial, detail=detail, count=count):
+                            (folder / "server.log").write_text(warning * count)
+                            lane, identity = summary.lane_summary(folder, label)
+                            self.assertIn(f"{count} server save errors", lane["errors"])
+                            self.assertEqual("incomplete server log" in lane["errors"], partial)
+                            self.assertFalse(lane["ok"])
+                            self.assertIsNone(identity)
+
+    def test_partial_log_keeps_save_errors_but_has_no_warning_totals(self):
+        folder = self.root / "java-ref"
+        (folder / "server-log-error.txt").write_text("capture incomplete")
+        self.assertFalse(self.check(self.report)["servers"]["java-ref"]["ok"])
+        (folder / "server.log").write_text("smoke moved wrongly!\nCannot save files: error\n")
+        lane = self.check(self.report)["servers"]["java-ref"]
+        self.assertFalse(lane["ok"])
+        self.assertIn("incomplete server log", lane["errors"])
+        self.assertIn("1 server save errors", lane["errors"])
+        self.assertIsNone(lane["movement"]["moved_wrongly"])
+        self.assertIsNone(lane["movement"]["moved_too_quickly"])
+
     def test_proxy_requires_one_valid_placement_trace(self):
         self.assertFalse(summary.summarize(self.root, ["java-ref"], 0, traced=True)["ok"])
         self.assertTrue(summary.summarize(self.root, ["java-ref"], 0, traced=False)["ok"])
@@ -80,12 +138,40 @@ class SummaryTest(unittest.TestCase):
         trace = folder / "one.jsonl"
         trace.write_text("{}")
         self.assertFalse(self.check(data)["ok"])
-        with patch.object(summary, "verify_placement") as verify:
-            self.assertTrue(self.check(data)["ok"])
+        with (patch.object(summary, "verify_placement") as verify,
+              patch.object(summary, "positions_after_join", return_value=2)):
+            result = self.check(data)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["servers"]["java-ref"]["movement"]["player_position_after_join"], 2)
             verify.assert_called_once_with(trace, "smoke", server="java-ref", online=True, steps=data["steps"])
+            verify.side_effect = ValueError("failed session")
+            lane = self.check(data)["servers"]["java-ref"]
+            self.assertFalse(lane["ok"])
+            self.assertEqual(lane["movement"]["player_position_after_join"], 2)
             self.assertFalse(summary.summarize(self.root, ["java-ref"], 0, traced=False)["ok"])
             (folder / "two.jsonl").touch()
             self.assertFalse(self.check(data)["ok"])
+
+    def test_position_count_needs_complete_trace_and_excludes_first_teleport(self):
+        from harness.vanilla_client.test_placement import frame, session
+
+        trace = self.root / "trace.jsonl"
+        frames = list(session().values())
+        for count in range(4):
+            records = [{"type": "header", "protocol": 779, "format": 1, "server": "java-ref", "version": "26.4.1"}]
+            records.extend(f | {"seq": i} for i, f in enumerate(frames))
+            trace.write_text("\n".join(map(json.dumps, records)) + "\n")
+            self.assertIsNone(summary.positions_after_join(trace, "smoke", "java-ref", True))
+            with trace.open("a") as stream:
+                json.dump(dict(type="end", frames=len(frames), errors=[], encryption={"authenticated": True}), stream)
+            self.assertEqual(summary.positions_after_join(trace, "smoke", "java-ref", True), count - 1 if count else None)
+            frames.append(frame("player_position", bytes([count]) + bytes(60)))
+        for size in (0, 1, 60, 62):
+            with self.subTest(payload_bytes=size):
+                records[-1] = frame("player_position", bytes(size)) | {"seq": len(records) - 2}
+                end = dict(type="end", frames=len(records) - 1, errors=[], encryption={"authenticated": True})
+                trace.write_text("\n".join(map(json.dumps, [*records, end])))
+                self.assertIsNone(summary.positions_after_join(trace, "smoke", "java-ref", True))
 
     def test_exact_step_order_and_flags(self):
         steps = self.report["steps"]

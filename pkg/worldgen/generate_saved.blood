@@ -3,41 +3,21 @@
 /// rebuilt from a saved chunk, so that later steps go on as if it had stayed in memory.
 namespace worldgen
 
-/// `SimpleBitStorage` bits of a heightmap (`Mth.ceillog2(height + 1)`).
-priv fn heightmap_bits(height: i32) -> u64 {
-    let bits: u64 = 0
-    while (1i64 << bits.to_i64()) < (height + 1).to_i64() { bits += 1 }
-    bits
-}
-
 /// `Heightmap.getRawData`: the first free y of each column (x inner, z outer) minus the minimum y,
-/// packed into longs without spanning, low bits first.
+/// packed as `SimpleBitStorage` with `ceillog2(height + 1)` bits.
 @overflow(wrap)
 pub fn pack_heightmap(first_free: Vec<i32>, min_y: i32, height: i32) -> Vec<i64> {
-    let bits = heightmap_bits(height)
-    let per_long = 64 / bits
-    let longs = (256 + per_long - 1) / per_long
-    let out: Vec<i64> = Vec.filled(longs, 0i64)
-    for i in 0..256u64 {
-        let v = (first_free[i] - min_y).to_u64() & ((1u64 << bits) - 1)
-        let at = i / per_long
-        out[at] = (out[at].to_u64() | (v << ((i % per_long) * bits))).to_i64()
+    let bits = world.heightmap_bits(height).to_u32()
+    let values: Vec<u32> = []
+    for i in 0..256u64 { values.push((first_free[i] - min_y).to_u32()) }
+    match core.BitStorage.from_values(bits, 256, values.view_of()) {
+        .Some(st) => st.data,
+        .None => [],
     }
-    out
 }
 
 /// The inverse of `pack_heightmap`; `None` when the array has the wrong length.
-pub fn unpack_heightmap(raw: Vec<i64>, min_y: i32, height: i32) -> Option<Vec<i32>> {
-    let bits = heightmap_bits(height)
-    let per_long = 64 / bits
-    if raw.len() != (256 + per_long - 1) / per_long { return .None }
-    let out: Vec<i32> = []
-    for i in 0..256u64 {
-        let v = (raw[i / per_long].to_u64() >> ((i % per_long) * bits)) & ((1u64 << bits) - 1)
-        out.push(v.to_i32() + min_y)
-    }
-    .Some(out)
-}
+pub fn unpack_heightmap(raw: Vec<i64>, min_y: i32, height: i32) -> Option<Vec<i32>> { world.unpack_heightmap(raw.view_of(), min_y, height) }
 
 /// The order in which vanilla writes the heightmaps (the `HashMap` order of their keys in the
 /// saved `CompoundTag`), as `HM_*` indexes.
@@ -83,7 +63,7 @@ pub fn ChunkPipeline.generation_nbt(p: ChunkPipeline, cx: i32, cz: i32) -> nbt.C
     let fluid_ticks: Vec<nbt.Tag> = []
     let entities: Vec<nbt.Tag> = []
     let pending: Vec<nbt.Tag> = []
-    if p.protos.get_view(chunk_key(cx, cz)) is .Some(c) {
+    if p.protos.get_view(world.chunk_key(cx, cz)) is .Some(c) {
         for k in HEIGHTMAP_WRITE_ORDER {
             if k < c.heightmaps.len() && !c.heightmaps[k].is_empty() {
                 heightmaps.put(HEIGHTMAP_NAMES[k], nbt.Tag.LongArray { value: pack_heightmap(c.heightmaps[k], min_y, height) })
@@ -277,7 +257,7 @@ pub fn ChunkPipeline.saved_structures(mut p: ChunkPipeline, cx: i32, cz: i32, st
 /// and the steps that the chunk has not done yet: a chunk before `STRUCTURE_STARTS` makes its
 /// starts again, and a chunk before `STRUCTURE_REFERENCES` makes its references again.
 pub fn ChunkPipeline.load_structures(mut p: ChunkPipeline, cx: i32, cz: i32, status: u8, tag: nbt.Compound) fails { DataError } {
-    if p.refused.remove(chunk_key(cx, cz)) is .Some(_) { fail DataError { fault: .BadField, detail: "the restore of chunk ${cx} ${cz} was refused" } }
+    if p.refused.remove(world.chunk_key(cx, cz)) is .Some(_) { fail DataError { fault: .BadField, detail: "the restore of chunk ${cx} ${cz} was refused" } }
     if status < world.STATUS_STRUCTURE_STARTS { return }
     if status < world.STATUS_STRUCTURE_REFERENCES {
         p.wg.restore_starts(cx, cz, tag)?
@@ -289,18 +269,40 @@ pub fn ChunkPipeline.load_structures(mut p: ChunkPipeline, cx: i32, cz: i32, sta
 /// Makes the next `load_structures` of (cx, cz) fail, so that callers can test the path of a saved
 /// chunk that cannot be restored (vanilla data never fails there).
 pub fn ChunkPipeline.refuse_restore(mut p: ChunkPipeline, cx: i32, cz: i32) {
-    p.refused.insert(chunk_key(cx, cz), true)
+    p.refused.insert(world.chunk_key(cx, cz), true)
 }
 
 /// Drops the proto chunk of (cx, cz): the server calls it when the chunk unloads or becomes full.
 /// From then on the pipeline does not generate the chunk again; a step that needs it fails with
 /// `MissingChunk` until `load_proto` gives it back.
 pub fn ChunkPipeline.forget(mut p: ChunkPipeline, cx: i32, cz: i32) {
-    let key = chunk_key(cx, cz)
+    let key = world.chunk_key(cx, cz)
     let _ = p.protos.remove(key)
     let _ = p.spawned.remove(key)
     p.forgotten.insert(key, true)
     p.trim_caches()
+}
+
+/// `NoiseBiomeChunk` sections as `SerializableChunkData` saves them under `noise_biomes` from
+/// `NOISE_BIOMES` until `FEATURES`: one list per section, 64 biome ids in the container's order
+/// (y, then z, then x, in quarts).
+pub fn ChunkPipeline.noise_biome_sections(mut p: ChunkPipeline, cx: i32, cz: i32) -> Vec<Vec<u32>> {
+    let noise = p.wg.noise_biomes(cx, cz)
+    let sections = (p.wg.gen.level_height / 16).to_u64()
+    let out: Vec<Vec<u32>> = []
+    for s in 0..sections {
+        let section: Vec<u32> = []
+        for qy in 0i32..4 {
+            for qz in 0i32..4 {
+                for qx in 0i32..4 {
+                    let i = noise_chunk_index(qx, s.to_i32() * 4 + qy, qz)
+                    section.push(if i < noise.len() { noise[i] } else { 0 })
+                }
+            }
+        }
+        out.push(section)
+    }
+    out
 }
 
 /// The noise biomes of every chunk that ever generated would fill the memory of a long game:
@@ -312,7 +314,7 @@ priv fn ChunkPipeline.trim_caches(mut p: ChunkPipeline) {
         let x = (k >> 32).to_i32()
         let z = (k & 0xFFFFFFFF).to_i32()
         for dx in -1i32..=1 {
-            for dz in -1i32..=1 { keep.insert(chunk_key(x + dx, z + dz)) }
+            for dz in -1i32..=1 { keep.insert(world.chunk_key(x + dx, z + dz)) }
         }
     }
     p.wg.trim_noise_cache(keep)
@@ -323,7 +325,7 @@ priv const NOISE_CACHE_LIMIT: u64 = 4096
 /// A chunk below `TERRAIN` left the level: its proto chunk (terrain that a neighbour's step made
 /// early) holds nothing that generation cannot make again, so the pipeline may generate it again.
 pub fn ChunkPipeline.drop_regenerable(mut p: ChunkPipeline, cx: i32, cz: i32) {
-    let key = chunk_key(cx, cz)
+    let key = world.chunk_key(cx, cz)
     let _ = p.protos.remove(key)
     let _ = p.forgotten.remove(key)
 }
@@ -354,7 +356,7 @@ pub fn ChunkPipeline.load_proto(mut p: ChunkPipeline, chunk: world.Chunk, genera
     let cz = chunk.z
     // Block coordinates are cx * 16 + 15: outside the bounds they overflow an i32.
     if !chunk_in_bounds(cx, cz) { fail DataError { fault: .BadField, detail: "chunk $cx $cz is outside the world's chunk bounds" } }
-    let key = chunk_key(cx, cz)
+    let key = world.chunk_key(cx, cz)
     if chunk.status < world.STATUS_TERRAIN {
         let _ = p.protos.remove(key)
         let _ = p.forgotten.remove(key)

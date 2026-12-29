@@ -61,7 +61,6 @@ DEFAULT_SETTLE = 0.3
 # After a join, the server keeps sending chunks; wait for them, so that the next step's window and
 # the chunk count do not depend on load speed.
 JOIN_SETTLE = 2.0
-# Ping Request values of the step barrier (one per step, the same on every server) and the wait for the Pong.
 BARRIER_PING = plan.BARRIER_PING
 # A default-world join sends hundreds of chunks through the recording proxy first (about 5 s per batch of 25
 # on the lab machine; run 20261227T150453Z default-join: no Pong within 15 s in all four vanilla lanes), and
@@ -133,12 +132,13 @@ def register_player(name: str) -> None:
 def load_scenario(path: str) -> dict:
     with open(path) as handle:
         scenario = json.load(handle)
-    scenario.setdefault("name", os.path.splitext(os.path.basename(path))[0])
+    plan.validate_scenario(scenario)
+    directory, filename = os.path.split(path)
+    default_name = os.path.splitext(filename)[0]
+    if filename == "scenario.json" and os.path.dirname(directory) == "/out":
+        default_name = os.path.basename(directory)
+    scenario.setdefault("name", default_name)
     scenario.setdefault("prelude", plan.PRELUDE)
-    for index, step in enumerate(scenario["steps"]):
-        kinds = [k for k in step if k not in ("expect", "settle", "note")]
-        if len(kinds) != 1:
-            raise ValueError(f"step {index}: need exactly one action, got {kinds}")
     return scenario
 
 
@@ -153,15 +153,13 @@ class Runner:
         self.view_distance = 4
 
     def run(self, scenario: dict) -> dict:
-        self.view_distance = scenario.get("view_distance", 4)
-        if type(self.view_distance) is not int or not 2 <= self.view_distance <= 32:
-            raise ValueError("view_distance must be an integer from 2 to 32")
+        self.view_distance = plan.view_distance(scenario)
         started = time.time()
         steps = plan.steps(scenario)
         error = None
         for index, step in enumerate(steps):
             record = {"step": index, "phase": step.get("phase", "steps"), "start": time.time()}
-            kind = next(k for k in step if k not in ("expect", "settle", "note", "phase"))
+            kind = next(k for k in step if k not in plan.OPTIONS)
             record["kind"], record["input"] = kind, step[kind]
             action_start = time.monotonic_ns()
             try:
@@ -199,12 +197,12 @@ class Runner:
                 "finished": time.time(), "steps": self.records, "bots": bots, "error": error}
 
     def barrier(self, step: int) -> str:
-        """Ends a step only after the server has run what the step sent and the players have received
-        the answers: an RCON 'time query gametime' (its reply comes after the main-thread tasks queued before
-        it; it sends nothing to players, not even to operators), then each player's sync (Bot.sync: a
-        'harness-barrier-<value>' chat message that the main thread sends to the player). Returns the game
-        time reply, which tells in which tick the step ended. Any failure raises: the step boundary is then
-        unknown."""
+        """Read game time, then wait for each connected player's step marker.
+
+        The reply records the clock at the query. A frozen clock can keep the same value across
+        many server ticks. A marker can arrive before the server broadcasts pending changes.
+        A failed query or sync leaves the step boundary unknown and raises an exception.
+        """
         start = time.monotonic_ns()
         try:
             reply = self.rcon.command("time query gametime")

@@ -20,9 +20,24 @@ class MemoryTest(unittest.TestCase):
     def test_pressure_clears_before_deadline(self):
         with (patch.object(cycle, "available_memory_kib", side_effect=[100, cycle.MIN_AVAILABLE_KIB]),
               patch.object(cycle, "time") as clock):
-            clock.time.side_effect = [0, 0, 15]
+            clock.time.side_effect = [0, 0, 15, 15]
             self.assertTrue(cycle.ready_for_batch(60))
             clock.sleep.assert_called_once_with(15)
+
+    def test_unreadable_memory_waits_for_a_valid_measurement(self):
+        for error in (OSError("unavailable"), ValueError("invalid units")):
+            with (self.subTest(error=error), patch.object(cycle, "time") as clock,
+                  patch.object(cycle, "available_memory_kib", side_effect=[error, cycle.MIN_AVAILABLE_KIB])):
+                clock.time.side_effect = [0, 0, 15, 15]
+                self.assertTrue(cycle.ready_for_batch(60))
+                clock.sleep.assert_called_once_with(15)
+
+    def test_memory_read_cannot_extend_deadline(self):
+        with (patch.object(cycle, "available_memory_kib", return_value=cycle.MIN_AVAILABLE_KIB),
+              patch.object(cycle, "time") as clock):
+            clock.time.side_effect = [1, 3]
+            self.assertFalse(cycle.ready_for_batch(3))
+            clock.sleep.assert_not_called()
 
     def test_pressure_exhausts_only_remaining_budget(self):
         with (patch.object(cycle, "available_memory_kib", return_value=0) as memory,
@@ -171,6 +186,38 @@ class CycleTest(unittest.TestCase):
         lab.assert_not_called()
         self.assertIs(type(rows[0]["details"]["ticks"][0]), int)
 
+    def test_deadline_during_disk_check_leaves_batch_unstarted(self):
+        rows = [{"group": "items", "registry": "item", "id": key, "entry": key,
+                 "variant": "air", "class": "Item", "pos": [0, 0, 0], "details": {"ticks": [0]}}
+                for key in ("a", "b")]
+        out = self.root / "results"
+        with (patch.object(cycle.parity_report, "all_probes", return_value=rows),
+              patch.object(cycle.parity_lab, "run") as lab,
+              patch.object(cycle, "verify_binary"),
+              patch.object(cycle, "time") as clock):
+            clock.time.return_value = 1
+
+            disk = cycle.shutil.disk_usage.return_value
+
+            def disk_usage(path):
+                if lab.called:
+                    clock.time.return_value = 3
+                return disk
+
+            def run(probes, folder):
+                folder.mkdir()
+                lane = {(probes[0]["id"], "live", 0): "stone"}
+                return {"java-ref": lane, "coagulate": lane}, [], "sha256:" + "a" * 64
+
+            lab.side_effect = run
+            cycle.shutil.disk_usage.side_effect = disk_usage
+            cycle.run(out, "12345678", 3)
+            lab.assert_called_once()
+        data = json.loads((out / "latest.json").read_text())
+        self.assertEqual(data["stop_reason"], "deadline")
+        self.assertEqual(data["missing_by_reason"]["unstarted"], 1)
+        self.assertFalse((out / "0001").exists())
+
     def test_deadline_separates_unstarted_from_incomplete_evidence(self):
         rows = [{"group": "items", "registry": "item", "id": key, "entry": key,
                  "variant": "air", "class": "Item", "pos": [0, 0, 0], "details": {"ticks": [0]}}
@@ -186,9 +233,9 @@ class CycleTest(unittest.TestCase):
         with (patch.object(cycle.parity_report, "all_probes", return_value=rows),
               patch.object(cycle.parity_lab, "run", side_effect=run),
               patch.object(cycle, "verify_binary"),
-              patch.object(cycle, "available_memory_kib", side_effect=[cycle.MIN_AVAILABLE_KIB] * 2 + [0]),
+              patch.object(cycle, "available_memory_kib", side_effect=[cycle.MIN_AVAILABLE_KIB] * 2 + [OSError()]),
               patch.object(cycle, "time") as clock):
-            clock.time.side_effect = [1, 2, 2.5, 2.5, 3]
+            clock.time.side_effect = [1, 1, 1, 2, 2, 2, 2.5, 2.5, 3]
             cycle.run(out, "12345678", 3)
             clock.sleep.assert_called_once_with(0.5)
         data = json.loads((out / "latest.json").read_text())
@@ -219,6 +266,52 @@ class CycleTest(unittest.TestCase):
             self.assertEqual(detail["batch_run_error_indices"], [1])
         report["differences"].pop()
         self.assertNotIn("batch_run_error_indices", cycle.incomplete_evidence(report)["a"])
+
+    def test_missing_index_distinguishes_probe_errors_from_shared_errors(self):
+        report = {"parity": [{"id": key, "status": "missing"} for key in ("a", "b", "c")],
+                  "missing_reads_by_server": {"java-ref": [], "coagulate": []},
+                  "differences": [{"kind": "run", "server": "java-ref"},
+                                  {"kind": "world", "probe_id": "a"},
+                                  {"kind": "run", "probe_id": "a", "server": "coagulate"},
+                                  {"kind": "run", "probe_id": "b"},
+                                  {"kind": "run", "probe_id": "a", "server": "java-ref"},
+                                  {"kind": "run", "probe_id": "a", "server": "coagulate"}]}
+        details = cycle.incomplete_evidence(report)
+        self.assertEqual(details["a"]["probe_run_errors_by_server"], {"coagulate": [2, 5], "java-ref": [4]})
+        self.assertEqual(details["b"]["probe_run_errors_by_server"], {"unknown": [3]})
+        self.assertNotIn("probe_run_errors_by_server", details["c"])
+        for detail in details.values():
+            self.assertEqual(detail["batch_run_error_indices"], [0, 2, 3, 4, 5])
+            self.assertEqual(detail["missing_reads_by_server"], {})
+
+    def test_missing_index_links_failed_verification_to_saved_batch(self):
+        rows = [{"group": "items", "registry": "item", "id": key, "entry": key,
+                 "variant": "air", "class": "Item", "pos": [0, 0, 0], "details": {"ticks": [0]}}
+                for key in ("control", "affected")]
+        out = self.root / "results"
+        error = {"kind": "run", "server": "coagulate", "phase": "live",
+                 "probe_id": "affected", "error": "saved value differs from final read"}
+
+        def run(probes, folder):
+            folder.mkdir()
+            key = probes[0]["id"]
+            lane = {(key, "live", 0): "ok"}
+            differences = [{"kind": "world"}, error] if key == "affected" else []
+            return {"java-ref": lane, "coagulate": lane}, differences, "sha256:" + "a" * 64
+
+        with (patch.object(cycle.parity_report, "all_probes", return_value=rows),
+              patch.object(cycle.parity_lab, "run", side_effect=run), patch.object(cycle, "verify_binary")):
+            cycle.run(out, "12345678", float("inf"))
+        missing = json.loads((out / "missing.json").read_text())
+        self.assertEqual(set(missing), {"affected"})
+        detail = missing["affected"]
+        self.assertEqual(detail["missing_reads_by_server"], {})
+        self.assertEqual(detail["probe_run_errors_by_server"], {"coagulate": [1]})
+        index, = detail["probe_run_errors_by_server"]["coagulate"]
+        batch = json.loads((out / f"{detail['batch']:04d}/batch.json").read_text())
+        self.assertEqual(batch["differences"][index], error)
+        sample = json.loads((out / "sample.json").read_text())
+        self.assertEqual({r["id"]: r["status"] for r in sample}, {"control": "pass", "affected": "missing"})
 
     def test_image_timeout_keeps_comparison_and_lane_errors_after_shutdown(self):
         lab = cycle.parity_lab
@@ -341,21 +434,72 @@ class CycleTest(unittest.TestCase):
         lane = {("a", "live", 0): "ok"}
         report = cycle.parity_map.batch_report(rows, {"java-ref": lane, "coagulate": lane}, [])
         report["candidate_image_id"] = image
-        for name in ("parity.json", "batch.json"):
-            folder = self.root / name / "0000"
+        for name, after in (("parity.json", False), ("batch.json", False),
+                            ("parity.json", True), ("batch.json", True)):
+            folder = self.root / name / str(after) / "0000"
             folder.mkdir(parents=True)
 
             def interrupt(source, target):
                 if target == folder / name:
+                    if after:
+                        original(source, target)
                     raise OSError("interrupted publication")
                 return original(source, target)
 
-            with (self.subTest(name=name), patch.object(Path, "replace", interrupt),
-                  self.assertRaisesRegex(OSError, "interrupted publication")):
-                cycle.write_checked_batch(folder, report, rows, image)
-            self.assertEqual({p.name for p in folder.iterdir()}, {"rejected-batch.json", "rejected-parity.json"})
-            self.assertEqual(json.loads((folder / "rejected-batch.json").read_text()), report)
-            self.assertEqual(json.loads((folder / "rejected-parity.json").read_text()), report["parity"])
+            with self.subTest(name=name, after=after):
+                with patch.object(Path, "replace", interrupt), self.assertRaisesRegex(OSError, "interrupted publication"):
+                    cycle.write_checked_batch(folder, report, rows, image)
+                self.assertEqual({p.name for p in folder.iterdir()}, {"rejected-batch.json", "rejected-parity.json"})
+                self.assertEqual(json.loads((folder / "rejected-batch.json").read_text()), report)
+                self.assertEqual(json.loads((folder / "rejected-parity.json").read_text()), report["parity"])
+
+    def test_rejected_evidence_survives_failed_recovery_renames(self):
+        original = Path.replace
+        report = {"parity": [{"id": "example"}]}
+        for name in ("batch.json", "parity.json"):
+            for after in (False, True):
+                for mask in range(1, 4):
+                    with self.subTest(name=name, after=after, mask=mask):
+                        folder = self.root / name / str(after) / str(mask)
+                        folder.mkdir(parents=True)
+                        failed = {f"rejected-{kind}.json" for bit, kind in ((1, "batch"), (2, "parity")) if mask & bit}
+
+                        def interrupt(source, target):
+                            if target == folder / name:
+                                if after:
+                                    original(source, target)
+                                raise OSError("publication failed")
+                            if target.name in failed:
+                                raise PermissionError("recovery failed")
+                            return original(source, target)
+
+                        with (patch.object(cycle.batch_reads, "check_roster"), patch.object(Path, "replace", interrupt),
+                              self.assertRaisesRegex(OSError, "^publication failed$") as caught):
+                            cycle.write_checked_batch(folder, report, [], "image")
+                        self.assertEqual(len(caught.exception.__notes__), len(failed))
+                        self.assertEqual({p.name for p in folder.iterdir()}, {"rejected-batch.json", "rejected-parity.json"})
+                        self.assertEqual(json.loads((folder / "rejected-batch.json").read_text()), report)
+                        self.assertEqual(json.loads((folder / "rejected-parity.json").read_text()), report["parity"])
+
+    def test_batch_recovery_leaves_an_unrelated_replacement_alone(self):
+        folder = self.root / "0000"
+        folder.mkdir()
+        original = Path.replace
+
+        def interrupt(source, target):
+            if target == folder / "parity.json":
+                original(source, target)
+                target.rename(folder / "displaced")
+                target.write_bytes(b"unrelated")
+                raise OSError("interrupted publication")
+            return original(source, target)
+
+        with (patch.object(cycle.batch_reads, "check_roster"), patch.object(Path, "replace", interrupt),
+              self.assertRaisesRegex(OSError, "interrupted publication")):
+            cycle.write_checked_batch(folder, {"parity": []}, [], "image")
+        self.assertEqual((folder / "parity.json").read_bytes(), b"unrelated")
+        self.assertFalse((folder / "rejected-parity.json").exists())
+        self.assertTrue((folder / "rejected-batch.json").is_file())
 
     def test_rejected_roster_never_appears_as_a_finished_batch(self):
         rows = [{"group": "items", "registry": "item", "id": key, "entry": key,

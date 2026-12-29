@@ -11,6 +11,7 @@ from harness.suite.trace import barrier_failure
 
 ROOTS = frozenset("data execute gamerule list loot playsound scoreboard stopsound tag team time".split())
 CREATE = "test create suite:probe 1 1 1"
+CLEAR_THESE = "test clearthese"
 FLAT_SPAWN = (0, -59, 0)
 INSTANCE = (FLAT_SPAWN[0], FLAT_SPAWN[1], FLAT_SPAWN[2] + 3)
 QUERY = "data get block %d %d %d" % INSTANCE
@@ -21,7 +22,7 @@ def supported(probe):
             or probe["details"]["available"] is not True):
         return False
     if probe["entry"] == "test":
-        return probe["details"]["command"] in (*gametest.FAILED_RUNS, CREATE)
+        return probe["details"]["command"] in (*gametest.FAILED_RUNS, CREATE, CLEAR_THESE)
     return probe["entry"] in ROOTS
 
 
@@ -34,6 +35,8 @@ def scenario(probes):
     action = {"rcon": command, "note": "command"}
     if command in gametest.FAILED_RUNS:
         action["expect"] = gametest.NO_SELECTION["test runfailed true"]
+    if command == CLEAR_THESE:
+        action["expect"] = gametest.start("commands--test-clear")[0][gametest.NEARBY]
     if command == CREATE:
         action["expect"] = gametest.start("commands--test-create-forms")[0][gametest.UNIT_CREATE]
     steps = [{"rcon": "tick freeze", "expect": "The game is frozen"}, {"join": "Probe"},

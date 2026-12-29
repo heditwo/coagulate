@@ -29,12 +29,41 @@ export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
 version="26.4.1"
 cache="${COAGULATE_CACHE:-$HOME/.cache/coagulate}"
 project="${CLIENT_PROJECT:-coagulate-client}"
-servers="${CLIENT_SERVERS:-java-ref coagulate}"
+requested="${CLIENT_SERVERS:-java-ref coagulate}"
 
 if [[ "$project" == "coagulate-lab" ]]; then
   echo "CLIENT_PROJECT must not be coagulate-lab" >&2
   exit 2
 fi
+
+[[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "Invalid CLIENT_PROJECT" >&2; exit 2; }
+for switch in CLIENT_TRACE CLIENT_SELF CLIENT_SEEDED CLIENT_BUILD_COAGULATE KEEP_LAB; do
+  case "${!switch:-}" in
+    ""|0|1) ;;
+    *) echo "$switch must be 0 or 1" >&2; exit 2 ;;
+  esac
+done
+read -ra servers <<< "${requested//$'\n'/ }"
+case "${servers[*]}" in
+  java-ref|coagulate|"java-ref coagulate"|"coagulate java-ref") ;;
+  *) echo "Expected java-ref or coagulate once each" >&2; exit 2 ;;
+esac
+if [[ "${CLIENT_SELF:-0}" == "1" ]]; then
+  servers=(java-ref)
+  lanes=("java-ref:java-ref" "java-ref:java-ref-2")
+  candidate=java-ref-2
+else
+  lanes=()
+  for server in "${servers[@]}"; do lanes+=("$server:$server"); done
+  candidate=coagulate
+fi
+
+lock_dir="$(python3 -c 'from harness.project_lock import lock_folder; print(lock_folder())')"
+mkdir -p "$lock_dir"
+lock="$lock_dir/compose-$project.lock"
+exec 9>>"$lock"
+flock -n 9 || { echo "Compose project $project is in use" >&2; exit 75; }
+printf 'pid %s since %s\n' "$$" "$(date -u -Iseconds)" > "$lock"
 
 python3 -m harness.vanilla_client.fetch "$version"
 python3 "$repo/tools/vanilla/fetch-jar.py" "$version"
@@ -42,7 +71,7 @@ export COAGULATE_JAR_DIR="$cache/jars/$version"
 export COAGULATE_CLIENT_DIR="$cache/client/$version"
 export HOST_UID="$(id -u)" HOST_GID="$(id -g)"
 
-if [[ " $servers " == *" coagulate "* ]]; then
+if [[ " ${servers[*]} " == *" coagulate "* ]]; then
   if [[ "${CLIENT_BUILD_COAGULATE:-0}" == "1" || ! -x "$harness/coagulate/bin/coagulate" ]]; then
     export PATH="$HOME/.local/share/coagulate/bin:$HOME/.blood/bin:$PATH"
     mkdir -p "$harness/coagulate/bin"
@@ -59,7 +88,9 @@ fi
 
 # Same server.properties for both servers, rendered from vanilla's defaults (harness/config/).
 export LAB_PROFILE="${LAB_PROFILE:-default}"
-export COAGULATE_LAB_CONFIG="$(python3 -m harness.config.render "$LAB_PROFILE")"
+COAGULATE_LAB_CONFIG="$(python3 -m harness.config.render "$LAB_PROFILE")"
+export COAGULATE_LAB_CONFIG
+[[ -r "$COAGULATE_LAB_CONFIG/server.properties" ]] || { echo "Missing server.properties" >&2; exit 1; }
 client_auth=()
 if grep -qx 'online-mode=true' "$COAGULATE_LAB_CONFIG/server.properties"; then
   client_auth=(--discovery-url "http://mocksession:8080/minecraft/client")
@@ -67,7 +98,8 @@ fi
 
 runs="$cache/scratch/harness/client-runs"
 run_dir="$runs/$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$run_dir"
+mkdir -p "$runs"
+mkdir "$run_dir"
 ln -sfn "$run_dir" "$runs/latest"
 
 files=(-f "$harness/compose.yaml")
@@ -79,24 +111,17 @@ if [[ "${CLIENT_SEEDED:-0}" == "1" ]]; then
 fi
 compose() { docker compose -p "$project" "${files[@]}" "$@"; }
 cleanup() {
-  if [[ "${KEEP_LAB:-0}" != "1" ]]; then
-    compose --profile '*' down -v >/dev/null 2>&1 || true
+  if [[ "${KEEP_LAB:-0}" != "1" ]] && ! compose --profile '*' down -v >/dev/null; then
+    echo "Could not shut down Compose project $project" >&2
+    return 1
   fi
 }
-trap cleanup EXIT
+trap 'cleanup || true' EXIT
 
 compose build vanilla-client
-if [[ " $servers " == *" coagulate "* ]]; then
+if [[ " ${servers[*]} " == *" coagulate "* ]]; then
   compose build coagulate
 fi
-
-if [[ "${CLIENT_SELF:-0}" == "1" ]]; then
-  lanes=("java-ref:java-ref" "java-ref:java-ref-2")
-else
-  lanes=()
-  for server in $servers; do lanes+=("$server:$server"); done
-fi
-candidate="${lanes[-1]#*:}"
 
 status=0
 for lane in "${lanes[@]}"; do
@@ -105,8 +130,10 @@ for lane in "${lanes[@]}"; do
   out="$run_dir/$label"
   mkdir -p "$out"
   # Each lane starts with a new world.
-  compose rm -sfv "$server" >/dev/null 2>&1 || true
-  docker volume rm -f "${project}_java-data" >/dev/null 2>&1 || true
+  compose rm -sfv "$server" >/dev/null
+  if [[ "$server" == java-ref ]]; then
+    docker volume rm -f "${project}_java-data" >/dev/null
+  fi
   # One server at a time keeps the peak memory to one server and one client.
   if (( ${#client_auth[@]} )); then
     compose up -d --wait mocksession
@@ -124,12 +151,14 @@ for lane in "${lanes[@]}"; do
     --server "$target:25565" --rcon "$server:25575" --label "$label" "${client_auth[@]}" || status=1
   if [[ "$target" != "$server" ]]; then
     # The proxy writes a trace's end line when both sides have closed.
-    compose stop -t 30 "proxy-$server" >/dev/null 2>&1 || true
-    compose logs --no-color "proxy-$server" > "$out/proxy.log" 2>&1 || true
-    compose rm -sf "proxy-$server" >/dev/null 2>&1 || true
-    mkdir -p "$out/traces"
-    find "$out/proxy" -name '*.jsonl' -exec mv -t "$out/traces" {} + 2>/dev/null || true
-    rm -rf "$out/proxy"
+    compose stop -t 30 "proxy-$server" >/dev/null || status=1
+    compose logs --no-color "proxy-$server" > "$out/proxy.log" 2>&1 || status=1
+    compose rm -sf "proxy-$server" >/dev/null || status=1
+    if mv -T "$out/proxy/$server" "$out/traces"; then
+      rmdir "$out/proxy" || status=1
+    else
+      status=1
+    fi
     if ! compgen -G "$out/traces/*.jsonl" >/dev/null; then
       echo "no proxy trace for $label" >&2
       status=1
@@ -139,13 +168,18 @@ for lane in "${lanes[@]}"; do
     compose exec -T "$server" cat "/data/$file" > "$out/$file" || status=1
   done
   compose stop "$server" >/dev/null
-  compose logs --no-color "$server" > "$out/server.log" 2>&1 || status=1
+  echo "Incomplete server log for $server" > "$out/server-log-error.txt"
+  if compose logs --no-color "$server" > "$out/server.log" 2>&1 && [[ -s "$out/server.log" ]]; then
+    rm "$out/server-log-error.txt"
+  else
+    status=1
+  fi
 done
 
 # The fixed-view screenshots (session.py takes them at one fixed position and rotation after each
 # step) are compared with vanilla_client/compare.py: sky and clouds masked, per-pixel and per-tile
 # limits. A difference fails the run. The other screenshots are for people only.
-if [[ "$candidate" != "java-ref" && -d "$run_dir/java-ref/screenshots" && -d "$run_dir/$candidate/screenshots" ]]; then
+if [[ ${#lanes[@]} == 2 && -d "$run_dir/java-ref/screenshots" && -d "$run_dir/$candidate/screenshots" ]]; then
   for path in "$run_dir"/java-ref/screenshots/fixed-*.png; do
     [[ -f "$path" ]] || continue
     shot="$(basename "$path" .png)"
@@ -160,4 +194,6 @@ if [[ "$candidate" != "java-ref" && -d "$run_dir/java-ref/screenshots" && -d "$r
   done
 fi
 
+trap - EXIT
+cleanup || status=1
 python3 -m harness.vanilla_client.summary "$run_dir" "$status" "${lanes[@]}"

@@ -16,6 +16,13 @@ pub fn World.info(w: World) -> coagulate.persist.WorldInfo {
         flat_biome: w.core.settings.flat_biome.clone(),
         game_time: w.core.game_time,
         clock: w.core.clock,
+        clock_partial: w.core.clock_partial,
+        clock_rate: w.core.clock_rate,
+        clock_paused: w.core.clock_paused,
+        end_clock: w.core.end_clock.ticks,
+        end_clock_partial: w.core.end_clock.partial,
+        end_clock_rate: w.core.end_clock.rate,
+        end_clock_paused: w.core.end_clock.paused,
         spawn_x: w.core.spawn_x,
         spawn_y: w.core.spawn_y,
         spawn_z: w.core.spawn_z,
@@ -60,7 +67,14 @@ pub fn difficulty_id(name: str) -> u8 {
 /// The force-loaded chunks of every level, for chunk_tickets.dat.
 pub fn World.level_tickets(w: World) -> Vec<coagulate.persist.LevelTickets> {
     let out: Vec<coagulate.persist.LevelTickets> = []
-    for slot in w.levels { out.push(coagulate.persist.LevelTickets { key: slot.key.clone(), chunks: slot.forced.clone() }) }
+    // TicketStorage.packTickets: the forced tickets in the order of the level's ticket map.
+    for slot in w.levels {
+        let chunks: Vec<i64> = []
+        for (key, t) in slot.chunks.map.storage.packed() {
+            if t.kind == .Forced { chunks.push(world.chunk_key(world.chunk_pos_x(key), world.chunk_pos_z(key))) }
+        }
+        out.push(coagulate.persist.LevelTickets { key: slot.key.clone(), chunks })
+    }
     out
 }
 
@@ -80,6 +94,10 @@ pub fn World.apply_info(mut w: World, info: coagulate.persist.WorldInfo) {
 /// The saved data of read_saved_world_data, also for new level data in a folder that has it.
 pub fn World.apply_saved_world_data(mut w: World, info: coagulate.persist.WorldInfo) {
     w.core.clock = info.clock
+    w.core.clock_partial = info.clock_partial
+    w.core.clock_rate = info.clock_rate
+    w.core.clock_paused = info.clock_paused
+    w.core.end_clock = coagulate.game.WorldClock { ticks: info.end_clock, partial: info.end_clock_partial, rate: info.end_clock_rate, paused: info.end_clock_paused }
     w.core.rules = info.rules.clone()
     w.update_mob_spawning_flags()
     w.core.raining = info.raining
@@ -90,8 +108,15 @@ pub fn World.apply_saved_world_data(mut w: World, info: coagulate.persist.WorldI
     // Vanilla starts a loaded level at the full levels of its weather.
     w.core.rain_level = if info.raining { 1.0 } else { 0.0 }
     w.core.thunder_level = if info.thundering { 1.0 } else { 0.0 }
+    // TicketStorage.fromPacked, then activateAllDeactivatedTickets: the saved tickets come back in
+    // the order of the deactivated map.
     for level in info.forced {
-        if w.level_index(level.key) is .Some(li) { w.levels[li].forced = level.chunks.clone() }
+        if w.level_index(level.key) is .Some(li) {
+            let saved: Vec<(i64, world.StoredTicket)> = level.chunks.map({ k => (world.chunk_pos_pack(world.key_x(k), world.key_z(k)), world.StoredTicket { kind: .Forced, level: world.LEVEL_ENTITY_TICKING, ticks_left: 0 }) })
+            w.levels[li].chunks.map.storage.load_deactivated(saved)
+            let back = w.levels[li].chunks.map.storage.activate_all()
+            w.levels[li].forced = back.map({ p => world.chunk_key(world.chunk_pos_x(p.0), world.chunk_pos_z(p.0)) })
+        }
     }
     w.levels[OVERWORLD].level.border = info.border.clone()
 }
@@ -151,6 +176,54 @@ pub fn World.write_all_pending_chunks(mut w: World, now_ms: i64) -> u64 needs { 
     written
 }
 
+/// write_all_pending_chunks as one batch: the levels are written in order, and when one fails
+/// the levels written before it are put back (undo_published) and every level keeps its copies
+/// for the retry. Obsolete external files go only after all levels are written.
+pub fn World.write_all_pending_chunks_together(mut w: World, now_ms: i64) -> u64 needs { std.sys.Fs } fails { coagulate.persist.ChunkSaveError } {
+    let dir = w.core.settings.world_dir.clone()
+    if dir.is_empty() { return 0 }
+    let done: Vec<(u64, Vec<(world.Chunk, i64)>, coagulate.persist.Published)> = []
+    let written: u64 = 0
+    for li in 0..w.levels.len() {
+        let extras = try w.write_pending_extras(li, dir, now_ms)
+        let failure: Option<coagulate.persist.ChunkSaveError> = match extras {
+            .Err(e) => .Some(e),
+            .Ok(_) => .None,
+        }
+        if failure.is_none() && !w.levels[li].chunks.writes.is_empty() {
+            let writes = std.mem.take(mut w.levels[li].chunks.writes)
+            match try coagulate.persist.save_chunks_undoable(dir, w.levels[li].key, w.levels[li].level.dimension, writes, w.levels[li].level.air, (now_ms / 1000).to_u32()) {
+                .Ok((n, p)) => {
+                    written += n
+                    done.push((li, writes, p))
+                    continue
+                },
+                .Err(e) => {
+                    let later = std.mem.take(mut w.levels[li].chunks.writes)
+                    w.levels[li].chunks.writes = writes
+                    for c in later { w.levels[li].chunks.writes.push(c.clone()) }
+                    failure = .Some(e)
+                },
+            }
+        }
+        let .Some(e) = failure else { continue }
+        // Put the written levels back, newest first, and queue their copies again.
+        let unrestored = ""
+        let k = done.len()
+        while k > 0 {
+            k -= 1
+            let (dl, copies, p) = done[k].clone()
+            unrestored = "${unrestored}${coagulate.persist.undo_published(p)}"
+            let later = std.mem.take(mut w.levels[dl].chunks.writes)
+            w.levels[dl].chunks.writes = copies
+            for c in later { w.levels[dl].chunks.writes.push(c.clone()) }
+        }
+        fail coagulate.persist.ChunkSaveError { message: "${e.message}${unrestored}" }
+    }
+    for (_, _, p) in done { coagulate.persist.commit_published(p) }
+    written
+}
+
 /// Reads the saved chunks of every level; the first file that cannot be read stops the load.
 pub fn World.load_all_chunks(mut w: World) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     let read: u64 = 0
@@ -176,25 +249,33 @@ pub fn World.save_with(mut w: World, now_ms: i64, mode: SaveMode) -> u64 needs {
     if dir.is_empty() {
         return 0
     }
-    // MinecraftServer.saveEverything: each part is attempted even when an earlier one failed
-    // (the chunks, the level data, the saved data, then every player); the first failure is
-    // reported at the end.
+    // The chunks of all levels are one batch: when one level's write fails, the levels already
+    // written are put back too, so the disk keeps the state of the last good save everywhere and
+    // no player file is written. A player file then never holds items that a chunk on disk still
+    // holds (or lacks items that one gained), whatever level the player traded in or moved to.
+    // After a good batch, level data, saved data and each player are attempted independently
+    // (#3894); the first failure is reported at the end. A failed batch sets save_retry: the tick
+    // retries with a full save, and the queued files of players who left wait for it.
     let written: u64 = 0
-    let chunk_failure: Option<coagulate.persist.ChunkSaveError> = .None
     if chunks {
         for li in 0..w.levels.len() {
             let _ = w.save_all_chunks(li, w.core.save_clock_ms, throttled)
         }
-        match try w.write_all_pending_chunks(now_ms) {
-            .Ok(n) => written = n,
-            .Err(e) => chunk_failure = .Some(e),
+        match try w.write_all_pending_chunks_together(now_ms) {
+            .Ok(n) => {
+                written = n
+                w.core.save_retry = false
+            },
+            .Err(e) => {
+                w.core.save_retry = true
+                fail e
+            },
         }
     }
     let io_failure: Option<std.sys.IoError> = .None
     if (try coagulate.persist.save_info(dir, w.info(), now_ms)) is .Err(e) { io_failure = .Some(e) }
     if (try w.systems_save(dir)) is .Err(e) { if io_failure.is_none() { io_failure = .Some(e) } }
     if (try w.save_players()) is .Err(e) { if io_failure.is_none() { io_failure = .Some(e) } }
-    if chunk_failure is .Some(e) { fail e }
     if io_failure is .Some(e) { fail e }
     written
 }
@@ -202,6 +283,9 @@ pub fn World.save_with(mut w: World, now_ms: i64, mode: SaveMode) -> u64 needs {
 /// PlayerList.saveAll: every player and every file is attempted. A file that cannot be written
 /// goes to the pending queue for the tick retry, which also blocks a stale login.
 pub fn World.save_players(mut w: World) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // While the chunks of a failed save wait for the retry, no player file goes out (also not
+    // from /reload): the retry's full save writes them with the chunks.
+    if w.core.save_retry { return }
     let failure: Option<std.sys.IoError> = .None
     for i in 0..w.players.len() {
         let files = w.player_files(i)

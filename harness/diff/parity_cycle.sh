@@ -46,9 +46,20 @@ remote=".cache/coagulate/scratch/harness/parity-cycle/build/$stamp"
 printf '%s\n' "hedi@x570:$remote" >"$run/evidence-location"
 python3 "$collector" "$run" "$remote" upload "$deadline"
 status=0
-x570-run bash -c '
+X570_MIRROR_SUFFIX="cycle-$stamp" x570-run bash -c '
     export MISE_QUIET=1 PYTHONDONTWRITEBYTECODE=1
     set -euo pipefail
+    mirror=$(pwd -P)
+    suffix="cycle-${1##*/}"
+    if [[ -e "$mirror/.git" || -L "$mirror/.git" ||
+          ( "$mirror" != "$HOME/Work/worktrees/coagulate/harness-$suffix" &&
+            "$mirror" != "$HOME/Work/personal/coagulate-$suffix" ) ]]; then
+        echo "Expected an isolated cycle mirror, got $mirror" >&2
+        exit 1
+    fi
+    cd "$HOME"
+    # The lab uses only the separately uploaded archive.
+    rm -rf -- "$mirror"
     cd "$HOME/$1"
     printf "%s  source.tar\n" "$2" | sha256sum -c -
     mkdir source

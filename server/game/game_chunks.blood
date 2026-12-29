@@ -53,9 +53,20 @@ pub fn World.request_spawn_chunk(mut w: World) {
 
 /// The FORCED tickets of the force-loaded chunks.
 pub fn World.sync_forced_tickets(mut w: World, li: u64) {
-    w.levels[li].chunks.map.tickets.retain { t => t.kind != .Forced }
+    let had: Vec<i64> = []
+    for t in w.levels[li].chunks.map.tickets {
+        if t.kind == .Forced { had.push(world.chunk_key(t.x, t.z)) }
+    }
+    for key in had {
+        if !w.levels[li].forced.contains(key) { w.levels[li].chunks.map.remove_ticket(.Forced, world.key_x(key), world.key_z(key), 0) }
+    }
+    // ForceLoadCommand: ServerLevel.setChunkForced adds the FORCED ticket, then the command's
+    // chunk load adds a main-thread UNKNOWN ticket at FULL.
     for key in w.levels[li].forced {
-        w.levels[li].chunks.map.add_ticket(world.Ticket { kind: .Forced, x: world.key_x(key), z: world.key_z(key), level: world.LEVEL_ENTITY_TICKING })
+        if had.contains(key) { continue }
+        let (x, z) = (world.key_x(key), world.key_z(key))
+        w.levels[li].chunks.map.add_ticket(world.Ticket { kind: .Forced, x, z, level: world.LEVEL_ENTITY_TICKING })
+        w.levels[li].chunks.map.storage.add(world.chunk_pos_pack(x, z), .Unknown, world.LEVEL_FULL)
     }
     w.apply_tickets(li)
 }
@@ -113,6 +124,8 @@ pub fn World.chunk_tick(mut w: World, li: u64, now_ms: i64) {
     }
     w.sync_player_tickets()
     w.apply_tickets_deferred(li)
+    // ServerChunkCache.runDistanceManagerUpdates runs in a frozen tick too.
+    w.sync_chunk_trackers(li)
     let _ = w.process_unloads(li, UNLOAD_BUDGET_NS)
     let saved: u64 = 0
     let keys: Vec<i64> = w.levels[li].chunks.eager.clone()
@@ -301,11 +314,20 @@ priv fn World.generated(w: World, li: u64, cx: i32, cz: i32, status: u8) -> worl
         .Some(r) => r.entry_id("minecraft:plains") ?? w.flat.biome,
         .None => w.flat.biome,
     }
-    let sections: Vec<world.Section> = if status >= world.STATUS_TERRAIN {
+    let count = w.levels[li].level.dimension.section_count()
+    // A level without a flat template (the Nether and End of a world whose generator did not
+    // start) still gets a full column of air sections: block code indexes every section.
+    let sections: Vec<world.Section> = if status >= world.STATUS_TERRAIN && w.levels[li].level.template.len() == count {
         w.levels[li].level.template.clone()
+    } else if status >= world.STATUS_TERRAIN {
+        let filled: Vec<world.Section> = []
+        for s in 0..count {
+            if s < w.levels[li].level.template.len() { filled.push(w.levels[li].level.template[s].clone()) } else { filled.push(world.Section.uniform(w.levels[li].level.air, w.flat.biome, w.levels[li].level.air)) }
+        }
+        filled
     } else {
         let empty: Vec<world.Section> = []
-        for _ in 0..w.levels[li].level.dimension.section_count() {
+        for _ in 0..count {
             empty.push(world.Section.uniform(w.levels[li].level.air, if status >= world.STATUS_BIOMES { w.flat.biome } else { plains_id }, w.levels[li].level.air))
         }
         empty
@@ -400,12 +422,17 @@ pub fn World.raise_next_pending(mut w: World, count: u64) -> bool {
 /// Each holder then has the status that its level chunk has.
 /// The holders' chunks enter the level, from disk or empty, before any of them is raised: the
 /// saved state of a chunk (structure starts and references, the generation keys) is back before
-/// a neighbour generates. Answers the saved chunks that could not be restored: they leave the
-/// level and their holders go back to EMPTY.
-priv fn World.enter_holders(mut w: World, li: u64, keys: Vec<i64>) -> Set<i64> {
+/// a neighbour generates. Answers the saved chunks that could not be restored (they leave the
+/// level and their holders go back to EMPTY), then the chunks taken back from the unload queue
+/// (they keep what they have and rise from their own status).
+priv fn World.enter_holders(mut w: World, li: u64, keys: Vec<i64>) -> (Set<i64>, Set<i64>) {
     let refused: Set<i64> = Set.new()
+    let reclaimed: Set<i64> = Set.new()
     for key in keys {
-        w.finish_pending_unload(li, key)
+        if w.reclaim_pending_unload(li, key) {
+            reclaimed.insert(key)
+            continue
+        }
         if w.levels[li].level.chunks.contains(key) || refused.contains(key) {
             continue
         }
@@ -462,7 +489,7 @@ priv fn World.enter_holders(mut w: World, li: u64, keys: Vec<i64>) -> Set<i64> {
         }
         w.load_chunk_extras(li, key)
     }
-    refused
+    (refused, reclaimed)
 }
 
 priv fn World.raise_holders(mut w: World, li: u64, raised: Vec<(i64, u8, u8)>) {
@@ -473,15 +500,19 @@ priv fn World.raise_holders(mut w: World, li: u64, raised: Vec<(i64, u8, u8)>) {
     let after_light: Vec<(i64, u8, u8)> = []
     let keys: Vec<i64> = []
     for (key, _, _) in plan.raised { keys.push(key) }
-    let refused = w.enter_holders(li, keys)
+    let (refused, reclaimed) = w.enter_holders(li, keys)
     for (key, before, now) in plan.raised {
         let x = world.key_x(key)
         let z = world.key_z(key)
         if refused.contains(key) {
             continue
         }
+        // A reclaimed chunk is in the level with its light: it only rises to the new target.
+        if reclaimed.contains(key) && (w.levels[li].level.chunks.get_view(key) is .Some(c) && c.status >= now) {
+            continue
+        }
         // A chunk that was never raised since it entered the level arrives now.
-        let fresh = before == world.STATUS_EMPTY
+        let fresh = before == world.STATUS_EMPTY && !reclaimed.contains(key)
         let status_before = match w.levels[li].level.chunks.get_view(key) {
             .Some(c) => c.status,
             .None => world.STATUS_EMPTY,
@@ -529,7 +560,8 @@ priv fn World.raise_holders(mut w: World, li: u64, raised: Vec<(i64, u8, u8)>) {
         }
         // The loading pyramid lights a chunk from disk again; the generation pyramid lights
         // a chunk when it reaches the light steps.
-        let from = if fresh { world.STATUS_EMPTY } else { before }
+        // A reclaimed chunk kept its light: it counts from its own status.
+        let from = if fresh { world.STATUS_EMPTY } else if reclaimed.contains(key) { had } else { before }
         if from < world.STATUS_INITIALIZE_LIGHT && now >= world.STATUS_INITIALIZE_LIGHT {
             init.push((x, z, lighted))
         }
@@ -604,12 +636,16 @@ priv fn World.queue_unloads(mut w: World, li: u64, unloaded: Vec<(i64, u8)>) {
     }
 }
 
-/// ChunkMap.updateChunkScheduling takes a holder back from pendingUnloads; here its unload runs
-/// first, so the chunk comes back from what was just saved.
-priv fn World.finish_pending_unload(mut w: World, li: u64, key: i64) {
-    let .Some(i) = w.levels[li].chunks.unloading.find_index({ u => u.0 == key }) else { return }
+/// ChunkMap.updateChunkScheduling takes a holder back from pendingUnloads, and scheduleUnload
+/// then skips it: the chunk stays in the level with its ticks, entities and light, and the new
+/// holder has the chunk's status. Answers whether the chunk was reclaimed.
+priv fn World.reclaim_pending_unload(mut w: World, li: u64, key: i64) -> bool {
+    let .Some(i) = w.levels[li].chunks.unloading.find_index({ u => u.0 == key }) else { return false }
     let _ = (try w.levels[li].chunks.unloading.remove(i)).ok()
-    w.unload_chunk_now(li, key)
+    let .Some(c) = w.levels[li].level.chunks.get_view(key) else { return false }
+    let status = c.status
+    w.levels[li].chunks.map.reached(key, status)
+    true
 }
 
 /// The unload part of ChunkMap.processUnloads: queued unloads run while `budget_ns` lasts, and

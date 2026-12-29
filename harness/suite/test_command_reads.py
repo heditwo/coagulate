@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from harness.diff import parity_commands
+from harness.diff import compare_runs, parity_commands, parity_map
 from harness.diff.parity_fixtures import flat_steps
 from .command_reads import check_command
 
@@ -47,10 +47,12 @@ class CommandReads(unittest.TestCase):
             server=lane, scenario=self.case["name"], steps=self.steps,
             bots={"Probe": {"errors": [], "disconnect_reason": None}}))
 
-    def replay(self, status="missing", missing=True, **metadata):
-        outcomes = [dict(self.row, status=status, diffs=0 if status == "pass" else 1)]
+    def replay(self, status="missing", missing=True, differences=None, **metadata):
+        if status == "missing" and differences is None:
+            differences = [{"kind": "run", "server": "java-ref", "error": "missing lane"}]
+        outcomes = [dict(self.row, status=status, diffs=1 if status == "fail" else 0)]
         self.write("parity.json", outcomes)
-        self.write("batch.json", dict(candidate_image_id=self.image, parity=outcomes, differences=[],
+        self.write("batch.json", dict(candidate_image_id=self.image, parity=outcomes, differences=differences or [],
                                       missing_reads=[[self.row["id"], "live", 0]] if missing else [], **metadata))
         return check_command(self.folder, "digest", self.image)
 
@@ -106,6 +108,33 @@ class CommandReads(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "barriers"):
             self.replay()
 
+    def test_missing_read_belongs_to_the_rejected_reference_only(self):
+        read = [[self.row["id"], "live", 0]]
+        lanes = {"java-ref": read, "coagulate": []}
+        self.replay(missing_reads_by_server=lanes)
+        for invalid in ({"java-ref": [], "coagulate": read}, lanes | {"coagulate": read}, None):
+            with self.subTest(lanes=invalid), self.assertRaises(ValueError):
+                self.replay(missing_reads_by_server=invalid)
+        with self.assertRaises(ValueError):
+            self.replay(differences=[])
+        self.record("java-ref", "same")
+        self.record("coagulate", "same")
+        with self.assertRaises(ValueError):
+            self.replay()
+        with self.assertRaises(ValueError):
+            self.replay(missing=False)
+
+    def test_pinned_report_before_per_server_missing_reads(self):
+        report = parity_map.batch_report
+
+        def older_report(*args):
+            batch = report(*args)
+            del batch["missing_reads_by_server"]
+            return batch
+
+        with patch.object(parity_map, "batch_report", older_report):
+            self.assertEqual(self.replay()["status"], "missing")
+
     def test_empty_reference_requires_recorded_missing_read(self):
         with self.assertRaisesRegex(ValueError, "missing read"):
             self.replay(missing=False)
@@ -115,10 +144,42 @@ class CommandReads(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "vanilla rejected"):
             self.replay()
 
+    def reply_diff(self):
+        results = {lane: json.loads((self.folder / f"command-redirect/{lane}/result.json").read_text())
+                   for lane in ("java-ref", "coagulate")}
+        diff, = compare_runs.compare_steps(self.case["name"], results)
+        return dict(diff, probe_id=self.row["id"], phase="live", tick=0, observation="reply")
+
+    def test_failure_requires_the_exact_step_difference_and_both_replies(self):
+        self.record("java-ref", "one")
+        self.record("coagulate", "two")
+        diff = self.reply_diff()
+        self.replay("fail", False, [diff], unassigned=[])
+        for change in ({"java": "two"}, {"coagulate": "one"}, {"tick": False}, {"key": "step 1"},
+                       {"cells": []}, {"observation": "other"}, {"probe_id": "wrong"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.replay("fail", False, [diff | change])
+        with self.assertRaises(ValueError):
+            self.replay("fail", False, [])
+        self.record("coagulate", "one")
+        with self.assertRaises(ValueError):
+            self.replay("fail", False, [diff])
+
+    def test_shared_world_failure_cannot_hide_a_changed_reply(self):
+        world = [{"kind": "world", "key": "file data/minecraft/weather.dat"}]
+        for lane in ("java-ref", "coagulate"):
+            self.record(lane, "same")
+        self.replay("fail", False, world, unassigned=[0])
+        with self.assertRaises(ValueError):
+            self.replay("fail", False, world, unassigned=[])
+        self.record("java-ref", "changed")
+        with self.assertRaises(ValueError):
+            self.replay("fail", False, world, unassigned=[0])
+
     def test_raw_replies_preserve_whitespace_and_reject_changed_input_or_clock(self):
         self.record("java-ref", "  first\nsecond ")
         self.record("coagulate", "different")
-        report = self.replay(status="fail", missing=False)
+        report = self.replay("fail", False, [self.reply_diff()])
         self.assertEqual(report["replies"], {"java-ref": "  first\nsecond ", "coagulate": "different"})
         for change in ({"input": "list"}, {"end_game_time": "The game time is 51 tick(s)"}):
             with patch.dict(self.steps[self.index], change), self.assertRaises(ValueError):

@@ -18,14 +18,12 @@ pub fn java_string_hash(s: str) -> i32 {
     h
 }
 
-/// Identifier.hashCode: 31 * namespace.hashCode() + path.hashCode(). An id without a namespace
-/// is in "minecraft".
+/// Identifier.hashCode: 31 * namespace.hashCode() + path.hashCode(). An id without a namespace,
+/// or with an empty one, is in "minecraft", as Identifier.parse reads it.
 @overflow(wrap)
 pub fn java_identifier_hash(id: str) -> i32 {
-    let d: [u8] = id
-    let colon = std.bytes.find_byte(d, 0, d.len(), ':')
-    if colon == d.len() { return 31 * java_string_hash("minecraft") + java_string_hash(id) }
-    31 * java_string_hash(id[0..colon]) + java_string_hash(id[colon + 1..id.len()])
+    let (ns, path) = identifier_parts(id)
+    31 * java_string_hash(ns) + java_string_hash(path)
 }
 
 /// The iteration order (as indices) of a java.util.HashMap or HashSet with table size
@@ -40,9 +38,28 @@ pub fn java_hash_iteration(hashes: [i32], capacity: u64) -> Vec<u64> {
 /// The order (as indices) of a `new HashMap<String, V>()` that gets these distinct keys put in
 /// this order.
 pub fn java_string_order(keys: [str]) -> Vec<u64> {
-    let m = JavaHashMap { strings: true }
+    let m = JavaHashMap { comparable: .Strings }
     for k in keys { m.put_new(java_string_hash(k), k) }
     m.order()
+}
+
+/// The order (as indices) of a `new HashMap<Identifier, V>()` that gets these distinct
+/// identifiers put in this order; an id without a namespace is in minecraft.
+pub fn java_identifier_order(ids: [str]) -> Vec<u64> {
+    let m = JavaHashMap { comparable: .Identifiers }
+    for k in ids { m.put_new(java_identifier_hash(k), k) }
+    m.order()
+}
+
+/// How a tree bin orders keys with the same hash (HashMap.compareComparables).
+@derive(Copy, Eq)
+pub enum JavaKeyOrder {
+    /// Not Comparable: vanilla falls back to System.identityHashCode; this model keeps insertion.
+    Insertion
+    /// String.compareTo.
+    Strings
+    /// Identifier.compareTo: the path, then the namespace.
+    Identifiers
 }
 
 /// One java.util.HashMap node; `next`, `prev`, `parent`, `left` and `right` are node indexes or -1.
@@ -62,17 +79,19 @@ priv struct JavaNode {
 /// table under 64 slots and becomes a red-black tree bin otherwise (HashMap.TreeNode, whose
 /// next-order iteration moves the root to the front). Nodes are the put order (0, 1, ...).
 ///
-/// In a tree bin, two keys with the same hash go by String.compareTo when the keys are strings
-/// (`keys`), else by insertion: vanilla orders non-comparable keys by System.identityHashCode,
-/// which differs between runs.
+/// In a tree bin, two keys with the same hash go by their compareTo (`comparable`, with the key
+/// texts in `keys`), else by insertion: vanilla orders non-comparable keys by
+/// System.identityHashCode, which differs between runs.
 pub struct JavaHashMap {
     keys: Vec<str> = []
-    strings: bool = false
+    comparable: JavaKeyOrder = .Insertion
     nodes: Vec<JavaNode> = []
     table: Vec<i64> = []
     tree: Vec<bool> = []
     capacity: u64 = 16
     size: u64 = 0
+    /// Node slots of removed keys, used again by later puts.
+    free: Vec<i64> = []
 }
 
 /// HashMap.tableSizeFor.
@@ -80,6 +99,18 @@ priv fn table_size_for(c: u64) -> u64 {
     let n: u64 = 1
     while n < c { n *= 2 }
     std.num.max(n, 1)
+}
+
+/// new HashMap<String, V>().
+pub fn JavaHashMap.of_strings() -> JavaHashMap { JavaHashMap { comparable: .Strings } }
+
+/// HashMap.putMapEntries into a new HashMap<String, V> (the copy constructor and putAll on an
+/// empty map): the table is sized for `count` keys before the puts.
+pub fn JavaHashMap.strings_for(count: u64) -> JavaHashMap {
+    if count == 0 { return JavaHashMap.of_strings() }
+    // JDK 19 and later: Math.ceil(size / loadFactor).
+    let t: u64 = std.f64.ceil(count.to_f64() / 0.75f32.to_f64()).to_u64()
+    JavaHashMap { comparable: .Strings, capacity: table_size_for(t) }
 }
 
 /// new HashMap<>(initialCapacity): the table gets tableSizeFor(initialCapacity) slots at the
@@ -105,9 +136,19 @@ pub fn JavaHashMap.put_new(mut m: JavaHashMap, hash_code: i32, key: str) {
         m.tree = Vec.filled(m.capacity, false)
     }
     let hash: i32 = spread_hash(hash_code)
-    let x: i64 = m.nodes.len().to_i64()
-    m.keys.push(key.clone())
-    m.nodes.push(JavaNode { hash, next: -1, prev: -1, parent: -1, left: -1, right: -1, red: false })
+    let fresh = JavaNode { hash, next: -1, prev: -1, parent: -1, left: -1, right: -1, red: false }
+    let x: i64 = match (try m.free.pop()).ok() {
+        .Some(slot) => {
+            m.keys[slot.to_u64()] = key.clone()
+            m.nodes[slot.to_u64()] = fresh
+            slot
+        },
+        .None => {
+            m.keys.push(key.clone())
+            m.nodes.push(fresh)
+            m.nodes.len().to_i64() - 1
+        },
+    }
     let i: u64 = m.bin(hash)
     if m.table[i] < 0 {
         m.table[i] = x
@@ -126,6 +167,77 @@ pub fn JavaHashMap.put_new(mut m: JavaHashMap, hash_code: i32, key: str) {
     m.size += 1
     if m.size > m.capacity * 3 / 4 { m.resize() }
 }
+
+/// The node of a key (by its text and hash), or -1.
+priv fn JavaHashMap.find(m: JavaHashMap, hash: i32, key: str) -> i64 {
+    if m.table.is_empty() { return -1 }
+    let e: i64 = m.table[m.bin(hash)]
+    while e >= 0 {
+        if m.nodes[e.to_u64()].hash == hash && m.keys[e.to_u64()] == key { return e }
+        e = m.nodes[e.to_u64()].next
+    }
+    -1
+}
+
+/// HashMap.containsKey.
+pub fn JavaHashMap.contains_key(m: JavaHashMap, hash_code: i32, key: str) -> bool { m.find(spread_hash(hash_code), key) >= 0 }
+
+/// HashMap.remove of a key; the table keeps its size, so the other keys keep their places. A
+/// tree bin unlinks the node; when vanilla would keep the tree (removeTreeNode with a large
+/// tree), this model rebuilds the bin's tree from its next order instead of balanceDeletion.
+pub fn JavaHashMap.remove_key(mut m: JavaHashMap, hash_code: i32, key: str) -> bool {
+    let hash: i32 = spread_hash(hash_code)
+    let e: i64 = m.find(hash, key)
+    if e < 0 { return false }
+    let i: u64 = m.bin(hash)
+    if !m.tree[i] {
+        let prev: i64 = -1
+        let x: i64 = m.table[i]
+        while x != e {
+            prev = x
+            x = m.nodes[x.to_u64()].next
+        }
+        let next: i64 = m.nodes[e.to_u64()].next
+        if prev < 0 { m.table[i] = next } else { m.nodes[prev.to_u64()].next = next }
+    } else {
+        let root: i64 = m.table[i]
+        while m.nodes[root.to_u64()].parent >= 0 { root = m.nodes[root.to_u64()].parent }
+        let rl: i64 = m.nodes[root.to_u64()].left
+        let small = m.nodes[root.to_u64()].right < 0 || rl < 0 || m.nodes[rl.to_u64()].left < 0
+        let pred: i64 = m.nodes[e.to_u64()].prev
+        let succ: i64 = m.nodes[e.to_u64()].next
+        if pred < 0 { m.table[i] = succ } else { m.nodes[pred.to_u64()].next = succ }
+        if succ >= 0 { m.nodes[succ.to_u64()].prev = pred }
+        if m.table[i] < 0 || small {
+            // TreeNode.untreeify: the bin becomes a plain list in next order.
+            m.tree[i] = false
+        } else {
+            let head: i64 = m.table[i]
+            let p: i64 = -1
+            let x: i64 = head
+            while x >= 0 {
+                m.nodes[x.to_u64()].prev = p
+                p = x
+                x = m.nodes[x.to_u64()].next
+            }
+            m.treeify(head)
+        }
+    }
+    m.nodes[e.to_u64()].next = -1
+    m.keys[e.to_u64()] = ""
+    m.free.push(e)
+    m.size -= 1
+    true
+}
+
+/// The node slots in use or free (for storage checks).
+pub fn JavaHashMap.slots(m: JavaHashMap) -> u64 { m.nodes.len() }
+
+/// The keys in iteration order.
+pub fn JavaHashMap.ordered_keys(m: JavaHashMap) -> Vec<str> { [m.keys[i].clone() for i in m.order()] }
+
+/// The number of keys.
+pub fn JavaHashMap.len(m: JavaHashMap) -> u64 { m.size }
 
 /// HashMap.treeifyBin.
 priv fn JavaHashMap.treeify_bin(mut m: JavaHashMap, hash: i32) {
@@ -182,10 +294,12 @@ priv fn JavaHashMap.goes_left(m: JavaHashMap, x: i64, p: i64) -> bool {
     let ph: i32 = m.nodes[p.to_u64()].hash
     if ph > h { return true }
     if ph < h { return false }
-    if m.strings {
-        let c = java_compare(m.keys[x.to_u64()], m.keys[p.to_u64()])
-        if c != 0 { return c < 0 }
+    let c: i32 = match m.comparable {
+        .Insertion => 0,
+        .Strings => java_compare(m.keys[x.to_u64()], m.keys[p.to_u64()]),
+        .Identifiers => identifier_compare(m.keys[x.to_u64()], m.keys[p.to_u64()]),
     }
+    if c != 0 { return c < 0 }
     x < p
 }
 
@@ -419,6 +533,21 @@ pub fn JavaHashMap.order(m: JavaHashMap) -> Vec<u64> {
 }
 
 /// String.compareTo: by UTF-16 code units.
+/// The namespace and path of an identifier text (Identifier.bySeparator with ':').
+priv fn identifier_parts(id: str) -> (str, str) {
+    let d: [u8] = id
+    let colon = std.bytes.find_byte(d, 0, d.len(), ':')
+    if colon == d.len() { return ("minecraft", id.clone()) }
+    let ns: str = if colon == 0 { "minecraft" } else { id[0..colon].clone() }
+    (ns, id[colon + 1..id.len()].clone())
+}
+
+priv fn identifier_compare(a: str, b: str) -> i32 {
+    let (an, ap) = identifier_parts(a)
+    let (bn, bp) = identifier_parts(b)
+    Identifier { ns: an, path: ap }.compare_to(Identifier { ns: bn, path: bp })
+}
+
 priv fn java_compare(a: str, b: str) -> i32 {
     let ua = std.utf16.utf8_to_utf16(a)
     let ub = std.utf16.utf8_to_utf16(b)

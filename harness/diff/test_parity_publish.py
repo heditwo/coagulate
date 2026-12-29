@@ -44,6 +44,25 @@ class PublishTest(unittest.TestCase):
     def snapshot(self):
         return {p: p.read_bytes() for p in self.output.glob("*.json")}
 
+    def test_invalid_json_identifies_input_and_preserves_generation(self):
+        self.publish()
+        generation = (self.output / "current").resolve(strict=True)
+        original = self.snapshot()
+        for name in ("latest.json", "sample.json"):
+            path = self.run / name
+            with self.subTest(name=name):
+                path.write_text("[")
+                with self.assertRaisesRegex(ValueError, name):
+                    publisher.publish(self.run, self.commit)
+                self.assertEqual((self.output / "current").resolve(strict=True), generation)
+                self.assertEqual(self.snapshot(), original)
+                path.write_bytes(original[self.output / name])
+        with patch.object(publisher, "read_json", side_effect=RecursionError), self.assertRaisesRegex(
+                ValueError, "latest.json.*nesting"):
+            publisher.publish(self.run, self.commit)
+        self.assertEqual((self.output / "current").resolve(strict=True), generation)
+        self.assertEqual(self.snapshot(), original)
+
     def test_failed_first_write_leaves_no_public_links(self):
         with patch.object(Path, "write_text", side_effect=OSError("disk full")), self.assertRaises(OSError):
             publisher.publish_generation(self.home, {"latest.json": self.latest})
@@ -304,6 +323,39 @@ class PublishTest(unittest.TestCase):
         for path in self.snapshot():
             self.assertEqual(path.resolve().parent, (self.output / "current").resolve())
 
+    def test_unrelated_current_file_survives_first_publication(self):
+        self.output.mkdir(parents=True)
+        current = self.output / "current"
+        current.write_bytes(b"unrelated")
+        with self.assertRaisesRegex(ValueError, "current"):
+            self.publish()
+        self.assertEqual(current.read_bytes(), b"unrelated")
+        self.assertFalse(current.is_symlink())
+        self.assertFalse(list(self.output.glob("report-*")))
+
+    def test_current_cannot_link_to_the_publication_root(self):
+        self.output.mkdir(parents=True)
+        current = self.output / "current"
+        current.symlink_to(".")
+        with self.assertRaisesRegex(ValueError, "current"):
+            self.publish()
+        self.assertEqual(current.readlink(), Path("."))
+        self.assertFalse(list(self.output.glob("report-*")))
+
+    def test_missing_current_link_cannot_allow_rollback(self):
+        self.publish()
+        current = self.output / "current"
+        generation = current.resolve(strict=True)
+        original = self.snapshot()
+        current.unlink()
+        with patch.dict(self.latest, at="2000-01-01T00:00:00+00:00"), self.assertRaisesRegex(ValueError, "current"):
+            self.publish()
+        self.assertFalse(current.is_symlink())
+        self.assertEqual(list(self.output.glob("report-*")), [generation])
+        for alias, content in original.items():
+            self.assertEqual(alias.readlink(), Path("current") / alias.name)
+            self.assertEqual((generation / alias.name).read_bytes(), content)
+
     def test_missing_or_stale_alias_cannot_allow_rollback(self):
         self.publish()
         generation = (self.output / "current").resolve()
@@ -360,6 +412,31 @@ class PublishTest(unittest.TestCase):
         with patch.object(parity_sample, "SAMPLE_SIZE", 4), self.assertRaisesRegex(ValueError, "roster"):
             self.publish()
         self.assertFalse(self.output.exists())
+
+    def test_invalid_previous_timestamp_preserves_generation(self):
+        self.publish()
+        generation = (self.output / "current").resolve(strict=True)
+        previous = generation / "latest.json"
+        for report in ({}, None, [], {"at": 123}, {"at": "invalid"}, {"at": "2026-01-01T12:00:00"},
+                       {"at": "2000-01-01T00:00:00.1234567Z"}):
+            with self.subTest(report=report):
+                previous.write_text(json.dumps(report))
+                before = self.snapshot()
+                with self.assertRaises(ValueError) as error:
+                    self.publish()
+                self.assertIn(str(previous), str(error.exception))
+                self.assertEqual((self.output / "current").resolve(strict=True), generation)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_execution_times_must_preserve_fractional_seconds(self):
+        self.latest["at"] = "2000-01-01T00:00:00.123456Z"
+        for field in ("at", "started_at"):
+            with (self.subTest(field=field), patch.dict(self.latest, {field: "2000-01-01T00:00:00.1234567Z"}),
+                  self.assertRaisesRegex(ValueError, "timestamp")):
+                self.publish()
+        self.ledger.assert_not_called()
+        self.latest["started_at"] = "2000-01-01T01:00:00.123456+01:00"
+        self.publish()
 
     def test_keep_newer_cycle(self):
         self.publish()

@@ -19,12 +19,19 @@ from harness.suite.records import read_json, same_input
 COUNTS = ("population", "sampled", "passed", "failed", "missing")
 
 
+def report_time(value: str) -> datetime:
+    # fromisoformat silently discards fractional digits beyond microseconds.
+    if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|[+-]\d\d:[0-5]\d)?", value, re.ASCII):
+        raise ValueError("Invalid report timestamp")
+    return datetime.fromisoformat(value)
+
+
 def validate(latest, sample, commit):
     if (not isinstance(latest, dict) or latest.get("commit") != commit or not re.fullmatch("[0-9a-f]{7,40}", commit)
             or latest.get("method") != "sample" or type(latest.get("seed")) is not int
             or not isinstance(latest.get("at"), str)):
         raise ValueError("Invalid sample metadata or commit")
-    at = datetime.fromisoformat(latest["at"])
+    at = report_time(latest["at"])
     if (at.tzinfo is None or at > datetime.now(timezone.utc) + timedelta(minutes=5)
             or not 0 <= latest["seed"] < 2**53):
         raise ValueError("Invalid sample time or seed")
@@ -64,9 +71,9 @@ def validate_execution(latest, binary):
         raise ValueError("Sample candidate differs from the pinned local build")
     if not isinstance(latest.get("started_at"), str):
         raise ValueError("Invalid sample start time")
-    started = datetime.fromisoformat(latest["started_at"])
+    started = report_time(latest["started_at"])
     verified, unsupported = latest.get("verified_rows"), latest.get("unsupported")
-    if (started.tzinfo is None or started > datetime.fromisoformat(latest["at"])
+    if (started.tzinfo is None or started > report_time(latest["at"])
             or type(verified) is not int or type(unsupported) is not int
             or not 0 <= unsupported <= latest["missing"]
             or not latest["sampled"] - latest["missing"] <= verified <= latest["sampled"] - unsupported):
@@ -82,11 +89,20 @@ def validate_execution(latest, binary):
         raise ValueError("Invalid missing probe counts")
 
 
+def read_report(path):
+    try:
+        return read_json(path.read_text())
+    except RecursionError as error:
+        raise ValueError(f"{path}: excessive JSON nesting") from error
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
 def publish(run, commit):
-    latest = read_json((run / "latest.json").read_text())
+    latest = read_report(run / "latest.json")
     if not isinstance(latest, dict) or latest.get("cycle_id") != run.resolve().name:
         raise ValueError("Report does not belong to this cycle")
-    sample = read_json((run / "sample.json").read_text())
+    sample = read_report(run / "sample.json")
     validate(latest, sample, commit)
     validate_execution(latest, run / "source/harness/coagulate/bin/coagulate")
     ledger = Path.home() / ".local/share/coagulate/ledger.sqlite"
@@ -102,21 +118,35 @@ def publish(run, commit):
     with (folder / ".publish.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         current = folder / "current"
-        published = current.resolve(strict=True) if current.is_symlink() else folder
+        if current.is_symlink():
+            published = current.resolve(strict=True)
+            if not published.is_dir() or published.samefile(folder):
+                raise ValueError(f"{current}: expected a separate report directory")
+        else:
+            if current.exists() or any((folder / name).is_symlink() for name in files):
+                raise ValueError(f"{current}: missing or invalid publication link")
+            published = folder
         previous = published / "latest.json"
         if published != folder and not previous.is_file():
             raise ValueError("Missing current report")
         if previous.exists():
-            old = read_json(previous.read_text())
-            old_time = datetime.fromisoformat(old["at"])
-            new_time = datetime.fromisoformat(latest["at"])
+            old = read_report(previous)
+            if not isinstance(old, dict) or not isinstance(old.get("at"), str):
+                raise ValueError(f"{previous}: expected a report with an 'at' timestamp")
+            try:
+                old_time = report_time(old["at"])
+            except ValueError as error:
+                raise ValueError(f"{previous}: invalid 'at' timestamp") from error
+            if old_time.tzinfo is None:
+                raise ValueError(f"{previous}: 'at' timestamp needs a time zone")
+            new_time = report_time(latest["at"])
             if old_time > new_time:
                 raise ValueError("A newer report is already published")
             if old_time == new_time:
                 if not same_input(old, latest):
                     raise ValueError("A conflicting report at the same time is already published")
                 if published != folder and all((published / name).is_file()
-                                               and same_input(read_json((published / name).read_text()), data)
+                                               and same_input(read_report(published / name), data)
                                                for name, data in files.items()):
                     with TemporaryDirectory(dir=folder) as directory:
                         link_reports(folder, Path(directory), files)

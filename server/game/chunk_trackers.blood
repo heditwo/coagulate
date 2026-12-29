@@ -19,6 +19,124 @@ pub struct ChunkTrackers {
     others: Map<i64, i32> = Map.new()
     /// The PLAYER_SIMULATION ticket level the player chunks have.
     player_level: i32 = 0
+    /// DistanceManager.playerTicketManager (PlayerTicketTracker, FixedPlayerDistanceChunkTracker(32)).
+    player_tickets: world.ChunkTracker = player_ticket_tracker()
+    /// PlayerTicketTracker.toUpdateFromLevel: the old level of each node changed in this run.
+    to_update: core.FastutilLongBytes = core.FastutilLongBytes.new()
+    /// PlayerTicketTracker.viewDistance (ChunkMap.serverViewDistance).
+    view_distance: i32 = 0
+    /// The player ticket dispatcher's ChunkTaskPriorityQueue: the chunks waiting for their
+    /// PLAYER_LOADING ticket, by queue level, oldest first (Long2ObjectLinkedOpenHashMap).
+    waiting: Vec<Vec<i64>> = Vec.filled(PLAYER_QUEUE_LEVELS, [])
+    /// The TicketStorage operations of the player paths, in vanilla's order, for the level's
+    /// ticket storage (sync_chunk_trackers applies them).
+    ops: Vec<TicketOp> = []
+}
+
+/// One TicketStorage addTicket or removeTicket of the player paths.
+@derive(Copy, Eq, Show)
+pub struct TicketOp {
+    add: bool
+    key: i64
+    kind: world.TicketType
+    level: i32
+}
+
+/// PlayerTicketTracker's maxDistance (DistanceManager: new PlayerTicketTracker(32)).
+priv const PLAYER_TICKET_MAX: i32 = 32
+/// ChunkTaskPriorityQueue.PRIORITY_LEVEL_COUNT: ChunkLevel.MAX_LEVEL + 2.
+priv const PLAYER_QUEUE_LEVELS: u64 = 47
+/// DistanceManager.PLAYER_TICKET_LEVEL: ChunkLevel.byStatus(ENTITY_TICKING).
+priv const PLAYER_LOADING_LEVEL: i32 = 31
+
+priv fn player_ticket_tracker() -> world.ChunkTracker {
+    let t = world.ChunkTracker.new(.PlayerDistance { max: PLAYER_TICKET_MAX })
+    t.record = true
+    t
+}
+
+/// A player ticket tracker run: its PLAYER_LOADING ticket operations go to `ops` in the order
+/// the main thread applies them.
+priv fn ChunkTrackers.run_player_tickets(mut t: ChunkTrackers) {
+    t.player_tickets.run_all()
+    // onLevelChange: toUpdateFromLevel.putIfAbsent(node, oldLevel), in the tracker's order.
+    for (node, old) in std.mem.take(mut t.player_tickets.changes) {
+        if !t.to_update.contains(node) { let _ = t.to_update.put(node, old) }
+    }
+    let vd = t.view_distance
+    // runAllUpdates over toUpdateFromLevel: RES moves a queued chunk to its new level; a chunk
+    // that leaves the view is released (its ticket removed, its queued task dropped); one that
+    // enters it is submitted at its level. The dispatcher runs releases before submits.
+    let entering: Vec<(i64, i32)> = []
+    for node in t.to_update.keys_in_order() {
+        let old = t.to_update.get(node).to_i32()
+        let level = t.player_tickets.level(node)
+        t.requeue(node, level)
+        let saw = old <= vd
+        let sees = level <= vd
+        if saw && !sees {
+            t.unqueue(node)
+            t.ops.push(TicketOp { add: false, key: node, kind: .PlayerLoading, level: PLAYER_LOADING_LEVEL })
+        } else if sees && !saw {
+            entering.push((node, level))
+        }
+    }
+    t.to_update.clear()
+    for (node, level) in entering {
+        let at = std.num.min(level, (PLAYER_QUEUE_LEVELS - 1).to_i32()).to_u64()
+        if !t.waiting[at].contains(node) { t.waiting[at].push(node) }
+    }
+    // pollTask: the lowest level first, each level oldest first; the main thread adds the ticket
+    // if the chunk still sees a player.
+    for at in 0..PLAYER_QUEUE_LEVELS {
+        for node in std.mem.take(mut t.waiting[at]) {
+            if t.player_tickets.level(node) <= vd { t.ops.push(TicketOp { add: true, key: node, kind: .PlayerLoading, level: PLAYER_LOADING_LEVEL }) }
+        }
+    }
+}
+
+/// ChunkTaskPriorityQueue.resortChunkTasks: a queued chunk moves to the end of its new level.
+priv fn ChunkTrackers.requeue(mut t: ChunkTrackers, node: i64, level: i32) {
+    for at in 0..PLAYER_QUEUE_LEVELS {
+        if t.waiting[at].find_index({ k => k == node }) is .Some(i) {
+            let _ = (try t.waiting[at].remove(i)).ok()
+            let to = std.num.min(level, (PLAYER_QUEUE_LEVELS - 1).to_i32()).to_u64()
+            t.waiting[to].push(node)
+            return
+        }
+    }
+}
+
+priv fn ChunkTrackers.unqueue(mut t: ChunkTrackers, node: i64) {
+    for at in 0..PLAYER_QUEUE_LEVELS {
+        if t.waiting[at].find_index({ k => k == node }) is .Some(i) {
+            let _ = (try t.waiting[at].remove(i)).ok()
+            return
+        }
+    }
+}
+
+/// PlayerTicketTracker.updateViewDistance: every tracked chunk is checked against the new
+/// distance, in the level map's order.
+priv fn ChunkTrackers.set_view_distance(mut t: ChunkTrackers, vd: i32) {
+    if vd == t.view_distance { return }
+    let entering: Vec<(i64, i32)> = []
+    for node in t.player_tickets.levels.keys_in_order() {
+        let level = t.player_tickets.level(node)
+        let saw = level <= t.view_distance
+        let sees = level <= vd
+        if saw && !sees {
+            t.unqueue(node)
+            t.ops.push(TicketOp { add: false, key: node, kind: .PlayerLoading, level: PLAYER_LOADING_LEVEL })
+        } else if sees && !saw {
+            entering.push((node, level))
+        }
+    }
+    t.view_distance = vd
+    for (node, level) in entering {
+        let at = std.num.min(level, (PLAYER_QUEUE_LEVELS - 1).to_i32()).to_u64()
+        if !t.waiting[at].contains(node) { t.waiting[at].push(node) }
+    }
 }
 
 /// ChunkMap.FORCED_TICKET_LEVEL.
@@ -54,6 +172,8 @@ priv fn ChunkTrackers.remove_player(mut t: ChunkTrackers, section: (i32, i32, i3
     }
     let _ = t.players_per_chunk.remove(node)
     t.spawn_counter.set_source(node, .None)
+    t.player_tickets.set_source(node, .None)
+    t.ops.push(TicketOp { add: false, key: node, kind: .PlayerSimulation, level: t.player_level })
     t.refresh_simulation(node)
 }
 
@@ -62,6 +182,8 @@ priv fn ChunkTrackers.add_player(mut t: ChunkTrackers, section: (i32, i32, i32))
     let node = world.chunk_pos_pack(section.0, section.2)
     t.players_per_chunk.insert(node, (t.players_per_chunk.lookup(node) ?? 0) + 1)
     t.spawn_counter.set_source(node, .Some(0))
+    t.player_tickets.set_source(node, .Some(0))
+    t.ops.push(TicketOp { add: true, key: node, kind: .PlayerSimulation, level: t.player_level })
     t.refresh_simulation(node)
 }
 
@@ -73,10 +195,17 @@ pub fn World.sync_chunk_trackers(mut w: World, li: u64) {
     // DistanceManager.getPlayerTicketLevel: max(0, 31 - simulation distance).
     let level = std.num.max(0, world.LEVEL_ENTITY_TICKING - std.num.clamp(w.core.settings.simulation_distance.to_i32(), 2, 32))
     if level != t.player_level {
-        // TicketStorage.replaceTicketLevelOfType for PLAYER_SIMULATION.
+        // TicketStorage.replaceTicketLevelOfType for PLAYER_SIMULATION: each ticket is removed and
+        // added again at the new level.
+        for node in t.players_per_chunk.keys() {
+            t.ops.push(TicketOp { add: false, key: node, kind: .PlayerSimulation, level: t.player_level })
+            t.ops.push(TicketOp { add: true, key: node, kind: .PlayerSimulation, level })
+        }
         t.player_level = level
         for node in t.players_per_chunk.keys() { t.refresh_simulation(node) }
     }
+    // ChunkMap.setServerViewDistance: the server view distance, clamped to 2..32.
+    t.set_view_distance(std.num.clamp(w.core.settings.view_distance.to_i32(), 2, 32))
     let spectators = w.core.rules.flag("spectators_generate_chunks")
     let present: Map<i32, (i32, i32, i32)> = Map.new()
     let order: Vec<i32> = []
@@ -144,8 +273,13 @@ pub fn World.sync_chunk_trackers(mut w: World, li: u64) {
             t.refresh_simulation(node)
         }
     }
+    // DistanceManager.runAllUpdates: the spawn counter, the simulation tracker, the player tickets.
     t.spawn_counter.run_all()
     t.simulation.run_all()
+    t.run_player_tickets()
+    for op in std.mem.take(mut t.ops) {
+        if op.add { w.levels[li].chunks.map.storage.add(op.key, op.kind, op.level) } else { w.levels[li].chunks.map.storage.remove(op.key, op.kind, op.level) }
+    }
     w.levels[li].chunks.trackers = t
 }
 

@@ -91,6 +91,11 @@ pub fn World.player_info_of(w: World, p: Player) -> entity.PlayerInfo {
     info.saddle = stack_item(gp.equipment_stack(.Saddle))
     info.health = gp.health
     info.sneaking = gp.crouching
+    // `Avatar.getDefaultDimensions` of the pose (Player.updatePlayerPose order: sleeping, swimming,
+    // crouching). Coagulate gap: fall flying and the spin attack are not tracked.
+    let (half, height, eye): (f64, f64, f32) = if gp.is_sleeping() { (0.1, 0.2, 0.2) } else if gp.swimming { (0.3, 0.6, 0.4) } else if gp.crouching { (0.3, 1.5, 1.27) } else { (0.3, 1.8, 1.62) }
+    info.bb = core.Aabb { min_x: p.x - half, min_y: p.y, min_z: p.z - half, max_x: p.x + half, max_y: p.y + height, max_z: p.z + half }
+    info.eye_height = eye
     let effects = vanilla.Registry.by_name("minecraft:mob_effect")
     for e in gp.effects {
         let .Some(reg) = effects else { break }
@@ -197,7 +202,8 @@ priv fn World.entity_out_deliveries(mut w: World, li: u64) -> Vec<(u64, Vec<u8>)
                 }
             },
             .ToPlayer { player, event } => {
-                let .Some(payload) = w.entity_payload(li, event.clone()) else { continue }
+                let shown = w.merchant_offers_for_menu(li, player, event.clone())
+                let .Some(payload) = w.entity_payload(li, shown) else { continue }
                 if w.conn_of_entity(player) is .Some(c) { out.push((c, payload)) }
             },
             .Near { x, y, z, range, except, event } => {
@@ -212,6 +218,12 @@ priv fn World.entity_out_deliveries(mut w: World, li: u64) -> Vec<(u64, Vec<u8>)
             },
             .World(ev) => w.levels[li].level.emit(ev),
             .OutputSignalChanged { pos } => w.levels[li].entities.pending_output_signals.push(pos),
+            .FramedMapRemoved { map_id, pos, frame } => w.gameplay.map_removed_from_frame(map_id, pos, frame),
+            .FramedMapTick { stack, pos, direction_2d, frame } => {
+                let players: Vec<u64> = [p.entity_id.to_u64() for p in w.players if p.level == li]
+                w.gameplay.map_frame_tick(stack, gameplay.MapFrameView { pos, direction_2d, entity_id: frame }, players)
+                w.gameplay_flush_to_outboxes()
+            },
             // The heart runs with the blocks context when the level's requests drain.
             .CreakingHeartHurt { pos } => w.levels[li].level.request_entity(.CreakingHeartHurt { x: pos.x, y: pos.y, z: pos.z }),
             .DragonFight(r) => w.apply_end_fight_request(li, r),
@@ -257,6 +269,7 @@ priv fn World.sync_level_entity_env(mut w: World, li: u64) {
     env.sea_level = w.level_sea_level(li)
     env.dimension = w.levels[li].key.clone()
     env.moon_brightness = w.moon_brightness(li)
+    env.maps_over_marker_limit = w.gameplay.maps_over_marker_limit()
     w.levels[li].entities.env = env
 }
 
@@ -455,27 +468,13 @@ pub layer EntityHooks: blocks.EntityHost {
     // Containers.dropItemStack: the random draws happen here, in block code's order; the entities
     // are made when the requests are drained.
     fn drop_item_stack(mut level: world.Level, x: f64, y: f64, z: f64, item: nbt.Compound) {
-        let width = (vanilla.entity.width(vanilla.id.entity_type.ITEM) ?? 0.25f32).to_f64()
-        let room = 1.0 - width
-        let half = width / 2.0
-        let px = std.f64.floor(x) + level.rng.next_double() * room + half
-        let py = std.f64.floor(y) + level.rng.next_double() * room
-        let pz = std.f64.floor(z) + level.rng.next_double() * room + half
-        // The stack is a decoded ItemStack in vanilla: at most 99 items, so at most 10 parts.
-        let left = match entity.item_stack_of_tag(nbt.Tag.compound(item.clone())) {
-            .Some(st) => st.count,
-            .None => 0,
+        // Work that block code queued before (a destroyed block's loot) drew from the level random
+        // first in vanilla, so these draws wait for it.
+        if !level.entity_requests.is_empty() {
+            level.request_entity(.DropItemStack { x, y, z, item: item.clone() })
+            return
         }
-        while left > 0 {
-            let part = std.num.min(left, level.rng.next_int_bound(21) + 10)
-            left -= part
-            let piece = item.clone()
-            piece.put_int("count", part)
-            let dx = level.rng.triangle(0.0, 0.11485000171139836)
-            let dy = level.rng.triangle(0.2, 0.11485000171139836)
-            let dz = level.rng.triangle(0.0, 0.11485000171139836)
-            level.request_entity(.DropItemPart { x: px, y: py, z: pz, item: piece, dx, dy, dz })
-        }
+        for p in item_stack_parts(mut level, x, y, z, item) { level.request_entity(p.clone()) }
     }
     fn spawn_item(mut level: world.Level, x: f64, y: f64, z: f64, item: nbt.Compound) { level.request_entity(.SpawnItem { x, y, z, item: item.clone() }) }
     fn living_entities(level: world.Level, min_x: f64, min_y: f64, min_z: f64, max_x: f64, max_y: f64, max_z: f64) -> Vec<i32> {
@@ -580,7 +579,7 @@ pub layer EntityHooks: blocks.EntityHost {
     fn trial_spawner_can_spawn(level: world.Level) -> bool { level.trial_spawners_spawn }
     fn trial_spawner_players(level: world.Level, x: i32, y: i32, z: i32, range: f64, line_of_sight: bool) -> Vec<core.Uuid> { [] }
     fn trial_spawner_player(level: world.Level, uuid: core.Uuid) -> Option<blocks.TrialSpawnerPlayer> { .None }
-    fn trial_spawner_transform_bad_omen(mut level: world.Level, uuid: core.Uuid) {}
+    fn trial_spawner_transform_bad_omen(mut level: world.Level, uuid: core.Uuid) { level.request_entity(.TransformBadOmen { uuid }) }
     fn trial_spawner_mob(level: world.Level, uuid: core.Uuid) -> Option<blocks.TrialSpawnerMob> { .None }
     fn trial_spawner_spawn_mob(mut level: world.Level, x: i32, y: i32, z: i32, spawn_data: blocks.TrialSpawnerSpawnData, spawn_range: i32, is_ominous: bool) -> Option<core.Uuid> { .None }
     fn trial_spawner_display_entity(mut level: world.Level, entity_data: nbt.Compound) -> bool { false }
@@ -662,6 +661,7 @@ priv fn World.drain_entity_requests_once(mut w: World, li: u64, mut out: Vec<Out
                 w.levels[li].entities.piston_move(mut w.levels[li].level, mut w.levels[li].blocks, entity.PistonBlock { x, y, z, moved, facing, extending, source, progress }, next)
                 w.levels[li].entities.publish_boxes(mut w.levels[li].level)
             },
+            .DropItemStack { x, y, z, item } => w.drop_item_stack_now(li, x, y, z, item, mut out),
             .DropItemPart { x, y, z, item, dx, dy, dz } => {
                 let .Some(st) = entity.item_stack_of_tag(nbt.Tag.compound(item.clone())) else { continue }
                 let e = w.levels[li].entities.new_item_at(x, y, z, st)
@@ -774,6 +774,12 @@ priv fn World.drain_entity_requests_once(mut w: World, li: u64, mut out: Vec<Out
             .DispenserShear { id, x, y, z } => w.levels[li].entities.dispenser_shear(mut w.levels[li].level, id, x, y, z),
             .DispenserEquip { id, slot, item } => w.dispenser_equip(li, id, slot, item),
             .DispenserChest { id } => w.levels[li].entities.dispenser_chest(id),
+            .DispenserBrush { id, tool } => {
+                if entity.item_stack_of_tag(nbt.Tag.compound(tool.clone())) is .Some(st) { w.levels[li].entities.dispenser_brush(id, st) }
+            },
+            .DispenserSulfurEquip { id, item } => {
+                if entity.item_stack_of_tag(nbt.Tag.compound(item.clone())) is .Some(st) { w.levels[li].entities.dispenser_sulfur_equip(id, st) }
+            },
             .SetContainerItems { id, items } => w.levels[li].entities.set_container_items_from_block(id, items),
             .SulfurNausea { sx, sy, sz } => w.levels[li].entities.sulfur_nausea_at(mut w.levels[li].level, sx, sy, sz),
             .GeyserLaunch { x, y, z, water_blocks, force_height } => {
@@ -801,9 +807,22 @@ priv fn World.drain_entity_requests_once(mut w: World, li: u64, mut out: Vec<Out
                 w.add_entity(li, e, mut out)
             },
             .SpawnerTick { x, y, z } => w.block_spawner_tick(li, x, y, z),
+            .StructureBlock { x, y, z, op } => w.structure_block_request(li, x, y, z, op, mut out),
             .GameEvent { event, x, y, z, source, state } => w.block_code_game_event(li, event, x, y, z, source, state),
             .ConduitPower { x, y, z, range } => w.conduit_power(li, x, y, z, range),
             .CreakingHeartHurt { x, y, z } => w.levels[li].blocks.creaking_heart_hurt(mut w.levels[li].level, x, y, z),
+            .TransformBadOmen { uuid } => {
+                let .Some(i) = w.players.find_index({ p => p.uuid == uuid }) else { continue }
+                let gp = gp_id(w, i)
+                let amp = match w.gameplay.players.get_view(gp) {
+                    .Some(p) => p.effect_amplifier("minecraft:bad_omen"),
+                    .None => -1,
+                }
+                if amp >= 0 {
+                    let _ = w.gameplay.remove_effect(gp, "minecraft:bad_omen")
+                    let _ = w.gameplay.add_effect(gp, "minecraft:trial_omen", 0, 18000 * (amp + 1), false, true)
+                }
+            },
             .CreakingRemove { entity: id, how, by } => {
                 let src: Option<entity.DamageSource> = if how == 1 {
                     .Some(entity.DamageSource { kind: .PlayerAttack, entity: .Some(by), direct: .Some(by) })
@@ -851,7 +870,7 @@ pub fn World.take_gameplay_drops(mut w: World, mut out: Vec<Outgoing>) {
     }
     let touched: Vec<u64> = []
     for b in block_drops {
-        let li = w.level_of_dimension(b.dimension)
+        let li = w.level_index_of_dimension(b.dimension)
         if !touched.contains(li) { touched.push(li) }
         w.take_entity_ids(li)
         let r = w.levels[li].entities.random
@@ -861,7 +880,7 @@ pub fn World.take_gameplay_drops(mut w: World, mut out: Vec<Outgoing>) {
         w.give_entity_ids(li)
     }
     for x in xp {
-        let li = w.level_of_dimension(x.dimension)
+        let li = w.level_index_of_dimension(x.dimension)
         if !touched.contains(li) { touched.push(li) }
         w.take_entity_ids(li)
         w.levels[li].entities.award_xp(mut w.levels[li].level, entity.v3(x.x.to_f64() + 0.5, x.y.to_f64() + 0.5, x.z.to_f64() + 0.5), x.amount)
@@ -874,7 +893,7 @@ pub fn World.take_gameplay_drops(mut w: World, mut out: Vec<Outgoing>) {
 }
 
 /// The index of the level of a dimension; the overworld for an unknown name.
-priv fn World.level_of_dimension(w: World, dimension: str) -> u64 {
+pub fn World.level_index_of_dimension(w: World, dimension: str) -> u64 {
     for li in 0..w.levels.len() {
         if w.levels[li].level.dimension.name == dimension { return li }
     }

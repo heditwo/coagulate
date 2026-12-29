@@ -21,6 +21,141 @@ def result(server):
 
 
 class ComparisonEvidenceTest(unittest.TestCase):
+    def test_empty_selection_and_invalid_servers_do_not_start_proxies(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        source = root / "demo.json"
+        source.write_text('{"steps":[]}')
+        empty = root / "empty"
+        empty.mkdir()
+        (empty / "_ignored.json").write_text('{"steps":[]}')
+        cases = [(source, servers) for servers in
+                 ("", "other", "java-ref,", "coagulate,coagulate", "java-ref,coagulate,java-ref")]
+        cases.append((empty, "java-ref,coagulate"))
+        for path, servers in cases:
+            args = SimpleNamespace(scenarios=[str(path)], servers=servers, self=False, lab_profile=None, verbose=False)
+            with self.subTest(path=path, servers=servers), patch.object(orchestrate, "compose", side_effect=AssertionError):
+                self.assertEqual(orchestrate.run_locked(args, str(root / "out"), {}), 2)
+                self.assertFalse((root / "out").exists())
+
+    def test_invalid_second_scenario_stops_before_compose(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        first, second = root / "demo.json", root / "second.json"
+        first.write_text('{"steps":[]}')
+        args = SimpleNamespace(scenarios=[str(first), str(second)], servers="java-ref,coagulate",
+                               self=False, lab_profile=None, verbose=False)
+        invalid = [{"reference_runs": count} for count in (False, 0, -1, 1.5, "2")]
+        invalid += [{"steps": [{"rcon": "list", "phase": phase}]} for phase in ("steps", "prelude", None)]
+        invalid += [{"name": name} for name in ("demo", "..", "../outside", "nested/path", "proxy-traces")]
+        for change in invalid:
+            second.write_text(json.dumps({"steps": []} | change))
+            with self.subTest(change=change), patch.object(orchestrate, "compose", side_effect=AssertionError):
+                self.assertEqual(orchestrate.run_locked(args, str(root / "out"), {}), 2)
+                self.assertFalse((root / "out/demo").exists())
+
+    def test_runner_and_preflight_require_command_strings_in_prelude(self):
+        from harness.diff.runner import load_scenario
+
+        path = Path(self.enterContext(TemporaryDirectory())) / "demo.json"
+        for prelude in (None, "list", {}, [None], [False], [1], [["list"]], ["list", {"rcon": "list"}]):
+            definition = {"steps": [], "prelude": prelude}
+            path.write_text(json.dumps(definition))
+            with self.subTest(prelude=prelude, reader="preflight"), self.assertRaises(ValueError):
+                compare_runs.validate_definition(definition, "demo")
+            with self.subTest(prelude=prelude, reader="runner"), self.assertRaises(ValueError):
+                load_scenario(str(path))
+
+    def test_view_distance_is_checked_before_connecting(self):
+        from harness.diff.runner import load_scenario
+
+        path = Path(self.enterContext(TemporaryDirectory())) / "demo.json"
+        for distance in (None, True, 1, 33, 10.0, "10"):
+            definition = {"steps": [], "view_distance": distance}
+            path.write_text(json.dumps(definition))
+            with self.subTest(distance=distance, reader="preflight"), self.assertRaises(ValueError):
+                compare_runs.validate_definition(definition, "demo")
+            with self.subTest(distance=distance, reader="runner"), self.assertRaises(ValueError):
+                load_scenario(str(path))
+        for distance in (2, 32):
+            definition = {"steps": [], "view_distance": distance}
+            path.write_text(json.dumps(definition))
+            compare_runs.validate_definition(definition, "demo")
+            self.assertEqual(load_scenario(str(path))["view_distance"], distance)
+
+    def test_settle_delay_is_valid_before_any_action_runs(self):
+        from harness.diff.runner import load_scenario
+
+        path = Path(self.enterContext(TemporaryDirectory())) / "demo.json"
+        for delay in (None, False, True, "1", [], {}, -1, -0.01, float("nan"), float("inf"), 10 ** 400):
+            definition = {"steps": [{"rcon": "list", "settle": delay}]}
+            path.write_text(json.dumps(definition))
+            with self.subTest(delay=delay, reader="preflight"), self.assertRaises(ValueError):
+                compare_runs.validate_definition(definition, "demo")
+            with self.subTest(delay=delay, reader="runner"), self.assertRaises(ValueError):
+                load_scenario(str(path))
+        for delay in (0, 0.0, 0.05, 1):
+            definition = {"steps": [{"rcon": "list", "settle": delay}]}
+            path.write_text(json.dumps(definition))
+            compare_runs.validate_definition(definition, "demo")
+            self.assertEqual(load_scenario(str(path))["steps"], definition["steps"])
+
+    def test_runner_reserves_phase_for_generated_steps(self):
+        from harness.diff.runner import load_scenario
+
+        path = Path(self.enterContext(TemporaryDirectory())) / "demo.json"
+        for phase in ("steps", "prelude", None):
+            for step in ({"phase": phase}, {"phase": phase, "rcon": "list"}):
+                path.write_text(json.dumps({"steps": [step]}))
+                with self.subTest(step=step), self.assertRaises(ValueError):
+                    load_scenario(str(path))
+
+    def test_repeated_references_keep_the_comparison_lane_separate(self):
+        from harness.diff.runner import load_scenario
+
+        root = Path(self.enterContext(TemporaryDirectory()))
+        source = root / "demo.json"
+        for count in (3, 8):
+            labels = ["java-ref", *(f"java-ref-{i}" for i in range(2, count + 1)), "coagulate"]
+            for self_test in (False, True):
+                original = json.dumps({"steps": [{"save": True}], "reference_runs": count}).encode() + b"\r\n"
+                source.write_bytes(original)
+                out = root / f"run-{count}-{self_test}"
+                args = SimpleNamespace(scenarios=[str(source)], servers="java-ref,coagulate",
+                                       self=self_test, lab_profile=None, verbose=False)
+                servers = ["java-ref"] * count + ["java-ref" if self_test else "coagulate"]
+
+                def compose(*command, **options):
+                    if "up" in command:
+                        source.write_text('{"steps":[],"reference_runs":1}')
+                    if "diff-runner" in command:
+                        snapshot = out / "demo/scenario.json"
+                        self.assertEqual(snapshot.read_bytes(), original)
+                        path = command[command.index("--scenario") + 1]
+                        self.assertEqual(path, "/out/demo/scenario.json")
+                        with patch("builtins.open", return_value=snapshot.open()):
+                            loaded = load_scenario(path)
+                        self.assertEqual((loaded["name"], loaded["reference_runs"]), ("demo", count))
+                        lane = out / "demo" / Path(command[-1]).name
+                        lane.mkdir()
+                        server = servers[labels.index(lane.name)]
+                        (lane / "result.json").write_text(json.dumps(result(server)))
+                        return subprocess.CompletedProcess(command, 0)
+
+                with (self.subTest(count=count, self_test=self_test),
+                      patch.object(orchestrate, "compose", side_effect=compose),
+                      patch.object(orchestrate.render, "render", return_value="test"),
+                      patch.object(orchestrate, "fresh_server") as fresh,
+                      patch.object(orchestrate, "collect_traces") as traces,
+                      patch.object(orchestrate, "save_server_log") as logs,
+                      patch.object(orchestrate, "copy_world", return_value=None) as worlds,
+                      patch.object(orchestrate.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as compare):
+                    self.assertEqual(orchestrate.run_locked(args, str(out), {}), 0)
+                    expected = list(zip(labels, servers))
+                    self.assertEqual([c.args[0] for c in fresh.call_args_list], servers)
+                    self.assertEqual([(c.args[3], c.args[1]) for c in traces.call_args_list], expected)
+                    self.assertEqual([(c.args[0].name, c.args[1]) for c in logs.call_args_list], expected)
+                    self.assertEqual([(Path(c.args[1]).parent.name, c.args[0]) for c in worlds.call_args_list], expected)
+                    self.assertEqual("--self" in compare.call_args.args[0], self_test)
+
     def test_only_startup_failures_can_have_current_container_logs(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         source = root / "demo.json"
@@ -95,6 +230,15 @@ class ComparisonEvidenceTest(unittest.TestCase):
                                  for action in ("start", "log")])
         for number, label in enumerate(labels, 1):
             self.assertEqual((out / "demo" / label / "server.log").read_text(), f"log {number * 2}")
+
+    def test_empty_server_log_is_marked_incomplete(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        for server in orchestrate.SERVERS:
+            lane = root / server
+            with self.subTest(server=server), patch.object(orchestrate, "compose"):
+                orchestrate.save_server_log(lane, server, {})
+                self.assertEqual((lane / "server.log").read_bytes(), b"")
+                self.assertIn("empty", (lane / "server-log-error.txt").read_text())
 
     def test_log_timeout_retains_partial_output_after_deadline(self):
         lane = Path(self.enterContext(TemporaryDirectory())) / "coagulate"

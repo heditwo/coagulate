@@ -224,6 +224,13 @@ def verify_record(folder, chunks, probe, reads, phase):
 
 
 def restart_lane(server, env, path, folder):
+    try:
+        _run_restart(server, env, path, folder)
+    finally:
+        orchestrate.save_server_log(folder / server, server, env)
+
+
+def _run_restart(server, env, path, folder):
     before = started(server, env)
     orchestrate.compose("stop", server, env=env)
     orchestrate.compose("up", "-d", "--no-recreate", "--wait", server, env=env)

@@ -526,18 +526,17 @@ def read_result(path, scenario, server):
 def read_definition(folder):
     with open(os.path.join(folder, "scenario.json")) as handle:
         definition = read_json(handle.read())
-    name = os.path.basename(os.path.normpath(folder))
+    return validate_definition(definition, os.path.basename(os.path.normpath(folder)))
+
+
+def validate_definition(definition, name):
     if (not isinstance(definition, dict) or definition.get("name", name) != name
             or any(type(definition.get(key, False)) is not bool for key in ("negative_control", "capture_only"))
             or type(definition.get("reference_runs", 1)) is not int or definition.get("reference_runs", 1) < 1
             or not isinstance(definition.get("strict_rules", []), list)
-            or not all(isinstance(rule, str) for rule in definition.get("strict_rules", []))
-            or not isinstance(definition.get("steps"), list)
-            or not isinstance(definition.get("prelude", []), list)):
+            or not all(isinstance(rule, str) for rule in definition.get("strict_rules", []))):
         raise ValueError("invalid scenario definition")
-    for step in definition["steps"]:
-        if not isinstance(step, dict) or len(step.keys() - set(plan.OPTIONS)) != 1:
-            raise ValueError("expected one action per step")
+    plan.validate_scenario(definition)
     return definition
 
 

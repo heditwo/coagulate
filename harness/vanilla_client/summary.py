@@ -7,10 +7,11 @@ from pathlib import Path
 import re
 import sys
 
-from harness.joinkit.wire import offline_uuid
+from harness.joinkit import decoders
+from harness.joinkit.wire import DecodeError, offline_uuid
 from harness.suite.records import read_json
 from harness.vanilla_client.compare import similar
-from harness.vanilla_client.placement import verify_placement
+from harness.vanilla_client.placement import packets, verify_placement
 
 SERVERS = {"java-ref": "java-ref", "java-ref-2": "java-ref", "coagulate": "coagulate"}
 STEPS = ["allow_player", "join", "window", "fix_world", "view", "view_no_hud", "walk_forward", "look_around",
@@ -18,17 +19,22 @@ STEPS = ["allow_player", "join", "window", "fix_world", "view", "view_no_hud", "
 VIEWS = ("start", "walk", "look", "inventory", "chat", "break_and_place")
 
 
-def persistence_errors(folder: Path, username: str) -> list[str]:
-    errors = []
-    log = folder / "server.log"
+def server_log(folder: Path) -> str:
     try:
-        text = log.read_text(errors="replace")
+        return (folder / "server.log").read_text(errors="replace")
     except OSError:
-        text = ""
+        return ""
+
+
+def persistence_errors(folder: Path, username: str, text: str | None = None) -> list[str]:
+    errors = []
+    if text is None:
+        text = server_log(folder)
     if not text.strip():
         errors.append("missing server log")
     else:
-        failures = re.findall(r"Cannot save (?:files|player data):", text)
+        failures = re.findall(r"Cannot save (?:files|player data|the world|chunks):"
+                              r"|Failed to save player data(?: for |:)", text)
         if failures:
             errors.append(f"{len(failures)} server save errors")
     profile = {"name": username, "uuid": str(offline_uuid(username))}
@@ -55,15 +61,38 @@ def read_object(path: Path) -> dict:
     return data
 
 
+def positions_after_join(trace, username, server, online):
+    try:
+        with trace.open(encoding="utf-8") as stream:
+            count = 0
+            world = decoders.World()
+            for packet, reader in packets(stream, username, server, online):
+                if packet == "player_position":
+                    decoders.player_position(reader, world)
+                    reader.end(packet)
+                    count += 1
+    except (OSError, DecodeError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError):
+        return None
+    return count - 1 if count else None
+
+
 def lane_summary(folder: Path, label: str, traced=None) -> tuple[dict, tuple[str, bool, bool] | None]:
+    text = server_log(folder)
+    incomplete = (folder / "server-log-error.txt").exists()
+    lines = text.splitlines() if not incomplete and text.strip() else []
+    movement = {
+        "moved_wrongly": sum("moved wrongly!" in line for line in lines) if lines else None,
+        "moved_too_quickly": sum("moved too quickly!" in line for line in lines) if lines else None,
+        "player_position_after_join": None,
+    }
     try:
         data = read_object(folder / "report.json")
     except FileNotFoundError:
-        return {"ok": False, "errors": ["missing report"]}, None
+        return {"ok": False, "errors": ["missing report"], "movement": movement}, None
     except (OSError, ValueError, RecursionError):
-        return {"ok": False, "errors": ["invalid report"]}, None
+        return {"ok": False, "errors": ["invalid report"], "movement": movement}, None
 
-    errors = []
+    errors = ["incomplete server log"] if incomplete else []
     server = SERVERS[label]
     proxy = data.get("address") == f"proxy-{server}:25565"
     if traced is not None and proxy != traced:
@@ -74,7 +103,7 @@ def lane_summary(folder: Path, label: str, traced=None) -> tuple[dict, tuple[str
         errors.append("wrong server or address")
     username = data.get("username")
     if isinstance(username, str) and re.fullmatch(r"[a-zA-Z0-9_]{1,16}", username):
-        errors.extend(persistence_errors(folder, username))
+        errors.extend(persistence_errors(folder, username, text))
     else:
         errors.append("missing or invalid player name")
     if data.get("ok") is not True:
@@ -95,6 +124,7 @@ def lane_summary(folder: Path, label: str, traced=None) -> tuple[dict, tuple[str
         if len(traces) != 1:
             errors.append("expected exactly one smoke trace")
         else:
+            movement["player_position_after_join"] = positions_after_join(traces[0], username, server, online)
             try:
                 verify_placement(traces[0], username, server=server, online=online, steps=data.get("steps"))
             except ValueError as error:
@@ -120,7 +150,7 @@ def lane_summary(folder: Path, label: str, traced=None) -> tuple[dict, tuple[str
     if not isinstance(warnings, list) or not all(isinstance(line, str) for line in warnings):
         errors.append("invalid warning log")
         warnings = []
-    lane = {"ok": not (errors or failed or disconnects), "failed_steps": failed, "errors": errors,
+    lane = {"ok": not (errors or failed or disconnects), "failed_steps": failed, "errors": errors, "movement": movement,
             "log_warnings": len(warnings), "disconnects": disconnects, "resources": data.get("resources")}
     return lane, (username, online, proxy) if lane["ok"] else None
 

@@ -16,6 +16,32 @@ class BlockEntityTest(unittest.TestCase):
                       "details": {"client": False, "restart": True, "block": "minecraft:chest", "nbt": None,
                                   "ticks": [0, 1, 4, 20], "seed": 123456789}}
 
+    def test_restart_keeps_server_logs_on_success_and_failure(self):
+        for server in entities.orchestrate.SERVERS:
+            for failures in ((), ("up",), ("logs",), ("up", "logs")):
+                with self.subTest(server=server, failures=failures), TemporaryDirectory() as tmp:
+                    folder = Path(tmp)
+                    lane = folder / server
+                    starts = [{"container": "same", "started": f"2026-12-29T00:00:0{i}Z"} for i in (1, 2)]
+
+                    def compose(command, *args, env, log_file=None):
+                        if command == "logs":
+                            self.assertEqual(args, ("--no-color", server))
+                            log_file.write(b"restart output")
+                        if command in failures:
+                            raise RuntimeError(command)
+
+                    with (patch.object(entities, "started", side_effect=starts),
+                          patch.object(entities.orchestrate, "compose", side_effect=compose),
+                          patch.object(entities.orchestrate, "copy_world", return_value=None)):
+                        if "up" in failures:
+                            with self.assertRaisesRegex(RuntimeError, "^up$"):
+                                entities.restart_lane(server, {}, folder / "case.json", folder)
+                        else:
+                            entities.restart_lane(server, {}, folder / "case.json", folder)
+                    self.assertEqual((lane / "server.log").read_bytes(), b"restart output")
+                    self.assertEqual((lane / "server-log-error.txt").exists(), "logs" in failures)
+
     def lane(self, reload):
         scenario, owners = entities.scenario([self.probe], reload=reload)
         result = {"scenario": scenario["name"], "steps": flat_steps(scenario)}

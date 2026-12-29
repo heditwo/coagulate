@@ -549,8 +549,11 @@ Docker image ID. The reader checks the generated command, both scenarios,
 frozen clocks, login, trace barriers and saved players. It prints the
 original status and both raw RCON replies. A stored pass requires
 complete reads, equal normalized replies and no differences.
-An empty reference reply is
-shown only for a recorded missing read. Exit 1 means missing evidence.
+For each status, the reader compares the recorded step differences with
+the normalized replies. It checks the difference count, missing reads
+and shared difference indices against the batch. It does not repeat
+the full world comparison. An empty reference reply requires a missing
+read on the Java server. Exit 1 means missing evidence.
 Exit 0 confirms the evidence check. The batch can still have differences.
 
 To check an active cycle, use the scheduler from the pinned commit:
@@ -572,6 +575,13 @@ assumes complete evidence from all later batches. A null value means
 that the remaining batches cannot reach the target. The audit checks
 image ID format only. It does not verify binaries, replay traces or
 publish scores.
+
+Add `--top 10` to rank packet fields and saved file paths. Each failed
+probe counts once per field, even across a reload. Shared differences
+count for all failed probes in the batch. Missing probes do not count.
+In a saved path, `null` groups all list indices. Each example gives the
+slot, the zero-based difference index in `batch.json` and a probe ID.
+These counts can overlap. They do not change the score.
 
 ## Select coverage
 

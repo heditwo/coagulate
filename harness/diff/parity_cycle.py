@@ -37,13 +37,20 @@ def available_memory_kib():
 def ready_for_batch(deadline):
     waiting = False
     while time.time() < deadline:
-        available = available_memory_kib()
-        if available >= MIN_AVAILABLE_KIB:
-            if waiting:
-                print(f"Resuming with {available} KiB available", flush=True)
-            return True
+        try:
+            available = available_memory_kib()
+        except (OSError, ValueError) as error:
+            reason = f"cannot measure available memory: {error}"
+        else:
+            if available >= MIN_AVAILABLE_KIB:
+                if time.time() >= deadline:
+                    return False
+                if waiting:
+                    print(f"Resuming with {available} KiB available", flush=True)
+                return True
+            reason = f"{available} KiB available, need {MIN_AVAILABLE_KIB} KiB"
         if not waiting:
-            print(f"Waiting for memory: {available} KiB available, need {MIN_AVAILABLE_KIB} KiB", flush=True)
+            print(f"Waiting for memory: {reason}", flush=True)
             waiting = True
         time.sleep(max(0, min(15, deadline - time.time())))
     return False
@@ -55,6 +62,24 @@ def write(path, data):
     temp.replace(path)
 
 
+def reject_evidence(source, rejected, identity, error):
+    try:
+        source.replace(rejected)
+    except OSError as failure:
+        error.add_note(f"Cannot move {source} to rejected evidence: {failure}")
+        # Keep a second name for the evidence before removing the public marker.
+        try:
+            if rejected.exists() and os.path.samestat(identity, rejected.lstat()):
+                return
+            if not os.path.samestat(identity, source.lstat()):
+                return
+            rejected.hardlink_to(source)
+            if os.path.samestat(identity, rejected.lstat()) and os.path.samestat(identity, source.lstat()):
+                source.unlink()
+        except OSError as fallback:
+            error.add_note(f"Cannot recover {source} by hard link: {fallback}")
+
+
 def write_checked_batch(folder, report, probes, image):
     # A recursive scan of results must not find unverified parity.json files.
     with TemporaryDirectory(dir=folder.parent.parent, prefix=".pending-batch-") as directory:
@@ -63,13 +88,23 @@ def write_checked_batch(folder, report, probes, image):
         parity = pending / "parity.json"
         write(batch, report)
         write(parity, report["parity"])
+        staged = [(path, path.lstat()) for path in (batch, parity)]
         try:
             batch_reads.check_roster(pending, probes, image)
-            batch = batch.replace(folder / "batch.json")
-            parity.replace(folder / "parity.json")
-        except Exception:
-            batch.replace(folder / "rejected-batch.json")
-            parity.replace(folder / "rejected-parity.json")
+            for path, _ in staged:
+                path.replace(folder / path.name)
+        except Exception as error:
+            # A rename can report an error after moving the file. Withdraw the completion marker first.
+            for path, identity in reversed(staged):
+                for source in (path, folder / path.name):
+                    try:
+                        if os.path.samestat(identity, source.lstat()):
+                            reject_evidence(source, folder / f"rejected-{path.name}", identity, error)
+                            break
+                    except FileNotFoundError:
+                        continue
+                    except OSError as failure:
+                        error.add_note(f"Cannot move {source} to rejected evidence: {failure}")
             raise
 
 
@@ -95,7 +130,18 @@ def incomplete_evidence(report):
     for server, reads in report["missing_reads_by_server"].items():
         for key, phase, tick in reads:
             details[key]["missing_reads_by_server"].setdefault(server, []).append([phase, tick])
-    failures = [i for i, diff in enumerate(report["differences"]) if diff["kind"] == "run"]
+    failures = []
+    for index, diff in enumerate(report["differences"]):
+        if diff["kind"] != "run":
+            continue
+        failures.append(index)
+        detail = details.get(diff.get("probe_id"))
+        if detail is not None:
+            server = diff.get("server")
+            if server not in parity_lab.orchestrate.SERVERS:
+                server = "unknown"
+            errors = detail.setdefault("probe_run_errors_by_server", {})
+            errors.setdefault(server, []).append(index)
     if failures:
         for detail in details.values():
             detail["batch_run_error_indices"] = failures
@@ -151,6 +197,9 @@ def run(out, commit, deadline):
                 write(out / f"{number:04d}-layout.json", [{"id": p["id"], "pos": p["pos"]} for p in probes])
             execution = deepcopy(probes)
             options = {"compact": True} if compact else {}
+            if time.time() >= deadline:
+                stopped = "deadline"
+                break
             lanes, diffs, image = parity_lab.run(execution, folder, **options)
             if not same_input(execution, probes):
                 raise ValueError("Runner changed the probe roster")

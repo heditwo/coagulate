@@ -58,6 +58,7 @@ pub struct Link {
     packs: coagulate.session.PackOffer = coagulate.session.PackOffer {}
     retry_files_at: u64 = 0
     failed_files: u64 = 0
+    retry_save_at: u64 = 0
     status: StatusCache = StatusCache {}
     unsent_bytes: u64 = 0
     requests: std.sync.Receiver<Request>
@@ -189,12 +190,15 @@ priv fn log_save_warnings(mut link: Link) needs { std.sys.Clock, std.sys.Fs, std
 /// True when the save wrote everything.
 priv fn save_world(mut link: Link) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     link.world.core.save_request = 0
-    flush_files(mut link, true)
+    // The chunks go first: the queued player files (players who left) are written only when the
+    // save's chunks reached the disk (save_retry stays false), so a failed region write cannot
+    // split a chest transfer between a new player file and an old chunk.
     link.world.core.save_clock_ms = now_ms().to_i64()
     let problem: str = try { let _ = link.world.save(wall_ms())?; "" } catch {
         std.sys.IoError { path, kind } => "${path}: ${kind}",
         coagulate.persist.ChunkSaveError { message } => message,
     }
+    flush_files(mut link, true)
     let encoded = link.world.core.save_warnings.is_empty()
     log_save_warnings(mut link)
     if !problem.is_empty() {
@@ -272,10 +276,12 @@ fn write_pending_files(mut files: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } fail
 }
 
 priv fn flush_files(mut link: Link, force: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    if link.world.core.files.is_empty() { return }
+    // While a failed save waits for its retry, the files of players who left wait too.
+    if link.world.core.files.is_empty() || link.world.core.save_retry { return }
     let now = std.sys.Clock.now()
     if !force && now < link.retry_files_at && link.world.core.files.len() == link.failed_files { return }
-    if (try write_pending_files(mut link.world.core.files)) is .Err(e) {
+    let result = try write_pending_files(mut link.world.core.files)
+    if result is .Err(e) {
         if force || now >= link.retry_files_at {
             coagulate.log.error("Server thread", "Cannot save files: ${e}")
             link.retry_files_at = now + 1000000000
@@ -635,9 +641,20 @@ pub fn run(move link: Link) -> Completion needs { blocks.Host, std.sys.Clock, st
                 coagulate.log.error("Server thread", "Cannot save the world: ${problem}")
             }
         }
-        let written = try link.world.write_all_pending_chunks(wall_ms())
-        if written is .Err(e) {
-            coagulate.log.error("Server thread", "Cannot save chunks: ${e}")
+        if link.world.core.save_retry {
+            // A failed save is retried whole, at most once a second.
+            let now = std.sys.Clock.now()
+            if now >= link.retry_save_at {
+                if !save_world(mut link) && link.world.core.save_retry { link.retry_save_at = now + 1000000000 }
+            }
+        } else {
+            let written = try link.world.write_all_pending_chunks_together(wall_ms())
+            // A failed chunk write is retried as a full save, which writes the chunks of all
+            // levels together with the players.
+            if written.is_err() { link.world.core.save_retry = true }
+            if written is .Err(e) {
+                coagulate.log.error("Server thread", "Cannot save chunks: ${e}")
+            }
         }
         let ended = std.sys.Clock.now()
         link.world.record_tick_time(ended - started)

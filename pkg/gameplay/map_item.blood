@@ -1,0 +1,210 @@
+// The map items: EmptyMapItem.use, MapItem.inventoryTick (tickCarriedBy and the colour scan),
+// ServerPlayer.synchronizeSpecialItemUpdates, MapItem.onCraftedPostProcess (lock and scale) and
+// MapItem.useOn on a banner. The map data is in map_data.blood.
+namespace gameplay
+
+/// The map id of a filled map stack (DataComponents.MAP_ID).
+pub fn Game.map_id_of(g: Game, st: component.Stack) -> Option<i32> {
+    if st.is_empty() || st.item != vanilla.id.item.FILLED_MAP { return .None }
+    .Some(g.items.get(st, vanilla.id.data_component_type.MAP_ID)?.as_i64()?.to_i32())
+}
+
+/// ServerLevel.setMapData, with the facts that the cartography table and the crafting recipes
+/// read.
+pub fn Game.set_map_data(mut g: Game, id: i32, move m: MapData) {
+    g.maps.insert(id, MapState { scale: m.scale.to_i32(), locked: m.locked })
+    g.map_data.insert(id, m)
+}
+
+/// MapItem.createNewSavedData: a fresh map under the next free id (ServerLevel.getFreeMapId).
+pub fn Game.new_map(mut g: Game, origin_x: i32, origin_z: i32, scale: u8, dimension: str) -> i32 {
+    let id = g.map_index.next_id()
+    let m = MapData.fresh(origin_x.to_f64(), origin_z.to_f64(), scale, true, false, dimension)
+    // SavedDataStorage.set marks new data dirty, so a new map is saved even before it changes.
+    m.dirty = true
+    g.set_map_data(id, m)
+    id
+}
+
+/// MapItem.create: a filled map of a new map at the origin.
+pub fn Game.create_map_stack(mut g: Game, origin_x: i32, origin_z: i32, scale: u8, dimension: str) -> component.Stack {
+    let id = g.new_map(origin_x, origin_z, scale, dimension)
+    let st = component.Stack.of(vanilla.id.item.FILLED_MAP, 1)
+    g.items.set(mut st, vanilla.id.data_component_type.MAP_ID, nbt.Tag.Int { value: id })
+    st
+}
+
+/// EmptyMapItem.use: one empty map becomes a filled map of the player's block column, with the
+/// cartography sound from the player.
+pub fn Game.empty_map_use(mut g: Game, mut p: PlayerState, slot: u64, main_hand: bool, item: u32) -> Interaction {
+    let held = p.inventory.get(slot)
+    if !p.has_infinite_materials() {
+        let left = held.clone()
+        left.count -= 1
+        p.inventory.set(slot, if left.count <= 0 { component.Stack.empty() } else { left })
+    }
+    g.award_used(mut p, component.Stack.of(item, 1))
+    let seed = g.random.next_long()
+    g.emit(.SoundFromPlayer { player: p.id, sound: sound_id_of("minecraft:ui.cartography_table.take_result") ?? 0, category: SOUND_SOURCE_PLAYERS, volume: 1.0, pitch: 1.0, seed })
+    let map = g.create_map_stack(p.x.floor().to_i32(), p.z.floor().to_i32(), 0, p.dimension)
+    if p.inventory.get(slot).is_empty() {
+        p.inventory.set(slot, map)
+        return .Success
+    }
+    let rest = map.clone()
+    let infinite = p.has_infinite_materials()
+    if !p.inventory.add_at(g.items, .None, mut rest, infinite) || !rest.is_empty() {
+        // Player.drop(map, false, SERVER_ONLY): the swing goes to the player too.
+        let _ = g.swing(mut p, true, SwingAnimation {}, true)
+        g.drop_item(mut p, map, false)
+    }
+    let _ = main_hand
+    .Success
+}
+
+/// mapMatcher with Inventory.contains: a filled map of this id in any slot.
+priv fn Game.carries_map(g: Game, p: PlayerState, id: i32) -> bool {
+    for i in 0..SLOT_OFFHAND + 1 {
+        if g.map_id_of(p.inventory.get(i)) == .Some(id) { return true }
+    }
+    false
+}
+
+/// MapItemSavedData.hasMapInvisibilityItemEquipped: an armor or body slot with an item of
+/// minecraft:map_invisibility_equipment.
+priv fn hides_on_maps(p: PlayerState) -> bool {
+    for i in [SLOT_FEET, SLOT_LEGS, SLOT_CHEST, SLOT_HEAD] {
+        if item_in_tag(p.inventory.get(i), "minecraft:map_invisibility_equipment") { return true }
+    }
+    false
+}
+
+priv fn Game.map_viewer(g: Game, p: PlayerState, id: i32) -> MapViewer {
+    MapViewer {
+        player: p.id, name: p.combat.name.clone(), carries: g.carries_map(p, id), dimension: p.dimension.clone(),
+        x: p.x, z: p.z, y_rot: p.yaw, invisible: hides_on_maps(p),
+    }
+}
+
+/// The map_decorations component of a stack: (key, type id, x, z, rotation).
+priv fn Game.static_map_icons(g: Game, st: component.Stack) -> Vec<(str, u32, f64, f64, f32)> {
+    let out: Vec<(str, u32, f64, f64, f32)> = []
+    let .Some(t) = g.items.get(st, vanilla.id.data_component_type.MAP_DECORATIONS) else { return out }
+    let .Some(c) = t.as_compound() else { return out }
+    for e in c.entries() {
+        let .Some(d) = e.value.as_compound() else { continue }
+        let .Some(kind_name) = d.get_str("type") else { continue }
+        let full = if kind_name.contains(":") { kind_name.to_owned() } else { "minecraft:${kind_name}" }
+        let .Some(kind) = vanilla.Registry.MAP_DECORATION_TYPE.entry_id(full) else { continue }
+        let x = d.get("x").map({ move v => v.as_f64() ?? 0.0 }) ?? 0.0
+        let z = d.get("z").map({ move v => v.as_f64() ?? 0.0 }) ?? 0.0
+        let rot = d.get("rotation").map({ move v => v.as_f64() ?? 0.0 }) ?? 0.0
+        out.push((e.key.clone(), kind, x, z, rot.to_f32()))
+    }
+    out
+}
+
+/// Inventory.tick for the maps (ItemStack.inventoryTick of MapItem): every map in the 36 main
+/// slots ticks its holders, and the selected one scans the world when it is not locked. The
+/// other players are `viewers` of the holder checks.
+pub fn Game.map_inventory_tick(mut g: Game, mut cx: blocks.Context, mut level: world.Level, player: u64) {
+    if g.map_data.is_empty() { return }
+    let .Some(pv) = g.players.get_view(player) else { return }
+    let p = pv.to_owned()
+    for i in 0..36u64 {
+        let st = p.inventory.get(i)
+        let .Some(id) = g.map_id_of(st) else { continue }
+        let .Some(found) = g.map_data.remove(id) else { continue }
+        let m = found
+        let viewers: Vec<MapViewer> = []
+        for (_, other) in g.players.entries() { viewers.push(g.map_viewer(other, id)) }
+        let me = g.map_viewer(p, id)
+        m.tick_carried_by(me, viewers, .None, g.game_time, g.static_map_icons(st))
+        if !m.locked && i == p.inventory.selected {
+            m.scan(cx, mut level, p.id, p.combat.name, p.x, p.z, g.game_time)
+        }
+        g.map_data.insert(id, m)
+    }
+}
+
+/// ServerPlayer.synchronizeSpecialItemUpdates for every slot: the map updates for the player.
+pub fn Game.map_sync(mut g: Game, p: PlayerState) {
+    if g.map_data.is_empty() { return }
+    for i in 0..SLOT_OFFHAND + 1 {
+        let .Some(id) = g.map_id_of(p.inventory.get(i)) else { continue }
+        let .Some(found) = g.map_data.remove(id) else { continue }
+        let m = found
+        let update = m.next_update(id, p.id)
+        g.map_data.insert(id, m)
+        if update is .Some(u) { g.emit(.MapItemData { player: p.id, update: u }) }
+    }
+}
+
+/// MapItem.onCraftedPostProcess: a map_post_processing component locks or scales the map into
+/// a new id.
+pub fn Game.map_crafted(mut g: Game, mut st: component.Stack) {
+    let .Some(found) = g.items.get(st, vanilla.id.data_component_type.MAP_POST_PROCESSING) else { return }
+    let post: nbt.Tag = found.to_owned()
+    g.items.remove(mut st, vanilla.id.data_component_type.MAP_POST_PROCESSING)
+    let .Some(id) = g.map_id_of(st) else { return }
+    let .Some(original) = g.map_data.get_view(id) else { return }
+    let made: MapData = match post.as_str() {
+        .Some("lock") => original.locked_copy(),
+        .Some("scale") => original.scaled(),
+        _ => return,
+    }
+    let new_id = g.map_index.next_id()
+    made.dirty = true
+    g.set_map_data(new_id, made)
+    g.items.set(mut st, vanilla.id.data_component_type.MAP_ID, nbt.Tag.Int { value: new_id })
+}
+
+/// MapItem.useOn: on a banner the map marks or unmarks it (FAIL when the banner cannot be
+/// toggled: out of the map or at the marker limit); else Item.useOn passes.
+pub fn Game.map_use_on(mut g: Game, cx: blocks.Context, mut level: world.Level, p: PlayerState, u: UseOn, slot: u64) -> Interaction {
+    let state = level.block_at(u.x, u.y, u.z)
+    if !cx.tags.has("minecraft:banners", state) { return .Pass }
+    let .Some(id) = g.map_id_of(p.inventory.get(slot)) else { return .Success }
+    let .Some(found) = g.map_data.remove(id) else { return .Success }
+    let m = found
+    let pos = core.BlockPos { x: u.x, y: u.y, z: u.z }
+    let toggled = m.toggle_banner(pos, map_banner_at(mut level, pos), g.game_time)
+    g.map_data.insert(id, m)
+    if toggled { .Success } else { .Fail }
+}
+
+/// MapItemSavedData.removedFromFrame for the map of a frame that let it go.
+pub fn Game.map_removed_from_frame(mut g: Game, id: i32, pos: core.BlockPos, frame: i32) {
+    let .Some(found) = g.map_data.remove(id) else { return }
+    let m = found
+    m.removed_from_frame(pos, frame)
+    g.map_data.insert(id, m)
+}
+
+/// ServerEntity.sendChanges of an item frame that holds a map, every 10th tracker tick: every
+/// player of the level ticks as a holder with the frame, then gets the map update.
+pub fn Game.map_frame_tick(mut g: Game, st: component.Stack, frame: MapFrameView, players: [u64]) {
+    let .Some(id) = g.map_id_of(st) else { return }
+    if !g.map_data.contains(id) { return }
+    let icons = g.static_map_icons(st)
+    let viewers: Vec<MapViewer> = []
+    for (_, other) in g.players.entries() { viewers.push(g.map_viewer(other, id)) }
+    for pid in players {
+        let .Some(k) = viewers.find_index({ v => v.player == pid }) else { continue }
+        let .Some(found) = g.map_data.remove(id) else { return }
+        let m = found
+        m.tick_carried_by(viewers[k].clone(), viewers, .Some(frame), g.game_time, icons)
+        let update = m.next_update(id, pid)
+        g.map_data.insert(id, m)
+        if update is .Some(u) { g.emit(.MapItemData { player: pid, update: u }) }
+    }
+}
+
+/// The maps with more than 256 tracked markers (an item frame refuses them).
+pub fn Game.maps_over_marker_limit(g: Game) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for (id, m) in g.map_data.entries() {
+        if m.tracked_count > MAP_TRACKED_DECORATION_LIMIT { out.push(id) }
+    }
+    out
+}

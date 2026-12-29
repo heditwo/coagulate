@@ -22,7 +22,9 @@ pub fn World.entity_packet(mut w: World, i: u64, id: i32, body: [u8], now_ms: u6
 
 /// `Player.isWithinEntityInteractionRange(box, 3.0)`: the eye within the interaction range
 /// plus the tolerance of the box.
-priv fn World.within_entity_range(w: World, i: u64, b: core.Aabb) -> bool {
+priv fn World.within_entity_range(w: World, i: u64, b: core.Aabb) -> bool { w.within_entity_range_plus(i, b, 3.0) }
+
+priv fn World.within_entity_range_plus(w: World, i: u64, b: core.Aabb, extra: f64) -> bool {
     let p = w.players[i]
     let id = p.entity_id.to_u64()
     let eye = match w.gameplay.players.get_view(id) {
@@ -35,7 +37,7 @@ priv fn World.within_entity_range(w: World, i: u64, b: core.Aabb) -> bool {
     let dx = std.f64.max(0.0, std.f64.max(b.min_x - ex, ex - b.max_x))
     let dy = std.f64.max(0.0, std.f64.max(b.min_y - ey, ey - b.max_y))
     let dz = std.f64.max(0.0, std.f64.max(b.min_z - ez, ez - b.max_z))
-    let range = w.gameplay.attribute_value(id, "minecraft:entity_interaction_range") + 3.0
+    let range = w.gameplay.attribute_value(id, "minecraft:entity_interaction_range") + extra
     dx * dx + dy * dy + dz * dz < range * range
 }
 
@@ -61,7 +63,8 @@ priv fn World.entity_interact(mut w: World, i: u64, x: protocol.Interact, mut ou
     let location = entity.v3(x.location.x(), x.location.y(), x.location.z())
     let u = w.levels[li].entities.player_use_entity(mut w.levels[li].level, w.players[i].entity_id, x.entity_id, main_hand, location, held)
     w.gameplay.apply_entity_use(player, gameplay.EntityUseChange { main_hand, hand: u.hand.clone(), give: u.give.clone(), hurt_hand: u.hurt_hand, used_item: u.used_item })
-    // TODO(gameplay): the menus (#1279).
+    if u.menu is .Some(.Merchant { entity: merchant, level }) { w.open_merchant_menu(i, li, merchant, level) }
+    if u.menu is .Some(.Container(target)) { w.open_container_entity_menu(i, li, target) }
     if u.ride is .Some(v) {
         // TODO(server): the player's own vehicle state and its seat position (#1280).
         let _ = w.levels[li].entities.player_start_riding(mut w.levels[li].level, w.players[i].entity_id, v)
@@ -81,6 +84,136 @@ priv fn World.entity_interact(mut w: World, i: u64, x: protocol.Interact, mut ou
     w.levels[li].entities.publish_boxes(mut w.levels[li].level)
     w.flush_entity_out(li, mut out)
     w.gameplay_flush(mut out)
+}
+
+/// ContainerEntity.interactWithContainerVehicle: Player.openMenu with the entity as the container
+/// (createMenu refuses a spectator while a loot table is pending). A chest boat posts
+/// CONTAINER_OPEN and angers the piglins that see the player. Coagulate gap: the loot table is
+/// not unpacked for the player first.
+priv fn World.open_container_entity_menu(mut w: World, i: u64, li: u64, target: i32) {
+    let .Some(found) = w.levels[li].entities.get(target) else { return }
+    let e = found.to_owned()
+    if entity.container_entity_has_loot_table(e) && w.players[i].game_mode == gameplay.SPECTATOR { return }
+    let items = entity.container_entity_items(e)
+    let dimension = w.levels[li].level.dimension.name.clone()
+    w.gameplay.open_entity_container(gp_id(w, i), target, dimension, items, entity_display_title(e))
+    if entity.is_chest_boat(e) {
+        let source = w.players[i].entity_id
+        w.levels[li].level.request_entity(.GameEvent { event: "minecraft:container_open", x: e.pos.x.floor().to_i32(), y: e.pos.y.floor().to_i32(), z: e.pos.z.floor().to_i32(), source, state: .None })
+        w.levels[li].level.request_entity(.AngerPiglins { player: source, only_if_seen: true })
+    }
+}
+
+/// The container entities in menus: changed items go to the entities, the others are read again.
+pub fn World.sync_entity_containers(mut w: World) {
+    for (id, dimension, items) in w.gameplay.take_entity_container_writes() {
+        let li = w.level_index_of_dimension(dimension)
+        if w.levels[li].entities.take(id) is .Some(found) {
+            let e = found
+            entity.set_container_entity_items(mut e, items)
+            w.levels[li].entities.put(e)
+        }
+    }
+    for id in w.gameplay.open_entity_container_ids() {
+        for li in 0..w.levels.len() {
+            if w.levels[li].entities.get(id) is .Some(e) {
+                if entity.is_container_entity(e) { w.gameplay.refresh_entity_container(id, entity.container_entity_items(e)) }
+            }
+        }
+    }
+}
+
+/// ContainerEntity.isChestVehicleStillValid for the open container entity menu of player i.
+pub fn World.check_entity_container_menu(mut w: World, i: u64) {
+    let player = gp_id(w, i)
+    let .Some(id) = w.gameplay.open_entity_container_of(player) else { return }
+    let li = w.players[i].level
+    let valid = match w.levels[li].entities.get(id) {
+        .Some(e) => !e.is_removed() && w.within_entity_range_plus(i, e.bb, 4.0),
+        .None => false,
+    }
+    if !valid { w.gameplay.entity_container_invalid(player) }
+}
+
+/// Villager.updateSpecialPrices and increaseMerchantCareer: the open merchant menu reads the
+/// merchant's offers again (updateSellItem), and Merchant Offers carries the player's current
+/// containerMenu.containerId.
+pub fn World.merchant_offers_for_menu(mut w: World, li: u64, player: i32, move event: entity.Event) -> entity.Event {
+    let .MerchantOffers { offers, level, xp, show_progress, can_restock, .. } = event.clone() else { return event }
+    let id = player.to_u64()
+    if w.gameplay.open_merchant_of(id) is .Some(merchant) {
+        w.gameplay.set_merchant_offers(id, merchant, w.levels[li].entities.trade_offers(merchant))
+    }
+    .MerchantOffers { container_id: w.gameplay.open_container_id(id), offers, level, xp, show_progress, can_restock }
+}
+
+/// AbstractVillager.stillValid for the open merchant menu of player i: the trader is alive,
+/// trades with this player and is within the entity interaction range plus 4.
+pub fn World.check_merchant_menu(mut w: World, i: u64) {
+    let player = gp_id(w, i)
+    let .Some(merchant) = w.gameplay.open_merchant_of(player) else { return }
+    let li = w.players[i].level
+    let valid = match w.levels[li].entities.get(merchant) {
+        .Some(e) => {
+            let trading = match e.villager {
+                .Some(s) => s.trading_player == .Some(w.players[i].entity_id),
+                .None => false,
+            }
+            trading && e.is_alive() && w.within_entity_range_plus(i, e.bb, 4.0)
+        },
+        .None => false,
+    }
+    if !valid { w.gameplay.merchant_menu_invalid(player) }
+}
+
+/// AbstractVillager.openTradingScreen: the merchant menu with the trader's display name, then
+/// Merchant Offers when it has offers.
+priv fn World.open_merchant_menu(mut w: World, i: u64, li: u64, merchant: i32, level: i32) {
+    let .Some(found) = w.levels[li].entities.get(merchant) else { return }
+    let e = found.to_owned()
+    let trader = entity.is_wandering_trader(e)
+    let xp = match e.villager {
+        .Some(s) => s.xp,
+        .None => 0,
+    }
+    let offers = w.levels[li].entities.trade_offers(merchant)
+    w.gameplay.open_merchant(gp_id(w, i), merchant, entity_display_title(e), offers, level, xp, !trader, !trader)
+}
+
+/// Entity.getDisplayName without a team: the custom name or the type name (VillagerProfession.name
+/// for villagers), with the show_entity hover and the UUID insertion.
+priv fn entity_display_title(e: entity.Entity) -> nbt.Tag {
+    let kind = entity.type_name(e.type_id)
+    let type_key = if e.type_id != vanilla.id.entity_type.VILLAGER {
+        let parts = kind.split(":")
+        "entity.${parts[0]}.${parts[1]}"
+    } else {
+        let profession = match vanilla.Registry.by_name("minecraft:villager_profession") {
+            .Some(reg) => reg.entry_name(entity.villager_data(e).profession) ?? "minecraft:none",
+            .None => "minecraft:none",
+        }
+        let parts = profession.split(":")
+        "entity.${parts[0]}.villager.${parts[1]}"
+    }
+    let type_name = nbt.Compound.new()
+    type_name.put_string("translate", type_key)
+    let name: nbt.Tag = entity.entity_custom_name(e) ?? nbt.Tag.compound(type_name)
+    let shown = match name.as_compound() {
+        .Some(c) => c.to_owned(),
+        .None => {
+            let t = nbt.Compound.new()
+            t.put_string("text", name.as_str() ?? "")
+            t
+        },
+    }
+    let hover = nbt.Compound.new()
+    hover.put_string("action", "show_entity")
+    hover.put_string("id", kind)
+    hover.put("uuid", entity.uuid_tag(e.uuid))
+    hover.put("name", name.clone())
+    shown.put("hover_event", nbt.Tag.compound(hover))
+    shown.put_string("insertion", e.uuid.text())
+    nbt.Tag.compound(shown)
 }
 
 /// ServerGamePacketListenerImpl.handleTeleportToEntityPacket: a spectator follows an entity

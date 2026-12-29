@@ -1,0 +1,178 @@
+// MapItem.update: the colour scan of the world around a player who holds a map, and
+// MapBanner.fromWorld.
+namespace gameplay
+
+/// MapColor.WATER and MapColor.NONE ids.
+priv const MAP_COLOR_NONE: u8 = 0
+priv const MAP_COLOR_WATER: u8 = 12
+
+/// MapColor.Brightness ids.
+priv const BRIGHTNESS_LOW: u8 = 0
+priv const BRIGHTNESS_NORMAL: u8 = 1
+priv const BRIGHTNESS_HIGH: u8 = 2
+
+/// MapColor.getPackedId.
+priv fn packed_color(color: u8, brightness: u8) -> u8 { (color << 2) | brightness }
+
+/// MapBanner.fromWorld: the banner block entity at pos, with the base colour of its block and
+/// its custom name.
+pub fn map_banner_at(mut level: world.Level, pos: core.BlockPos) -> Option<MapBanner> {
+    let be = level.block_entity(pos.x, pos.y, pos.z)?
+    if be.kind != "minecraft:banner" { return .None }
+    let block = vanilla.block.name(vanilla.block.block_of(level.block_at(pos.x, pos.y, pos.z))?)?
+    let path = if block.starts_with("minecraft:") { block[10..].clone() } else { block.clone() }
+    let color: i32 = loop (i: u64 = 0) {
+        if i >= 16 { break 0 }
+        let dye = map_dye_name(i)
+        if path == "${dye}_banner" || path == "${dye}_wall_banner" { break i.to_i32() }
+        continue(i + 1)
+    }
+    let name: Option<nbt.Tag> = match be.data.get("CustomName") {
+        .Some(n) => .Some(n.to_owned()),
+        .None => .None,
+    }
+    .Some(MapBanner { pos, color, name })
+}
+
+/// LinkedHashMultiset with Multisets.copyHighestCountFirst: the colour with the most columns,
+/// the first one counted among equal counts.
+priv struct ColorCount {
+    colors: Vec<u8> = []
+    counts: Vec<i32> = []
+}
+
+priv fn ColorCount.add(mut c: ColorCount, color: u8, n: i32) {
+    match c.colors.find_index({ x => x == color }) {
+        .Some(i) => c.counts[i] += n,
+        .None => {
+            c.colors.push(color)
+            c.counts.push(n)
+        },
+    }
+}
+
+priv fn ColorCount.most(c: ColorCount) -> u8 {
+    let best: u64 = 0
+    if c.colors.is_empty() { return MAP_COLOR_NONE }
+    for i in 1..c.colors.len() {
+        if c.counts[i] > c.counts[best] { best = i }
+    }
+    c.colors[best]
+}
+
+/// MapItem.getCorrectStateForFluidBlock.
+priv fn fluid_column_state(cx: blocks.Context, level: world.Level, state: u32, x: i32, y: i32, z: i32) -> u32 {
+    if vanilla.block.fluid(state) != 0 && !cx.face_sturdy(level, x, y, z, blocks.UP) { cx.fluid_block(state) } else { state }
+}
+
+/// MapItem.update for a player at x z, with Java int arithmetic for the pixel and block maths. in `level`. Coagulate gap: a chunk that is not in memory is
+/// skipped, where vanilla's getChunk loads it.
+@overflow(wrap)
+pub fn MapData.scan(mut m: MapData, cx: blocks.Context, mut level: world.Level, player: u64, name: str, px: f64, pz: f64, game_time: i64) {
+    if level.dimension.name != m.dimension { return }
+    let scale: i32 = 1i32 << m.scale.to_i32()
+    let center_x = m.center_x
+    let center_z = m.center_z
+    let player_x = core.floor(px - center_x.to_f64()) / scale + 64
+    let player_y = core.floor(pz - center_z.to_f64()) / scale + 64
+    let radius0 = 128 / scale
+    let radius = if level.dimension.has_ceiling { radius0 / 2 } else { radius0 }
+    let h = m.holder(player, name)
+    m.holders[h].step += 1
+    let step = m.holders[h].step
+    let min_y = level.dimension.min_y
+    let found_changes = false
+    for img_x in player_x - radius + 1..player_x + radius {
+        if (img_x & 15) != (step & 15) && !found_changes { continue }
+        found_changes = false
+        let previous_height: f64 = 0.0
+        for img_y in player_y - radius - 1..player_y + radius {
+            if img_x < 0 || img_y < -1 || img_x >= 128 || img_y >= 128 { continue }
+            let dist = (img_x - player_x) * (img_x - player_x) + (img_y - player_y) * (img_y - player_y)
+            let dither_black = dist > (radius - 2) * (radius - 2)
+            let area_x = (center_x / scale + img_x - 64) * scale
+            let area_z = (center_z / scale + img_y - 64) * scale
+            if !level.has_chunk(area_x >> 4, area_z >> 4) { continue }
+            let counts = ColorCount {}
+            let water_depth: i32 = 0
+            let area_height: f64 = 0.0
+            if level.dimension.has_ceiling {
+                let noise0: i32 = ceiling_noise(area_x, area_z)
+                if (noise0 >> 20 & 1) == 0 {
+                    counts.add(vanilla.block.map_color(vanilla.block.parse_state("minecraft:dirt") ?? 0), 10)
+                } else {
+                    counts.add(vanilla.block.map_color(vanilla.block.parse_state("minecraft:stone") ?? 0), 100)
+                }
+                area_height = 100.0
+            } else {
+                for dx in 0..scale {
+                    for dz in 0..scale {
+                        let bx = area_x + dx
+                        let bz = area_z + dz
+                        let column_y = level.height(world.HM_WORLD_SURFACE, bx, bz)
+                        let state: u32 = 0
+                        if column_y <= min_y {
+                            state = vanilla.block.parse_state("minecraft:bedrock") ?? 0
+                        } else {
+                            loop {
+                                column_y -= 1
+                                state = level.block_at(bx, column_y, bz)
+                                if !(vanilla.block.map_color(state) == MAP_COLOR_NONE && column_y > min_y) { break }
+                            }
+                            if column_y > min_y && vanilla.block.fluid(state) != 0 {
+                                let solid_y = column_y - 1
+                                loop {
+                                    let below = level.block_at(bx, solid_y, bz)
+                                    solid_y -= 1
+                                    water_depth += 1
+                                    if !(solid_y > min_y && vanilla.block.fluid(below) != 0) { break }
+                                }
+                                state = fluid_column_state(cx, level, state, bx, column_y, bz)
+                            }
+                        }
+                        m.check_banners_at(mut level, bx, bz)
+                        area_height += column_y.to_f64() / (scale * scale).to_f64()
+                        counts.add(vanilla.block.map_color(state), 1)
+                    }
+                }
+            }
+            water_depth /= scale * scale
+            let color = counts.most()
+            let parity = (img_x + img_y) & 1
+            let brightness: u8 = if color == MAP_COLOR_WATER {
+                let diff = water_depth.to_f64() * 0.1 + parity.to_f64() * 0.2
+                if diff < 0.5 { BRIGHTNESS_HIGH } else if diff > 0.9 { BRIGHTNESS_LOW } else { BRIGHTNESS_NORMAL }
+            } else {
+                let diff = (area_height - previous_height) * 4.0 / (scale + 4).to_f64() + (parity.to_f64() - 0.5) * 0.4
+                if diff > 0.6 { BRIGHTNESS_HIGH } else if diff < -0.6 { BRIGHTNESS_LOW } else { BRIGHTNESS_NORMAL }
+            }
+            previous_height = area_height
+            if img_y >= 0 && dist < radius * radius && (!dither_black || parity != 0) {
+                if m.update_color(img_x, img_y, packed_color(color, brightness)) { found_changes = true }
+            }
+        }
+    }
+}
+
+/// The ceiling pattern of a dimension with a ceiling, with Java int wrapping.
+@overflow(wrap)
+priv fn ceiling_noise(x: i32, z: i32) -> i32 {
+    let n = x + z * 231871
+    n * n * 31287121 + n * 11
+}
+
+/// MapItemSavedData.checkBanners for a column.
+pub fn MapData.check_banners_at(mut m: MapData, mut level: world.Level, x: i32, z: i32) {
+    if !m.banners.any({ b => b.pos.x == x && b.pos.z == z }) { return }
+    let i: u64 = 0
+    while i < m.banners.len() {
+        let b = m.banners[i].clone()
+        if b.pos.x == x && b.pos.z == z && map_banner_at(mut level, b.pos) != .Some(b.clone()) {
+            m.remove_banner_at(i)
+            m.remove_icon(b.key())
+            m.dirty = true
+            continue
+        }
+        i += 1
+    }
+}

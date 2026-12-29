@@ -207,8 +207,8 @@ class Bot(Client):
         """Step barrier for this player. With a marker command (barrier_rcon), the server's main thread
         sends 'harness-barrier-<value>' to the player as a chat message in the order of its own work, and
         the bot waits for exactly that message: what the main thread sent to the player before the marker
-        has arrived, and a packet of the same tick is on the same side of it in every run (a Pong Response
-        comes from the network thread and can pass packets of a tick that ends meanwhile: testsuite #800).
+        has arrived. A later tick broadcast can put a change from this step after the marker.
+        A Pong Response from the network thread can pass pending main-thread packets (testsuite #800).
         Only the awaited value counts, once; any other marker (stale, repeated, unasked) fails the step.
         Without a marker command, a Ping Request and its Pong Response. Return the time in nanoseconds
         for the tellraw command and its RCON reply, or None for Ping."""

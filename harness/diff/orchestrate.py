@@ -135,6 +135,8 @@ def save_server_log(lane, server, env):
         lane.mkdir(exist_ok=True)
         with (lane / "server.log").open("xb") as handle:
             compose("logs", "--no-color", server, env=env, log_file=handle)
+            if handle.tell() == 0:
+                raise RuntimeError(f"empty server log for {server}")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"  server log incomplete for {lane}: {error}", file=sys.stderr)
         try:
@@ -272,25 +274,46 @@ def run(args) -> int:
 
 
 def run_locked(args, out: str, env: dict) -> int:
-    from harness.diff.compare_runs import read_result
+    from harness.diff.compare_runs import read_result, validate_definition
 
     current_services = getattr(args, "current_services", set())
-    os.makedirs(out, exist_ok=True)
     scenarios = []
     for item in args.scenarios or [os.path.join(HARNESS, "scenarios")]:
         scenarios += sorted(glob.glob(os.path.join(item, "*.json"))) if os.path.isdir(item) else [item]
     scenarios = [s for s in scenarios if not os.path.basename(s).startswith("_")]
+    if not scenarios:
+        print("orchestrate: no scenarios selected", file=sys.stderr)
+        return 2
     servers = args.servers.split(",")
+    if len(servers) != len(set(servers)) or not set(servers).issubset(SERVERS):
+        print(f"orchestrate: invalid or repeated server in {args.servers!r}", file=sys.stderr)
+        return 2
+    definitions = {}
+    for path in scenarios:
+        try:
+            raw = Path(path).read_bytes()
+            definition = read_json(raw.decode("utf-8"))
+            name = definition.get("name", Path(path).stem) if isinstance(definition, dict) else None
+            if (not isinstance(name, str) or not name or name != os.path.basename(name)
+                    or name in (".", "..", "proxy-traces", "unmatched-traces", "report.json")
+                    or "\x00" in name or name in definitions):
+                raise ValueError(f"invalid or repeated scenario name: {name!r}")
+            definitions[name] = raw, validate_definition(definition, name)
+        except (OSError, ValueError, RecursionError) as error:
+            print(f"orchestrate: {path}: {error}", file=sys.stderr)
+            return 2
+    os.makedirs(out, exist_ok=True)
+    for name, (raw, _) in definitions.items():
+        folder = Path(out) / name
+        folder.mkdir()
+        (folder / "scenario.json").write_bytes(raw)
     # --self runs vanilla twice (as java-ref and as coagulate), to show that the harness finds no
     # difference between two vanilla runs.
     lanes = [("java-ref", "java-ref"), ("coagulate", "java-ref")] if args.self else [(s, s) for s in servers]
     compose("--profile", "diff", "up", "-d", "--force-recreate", "--wait",
             *sorted({f"diff-proxy-{server}" for _, server in lanes}), env=env)
     profiles: dict = {}
-    for path in scenarios:
-        with open(path) as handle:
-            definition = json.load(handle)
-        name = definition.get("name") or os.path.splitext(os.path.basename(path))[0]
+    for name, (_, definition) in definitions.items():
         # Each scenario names its lab profile (harness/config/<profile>.properties); both servers get the
         # same rendered server.properties.
         profile = args.lab_profile or definition.get("profile", "default")
@@ -298,8 +321,6 @@ def run_locked(args, out: str, env: dict) -> int:
             profiles[profile] = render.render(profile)
         env["COAGULATE_LAB_CONFIG"] = profiles[profile]
         folder = os.path.join(out, name)
-        os.makedirs(folder, exist_ok=True)
-        shutil.copy(path, os.path.join(folder, "scenario.json"))
         scenario_lanes = list(lanes)
         # More vanilla runs give the vanilla_unstable mask (canon.RULES): java-ref-2, java-ref-3, ...
         for extra in range(2, definition.get("reference_runs", 1) + 1):
@@ -324,9 +345,8 @@ def run_locked(args, out: str, env: dict) -> int:
                     print(f"  {server} did not start", file=sys.stderr)
                     continue
                 lane_started = time.time()
-                relative = os.path.relpath(path, os.path.join(HARNESS, "scenarios"))
                 completed = compose("--profile", "diff", "run", "--rm", "-T", "diff-runner",
-                                    "--scenario", f"/scenarios/{relative}", "--server", server,
+                                    "--scenario", f"/out/{name}/scenario.json", "--server", server,
                                     "--via", f"diff-proxy-{server}", "--out", f"/out/{name}/{label}",
                                     check=False, capture=True, env=env)
                 result_path = os.path.join(folder, label, "result.json")

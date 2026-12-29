@@ -1,29 +1,9 @@
-// Structure templates for structure blocks on the live level: StructureTemplateManager.get for
-// the vanilla data pack templates and StructureBlockEntity.placeStructure. The template is
-// placed into proto chunks copied from the level by pkg/worldgen (StructureTemplate.placeInWorld),
-// and the changed blocks and block entity data are written back.
+// The structure block side of the server's StructureTemplateManager (server/game/live_template.blood):
+// StructureBlockEntity.saveStructure, placeStructureIfSameSize, placeStructure and unloadStructure,
+// for the Set Structure Block packet and for the redstone trigger.
 namespace coagulate.game
 
-/// StructureTemplateManager.get for a structure block: the size and author of a template. Only
-/// the vanilla data pack templates are known; templates saved in the world's generated folder
-/// are a gap. A template read from a file keeps the default author "?".
-priv fn structure_template_info(name: str) -> Option<blocks.StructureTemplateInfo> {
-    let .Some(t) = vanilla_template(name) else { return .None }
-    .Some(blocks.StructureTemplateInfo { sx: t.size.x, sy: t.size.y, sz: t.size.z, author: "?" })
-}
-
-priv fn vanilla_template(name: str) -> Option<worldgen.Template> {
-    let id = worldgen.full_id(name)
-    if vanilla.structure_template.get(id).is_none() { return .None }
-    let cache = worldgen.TemplateCache.new()
-    let index = cache.load(id)
-    match cache.list.get_view(index.to_u64()) {
-        .Some(t) => .Some(t.to_owned()),
-        .None => .None,
-    }
-}
-
-priv fn template_rotation(name: str) -> i32 {
+priv fn structure_rotation(name: str) -> i32 {
     match name {
         "CLOCKWISE_90" => worldgen.ROT_CW_90,
         "CLOCKWISE_180" => worldgen.ROT_180,
@@ -32,7 +12,7 @@ priv fn template_rotation(name: str) -> i32 {
     }
 }
 
-priv fn template_mirror(name: str) -> i32 {
+priv fn structure_mirror(name: str) -> i32 {
     match name {
         "LEFT_RIGHT" => worldgen.MIRROR_LEFT_RIGHT,
         "FRONT_BACK" => worldgen.MIRROR_FRONT_BACK,
@@ -40,68 +20,94 @@ priv fn template_mirror(name: str) -> i32 {
     }
 }
 
-/// StructureBlockEntity.placeStructure at (x, y, z) (the block position plus the structure
-/// offset): the place settings, then StructureTemplate.placeInWorld with flags 2, or 818 when
-/// strict. Every chunk that the template touches must be loaded. Coagulate gaps: vanilla gives
-/// the processors and placeInWorld two separate randoms with the same seed (here one), a seed of
-/// 0 uses the game time instead of the wall clock, and the template entities are not added.
-priv fn place_structure_template(mut level: world.Level, name: str, x: i32, y: i32, z: i32, mirror: str, rotation: str, ignore_entities: bool, strict: bool, integrity: f32, seed: i64) -> bool {
-    let .Some(t) = vanilla_template(name) else { return false }
-    let s = worldgen.PlaceSettings.new()
-    s.rotation = template_rotation(rotation)
-    s.mirror = template_mirror(mirror)
-    s.ignore_entities = ignore_entities
-    s.known_shape = strict
-    if integrity < 1.0f32 {
-        s.processors = [worldgen.Processor.rot(std.num.clamp(integrity, 0.0f32, 1.0f32))]
-        s.shared_random = true
+/// StructureBlockEntity.saveStructure(saveToDisk) for the block at (x, y, z).
+fn World.structure_block_save(mut w: World, li: u64, x: i32, y: i32, z: i32, to_disk: bool) -> bool {
+    let .Some(info) = w.levels[li].blocks.structure_block_info(w.levels[li].level, x, y, z) else { return false }
+    if info.name.is_empty() { return false }
+    let origin = core.BlockPos { x: x + info.pos_x, y: y + info.pos_y, z: z + info.pos_z }
+    let size = core.BlockPos { x: info.size_x, y: info.size_y, z: info.size_z }
+    w.save_structure(li, info.name, origin, size, info.ignore_entities, to_disk, [])
+}
+
+/// StructureBlockEntity.isStructureLoadable.
+fn World.structure_block_loadable(mut w: World, li: u64, x: i32, y: i32, z: i32) -> bool {
+    let .Some(info) = w.levels[li].blocks.structure_block_info(w.levels[li].level, x, y, z) else { return false }
+    info.mode == "LOAD" && !info.name.is_empty() && w.cached_structure_template(info.name).is_some()
+}
+
+/// StructureBlockEntity.placeStructureIfSameSize: places when the template has the block's size,
+/// else loads the template's size and author.
+fn World.structure_block_place_if_same_size(mut w: World, li: u64, x: i32, y: i32, z: i32, mut out: Vec<Outgoing>) -> bool needs { blocks.Host } {
+    let .Some(info) = w.levels[li].blocks.structure_block_info(w.levels[li].level, x, y, z) else { return false }
+    if info.mode != "LOAD" || info.name.is_empty() { return false }
+    let .Some(t) = w.cached_structure_template(info.name) else { return false }
+    if t.size.x == info.size_x && t.size.y == info.size_y && t.size.z == info.size_z {
+        w.structure_block_place_template(li, x, y, z, t, mut out)
+        return true
     }
-    let position = worldgen.Pos.of(x, y, z)
-    let bb = t.bbox_full(position, s.rotation, s.pivot, s.mirror)
-    let min_cx = bb.min_x >> 4
-    let max_cx = bb.max_x >> 4
-    let min_cz = bb.min_z >> 4
-    let max_cz = bb.max_z >> 4
-    for cx in min_cx..=max_cx {
-        for cz in min_cz..=max_cz {
-            if !level.chunks.contains(world.chunk_key(cx, cz)) { return false }
-        }
+    let _ = w.levels[li].blocks.structure_block_load_info(mut w.levels[li].level, x, y, z, template_info(t))
+    false
+}
+
+/// StructureBlockEntity.placeStructure(level).
+fn World.structure_block_place(mut w: World, li: u64, x: i32, y: i32, z: i32, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    let .Some(info) = w.levels[li].blocks.structure_block_info(w.levels[li].level, x, y, z) else { return }
+    if info.name.is_empty() { return }
+    let .Some(t) = w.cached_structure_template(info.name) else { return }
+    w.structure_block_place_template(li, x, y, z, t, mut out)
+}
+
+/// StructureBlockEntity.unloadStructure.
+fn World.structure_block_unload(mut w: World, li: u64, x: i32, y: i32, z: i32) {
+    let .Some(info) = w.levels[li].blocks.structure_block_info(w.levels[li].level, x, y, z) else { return }
+    if !info.name.is_empty() { w.forget_structure_template(info.name) }
+}
+
+/// The template's author and size as loadStructureInfo reads them. Coagulate gap: the captured
+/// and loaded templates do not keep an author, so it reads as empty.
+priv fn template_info(t: worldgen.Template) -> blocks.StructureTemplateInfo {
+    blocks.StructureTemplateInfo { sx: t.size.x, sy: t.size.y, sz: t.size.z, author: "" }
+}
+
+/// StructureBlockEntity.placeStructure(level, template): loadStructureInfo, then placeInWorld at
+/// the block plus the offset with the block's settings.
+priv fn World.structure_block_place_template(mut w: World, li: u64, x: i32, y: i32, z: i32, t: worldgen.Template, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    let .Some(info) = w.levels[li].blocks.structure_block_load_info(mut w.levels[li].level, x, y, z, template_info(t)) else { return }
+    let place = TemplatePlacement {
+        rotation: structure_rotation(info.rotation),
+        mirror: structure_mirror(info.mirror),
+        integrity: info.integrity,
+        seed: info.seed,
+        strict: info.strict,
+        ignore_entities: info.ignore_entities,
     }
-    let center_x = (min_cx + max_cx) >> 1
-    let center_z = (min_cz + max_cz) >> 1
-    let radius = std.num.max(std.num.max(center_x - min_cx, max_cx - center_x), std.num.max(center_z - min_cz, max_cz - center_z))
-    let .Ok(data) = (try worldgen.FeatureData.new(worldgen.DataPack.vanilla(), [], 0)) else { return false }
-    let chunks: Vec<worldgen.ProtoChunk> = []
-    let before: Vec<Vec<u32>> = []
-    for dx in -radius..=radius {
-        for dz in -radius..=radius {
-            let c = worldgen.proto_from_level(level, center_x + dx, center_z + dz)
-            c.status = worldgen.STATUS_FEATURES
-            before.push(c.blocks.clone())
-            chunks.push(c)
-        }
+    let _ = w.place_template_at(li, t, worldgen.Pos.of(x + info.pos_x, y + info.pos_y, z + info.pos_z), place, mut out)
+}
+
+/// A StructureBlock.trigger request from block code.
+fn World.structure_block_request(mut w: World, li: u64, x: i32, y: i32, z: i32, op: str, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    match op {
+        "save" => { let _ = w.structure_block_save(li, x, y, z, false) },
+        "load" => w.structure_block_place(li, x, y, z, mut out),
+        "unload" => w.structure_block_unload(li, x, y, z),
+        _ => {},
     }
-    let area = worldgen.Region { center_x, center_z, radius, write_radius: radius, seed: 0, chunks, tags: data.tags.clone(), sea_level: level.sea_level }
-    let min_y = level.dimension.min_y
-    let random = worldgen.Random.legacy(if seed == 0 { level.game_time } else { seed })
-    let w = worldgen.FeatureWorld { level: area, data, anchors: worldgen.Anchors { min_y, height: level.dimension.height.to_i32(), sea_level: level.sea_level }, random: random.clone() }
-    let out = worldgen.StructureOutput.new()
-    let flags: i32 = if strict { 818 } else { 2 }
-    let placed = (try worldgen.place_template_with(mut w, mut out, t, position, position, s, mut random, flags, .None, worldgen.keep_entity)).ok() ?? false
-    for k in 0..w.level.chunks.len() {
-        let c = w.level.chunks[k]
-        for i in 0..c.blocks.len() {
-            if c.blocks[i] == before[k][i] { continue }
-            let _ = level.set_block(c.x * 16 + (i % 16).to_i32(), (i / 256).to_i32() + min_y, c.z * 16 + ((i / 16) % 16).to_i32(), c.blocks[i], flags.to_u32())
-        }
+}
+
+/// handleSetStructureBlock's SAVE_AREA and LOAD_AREA after the fields: the message for the player,
+/// or none for the other actions and a block without a structure name.
+fn World.structure_block_area_action(mut w: World, li: u64, x: i32, y: i32, z: i32, action: blocks.StructureBlockAction, mut out: Vec<Outgoing>) -> Option<blocks.StructureBlockMessage> needs { blocks.Host } {
+    let .Some(info) = w.levels[li].blocks.structure_block_info(w.levels[li].level, x, y, z) else { return .None }
+    if info.name.is_empty() { return .None }
+    let name = info.name.clone()
+    if action is .SaveArea {
+        let ok = info.mode == "SAVE" && w.structure_block_save(li, x, y, z, true)
+        return .Some(blocks.StructureBlockMessage { key: if ok { "structure_block.save_success" } else { "structure_block.save_failure" }, argument: .Some(name) })
     }
-    for (p, tag) in out.block_entities {
-        let name_of = vanilla.block.name(vanilla.block.block_of(level.block_at(p.x, p.y, p.z)) ?? 0) ?? ""
-        let .Some(kind) = world.kind_of(name_of) else { continue }
-        if level.block_entity(p.x, p.y, p.z).is_none() {
-            level.put_block_entity(p.x, p.y, p.z, world.BlockEntity { kind: kind.clone(), data: world.default_data(kind, level.game_time) })
-        }
-        let _ = level.load_block_entity(p.x, p.y, p.z, tag)
+    if action is .LoadArea {
+        if !w.structure_block_loadable(li, x, y, z) { return .Some(blocks.StructureBlockMessage { key: "structure_block.load_not_found", argument: .Some(name) }) }
+        let placed = w.structure_block_place_if_same_size(li, x, y, z, mut out)
+        return .Some(blocks.StructureBlockMessage { key: if placed { "structure_block.load_success" } else { "structure_block.load_prepare" }, argument: .Some(name) })
     }
-    placed
+    .None
 }

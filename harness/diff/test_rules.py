@@ -1666,6 +1666,12 @@ class WorldRuleTest(unittest.TestCase):
         self.assertNotEqual(self.files(a, file("y", "2026-12-27 18:12:31 +0000")), [])
         self.assertNotEqual(self.files(a, file("x", "2026-12-27 18:12:31 +0000", "false")), [])
         self.assertNotEqual(self.files(a, file("x", "not a time")), [])
+        self.assertEqual(self.files(a, file("x", "2024-02-29 23:59:59 -0330")), [])
+        for invalid in ("2026-02-29 12:00:00 +0000", "2024-02-30 12:00:00 +0000",
+                        "2026-12-27 24:00:00 +0000", "2026-12-27 18:10:60 +0000",
+                        "2026-12-27 18:10:59 +0060", "2026-12-27 18:10:59 -2400"):
+            with self.subTest(invalid=invalid):
+                self.assertNotEqual(self.files(a, file("x", invalid)), [])
 
     def test_player_tick_counters(self):
         name = "players/stats/u.json"

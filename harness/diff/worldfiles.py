@@ -4,6 +4,7 @@ poi region folders and the block regions of every dimension other than the overw
 other file (by bytes). Both servers must write the same set of files. Standard library only.
 """
 
+from datetime import datetime
 import gzip
 import json
 import os
@@ -273,12 +274,22 @@ def sorted_attribute_lists(flat: dict, entities: bool = False) -> dict:
     return flat
 
 
+def valid_criterion_time(value):
+    if not isinstance(value, str) or not value.isascii() or not ADVANCEMENT_TIME.fullmatch(value):
+        return False
+    try:
+        datetime.strptime(value[1:-1], "%Y-%m-%d %H:%M:%S %z")
+    except ValueError:
+        return False
+    return True
+
+
 def normalise_json(relative: str, flat: dict) -> dict:
     """The rules for saved JSON files (canon.RULES)."""
     if ADVANCEMENTS_FILE.match(relative) and on("advancement_file_times"):
         # Only <advancement>.criteria.<criterion> holds a criterion time.
         flat = {k: "<time>" if len(k) == 3 and k[1] == "criteria" and isinstance(k[0], str) and isinstance(k[2], str)
-                and isinstance(v, str) and ADVANCEMENT_TIME.match(v) else v for k, v in flat.items()}
+                and valid_criterion_time(v) else v for k, v in flat.items()}
     if STATS_FILE.match(relative) and on("player_tick_counters"):
         flat = {k: v for k, v in flat.items()
                 if not (len(k) == 3 and k[:2] == ("stats", "minecraft:custom") and k[2] in STAT_TICK_COUNTERS
