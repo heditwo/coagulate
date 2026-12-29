@@ -153,9 +153,27 @@ class PublishTest(unittest.TestCase):
         with patch.object(Path, "replace", side_effect=OSError("interrupted")), self.assertRaises(OSError):
             self.publish()
         self.assertEqual(old, self.snapshot())
+        self.assertEqual(list(self.output.glob("report-*")), [pinned])
         self.publish()
         self.assertTrue(all(p.read_bytes() != contents for p, contents in old.items()))
         self.assertTrue(all((pinned / p.name).read_bytes() == contents for p, contents in old.items()))
+
+    def test_error_after_switch_keeps_the_published_generation(self):
+        replace = Path.replace
+
+        def interrupt(source, target):
+            result = replace(source, target)
+            if target.name == "current":
+                raise OSError("interrupted after switch")
+            return result
+
+        with patch.object(Path, "replace", interrupt), self.assertRaisesRegex(OSError, "after switch"):
+            self.publish()
+        pinned = (self.output / "current").resolve(strict=True)
+        self.assertEqual(json.loads((pinned / "latest.json").read_text()), self.latest)
+        self.publish()
+        self.assertEqual(list(self.output.glob("report-*")), [pinned])
+        self.assertEqual(len(self.snapshot()), 3)
 
     def test_interrupted_migration_defers_links_for_missing_legacy_files(self):
         replace = Path.replace
@@ -177,6 +195,105 @@ class PublishTest(unittest.TestCase):
                 self.assertEqual({p.name: p.read_text() for p in folder.glob("*.json")}, legacy)
                 publisher.publish_generation(folder, files)
                 self.assertEqual({p.name: json.loads(p.read_text()) for p in folder.glob("*.json")}, files)
+
+    def test_interrupted_legacy_copy_keeps_only_referenced_backup(self):
+        files = {"sample.json": [], "failures.json": {}, "latest.json": self.latest}
+        legacy = {name: f"old {name}".encode() for name in files}
+        for target in (*files, "current"):
+            for after in (False, True):
+                with self.subTest(target=target, after=after), TemporaryDirectory(dir=self.home) as directory:
+                    folder = Path(directory)
+                    for name, data in legacy.items():
+                        (folder / name).write_bytes(data)
+                    method = "symlink_to" if target == "current" else "write_bytes"
+                    original = getattr(Path, method)
+
+                    def interrupt(path, *args, **kwargs):
+                        if path.name != target:
+                            return original(path, *args, **kwargs)
+                        if after:
+                            original(path, *args, **kwargs)
+                        raise OSError("migration interrupted")
+
+                    with patch.object(Path, method, interrupt), self.assertRaisesRegex(OSError, "migration interrupted"):
+                        publisher.publish_generation(folder, files)
+                    self.assertEqual({p.name: p.read_bytes() for p in folder.glob("*.json")}, legacy)
+                    current = folder / "current"
+                    backups = [current.resolve(strict=True)] if target == "current" and after else []
+                    self.assertEqual(list(folder.glob("legacy-*")), backups)
+                    publisher.publish_generation(folder, files)
+                    backup, = folder.glob("legacy-*")
+                    self.assertEqual({p.name: p.read_bytes() for p in backup.iterdir()}, legacy)
+                    self.assertEqual({p.name: json.loads(p.read_text()) for p in folder.glob("*.json")}, files)
+
+    def test_failed_link_preserves_a_replacement_at_the_generation_path(self):
+        files = {"latest.json": self.latest}
+        make_link = Path.symlink_to
+        for stage, method in (("legacy", "symlink_to"), ("report", "replace")):
+            for symlink in (False, True):
+                with self.subTest(stage=stage, symlink=symlink), TemporaryDirectory(dir=self.home) as directory:
+                    folder = Path(directory)
+                    if stage == "legacy":
+                        (folder / "latest.json").write_bytes(b"old")
+                    displaced = folder / "displaced"
+
+                    def interrupt(source, target):
+                        path = folder / target if stage == "legacy" else folder / source.readlink()
+                        path.rename(displaced)
+                        if symlink:
+                            make_link(path, displaced)
+                        else:
+                            path.mkdir()
+                            (path / "marker").write_bytes(b"unrelated")
+                        raise OSError("link interrupted")
+
+                    with patch.object(Path, method, interrupt), self.assertRaisesRegex(OSError, "link interrupted"):
+                        publisher.publish_generation(folder, files)
+                    replacement, = folder.glob(f"{stage}-*")
+                    if symlink:
+                        self.assertEqual(replacement.readlink(), displaced)
+                    else:
+                        self.assertEqual((replacement / "marker").read_bytes(), b"unrelated")
+
+    def test_failed_move_does_not_withdraw_an_unrelated_directory(self):
+        staged = self.home / "staged"
+        staged.mkdir()
+        destination = self.home / "destination"
+
+        def interrupt(source, target):
+            source.replace(self.home / "elsewhere")
+            target.mkdir()
+            raise OSError("rename interrupted")
+
+        with patch.object(Path, "rename", interrupt), self.assertRaisesRegex(OSError, "rename interrupted"):
+            publisher.move_staged(staged, destination)
+        self.assertTrue(destination.is_dir())
+        self.assertFalse(staged.exists())
+
+    def test_directory_rename_error_does_not_leave_an_unused_copy(self):
+        files = {"sample.json": [], "failures.json": {}, "latest.json": self.latest}
+        rename = Path.rename
+        for stage in ("legacy", "report"):
+            for after in (False, True):
+                with self.subTest(stage=stage, after=after), TemporaryDirectory(dir=self.home) as directory:
+                    folder = Path(directory)
+                    (folder / "latest.json").write_bytes(b"old")
+
+                    def interrupt(source, target):
+                        if source.name != stage:
+                            return rename(source, target)
+                        if after:
+                            rename(source, target)
+                        raise OSError("rename interrupted")
+
+                    with patch.object(Path, "rename", interrupt), self.assertRaisesRegex(OSError, "rename interrupted"):
+                        publisher.publish_generation(folder, files)
+                    self.assertEqual((folder / "latest.json").read_bytes(), b"old")
+                    self.assertFalse(list(folder.glob("report-*")))
+                    self.assertEqual(len(list(folder.glob("legacy-*"))), int(stage == "report"))
+                    publisher.publish_generation(folder, files)
+                    self.assertEqual(len(list(folder.glob("legacy-*"))), 1)
+                    self.assertEqual(list(folder.glob("report-*")), [(folder / "current").resolve(strict=True)])
 
     def test_migrate_existing_files(self):
         self.output.mkdir(parents=True)

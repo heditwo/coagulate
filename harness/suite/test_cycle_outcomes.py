@@ -42,6 +42,49 @@ class CycleOutcomes(unittest.TestCase):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Stored outcome"):
                 classify(report | {"parity": [report["parity"][0] | change, *report["parity"][1:]]})
 
+    def test_read_difference_requires_two_distinct_values_at_a_complete_key(self):
+        key = ("a", "live", 0)
+        self.lanes["coagulate"][key] = "stone"
+        for lane in self.lanes:
+            other = "java-ref" if lane == "coagulate" else "coagulate"
+            for change in ("absent", "null", "equal", "missing"):
+                report = self.batch()
+                diff, = report["differences"]
+                if change == "absent":
+                    del diff[lane]
+                elif change == "null":
+                    diff[lane] = None
+                elif change == "equal":
+                    diff[lane] = diff[other]
+                else:
+                    report["missing_reads_by_server"][lane] = report["missing_reads"] = [list(key)]
+                    report["parity"][0]["status"] = "missing"
+                with self.subTest(lane=lane, change=change), self.assertRaisesRegex(ValueError, "read"):
+                    classify(report)
+
+    def test_read_differences_preserve_json_types_and_only_exclude_the_same_tick(self):
+        key = ("a", "live", 0)
+        for left, right in ((True, 1), (0, 0.0), (0.0, -0.0), ([], {}), ("", False)):
+            self.lanes["java-ref"][key] = left
+            self.lanes["coagulate"][key] = right
+            self.assertEqual(classify(self.batch())["a"], "direct")
+        self.rows[0]["details"]["ticks"].append(1)
+        self.assertEqual(classify(self.batch())["a"], "missing")
+
+    def test_read_difference_cannot_repeat_a_compared_key(self):
+        self.lanes["coagulate"]["a", "live", 0] = "stone"
+        for field in ("probe_id", "phase", "tick"):
+            report = self.batch()
+            del report["differences"][0][field]
+            with self.assertRaisesRegex(ValueError, "read difference key"):
+                classify(report)
+        for duplicate in ({"kind": "read"}, {"kind": "observation", "field": "output"}):
+            report = self.batch()
+            report["differences"].append(report["differences"][0] | duplicate)
+            report["parity"][0]["diffs"] = 2
+            with self.assertRaisesRegex(ValueError, "read difference key"):
+                classify(report)
+
     def test_missing_read_lists_require_valid_keys_and_matching_union(self):
         del self.lanes["coagulate"]["b", "live", 0]
         report = self.batch()

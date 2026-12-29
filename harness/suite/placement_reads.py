@@ -88,22 +88,32 @@ def compact_rows(folder, rows):
     return placed
 
 
-def check_saved_cells(folder, rows):
+def saved_cells(folder, rows):
     from harness.diff.parity_lab import saved_state
 
     recorded = read_json((folder / "saved-blocks.json").read_text())
-    expected = {row["id"]: row["details"]["state"] for row in rows}
-    if len(expected) != len(rows) or not same_input(recorded, expected):
+    ids = {row["id"] for row in rows}
+    if len(ids) != len(rows) or not isinstance(recorded, dict) or recorded.keys() != ids:
         raise ValueError(f"{folder.name}: saved block report differs from the probe roster")
     try:
         chunks = anvil.read_chunks(folder / "world")
         for row in rows:
             actual = saved_state(chunks, row["pos"])
             key = row["id"]
-            if actual != expected[key]:
-                raise ValueError(f"{folder.name}: {key} at {row['pos']}: expected {expected[key]}, saved {actual}")
+            if actual is None or actual != recorded[key]:
+                raise ValueError(f"{folder.name}: {key} at {row['pos']}: report says {recorded[key]}, saved {actual}")
+        return recorded
     except (anvil.AnvilError, AttributeError, TypeError) as error:
         raise ValueError(f"{folder.name}: invalid saved block data: {error}") from error
+
+
+def check_saved_cells(folder, rows):
+    cells = saved_cells(folder, rows)
+    for row in rows:
+        key = row["id"]
+        expected = row["details"]["state"]
+        if cells[key] != expected:
+            raise ValueError(f"{folder.name}: {key} at {row['pos']}: expected {expected}, saved {cells[key]}")
 
 
 def check_batch(folder, rows, image, *, compact=False, saved_cells=False):

@@ -6,6 +6,10 @@ namespace coagulate.game
 pub const EAGER_SAVES_PER_TICK: u64 = 20
 /// ChunkMap.nextChunkSaveTime: a chunk is written at most once in 10 seconds.
 pub const SAVE_THROTTLE_MS: i64 = 10000
+/// ChunkMap.processUnloads: unloads beyond this many queued ones run even without time left.
+pub const UNLOAD_QUEUE_LIMIT: u64 = 2000
+/// The share of a tick that queued unloads may use (vanilla runs them while the tick has time).
+pub const UNLOAD_BUDGET_NS: u64 = 10000000
 
 pub struct Chunks {
     map: world.ChunkMap = world.ChunkMap {}
@@ -30,6 +34,8 @@ pub struct Chunks {
     player_tickets: Map<i32, i64> = Map.new()
     /// The DistanceManager trackers whose order the chunk tick follows.
     trackers: ChunkTrackers = ChunkTrackers {}
+    /// Holders that went above LEVEL_MAX and wait for their unload (ChunkMap.unloadQueue).
+    unloading: Vec<(i64, u8)> = []
 }
 
 /// Runs the pending light updates; the changed sections go to the players with the next flush.
@@ -82,7 +88,7 @@ priv fn World.sync_level_player_tickets(mut w: World, li: u64) {
     for p in w.players {
         if p.level != li || p.won_game { continue }
         let key = world.chunk_key(chunk_of(p.x), chunk_of(p.z))
-        if (w.levels[li].chunks.player_tickets.get(p.entity_id) ?? 0) == key && w.levels[li].chunks.player_tickets.contains(p.entity_id) {
+        if (w.levels[li].chunks.player_tickets.lookup(p.entity_id) ?? 0) == key && w.levels[li].chunks.player_tickets.contains(p.entity_id) {
             continue
         }
         w.levels[li].chunks.map.remove_owner(.PlayerLoading, p.entity_id.to_i64())
@@ -107,6 +113,7 @@ pub fn World.chunk_tick(mut w: World, li: u64, now_ms: i64) {
     }
     w.sync_player_tickets()
     w.apply_tickets_deferred(li)
+    let _ = w.process_unloads(li, UNLOAD_BUDGET_NS)
     let saved: u64 = 0
     let keys: Vec<i64> = w.levels[li].chunks.eager.clone()
     for key in keys {
@@ -116,7 +123,7 @@ pub fn World.chunk_tick(mut w: World, li: u64, now_ms: i64) {
         if w.save_if_needed(li, key, now_ms, true) {
             saved += 1
             w.levels[li].chunks.eager.retain { k => k != key }
-        } else if now_ms >= (w.levels[li].chunks.next_save_ms.get(key) ?? 0) {
+        } else if now_ms >= (w.levels[li].chunks.next_save_ms.lookup(key) ?? 0) {
             // Not throttled but nothing to save: vanilla drops it from the set.
             w.levels[li].chunks.eager.retain { k => k != key }
         }
@@ -130,6 +137,7 @@ pub fn World.save_all_chunks(mut w: World, li: u64, now_ms: i64, throttled: bool
     w.run_light(li)
     if !throttled {
         w.levels[li].chunks.next_save_ms = Map.new()
+        for (key, _) in std.mem.take(mut w.levels[li].chunks.unloading) { w.unload_chunk_now(li, key) }
     }
     let count: u64 = 0
     let keys: Vec<i64> = w.levels[li].chunks.map.holders.keys()
@@ -147,11 +155,11 @@ pub fn World.save_all_chunks(mut w: World, li: u64, now_ms: i64, throttled: bool
 
 /// ChunkMap.saveChunkIfNeeded for a full chunk.
 priv fn World.save_if_needed(mut w: World, li: u64, key: i64, now_ms: i64, throttled: bool) -> bool {
-    let .Some(h) = (try w.levels[li].chunks.map.holders.get(key)).ok() else { return false }
+    let .Some(h) = w.levels[li].chunks.map.holders.lookup(key) else { return false }
     if !h.accessible || h.status != world.STATUS_FULL {
         return false
     }
-    if throttled && now_ms < (w.levels[li].chunks.next_save_ms.get(key) ?? 0) {
+    if throttled && now_ms < (w.levels[li].chunks.next_save_ms.lookup(key) ?? 0) {
         return false
     }
     let dirty = match w.levels[li].level.chunks.get_view(key) {
@@ -252,7 +260,7 @@ pub fn extra_kinds() -> Vec<str> {
 priv fn World.load_chunk_extras(mut w: World, li: u64, key: i64) {
     for kind in extra_kinds() {
         let found: Option<nbt.Compound> = match w.levels[li].chunks.extra_disk.get_view(kind) {
-            .Some(m) => (try m.get(key)).ok(),
+            .Some(m) => m.lookup(key),
             .None => .None,
         }
         if found is .Some(root) {
@@ -313,7 +321,7 @@ priv fn World.nearest_first(w: World, li: u64, chunks: Vec<(i32, i32, bool)>, li
     let keyed: Vec<(u8, i32, i32, u64)> = []
     for i in 0..chunks.len() {
         let (x, z, lighted) = chunks[i]
-        let level = match (try w.levels[li].chunks.map.holders.get(world.chunk_key(x, z))).ok() {
+        let level = match w.levels[li].chunks.map.holders.lookup(world.chunk_key(x, z)) {
             .Some(h) => h.level,
             .None => 2147483647,
         }
@@ -351,7 +359,7 @@ pub fn World.apply_tickets_deferred(mut w: World, li: u64) {
     let keys: Vec<i64> = []
     for (key, _, _) in plan.raised { keys.push(key) }
     let _ = w.enter_holders(li, keys)
-    w.unload_holders(li, plan.unloaded)
+    w.queue_unloads(li, plan.unloaded)
 }
 
 /// Whether a level has chunks below their target status.
@@ -379,7 +387,7 @@ pub fn World.raise_next_pending(mut w: World, count: u64) -> bool {
         let batch: Vec<(i64, u8, u8)> = []
         for key in keys {
             if batch.len() >= count { break }
-            let .Some(h) = (try w.levels[li].chunks.map.holders.get(key)).ok() else { continue }
+            let .Some(h) = w.levels[li].chunks.map.holders.lookup(key) else { continue }
             batch.push((key, h.status, h.target))
         }
         w.raise_holders(li, batch)
@@ -397,12 +405,13 @@ pub fn World.raise_next_pending(mut w: World, count: u64) -> bool {
 priv fn World.enter_holders(mut w: World, li: u64, keys: Vec<i64>) -> Set<i64> {
     let refused: Set<i64> = Set.new()
     for key in keys {
+        w.finish_pending_unload(li, key)
         if w.levels[li].level.chunks.contains(key) || refused.contains(key) {
             continue
         }
         let x = world.key_x(key)
         let z = world.key_z(key)
-        let from_disk = (try w.levels[li].chunks.disk.get(key)).ok()
+        let from_disk = w.levels[li].chunks.disk.lookup(key)
         let chunk = match from_disk {
             .Some(d) => d,
             .None => w.generated(li, x, z, world.STATUS_EMPTY),
@@ -412,7 +421,7 @@ priv fn World.enter_holders(mut w: World, li: u64, keys: Vec<i64>) -> Set<i64> {
         // Saved minecraft:piston block entities go back to the level's moving piston store.
         let piston_keys: Vec<i64> = []
         for k in chunk.block_entities.keys() {
-            if (try chunk.block_entities.get(k)).ok() is .Some(be) {
+            if chunk.block_entities.lookup(k) is .Some(be) {
                 if be.kind == "minecraft:piston" {
                     piston_keys.push(k)
                 }
@@ -445,10 +454,10 @@ priv fn World.enter_holders(mut w: World, li: u64, keys: Vec<i64>) -> Set<i64> {
             }
             if saved is .Some((order, block_ticks, fluid_ticks)) {
                 w.levels[li].register_loaded_block_entities(order.view_of())
-                // LevelChunk.registerTickContainerInLevel: the saved ticks join the level's.
-                let now = w.core.game_time
-                w.levels[li].level.block_ticks.unpack(block_ticks.view_of(), now)
-                w.levels[li].level.fluid_ticks.unpack(fluid_ticks.view_of(), now)
+                // LevelChunk.registerTickContainerInLevel: the saved ticks wait in the chunk's
+                // container until it starts ticking (prepare_ticking_chunks).
+                w.levels[li].level.block_ticks.add_pending(x, z, block_ticks.view_of())
+                w.levels[li].level.fluid_ticks.add_pending(x, z, fluid_ticks.view_of())
             }
         }
         w.load_chunk_extras(li, key)
@@ -582,43 +591,81 @@ priv fn World.raise_holders(mut w: World, li: u64, raised: Vec<(i64, u8, u8)>) {
 
 /// Holders above LEVEL_MAX go: their chunks unload (written when they have changes).
 priv fn World.unload_holders(mut w: World, li: u64, unloaded: Vec<(i64, u8)>) {
-    for (key, _) in unloaded {
-        let dirty = match w.levels[li].level.chunks.get_view(key) {
-            .Some(c) => c.dirty,
-            .None => false,
+    for (key, _) in unloaded { w.unload_chunk_now(li, key) }
+}
+
+/// ChunkMap.processUnloads takes the dropped holders into its unload queue; the server thread
+/// runs the unloads (save and level removal) while the tick has time.
+priv fn World.queue_unloads(mut w: World, li: u64, unloaded: Vec<(i64, u8)>) {
+    for (key, status) in unloaded {
+        if w.levels[li].chunks.unloading.find_index({ u => u.0 == key }) is .None {
+            w.levels[li].chunks.unloading.push((key, status))
         }
-        if dirty {
-            w.write_chunk(li, key)
-        }
-        let x = world.key_x(key)
-        let z = world.key_z(key)
-        // A holder whose chunk never entered the level (a saved chunk that could not be restored)
-        // has no data of its own: asking the packages for it would write over the saved entities.
-        let present = w.levels[li].level.chunks.contains(key)
-        if present {
-            w.write_chunk_extras(li, key)
-        }
-        let unload_out: Vec<Outgoing> = []
-        if present {
-            w.systems_chunk_unloaded(li, x, z, mut unload_out)
-        }
-        for (pos, _) in w.levels[li].level.moving_pistons_in(x, z) {
-            w.levels[li].blocks.remove_ticker(pos.0, pos.1, pos.2)
-            let _ = w.levels[li].level.remove_moving_piston(pos.0, pos.1, pos.2)
-        }
-        for o in move unload_out {
-            w.core.chunk_out.push(o)
-        }
-        w.levels[li].level.forget_spawn_structures(x, z)
-        if w.levels[li].level.remove(x, z) is .Some(chunk) {
-            for k in chunk.block_entities.keys() {
-                let (bx, by, bz) = world.block_entity_pos(x, z, k)
-                w.levels[li].blocks.remove_ticker(bx, by, bz)
-            }
-        }
-        w.levels[li].blocks.light.chunk_unloaded(x, z)
-        w.levels[li].blocks.light.remove_sources(x, z)
     }
+}
+
+/// ChunkMap.updateChunkScheduling takes a holder back from pendingUnloads; here its unload runs
+/// first, so the chunk comes back from what was just saved.
+priv fn World.finish_pending_unload(mut w: World, li: u64, key: i64) {
+    let .Some(i) = w.levels[li].chunks.unloading.find_index({ u => u.0 == key }) else { return }
+    let _ = (try w.levels[li].chunks.unloading.remove(i)).ok()
+    w.unload_chunk_now(li, key)
+}
+
+/// The unload part of ChunkMap.processUnloads: queued unloads run while `budget_ns` lasts, and
+/// those over UNLOAD_QUEUE_LIMIT run in any case. Answers how many ran.
+pub fn World.process_unloads(mut w: World, li: u64, budget_ns: u64) -> u64 {
+    let started = std.perf.now_ns()
+    let queue = std.mem.take(mut w.levels[li].chunks.unloading)
+    let must: u64 = if queue.len() > UNLOAD_QUEUE_LIMIT { queue.len() - UNLOAD_QUEUE_LIMIT } else { 0 }
+    let done: u64 = 0
+    while done < queue.len() && (done < must || std.perf.now_ns() - started < budget_ns) {
+        w.unload_chunk_now(li, queue[done].0)
+        done += 1
+    }
+    for k in done..queue.len() { w.levels[li].chunks.unloading.push(queue[k]) }
+    done
+}
+
+priv fn World.unload_chunk_now(mut w: World, li: u64, key: i64) {
+    let dirty = match w.levels[li].level.chunks.get_view(key) {
+        .Some(c) => c.dirty,
+        .None => false,
+    }
+    if dirty {
+        w.write_chunk(li, key)
+    }
+    let x = world.key_x(key)
+    let z = world.key_z(key)
+    // A holder whose chunk never entered the level (a saved chunk that could not be restored)
+    // has no data of its own: asking the packages for it would write over the saved entities.
+    let present = w.levels[li].level.chunks.contains(key)
+    if present {
+        w.write_chunk_extras(li, key)
+    }
+    let unload_out: Vec<Outgoing> = []
+    if present {
+        w.systems_chunk_unloaded(li, x, z, mut unload_out)
+    }
+    for (pos, _) in w.levels[li].level.moving_pistons_in(x, z) {
+        w.levels[li].blocks.remove_ticker(pos.0, pos.1, pos.2)
+        let _ = w.levels[li].level.remove_moving_piston(pos.0, pos.1, pos.2)
+    }
+    for o in move unload_out {
+        w.core.chunk_out.push(o)
+    }
+    w.levels[li].level.forget_spawn_structures(x, z)
+    // LevelChunk.unregisterTickContainerFromLevel: the chunk's ticks were saved with it.
+    w.levels[li].level.block_ticks.remove_chunk(x, z)
+    w.levels[li].level.fluid_ticks.remove_chunk(x, z)
+    if w.levels[li].level.remove(x, z) is .Some(chunk) {
+        for k in chunk.block_entities.keys() {
+            let (bx, by, bz) = world.block_entity_pos(x, z, k)
+            w.levels[li].blocks.remove_ticker(bx, by, bz)
+        }
+    }
+    w.levels[li].blocks.light.chunk_unloaded(x, z)
+    w.levels[li].blocks.light.remove_sources(x, z)
 }
 
 /// ChunkHolder.sectionLightChanged for the sections the light engine changed: the chunk has
@@ -628,7 +675,7 @@ pub fn World.note_light_changes(mut w: World, li: u64, generating: Vec<i64>) {
     let min_light = w.levels[li].level.dimension.min_section() - 1
     for (layer, x, sy, z) in w.levels[li].blocks.light.take_changed_sections() {
         let key = world.chunk_key(x, z)
-        let .Some(h) = (try w.levels[li].chunks.map.holders.get(key)).ok() else { continue }
+        let .Some(h) = w.levels[li].chunks.map.holders.lookup(key) else { continue }
         // The holder's status rises after the light pass of its raise, so its target counts here.
         if h.target < world.STATUS_INITIALIZE_LIGHT {
             continue
@@ -648,7 +695,7 @@ pub fn World.note_light_changes(mut w: World, li: u64, generating: Vec<i64>) {
         if index < 0 || index > 63 {
             continue
         }
-        let (sky, block) = w.levels[li].chunks.light_filters.get(key) ?? (0u64, 0u64)
+        let (sky, block) = w.levels[li].chunks.light_filters.lookup(key) ?? (0u64, 0u64)
         let bit = 1u64 << index.to_u64()
         w.levels[li].chunks.light_filters.insert(key, if layer is .Sky { (sky | bit, block) } else { (sky, block | bit) })
     }
@@ -660,7 +707,7 @@ pub fn World.light_updates(mut w: World, li: u64) -> Vec<(u64, i64, Vec<u8>)> {
     let out: Vec<(u64, i64, Vec<u8>)> = []
     let keys: Vec<i64> = w.levels[li].chunks.light_filters.keys()
     for key in keys {
-        let (sky, block) = w.levels[li].chunks.light_filters.get(key) ?? (0u64, 0u64)
+        let (sky, block) = w.levels[li].chunks.light_filters.lookup(key) ?? (0u64, 0u64)
         let x = world.key_x(key)
         let z = world.key_z(key)
         let payload = coagulate.packets.light_update(x, z, w.levels[li].blocks.light.packet_data(x, z, .Some(sky), .Some(block)))
@@ -708,6 +755,46 @@ pub fn World.natural_spawn_chunk_count(w: World, li: u64) -> u64 {
         }
     }
     near.len()
+}
+
+/// ChunkMap.prepareTickingChunk for the holders whose chunk and neighbours are FULL now:
+/// LevelChunk.postProcessGeneration, sections from the bottom and each list in marking order.
+/// A block with a fluid ticks the fluid; a liquid block gets its block tick, any other block
+/// updates its shape from its neighbours (flags 276). Then the pending block entities go live and
+/// the chunk's pending ticks start (ServerLevel.startTickingChunk).
+pub fn World.prepare_ticking_chunks(mut w: World, li: u64) needs { blocks.Host } {
+    for key in w.levels[li].chunks.map.take_ready_to_tick() {
+        let .Some(stored) = w.levels[li].level.chunks.remove(key) else { continue }
+        let c = stored
+        let marked = std.mem.take(mut c.post_processing)
+        let pending = std.mem.take(mut c.pending_block_entities)
+        if !marked.is_empty() || !pending.is_empty() { c.dirty = true }
+        w.levels[li].level.chunks.insert(key, c)
+        let min_y = w.levels[li].level.dimension.min_y
+        let order: Vec<u64> = [i for i in 0..marked.len()]
+        order.sort_by_key({ i => (marked[i].1 - min_y) >> 4 })
+        for i in order {
+            let (x, y, z) = marked[i]
+            let state = w.levels[li].level.block_at(x, y, z)
+            let fluid = w.levels[li].blocks.data.fluid(state)
+            if !(fluid.kind is .Empty) { w.levels[li].blocks.fluid_tick(mut w.levels[li].level, x, y, z, state, fluid) }
+            let block = vanilla.block.block_of(state) ?? 0
+            if block == vanilla.id.block.WATER || block == vanilla.id.block.LAVA {
+                let now_state = w.levels[li].level.block_at(x, y, z)
+                w.levels[li].blocks.liquid_tick(mut w.levels[li].level, now_state, x, y, z)
+            } else {
+                let updated = w.levels[li].blocks.update_from_neighbour_shapes(mut w.levels[li].level, state, x, y, z)
+                if updated != state { let _ = w.levels[li].level.set_block(x, y, z, updated, 276) }
+            }
+        }
+        // The pending block entities (saved keepPacked) become live, with their tickers.
+        if !pending.is_empty() { w.levels[li].register_loaded_block_entities(pending.view_of()) }
+        // ServerLevel.startTickingChunk: LevelChunk.unpackTicks at the level's game time.
+        let (cx, cz) = (world.key_x(key), world.key_z(key))
+        let now = w.levels[li].level.game_time
+        w.levels[li].level.block_ticks.unpack_pending(cx, cz, now)
+        w.levels[li].level.fluid_ticks.unpack_pending(cx, cz, now)
+    }
 }
 
 pub fn World.tick_chunks(mut w: World, li: u64) needs { blocks.Host } {

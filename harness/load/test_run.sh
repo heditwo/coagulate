@@ -34,8 +34,8 @@ docker() {
       if [[ "$server" == "${FAILED_SERVER:-}" ]]; then code=$RUNNER_STATUS; fi
       echo "$COAGULATE_LOAD_OUT" > "$COAGULATE_CACHE/output"
       if [[ "$server" == "${MISSING:-}" ]]; then return "$code"; fi
-      local sample='{"bots":1,"alive":1,"late_ticks":0,"tick":{"mean_ms":3,"p99_ms":5}}'
-      local missed='{"bots":1,"alive":1,"late_ticks":0,"tick":null,"tick_reply":"Unknown command"}'
+      local sample='{"bots":1,"alive":1,"moves":10,"late_ticks":0,"tick":{"mean_ms":3,"p99_ms":5}}'
+      local missed='{"bots":1,"alive":1,"moves":10,"late_ticks":0,"tick":null,"tick_reply":"Unknown command"}'
       local stages="[{\"bots\":1,\"samples\":[$sample]}]"
       case "${REPORT:-}" in
         empty) stages='[]' ;;
@@ -148,7 +148,10 @@ for value in false -1 '"lost"' null '{}' 1.25; do
   grep -q 'Invalid late_ticks' "$root/stderr"
 done
 REPORT=late LATE=7 check 0
+grep -q '"moves": 10' "$root/stdout"
 grep -q '"late_ticks": 7' "$root/stdout"
+REPORT=late LATE=11 check 1
+grep -q 'late_ticks exceeded moves' "$root/stderr"
 REPORT=reset check 1
 grep -q 'late_ticks decreased in stage 1' "$root/stderr"
 REPORT=stage_reset LOAD_STAGES=1,1 check 1

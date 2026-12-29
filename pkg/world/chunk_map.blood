@@ -118,6 +118,12 @@ pub struct ChunkMap {
     /// The keys of the holders below their target, kept with each holder change so that the tick
     /// loop does not walk every holder per raise.
     waiting: Set<i64> = Set.new()
+    /// The tickets of the last update: the levels follow only from them, so an update with the
+    /// same tickets has nothing to do.
+    applied: Option<Vec<Ticket>> = .None
+    /// Holders at a block-ticking level whose chunk has not been prepared for ticking yet
+    /// (ChunkMap.prepareTickingChunk waits for FULL in radius 1).
+    unprepared: Set<i64> = Set.new()
 }
 
 priv fn ChunkMap.store(mut m: ChunkMap, key: i64, h: Holder) {
@@ -167,7 +173,7 @@ pub fn ChunkMap.levels(m: ChunkMap) -> Map<i64, i32> {
             for dz in -reach..=reach {
                 let level = t.level + std.num.max(0, std.num.max(dx.abs(), dz.abs()) - t.radius)
                 let key = chunk_key(t.x + dx, t.z + dz)
-                let lower = match (try out.get(key)).ok() {
+                let lower = match out.lookup(key) {
                     .Some(l) => level < l,
                     .None => true,
                 }
@@ -186,20 +192,25 @@ pub fn ChunkMap.levels(m: ChunkMap) -> Map<i64, i32> {
 /// (ChunkMap.reached).
 pub fn ChunkMap.update(mut m: ChunkMap) -> Plan {
     let plan = Plan {}
+    // A timed ticket's ticks left change each tick, but not the levels.
+    let current = m.tickets.map({ t => Ticket { kind: t.kind, x: t.x, z: t.z, level: t.level, radius: t.radius, owner: t.owner, timed: t.timed, simulates: t.simulates } })
+    if m.applied is .Some(last) && last == current { return plan }
+    m.applied = .Some(current)
     let levels = m.levels()
     let keys: Vec<i64> = m.holders.keys()
     for key in keys {
         if !levels.contains(key) {
             let .Some(h) = m.holders.remove(key) else { continue }
             let _ = m.waiting.remove(key)
+            let _ = m.unprepared.remove(key)
             plan.unloaded.push((key, h.status))
         }
     }
     let wanted: Vec<i64> = levels.keys()
     for key in wanted {
-        let level = levels.get(key) ?? LEVEL_MAX
+        let level = levels.lookup(key) ?? LEVEL_MAX
         let fresh = !m.holders.contains(key)
-        let h = m.holders.get(key) ?? Holder { level, target: m.disk.get(key) ?? STATUS_EMPTY }
+        let h = m.holders.lookup(key) ?? Holder { level, target: m.disk.lookup(key) ?? STATUS_EMPTY }
         let before = if fresh { STATUS_EMPTY } else { h.target }
         h.level = level
         let wanted_status = status_for_level(level) ?? STATUS_EMPTY
@@ -212,20 +223,51 @@ pub fn ChunkMap.update(mut m: ChunkMap) -> Plan {
         if h.target > before {
             plan.raised.push((key, h.status, h.target))
         }
+        // ChunkHolder.updateFutures: a holder that reaches a block-ticking level schedules its
+        // ticking future again; one that leaves it drops it.
+        let was_ticking = !fresh && (m.holders.lookup(key) ?? h).level <= LEVEL_BLOCK_TICKING
+        if level <= LEVEL_BLOCK_TICKING {
+            if !was_ticking { m.unprepared.insert(key) }
+        } else {
+            let _ = m.unprepared.remove(key)
+        }
         m.store(key, h)
     }
     plan
 }
 
+/// The holders whose ticking future completes now: block-ticking level, and the chunk and its
+/// eight neighbours FULL (ChunkMap.prepareTickingChunk). They leave the waiting set.
+pub fn ChunkMap.take_ready_to_tick(mut m: ChunkMap) -> Vec<i64> {
+    let ready: Vec<i64> = []
+    for key in m.unprepared.items_view() {
+        let (cx, cz) = (key_x(key), key_z(key))
+        let all_full = loop (i: i32 = 0) {
+            if i >= 9 { break true }
+            let h = m.holders.lookup(chunk_key(cx + i % 3 - 1, cz + i / 3 - 1))
+            if !(h is .Some(n) && n.status == STATUS_FULL) { break false }
+            continue(i + 1)
+        }
+        if all_full { ready.push(key) }
+    }
+    for key in ready { let _ = m.unprepared.remove(key) }
+    ready
+}
+
+/// Whether the chunk's ticking future has completed (ChunkHolder.getTickingChunkFuture).
+pub fn ChunkMap.is_ticking_ready(m: ChunkMap, cx: i32, cz: i32) -> bool {
+    m.is_block_ticking(cx, cz) && !m.unprepared.contains(chunk_key(cx, cz))
+}
+
 pub fn ChunkMap.holder(m: ChunkMap, cx: i32, cz: i32) -> Option<Holder> {
-    (try m.holders.get(chunk_key(cx, cz))).ok()
+    m.holders.lookup(chunk_key(cx, cz))
 }
 
 /// A world generator could not raise the chunk: its holder goes back to `status` and is not
 /// accessible, so it is neither full, nor ticked, sent or saved as full. Its target falls to the
 /// same status, so it is not raised again.
 pub fn ChunkMap.generation_failed(mut m: ChunkMap, key: i64, status: u8) {
-    let .Some(h) = (try m.holders.get(key)).ok() else { return }
+    let .Some(h) = m.holders.lookup(key) else { return }
     h.status = status
     h.target = status
     h.accessible = false
@@ -234,7 +276,7 @@ pub fn ChunkMap.generation_failed(mut m: ChunkMap, key: i64, status: u8) {
 
 /// The server raised the chunk: the level has `status` now.
 pub fn ChunkMap.reached(mut m: ChunkMap, key: i64, status: u8) {
-    let .Some(h) = (try m.holders.get(key)).ok() else { return }
+    let .Some(h) = m.holders.lookup(key) else { return }
     h.status = std.num.max(h.status, status)
     m.store(key, h)
 }
@@ -244,7 +286,7 @@ pub fn ChunkMap.reached(mut m: ChunkMap, key: i64, status: u8) {
 pub fn ChunkMap.pending(m: ChunkMap, distance: (i64) -> i32) -> Vec<i64> {
     let keyed: Vec<(i32, i32, i64)> = []
     for key in m.waiting.items_view() {
-        let .Some(h) = (try m.holders.get(key)).ok() else { continue }
+        let .Some(h) = m.holders.lookup(key) else { continue }
         keyed.push((h.level, distance(key), key))
     }
     keyed.sort_by { (a: (i32, i32, i64), b: (i32, i32, i64)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
@@ -258,7 +300,7 @@ pub fn ChunkMap.has_pending(m: ChunkMap) -> bool {
 
 /// A full chunk that game logic can use (level 33 or below).
 pub fn ChunkMap.is_full(m: ChunkMap, cx: i32, cz: i32) -> bool {
-    match (try m.holders.get(chunk_key(cx, cz))).ok() {
+    match m.holders.lookup(chunk_key(cx, cz)) {
         .Some(h) => h.level <= LEVEL_FULL && h.status == STATUS_FULL,
         .None => false,
     }
@@ -267,14 +309,14 @@ pub fn ChunkMap.is_full(m: ChunkMap, cx: i32, cz: i32) -> bool {
 /// A ticking chunk is full too: vanilla's ticking futures complete only after the FULL step, so a
 /// chunk whose generation failed never ticks.
 pub fn ChunkMap.is_block_ticking(m: ChunkMap, cx: i32, cz: i32) -> bool {
-    match (try m.holders.get(chunk_key(cx, cz))).ok() {
+    match m.holders.lookup(chunk_key(cx, cz)) {
         .Some(h) => h.level <= LEVEL_BLOCK_TICKING && h.status == STATUS_FULL,
         .None => false,
     }
 }
 
 pub fn ChunkMap.is_entity_ticking(m: ChunkMap, cx: i32, cz: i32) -> bool {
-    match (try m.holders.get(chunk_key(cx, cz))).ok() {
+    match m.holders.lookup(chunk_key(cx, cz)) {
         .Some(h) => h.level <= LEVEL_ENTITY_TICKING && h.status == STATUS_FULL,
         .None => false,
     }
@@ -286,7 +328,7 @@ pub fn ChunkMap.may_write(m: ChunkMap, key: i64, status: u8) -> bool {
     if status == STATUS_EMPTY {
         return false
     }
-    status == STATUS_FULL || (m.disk.get(key) ?? STATUS_EMPTY) != STATUS_FULL
+    status == STATUS_FULL || (m.disk.lookup(key) ?? STATUS_EMPTY) != STATUS_FULL
 }
 
 /// Records a write (ChunkMap.markPosition).
@@ -296,7 +338,7 @@ pub fn ChunkMap.wrote(mut m: ChunkMap, key: i64, status: u8) {
 
 /// ChunkHolder.refreshAccessibility after a save.
 pub fn ChunkMap.refresh_accessibility(mut m: ChunkMap, key: i64) {
-    if (try m.holders.get(key)).ok() is .Some(h) {
+    if m.holders.lookup(key) is .Some(h) {
         let fresh = h
         fresh.accessible = h.level <= LEVEL_FULL
         m.store(key, fresh)

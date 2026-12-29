@@ -14,6 +14,9 @@ pub struct TemplatePlacement {
     /// Known shape and flags 818 instead of 2.
     pub strict: bool = false
     pub ignore_entities: bool = false
+    /// TestInstanceBlockEntity.placeStructure: placeInWorld draws from the level random, not
+    /// from createRandom(seed).
+    pub level_random: bool = false
 }
 
 /// StructureTemplateManager.get: the first lookup of an id is kept, also when no source has it.
@@ -23,6 +26,117 @@ pub fn World.structure_template(mut w: World, id: str) -> Option<worldgen.Templa
     let found = w.load_template(full)
     w.templates.insert(full, found.clone())
     found
+}
+
+/// StructureTemplateManager.get for callers that cannot read files (command hosts): the kept
+/// template, else the bytes that preload_template_files read, else the built-in template.
+pub fn World.cached_structure_template(mut w: World, id: str) -> Option<worldgen.Template> {
+    let full = worldgen.full_id(id)
+    if w.templates.lookup(full) is .Some(known) { return known.clone() }
+    let gz: Option<Vec<u8>> = match w.template_files.get_cloned(full) {
+        .Some(bytes) => .Some(bytes),
+        .None => vanilla.structure_template.get(full),
+    }
+    let found: Option<worldgen.Template> = match gz {
+        .Some(bytes) => match template_root(bytes) {
+            .Some(root) => .Some(worldgen.template_from_nbt(full, root)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    w.templates.insert(full, found.clone())
+    found
+}
+
+/// The template manager of a new resource manager (start and reload): no kept lookups, and the
+/// sources read again.
+pub fn World.reset_template_manager(mut w: World) needs { std.sys.Fs } {
+    w.templates = Map.new()
+    w.preload_template_files()
+}
+
+/// The template sources without the built-in data, read for cached_structure_template, and
+/// listTemplates: the world's generated folder first, then the selected packs (distinct ids).
+pub fn World.preload_template_files(mut w: World) needs { std.sys.Fs } {
+    let files: Map<str, Vec<u8>> = Map.new()
+    let ids: Vec<str> = []
+    let generated = std.path.join(w.core.settings.world_dir, "generated")
+    if !w.core.settings.world_dir.is_empty() {
+        for (id, file) in generated_template_files(generated) {
+            // tryLoad skips a source that cannot read its file, so a damaged file leaves the
+            // packs to answer.
+            if (try std.sys.Fs.read(file)).ok() is .Some(bytes) {
+                if template_root(bytes).is_some() { files.insert(id.clone(), bytes) }
+            }
+            if !ids.contains(id) { ids.push(id.clone()) }
+        }
+    }
+    // Generated files still queued (a save that waits for its write or a retry) are what the
+    // folder holds once written; the last queued write of a path wins.
+    for (id, bytes) in queued_generated_templates(w.core.files, generated) {
+        if template_root(bytes).is_some() {
+            files.insert(id.clone(), bytes.clone())
+        } else {
+            let _ = files.remove(id)
+        }
+        if !ids.contains(id) { ids.push(id.clone()) }
+    }
+    for id in w.pack_structure_template_ids() {
+        if !ids.contains(id) { ids.push(id.clone()) }
+        if files.contains(id) { continue }
+        let .Some(bytes) = w.pack_structure_template(id) else { continue }
+        if vanilla.structure_template.get(id) is .Some(builtin) {
+            if builtin == bytes { continue }
+        }
+        files.insert(id.clone(), bytes)
+    }
+    w.template_files = files
+    w.template_ids = ids
+}
+
+/// The queued file writes under <generated>/<ns>/structure/ as (id, bytes), in queue order.
+priv fn queued_generated_templates(queued: [(str, Vec<u8>)], generated: str) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    let prefix = "${generated}/"
+    for (path, bytes) in queued {
+        if !path.starts_with(prefix) || !path.ends_with(".nbt") { continue }
+        let rest = path[prefix.len()..path.len() - 4].clone()
+        let .Ok(slash) = try rest.find("/") else { continue }
+        let ns = rest[0..slash].clone()
+        let tail = rest[slash + 1..rest.len()].clone()
+        if !tail.starts_with("structure/") { continue }
+        let rel = tail[10..tail.len()].clone()
+        if core.valid_namespace(ns) && core.valid_path(rel) { out.push(("${ns}:${rel}", bytes.clone())) }
+    }
+    out
+}
+
+/// DirectoryTemplateSource.list of <world>/generated: <ns>/structure/**/<path>.nbt as (id, file).
+priv fn generated_template_files(generated: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let .Ok(namespaces) = try std.sys.Fs.list(generated) else { return out }
+    let names: Vec<str> = [e.name.clone() for e in namespaces if e.kind is .Dir]
+    names.sort()
+    for ns in names {
+        if !core.valid_namespace(ns) { continue }
+        walk_structure_dir(ns, std.path.join(std.path.join(generated, ns), "structure"), "", mut out)
+    }
+    out
+}
+
+priv fn walk_structure_dir(ns: str, dir: str, prefix: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    let sorted: Vec<std.sys.DirEntry> = entries
+    sorted.sort_by { (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering => a.name.cmp(b.name) }
+    for e in sorted {
+        let rel = "${prefix}${e.name}"
+        if e.kind is .Dir {
+            walk_structure_dir(ns, std.path.join(dir, e.name), "${rel}/", mut out)
+        } else if rel.ends_with(".nbt") {
+            let path = rel[0..rel.len() - 4].clone()
+            if core.valid_path(path) { out.push(("${ns}:${path}", std.path.join(dir, e.name))) }
+        }
+    }
 }
 
 /// StructureTemplateManager.store: the template answers later lookups of `id`.
@@ -47,6 +161,8 @@ pub fn World.save_structure_template(mut w: World, id: str) -> bool {
         w.core.logs.push("Failed to save structure file $full to $file")
         return false
     }
+    if !w.template_ids.contains(full) { w.template_ids.push(full.clone()) }
+    w.template_files.insert(full.clone(), bytes.clone())
     w.core.files.push((file, bytes))
     true
 }
@@ -229,10 +345,24 @@ priv fn World.load_template(mut w: World, full: str) -> Option<worldgen.Template
     let path = full[colon + 1..full.len()].clone()
     if !core.valid_namespace(ns) || !core.valid_path(path) { return .None }
     let file = std.path.join(std.path.join(std.path.join(std.path.join(w.core.settings.world_dir, "generated"), ns), "structure"), "$path.nbt")
-    if read_template_file(file) is .Some(root) { return .Some(worldgen.template_from_nbt(full, root)) }
+    if queued_write(w.core.files, file) is .Some(bytes) {
+        if template_root(bytes) is .Some(root) { return .Some(worldgen.template_from_nbt(full, root)) }
+    } else if read_template_file(file) is .Some(root) {
+        return .Some(worldgen.template_from_nbt(full, root))
+    }
     let gz = w.pack_structure_template(full)?
     let root = template_root(gz)?
     .Some(worldgen.template_from_nbt(full, root))
+}
+
+/// The last queued write of `file`: what the file holds once the queue is written.
+priv fn queued_write(queued: [(str, Vec<u8>)], file: str) -> Option<Vec<u8>> {
+    let i = queued.len()
+    while i > 0 {
+        i -= 1
+        if queued[i].0 == file { return .Some(queued[i].1.clone()) }
+    }
+    .None
 }
 
 /// NbtIo.readCompressed of a template file.
@@ -276,10 +406,18 @@ pub fn World.place_template_at(mut w: World, li: u64, t: worldgen.Template, pos:
     } else {
         .None
     }
-    let random = worldgen.Random.legacy(seed_value)
+    let random = if place.level_random {
+        worldgen.Random.from_core(core.RandomSource.from_legacy(w.levels[li].level.rng))
+    } else {
+        worldgen.Random.legacy(seed_value)
+    }
     let flags: u32 = if place.strict { 818 } else { 2 }
     let area = w.open_live_region(li, bb, false, ctx.data.clone(), random.clone())
-    w.place_in_world(li, mut area, t, pos, settings, settings_random, mut random, flags, mut out)
+    let placed = w.place_in_world(li, mut area, t, pos, settings, settings_random, mut random, flags, mut out)
+    if place.level_random {
+        if random.to_core().to_legacy() is .Some(advanced) { w.levels[li].level.rng = advanced }
+    }
+    placed
 }
 
 /// StructureTemplate.placeInWorld on the live level. The processors read the region copy of

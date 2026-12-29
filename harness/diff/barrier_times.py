@@ -63,6 +63,9 @@ def summarize(folders):
             for player in a:
                 if player not in joined:
                     raise ValueError(f"Barrier for inactive player {player} in {folder} at step {index}")
+                for run in runs:
+                    if player not in run["bots"]:
+                        raise ValueError(f"Missing bot record for {player} on {run['server']} in {folder} at step {index}")
                 samples[REFERENCE].append(a[player])
                 samples[CANDIDATE].append(b[player])
         if len(samples[REFERENCE]) == before:

@@ -116,6 +116,7 @@ def main():
         cmd("data get entity Bob Health")
         pos = cmd("data get entity Bob Pos")
         print("PEARL moved", pos, flush=True)
+
     finally:
         if bot is not None:
             bot.close()

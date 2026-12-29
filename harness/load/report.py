@@ -29,6 +29,7 @@ def validate(data, server, counts):
     if not isinstance(stages, list) or len(stages) != len(counts):
         raise ValueError(f"Expected stages {counts}")
     previous_late = 0
+    previous_moves = 0
     for index, (stage, count) in enumerate(zip(stages, counts), 1):
         if type(stage["bots"]) is not int or stage["bots"] != count:
             raise ValueError(f"Expected {count} bots")
@@ -43,6 +44,14 @@ def validate(data, server, counts):
             if late < previous_late:
                 raise ValueError(f"late_ticks decreased in stage {index}")
             previous_late = late
+            moves = sample.get("moves")
+            if type(moves) is not int or moves < 0:
+                raise ValueError(f"Invalid moves in stage {index}")
+            if moves < previous_moves:
+                raise ValueError(f"moves decreased in stage {index}")
+            if late > moves:
+                raise ValueError(f"late_ticks exceeded moves in stage {index}")
+            previous_moves = moves
             for field in ("bots", "alive"):
                 if type(sample[field]) is not int or sample[field] != count:
                     raise ValueError(f"Expected {count} active bots, got {field}={sample[field]}")
@@ -90,6 +99,7 @@ def summarize(out, servers, counts, *, require_exit=False):
                  "mean_ms": [s["tick"]["mean_ms"] for s in stage["samples"] if s["tick"]],
                  "p99_ms": [s["tick"]["p99_ms"] for s in stage["samples"] if s["tick"]],
                  "alive": [s["alive"] for s in stage["samples"]],
+                 "moves": stage["samples"][-1]["moves"],
                  "late_ticks": stage["samples"][-1]["late_ticks"]}
                 for stage in data["stages"]]
         except (OSError, ValueError, TypeError, KeyError, OverflowError) as error:

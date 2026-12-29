@@ -389,7 +389,10 @@ To check a scheduled batch, run
 `python3 -m harness.suite.gametest_reads "$results/0015" 180 --candidate-image "$image"`.
 Use the scheduled folder, rotation and expected Docker image ID. The
 reader checks the selection, schedule, both scenarios, six reads per
-lane and the saved test blocks. It does not change the score.
+lane, the saved test blocks and the empty overworld chunk tickets.
+Add `--selection-sha256 "$digest"` with the SHA-256 of the selection file
+to regenerate the full compact schedule. The reader reports the recorded
+classification. It does not change the score.
 Run the same four command cases on two vanilla servers with
 `x570-run python3 -m harness.suite nightly --self --area commands --match 'always-pass-*'`.
 Use `--match always-pass` to check the default rotation without optional
@@ -473,6 +476,21 @@ chunk once, wait 40 ticks and read the generated cells without
 For debug and placement runs, add `--saved-cells` to read each target
 from both saved worlds. The state must match the probe and the lane's
 `saved-blocks.json`. This check covers only the selected positions.
+
+For a scheduled placement with a negative block assertion, use:
+
+```
+python3 -m harness.suite.placement_failures RESULTS/0169 --selection-sha256 SELECTION_SHA256 --candidate-image IMAGE_ID
+```
+
+Use the pinned scheduler and the SHA-256 of the original `selection.json`
+file. The reader checks both frozen lanes, the failed assertions and
+the saved cells against the batch report. It lists saved item entities
+in each affected cell. A null item list means the save has no entity
+directory. An empty list means the directory contains no matching
+items. The position alone cannot prove which action
+created an item. Exit 1 means the listed reads remain missing. Exit 2
+means the evidence could not be verified.
 
 For `update`, `gravity`, `water` and `random_tick`, use a manifest with
 `client: true`. Use `--size 1` or one state ID for a standard `random_tick` run.

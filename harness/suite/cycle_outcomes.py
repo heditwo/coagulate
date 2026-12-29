@@ -45,7 +45,25 @@ def check_missing(batch, expected):
             combined.update(keys)
         if combined != missing:
             raise ValueError("Missing read lanes disagree with the batch")
-    return {key for key, _, _ in missing}
+    return missing
+
+
+def check_read_differences(differences, expected, missing):
+    compared = {(d["probe_id"], d["phase"], d["tick"]) for d in differences
+                if d["kind"] == "observation" and d.get("field") == "output"
+                and {"probe_id", "phase", "tick"} <= d.keys()}
+    for diff in differences:
+        if diff["kind"] != "read":
+            continue
+        if not {"probe_id", "phase", "tick"} <= diff.keys():
+            raise ValueError("Incomplete read difference key")
+        key = diff["probe_id"], diff["phase"], diff["tick"]
+        if key not in expected or key in missing or key in compared:
+            raise ValueError(f"Invalid read difference key: {key}")
+        left, right = diff.get("java-ref"), diff.get("coagulate")
+        if left is None or right is None or same_input(left, right):
+            raise ValueError(f"Expected two different read values: {key}")
+        compared.add(key)
 
 
 def classify(batch):
@@ -59,7 +77,9 @@ def classify(batch):
     if not isinstance(differences, list):
         raise ValueError("Invalid batch differences")
     validate_attribution(differences, expected)
-    missing = check_missing(batch, expected)
+    missing_reads = check_missing(batch, expected)
+    check_read_differences(differences, expected, missing_reads)
+    missing = {key for key, _, _ in missing_reads}
     direct = Counter()
     shared = []
     for index, diff in enumerate(differences):

@@ -8,6 +8,8 @@ pub const MAX_UNACKED_BATCHES: u32 = 10
 pub const LATENCY_SYNC_TICKS: u64 = 601
 
 pub struct Settings {
+    /// allow-flight: false kicks a survival player who floats in the air too long.
+    allow_flight: bool = false
     /// player-idle-timeout in minutes; 0 or less turns the kick off.
     player_idle_timeout: i32 = 0
     chat: chat.Policy = chat.Policy {}
@@ -97,6 +99,12 @@ pub struct Player {
     first_good_x: f64 = 0.0
     first_good_y: f64 = 0.0
     first_good_z: f64 = 0.0
+    /// clientIsFloating and aboveGroundTickCount.
+    floating: bool = false
+    above_ground_ticks: i32 = 0
+    /// clientVehicleIsFloating and aboveGroundVehicleTickCount.
+    vehicle_floating: bool = false
+    vehicle_above_ground_ticks: i32 = 0
     /// receivedMovePacketCount and knownMovePacketCount.
     received_moves: u64 = 0
     known_moves: u64 = 0
@@ -244,6 +252,9 @@ pub struct Core {
     spawn_z: i32 = 0
     /// Unix time in milliseconds at the start of the current tick, for advancement times.
     wall_ms: i64 = 0
+    /// Monotonic milliseconds (Util.getMillis) for the chunk save cooldown of eager saves and
+    /// full saves; file timestamps use wall time.
+    save_clock_ms: i64 = 0
     /// The server zone's offset from UTC in seconds, for advancement times.
     zone_offset: i64 = 0
 }
@@ -290,6 +301,11 @@ pub struct World {
     /// StructureTemplateManager.structureRepository: every lookup, also a missing template, until
     /// a reload.
     templates: Map<str, Option<worldgen.Template>> = Map.new()
+    /// The gzip bytes of the generated-folder and pack templates that the built-in data does not
+    /// have, read at start and on reload, for template lookups without file reads.
+    template_files: Map<str, Vec<u8>> = Map.new()
+    /// StructureTemplateManager.listTemplates at the last start or reload; empty before.
+    template_ids: Vec<str> = []
     /// LevelDebugSynchronizers by level index.
     debug_sync: Vec<DebugSync> = []
     /// Last tick end time for the DebugSubscription tick-time sample (vanilla lastTickNanos).
@@ -368,12 +384,6 @@ pub fn World.kick_all(mut w: World, reason: protocol.Text, mut out: Vec<Outgoing
     for c in conns {
         w.kick(c, reason, mut out)
     }
-}
-
-/// Java's Double.toString for the values the log shows.
-pub fn java_double(v: f64) -> str {
-    let t = std.text.show(v)
-    if t.contains(".") || t.contains("e") || t.contains("E") || t.contains("N") || t.contains("I") { t } else { "${t}.0" }
 }
 
 pub fn translated(key: str) -> protocol.Text {
@@ -543,7 +553,7 @@ pub fn World.join_saved(mut w: World, conn: u64, joined: coagulate.session.Joine
         if entry.uuid == joined.uuid { old_name = .Some(entry.name.clone()) }
     }
     w.cache_profile(joined.uuid, joined.name)
-    w.core.logs.push("${joined.name}[${joined.address}] logged in with entity id ${entity_id} at (${java_double(x)}, ${java_double(y)}, ${java_double(z)})")
+    w.core.logs.push("${joined.name}[${joined.address}] logged in with entity id ${entity_id} at (${core.java_double(x)}, ${core.java_double(y)}, ${core.java_double(z)})")
     let old_text: str = match old_name {
         .Some(n) => n.clone(),
         .None => joined.name.clone(),
@@ -745,7 +755,7 @@ priv fn World.moved_too_quickly(mut w: World, i: u64, m: coagulate.inbound.Move,
     let (gx, gy, gz) = (w.players[i].first_good_x, w.players[i].first_good_y, w.players[i].first_good_z)
     let (dx, dy, dz) = (m.x - gx, m.y - gy, m.z - gz)
     if dx * dx + dy * dy + dz * dz <= 100.0 * packets.to_f64() { return false }
-    w.core.warnings.push("${w.players[i].name} moved too quickly! ${java_double(dx)},${java_double(dy)},${java_double(dz)}")
+    w.core.warnings.push("${w.players[i].name} moved too quickly! ${core.java_double(dx)},${core.java_double(dy)},${core.java_double(dz)}")
     let id = if w.players[i].teleport_seq + 1 == std.i32.MAX { 0 } else { w.players[i].teleport_seq + 1 }
     w.players[i].teleport_seq = id
     w.players[i].pending_teleport = id
@@ -863,7 +873,9 @@ pub fn World.play(mut w: World, conn: u64, packet: coagulate.inbound.PlayIn, now
                             }
                         } else if !w.moved_too_quickly(i, c, mut payloads) {
                             let (fx, fy, fz, was_on_ground) = (w.players[i].x, w.players[i].y, w.players[i].z, w.players[i].on_ground)
+                            let accepted = w.players[i].pending_teleport == 0
                             apply_move(w.core, w.levels[li], mut w.players[i], c, mut payloads)
+                            if accepted { w.update_floating(i) }
                             w.player_moved(i, fx, fy, fz, was_on_ground)
                             w.gameplay_flush(mut out)
                         }
@@ -924,10 +936,10 @@ pub fn World.play(mut w: World, conn: u64, packet: coagulate.inbound.PlayIn, now
     }
 }
 
-/// ChunkHolder.getChunkToSend: the chunk is full and block ticking. A chunk whose promotion
-/// failed never gets there.
+/// ChunkHolder.getChunkToSend: the chunk's ticking future has completed (block ticking, prepared
+/// with its neighbours FULL). A chunk whose promotion failed never gets there.
 fn chunk_ready(slot: LevelSlot, cx: i32, cz: i32) -> bool {
-    slot.chunks.map.is_block_ticking(cx, cz) && slot.level.has_chunk(cx, cz)
+    slot.chunks.map.is_ticking_ready(cx, cz) && slot.level.has_chunk(cx, cz)
 }
 
 /// ChunkMap.markChunkPendingToSend: a waiting chunk becomes pending when it is ready.
@@ -988,6 +1000,7 @@ priv fn after_join(w: Core, p: Player, mut payloads: Vec<Vec<u8>>) {
 
 /// One game tick: time, keep alives, and chunk batches.
 pub fn World.tick(mut w: World, now_ms: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    w.core.save_clock_ms = now_ms.to_i64()
     w.refresh_spawn_tickets()
     if w.packs.recipes_dirty {
         w.packs.recipes_dirty = false
@@ -1004,7 +1017,7 @@ pub fn World.tick(mut w: World, now_ms: u64, mut out: Vec<Outgoing>) needs { blo
     w.drain_command_out(mut out)
     // A frozen game still serves its connections; only game time stops.
     let advanced = w.advance(mut out)
-    for li in 0..w.levels.len() { w.chunk_tick(li, now_ms.to_i64()) }
+    for li in 0..w.levels.len() { w.chunk_tick(li, w.core.save_clock_ms) }
     for o in move std.mem.take(mut w.core.chunk_out) {
         out.push(o)
     }
@@ -1062,8 +1075,16 @@ pub fn World.tick(mut w: World, now_ms: u64, mut out: Vec<Outgoing>) needs { blo
             send(w.core, mut out, p.conn, payloads)
         }
     }
+    let floated: Vec<u64> = []
     for i in 0..w.players.len() {
+        if w.floating_too_long(i) || w.vehicle_floating_too_long(i) {
+            floated.push(w.players[i].conn)
+            continue
+        }
         w.systems_player_tick(i, mut out)
+    }
+    for conn in floated {
+        w.kick(conn, translated("multiplayer.disconnect.flying"), mut out)
     }
     w.run_pending_reward_functions()
     w.gameplay_end_failed(mut out)

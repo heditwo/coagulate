@@ -14,8 +14,9 @@ class BarrierTimesTest(unittest.TestCase):
             (self.folder / lane).mkdir(parents=True)
             self.write(lane)
 
-    def write(self, lane, *, actions=(("join", "A"), ("join", "B")), **changes):
+    def write(self, lane, *, actions=(("join", "A"), ("join", "B")), bots=("A", "B"), **changes):
         data = result(lane)
+        data["bots"] = {name: {"errors": []} for name in bots}
         step = data["steps"].pop()
         for index, (kind, name) in enumerate(actions):
             data["steps"].append(dict(step, step=index, kind=kind, input=name, start=1, end=1, timing_ns={}))
@@ -23,6 +24,13 @@ class BarrierTimesTest(unittest.TestCase):
         step.update(changes)
         data["steps"].append(step)
         (self.folder / lane / "result.json").write_text(json.dumps(data))
+
+    def test_timed_players_need_bot_records_in_both_runs(self):
+        for missing in ({"java-ref"}, {"coagulate"}, {"java-ref", "coagulate"}):
+            for lane in ("java-ref", "coagulate"):
+                self.write(lane, bots=("A",) if lane in missing else ("A", "B"))
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "Missing bot record for B"):
+                summarize([self.folder])
 
     def test_matching_names_must_be_connected_at_the_timed_step(self):
         for actions in ((), (("join", "B"),), (("join", "A"), ("leave", "A"))):

@@ -7,9 +7,10 @@ import fcntl
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import TemporaryDirectory
 
 from harness.diff import parity_sample
 from harness.suite import class_ledger, parity_report
@@ -133,6 +134,44 @@ def link_reports(folder, pending, files):
             link.replace(path)
 
 
+def restore_staged(staged, destination, identity):
+    try:
+        current = destination.lstat()
+    except FileNotFoundError:
+        return
+    if os.path.samestat(identity, current) and not staged.exists():
+        destination.rename(staged)
+
+
+def move_staged(staged, destination):
+    identity = staged.lstat()
+    try:
+        staged.rename(destination)
+    except OSError:
+        # A filesystem can report failure after it has completed the rename.
+        restore_staged(staged, destination, identity)
+        raise
+    return identity
+
+
+def migrate_legacy(folder, pending, files):
+    staged = pending / "legacy"
+    staged.mkdir(mode=0o700)
+    for name in files:
+        source = folder / name
+        if source.is_file():
+            (staged / name).write_bytes(source.read_bytes())
+    backup = folder / f"legacy-{pending.name}"
+    identity = move_staged(staged, backup)
+    current = folder / "current"
+    try:
+        current.symlink_to(backup.name)
+    except OSError:
+        if not current.is_symlink() or current.readlink() != Path(backup.name):
+            restore_staged(staged, backup, identity)
+        raise
+
+
 def publish_generation(folder, files):
     """Readers of multiple files must resolve current once before opening them."""
     current = folder / "current"
@@ -143,20 +182,21 @@ def publish_generation(folder, files):
         for name, data in files.items():
             (generation / name).write_text(json.dumps(data, indent=2, allow_nan=False) + "\n")
         if not current.is_symlink() and (folder / "latest.json").exists():
-            legacy = Path(mkdtemp(prefix="legacy-", dir=folder))
-            for name in files:
-                source = folder / name
-                if source.is_file():
-                    (legacy / name).write_bytes(source.read_bytes())
-            current.symlink_to(legacy.name)
+            migrate_legacy(folder, pending, files)
         destination = folder / f"report-{pending.name}"
-        generation.rename(destination)
         link = pending / "current"
         link.symlink_to(destination.name)
         existing = [name for name in files if (current / name).is_file()]
         if existing:
             link_reports(folder, pending, existing)
-        link.replace(current)
+        identity = move_staged(generation, destination)
+        try:
+            link.replace(current)
+        except OSError:
+            # Only a switch that did not take effect leaves the staged link in place.
+            if link.is_symlink():
+                restore_staged(generation, destination, identity)
+            raise
         if len(existing) != len(files):
             link_reports(folder, pending, [name for name in files if name not in existing])
 

@@ -1,0 +1,116 @@
+namespace coagulate.game
+
+// LevelChunk.postProcessGeneration runs when the chunk starts ticking (ChunkMap.prepareTickingChunk),
+// not at FULL; a full chunk that never ticked saves its PostProcessing lists (#5135).
+
+test "a full chunk saves and loads its PostProcessing lists by section, in marking order" {
+    let air = vanilla.block.default_state(vanilla.block.by_name("minecraft:air") ?? 0) ?? 0
+    let sections: Vec<world.Section> = []
+    for _ in 0..24 { sections.push(world.Section.uniform(air, 0, air)) }
+    let marked: Vec<(i32, i32, i32)> = [(33, 70, -47), (32, -64, -48), (47, 70, -33)]
+    let c = world.Chunk { x: 2, z: -3, sections, status: world.STATUS_FULL, post_processing: marked.clone() }
+    let disk = coagulate.persist.to_anvil(c, world.Dimension.overworld(), air, 0)
+    let .Some(lists) = disk.rest.get_list("PostProcessing") else { assert false; return }
+    assert lists.len() == 24
+    // Section 0 holds y -64; section 8 holds y 70: (1, 6, 1) packs to 1 | 6 << 4 | 1 << 8.
+    let .Some(bottom) = lists[0].as_list() else { assert false; return }
+    let .Some(middle) = lists[8].as_list() else { assert false; return }
+    assert bottom.len() == 1 && middle.len() == 2
+    assert (middle[0].as_i64() ?? -1) == 1 + (6 << 4) + (1 << 8)
+    let back = coagulate.persist.from_anvil(disk, world.Dimension.overworld(), air, 0)
+    assert back.post_processing == [(32, -64, -48), (33, 70, -47), (47, 70, -33)]
+}
+
+test "the marked blocks update their shapes when the chunk starts ticking, not before" {
+    provide { blocks.Host.Quiet } {
+        let w = World.new(Settings { seed: 1, max_players: 4 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        let out: Vec<Outgoing> = []
+        let fence = vanilla.block.parse_state("minecraft:oak_fence") ?? 0
+        let stone = vanilla.block.parse_state("minecraft:stone") ?? 0
+        // Ring 2 of a forced chunk is FULL but not block ticking: its marks wait.
+        assert w.perform_command("forceload add 0 0").starts_with("Marked chunk")
+        assert w.levels[OVERWORLD].chunks.map.is_full(2, 0) && !w.levels[OVERWORLD].chunks.map.is_ticking_ready(2, 0)
+        for (cx, x) in [(0i32, 1i32), (2i32, 33i32)] {
+            let _ = w.levels[OVERWORLD].level.set_block(x, -60, 1, fence, 18)
+            let _ = w.levels[OVERWORLD].level.set_block(x + 1, -60, 1, stone, 18)
+            let key = world.chunk_key(cx, 0)
+            let .Some(stored) = w.levels[OVERWORLD].level.chunks.remove(key) else { assert false; return }
+            let c = stored
+            c.post_processing = [(x, -60, 1)]
+            w.levels[OVERWORLD].level.chunks.insert(key, c)
+        }
+        for k in 0..2u64 { w.tick(50 + k * 50, mut out) }
+        let east = vanilla.block.parse_state("minecraft:oak_fence[east=true]") ?? 0
+        assert w.levels[OVERWORLD].level.block_at(1, -60, 1) == east
+        assert w.levels[OVERWORLD].level.block_at(33, -60, 1) == fence
+        assert w.levels[OVERWORLD].level.chunks.get_view(world.chunk_key(2, 0)) is .Some(c) && c.post_processing == [(33, -60, 1)]
+    }
+}
+
+test "a pending block entity goes live with its ticker when its chunk starts ticking" {
+    provide { blocks.Host.Quiet } {
+        let w = World.new(Settings { seed: 1, max_players: 4 }, coagulate.flat.World.new(coagulate.flat.default_settings()))
+        let out: Vec<Outgoing> = []
+        assert w.perform_command("forceload add 0 0").starts_with("Marked chunk")
+        assert w.perform_command("setblock 35 -60 4 furnace").starts_with("Changed")
+        // As a chunk read with a keepPacked entry: pending, no ticker.
+        w.levels[OVERWORLD].blocks.remove_ticker(35, -60, 4)
+        let key = world.chunk_key(2, 0)
+        let .Some(stored) = w.levels[OVERWORLD].level.chunks.remove(key) else { assert false; return }
+        let c = stored
+        c.pending_block_entities = [(35, -60, 4)]
+        w.levels[OVERWORLD].level.chunks.insert(key, c)
+        w.tick(50, mut out)
+        assert w.levels[OVERWORLD].blocks.ticker_generation(35, -60, 4) < 0
+        assert w.perform_command("forceload add 32 0").starts_with("Marked chunk")
+        for k in 0..2u64 { w.tick(100 + k * 50, mut out) }
+        assert w.levels[OVERWORLD].blocks.ticker_generation(35, -60, 4) >= 0
+        assert w.levels[OVERWORLD].level.chunks.get_view(key) is .Some(after) && after.pending_block_entities.is_empty()
+    }
+}
+
+priv fn full_chunk_at(cx: i32, cz: i32, marked: Vec<(i32, i32, i32)>) -> world.Chunk {
+    let air = vanilla.block.default_state(vanilla.block.by_name("minecraft:air") ?? 0) ?? 0
+    let sections: Vec<world.Section> = []
+    for _ in 0..24 { sections.push(world.Section.uniform(air, 0, air)) }
+    world.Chunk { x: cx, z: cz, sections, status: world.STATUS_FULL, post_processing: marked.clone() }
+}
+
+// Region file names allow chunks where chunk * 16 leaves i32 (#5208): the read wraps as Java's
+// int does, and the saved lists come back byte for byte.
+test "PostProcessing of a chunk at the edge of the region range reads and saves without a trap" {
+    let air = vanilla.block.default_state(vanilla.block.by_name("minecraft:air") ?? 0) ?? 0
+    let dim = world.Dimension.overworld()
+    for (cx, cz) in [(134217727i32, -134217728i32), (134217728i32, -134217729i32), (std.i32.MAX, std.i32.MIN), (-1i32, 0i32)] {
+        let lists: Vec<nbt.Tag> = []
+        for s in 0..24 {
+            let l: Vec<nbt.Tag> = []
+            if s == 3 { l.push(nbt.Tag.Short { value: (15i32 + (7i32 << 4) + (9i32 << 8)).to_i16() }); l.push(nbt.Tag.Short { value: 0i16 }) }
+            lists.push(if l.is_empty() { nbt.Tag.empty_list(.End) } else { nbt.Tag.list(l) })
+        }
+        let disk = coagulate.persist.to_anvil(full_chunk_at(cx, cz, []), dim, air, 0)
+        disk.rest.put("PostProcessing", nbt.Tag.list(lists.clone()))
+        let back = coagulate.persist.from_anvil(disk, dim, air, 0)
+        assert back.post_processing.len() == 2
+        let again = coagulate.persist.to_anvil(back, dim, air, 0)
+        assert again.rest.get("PostProcessing") == .Some(nbt.Tag.list(lists))
+    }
+}
+
+test "any saved PostProcessing offset at any chunk saves back as it was read" (seed: u64, mut t: std.Tape) {
+    let air = vanilla.block.default_state(vanilla.block.by_name("minecraft:air") ?? 0) ?? 0
+    let dim = world.Dimension.overworld()
+    let cx = t.draw<i32>()
+    let cz = t.draw<i32>()
+    let lists: Vec<nbt.Tag> = []
+    for _ in 0..24 {
+        let l: Vec<nbt.Tag> = []
+        let n: u64 = t.uint_span(0, 3)
+        for _ in 0..n { l.push(nbt.Tag.Short { value: t.uint_span(0, 4095).to_i16() }) }
+        lists.push(if l.is_empty() { nbt.Tag.empty_list(.End) } else { nbt.Tag.list(l) })
+    }
+    let disk = coagulate.persist.to_anvil(full_chunk_at(cx, cz, []), dim, air, 0)
+    disk.rest.put("PostProcessing", nbt.Tag.list(lists.clone()))
+    let again = coagulate.persist.to_anvil(coagulate.persist.from_anvil(disk, dim, air, 0), dim, air, 0)
+    assert again.rest.get("PostProcessing") == .Some(nbt.Tag.list(lists))
+}

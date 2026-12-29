@@ -25,7 +25,7 @@ The orchestrator keeps this file. Status: `missing`, `partial`, `verified` (chec
 | Items, inventory, containers, crafting, smelting, brewing, anvils | gameplay | partial |
 | Block entities with menus: chest, barrel, shulker box, ender chest, furnace family, brewing stand, beacon, enchanting table, lectern, crafter UI, hopper UI, dispenser and dropper UI | gameplay | missing |
 | Block entities without menus: signs and hanging signs (editing), banners, beds, bells, beehives and bee nests, campfires, chiseled bookshelf, conduit, decorated pot, end gateway and end portal, jukebox, mob spawner and trial spawner, vault, skulls, sculk sensor, catalyst and shrieker, brushable blocks, creaking heart | blocks | missing |
-| Block entity logic that is redstone: hopper transfer, comparator output, dispenser and dropper behaviour, daylight detector, crafter crafting | redstone | missing |
+| Block entity logic that is redstone: hopper transfer, comparator output, dispenser and dropper behaviour, daylight detector, crafter crafting | redstone | partial (hopper into furnace equal to vanilla in the lab, 246 of 246 observations; daylight detector 431 of 492, fix not yet proven) |
 | Block entity storage, saving, chunk data and update packets | server (pkg/world) | partial |
 | Mining, placing, tool rules, drops, loot tables, experience | gameplay | missing |
 | Commands: all vanilla commands, selectors, exact output and errors, permissions | commands | partial |

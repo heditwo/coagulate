@@ -71,11 +71,11 @@ execute: as, at, positioned, rotated, facing, align, anchored, in, store (score,
 - place: the server does not place features or structures yet (Host.place_feature and place_structure answer failure). The template size for the loaded check comes from the built-in templates only. fetchprofile name and id answer nothing: vanilla resolves the profile on the IO pool and sends the result from a later server task.
 - loot: kill sees only the type, position, tags and score holder of the entities.
 - compute, data modify ... compute and execute if predicate: entities in the loot context have only their type, position, tags and score holder (the server's full loot data is not wired yet); clocks and locations are not in the context.
-- item: slots of entities other than players answer nothing until the entities lead's slots exist; item modifiers get no this_entity loot data and no level random yet.
+- item: item modifiers get no this_entity loot data and no level random yet.
 - Most entity and player commands are tested against vanilla only for their errors; their effects need the server's `Host` and are tested with the real client after the server integration.
-- execute: `execute if/unless items` and `slots` read only players and block containers (other entities have no slots yet). On main the server does not implement `Host.heightmap_height` (lead/server), `Host.entity_relation` or `Host.vehicle` (lead/entities) yet, so `execute positioned over` answers that the position is not loaded and `execute on` finds no relation; only test hosts that implement them cover these.
+- execute on: a player has only the vehicle and attacker relations (no owner, leasher, controller or origin yet).
 - Argument parsers: inline loot tables, predicates and providers are checked only in part, and not against the command's context keys (`argument.resource.validation_failed`); some item component error texts come from `component` and differ from vanilla's codec texts.
-- Text components: `nbt` contents resolve to empty text; invalid selector patterns inside `selector` or `score` components fail when the component is resolved, not when it is parsed.
+- Text components: `nbt` contents resolve to empty text.
 - SNBT: a string with a lone surrogate escape (such as `"\uD83D"`) becomes U+FFFD, because `nbt` strings cannot hold lone surrogates.
 - Compound key order in `data get` follows a fresh Java HashMap with the keys put in insertion order (with the resize when a bin gets 9 entries). A command storage compound that lost keys keeps a larger table in vanilla; that history is not tracked.
 - Suggestions: text components, styles and NBT give no suggestions yet; data pack registries other than advancements, recipes, functions and storage use only the built-in vanilla data.

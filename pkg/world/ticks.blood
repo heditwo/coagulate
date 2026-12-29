@@ -34,19 +34,64 @@ priv fn before(a: ScheduledTick, b: ScheduledTick) -> bool {
     a.sub_order < b.sub_order
 }
 
+@derive(Copy, Eq, Hash)
+priv struct TickKey {
+    kind: u32
+    x: i32
+    y: i32
+    z: i32
+}
+
+priv fn key_of(t: ScheduledTick) -> TickKey { TickKey { kind: t.kind, x: t.x, y: t.y, z: t.z } }
+
 pub struct TickQueue {
     ticks: Vec<ScheduledTick> = []
     next_order: i64 = 0
+    /// How many of `ticks` each (kind, position) has: saved ticks can repeat one.
+    counts: Map<TickKey, u32> = Map.new()
+    /// LevelTicks.tickCheck: the chunks (by chunk_key) whose due ticks may run; the ticks of the
+    /// other chunks stay queued. `.None` lets every chunk run.
+    pub tick_check: Option<Set<i64>> = .None
+    /// LevelChunkTicks.pendingTicks by chunk_key: a chunk's saved or generated ticks until it
+    /// starts ticking (ServerLevel.startTickingChunk); they count for has and save first.
+    pending: Map<i64, Vec<SavedTick>> = Map.new()
 }
 
 /// Whether a tick of `kind` is already scheduled at a position.
 pub fn TickQueue.has(q: TickQueue, kind: u32, x: i32, y: i32, z: i32) -> bool {
-    for t in q.ticks {
-        if t.kind == kind && t.x == x && t.y == y && t.z == z {
-            return true
-        }
+    q.counts.contains(TickKey { kind, x, y, z })
+}
+
+/// Puts `t` after every tick that runs before it or at the same place in the order.
+priv fn TickQueue.insert_sorted(mut q: TickQueue, t: ScheduledTick) {
+    let lo: u64 = 0
+    let hi: u64 = q.ticks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if before(t, q.ticks[mid]) { hi = mid } else { lo = mid + 1 }
     }
-    false
+    if lo >= q.ticks.len() {
+        q.ticks.push(t)
+    } else {
+        q.ticks.insert(lo, t) ?? q.ticks.push(t)
+    }
+    let k = key_of(t)
+    q.counts.insert(k, (q.counts.lookup(k) ?? 0) + 1)
+}
+
+priv fn TickQueue.forget(mut q: TickQueue, t: ScheduledTick) {
+    let k = key_of(t)
+    let n = q.counts.lookup(k) ?? 0
+    if n <= 1 { let _ = q.counts.remove(k) } else { q.counts.insert(k, n - 1) }
+}
+
+/// Removes the ticks that `drop` selects.
+priv fn TickQueue.drop_where(mut q: TickQueue, drop: (ScheduledTick) -> bool) {
+    let kept: Vec<ScheduledTick> = Vec.with_capacity(q.ticks.len())
+    for t in q.ticks {
+        if drop(t) { q.forget(t) } else { kept.push(t) }
+    }
+    q.ticks = kept
 }
 
 /// Schedules a tick `delay` ticks after `now`. As in vanilla, a second tick of the same kind at
@@ -57,31 +102,39 @@ pub fn TickQueue.schedule(mut q: TickQueue, kind: u32, x: i32, y: i32, z: i32, n
     }
     let t = ScheduledTick { kind, x, y, z, trigger: now + delay, priority, sub_order: q.next_order }
     q.next_order += 1
-    // Keep the list sorted so that take_due is cheap.
-    let at = loop (k: u64 = q.ticks.len()) {
-        if k == 0 || !before(t, q.ticks[k - 1]) {
-            break k
-        }
-        continue(k - 1)
-    }
-    if at >= q.ticks.len() {
-        q.ticks.push(t)
-    } else {
-        q.ticks.insert(at, t) ?? q.ticks.push(t)
-    }
+    q.insert_sorted(t)
 }
 
-/// Removes and answers the ticks due at `now` (at most `max`), in run order.
+/// Removes and answers the ticks due at `now` (at most `max`), in run order, from the chunks
+/// that tick_check allows.
 pub fn TickQueue.take_due(mut q: TickQueue, now: i64, max: u64) -> Vec<ScheduledTick> {
-    let n = loop (k: u64 = 0) {
-        if k >= q.ticks.len() || k >= max || q.ticks[k].trigger > now {
-            break k
+    let due: Vec<ScheduledTick> = []
+    let kept: Vec<ScheduledTick> = []
+    let k: u64 = 0
+    while k < q.ticks.len() && due.len() < max && q.ticks[k].trigger <= now {
+        let t = q.ticks[k]
+        let allowed = match q.tick_check {
+            .Some(chunks) => chunks.contains(chunk_key(t.x >> 4, t.z >> 4)),
+            .None => true,
         }
-        continue(k + 1)
+        if allowed { due.push(t) } else { kept.push(t) }
+        k += 1
     }
-    let due = q.ticks.view_of()[..n].to_vec()
-    q.ticks = q.ticks.view_of()[n..].to_vec()
+    if due.is_empty() { return due }
+    for i in k..q.ticks.len() { kept.push(q.ticks[i]) }
+    q.ticks = kept
+    for t in due { q.forget(t) }
     due
+}
+
+/// The chunks (by chunk_key) that have a tick due at `now`, each once.
+pub fn TickQueue.due_chunks(q: TickQueue, now: i64) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    for t in q.ticks {
+        if t.trigger > now { break }
+        out.insert(chunk_key(t.x >> 4, t.z >> 4))
+    }
+    out
 }
 
 /// A tick as a chunk saves it (SavedTick): the delay is relative to the game time of the save.
@@ -113,9 +166,11 @@ priv fn trigger_of(now: i64, delay: i32) -> i64 {
 /// LevelChunkTicks.pack: the chunk's ticks in the order they were scheduled, with delays from
 /// `now`.
 pub fn TickQueue.pack(q: TickQueue, cx: i32, cz: i32, now: i64) -> Vec<SavedTick> {
+    let out: Vec<SavedTick> = q.pending.lookup(chunk_key(cx, cz)) ?? []
     let ticks = q.in_chunk(cx, cz)
     ticks.sort_by_key({ t => t.sub_order })
-    ticks.map({ t => SavedTick { kind: t.kind, x: t.x, y: t.y, z: t.z, delay: saved_delay(t.trigger, now), priority: t.priority } })
+    for t in ticks { out.push(SavedTick { kind: t.kind, x: t.x, y: t.y, z: t.z, delay: saved_delay(t.trigger, now), priority: t.priority }) }
+    out
 }
 
 /// LevelChunkTicks.unpack: saved ticks run `delay` ticks after `now`, before the ticks scheduled
@@ -124,19 +179,28 @@ pub fn TickQueue.unpack(mut q: TickQueue, saved: [SavedTick], now: i64) {
     let base = -(saved.len().to_i64())
     for k in 0..saved.len() {
         let s = saved[k]
-        let t = ScheduledTick { kind: s.kind, x: s.x, y: s.y, z: s.z, trigger: trigger_of(now, s.delay), priority: s.priority, sub_order: base + k.to_i64() }
-        let at = loop (i: u64 = q.ticks.len()) {
-            if i == 0 || !before(t, q.ticks[i - 1]) {
-                break i
-            }
-            continue(i - 1)
-        }
-        if at >= q.ticks.len() {
-            q.ticks.push(t)
-        } else {
-            q.ticks.insert(at, t) ?? q.ticks.push(t)
-        }
+        q.insert_sorted(ScheduledTick { kind: s.kind, x: s.x, y: s.y, z: s.z, trigger: trigger_of(now, s.delay), priority: s.priority, sub_order: base + k.to_i64() })
     }
+}
+
+/// The saved ticks of a chunk that has not started ticking: they wait, with their saved delays.
+pub fn TickQueue.add_pending(mut q: TickQueue, cx: i32, cz: i32, saved: [SavedTick]) {
+    if saved.is_empty() { return }
+    let key = chunk_key(cx, cz)
+    let list = q.pending.remove(key) ?? []
+    for t in saved {
+        list.push(t)
+        let k = TickKey { kind: t.kind, x: t.x, y: t.y, z: t.z }
+        q.counts.insert(k, (q.counts.lookup(k) ?? 0) + 1)
+    }
+    q.pending.insert(key, list)
+}
+
+/// LevelChunkTicks.unpack: the chunk's pending ticks run `delay` ticks after `now`.
+pub fn TickQueue.unpack_pending(mut q: TickQueue, cx: i32, cz: i32, now: i64) {
+    let .Some(list) = q.pending.remove(chunk_key(cx, cz)) else { return }
+    for t in list { q.forget(ScheduledTick { kind: t.kind, x: t.x, y: t.y, z: t.z, trigger: 0, priority: 0, sub_order: 0 }) }
+    q.unpack(list.view_of(), now)
 }
 
 /// The pending ticks of one chunk, for saving (block_ticks / fluid_ticks).
@@ -152,12 +216,15 @@ pub fn TickQueue.in_chunk(q: TickQueue, cx: i32, cz: i32) -> Vec<ScheduledTick> 
 
 /// LevelTicks.clearArea for the scheduled ticks: drops those inside the inclusive box.
 pub fn TickQueue.clear_area(mut q: TickQueue, low: core.BlockPos, high: core.BlockPos) {
-    q.ticks.retain { t => !(t.x >= low.x && t.x <= high.x && t.y >= low.y && t.y <= high.y && t.z >= low.z && t.z <= high.z) }
+    q.drop_where({ t => t.x >= low.x && t.x <= high.x && t.y >= low.y && t.y <= high.y && t.z >= low.z && t.z <= high.z })
 }
 
 /// Drops the pending ticks of a chunk (when it unloads).
 pub fn TickQueue.remove_chunk(mut q: TickQueue, cx: i32, cz: i32) {
-    q.ticks.retain { t => (t.x >> 4) != cx || (t.z >> 4) != cz }
+    if q.pending.remove(chunk_key(cx, cz)) is .Some(list) {
+        for t in list { q.forget(ScheduledTick { kind: t.kind, x: t.x, y: t.y, z: t.z, trigger: 0, priority: 0, sub_order: 0 }) }
+    }
+    q.drop_where({ t => (t.x >> 4) == cx && (t.z >> 4) == cz })
 }
 
 pub fn TickQueue.len(q: TickQueue) -> u64 {

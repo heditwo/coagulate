@@ -242,7 +242,7 @@ pub fn gameplay_owns(packet_id: i32) -> bool {
         || packet_id == sb("teleport_to_entity") || packet_id == sb("test_instance_block_action")
         || packet_id == sb("block_entity_tag_query") || packet_id == sb("entity_tag_query")
         || packet_id == sb("set_command_block") || packet_id == sb("set_command_minecart")
-        || packet_id == sb("debug_subscription_request")
+        || packet_id == sb("debug_subscription_request") || packet_id == sb("bundle_item_selected")
 }
 
 /// The packet id and the body of a raw Play payload.
@@ -405,20 +405,47 @@ pub fn World.gameplay_leave(mut w: World, gone: Player, mut out: Vec<Outgoing>) 
 /// NONE and SOURCE_ONLY.
 priv fn World.with_view_hits(mut w: World, i: u64, li: u64, u: gameplay.UseItem) -> gameplay.UseItem {
     let .Some(p) = w.gameplay.players.get_cloned(gp_id(w, i)) else { return u }
-    let x_rad = core.wrap_degrees(u.pitch) * 0.017453292f32
-    let y_rad = -core.wrap_degrees(u.yaw) * 0.017453292f32
+    let (from, to) = view_ray(p, u.yaw, u.pitch)
+    let out = u
+    out.hit_none = view_hit(w.levels[li].entities.clip(mut w.levels[li].level, from, to, .Outline, .None))
+    out.hit_source_only = view_hit(w.levels[li].entities.clip(mut w.levels[li].level, from, to, .Outline, .SourceOnly))
+    out.hit_any = view_hit(w.levels[li].entities.clip(mut w.levels[li].level, from, to, .Outline, .Any))
+    out
+}
+
+/// The eyes and the end of the view over the block interaction range (Entity.calculateViewVector).
+priv fn view_ray(p: gameplay.PlayerState, yaw: f32, pitch: f32) -> (core.Vec3, core.Vec3) {
+    let x_rad = core.wrap_degrees(pitch) * 0.017453292f32
+    let y_rad = -core.wrap_degrees(yaw) * 0.017453292f32
     let y_cos = core.mth_cos(y_rad.to_f64())
     let y_sin = core.mth_sin(y_rad.to_f64())
     let x_cos = core.mth_cos(x_rad.to_f64())
     let x_sin = core.mth_sin(x_rad.to_f64())
     let view = entity.v3((y_sin * x_cos).to_f64(), (-x_sin).to_f64(), (y_cos * x_cos).to_f64())
     let from = entity.v3(p.x, p.y + p.eye_height(), p.z)
-    let to = from.add(view.scale(p.attribute("minecraft:block_interaction_range")))
-    let out = u
-    out.hit_none = view_hit(w.levels[li].entities.clip(mut w.levels[li].level, from, to, .Outline, .None))
-    out.hit_source_only = view_hit(w.levels[li].entities.clip(mut w.levels[li].level, from, to, .Outline, .SourceOnly))
-    out.hit_any = view_hit(w.levels[li].entities.clip(mut w.levels[li].level, from, to, .Outline, .Any))
-    out
+    (from, from.add(view.scale(p.attribute("minecraft:block_interaction_range"))))
+}
+
+/// BrushItem.calculateHitResult for a player who uses a brush: the block in the view now.
+/// Coagulate gap: a pickable entity in the view does not stop the brushing.
+priv fn World.sync_brush_hit(mut w: World, i: u64, li: u64) {
+    let id = gp_id(w, i)
+    let .Some(p) = w.gameplay.players.get_cloned(id) else { return }
+    if !p.using_item || !gameplay.is_brush(p.use_item) { return }
+    let (from, to) = view_ray(p, p.yaw, p.pitch)
+    let hit = view_hit(w.levels[li].entities.clip(mut w.levels[li].level, from, to, .Outline, .None))
+    w.gameplay.set_brush_hit(id, hit)
+}
+
+/// BrushableBlockEntity.brush of the brush strokes of the last connection tick, then the brush
+/// wear when a stroke completed the block.
+priv fn World.run_brush_strokes(mut w: World, li: u64) needs { blocks.Host } {
+    for s in w.gameplay.take_brush_strokes() {
+        let game_time = w.levels[li].level.game_time
+        if w.levels[li].blocks.brushable_brush(mut w.levels[li].level, s.x, s.y, s.z, game_time, s.player.to_i32(), s.face.to_u64()) {
+            w.gameplay.brush_completed(s.player, s.main_hand)
+        }
+    }
 }
 
 /// ItemSteerable.boost for FoodOnAStickItem.use: the vehicle that the player rides, when the hand
@@ -539,6 +566,8 @@ pub fn World.gameplay_packet(mut w: World, i: u64, packet_id: i32, body: [u8], m
         if !w.gameplay.set_beacon(player, primary, secondary) {
             w.disconnect_player(i, translated("multiplayer.disconnect.generic"), "Disconnected")
         }
+    } else if packet_id == sb("bundle_item_selected") {
+        if (try protocol.BundleItemSelected.decode(mut r)).ok() is .Some(b) { w.gameplay.bundle_item_selected(player, b.slot, b.index) }
     } else if packet_id == sb("container_slot_state_changed") {
         let .Some(slot) = (try r.var_int()).ok() else { return }
         let .Some(container) = (try r.var_int()).ok() else { return }
@@ -751,7 +780,10 @@ pub fn World.gameplay_connection_tick(mut w: World, i: u64, mut payloads: Vec<Ve
     w.gameplay_sync(i)
     w.gameplay.refresh_block_caches(mut w.levels[li].level)
     w.sleep_connection_tick(i)
+    w.sync_brush_hit(i, li)
+    w.sync_player_looking_at(i)
     w.gameplay.player_connection_tick(mut w.levels[li].level, gp_id(w, i))
+    w.run_brush_strokes(li)
     w.player_location_trigger(i)
     w.send_dirty_post_effects(i, mut payloads)
     w.gameplay_events(mut payloads, i, mut out)
@@ -933,6 +965,25 @@ priv fn World.event_deliveries(mut w: World, e: gameplay.Event) -> Vec<(u64, Vec
         w.levels[li].entities.award_xp(mut w.levels[li].level, entity.v3(x, y, z), amount)
         w.give_entity_ids(li)
         return []
+    }
+    if e is .EntitySound { player, sound, category, volume, pitch, seed } {
+        // PlayerList.broadcast around the player, without it, in its level.
+        let .Some(i) = w.players.find_index({ q => q.entity_id.to_u64() == player }) else { return [] }
+        let payload = coagulate.packets.play_out(.SoundEntity(protocol.SoundEntity {
+            sound: .Registry(sound), source: protocol.SoundSource.from_id(category.to_i32()) ?? .Master,
+            entity_id: player.to_i32(), volume, pitch, seed,
+        }))
+        let range = (if volume > 1.0 { 16.0 * volume } else { 16.0f32 }).to_f64()
+        let (sx, sy, sz, li) = (w.players[i].x, w.players[i].y, w.players[i].z, w.players[i].level)
+        let out: Vec<(u64, Vec<u8>)> = []
+        for q in w.players {
+            if q.entity_id.to_u64() == player || q.level != li { continue }
+            let dx = q.x - sx
+            let dy = q.y - sy
+            let dz = q.z - sz
+            if dx * dx + dy * dy + dz * dz < range * range { out.push((q.conn, payload.clone())) }
+        }
+        return out
     }
     if e is .World(we) { return w.world_event_deliveries(we) }
     let out: Vec<(u64, Vec<u8>)> = []

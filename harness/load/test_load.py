@@ -65,6 +65,30 @@ class WalkerTest(unittest.TestCase):
         report = self.simulate(stages="2")
         swarm.validate(report, "test", [2])
 
+    def test_move_counts_include_untimed_samples(self):
+        report = self.simulate(stages="1,1")
+        first, second = [stage["samples"] for stage in report["stages"]]
+        first[0].update(moves=7, late_ticks=1)
+        second[0].update(moves=9, late_ticks=1)
+        second.insert(0, dict(second[0], tick=None, moves=7))
+        swarm.validate(report, "test", [1, 1])
+        for value in (False, None, -1, 7.0, "7", 6, 10):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "moves"):
+                second[0]["moves"] = value
+                swarm.validate(report, "test", [1, 1])
+        del second[0]["moves"]
+        with self.assertRaisesRegex(ValueError, "moves"):
+            swarm.validate(report, "test", [1, 1])
+
+    def test_late_ticks_cannot_exceed_moves(self):
+        report = self.simulate()
+        sample = report["stages"][0]["samples"][0]
+        sample.update(moves=2, late_ticks=2)
+        swarm.validate(report, "test", [1])
+        sample["late_ticks"] = 3
+        with self.assertRaisesRegex(ValueError, "late_ticks"):
+            swarm.validate(report, "test", [1])
+
     def test_disconnect_during_final_query_names_the_bot(self):
         for index in (0, 1):
             with self.subTest(index=index):
