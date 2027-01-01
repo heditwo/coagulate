@@ -1,0 +1,156 @@
+// The charge of a kinetic weapon (the spear): while a player uses the item, ItemStack.onUseTick
+// calls KineticWeapon.damageEntities. Gameplay owns the timing, the conditions and the memory of
+// the entities that the charge hit (LivingEntity.recentKineticEnemies). The server searches the
+// entities along the look (ProjectileUtil.getHitEntitiesAlong, as for a stab), so each tick of the
+// charge goes to it as a KineticRequest. It then calls kinetic_begin, kinetic_target for each hit
+// entity and stab_target for the Stab that this returns (Player.stabAttack), and kinetic_finish.
+// Coagulate gap: the dismount and the deflection of projectiles have no entity code yet (stab.blood).
+namespace gameplay
+
+/// An entity that the charge hit: the key of LivingEntity.recentKineticEnemies and its game time.
+@derive(Copy)
+pub struct KineticContact {
+    pub entity: i32
+    pub time: i64
+    pub living: bool
+}
+
+/// One call of KineticWeapon.damageEntities, made when the use tick ran.
+pub struct KineticRequest {
+    pub player: u64
+    pub weapon: component.KineticWeapon
+    /// The ticks of use after delay_ticks.
+    pub ticks_used: i32
+    /// The stack in use, for LivingEntity.getAttackRangeWith.
+    pub stack: component.Stack
+    pub main_hand: bool
+}
+
+/// What the server needs for the hit entities of one request.
+pub struct KineticPass {
+    /// The search range and the player; the fields of a hit are set by kinetic_target.
+    pub stab: Stab
+    pub weapon: component.KineticWeapon
+    pub ticks_used: i32
+    pub look: (f64, f64, f64)
+    /// The look vector dotted with the motion of the player (blocks per second).
+    pub attacker_speed: f64
+    /// Attributes.ATTACK_DAMAGE base value, LivingEntity.getAttributeBaseValue.
+    pub base_damage: f64
+}
+
+pub fn Game.take_kinetic_requests(mut g: Game) -> Vec<KineticRequest> { std.mem.replace(mut g.kinetic_requests, []) }
+
+/// ItemStack.onUseTick for a kinetic weapon, up to the search of the entities.
+pub fn Game.kinetic_use_tick(mut g: Game, p: PlayerState, weapon: component.KineticWeapon) {
+    let ticks_used = g.use_duration(p.use_item) - p.use_remaining
+    let delay = weapon.delay_ticks
+    if ticks_used < delay { return }
+    g.kinetic_requests.push(KineticRequest { player: p.id, weapon: weapon.clone(), ticks_used: ticks_used - delay, stack: p.use_item.clone(), main_hand: p.using_main_hand })
+}
+
+/// KineticWeapon.makeSound: the sound at the player for the other players.
+pub fn Game.kinetic_sound(mut g: Game, p: PlayerState, weapon: component.KineticWeapon) {
+    if weapon.sound is .Some(t) {
+        if sound_holder_id(t.clone()) is .Some(sid) { g.sound_at_player(p, sid, 1.0, 1.0, p.id) }
+    }
+}
+
+/// The start of KineticWeapon.damageEntities. `look` is the look vector of the player.
+pub fn Game.kinetic_begin(g: Game, req: KineticRequest, look: (f64, f64, f64)) -> Option<KineticPass> {
+    let .Some(p) = g.players.get_view(req.player) else { return .None }
+    let (min_range, max_range, hitbox_margin) = g.attack_range_with(p, req.stack)
+    let (lx, ly, lz) = look
+    let attacker_speed = lx * (p.combat.known_motion_x * 20.0) + ly * (p.combat.known_motion_y * 20.0) + lz * (p.combat.known_motion_z * 20.0)
+    let stab = Stab {
+        player: p.id, damage: 0.0, deals_damage: false, deals_knockback: false, dismounts: false, main_hand: req.main_hand,
+        swing: g.attack_animation(req.stack), sound: .None, hit_sound: .None,
+        min_range, max_range, hitbox_margin, can_harm_players: g.can_harm_player(),
+    }
+    .Some(KineticPass {
+        stab, weapon: req.weapon.clone(), ticks_used: req.ticks_used, look, attacker_speed,
+        base_damage: p.attributes.base_value(ATTR_ATTACK_DAMAGE),
+    })
+}
+
+priv fn kinetic_test(c: Option<component.KineticCondition>, ticks_used: i32, attacker_speed: f64, relative_speed: f64) -> bool {
+    let .Some(cond) = c else { return false }
+    // The entity factor of a player is 1.
+    cond.test(ticks_used, attacker_speed, relative_speed, 1.0)
+}
+
+/// The loop body of KineticWeapon.damageEntities for one hit entity. `target_motion` is
+/// KineticWeapon.getMotion of it and `now` the game time. The Stab that comes back is for
+/// stab_target (Player.stabAttack); none when the entity was stabbed lately or no condition holds.
+pub fn Game.kinetic_target(mut g: Game, pass: KineticPass, target: i32, living: bool, target_motion: (f64, f64, f64), now: i64) -> Option<Stab> {
+    let .Some(found) = g.take_player(pass.stab.player) else { return .None }
+    let p = found
+    let weapon = pass.weapon
+    if p.was_recently_stabbed(target, weapon.contact_cooldown_ticks, now) {
+        g.put_player(p)
+        return .None
+    }
+    p.remember_stabbed(target, living, now)
+    g.put_player(p)
+    let (lx, ly, lz) = pass.look
+    let (tx, ty, tz) = target_motion
+    let target_speed = lx * tx + ly * ty + lz * tz
+    let relative_speed = std.f64.max(0.0, pass.attacker_speed - target_speed)
+    let dismounts = kinetic_test(weapon.dismount_conditions, pass.ticks_used, pass.attacker_speed, relative_speed)
+    let deals_knockback = kinetic_test(weapon.knockback_conditions, pass.ticks_used, pass.attacker_speed, relative_speed)
+    let deals_damage = kinetic_test(weapon.damage_conditions, pass.ticks_used, pass.attacker_speed, relative_speed)
+    if !(dismounts || deals_knockback || deals_damage) { return .None }
+    let hit = pass.stab
+    hit.damage = pass.base_damage.to_f32() + core.floor(relative_speed * weapon.damage_multiplier.to_f64()).to_f32()
+    hit.deals_damage = deals_damage
+    hit.deals_knockback = deals_knockback
+    hit.dismounts = dismounts
+    .Some(hit)
+}
+
+/// The end of KineticWeapon.damageEntities when an entity was affected: entity event 2 for the
+/// player and its trackers, and the spear_mobs trigger with the living entities stabbed so far.
+pub fn Game.kinetic_finish(mut g: Game, player: u64) {
+    let .Some(found) = g.take_player(player) else { return }
+    let p = found
+    g.emit(.EntityEventToOthers { player: p.id, event: 2 })
+    g.emit(.EntityEventToSelf { player: p.id, event: 2 })
+    g.fire(mut p, "minecraft:spear_mobs", .SpearMobs { count: p.stabbed_living() })
+    g.put_player(p)
+}
+
+/// LivingEntity.wasRecentlyStabbed.
+priv fn PlayerState.was_recently_stabbed(p: PlayerState, target: i32, allowed_time: i32, now: i64) -> bool {
+    if p.recent_kinetic is .Some(contacts) {
+        for c in contacts {
+            if c.entity == target { return now - c.time < allowed_time.to_i64() }
+        }
+    }
+    false
+}
+
+/// LivingEntity.rememberStabbedEntity.
+priv fn PlayerState.remember_stabbed(mut p: PlayerState, target: i32, living: bool, now: i64) {
+    let .Some(found) = std.mem.replace(mut p.recent_kinetic, .None) else { return }
+    let contacts = found
+    let known = false
+    for k in 0..contacts.len() {
+        if contacts[k].entity == target {
+            contacts[k].time = now
+            known = true
+        }
+    }
+    if !known { contacts.push(KineticContact { entity: target, time: now, living }) }
+    p.recent_kinetic = .Some(contacts)
+}
+
+/// LivingEntity.stabbedEntities with the filter `e instanceof LivingEntity`.
+priv fn PlayerState.stabbed_living(p: PlayerState) -> i32 {
+    let n: i32 = 0
+    if p.recent_kinetic is .Some(contacts) {
+        for c in contacts {
+            if c.living { n += 1 }
+        }
+    }
+    n
+}

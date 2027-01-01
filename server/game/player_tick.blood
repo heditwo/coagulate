@@ -1,0 +1,196 @@
+namespace coagulate.game
+
+priv fn World.check_player_menu(mut w: World, i: u64) {
+    let li = w.players[i].level
+    w.gameplay.recheck_menu_block(gp_id(w, i), mut w.levels[li].level)
+    w.check_merchant_menu(i)
+    w.check_entity_container_menu(i)
+    w.check_mount_menu(i)
+}
+
+fn World.tick_level_player(mut w: World, i: u64, li: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    w.players[i].tick_client_load_timeout()
+    w.gameplay_sync(i)
+    let id = gp_id(w, i)
+    let .Some(found) = w.gameplay.take_player(id) else { return }
+    let p = found
+    w.gameplay.tick_digging(mut w.levels[li].blocks, mut w.levels[li].level, mut p)
+    w.players[i].warden.tick()
+    w.gameplay.combat_level_tick(mut p)
+    w.gameplay.put_player(p)
+    w.check_player_menu(i)
+    let .Some(current) = w.gameplay.take_player(id) else { return }
+    let menu_owner = current
+    w.gameplay.tick_menu(mut menu_owner)
+    w.gameplay.put_player(menu_owner)
+    w.gameplay.apply_block_actions(mut w.levels[li].blocks, mut w.levels[li].level)
+    if w.players[i].camera.is_some() {
+        w.gameplay_flush(mut out)
+        w.spectator_camera_tick(i, mut out)
+        w.gameplay_sync(i)
+    }
+    w.sync_player_vehicle(i)
+    let .Some(player) = w.gameplay.take_player(id) else { return }
+    let state = player
+    w.gameplay.trigger_tick(mut state)
+    w.gameplay.motion_triggers_tick(mut state)
+    // Waypoints use the pose, but the statistics use the Shift key.
+    let shift = state.crouching
+    state.crouching = w.players[i].pose_height == 1.5
+    state.update_player_attributes()
+    state.crouching = shift
+    w.gameplay.flush_advancements(mut state, true)
+    w.gameplay.put_player(state)
+    let packets: Vec<Vec<u8>> = []
+    w.send_dirty_post_effects(i, mut packets)
+    if !packets.is_empty() {
+        w.gameplay_flush(mut out)
+        send(w.core, mut out, w.players[i].conn, packets)
+    }
+}
+
+priv fn World.can_tick_player(w: World, i: u64) -> bool {
+    let p = w.players[i]
+    if p.game_mode != gameplay.SPECTATOR { return true }
+    let box = player_box(p.x, p.y, p.z, p.pose_height)
+    for cx in ((box.min_x - 1.0).floor().to_i32() >> 4)..=((box.max_x + 1.0).ceil().to_i32() >> 4) {
+        for cz in ((box.min_z - 1.0).floor().to_i32() >> 4)..=((box.max_z + 1.0).ceil().to_i32() >> 4) {
+            if !w.levels[p.level].level.has_chunk(cx, cz) { return false }
+        }
+    }
+    true
+}
+
+priv fn turtle_helmet_tick(mut g: gameplay.Game, mut p: gameplay.PlayerState) {
+    if p.eyes_in_water { return }
+    for slot in gameplay.equipment_slots() {
+        let st = p.equipment(slot)
+        if st.item != vanilla.id.item.TURTLE_HELMET || st.is_empty() { continue }
+        let .Some(eq) = g.items.get(st, vanilla.id.data_component_type.EQUIPPABLE) else { continue }
+        let .Some(data) = eq.as_compound() else { continue }
+        if (data.get_str("slot") ?? "") != slot.name() { continue }
+        let _ = g.add_player_effect(mut p, combat.Effect {
+            id: "minecraft:water_breathing", amplifier: 0, duration: 200, show_particles: false, show_icon: true,
+        })
+        return
+    }
+}
+
+priv fn World.tick_living_player(mut w: World, i: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    let id = gp_id(w, i)
+    if w.players[i].game_mode == gameplay.SPECTATOR || w.levels[w.players[i].level].entities.player_ride(w.players[i].entity_id).is_some() {
+        w.players[i].on_ground = false
+    }
+    w.gameplay_sync(i)
+    w.update_player_in_powder_snow(i)
+    w.sleep_connection_tick(i)
+    // Waking up can move the player before the portal check.
+    w.gameplay_flush(mut out)
+    let before = w.players[i].level
+    w.player_portal_handle(i, mut out)
+    let li = w.players[i].level
+    if li != before { w.gameplay_sync(i) }
+    w.gameplay.refresh_block_caches(mut w.levels[li].level)
+    w.sync_brush_hit(i, li)
+    w.sync_player_looking_at(i)
+    let .Some(found) = w.gameplay.take_player(id) else { return }
+    let p = found
+    p.tick_swing()
+    p.eyes_in_water = p.eye_in_water(mut w.levels[li].level)
+    let eye = w.levels[li].level.block_at(p.x.floor().to_i32(), (p.y + p.eye_height()).floor().to_i32(), p.z.floor().to_i32())
+    p.eyes_in_bubble_column = (vanilla.block.block_of(eye) ?? 0) == vanilla.id.block.BUBBLE_COLUMN
+    w.gameplay.living_tick(mut w.levels[li].level, mut p)
+    w.gameplay.tick_using_item(mut w.levels[li].level, mut p)
+    w.gameplay.put_player(p)
+    w.run_brush_strokes(li)
+    w.run_kinetic_passes(mut out)
+    w.gameplay_flush(mut out)
+    w.player_tick_effects(i, mut out)
+    w.map_inventory_tick(i, li)
+    w.gameplay.compass_inventory_tick(w.levels[li].level, id)
+    if w.players[i].flying && w.levels[li].entities.player_ride(w.players[i].entity_id).is_none() {
+        w.gameplay.set_fall_distance(id, 0.0)
+    }
+    w.sync_dead(i)
+    w.player_portal_scan(i, mut out)
+    let here = (w.players[i].x, w.players[i].y, w.players[i].z)
+    if !w.players[i].won_game { w.tick_player_body(i, mut out) }
+    if here != (w.players[i].x, w.players[i].y, w.players[i].z) { w.gameplay_sync(i) }
+    w.finish_player_tick(i, li, mut out)
+    // The connection restores the client position after the location trigger. A passenger's seat
+    // comes from the vehicle's tickPassenger in the level tick, which this restore does not undo.
+    let riding = w.levels[w.players[i].level].entities.player_ride(w.players[i].entity_id).is_some()
+    if !riding && here != (w.players[i].x, w.players[i].y, w.players[i].z) {
+        w.players[i].x = here.0
+        w.players[i].y = here.1
+        w.players[i].z = here.2
+        w.gameplay_sync(i)
+    }
+}
+
+priv fn World.finish_player_tick(mut w: World, i: u64, li: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    let id = gp_id(w, i)
+    let .Some(after) = w.gameplay.take_player(id) else { return }
+    let player = after
+    turtle_helmet_tick(mut w.gameplay, mut player)
+    w.gameplay.put_player(player)
+    w.update_player_pose(i)
+    w.check_player_menu(i)
+    let .Some(current) = w.gameplay.take_player(id) else { return }
+    let state = current
+    // The second validity check must not broadcast inventory changes a second time.
+    if std.mem.replace(mut state.open_menu, .None) is .Some(menu) {
+        if w.gameplay.still_valid(state, menu) {
+            state.open_menu = .Some(menu)
+        } else {
+            w.gameplay.close_menu(mut state, menu, true)
+        }
+    }
+    w.gameplay.tick_food(mut w.levels[li].level, mut state)
+    w.gameplay.award_tick_stats(mut state)
+    w.gameplay.put_player(state)
+    w.gameplay.apply_block_actions(mut w.levels[li].blocks, mut w.levels[li].level)
+    w.send_player_updates(i, true, mut out)
+}
+
+// A pickup in aiStep can change the inventory and experience before these packets.
+pub fn World.gameplay_connection_tick(mut w: World, i: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    if w.can_tick_player(i) {
+        w.tick_living_player(i, mut out)
+    } else {
+        w.send_player_updates(i, false, mut out)
+    }
+}
+
+priv fn World.send_player_updates(mut w: World, i: u64, active: bool, mut out: Vec<Outgoing>) {
+    let .Some(found) = w.gameplay.take_player(gp_id(w, i)) else { return }
+    let p = found
+    // Entity.commonTick also runs when the spectator skips Player.tick.
+    if !active { p.combat.tick_count = p.combat.tick_count.wrapping_add(1) }
+    w.gameplay.map_sync(p)
+    let empty = p.saturation == 0.0
+    if p.last_sent_health != p.health || p.last_sent_food != p.food || p.last_saturation_zero != empty {
+        w.gameplay.emit(.SetHealth { player: p.id, health: p.health, food: p.food, saturation: p.saturation })
+        p.last_sent_health = p.health
+        p.last_sent_food = p.food
+        p.last_saturation_zero = empty
+    }
+    w.gameplay.record_criterion_scores(mut p)
+    if p.last_sent_xp != p.xp_total {
+        p.last_sent_xp = p.xp_total
+        w.gameplay.emit(.SetExperience { player: p.id, progress: p.xp_progress, level: p.xp_level, total: p.xp_total })
+    }
+    w.gameplay.put_player(p)
+    w.player_location_trigger(i)
+    w.gameplay_flush(mut out)
+}
+
+fn World.tick_drop_spam(mut w: World, i: u64) {
+    let id = gp_id(w, i)
+    let .Some(view) = w.gameplay.players.get_view(id) else { return }
+    if view.drop_spam <= 0 { return }
+    let .Some(found) = w.gameplay.take_player(id) else { return }
+    let p = found
+    p.drop_spam -= 1
+    w.gameplay.put_player(p)
+}

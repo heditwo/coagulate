@@ -27,6 +27,21 @@ docker() {
     *" rm -sfv "*) return "${RM_STATUS:-0}" ;;
     "volume rm "*) return "${VOLUME_STATUS:-0}" ;;
     *" ps -q "*) echo fake ;;
+    *" stop "*) if [[ "${STOP_FAIL:-}" == "${!#}" ]]; then return 7; fi ;;
+    *" logs --no-color "*)
+      local server=${!#}
+      grep -q " stop $server$" "$COAGULATE_CACHE/calls" || return 8
+      if [[ "${EMPTY_LOG:-}" == "$server" ]]; then return 0; fi
+      case "${LOG_MODE:-}" in
+        warning) echo "WARN[0000] Compose warning" >&2; return 0 ;;
+        blank) printf ' \t\n'; return 0 ;;
+        prefix) printf '%s-1  |   \t\n' "$server"; return 0 ;;
+        other) echo "mocksession-1  | output"; return 0 ;;
+        stderr) echo "$server-1  | output from $server" >&2; return 0 ;;
+        mixed) echo "WARN[0000] Compose warning" >&2 ;;
+      esac
+      echo "$server-1  | output from $server"
+      if [[ "${LOG_FAIL:-}" == "$server" ]]; then return 9; fi ;;
     *" load-runner --server "*)
       while [[ "$1" != --server ]]; do shift; done
       local server=$2
@@ -55,8 +70,8 @@ docker() {
           esac ;;
         dropped) stages="${stages/\"alive\":1/\"alive\":0}" ;;
       esac
-      printf '{"server":"%s","joins":[{"bot":"load000","ms":5}],"stages":%s,"errors":%s}\n' \
-        "${IDENTITY:-$server}" "$stages" "${ERRORS:-[]}" > "$COAGULATE_LOAD_OUT/$server.json"
+      printf '{"server":"%s","joins":[{"bot":"load000","ms":%s}],"stages":%s,"errors":%s}\n' \
+        "${IDENTITY:-$server}" "${JOIN_MS:-5}" "$stages" "${ERRORS:-[]}" > "$COAGULATE_LOAD_OUT/$server.json"
       return "$code" ;;
   esac
 }
@@ -112,6 +127,28 @@ grep -q '"coagulate":' "$root/stdout"
 for server in java-ref coagulate; do
   other=java-ref
   if [[ "$server" == java-ref ]]; then other=coagulate; fi
+  for mode in warning blank prefix other; do
+    LOAD_SERVERS="$server" LOG_MODE="$mode" check 1
+    out="$(cat "$root/output")"
+    test -f "$out/$server.log.incomplete"
+    grep -q "Incomplete server log: $server.log" "$out/summary.json"
+    if [[ "$mode" == warning ]]; then grep -q "Compose warning" "$out/$server.log"; fi
+  done
+  for mode in stderr mixed; do
+    LOAD_SERVERS="$server" LOG_MODE="$mode" check 0
+    out="$(cat "$root/output")"
+    test ! -e "$out/$server.log.incomplete"
+    grep -q "output from $server" "$out/$server.log"
+    if [[ "$mode" == mixed ]]; then grep -q "Compose warning" "$out/$server.log"; fi
+  done
+  LOAD_SERVERS="java-ref coagulate" LOG_FAIL="$server" check 1
+  out="$(cat "$root/output")"
+  grep -q "output from $server" "$out/$server.log"
+  grep -q "Incomplete server log: $server.log" "$out/summary.json"
+  grep -Fq "\"${other}_errors\": []" "$out/summary.json"
+  grep -q "\"$server\":" "$out/summary.json"
+  LOAD_SERVERS="java-ref coagulate" EMPTY_LOG="$server" check 1
+  grep -q "Incomplete server log: $server.log" "$root/stdout"
   for code in 124 137; do
     LOAD_SERVERS="java-ref coagulate" FAILED_SERVER="$server" RUNNER_STATUS="$code" check 1
     out="$(cat "$root/output")"
@@ -122,6 +159,15 @@ for server in java-ref coagulate; do
     grep -Fq "\"${other}_errors\": []" "$out/summary.json"
   done
 done
+LOAD_SERVERS="java-ref coagulate" STOP_FAIL=java-ref check 7
+grep -q ' stop java-ref' "$root/calls"
+grep -q ' logs --no-color java-ref' "$root/calls"
+test "$(grep -c ' up ' "$root/calls")" = 1
+grep -q ' down -v' "$root/calls"
+grep -q 'Incomplete server log: java-ref.log' "$root/stdout"
+FAILED_SERVER=java-ref RUNNER_STATUS=124 LOG_FAIL=java-ref check 1
+grep -q 'Load runner exited with code 124' "$root/stdout"
+grep -q 'Incomplete server log: java-ref.log' "$root/stdout"
 MISSING=java-ref FAILED_SERVER=java-ref RUNNER_STATUS=124 check 1
 grep -q 'Load runner exited with code 124' "$root/stdout"
 grep -q 'java-ref.json' "$root/stdout"
@@ -158,6 +204,9 @@ REPORT=stage_reset LOAD_STAGES=1,1 check 1
 grep -q 'late_ticks decreased in stage 2' "$root/stderr"
 REPORT=steady check 0
 grep -q '"late_ticks": 7' "$root/stdout"
+JOIN_MS=false check 1
+grep -q 'Invalid join duration for load000' "$root/stderr"
+JOIN_MS=0 check 0
 ERRORS='["join failed"]' check 1
 grep -q 'join failed' "$root/stdout"
 LOAD_STAGES=1,2 check 1

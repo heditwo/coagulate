@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from harness.diff import parity_advancements as criteria, parity_lab, parity_map, plan
+from harness.diff.parity_fixtures import flat_steps
 
 
 class InventoryCriteriaTest(unittest.TestCase):
@@ -26,20 +27,17 @@ class InventoryCriteriaTest(unittest.TestCase):
         self.steps = self.result["steps"]
 
     def diamond_lane(self, case):
-        steps = plan.expected(case)
+        steps = flat_steps(case)
         grant = None
-        clock = 34
+        clock = plan.FREEZE_TIME
         joined = False
         for step in steps:
             command = step["input"]
-            output = step.get("expect")
+            output = step["output"]
             if command == "tick step 1":
                 clock += 1
             if command == "time query gametime":
                 output = f"The game time is {clock} tick(s)"
-            elif step["phase"] == "prelude":
-                _, name, value = command.split()
-                output = f"Game rule {name} is now set to {value}"
             elif step["kind"] == "join":
                 joined = True
                 output = {"spawned": True, "whitelist": "Added Probe to the whitelist"}
@@ -133,8 +131,8 @@ class InventoryCriteriaTest(unittest.TestCase):
         self.assertEqual(self.read(self.case, self.owners, self.result),
                          dict(zip(parity_map.planned_reads(self.row), (False, True))))
         for i, change in [(0, {"output": None}), (3, {"output": "Unknown command"}),
-                          (self.grant, {"output": "Unknown item"}), (last, {"end_game_time": "The game time is 34 tick(s)"}),
-                          (first + 1, {"output": "The game time is 35 tick(s)"}), (-1, {"output": "Failed"})]:
+                          (self.grant, {"output": "Unknown item"}), (last, {"end_game_time": f"The game time is {plan.FREEZE_TIME} tick(s)"}),
+                          (first + 1, {"output": f"The game time is {plan.FREEZE_TIME + 1} tick(s)"}), (-1, {"output": "Failed"})]:
             with patch.dict(self.steps[i], change), self.assertRaises(ValueError):
                 self.read(self.case, self.owners, self.result)
         with patch.dict(self.steps[last], output="Unknown command"):
@@ -144,7 +142,7 @@ class InventoryCriteriaTest(unittest.TestCase):
         clock = next(step for step in self.steps
                      if step["phase"] != "prelude" and step["input"] == "time query gametime")
         for step in (clock, self.steps[self.grant]):
-            for barrier in (None, "The game time is 35 tick(s)"):
+            for barrier in (None, f"The game time is {plan.FREEZE_TIME + 1} tick(s)"):
                 with self.subTest(command=step["input"], barrier=barrier), patch.dict(step):
                     if barrier is None:
                         del step["end_game_time"]

@@ -109,9 +109,25 @@ pub struct Entry {
 }
 
 /// A compound tag: named values in insertion order. A key occurs at most one time.
+///
+/// Vanilla's CompoundTag is a java.util.HashMap, whose key order depends on its past puts and
+/// removals. `table` is the slot count from the size rule alone (0 before the first put). After
+/// the first removal, `history` keeps the new keys and removals in order, so that the order can
+/// be replayed with tree bins; a very long history is dropped and only `table` stays.
 pub struct Compound {
     priv entries: Vec<Entry>
+    priv table: u64 = 0
+    priv history: Vec<KeyEvent> = []
+    priv history_dropped: bool = false
 }
+
+/// A new key put into a compound, or a key removed from it.
+pub struct KeyEvent {
+    pub key: str
+    pub removed: bool
+}
+
+priv const HISTORY_LIMIT: u64 = 4096
 
 /// The tag type of `t`.
 pub fn Tag.kind(t: Tag) -> TagType {
@@ -219,6 +235,31 @@ pub fn Compound.new() -> Compound {
     Compound { entries: [] }
 }
 
+/// An empty compound whose HashMap already has `table` slots (a power of two), for a copy that
+/// keeps the key order of its source.
+pub fn Compound.with_java_table(table: u64) -> Compound {
+    Compound { entries: [], table }
+}
+
+/// The new keys and removals since the compound was made, in order, starting with the keys it
+/// had at its first removal. Empty when no key was removed (the entries are the put order) or
+/// when the history became too long.
+pub fn Compound.key_history(c: Compound) -> [KeyEvent] {
+    c.history.view_of()
+}
+
+/// The HashMap slot count for the key order: 16 for a compound that never had a put.
+pub fn Compound.java_table(c: Compound) -> u64 {
+    if c.table == 0 { 16 } else { c.table }
+}
+
+/// HashMap.resize: 16 slots at the first put, then double when the size passes 3/4 of them.
+priv fn grown_table(table: u64, size: u64) -> u64 {
+    let t: u64 = if table == 0 { 16 } else { table }
+    while size * 4 > t * 3 { t *= 2 }
+    t
+}
+
 /// The number of entries.
 pub fn Compound.len(c: Compound) -> u64 {
     c.entries.len()
@@ -236,7 +277,7 @@ pub fn Compound.entries(c: Compound) -> [Entry] {
 
 /// The entries in insertion order, by move.
 pub fn Compound.into_entries(move c: Compound) -> Vec<Entry> {
-    let Compound { entries } = c
+    let Compound { entries, .. } = c
     entries
 }
 
@@ -262,17 +303,64 @@ pub fn Compound.get(c: Compound, key: str) -> Option<view Tag> {
 }
 
 /// Sets the value for `key`. An existing entry keeps its position; a new entry goes at the end.
+/// FloatTag.valueOf: the shared positive ZERO for both zeros, so a tag never holds -0.0.
+pub fn Tag.float(value: f32) -> Tag {
+    if value == 0.0 { .Float { value: 0.0 } } else { .Float { value } }
+}
+
+/// DoubleTag.valueOf: the shared positive ZERO for both zeros, so a tag never holds -0.0.
+pub fn Tag.double(value: f64) -> Tag {
+    if value == 0.0 { .Double { value: 0.0 } } else { .Double { value } }
+}
+
+// Other packages build Float and Double variants directly (Rotation and Motion lists too), so the
+// compound keeps vanilla's valueOf rule for them where they enter it.
+priv fn without_negative_zero(move value: Tag) -> Tag {
+    if value is .Float { value: f } { return Tag.float(f) }
+    if value is .Double { value: d } { return Tag.double(d) }
+    if value is .List { kind, items } {
+        if kind == .Float || kind == .Double {
+            let fixed: Vec<Tag> = []
+            for item in items { fixed.push(without_negative_zero(item.clone())) }
+            return .List { kind, items: fixed }
+        }
+    }
+    value
+}
+
 pub fn Compound.put(mut c: Compound, key: str, move value: Tag) {
+    let value = without_negative_zero(move value)
     if c.index_of(key) is .Some(i) {
         c.entries[i].value = value
     } else {
         c.entries.push(Entry { key: key.clone(), value })
+        c.table = grown_table(c.table, c.entries.len())
+        if !c.history.is_empty() { c.record(KeyEvent { key: key.clone(), removed: false }) }
     }
+}
+
+priv fn Compound.record(mut c: Compound, move event: KeyEvent) {
+    if c.history.len() >= HISTORY_LIMIT {
+        c.history = []
+        c.history_dropped = true
+        return
+    }
+    c.history.push(event)
 }
 
 /// Removes the entry for `key` and gives its value. The other entries keep their order.
 pub fn Compound.remove(mut c: Compound, key: str) -> Option<Tag> {
     let .Some(i) = c.index_of(key) else { return .None }
+    if !c.history_dropped {
+        if c.history.is_empty() {
+            if c.entries.len() >= HISTORY_LIMIT {
+                c.history_dropped = true
+            } else {
+                for e in c.entries { c.history.push(KeyEvent { key: e.key.clone(), removed: false }) }
+            }
+        }
+        if !c.history_dropped { c.record(KeyEvent { key: key.clone(), removed: true }) }
+    }
     let entry: Entry = c.entries.remove(i) catch { NotFound { .. } => return .None }
     .Some(entry.value)
 }
@@ -287,7 +375,10 @@ priv fn compound_push_unchecked(mut c: Compound, move key: str, move value: Tag)
 /// "last wins" as in vanilla, in O(n log n) time so that hostile input cannot make it slow.
 priv fn compound_remove_duplicates(mut c: Compound) {
     let n: u64 = c.entries.len()
-    if n < 2 { return }
+    if n < 2 {
+        c.table = grown_table(c.table, n)
+        return
+    }
     let order: Vec<u64> = [i for i in 0..n]
     order.sort_by { (a: u64, b: u64) -> Ordering =>
         let by_key: Ordering = std.bytes.cmp(c.entries[a].key, c.entries[b].key)
@@ -315,13 +406,17 @@ priv fn compound_remove_duplicates(mut c: Compound) {
         }
         i = j
     }
-    if !duplicates { return }
+    if !duplicates {
+        c.table = grown_table(c.table, n)
+        return
+    }
     let old: Vec<Entry> = std.mem.replace(mut c.entries, [])
     let at: u64 = 0
     for e in move old {
         if keep[at] { c.entries.push(e) }
         at += 1
     }
+    c.table = grown_table(c.table, c.entries.len())
 }
 
 pub fn Compound.put_byte(mut c: Compound, key: str, value: i8) { c.put(key, .Byte { value }) }
@@ -329,8 +424,8 @@ pub fn Compound.put_bool(mut c: Compound, key: str, value: bool) { c.put(key, Ta
 pub fn Compound.put_short(mut c: Compound, key: str, value: i16) { c.put(key, .Short { value }) }
 pub fn Compound.put_int(mut c: Compound, key: str, value: i32) { c.put(key, .Int { value }) }
 pub fn Compound.put_long(mut c: Compound, key: str, value: i64) { c.put(key, .Long { value }) }
-pub fn Compound.put_float(mut c: Compound, key: str, value: f32) { c.put(key, .Float { value }) }
-pub fn Compound.put_double(mut c: Compound, key: str, value: f64) { c.put(key, .Double { value }) }
+pub fn Compound.put_float(mut c: Compound, key: str, value: f32) { c.put(key, Tag.float(value)) }
+pub fn Compound.put_double(mut c: Compound, key: str, value: f64) { c.put(key, Tag.double(value)) }
 pub fn Compound.put_string(mut c: Compound, key: str, value: str) { c.put(key, Tag.string(value)) }
 
 /// The value of a byte, short, int or long entry as `i64`.

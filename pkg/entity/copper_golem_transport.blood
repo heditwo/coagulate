@@ -1,0 +1,467 @@
+namespace entity
+
+priv fn transport_positions(b: Brain, key: str) -> Vec<GlobalPos> {
+    match b.memories.get(mem(key)) {
+        .Some(.GlobalList(list)) => list,
+        _ => [],
+    }
+}
+
+priv fn forget_chests(mut b: Brain) {
+    b.memories.erase(mem("visited_block_positions"))
+    b.memories.erase(mem("unreachable_transport_block_positions"))
+}
+
+priv fn stop_targeting(mut e: Entity, mut b: Brain, mut s: CopperGolemState) {
+    s.interaction_ticks = 0
+    s.target = .None
+    nav_stop(mut e)
+    b.memories.erase(mem("walk_target"))
+}
+
+priv fn transport_cooldown(mut e: Entity, mut b: Brain, mut s: CopperGolemState) {
+    stop_targeting(mut e, mut b, mut s)
+    b.memories.set(mem("transport_items_cooldown_ticks"), .Int(140))
+    forget_chests(mut b)
+}
+
+priv fn start_travelling(mut e: Entity, mut s: CopperGolemState) {
+    s.opened_chest = .None
+    set_copper_golem_action(mut e, 0)
+    s.queued = false
+    s.interaction = 0
+    s.interaction_ticks = 0
+    s.pending_interaction = false
+}
+
+priv fn EntityWorld.remember_chest(w: EntityWorld, mut e: Entity, mut b: Brain, mut s: CopperGolemState, p: core.BlockPos, unreachable: bool) {
+    let here = GlobalPos { dimension: w.env.dimension.clone(), pos: p }
+    let visits = transport_positions(b, "visited_block_positions")
+    if unreachable {
+        let failed = transport_positions(b, "unreachable_transport_block_positions")
+        if !failed.contains(here) { failed.push(here.clone()) }
+        if failed.len() > 50 { transport_cooldown(mut e, mut b, mut s); return }
+        let kept: Vec<GlobalPos> = []
+        for v in visits { if v != here { kept.push(v.clone()) } }
+        b.memories.set_with_ttl(mem("visited_block_positions"), .GlobalList(kept), 6000)
+        b.memories.set_with_ttl(mem("unreachable_transport_block_positions"), .GlobalList(failed), 6000)
+    } else {
+        if !visits.contains(here) { visits.push(here) }
+        if visits.len() > 10 { transport_cooldown(mut e, mut b, mut s); return }
+        b.memories.set_with_ttl(mem("visited_block_positions"), .GlobalList(visits), 6000)
+    }
+}
+
+priv fn EntityWorld.chest_blocked(w: EntityWorld, lvl: world.Level, p: core.BlockPos) -> bool {
+    if vanilla.block.flag(blocks.get(lvl, p.x, p.y + 1, p.z), .RedstoneConductor) { return true }
+    for id in w.entities_in(core.Aabb.from_block(p.x, p.y + 1, p.z), -1) {
+        let .Some(cat) = w.get(id) else { continue }
+        if cat.type_id == vanilla.id.entity_type.CAT && is_in_sitting_pose(cat) { return true }
+    }
+    false
+}
+
+priv fn chest_partner(lvl: world.Level, p: core.BlockPos, state: u32) -> Option<core.BlockPos> {
+    let part = blocks.prop(state, "type")
+    if part == "single" { return .None }
+    let (dx, dz) = gameplay.chest_connected_offset(state)
+    let q = p.offset(dx, 0, dz)
+    let other = blocks.get(lvl, q.x, q.y, q.z)
+    if block_of(state) != block_of(other) || blocks.prop(state, "facing") != blocks.prop(other, "facing") { return .None }
+    if blocks.prop(other, "type") != (if part == "left" { "right" } else { "left" }) { return .None }
+    if gameplay.peek_block_entity(lvl, q.x, q.y, q.z).is_none() { return .None }
+    .Some(q)
+}
+
+priv fn EntityWorld.wanted_chest(mut w: EntityWorld, state: u32, pickup: bool) -> bool {
+    if pickup { return w.tags.has(vanilla.Registry.BLOCK, "copper_chests", block_of(state)) }
+    block_is(state, vanilla.id.block.CHEST) || block_is(state, vanilla.id.block.TRAPPED_CHEST)
+}
+
+// A block entity survives a state change of its block and a change between copper chests
+// (CopperChestBlock.shouldChangedStateKeepBlockEntity); any other block change replaces it.
+priv fn EntityWorld.kept_chest_entity(mut w: EntityWorld, stored: u32, now: u32) -> bool {
+    if block_of(stored) == block_of(now) { return true }
+    w.tags.has(vanilla.Registry.BLOCK, "copper_chests", block_of(stored)) && w.tags.has(vanilla.Registry.BLOCK, "copper_chests", block_of(now))
+}
+
+priv fn EntityWorld.find_transport_chest(mut w: EntityWorld, lvl: world.Level, e: Entity, b: Brain) -> Option<(core.BlockPos, u32)> {
+    let passenger = e.vehicle.is_some()
+    let horizontal: i32 = if passenger { 1 } else { 32 }
+    let vertical: i32 = if passenger { 1 } else { 8 }
+    let radius = (horizontal >> 4) + 1
+    let origin = block_pos_of(e)
+    let area = core.Aabb.from_block(origin.x, origin.y, origin.z).inflate(horizontal.to_f64(), vertical.to_f64(), horizontal.to_f64())
+    let excluded: Vec<core.BlockPos> = []
+    for key in ["visited_block_positions", "unreachable_transport_block_positions"] {
+        for g in transport_positions(b, key) {
+            if g.dimension == w.env.dimension { excluded.push(g.pos) }
+        }
+    }
+    let pickup = e.item_in_slot(SLOT_MAINHAND).is_empty()
+    let best: Option<(core.BlockPos, u32)> = .None
+    let distance = std.f64.MAX
+    let span = (radius * 2 + 1).to_u64()
+    for iz in 0..span {
+        let cz = (origin.z >> 4) - radius + iz.to_i32()
+        for ix in 0..span {
+            let cx = (origin.x >> 4) - radius + ix.to_i32()
+            let .Some(chunk) = lvl.chunks.get_view(world.chunk_key(cx, cz)) else { continue }
+            if chunk.block_entities.is_empty() { continue }
+            // LevelChunk.getBlockEntities: the live map in its fastutil order, without pending entries.
+            let positions: Vec<(i32, i32, i32)> = []
+            for pos in chunk.block_entity_order.live_order() {
+                if chunk.pending_block_entities.contains(pos) { continue }
+                if chunk.block_entities.contains(world.block_entity_key(pos.0, pos.1, pos.2)) { positions.push(pos) }
+            }
+            for (x, y, z) in positions {
+                if !area.contains(x.to_f64(), y.to_f64(), z.to_f64()) { continue }
+                let p = core.BlockPos { x, y, z }
+                let d = block_center(p).distance_to_sqr(e.pos)
+                if d >= distance || excluded.contains(p) { continue }
+                let state = blocks.get(lvl, x, y, z)
+                if !w.wanted_chest(state, pickup) || w.chest_blocked(lvl, p) { continue }
+                let .Some(be) = chunk.block_entities.get_view(world.block_entity_key(x, y, z)) else { continue }
+                if be.kind != "minecraft:chest" && be.kind != "minecraft:trapped_chest" { continue }
+                if be.data.get_compound("lock") is .Some(lock) && !lock.is_empty() { continue }
+                if chest_partner(lvl, p, state) is .Some(q) {
+                    if excluded.contains(q) || w.chest_blocked(lvl, q) { continue }
+                }
+                distance = d
+                best = .Some((p, state))
+            }
+        }
+    }
+    best
+}
+
+priv fn interaction_range(e: Entity) -> f64 {
+    if e.mob.nav.path is .Some(path) && path.is_done() { 1.0 } else { 0.5 }
+}
+
+priv fn EntityWorld.within_chest_range(mut w: EntityWorld, e: Entity, p: core.BlockPos, state: u32, from: core.Vec3, range: f64) -> bool {
+    let shape = w.collision_shape(state)
+    let bounds = core.aabb(w.shapes.min(shape, .X), w.shapes.min(shape, .Y), w.shapes.min(shape, .Z), w.shapes.max(shape, .X), w.shapes.max(shape, .Y), w.shapes.max(shape, .Z))
+    let box = bounds.inflate(range, 0.5, range).offset(p.x.to_f64(), p.y.to_f64(), p.z.to_f64())
+    let body = core.aabb(from.x, from.y, from.z, from.x, from.y, from.z).inflate(e.bb.xsize() * 0.5, e.bb.ysize() * 0.5, e.bb.zsize() * 0.5)
+    box.intersects(body)
+}
+
+priv fn chest_path_end(path: Path, fallback: core.Vec3) -> core.Vec3 {
+    if path.nodes.is_empty() { return fallback }
+    let end = path.nodes[path.nodes.len() - 1]
+    v3(end.x.to_f64() + 0.5, end.y.to_f64(), end.z.to_f64() + 0.5)
+}
+
+priv fn EntityWorld.valid_chest_path(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, p: core.BlockPos, state: u32) -> bool {
+    let path: Option<Path> = if e.mob.nav.path.is_none() { w.nav_create_path(mut lvl, mut e, (p.x, p.y, p.z), 0) } else { .None }
+    let missing = path.is_none() && e.mob.nav.path.is_none()
+    let from = match e.mob.nav.path {
+        .Some(route) => chest_path_end(route, e.pos),
+        .None => match path {
+            .Some(route) => chest_path_end(route, e.pos),
+            .None => e.pos,
+        },
+    }
+    from.y += e.bb.ysize() * 0.5
+    if !w.within_chest_range(e, p, state, from, interaction_range(e)) { return missing }
+    let center = block_center(p)
+    for dir in 0u64..6 {
+        let to = v3(center.x + blocks.dx(dir).to_f64() * 0.5, center.y + blocks.dy(dir).to_f64() * 0.5, center.z + blocks.dz(dir).to_f64() * 0.5)
+        let hit = w.clip(mut lvl, from, to, .Collider, .None)
+        if !hit.miss && hit.x == p.x && hit.y == p.y && hit.z == p.z { return true }
+    }
+    false
+}
+
+priv fn EntityWorld.valid_transport_target(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut s: CopperGolemState) -> bool {
+    let .Some(p) = s.target else { return false }
+    let pickup = e.item_in_slot(SLOT_MAINHAND).is_empty()
+    if !w.wanted_chest(s.target_state, pickup) || !w.kept_chest_entity(s.target_state, blocks.get(lvl, p.x, p.y, p.z)) { return false }
+    if gameplay.peek_block_entity(lvl, p.x, p.y, p.z).is_none() || w.chest_blocked(lvl, p) { return false }
+    if s.queued || s.interaction_ticks > 0 || w.valid_chest_path(mut lvl, mut e, p, s.target_state) { return true }
+    w.remember_chest(mut e, mut b, mut s, p, true)
+    false
+}
+
+priv fn stop_at_chest(mut e: Entity) {
+    nav_stop(mut e)
+    e.living.xxa = 0.0
+    e.living.yya = 0.0
+    mob_set_speed(mut e, 0.0)
+    e.delta = v3(0.0, e.delta.y, 0.0)
+}
+
+priv fn EntityWorld.chest_busy(w: EntityWorld, lvl: world.Level, p: core.BlockPos, state: u32) -> bool {
+    let partner = chest_partner(lvl, p, state)
+    let users = lvl.open_count(p.x, p.y, p.z)
+    if partner is .Some(q) { users = std.num.max(users, lvl.open_count(q.x, q.y, q.z)) }
+    // A stale lid count can persist after a golem leaves and before the opener recheck.
+    for id in w.entities_in(core.Aabb.from_block(p.x, p.y, p.z).inflate_all(7.0), -1) {
+        let .Some(other) = w.get(id) else { continue }
+        let .Some(s) = other.copper_golem else { continue }
+        if s.opened_chest == .Some(p) || partner.is_some() && s.opened_chest == partner { return true }
+        if (s.counted_chest == .Some(p) || s.counted_partner == .Some(p)) && w.game_time < s.recheck { users -= 1 }
+    }
+    users > 0
+}
+
+pub fn EntityWorld.copper_golem_extra_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: CopperGolemBehavior, time: i64) -> bool { !is_leashed(e) }
+
+pub fn EntityWorld.copper_golem_start(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: CopperGolemBehavior, time: i64) {
+    n.end_timestamp = std.i64.MAX
+    e.mob.nav.can_path_below_surface = true
+}
+
+pub fn EntityWorld.copper_golem_can_still_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: CopperGolemBehavior, time: i64) -> bool {
+    !b.memories.has(mem("transport_items_cooldown_ticks")) && !b.memories.has(mem("is_panicking")) && !is_panicking(e) && !is_leashed(e)
+}
+
+pub fn EntityWorld.copper_golem_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: CopperGolemBehavior, time: i64) {
+    let s = copper_golem_state(e)
+    if !w.valid_transport_target(mut lvl, mut e, mut b, mut s) {
+        stop_targeting(mut e, mut b, mut s)
+        if w.find_transport_chest(lvl, e, b) is .Some(target) {
+            s.target = .Some(target.0)
+            s.target_state = target.1
+            start_travelling(mut e, mut s)
+            w.remember_chest(mut e, mut b, mut s, target.0, false)
+        } else {
+            transport_cooldown(mut e, mut b, mut s)
+        }
+        if s.target.is_none() {
+            start_travelling(mut e, mut s)
+            e.mob.nav.can_path_below_surface = false
+        }
+    } else if s.target is .Some(p) {
+        w.approach_chest(lvl, mut e, mut b, mut s, p)
+    }
+    set_copper_golem_state(mut e, s)
+}
+
+priv fn EntityWorld.approach_chest(mut w: EntityWorld, lvl: world.Level, mut e: Entity, mut b: Brain, mut s: CopperGolemState, p: core.BlockPos) {
+    if s.queued {
+        if w.chest_busy(lvl, p, s.target_state) { return }
+        s.queued = false
+        set_walk_and_look_block(mut b, p, 1.0, 0)
+    }
+    let center = v3(e.pos.x, e.pos.y + e.bb.ysize() * 0.5, e.pos.z)
+    if s.interaction_ticks == 0 {
+        if w.within_chest_range(e, p, s.target_state, center, 3.0) && w.chest_busy(lvl, p, s.target_state) {
+            stop_at_chest(mut e)
+            s.queued = true
+            return
+        }
+        if !w.within_chest_range(e, p, s.target_state, center, interaction_range(e)) {
+            set_walk_and_look_block(mut b, p, 1.0, 0)
+            return
+        }
+    }
+    if !w.within_chest_range(e, p, s.target_state, center, 2.0) {
+        start_travelling(mut e, mut s)
+        return
+    }
+    s.interaction_ticks += 1
+    look_at_block(mut b, p)
+    stop_at_chest(mut e)
+    // The block host is available after the living tick, in the same server tick.
+    s.pending_interaction = s.interaction_ticks == 1 || s.interaction_ticks == 9 || s.interaction_ticks == 60
+}
+
+pub fn EntityWorld.copper_golem_stop(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: CopperGolemBehavior, time: i64) {
+    let s = copper_golem_state(e)
+    start_travelling(mut e, mut s)
+    set_copper_golem_state(mut e, s)
+    e.mob.nav.can_path_below_surface = false
+}
+
+priv fn chest_parts(lvl: world.Level, p: core.BlockPos, state: u32) -> Vec<core.BlockPos> {
+    let .Some(q) = chest_partner(lvl, p, state) else { return [p] }
+    if blocks.prop(state, "type") == "right" { [p, q] } else { [q, p] }
+}
+
+priv fn EntityWorld.chest_hinge(mut w: EntityWorld, e: Entity, p: core.BlockPos, state: u32, open: bool) {
+    let part = blocks.prop(state, "type")
+    let center = block_center(p)
+    if part != "left" {
+        let pos = center
+        if part == "right" {
+            let (dx, dz) = gameplay.chest_connected_offset(state)
+            pos.x += dx.to_f64() * 0.5
+            pos.z += dz.to_f64() * 0.5
+        }
+        let sound = gameplay.chest_sound(vanilla.block.name(block_of(state)) ?? "", open)
+        let pitch = w.random.next_float() * 0.1f32 + 0.9f32
+        w.out.push(.Near { x: pos.x, y: pos.y, z: pos.z, range: 16.0, except: 0, event: .Sound { sound: sound_named(sound), source: sound_source("blocks"), pos, volume: 0.5, pitch, seed: .None } })
+    }
+    let event = if open { vanilla.id.game_event.CONTAINER_OPEN } else { vanilla.id.game_event.CONTAINER_CLOSE }
+    w.entity_game_event_at(e, event, center, .None)
+}
+
+priv fn EntityWorld.chest_count(mut w: EntityWorld, mut lvl: world.Level, mut cx: blocks.Context, e: Entity, p: core.BlockPos, change: i32) needs { blocks.Host } {
+    let state = blocks.get(lvl, p.x, p.y, p.z)
+    let id = block_of(state)
+    if !w.wanted_chest(state, true) && !w.wanted_chest(state, false) { return }
+    if gameplay.peek_block_entity(lvl, p.x, p.y, p.z).is_none() { return }
+    let old = lvl.open_count(p.x, p.y, p.z)
+    // ContainerOpenersCounter lets a stop without a start go below zero.
+    let count = old + change
+    lvl.set_open_count(p.x, p.y, p.z, count)
+    if change > 0 && old == 0 || change < 0 && count == 0 { w.chest_hinge(e, p, state, change > 0) }
+    if change > 0 && old == 0 { lvl.schedule_block_tick(p.x, p.y, p.z, id, 5, world.PRIORITY_NORMAL) }
+    cx.block_event(p.x, p.y, p.z, id, 1, count)
+    if id == vanilla.id.block.TRAPPED_CHEST {
+        cx.set_opener_count(p.x, p.y, p.z, count)
+        if old != count {
+            w.before_block_code(mut lvl, e)
+            cx.update_neighbors_at(mut lvl, p.x, p.y, p.z, id)
+            cx.update_neighbors_at(mut lvl, p.x, p.y - 1, p.z, id)
+            w.borrow_random(lvl)
+        }
+    }
+}
+
+// The chest's scheduled tick (ChestBlock.tick) rechecks its openers: pkg/gameplay counts the
+// golems that this registry names. CompoundContainer inherits the empty user list, so the halves
+// of a double chest close at the first recheck after the golem has left.
+priv fn sync_container_user(lvl: world.Level, mut cx: blocks.Context, e: Entity, s: CopperGolemState) {
+    if s.opened_chest is .Some(p) && !e.is_removed() {
+        cx.set_container_user(e.id, blocks.ContainerUser { x: p.x, y: p.y, z: p.z, bounds: e.bb, range: 3.0, time: lvl.game_time })
+        return
+    }
+    cx.remove_container_user(e.id)
+}
+
+// The recheck chain ticks every five ticks from the first open, in the block phase before the
+// entities: a golem that has left is no longer counted from the recheck on.
+priv fn EntityWorld.age_counted_chest(w: EntityWorld, e: Entity, mut s: CopperGolemState) {
+    if s.counted_chest.is_none() || w.game_time < s.recheck { return }
+    if s.opened_chest.is_some() && !e.is_removed() {
+        s.recheck = w.game_time.wrapping_add(5)
+        return
+    }
+    s.counted_chest = .None
+    s.counted_partner = .None
+}
+
+priv fn chest_stacks(mut lvl: world.Level, mut cx: blocks.Context, sch: component.Schemas, p: core.BlockPos) -> Vec<component.Stack> needs { blocks.Host } {
+    blocks.GameplayHost.unpack_loot_table(mut cx, mut lvl, p.x, p.y, p.z, .None)
+    let .Some(be) = gameplay.peek_block_entity(lvl, p.x, p.y, p.z) else { return [] }
+    world.stacks_from_data(sch, be.data, 27)
+}
+
+// The initial animation is a prediction. Players and hoppers can change the
+// contents before tick 60, so the transfer must test the live contents again.
+priv fn chest_action(mut lvl: world.Level, mut cx: blocks.Context, sch: component.Schemas, parts: [core.BlockPos], hand: component.Stack) -> i32 needs { blocks.Host } {
+    let empty = true
+    for p in parts {
+        for st in chest_stacks(mut lvl, mut cx, sch, p) {
+            if st.is_empty() { continue }
+            if hand.is_empty() { return 1 }
+            empty = false
+            if st.item == hand.item { return 3 }
+        }
+    }
+    if hand.is_empty() { 2 } else if empty { 3 } else { 4 }
+}
+
+priv fn transfer_chest_items(mut lvl: world.Level, mut cx: blocks.Context, sch: component.Schemas, mut e: Entity, parts: [core.BlockPos], action: i32) -> bool needs { blocks.Host } {
+    if action != 1 && action != 3 { return false }
+    let hand = e.item_in_slot(SLOT_MAINHAND)
+    for p in parts {
+        let items = chest_stacks(mut lvl, mut cx, sch, p)
+        for i in 0..items.len() {
+            let st = items[i].clone()
+            let next = if action == 1 {
+                if st.is_empty() { continue }
+                let take = std.num.min(16, st.count)
+                hand = st.with_count(take)
+                st.with_count(st.count - take)
+            } else if st.is_empty() {
+                let placed = hand.clone()
+                hand = component.Stack.empty()
+                placed
+            } else {
+                if !component.same_item_same_components(st, hand) { continue }
+                let space = stack_max_size(st) - st.count
+                if space <= 0 { continue }
+                let add = std.num.min(space, hand.count)
+                hand = hand.with_count(hand.count - add)
+                st.with_count(st.count + add)
+            }
+            blocks.GameplayHost.container_set_item(mut cx, mut lvl, p.x, p.y, p.z, i.to_i32(), gameplay.stack_compound(sch, next))
+            if action == 1 || hand.is_empty() { break }
+        }
+        if action == 1 && !hand.is_empty() || action == 3 && hand.is_empty() { break }
+    }
+    if action == 1 { set_item_slot_and_drop_when_killed(mut e, SLOT_MAINHAND, hand.clone()) }
+    for p in parts { gameplay.block_entity_changed(mut cx, mut lvl, p.x, p.y, p.z) }
+    if action == 3 { e.set_item_slot(SLOT_MAINHAND, if hand.is_empty() { component.Stack.empty() } else { hand.clone() }) }
+    action == 1 || hand.is_empty()
+}
+
+priv fn chest_interaction_sound(action: i32) -> str {
+    match action {
+        1 => "minecraft:entity.copper_golem.no_item_get",
+        2 => "minecraft:entity.copper_golem.no_item_no_get",
+        3 => "minecraft:entity.copper_golem.item_drop",
+        _ => "minecraft:entity.copper_golem.item_no_drop",
+    }
+}
+
+priv fn EntityWorld.interact_with_chest(mut w: EntityWorld, mut lvl: world.Level, mut cx: blocks.Context, mut e: Entity, mut b: Brain, mut s: CopperGolemState, p: core.BlockPos) needs { blocks.Host } {
+    let ticks = s.interaction_ticks
+    let parts = chest_parts(lvl, p, s.target_state)
+    for q in parts {
+        if w.chest_blocked(lvl, q) {
+            if ticks != 9 { stop_targeting(mut e, mut b, mut s) }
+            return
+        }
+    }
+    if ticks == 9 {
+        w.entity_sound_at(e, chest_interaction_sound(s.interaction), 1.0, 1.0)
+        return
+    }
+    if ticks == 60 {
+        if parts.len() == 1 && s.opened_chest == .Some(p) {
+            w.chest_count(mut lvl, mut cx, e, p, -1)
+            s.counted_chest = .None
+        }
+        s.opened_chest = .None
+    }
+    let sch = w.take_schemas()
+    w.before_block_code(mut lvl, e)
+    let action = chest_action(mut lvl, mut cx, sch, parts.view_of(), e.item_in_slot(SLOT_MAINHAND))
+    if ticks == 1 {
+        w.borrow_random(lvl)
+        s.interaction = action
+        for q in parts { w.chest_count(mut lvl, mut cx, e, q, 1) }
+        s.counted_chest = .Some(parts[0])
+        s.counted_partner = if parts.len() > 1 { .Some(parts[1]) } else { .None }
+        s.recheck = w.game_time.wrapping_add(5)
+        s.opened_chest = .Some(p)
+        set_copper_golem_action(mut e, action)
+    } else {
+        let success = transfer_chest_items(mut lvl, mut cx, sch, mut e, parts.view_of(), action)
+        w.borrow_random(lvl)
+        stop_targeting(mut e, mut b, mut s)
+        if success { forget_chests(mut b) }
+        start_travelling(mut e, mut s)
+    }
+    w.put_schemas(sch)
+}
+
+pub fn EntityWorld.copper_chest_post_tick(mut w: EntityWorld, mut lvl: world.Level, mut cx: blocks.Context, mut e: Entity) needs { blocks.Host } {
+    let s = copper_golem_state(e)
+    w.age_counted_chest(e, mut s)
+    if s.pending_interaction {
+        s.pending_interaction = false
+        if s.target is .Some(p) && std.mem.take(mut e.brain) is .Some(br) {
+            let b = br
+            w.interact_with_chest(mut lvl, mut cx, mut e, mut b, mut s, p)
+            e.brain = .Some(b)
+        }
+    }
+    sync_container_user(lvl, mut cx, e, s)
+    set_copper_golem_state(mut e, s)
+}

@@ -22,6 +22,8 @@ pub struct PoiStorage {
     pub sections: Map<i64, Vec<PoiRecord>> = Map.new()
     /// Sections that were refreshed from their blocks (`PoiSection.isValid`).
     pub valid: Set<i64> = Set.new()
+    /// The record map layout of each section, for the saved record order.
+    pub layouts: Map<i64, PoiKeyLayout> = Map.new()
     pub min_section_y: i32 = -4
     pub max_section_y: i32 = 19
     /// Chunks (chunk_key) with a change since their last save (`SectionStorage.setDirty`).
@@ -74,11 +76,11 @@ pub fn poi_max_tickets(kind: u32) -> i32 {
 pub fn poi_valid_range(kind: u32) -> i32 { if poi_type_name(kind) == "minecraft:meeting" { 6 } else { 1 } }
 
 /// `SectionPos.asLong`.
-priv fn poi_key(x: i32, y: i32, z: i32) -> i64 {
+pub fn poi_key(x: i32, y: i32, z: i32) -> i64 {
     ((x.to_i64() & 4194303) << 42) | (y.to_i64() & 1048575) | ((z.to_i64() & 4194303) << 20)
 }
 
-priv fn poi_section_key(p: core.BlockPos) -> i64 { poi_key(p.x >> 4, p.y >> 4, p.z >> 4) }
+pub fn poi_section_key(p: core.BlockPos) -> i64 { poi_key(p.x >> 4, p.y >> 4, p.z >> 4) }
 
 priv fn PoiStorage.mark_dirty(mut s: PoiStorage, p: core.BlockPos) { let _ = s.dirty.insert(chunk_key(p.x >> 4, p.z >> 4)) }
 
@@ -93,6 +95,8 @@ priv fn occupancy_ok(r: PoiRecord, o: Occupancy) -> bool {
 /// `PoiSection.add`: false when a POI is already at the position.
 pub fn PoiStorage.add(mut s: PoiStorage, pos: core.BlockPos, kind: u32) -> bool {
     let key = poi_section_key(pos)
+    // SectionStorage.getOrCreate makes a new PoiSection, which starts valid.
+    if !s.sections.contains(key) { let _ = s.valid.insert(key) }
     let list: Vec<PoiRecord> = match s.sections.get_view(key) {
         .Some(l) => l.to_owned(),
         .None => [],
@@ -102,16 +106,37 @@ pub fn PoiStorage.add(mut s: PoiStorage, pos: core.BlockPos, kind: u32) -> bool 
     }
     list.push(PoiRecord { pos, kind, free_tickets: poi_max_tickets(kind) })
     s.sections.insert(key, list)
+    s.layout_put(key, pos)
     s.mark_dirty(pos)
     true
+}
+
+priv fn PoiStorage.layout_of(s: PoiStorage, key: i64) -> PoiKeyLayout {
+    match s.layouts.get_view(key) {
+        .Some(l) => l.to_owned(),
+        .None => PoiKeyLayout {},
+    }
+}
+
+priv fn PoiStorage.layout_put(mut s: PoiStorage, key: i64, pos: core.BlockPos) {
+    let layout = s.layout_of(key)
+    layout.put(poi_relative_key(pos))
+    s.layouts.insert(key, layout)
 }
 
 pub fn PoiStorage.remove(mut s: PoiStorage, pos: core.BlockPos) {
     let key = poi_section_key(pos)
     let .Some(l) = s.sections.get_view(key) else { return }
     let list = l.to_owned()
+    let before = list.len()
     list.retain { r => r.pos != pos }
+    let removed = list.len() != before
     s.sections.insert(key, list)
+    if removed {
+        let layout = s.layout_of(key)
+        layout.remove(poi_relative_key(pos))
+        s.layouts.insert(key, layout)
+    }
     s.mark_dirty(pos)
 }
 
@@ -217,10 +242,14 @@ pub fn PoiStorage.take(mut s: PoiStorage, kinds: Vec<u32>, center: core.BlockPos
 }
 
 /// `PoiManager.sectionsToVillage`: the section distance (Chebyshev, at most 6) to a section with
-/// an occupied village POI (meeting or home); 7 when there is none.
+/// an occupied POI of the `village` tag (meeting, home and the job sites); 7 when there is none.
 pub fn PoiStorage.sections_to_village(s: PoiStorage, sx: i32, sy: i32, sz: i32) -> i32 {
     let best: i32 = 7
-    let village: Vec<u32> = [poi_type("meeting"), poi_type("home")]
+    let reg = poi_registry()
+    let village: Vec<u32> = match vanilla.config.tag_index(reg, "village") {
+        .Some(i) => vanilla.config.tag_entries(reg, i),
+        .None => [poi_type("meeting"), poi_type("home")],
+    }
     for du in 0..7 {
         let d = du.to_i32()
         if d >= best { break }
@@ -257,14 +286,18 @@ pub fn PoiStorage.on_block_change(mut s: PoiStorage, pos: core.BlockPos, old: u3
 /// `PoiSection.Packed.CODEC` for one section: `{Valid, Records: [{pos, type, free_tickets}]}`.
 pub fn PoiStorage.section_tag(s: PoiStorage, key: i64) -> nbt.Compound {
     let c = nbt.Compound.new()
-    c.put_bool("Valid", s.valid.contains(key))
+    // Codec defaults are not written: Valid false and free_tickets 0.
+    if s.valid.contains(key) { c.put_bool("Valid", true) }
     let items: Vec<nbt.Tag> = []
     if s.sections.get_view(key) is .Some(l) {
-        for r in l {
+        let records = l.to_owned()
+        for k in s.layout_of(key).stream_order() {
+            let .Some(at) = records.find_index({ q => poi_relative_key(q.pos) == k }) else { continue }
+            let r = records[at]
             let rc = nbt.Compound.new()
             rc.put("pos", nbt.Tag.IntArray { value: [r.pos.x, r.pos.y, r.pos.z] })
             rc.put_string("type", poi_type_name(r.kind))
-            rc.put_int("free_tickets", r.free_tickets)
+            if r.free_tickets != 0 { rc.put_int("free_tickets", r.free_tickets) }
             items.push(nbt.Tag.compound(rc))
         }
     }
@@ -283,9 +316,14 @@ pub fn PoiStorage.load_section(mut s: PoiStorage, key: i64, c: nbt.Compound) {
             let .IntArray { value } = p.to_owned() else { continue }
             if value.len() != 3 { continue }
             let .Some(kind) = poi_registry().entry_id(rc.get_str("type") ?? "") else { continue }
-            list.push(PoiRecord { pos: core.BlockPos { x: value[0], y: value[1], z: value[2] }, kind, free_tickets: (rc.get_i64("free_tickets") ?? 0).to_i32() })
+            let pos = core.BlockPos { x: value[0], y: value[1], z: value[2] }
+            if list.any({ q => poi_relative_key(q.pos) == poi_relative_key(pos) }) { continue }
+            list.push(PoiRecord { pos, kind, free_tickets: (rc.get_i64("free_tickets") ?? 0).to_i32() })
         }
     }
+    let layout = PoiKeyLayout {}
+    for r in list { layout.put(poi_relative_key(r.pos)) }
+    s.layouts.insert(key, layout)
     s.sections.insert(key, list)
 }
 

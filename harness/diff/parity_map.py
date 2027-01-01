@@ -6,6 +6,7 @@ from copy import deepcopy
 import json
 import sys
 
+from harness.diff import canon
 from harness.suite.records import read_json, same_input
 
 REQUIRED = {"id", "registry", "entry", "class", "variant", "pos", "details"}
@@ -163,6 +164,7 @@ def batch_report(probes: list, lanes: dict, differences: list) -> dict:
             if key in expected:
                 continue
             diffs.append({"kind": "run", "server": server, "error": "unexpected read", "read": key})
+    uuid_states = [{} for _ in servers]
     for key in sorted(expected):
         values = [lanes.get(server, {}).get(key) for server in servers]
         if None in values:
@@ -170,7 +172,10 @@ def batch_report(probes: list, lanes: dict, differences: list) -> dict:
                 if value is None:
                     missing_by_server[server].add(key)
             continue
-        left, right = [json.dumps(value, sort_keys=True, allow_nan=False) for value in values]
+        # The same key order in both lanes gives the same entity the same alias.
+        compared_values = [canon.rcon_entity_uuids(value, state) if isinstance(value, str) else value
+                           for value, state in zip(values, uuid_states)]
+        left, right = [json.dumps(value, sort_keys=True, allow_nan=False) for value in compared_values]
         if key not in compared and left != right:
             diffs.append({"kind": "read", "probe_id": key[0], "phase": key[1], "tick": key[2],
                           "java-ref": values[0], "coagulate": values[1]})

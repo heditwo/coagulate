@@ -34,9 +34,14 @@ x570-run python3 -m harness.suite exhaustive --area entities --match 'pig-*' --s
 x570-run python3 -m harness.suite fast --real-client
 ~~~
 
-Use Java 25 and Docker Compose. Run one suite at a time. The private project
-is `coagulate-testsuite`. The suite holds the machine-local suite lock
-from setup through cleanup. Setup, each scenario and cleanup take the
+Use Java 25 and Docker Compose. The suite has two lab slots, the projects
+`coagulate-testsuite` and `coagulate-testsuite-2`. A run takes the first
+free slot and holds its suite lock from setup through cleanup. The second
+slot is used only when the machine has at least 5 GiB of available memory. A nightly or exhaustive run without `--shards`
+is a sweep of 16 shards (`--sweep-shards N` changes the count): each
+nonempty shard waits for a free slot, runs, and publishes its own folder.
+A shard waits while a fast run waits for a slot, so fast runs go first, but not
+longer than 30 minutes. Setup, each scenario and cleanup take the
 Compose lock separately. A coverage run keeps the scenario lock until
 the JaCoCo dump ends. If a lock is busy, the operation fails before it
 can change another runner's containers.
@@ -466,16 +471,19 @@ with e.g. `--state-ids 8 9 139 140 141` in execution order. Use
 independent value. Both result files must list the same probes. The
 check regenerates the probes and checks the commands and replies in
 each lane. It requires a game time reading after the freeze and another
-after the last block query. Both readings in a lane must match. Older
-captures without these readings fail. This check gives no credit for
+after the last block query. For placement both readings must equal
+plan.FREEZE_TIME of the revision that made the capture (1200 now; check an
+archive with that pinned revision). Older captures without these readings fail. This check gives no credit for
 saved worlds, candidate identity or overall parity.
 
 Add `--variant debug` for the debug grid. The server must load each
-chunk once, wait 40 ticks and read the generated cells without
-`setblock`. In this preset the weather rule is already false.
+chunk once, freeze with a plain `tick freeze` (a debug world does not
+advance its game time, so there is no target tick; the two readings must
+be equal) and read the generated cells without `setblock`. In this preset the weather rule is already false.
 For debug and placement runs, add `--saved-cells` to read each target
-from both saved worlds. The state must match the probe and the lane's
-`saved-blocks.json`. This check covers only the selected positions.
+from both saved worlds. Each state must match the lane's `saved-blocks.json`.
+It must also match the requested state unless a placement query returned
+`Test failed`. This check covers only the selected positions.
 
 For a scheduled placement with a negative block assertion, use:
 
@@ -484,13 +492,16 @@ python3 -m harness.suite.placement_failures RESULTS/0169 --selection-sha256 SELE
 ```
 
 Use the pinned scheduler and the SHA-256 of the original `selection.json`
-file. The reader checks both frozen lanes, the failed assertions and
-the saved cells against the batch report. It lists saved item entities
+file. The reader checks both frozen lanes, the replies and the saved
+cells against the batch report. A placement query can return `Test failed`
+if the block does not keep the requested state. If both lanes give this
+reply and no other differences affect the probe, it passes. If the replies
+differ, the probe fails. The reader lists saved item entities
 in each affected cell. A null item list means the save has no entity
 directory. An empty list means the directory contains no matching
 items. The position alone cannot prove which action
-created an item. Exit 1 means the listed reads remain missing. Exit 2
-means the evidence could not be verified.
+created an item. Exit 0 means all listed probes passed. Exit 1 means at
+least one listed probe failed. Exit 2 means the evidence could not be verified.
 
 For `update`, `gravity`, `water` and `random_tick`, use a manifest with
 `client: true`. Use `--size 1` or one state ID for a standard `random_tick` run.
@@ -538,6 +549,17 @@ The report counts omitted groups as missing. It adds registry and group
 totals. Entry names include the registry, so an item and a block with
 the same name have separate results. Class totals include every group.
 
+For a scheduled item action, use the scheduler from the pinned commit:
+
+```
+python3 -m harness.suite.item_reads RESULTS/0015 --selection-sha256 SELECTION_SHA256 --candidate-image IMAGE_ID
+```
+
+The reader checks the action packets, inventory, target block and the
+block above it in each save. For an entity action it also checks the
+saved pig. It lists ticks with different live reads. A shared failure
+or a pass must have equal reads. The reader does not write to the archive.
+
 For a scheduled command, use the scheduler from the pinned commit:
 
 ```
@@ -562,26 +584,44 @@ To check an active cycle, use the scheduler from the pinned commit:
 python3 -m harness.suite.cycle_reads RESULTS SELECTION_SHA256 --through 67
 ```
 
-Supply the SHA-256 of the original `selection.json` file and the last
-completed slot (inclusive, starting at zero). The audit rebuilds the
+Supply the SHA-256 of the original `selection.json` file and the end of
+the contiguous prefix (inclusive, starting at zero): the last slot N such
+that every slot up to N has a batch, an error or a deadline-skip record.
+With parallel workers a later slot can finish while an earlier one still
+runs; that later work is left out and counts as unstarted in the report. The audit rebuilds the
 schedule, checks compact layouts and compares both result rosters.
 It checks each recorded status and difference count against the missing
 read lists, run errors and difference owners. Missing evidence takes
 precedence. A direct failure has at least one difference assigned to
 the probe. A shared failure has only batch-wide differences.
 A batch error takes precedence over any results in the same slot.
+A `NNNN-skipped.json` record with the schedule entry and `reason:
+"deadline"` marks a slot that did not start before the deadline while a
+later slot completed. The audit counts its probes as unstarted. A slot
+without a batch, an error record or a skip record fails the audit.
 Later slots count as unstarted. The earliest slot below 10% missing
-assumes complete evidence from all later batches. A null value means
+is the first observed crossing. Before the crossing, the audit estimates
+the earliest possible slot if all later batches give complete evidence.
+A null value means
 that the remaining batches cannot reach the target. The audit checks
 image ID format only. It does not verify binaries, replay traces or
 publish scores.
 
-Add `--top 10` to rank packet fields and saved file paths. Each failed
-probe counts once per field, even across a reload. Shared differences
-count for all failed probes in the batch. Missing probes do not count.
-In a saved path, `null` groups all list indices. Each example gives the
-slot, the zero-based difference index in `batch.json` and a probe ID.
-These counts can overlap. They do not change the score.
+Add `--top 10` to show the 10 most frequent differences in `ranking`.
+Add `--owners 5` to show up to five differences for each lead in `owners`.
+You can use both options together. The report uses `unowned` if no rule
+matches. Each example gives the slot, the zero-based difference index
+in `batch.json` and a probe ID.
+
+The report groups RCON replies by command name. It uses `r.X.X.mca`
+for region files and `null` for list indices in saved paths. Each failed
+probe counts once per group, even across a reload. Shared differences
+count for all failed probes in the batch. Only lane errors count missing
+probes. Each lane error affects all probes in its batch. A read
+difference groups by registry and variant, and a failed expected reply
+groups by command name. `failed_without_ranked_cause` gives the number
+of failed probes that no group contains. These counts can overlap.
+They do not change the score.
 
 ## Select coverage
 
@@ -713,7 +753,8 @@ fresh server for every case. Run small shards. Keep space for the traces.
 
 ## Read the results
 
-The command prints the final run folder under `~/.cache/coagulate/suite/runs/`.
+The command prints the final run folder under `~/.cache/coagulate/suite/runs/`
+(a sweep prints one folder per shard).
 During execution, files stay in `~/.cache/coagulate/scratch/testsuite/runs/`
 on the lab host to prevent concurrent cache syncs from overwriting results.
 The suite publishes the folder on exit, including failed runs. An interrupted

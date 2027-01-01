@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from harness.config.render import read_overrides
-from harness.diff import parity_dimensions as dimensions, parity_lab, parity_schedule
+from harness.diff import parity_dimensions as dimensions, parity_lab, parity_schedule, plan
 from harness.diff.parity_fixtures import flat_steps
 from harness.joinkit.wire import Tag
 
@@ -21,7 +21,7 @@ class GenerationTest(unittest.TestCase):
         self.steps = flat_steps(self.case)
         for step in self.steps:
             if step["input"] == "time query gametime":
-                step["output"] = "The game time is 60 tick(s)"
+                step["output"] = f"The game time is {plan.FREEZE_TIME} tick(s)"
         self.index, = self.owners
         self.steps[self.index]["output"] = "Test passed"
         self.result = {"scenario": self.case["name"], "bots": {}, "steps": self.steps}
@@ -29,7 +29,9 @@ class GenerationTest(unittest.TestCase):
     def test_presets_are_isolated_and_use_default_settings(self):
         rows = [self.row, self.flat, dict(self.row, entry="minecraft:the_end"), dict(self.flat, variant="reload")]
         batches = parity_schedule.queues([dict(r, group="dimensions") for r in rows])
-        self.assertEqual(batches, {"dimensions/generate": [[self.row], [self.flat]]})
+        self.assertEqual(batches, {"dimensions/generate": [[self.row], [self.flat],
+                                                           [dict(self.row, entry="minecraft:the_end")]],
+                                   "dimensions/reload": [[dict(self.flat, variant="reload")]]})
         self.assertEqual(self.case["profile"], "default")
         self.assertEqual(self.case["prelude"], [])
         flat, _, _ = parity_lab.prepare([self.flat])
@@ -48,10 +50,9 @@ class GenerationTest(unittest.TestCase):
             self.read(self.case, self.owners, self.result)
 
     def test_saved_generator_types_sections_and_state(self):
-        worlds = {"minecraft:overworld": {"generator": {"type": "minecraft:noise"}}}
-        spec = {"minecraft:normal": {"dimensions": worlds}}
         data = {"seed": Tag("long", 123456789), "generate_structures": Tag("byte", 1),
-                "bonus_chest": Tag("byte", 0), "dimensions": dimensions.preset_tag(worlds)}
+                "bonus_chest": Tag("byte", 0),
+                "dimensions": Tag("compound", {"minecraft:overworld": Tag("compound", {})})}
         root = Tag("compound", {"DataVersion": Tag("int", 5141), "data": Tag("compound", data)})
         sections = [{"Y": y, "block_states": {"palette": ["minecraft:air"]},
                      "biomes": {"palette": ["minecraft:plains"]}} for y in range(-4, 20)]
@@ -63,12 +64,11 @@ class GenerationTest(unittest.TestCase):
             dimensions.verify_save(Path("lane"), self.row, reads)
             return list(reads.values())
 
-        with (patch.object(dimensions.data_map, "definitions", return_value=spec.items()),
-              patch.object(dimensions.anvil, "read_nbt_file", return_value=root),
+        with (patch.object(dimensions.anvil, "read_nbt_file", return_value=root),
               patch.object(dimensions.anvil, "read_region", return_value={(0, 0): chunk})):
             self.assertEqual(verify(), ["minecraft:air"])
             for key, bad in (("seed", Tag("int", 123456789)), ("generate_structures", Tag("byte", 0)),
-                             ("dimensions", Tag("compound", {}))):
+                             ("dimensions", Tag("string", "x"))):
                 with patch.dict(data, {key: bad}), self.assertRaises(ValueError):
                     verify()
             for key, bad in (("sections", sections + sections[:1]), ("status", "minecraft:features"), ("yPos", 0)):

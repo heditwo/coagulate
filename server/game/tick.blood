@@ -22,16 +22,18 @@ pub enum Request {
     Join { conn: u64, joined: coagulate.session.Joined }
     Play { conn: u64, packet: coagulate.inbound.PlayIn }
     /// A connection of a joined player ended.
-    Leave { conn: u64 }
+    Leave { conn: u64, reason: Option<str> = .None }
     /// The reactor closed a joined connection for exceeding the packet rate limit.
     Kick { conn: u64 }
+    /// An auth worker finished a fetchprofile lookup.
+    FetchedProfile(coagulate.online.FetchedProfile)
     Shutdown
 }
 
 pub enum Reply {
     CommandOutput { conn: u64, request_id: i32, text: str }
-    Players { online: u64, max: u64 }
-    Status { secure: bool, sample: Vec<(core.Uuid, str)> }
+    Players { online: u64, max: i32 }
+    Status { online: u64, secure: bool, sample: Vec<(core.Uuid, str)> }
     BanChange(coagulate.session.BanChange)
     LoginAccess(coagulate.session.LoginAccess)
     Packs(coagulate.session.PackOffer)
@@ -42,6 +44,8 @@ pub enum Reply {
     SpawnReady { conn: u64 }
     /// Framed packets for a game connection; `close` ends it after them.
     Send { conn: u64, bytes: Vec<u8>, close: bool }
+    /// A fetchprofile lookup for the auth workers.
+    FetchProfile(coagulate.online.ProfileFetch)
     Stopped { ticks: u64 }
 }
 
@@ -55,6 +59,7 @@ pub struct Completion {
 }
 
 pub struct Link {
+    pause_when_empty_seconds: i32 = 60
     packs: coagulate.session.PackOffer = coagulate.session.PackOffer {}
     retry_files_at: u64 = 0
     failed_files: u64 = 0
@@ -252,6 +257,7 @@ priv fn report_players(mut link: Link, before: u64) {
     let online = link.world.players.len()
     if online != before {
         link.status.last_update = .None
+        link.status.players_changed = true
         send_reply(mut link, .Players { online, max: link.world.core.settings.max_players })
     }
 }
@@ -322,6 +328,7 @@ priv fn white_list_files(mut link: Link) needs { std.sys.Clock, std.sys.Fs, std.
         } else {
             coagulate.log.warn("Server thread", "Failed to reload white-list: a pending change could not be saved")
         }
+        link.world.kick_unlisted_players()
     } else {
         let _ = link.world.flush_whitelist_write()
     }
@@ -393,6 +400,10 @@ priv fn publish_tags(mut link: Link) {
     send_reply(mut link, .Tags(body))
 }
 
+priv fn publish_profile_fetches(mut link: Link) {
+    for fetch in move std.mem.take(mut link.world.commands.profiles.pending) { send_reply(mut link, .FetchProfile(fetch)) }
+}
+
 priv fn finish_command(mut link: Link) -> str needs { blocks.Host, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     // The file part of /datapack and /reload; its messages follow the command's in the reply.
     link.world.commands.reply = ""
@@ -448,11 +459,13 @@ pub fn handle(mut link: Link, move request: Request) -> bool needs { blocks.Host
             link.world.core.stopping
         },
         .CheckDuplicate { conn, uuid } => {
+            link.world.apply_pending_leaves_of(uuid, mut out)
             link.world.disconnect_duplicates(uuid, mut out)
             false
         },
         .PrepareSpawn { conn, name: _, uuid } => {
             link.world.core.wall_ms = wall_ms()
+            link.world.apply_pending_leaves_of(uuid, mut out)
             let readable = true
             if player_save_pending(link, uuid) {
                 flush_files(mut link, true)
@@ -477,20 +490,25 @@ pub fn handle(mut link: Link, move request: Request) -> bool needs { blocks.Host
         },
         .Join { conn, joined } => {
             link.world.core.wall_ms = wall_ms()
+            link.world.apply_pending_leaves_of(joined.uuid, mut out)
             if player_save_pending(link, joined.uuid) { flush_files(mut link, true) }
-            if link.world.reject_join(conn, joined) is .Some(rejected) {
+            if link.world.join_refusal(joined) is .Some(reason) {
                 link.world.cancel_player_spawn(conn)
-                out.push(rejected)
+                link.world.refuse_configuration(conn, joined, reason, mut out)
             } else if player_save_pending(link, joined.uuid) {
                 link.world.cancel_player_spawn(conn)
-                link.world.kick(conn, coagulate.game.translated("multiplayer.disconnect.invalid_player_data"), mut out)
+                link.world.refuse_configuration(conn, joined, coagulate.game.translated("multiplayer.disconnect.invalid_player_data"), mut out)
             } else {
                 match try saved_player(link.world.core.settings.world_dir, joined.uuid) {
-                    .Ok(save) => link.world.join_saved(conn, joined, save, now_ms(), mut out),
+                    .Ok(save) => {
+                        // A replacement login can leave the count unchanged.
+                        link.status.last_update = .None
+                        link.world.join_saved(conn, joined, save, now_ms(), mut out)
+                    },
                     .Err(e) => {
                         link.world.cancel_player_spawn(conn)
                         coagulate.log.error("Server thread", "Cannot load player data: ${e}")
-                        link.world.kick(conn, coagulate.game.translated("multiplayer.disconnect.invalid_player_data"), mut out)
+                        link.world.refuse_configuration(conn, joined, coagulate.game.translated("multiplayer.disconnect.invalid_player_data"), mut out)
                     },
                 }
             }
@@ -505,22 +523,29 @@ pub fn handle(mut link: Link, move request: Request) -> bool needs { blocks.Host
             let _ = finish_command(mut link)
             link.world.core.stopping
         },
-        .Leave { conn } => {
-            link.world.leave(conn, mut out)
+        .Leave { conn, reason } => {
+            link.world.defer_leave(conn, reason ?? "Disconnected", mut out)
             false
         },
         .Kick { conn } => {
-            link.world.leave_because(conn, vanilla.lang.format("disconnect.exceeded_packet_rate", []), mut out)
+            link.world.defer_leave(conn, vanilla.lang.format("disconnect.exceeded_packet_rate", []), mut out)
+            false
+        },
+        .FetchedProfile(fetched) => {
+            link.world.core.wall_ms = wall_ms()
+            link.world.answer_fetched_profile(fetched)
             false
         },
         .Services(services) => {
             link.world.profile_services = .Some(services.clone())
-            if link.world.chat.settings.online { link.world.chat.settings.keys = services.keys.player_certificates.clone() }
+            // MinecraftServer's servicesKeySet validates chat sessions in offline mode too.
+            link.world.chat.settings.keys = services.keys.player_certificates.clone()
             false
         },
         .Shutdown => true,
     }
     link.world.command_profiles.clear()
+    publish_profile_fetches(mut link)
     link.world.chat.drain_commands(mut out)
     link.world.drain_command_out(mut out)
     // Vanilla's Connection.send writes at once from a main-thread task between ticks; only the
@@ -572,38 +597,84 @@ fn run_requests(mut link: Link, deadline: u64) -> bool needs { blocks.Host, std.
     }
 }
 
+@overflow(wrap)
+priv fn pause_threshold(seconds: i32) -> i32 { seconds * 20 }
+
+@overflow(wrap)
+priv fn next_empty_ticks(link: Link, previous: i32) -> i32 {
+    if link.world.players.is_empty() && link.world.core.sprint_remaining <= 0 { previous + 1 } else { 0 }
+}
+
+priv fn autosave(mut link: Link) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    // Vanilla's autosave is silent; with save-off it saves only level data and players.
+    link.world.core.ticks_until_autosave = coagulate.game.autosave_interval(link.world.core.tick_rate)
+    let chunks = link.world.core.autosave
+    let mode = if chunks { coagulate.game.SaveMode.Autosave } else { coagulate.game.SaveMode.LevelDataOnly }
+    link.world.core.save_clock_ms = now_ms().to_i64()
+    let problem: str = try { let _ = link.world.save_with(wall_ms(), mode)?; "" } catch {
+        std.sys.IoError { path, kind } => "${path}: ${kind}",
+        coagulate.persist.ChunkSaveError { message } => message,
+    }
+    log_save_warnings(mut link)
+    if !problem.is_empty() {
+        coagulate.log.error("Server thread", "Cannot save the world: ${problem}")
+    }
+}
+
 /// Runs ticks until a `stop` command, a `Shutdown` request, or a closed request channel. Between
 /// ticks it runs requests as they come, as vanilla runs tasks while it waits for the next tick.
-pub fn run(move link: Link) -> Completion needs { blocks.Host, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+pub fn run(move link: Link) -> Completion needs { blocks.Host, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     link.world.core.wall_ms = wall_ms()
     link.world.core.zone_offset = coagulate.timefmt.offset(coagulate.timefmt.now())
+    link.status.players_changed = !link.world.players.is_empty()
     send_reply(mut link, .Players { online: link.world.players.len(), max: link.world.core.settings.max_players })
 
     link.world.debug_tick_last_ns = std.sys.Clock.now()
+    let threshold = pause_threshold(link.pause_when_empty_seconds)
+    let empty_ticks: i32 = 0
     let ticks = loop (deadline: u64 = std.sys.Clock.now() + TICK_NS, ticks: u64 = 0) {
         let stop = run_requests(mut link, deadline)
         if stop {
             break ticks
         }
         let before = link.world.players.len()
-        let out: Vec<coagulate.game.Outgoing> = []
         link.world.core.wall_ms = wall_ms()
         link.world.core.zone_offset = coagulate.timefmt.offset(coagulate.timefmt.now())
         let started = std.sys.Clock.now()
-        link.world.tick(now_ms(), mut out)
-        // Vanilla's packets leave during the tick, before the chunk work of its workers: a
-        // keep-alive challenge must not wait behind the generation budget.
-        flush(mut link, out)
+        let started_ns = std.perf.now_ns()
+        if threshold > 0 { empty_ticks = next_empty_ticks(link, empty_ticks) }
+        let paused = threshold > 0 && empty_ticks >= threshold
+        if paused {
+            if empty_ticks == threshold {
+                coagulate.log.info("Server thread", "Server empty for ${link.pause_when_empty_seconds} seconds, pausing")
+                autosave(mut link)
+            }
+            // Configuration must load the spawn area before the first player can join.
+            if !link.world.prepared_spawns.is_empty() {
+                for li in 0..link.world.levels.len() { link.world.apply_tickets_deferred(li) }
+            }
+        } else {
+            let out: Vec<coagulate.game.Outgoing> = []
+            link.world.tick(now_ms(), mut out)
+            // Vanilla's packets leave during the tick, before the chunk work of its workers: a
+            // keep-alive challenge must not wait behind the generation budget.
+            flush(mut link, out)
+        }
         // Vanilla generates chunks on worker threads beside the server thread. A level with a
         // world generator raises its waiting chunks here, one at a time, until most of the tick's
         // time is used, so keep-alives and chunk sending go on while a large area fills.
         // At least one raise per tick, so that a tick slower than the budget does not stop the
         // area from filling (vanilla's workers do not wait for the server thread).
         let raised_once = false
+        // The same deadline as the loop's: a generation part stops when the tick's budget is used.
+        link.world.generation_deadline_ns = started_ns + GENERATION_BUDGET_NS
+        // The terrain of the next chunks on worker threads, as vanilla does it; the raises below do the rest.
+        link.world.prefetch_generation(link.world.generation_deadline_ns)
         while link.world.has_pending_chunks() && (!raised_once || std.sys.Clock.now() < started + GENERATION_BUDGET_NS) {
             if !link.world.raise_next_pending(1) { break }
             raised_once = true
         }
+        link.world.generation_deadline_ns = 0
         send_ready_spawns(mut link)
         // A function that ran /reload or /datapack in this tick.
         link.world.finish_pack_commands()
@@ -613,32 +684,25 @@ pub fn run(move link: Link) -> Completion needs { blocks.Host, std.sys.Clock, st
         publish_bans(mut link)
         white_list_files(mut link)
         publish_login_access(mut link)
+        // fetchprofile in a tick function.
+        publish_profile_fetches(mut link)
         flush_logs(mut link)
         report_players(mut link, before)
         // A world generation failure stops the server in the tick that found it (vanilla's crash).
         if link.world.core.stopping {
+            if paused { break ticks }
             break ticks + 1
         }
-        if link.status.refresh(link.world, started) is .Some(update) { send_reply(mut link, update) }
-        if ticks == 0 {
-            // Vanilla saves the levels once right after it starts.
-            log_level_saves()
-            let _ = save_world(mut link)
-        }
-        link.world.core.ticks_until_autosave -= 1
-        if link.world.core.ticks_until_autosave <= 0 {
-            // Vanilla's autosave is silent; with save-off it saves only level data and players.
-            link.world.core.ticks_until_autosave = coagulate.game.autosave_interval(link.world.core.tick_rate)
-            let chunks = link.world.core.autosave
-            let mode = if chunks { coagulate.game.SaveMode.Autosave } else { coagulate.game.SaveMode.LevelDataOnly }
-            link.world.core.save_clock_ms = now_ms().to_i64()
-            let problem: str = try { let _ = link.world.save_with(wall_ms(), mode)?; "" } catch {
-                std.sys.IoError { path, kind } => "${path}: ${kind}",
-                coagulate.persist.ChunkSaveError { message } => message,
+        if !paused {
+            if link.status.refresh(link.world, started) is .Some(update) { send_reply(mut link, update) }
+            if ticks == 0 {
+                // Vanilla saves the levels once right after it starts.
+                log_level_saves()
+                let _ = save_world(mut link)
             }
-            log_save_warnings(mut link)
-            if !problem.is_empty() {
-                coagulate.log.error("Server thread", "Cannot save the world: ${problem}")
+            link.world.core.ticks_until_autosave -= 1
+            if link.world.core.ticks_until_autosave <= 0 {
+                autosave(mut link)
             }
         }
         if link.world.core.save_retry {
@@ -657,16 +721,22 @@ pub fn run(move link: Link) -> Completion needs { blocks.Host, std.sys.Clock, st
             }
         }
         let ended = std.sys.Clock.now()
+        let schedule = next_deadline(deadline, ended, tick_interval(link))
+        if paused {
+            link.world.debug_tick_last_ns = ended
+            continue(schedule.deadline, ticks)
+        }
         link.world.record_tick_time(ended - started)
+        link.world.metrics_record_tick(ended - started)
         let last = link.world.debug_tick_last_ns
         link.world.debug_tick_last_ns = ended
         let sample_out: Vec<coagulate.game.Outgoing> = []
         link.world.send_debug_tick_time((ended - last).to_i64(), (ended - started).to_i64(), 0, 0, mut sample_out)
         if !sample_out.is_empty() { flush(mut link, sample_out) }
-        let schedule = next_deadline(deadline, ended, tick_interval(link))
         continue(schedule.deadline, ticks + 1)
     }
     let out: Vec<coagulate.game.Outgoing> = []
+    link.world.apply_pending_leaves(mut out)
     link.world.kick_all(coagulate.game.translated("multiplayer.disconnect.server_shutdown"), mut out)
     link.world.settle_queued_work(mut out)
     flush(mut link, out)

@@ -1,22 +1,80 @@
-// CrafterBlock.dispenseFrom: the crafter crafts the recipe of its grid and puts the result and the
-// remainders into the container in front, or drops them.
-//
-// Coagulate gaps: the map facts are not in the host op, so a map extending recipe does not match;
-// ItemStack.onCraftedBySystem and the crafter_recipe_crafted criterion are not run.
+// CrafterBlock.dispenseFrom and the recipe cache shared with CrafterMenu.
 namespace gameplay
 
-/// CrafterBlock.dispenseFrom for the crafter at (x, y, z).
-pub fn crafter_craft(s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, x: i32, y: i32, z: i32, state: u32) needs { blocks.Host } {
-    let .Some(found) = load_inv(s, mut cx, mut level, mem, x, y, z) else { return }
+pub struct CrafterEntry {
+    input: CraftingInput
+    recipe: Option<u64>
+}
+
+priv fn CrafterEntry.matches(entry: CrafterEntry, input: CraftingInput) -> bool {
+    if entry.input.width != input.width || entry.input.height != input.height || entry.input.items.len() != input.items.len() { return false }
+    for i in 0..input.items.len() {
+        if !component.same_item_same_components(entry.input.items[i], input.items[i]) { return false }
+    }
+    true
+}
+
+/// RecipeCache includes misses. A hit depends on the trimmed grid and components, not stack counts.
+fn Game.crafter_recipe(mut g: Game, input: CraftingInput) -> Option<u64> {
+    if input.is_empty() { return .None }
+    for i in 0..g.crafter_cache.len() {
+        if !g.crafter_cache[i].matches(input) { continue }
+        let recipe = g.crafter_cache[i].recipe
+        if i > 0 {
+            if (try g.crafter_cache.remove(i)).ok() is .Some(hit) { let _ = try g.crafter_cache.insert(0, hit) }
+        }
+        return recipe
+    }
+    let recipe = g.find_crafting(input)
+    if g.crafter_cache.len() == 10 { let _ = (try g.crafter_cache.pop()).ok() }
+    let _ = try g.crafter_cache.insert(0, CrafterEntry { input: input.clone(), recipe })
+    recipe
+}
+
+/// A crafter needs the same map storage and recipe cache as player menus.
+pub fn Game.run_block_ticks(mut g: Game, mut cx: blocks.Context, mut level: world.Level) needs { blocks.Host } {
+    cx.begin_block_ticks(mut level)
+    while g.run_next_block_tick(mut cx, mut level) {}
+}
+
+/// One scheduled block tick of the queue that begin_block_ticks started; false when none is due.
+/// The server runs the entity requests of each tick before the next one, as vanilla adds the
+/// entities inside the tick (the level random draws stay in order).
+pub fn Game.run_next_block_tick(mut g: Game, mut cx: blocks.Context, mut level: world.Level) -> bool needs { blocks.Host } {
+    let .Some((t, state)) = cx.next_block_tick(level) else { return false }
+    if t.kind != vanilla.id.block.CRAFTER {
+        cx.tick(mut level, state, t.x, t.y, t.z)
+        // ChestBlock.tick's recheckOpen runs inside the scheduled tick.
+        for (x, y, z) in cx.take_opener_rechecks() { g.recheck_openers(mut cx, mut level, x, y, z) }
+        return true
+    }
+    let sequences = std.mem.replace(mut g.random_sequences, loot.RandomSequences {})
+    let mem = std.sync.Shared.new_mutex(BlockMemory { sequences, loot_registries: g.loot_registries.clone(), world_seed: g.world_seed })
+    g.crafter_craft(mut cx, mut level, mem, t.x, t.y, t.z, state)
+    mem.release_mutex_with({ move m => g.random_sequences = m.sequences })
+    true
+}
+
+priv fn Game.crafter_award(mut g: Game, level: world.Level, recipe: str, crafter: Inv, x: i32, y: i32, z: i32) {
+    for id in g.player_list(0) {
+        let .Some(p) = g.players.get_view(id) else { continue }
+        if p.is_spectator() || p.dimension != level.dimension.name || !player_box_touches(p, x, y, z, 8.0) { continue }
+        g.fire_player(id, "minecraft:crafter_recipe_crafted", .RecipeCrafted { recipe: recipe.clone(), ingredients: crafter.items.clone() })
+    }
+}
+
+pub fn Game.crafter_craft(mut g: Game, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, x: i32, y: i32, z: i32, state: u32) needs { blocks.Host } {
+    // CraftingContainer.asCraftInput reads getItems directly, even with a pending loot table.
+    let .Some(found) = peek_inv(g.items, level, x, y, z) else { return }
+    if found.kind() != "minecraft:crafter" { return }
     let crafter = found
     let input = CraftingInput.positioned(3, 3, crafter.items)
-    let maps: Map<i32, MapState> = Map.new()
-    let .Some(i) = find_crafting(s, recipes, maps, input) else {
+    let .Some(i) = g.crafter_recipe(input) else {
         level.emit(.Level { event: 1050, x, y, z, data: 0, global: false, except: 0 })
         return
     }
-    let r = recipes.all[i]
-    let result = assemble_recipe(s, r, input)
+    let r = g.recipes.all[i].clone()
+    let result = g.assemble(r, input)
     if result.is_empty() {
         level.emit(.Level { event: 1050, x, y, z, data: 0, global: false, except: 0 })
         return
@@ -24,20 +82,21 @@ pub fn crafter_craft(s: component.Schemas, recipes: Recipes, mut cx: blocks.Cont
     if level.block_entity(x, y, z) is .Some(found_be) {
         let be = found_be
         be.data.put_int("crafting_ticks_remaining", 6)
-        level.put_block_entity(x, y, z, be)
+        level.store_block_entity_quietly(x, y, z, be)
     }
     let crafting = vanilla.block.with_value(state, "crafting", "true") ?? state
     let _ = cx.set(mut level, x, y, z, crafting, blocks.UPDATE_CLIENTS)
+    if result.item == vanilla.id.item.FILLED_MAP { g.map_crafted(mut result) }
     let facing = crafter_front(state)
-    crafter_dispense_item(s, recipes, mut cx, mut level, mem, crafter, result, x, y, z, facing)
-    for rest in recipe_remaining_items(s, r, input) {
-        if !rest.is_empty() { crafter_dispense_item(s, recipes, mut cx, mut level, mem, crafter, rest, x, y, z, facing) }
+    g.crafter_dispense_item(r.id, mut cx, mut level, mem, crafter, result, x, y, z, facing)
+    for rest in g.recipe_remaining_items(r, input) {
+        if !rest.is_empty() { g.crafter_dispense_item(r.id, mut cx, mut level, mem, crafter, rest, x, y, z, facing) }
     }
     for slot in 0..crafter.size() {
         let st = crafter.items[slot].clone()
         if !st.is_empty() { crafter.put(slot, st.with_count(st.count - 1)) }
     }
-    write_inv(s, recipes, mut level, crafter)
+    write_inv(g.items, g.recipes, mut level, crafter)
     block_entity_changed(mut cx, mut level, x, y, z)
 }
 
@@ -53,29 +112,59 @@ priv fn crafter_front(state: u32) -> u8 {
 
 /// CrafterBlock.dispenseItem: into the container in front (one item at a time into a crafter or
 /// when the stack is larger than the container takes), the rest dropped.
-priv fn crafter_dispense_item(s: component.Schemas, recipes: Recipes, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, crafter: Inv, results: component.Stack, x: i32, y: i32, z: i32, facing: u8) needs { blocks.Host } {
+priv fn Game.crafter_dispense_item(mut g: Game, recipe: str, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, crafter: Inv, results: component.Stack, x: i32, y: i32, z: i32, facing: u8) needs { blocks.Host } {
     let (tx, ty, tz) = rel(x, y, z, facing)
     let face = dir_name(dir_opp(facing))
     let remaining = results.clone()
-    if hopper_inv_at(s, mut cx, mut level, mem, tx, ty, tz) is .Some(found) {
+    let target = level.block_at(tx, ty, tz)
+    let kind = be_kind_at(level, tx, ty, tz)
+    if has_block_class(target, "ComposterBlock") {
+        // A composter input container rejects further items after its first change.
+        if face == "up" && cx.composter_accepts(target, remaining) {
+            cx.composter_hopper_insert(mut level, target, tx, ty, tz, remaining.with_count(1))
+            remaining = remaining.with_count(remaining.count - 1)
+        }
+    } else if kind == "minecraft:jukebox" || kind == "minecraft:chiseled_bookshelf" {
+        while !remaining.is_empty() {
+            if insert_into_single_item_holder(g.items, mut cx, mut level, tx, ty, tz, remaining.with_count(1)) != .Some(true) { break }
+            remaining = remaining.with_count(remaining.count - 1)
+        }
+    } else if g.crafter_target(mut cx, mut level, mem, crafter, mut remaining, kind, tx, ty, tz) is .Some(found) {
         let into = found
-        if into.kind() == "minecraft:crafter" || results.count > container_max(s, results) {
+        if into.kind() == "minecraft:crafter" || results.count > container_max(g.items, results) {
             while !remaining.is_empty() {
-                let rest = add_item(s, recipes, mut cx, mut level, mem, mut into, crafter, remaining.with_count(1), .Some(face.clone()), .None)
+                let rest = add_item(g.items, g.recipes, mut cx, mut level, mem, mut into, crafter, remaining.with_count(1), .Some(face.clone()), .None)
                 if !rest.is_empty() { break }
                 remaining = remaining.with_count(remaining.count - 1)
             }
         } else {
             while !remaining.is_empty() {
                 let before = remaining.count
-                remaining = add_item(s, recipes, mut cx, mut level, mem, mut into, crafter, remaining, .Some(face.clone()), .None)
+                remaining = add_item(g.items, g.recipes, mut cx, mut level, mem, mut into, crafter, remaining, .Some(face.clone()), .None)
                 if remaining.count == before { break }
             }
         }
-        write_inv(s, recipes, mut level, into)
+        write_inv(g.items, g.recipes, mut level, into)
     }
     if remaining.is_empty() { return }
-    spawn_dispensed_item(s, mut level, remaining, 6, facing, x, y, z)
+    spawn_dispensed_item(g.items, mut level, remaining, 6, facing, x, y, z)
+    g.crafter_award(level, recipe, crafter, x, y, z)
     level.emit(.Level { event: 1049, x, y, z, data: 0, global: false, except: 0 })
     level.emit(.Level { event: 2010, x, y, z, data: facing.to_i32(), global: false, except: 0 })
+}
+
+/// A crafter reads a pending loot table on setItem, after it has chosen an empty slot.
+/// A decorated pot reads the table earlier, on getTheItem.
+priv fn Game.crafter_target(g: Game, mut cx: blocks.Context, mut level: world.Level, mem: std.sync.Shared<std.sync.Mutex<BlockMemory>>, crafter: Inv, mut remaining: component.Stack, kind: str, x: i32, y: i32, z: i32) -> Option<Inv> needs { blocks.Host } {
+    if kind == "minecraft:decorated_pot" { unpack_loot(g.items, mut cx, mut level, mem, x, y, z, .None) }
+    if kind == "minecraft:crafter" && peek_block_entity(level, x, y, z) is .Some(be) && be.data.contains("LootTable") {
+        let disabled = load_crafter(be.data).disabled
+        let slot = disabled.find_index({ d => !d })?
+        let into = load_inv(g.items, mut cx, mut level, mem, x, y, z)?
+        set_container_item(g.items, g.recipes, mut cx, mut level, mut into, crafter, slot, remaining.with_count(1))
+        container_changed(g.items, g.recipes, mut cx, mut level, into, crafter)
+        remaining = remaining.with_count(remaining.count - 1)
+        return .Some(into)
+    }
+    hopper_inv_at(g.items, mut cx, mut level, mem, x, y, z)
 }

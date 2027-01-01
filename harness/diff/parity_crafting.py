@@ -46,8 +46,7 @@ def scenario(probes):
     x, y, z = probe["pos"]
     feet = (x + 0.5, y, z + 2.5)
     destination = ", ".join(f"{coord:.6f}" for coord in feet)
-    steps = [{"rcon": f"forceload add {x} {z}"}, {"wait_ticks": 40},
-             {"rcon": "tick freeze", "expect": "The game is frozen"}, {"join": "Probe"},
+    steps = [{"rcon": f"forceload add {x} {z}"}, *plan.freeze_steps(), {"join": "Probe"},
              {"rcon": f"setblock {x} {y-1} {z+2} minecraft:stone", "expect": f"Changed the block at {x}, {y-1}, {z+2}"},
              {"rcon": f"setblock {x} {y} {z} {station}", "expect": f"Changed the block at {x}, {y}, {z}"},
              {"rcon": "tp Probe " + " ".join(map(str, feet)), "expect": f"Teleported Probe to {destination}", "settle": 2},
@@ -118,10 +117,7 @@ def observations(case, owners, result):
     return reads
 
 
-def verify_menu(path, steps, probe):
-    cutting = probe["variant"] == "stonecutter"
-    if cutting:
-        parity_stonecutter.verify_selection(path, steps, probe)
+def menu_slots(path, steps, kind, size):
     opened = next(i for i, step in enumerate(steps) if step["kind"] == "use_on")
     take = max(i for i, step in enumerate(steps) if step["kind"] == "click")
     world = decoders.World()
@@ -134,13 +130,21 @@ def verify_menu(path, steps, probe):
         data = getattr(decoders, name)(reader, world)
         reader.end(name)
         if name == "open_screen":
-            kind = "minecraft:stonecutter" if cutting else "minecraft:crafting"
             menu = inventory.registry_entries("minecraft:menu")[kind]["protocol_id"]
             if index != opened or data["window"] != 1 or data["menu"] != menu:
                 raise ValueError("wrong crafting menu")
     slots = world.containers.get(1, {}).get("slots", [])
-    if world.open_window != 1 or len(slots) != (38 if cutting else 46) or world.carried is not None:
+    if world.open_window != 1 or len(slots) != size or world.carried is not None:
         raise ValueError("missing crafting grid or unexpected cursor item")
+    return slots
+
+
+def verify_menu(path, steps, probe):
+    cutting = probe["variant"] == "stonecutter"
+    if cutting:
+        parity_stonecutter.verify_selection(path, steps, probe)
+    kind = "minecraft:stonecutter" if cutting else "minecraft:crafting"
+    slots = menu_slots(path, steps, kind, 38 if cutting else 46)
     output = outputs()[probe["entry"]]
     expected = [None] * len(slots)
     expected[1 if cutting else 0] = (inventory.items()[output["id"]]["protocol_id"], output.get("count", 1))

@@ -52,9 +52,10 @@ def scenario(probes, *, reload=False):
         seen.add((x, z))
         if not reload:
             steps.append({"rcon": f"forceload add {x} {z}"})
-    if not reload:
-        steps.append({"wait_ticks": 40})
-    steps.append({"rcon": "tick freeze", "expect": "The game is frozen"})
+    if reload:
+        steps.append({"rcon": "tick freeze", "expect": "The game is frozen"})
+    else:
+        steps.extend(plan.freeze_steps())
     if piston and not reload:
         x, y, z = probes[0]["pos"]
         for pos, state in ((x - 1, "piston[facing=east]"), (x - 2, "redstone_block")):
@@ -170,6 +171,9 @@ def timed_observations(scenario, owners, result, ticks, read, *, diffs=None):
                 raise ValueError("missing block entity clock")
             if base is None:
                 base = clock
+                # The block event needs one tick to create the moving piston.
+                if phase == "live" and base != plan.FREEZE_TIME + (scenario["name"] == "moving_piston"):
+                    raise ValueError("wrong block entity clock origin")
             if clock != base + tick:
                 raise ValueError("wrong block entity clock")
         elif index in owners:

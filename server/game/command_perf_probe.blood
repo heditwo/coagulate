@@ -1,0 +1,200 @@
+// What /perf reads from the machine: the per-CPU load of ServerMetricsSamplersProvider.CpuStats
+// and the hardware and process values of system.txt (SystemReport, which uses OSHI). Everything
+// comes from /proc. The recording reads it once at its first tick and then at most every 501 ms,
+// as CpuStats polls, so the tick does not wait for more than a few small procfs reads.
+namespace coagulate.game
+
+/// The tick counters of one logical CPU in /proc/stat: the busy ticks and all ticks (OSHI's
+/// CentralProcessor.getProcessorCpuLoadBetweenTicks counts idle and iowait as not busy).
+pub struct CpuTicks {
+    busy: i64 = 0
+    total: i64 = 0
+}
+
+/// What system.txt needs from the machine. Each default is the value of a field that could not
+/// be read.
+pub struct PerfHost {
+    cpu_vendor: str = "unknown"
+    cpu_name: str = "unknown"
+    cpu_identifier: str = "unknown"
+    cpu_frequency: str = "-0.00"
+    physical_packages: i64 = 0
+    physical_cpus: i64 = 0
+    logical_cpus: i64 = 0
+    os_family: str = "unknown"
+    os_version: str = "unknown"
+    os_codename: str = ""
+    kernel: str = "unknown"
+    elevated: bool = false
+    mem_total: i64 = 0
+    commit_limit: i64 = 0
+    committed: i64 = 0
+    swap_total: i64 = 0
+    swap_used: i64 = 0
+    virtual_size: i64 = 0
+    resident: i64 = 0
+    private_resident: i64 = 0
+    user_ms: i64 = 0
+    kernel_ms: i64 = 0
+    up_ms: i64 = 0
+}
+
+priv const PERF_PAGE_BYTES: i64 = 4096
+/// Clock ticks of /proc/self/stat (USER_HZ) in milliseconds.
+priv const PERF_TICK_MS: i64 = 10
+
+priv fn perf_read_proc(path: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(path)).ok() ?? ""
+}
+
+priv fn perf_number(text: str) -> i64 {
+    (try std.text.parse_i64(text.trim())).ok() ?? 0
+}
+
+priv fn perf_fields(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.replace("\t", " ").split(" ") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+/// The value of the first "key: value" line.
+priv fn perf_keyed(text: str, key: str) -> Option<str> {
+    for line in text.split("\n") {
+        let parts = line.split(":")
+        if parts.len() >= 2 && parts[0].trim() == key {
+            let value: str = parts[1].trim()
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+/// A meminfo line in bytes ("MemTotal:  1024 kB").
+priv fn perf_kilobytes(text: str, key: str) -> i64 {
+    let value = perf_keyed(text, key) ?? "0"
+    perf_number(perf_fields(value)[0]) * 1024
+}
+
+/// The digits of "3.60" as hundredths.
+priv fn perf_hundredths(text: str) -> i64 {
+    let parts = text.split(".")
+    let whole = perf_number(parts[0])
+    if parts.len() < 2 { return whole * 100 }
+    let frac: str = "${parts[1]}00"
+    whole * 100 + perf_number(frac[0..2])
+}
+
+priv fn perf_hundredths_text(value: i64) -> str {
+    let cents = value % 100
+    let pad: str = if cents < 10 { "0" } else { "" }
+    "${value / 100}.${pad}${cents}"
+}
+
+/// A "seconds.hundredths" value of /proc/uptime in milliseconds.
+priv fn perf_uptime_ms(text: str) -> i64 {
+    let first = perf_fields(text)
+    if first.is_empty() { return 0 }
+    perf_hundredths(first[0]) * 10
+}
+
+/// CPUs and identifiers of /proc/cpuinfo.
+priv fn perf_read_cpuinfo(mut h: PerfHost) needs { std.sys.Fs } {
+    let text = perf_read_proc("/proc/cpuinfo")
+    h.cpu_vendor = perf_keyed(text, "vendor_id") ?? "unknown"
+    h.cpu_name = perf_keyed(text, "model name") ?? "unknown"
+    let prefix: str = if h.cpu_vendor == "GenuineIntel" { "Intel64" } else if h.cpu_vendor == "AuthenticAMD" { "AMD64" } else { "x86" }
+    h.cpu_identifier = "${prefix} Family ${perf_keyed(text, "cpu family") ?? "0"} Model ${perf_keyed(text, "model") ?? "0"} Stepping ${perf_keyed(text, "stepping") ?? "0"}"
+    // OSHI takes the nominal frequency from a "@ x.xxGHz" suffix of the name.
+    let at = h.cpu_name.split("@ ")
+    if at.len() == 2 && at[1].contains("GHz") {
+        h.cpu_frequency = perf_hundredths_text(perf_hundredths(at[1].replace("GHz", "").trim()))
+    }
+    let packages: Vec<str> = []
+    let cores: Vec<str> = []
+    let package = ""
+    let logical: i64 = 0
+    for line in text.split("\n") {
+        let parts = line.split(":")
+        if parts.len() < 2 { continue }
+        let key: str = parts[0].trim()
+        let value: str = parts[1].trim()
+        if key == "processor" { logical += 1 }
+        if key == "physical id" {
+            package = value.clone()
+            if !packages.contains(value) { packages.push(value.clone()) }
+        }
+        if key == "core id" {
+            let pair: str = "${package}/${value}"
+            if !cores.contains(pair) { cores.push(pair) }
+        }
+    }
+    h.logical_cpus = logical
+    h.physical_packages = std.num.max(packages.len().to_i64(), 1)
+    h.physical_cpus = std.num.max(cores.len().to_i64(), 1)
+}
+
+/// The values that stay the same during a recording.
+pub fn read_host_static(mut h: PerfHost) needs { std.sys.Fs } {
+    perf_read_cpuinfo(mut h)
+    h.kernel = perf_read_proc("/proc/sys/kernel/osrelease").trim()
+    for line in perf_read_proc("/etc/os-release").split("\n") {
+        let parts = line.split("=")
+        if parts.len() < 2 { continue }
+        let value: str = parts[1].replace("\"", "")
+        if parts[0] == "NAME" { h.os_family = value.clone() }
+        if parts[0] == "VERSION_ID" { h.os_version = value.clone() }
+        if parts[0] == "VERSION_CODENAME" { h.os_codename = value.clone() }
+    }
+}
+
+/// The values that change: memory, process times and sizes.
+pub fn read_host_live(mut h: PerfHost) needs { std.sys.Fs } {
+    let mem = perf_read_proc("/proc/meminfo")
+    h.mem_total = perf_kilobytes(mem, "MemTotal")
+    h.commit_limit = perf_kilobytes(mem, "CommitLimit")
+    h.committed = perf_kilobytes(mem, "Committed_AS")
+    h.swap_total = perf_kilobytes(mem, "SwapTotal")
+    h.swap_used = h.swap_total - perf_kilobytes(mem, "SwapFree")
+    let statm = perf_fields(perf_read_proc("/proc/self/statm"))
+    if statm.len() >= 3 {
+        h.virtual_size = perf_number(statm[0]) * PERF_PAGE_BYTES
+        h.resident = perf_number(statm[1]) * PERF_PAGE_BYTES
+        h.private_resident = (perf_number(statm[1]) - perf_number(statm[2])) * PERF_PAGE_BYTES
+    }
+    // The command name in parentheses may hold spaces: the numbered fields start after the last ")".
+    let stat = perf_read_proc("/proc/self/stat")
+    if (try stat.rfind(")")).ok() is .Some(close) {
+        let rest = perf_fields(stat[close + 1..].clone())
+        // Fields 14, 15 and 22 of proc(5): user time, kernel time and start time.
+        if rest.len() > 19 {
+            h.user_ms = perf_number(rest[11]) * PERF_TICK_MS
+            h.kernel_ms = perf_number(rest[12]) * PERF_TICK_MS
+            h.up_ms = perf_uptime_ms(perf_read_proc("/proc/uptime")) - perf_number(rest[19]) * PERF_TICK_MS
+        }
+    }
+    let uid = perf_fields(perf_keyed(perf_read_proc("/proc/self/status"), "Uid") ?? "")
+    h.elevated = uid.len() > 1 && uid[1] == "0"
+}
+
+/// The counters of each logical CPU (the "cpuN" lines of /proc/stat).
+pub fn read_cpu_ticks() -> Vec<CpuTicks> needs { std.sys.Fs } {
+    let out: Vec<CpuTicks> = []
+    for line in perf_read_proc("/proc/stat").split("\n") {
+        if !line.starts_with("cpu") || line.starts_with("cpu ") { continue }
+        let f = perf_fields(line)
+        if f.len() < 9 { continue }
+        let total: i64 = 0
+        for i in 1..9 { total += perf_number(f[i]) }
+        out.push(CpuTicks { busy: total - perf_number(f[4]) - perf_number(f[5]), total })
+    }
+    out
+}
+
+/// The load of a CPU between two readings, in percent.
+pub fn perf_cpu_load(before: CpuTicks, after: CpuTicks) -> f64 {
+    let total = after.total - before.total
+    if total <= 0 { return 0.0 }
+    (after.busy - before.busy).to_f64() / total.to_f64() * 100.0
+}

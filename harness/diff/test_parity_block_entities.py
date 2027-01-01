@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from harness.diff import plan
 from harness.diff.parity_fixtures import flat_steps
 from harness.diff import parity_block_entities as entities, parity_map
 
@@ -27,7 +28,7 @@ class BlockEntityTest(unittest.TestCase):
                     def compose(command, *args, env, log_file=None):
                         if command == "logs":
                             self.assertEqual(args, ("--no-color", server))
-                            log_file.write(b"restart output")
+                            log_file.write(f"{server}-1 | restart output".encode())
                         if command in failures:
                             raise RuntimeError(command)
 
@@ -39,13 +40,13 @@ class BlockEntityTest(unittest.TestCase):
                                 entities.restart_lane(server, {}, folder / "case.json", folder)
                         else:
                             entities.restart_lane(server, {}, folder / "case.json", folder)
-                    self.assertEqual((lane / "server.log").read_bytes(), b"restart output")
+                    self.assertEqual((lane / "server.log").read_text(), f"{server}-1 | restart output")
                     self.assertEqual((lane / "server-log-error.txt").exists(), "logs" in failures)
 
     def lane(self, reload):
         scenario, owners = entities.scenario([self.probe], reload=reload)
         result = {"scenario": scenario["name"], "steps": flat_steps(scenario)}
-        clock = 102 if reload else 54
+        clock = 202 if reload else plan.FREEZE_TIME
         for step in result["steps"]:
             command = str(step["input"])
             if command.startswith("tick step "):
@@ -170,7 +171,7 @@ class BlockEntityTest(unittest.TestCase):
         for phase in ("live", "reload"):
             scenario, owners = entities.scenario(probes, reload=phase == "reload")
             steps = flat_steps(scenario)
-            clock = 100
+            clock = plan.FREEZE_TIME
             for step in steps:
                 if str(step["input"]).startswith("tick step "):
                     clock += int(step["input"].split()[-1])

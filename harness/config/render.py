@@ -19,7 +19,8 @@ def read_overrides(profile: str) -> dict:
     path = os.path.join(HERE, f"{profile}.properties")
     if not os.path.isfile(path):
         raise SystemExit(f"no lab profile {profile} ({path})")
-    flat_profiles = ("flat-minecart", "flat-trade", "flat-redstone", "flat-alpha", "flat-beta")
+    flat_profiles = ("flat-minecart", "flat-trade", "flat-redstone", "flat-alpha", "flat-beta",
+                     "flat-registries")
     out = read_overrides("flat") if profile in flat_profiles else {}
     with open(path) as handle:
         for line in handle:

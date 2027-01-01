@@ -100,11 +100,12 @@ pub fn Game.opener_count(g: Game, x: i32, y: i32, z: i32, block: u32) -> Openers
     }
 }
 
-/// ChestBlockEntity.getOpenCount and the open counts of the other kinds (0 without a block entity).
-pub fn Game.open_count_at(g: Game, mut level: world.Level, x: i32, y: i32, z: i32) -> i32 {
-    let state = level.block_at(x, y, z)
-    if opener_kind(state).is_none() || level.block_entity(x, y, z).is_none() { return 0 }
-    g.opener_count(x, y, z, vanilla.block.block_of(state) ?? 0).count
+/// The counter of the block entity at a position. A chest's count is kept in the level as well,
+/// where the copper golem's open and close change it, so the counter starts from that value.
+priv fn Game.counter_at(g: Game, level: world.Level, kind: OpenerKind, x: i32, y: i32, z: i32, block: u32) -> OpenersCounter {
+    let o = g.opener_count(x, y, z, block)
+    if kind is .Chest | .TrappedChest { o.count = level.open_count(x, y, z) }
+    o
 }
 
 priv fn Game.keep_counter(mut g: Game, x: i32, y: i32, z: i32, o: OpenersCounter) {
@@ -165,6 +166,7 @@ pub fn Game.queue_stop_open(mut g: Game, p: PlayerState, m: Menu) {
     for (x, y, z) in g.menu_openers(p.id, m) {
         g.queue_action(.StopOpen { x, y, z, player: p.id.to_i32(), spectator: p.is_spectator() })
     }
+    if (m.slots.any { s => s.store == .EnderChest }) { let _ = g.openers.ender_chests.remove(p.id) }
 }
 
 // ---- The block entity side ----
@@ -177,7 +179,7 @@ pub fn Game.start_open(mut g: Game, mut cx: blocks.Context, mut level: world.Lev
     let .Some(kind) = opener_kind(state) else { return }
     if level.block_entity(x, y, z).is_none() { return }
     let block = vanilla.block.block_of(state) ?? 0
-    let o = g.opener_count(x, y, z, block)
+    let o = g.counter_at(level, kind, x, y, z, block)
     if kind == .ShulkerBox {
         if o.count < 0 { o.count = 0 }
         o.count += 1
@@ -206,7 +208,7 @@ pub fn Game.stop_open(mut g: Game, mut cx: blocks.Context, mut level: world.Leve
     if g.openers.counters.get_cloned(block_key(x, y, z)) is .Some(old) {
         if old.block != block { return }
     }
-    let o = g.opener_count(x, y, z, block)
+    let o = g.counter_at(level, kind, x, y, z, block)
     if kind == .ShulkerBox {
         o.count -= 1
         g.keep_counter(x, y, z, o)
@@ -225,27 +227,56 @@ pub fn Game.stop_open(mut g: Game, mut cx: blocks.Context, mut level: world.Leve
 /// ChestBlock.tick, BarrelBlock.tick and EnderChestBlock.tick: recheckOpen, the scheduled tick
 /// every 5 ticks while the container is open. It counts the players who are not spectators, whose
 /// box touches the block box grown by the largest interaction range plus 4, and who have this
-/// container open (ContainerOpenersCounter.isOwnContainer).
+/// container open (ContainerOpenersCounter.isOwnContainer), and the copper golems that hold it open
+/// (CopperGolem.hasContainerOpen).
 pub fn Game.recheck_openers(mut g: Game, mut cx: blocks.Context, mut level: world.Level, x: i32, y: i32, z: i32) needs { blocks.Host } {
     let state = level.block_at(x, y, z)
     let .Some(kind) = opener_kind(state) else { return }
     if kind == .ShulkerBox || level.block_entity(x, y, z).is_none() { return }
-    let o = g.opener_count(x, y, z, vanilla.block.block_of(state) ?? 0)
+    let o = g.counter_at(level, kind, x, y, z, vanilla.block.block_of(state) ?? 0)
     let grow = o.max_range + 4.0
     let users: i32 = 0
     let max_range = 0.0
     let ids: Vec<u64> = g.players.keys()
     for id in ids {
         let .Some(p) = g.players.get_view(id) else { continue }
-        if p.is_spectator() || !player_box_touches(p, x, y, z, grow) { continue }
+        if p.dimension != level.dimension.name || p.is_spectator() || !player_box_touches(p, x, y, z, grow) { continue }
         if !g.has_container_open(p, kind, x, y, z) { continue }
         users += 1
         let range = p.attribute("minecraft:block_interaction_range")
         if range > max_range { max_range = range }
     }
+    if kind is .Chest | .TrappedChest {
+        for u in cx.container_user_list() {
+            // A golem that no tick refreshed any more was removed or left its chunk.
+            if level.game_time - u.time > 2 || !golem_has_open(level, u, x, y, z) { continue }
+            if !box_touches(u.bounds, x, y, z, std.num.max(o.max_range, u.range) + 4.0) { continue }
+            users += 1
+            if u.range > max_range { max_range = u.range }
+        }
+    }
     let change = o.recheck(users, max_range)
     g.keep_counter(x, y, z, o)
     g.openers_changed(mut cx, mut level, kind, state, x, y, z, change, -1, false)
+}
+
+/// CopperGolem.hasContainerOpen: the chest it opened, or the other half of that double chest as
+/// the block there is now.
+priv fn golem_has_open(level: world.Level, u: blocks.ContainerUser, x: i32, y: i32, z: i32) -> bool {
+    if u.x == x && u.y == y && u.z == z { return true }
+    let state = peek_state(level, u.x, u.y, u.z)
+    let .Some(kind) = opener_kind(state) else { return false }
+    if !(kind is .Chest | .TrappedChest) { return false }
+    if (vanilla.block.value(state, "type") ?? "single") == "single" { return false }
+    let (dx, dz) = chest_connected_offset(state)
+    u.x + dx == x && u.y == y && u.z + dz == z
+}
+
+/// A box against AABB(pos).inflate(grow).
+priv fn box_touches(b: core.Aabb, x: i32, y: i32, z: i32, grow: f64) -> bool {
+    b.min_x < x.to_f64() + 1.0 + grow && b.max_x > x.to_f64() - grow
+        && b.min_y < y.to_f64() + 1.0 + grow && b.max_y > y.to_f64() - grow
+        && b.min_z < z.to_f64() + 1.0 + grow && b.max_z > z.to_f64() - grow
 }
 
 /// The player's box (0.6 wide, 1.8 high or 1.5 when crouching) against AABB(pos).inflate(grow).
@@ -261,7 +292,7 @@ priv fn player_box_touches(p: PlayerState, x: i32, y: i32, z: i32, grow: f64) ->
 }
 
 /// ContainerOpenersCounter.isOwnContainer: a chest or barrel in the player's ChestMenu, or the
-/// player's active ender chest (also when no menu is open).
+/// player's active ender chest.
 priv fn Game.has_container_open(g: Game, p: PlayerState, kind: OpenerKind, x: i32, y: i32, z: i32) -> bool {
     if kind == .EnderChest { return g.openers.ender_chests.get_cloned(p.id) == .Some((x, y, z)) }
     let .Some(m) = p.open_menu else { return false }
@@ -283,13 +314,14 @@ priv fn Game.openers_changed(mut g: Game, mut cx: blocks.Context, mut level: wor
         blocks.EntityHost.game_event(mut level, "minecraft:container_close", x, y, z, player)
     }
     if c.schedule && start { level.schedule_block_tick(x, y, z, block, 5, world.PRIORITY_NORMAL) }
+    // ChestBlockEntity.getOpenCount for the cats (CatSitOnBlockGoal).
+    if kind is .Chest | .TrappedChest { level.set_open_count(x, y, z, c.current) }
     match kind {
         .Chest | .EnderChest => cx.block_event(x, y, z, block, 1, c.current),
         .TrappedChest => {
             cx.block_event(x, y, z, block, 1, c.current)
-            // TrappedChestBlockEntity.signalOpenCount: pkg/blocks' signal reads the count, then the
-            // neighbours see the change.
-            cx.set_opener_count(x, y, z, c.current)
+            // TrappedChestBlockEntity.signalOpenCount: the signal reads the level's open count (set
+            // above), then the neighbours see the change.
             if c.previous != c.current {
                 cx.update_neighbors_at(mut level, x, y, z, block)
                 cx.update_neighbors_at(mut level, x, y - 1, z, block)
@@ -309,7 +341,7 @@ priv fn Game.on_container_open(mut g: Game, mut cx: blocks.Context, mut level: w
             if chest_type == "left" { return }
             let sx = x.to_f64() + 0.5
             let sz = z.to_f64() + 0.5
-            let (ox, oz): (i32, i32) = if chest_type == "right" { connected_offset(state) } else { (0, 0) }
+            let (ox, oz): (i32, i32) = if chest_type == "right" { chest_connected_offset(state) } else { (0, 0) }
             g.opener_sound(mut level, chest_sound(vanilla.block.name(block) ?? "", open), sx + ox.to_f64() * 0.5, y.to_f64() + 0.5, sz + oz.to_f64() * 0.5)
         },
         .EnderChest => {

@@ -8,9 +8,13 @@ The comparison (compare_runs.py) reads the results of both servers.
 Step kinds (one key per step, plus optional "expect", "settle" and "note"):
   {"rcon": "setblock 0 -60 0 minecraft:stone"}       RCON command; its output is an observation
   {"join": "Alice"}                                   a player joins and waits until it has spawned
-  {"leave": "Alice"}
+  {"leave": "Alice"}                                  settles 3 s by default, for vanilla's unload saves
   {"move": ["Alice", x, y, z]} or ["Alice", x, y, z, yaw, pitch]
   {"sleep": 0.5}                                      wall-clock wait in seconds
+  {"freeze_at": 1200}                                 freeze and sprint to an exact game time
+  {"wait_until": ["execute if entity ...", "Test passed. Count: 1", 10]}
+                                                      repeat an RCON command until it gives the reply or the
+                                                      time in seconds ends; the output is the last reply
   {"wait_ticks": 20}                                  wait 20 ticks (50 ms each) of wall-clock time
   {"client_block": ["Alice", x, y, z]}                block state that the client of Alice sees
   {"dig": ["Alice", x, y, z]} or [..., action]        Player Action (0 start digging, instant in creative; 3 stop = finish)
@@ -58,9 +62,13 @@ from harness.diff import plan
 from harness.diff.rcon import Rcon
 
 DEFAULT_SETTLE = 0.3
+STEP_MARGIN = 40
 # After a join, the server keeps sending chunks; wait for them, so that the next step's window and
 # the chunk count do not depend on load speed.
 JOIN_SETTLE = 2.0
+# Vanilla schedules the unload saves of a departed player's chunks within 0.3 to 1.3 s of the leave, also
+# while frozen, and writes them until about 2.8 s; a save before that keeps the old copies (light #7101).
+LEAVE_SETTLE = 3.0
 BARRIER_PING = plan.BARRIER_PING
 # A default-world join sends hundreds of chunks through the recording proxy first (about 5 s per batch of 25
 # on the lab machine; run 20261227T150453Z default-join: no Pong within 15 s in all four vanilla lanes), and
@@ -170,7 +178,8 @@ class Runner:
             action_end = time.monotonic_ns()
             if "expect" in step:
                 record["expect"] = step["expect"]
-            settle = step.get("settle", JOIN_SETTLE if kind == "join" else DEFAULT_SETTLE if self.bots else 0.0)
+            settle = step.get("settle", JOIN_SETTLE if kind == "join" else LEAVE_SETTLE if kind == "leave"
+                              else DEFAULT_SETTLE if self.bots else 0.0)
             if settle:
                 time.sleep(settle)
             record["timing_ns"] = {"action": action_end - action_start, "settle": time.monotonic_ns() - action_end}
@@ -226,6 +235,74 @@ class Runner:
             raise KeyError(f"player {name} has not joined")
         return self.bots[name]
 
+    def freeze_at(self, target):
+        def require(command, expected):
+            reply = self.rcon.command(command)
+            if reply != expected:
+                raise ValueError(f"{command} answered {reply!r}")
+
+        def clock():
+            reply = self.rcon.command("time query gametime")
+            current = plan.game_time(reply)
+            if current is None:
+                raise ValueError(f"the game time query answered {reply!r}")
+            if current > target:
+                raise ValueError(f"game time {current} is past {target}")
+            return current
+
+        require("tick freeze", "The game is frozen")
+        delta = target - clock()
+        sprinted = 0
+        if delta > STEP_MARGIN:
+            sprinted = delta - STEP_MARGIN
+            # A sprint runs most ticks at full speed; vanilla can run one tick more than asked, so the last
+            # STEP_MARGIN ticks are stepped exactly.
+            require(f"tick sprint {delta - STEP_MARGIN}", "The game is sprinting")
+            deadline = time.monotonic() + 30 + delta * 0.1
+            last = clock()
+            while True:
+                time.sleep(1)
+                current = clock()
+                if current == last:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"timed out waiting for the sprint to game time {target}")
+                last = current
+            # Also a frozen Coagulate sprint whose ticks ran without the level (server #6619).
+            stopped = self.rcon.command("tick sprint stop")
+            if stopped not in ("Interrupted the current tick sprint", "No tick sprint in progress"):
+                raise ValueError(f"tick sprint stop answered {stopped!r}")
+            # A sprint restores the frozen state in vanilla; freezing again costs nothing there.
+            require("tick freeze", "The game is frozen")
+            delta = target - clock()
+        if delta:
+            require(f"tick step {delta}", f"Stepping {delta} tick(s)")
+            # A Coagulate without the sprint deadline fix sleeps 50 ms per sprinted tick before its next tick
+            # (#7222); the wait covers that, so the lane is slow but complete.
+            deadline = time.monotonic() + 30 + delta * 0.1 + sprinted * 0.06
+            while True:
+                time.sleep(0.05)
+                if clock() == target:
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"timed out waiting for game time {target}")
+            time.sleep(0.2)
+            if clock() != target:
+                raise ValueError(f"the game did not stay frozen at {target}")
+        return plan.frozen_reply(target)
+
+    def wait_until(self, command, reply, seconds):
+        # A state that the server reaches by its own wall-clock cadence (players tick while frozen).
+        deadline = time.monotonic() + seconds
+        while True:
+            output = self.rcon.command(command)
+            remaining = deadline - time.monotonic()
+            if output == reply or remaining <= 0:
+                return output
+            time.sleep(min(0.05, remaining))
+            if time.monotonic() >= deadline:
+                return output
+
     def do(self, kind: str, value):
         if kind == "rcon":
             return self.rcon.command(value)
@@ -250,6 +327,10 @@ class Runner:
         if kind == "sleep":
             time.sleep(float(value))
             return None
+        if kind == "freeze_at":
+            return self.freeze_at(value)
+        if kind == "wait_until":
+            return self.wait_until(*value)
         if kind == "wait_ticks":
             time.sleep(int(value) * 0.05)
             return None

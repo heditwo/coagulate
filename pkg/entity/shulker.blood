@@ -3,8 +3,7 @@
 // hits that make new shulkers.
 namespace entity
 
-/// A part of `hurtServer` that needs the level: it runs when the level is there (the bullet hit,
-/// or the next tick).
+/// Only one reaction can run for each successful hit.
 @derive(Copy, Eq, Show)
 pub enum ShulkerPending {
     None
@@ -174,7 +173,8 @@ pub fn EntityWorld.shape_face_full(mut w: EntityWorld, s: world.Shape, d: core.D
 /// `Level.loadedAndEntityCanStandOnFace`.
 pub fn EntityWorld.entity_can_stand_on_face(mut w: EntityWorld, mut lvl: world.Level, x: i32, y: i32, z: i32, d: core.Direction) -> bool {
     if w.outside_limits(y) || !lvl.has_chunk(x >> 4, z >> 4) { return false }
-    let shape = w.collision_shape(block(mut lvl, x, y, z))
+    let state = block(mut lvl, x, y, z)
+    let shape = w.entity_collision_shape(mut lvl, state, x, y, z)
     w.shape_face_full(shape, d)
 }
 
@@ -187,9 +187,24 @@ pub fn EntityWorld.shulker_can_stay_at(mut w: EntityWorld, mut lvl: world.Level,
     }
     let n = face.normal()
     let opposite = face.opposite()
-    if !w.entity_can_stand_on_face(mut lvl, x + n.0, y + n.1, z + n.2, opposite) { return false }
+    let before = w.use_collider(e)
+    let supported = w.entity_can_stand_on_face(mut lvl, x + n.0, y + n.1, z + n.2, opposite)
+    w.restore_collider(before)
+    if !supported { return false }
     let opened = shulker_progress_box(shulker_scale(e), opposite, 1.0, v3(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5)).deflate_all(0.000001)
-    w.no_collision(mut lvl, e, opened)
+    w.no_collision(mut lvl, e, opened) && shulker_clear_of_border(lvl.border, e, opened)
+}
+
+/// The border collision shape covers whole blocks. Its proximity test uses the entity's position before teleport.
+priv fn shulker_clear_of_border(b: world.Border, e: Entity, box: core.Aabb) -> bool {
+    let margin = jmax(1.0, jmax(box.max_x - box.min_x, box.max_z - box.min_z))
+    if b.distance_to(e.pos.x, e.pos.z) >= margin * 2.0 { return true }
+    let x0 = jclamp(b.center_x - b.size / 2.0, -world.BORDER_MAX, world.BORDER_MAX)
+    let z0 = jclamp(b.center_z - b.size / 2.0, -world.BORDER_MAX, world.BORDER_MAX)
+    let x1 = jclamp(b.center_x + b.size / 2.0, -world.BORDER_MAX, world.BORDER_MAX)
+    let z1 = jclamp(b.center_z + b.size / 2.0, -world.BORDER_MAX, world.BORDER_MAX)
+    if e.pos.x < x0 - margin || e.pos.x >= x1 + margin || e.pos.z < z0 - margin || e.pos.z >= z1 + margin { return true }
+    box.min_x >= std.f64.floor(x0) && box.max_x <= std.f64.ceil(x1) && box.min_z >= std.f64.floor(z0) && box.max_z <= std.f64.ceil(z1)
 }
 
 /// `findAttachableSurface`.
@@ -205,7 +220,6 @@ pub fn EntityWorld.shulker_attachable_surface(mut w: EntityWorld, mut lvl: world
 priv fn shulker_random_between(mut e: Entity, lo: i32, hi: i32) -> i32 { e.random.next_int_bound(hi - lo + 1) + lo }
 
 /// `teleportSomewhere`: up to 5 tries within 8 blocks.
-/// TODO(world): the world border test (`WorldBorder.isWithinBounds`).
 pub fn EntityWorld.shulker_teleport(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) -> bool {
     if e.is_no_ai() || !e.is_alive() { return false }
     let ox = e.block_x()
@@ -216,6 +230,7 @@ pub fn EntityWorld.shulker_teleport(mut w: EntityWorld, mut lvl: world.Level, mu
         let y = oy + shulker_random_between(mut e, -8, 8)
         let z = oz + shulker_random_between(mut e, -8, 8)
         if y <= w.min_y || !is_air(block(mut lvl, x, y, z)) { continue }
+        if !lvl.border.is_within_bounds(x.to_f64(), z.to_f64()) { continue }
         if !w.no_collision(mut lvl, e, core.Aabb.from_block(x, y, z).deflate_all(0.000001)) { continue }
         let .Some(d) = w.shulker_attachable_surface(mut lvl, e, x, y, z) else { continue }
         let n = d.normal()
@@ -237,7 +252,11 @@ pub fn EntityWorld.shulker_teleport(mut w: EntityWorld, mut lvl: world.Level, mu
 /// `Entity.unRide`: the passengers get off, then it leaves its vehicle.
 priv fn EntityWorld.unride(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
     w.eject_passengers(mut lvl, mut e)
-    if e.vehicle.is_some() { w.stop_riding(mut lvl, mut e) }
+    if e.vehicle.is_some() {
+        w.stop_riding(mut lvl, mut e)
+        e.living.y_body_rot_o = 0.0
+        e.living.y_body_rot = 0.0
+    }
 }
 
 /// `findNewAttachment`.
@@ -292,11 +311,26 @@ priv fn EntityWorld.shulker_on_peek_change(mut w: EntityWorld, mut lvl: world.Le
     if push <= 0.0f32 { return }
     let n = d.normal()
     let delta = v3((push * n.0.to_f32()).to_f64(), (push * n.1.to_f32()).to_f64(), (push * n.2.to_f32()).to_f64())
+    // The shulker is out of its slot, so a passenger's vehicle chain can end at the shell.
+    let mounts: Vec<i32> = [e.id]
+    let next = e.vehicle
+    while next is .Some(v) {
+        if mounts.contains(v) { break }
+        mounts.push(v)
+        let .Some(parent) = w.get(v) else { break }
+        next = parent.vehicle
+    }
     for id in w.entities_in(shulker_progress_delta_box(scale, d, before, now, e.pos), e.id) {
+        let ancestor = id
+        while !mounts.contains(ancestor) {
+            let .Some(rider) = w.get(ancestor) else { break }
+            let .Some(v) = rider.vehicle else { break }
+            ancestor = v
+        }
+        if mounts.contains(ancestor) { continue }
         let .Some(o) = w.take(id) else { continue }
         let other = o
-        let same_vehicle = e.vehicle.is_some() && other.vehicle == e.vehicle
-        if !same_vehicle && !is_shulker(other) && !other.no_physics { w.move_entity(mut lvl, mut other, .Shulker, delta) }
+        if !is_shulker(other) && !other.no_physics { w.move_entity(mut lvl, mut other, .Shulker, delta) }
         w.put(other)
     }
 }
@@ -326,8 +360,10 @@ pub fn EntityWorld.register_shulker_goals(mut w: EntityWorld, mut e: Entity) {
     nearest.kind = .Custom
     nearest.name = "shulker.nearest_player"
     w.add_target_goal(mut e, 2, nearest)
-    // TODO(teams): ShulkerDefenseAttackGoal only runs for a shulker in a team; without teams it
-    // never starts and draws no random numbers.
+    let defense = target_types_goal([], true, 0)
+    defense.kind = .Custom
+    defense.name = "shulker.defense"
+    w.add_target_goal(mut e, 3, defense)
 }
 
 /// `finalizeSpawn` before `super`.
@@ -337,10 +373,9 @@ pub fn shulker_finalize_spawn_early(mut e: Entity) {
     e.set_old_pos_and_rot()
 }
 
-/// `Shulker.tick` before `super.tick`: the parts of `hurtServer` that wait for the level.
+/// A shulker ignores velocity even when an external force changed it.
 pub fn EntityWorld.shulker_pre_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
     e.delta = ZERO
-    w.shulker_resolve_pending(mut lvl, mut e)
 }
 
 /// `Shulker.tick` after `super.tick`.
@@ -382,7 +417,7 @@ pub fn shulker_y_rot_d(e: Entity, wanted: core.Vec3) -> Option<f32> {
     let d_right = right.0 * ox + (right.1 * oy + right.2 * oz)
     let d_forward = fwd.0 * ox + (fwd.1 * oy + fwd.2 * oz)
     if !(std.f32.abs(d_right) > 0.00001f32) && !(std.f32.abs(d_forward) > 0.00001f32) { return .None }
-    .Some((mth_atan2((-d_right).to_f64(), d_forward.to_f64()) * 180.0f32.to_f64() / 3.1415927f32.to_f64()).to_f32())
+    .Some((mth_atan2((-d_right).to_f64(), d_forward.to_f64()) * 57.2957763671875).to_f32())
 }
 
 /// `ShulkerLookControl.tick`: no pitch, and the head does not follow the body.
@@ -398,39 +433,24 @@ pub fn shulker_look_control_tick(mut e: Entity) {
     }
 }
 
-/// `hurtServer`. The parts that need the level wait in `ShulkerState.pending`.
+/// Teleport before the projectile applies effects or the next hit observes the old position.
 pub fn EntityWorld.shulker_hurt(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, src: DamageSource, amount: f32) -> bool {
-    if shulker_closed(e) && w.direct_is_arrow(src) { return false }
-    let pos = e.pos
+    let direct = if src.direct_type != 0 { src.direct_type } else { w.entity_type_of(src.direct ?? 0) }
+    if shulker_closed(e) && (direct == vanilla.id.entity_type.ARROW || direct == vanilla.id.entity_type.SPECTRAL_ARROW || direct == vanilla.id.entity_type.TRIDENT) { return false }
     if !w.hurt_living_base(mut lvl, mut e, src, amount) { return false }
     let s = shulker_mob_state(e)
     if e.health().to_f64() < e.max_health().to_f64() * 0.5 && e.random.next_int_bound(4) == 0 {
         s.pending = .Teleport
-    } else if w.damage_is(src.kind, "is_projectile") && w.direct_is_shulker_bullet(src) {
-        s.pending = .BulletHit { pos }
+    } else if direct == vanilla.id.entity_type.SHULKER_BULLET && w.damage_is(src.kind, "is_projectile") {
+        s.pending = .BulletHit { pos: e.pos }
+    } else {
+        return true
     }
     set_shulker_mob_state(mut e, s)
+    w.shulker_resolve_pending(mut lvl, mut e)
     true
 }
 
-/// `source.getDirectEntity() instanceof AbstractArrow`. An arrow that is out of the world (it hits
-/// in its own tick) is known by its damage type.
-priv fn EntityWorld.direct_is_arrow(w: EntityWorld, src: DamageSource) -> bool {
-    if src.direct is .Some(d) {
-        if w.get(d) is .Some(o) { return is_arrow(o) || o.type_id == vanilla.id.entity_type.TRIDENT }
-    }
-    src.kind is .Arrow | .Trident
-}
-
-/// `source.getDirectEntity().is(SHULKER_BULLET)`; a bullet that hits in its own tick is out of
-/// the world, and is known by its damage type.
-priv fn EntityWorld.direct_is_shulker_bullet(w: EntityWorld, src: DamageSource) -> bool {
-    let .Some(d) = src.direct else { return false }
-    if w.get(d) is .Some(o) { return o.type_id == vanilla.id.entity_type.SHULKER_BULLET }
-    src.kind == .MobProjectile
-}
-
-/// Runs the part of `hurtServer` that waited for the level.
 pub fn EntityWorld.shulker_resolve_pending(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
     if !is_shulker(e) { return }
     let s = shulker_mob_state(e)
@@ -449,7 +469,7 @@ pub fn EntityWorld.shulker_resolve_pending(mut w: EntityWorld, mut lvl: world.Le
 /// `hitByShulkerBullet`: an open shulker teleports and can leave a new shulker behind; more
 /// shulkers near by make it less likely.
 priv fn EntityWorld.shulker_hit_by_bullet(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, old_pos: core.Vec3) {
-    let area = shulker_box(e, old_pos).inflate_all(8.0)
+    let area = e.bb.inflate_all(8.0)
     if shulker_closed(e) || !w.shulker_teleport(mut lvl, mut e) { return }
     let count: i32 = if e.is_alive() && e.bb.intersects(area) { 1 } else { 0 }
     for id in w.entities_in(area, e.id) {
@@ -460,16 +480,27 @@ priv fn EntityWorld.shulker_hit_by_bullet(mut w: EntityWorld, mut lvl: world.Lev
     let failure = (count - 1).to_f32() / 5.0f32
     if w.random.next_float() < failure { return }
     let baby = w.new_mob(vanilla.id.entity_type.SHULKER)
-    set_shulker_color(mut baby, shulker_color(e))
+    // NBT preserves the raw byte, but a child inherits the decoded dye variant.
+    let color = shulker_color(e)
+    set_shulker_color(mut baby, if color < 0 { 0 } else if color > 15 { SHULKER_NO_COLOR } else { color })
     baby.set_pos_v(old_pos)
     baby.set_old_pos_and_rot()
     w.add(baby)
 }
 
-/// `ShulkerAttackGoal`, `ShulkerPeekGoal` and `ShulkerNearestAttackGoal`.
+/// ShulkerDefenseAttackGoal.getTargetSearchArea.
+pub fn shulker_defense_area(e: Entity, range: f64) -> core.Aabb {
+    match shulker_attach_face(e) {
+        .East | .West => e.bb.inflate(4.0, range, range),
+        .North | .South => e.bb.inflate(range, range, 4.0),
+        _ => e.bb.inflate(range, 4.0, range),
+    }
+}
+
+/// Shulker attack, peek and target goals.
 pub fn shulker_goal_flags(g: WrappedGoal) -> u8 {
     if g.name == "shulker.attack" { return GOAL_MOVE | GOAL_LOOK }
-    if g.name == "shulker.nearest_player" { return GOAL_TARGET }
+    if g.name == "shulker.nearest_player" || g.name == "shulker.defense" { return GOAL_TARGET }
     0
 }
 
@@ -487,8 +518,10 @@ pub fn EntityWorld.shulker_goal_can_use(mut w: EntityWorld, mut lvl: world.Level
         if w.mob_target(e).is_some() || e.random.next_int_bound(reduced_tick_delay(40)) != 0 { return false }
         return w.shulker_can_stay_at(mut lvl, e, e.block_x(), e.block_y(), e.block_z(), shulker_attach_face(e))
     }
-    if n == "shulker.nearest_player" {
-        if w.shulker_peaceful() { return false }
+    if n == "shulker.nearest_player" || n == "shulker.defense" {
+        if n == "shulker.defense" {
+            if w.entity_team(e).is_none() { return false }
+        } else if w.shulker_peaceful() { return false }
         return w.goal_as_kind_can_use(mut lvl, mut e, mut g, .NearestAttackableTarget)
     }
     false
@@ -497,7 +530,7 @@ pub fn EntityWorld.shulker_goal_can_use(mut w: EntityWorld, mut lvl: world.Level
 pub fn EntityWorld.shulker_goal_can_continue(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) -> bool {
     let n = g.name
     if n == "shulker.peek" { return w.mob_target(e).is_none() && g.time > 0 }
-    if n == "shulker.nearest_player" {
+    if n == "shulker.nearest_player" || n == "shulker.defense" {
         g.kind = .NearestAttackableTarget
         let r = w.goal_can_continue(mut lvl, mut e, mut g)
         g.kind = .Custom
@@ -514,9 +547,11 @@ pub fn EntityWorld.shulker_goal_start(mut w: EntityWorld, mut lvl: world.Level, 
     } else if n == "shulker.peek" {
         g.time = reduced_tick_delay(20 * (1 + e.random.next_int_bound(3)))
         w.set_shulker_raw_peek(mut e, 30)
-    } else if n == "shulker.nearest_player" {
+    } else if n == "shulker.nearest_player" || n == "shulker.defense" {
         g.kind = .NearestAttackableTarget
         w.goal_start(mut lvl, mut e, mut g)
+        // Only HurtByTargetGoal keeps a fallback target after the mob clears its target.
+        g.other = .None
         g.kind = .Custom
     }
 }
@@ -527,7 +562,7 @@ pub fn EntityWorld.shulker_goal_stop(mut w: EntityWorld, mut lvl: world.Level, m
         w.set_shulker_raw_peek(mut e, 0)
     } else if n == "shulker.peek" {
         if w.mob_target(e).is_none() { w.set_shulker_raw_peek(mut e, 0) }
-    } else if n == "shulker.nearest_player" {
+    } else if n == "shulker.nearest_player" || n == "shulker.defense" {
         g.kind = .NearestAttackableTarget
         w.goal_stop(mut lvl, mut e, mut g)
         g.kind = .Custom
@@ -540,7 +575,7 @@ pub fn EntityWorld.shulker_goal_tick(mut w: EntityWorld, mut lvl: world.Level, m
         g.time -= 1
     } else if n == "shulker.attack" {
         w.shulker_attack_tick(mut lvl, mut e, mut g)
-    } else if n == "shulker.nearest_player" {
+    } else if n == "shulker.nearest_player" || n == "shulker.defense" {
         g.kind = .NearestAttackableTarget
         w.goal_tick(mut lvl, mut e, mut g)
         g.kind = .Custom
@@ -654,7 +689,12 @@ pub fn save_shulker(e: Entity, mut c: nbt.Compound) {
 pub fn load_shulker(mut e: Entity, c: nbt.Compound) {
     // `setDeltaMovement` does nothing: the loaded `Motion` is lost.
     e.delta = ZERO
-    set_shulker_attach_face(mut e, direction_of_legacy_id(input_byte(c, "AttachFace", 0).to_i32()))
+    // Codec.BYTE narrows Number.byteValue; Peek and Color use NumericTag.byteValue.
+    let face = match c.get("AttachFace") {
+        .Some(t) => (codec_int(t) ?? 0).to_i8().to_i32(),
+        .None => 0,
+    }
+    set_shulker_attach_face(mut e, direction_of_legacy_id(face))
     set_shulker_raw_peek_data(mut e, input_byte(c, "Peek", 0).to_i32())
     set_shulker_color(mut e, input_byte(c, "Color", SHULKER_NO_COLOR))
 }

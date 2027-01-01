@@ -1,0 +1,165 @@
+/// The `TERRAIN` steps of several chunks at once, on worker threads, as vanilla's workers run them.
+/// The server thread keeps everything that has an order: it makes the inputs, draws the unique
+/// seeds and inserts the proto chunks in the order of the list, so the result is that of the
+/// serial steps.
+namespace worldgen
+
+/// Most `TERRAIN` steps that run at the same time.
+priv const TERRAIN_WORKERS: u64 = 4
+
+/// The parts of a `WorldGen` that a `TERRAIN` step changes while it runs: lazy noise and rule
+/// caches, and the search state of the biome list. A worker owns one for the whole life of the
+/// pipeline, so that its caches stay warm and no two workers share a cache.
+pub struct TerrainKit {
+    pub gen: NoiseGenerator
+    pub source: BiomeSource
+    pub climate: ClimateSampler
+}
+
+pub fn TerrainKit.of(w: WorldGen) -> TerrainKit { TerrainKit { gen: w.gen.clone(), source: w.source.clone(), climate: w.climate.clone() } }
+
+/// The `TERRAIN` steps of `spots` (see `terrain_spots`), up to `TERRAIN_WORKERS` chunks at a time on the
+/// threads of `std.tasks.Tasks`, with the structure starts that they need, until `over()`. A batch
+/// inserts its chunks and draws their unique seeds in list order on the calling thread, so each
+/// chunk is the one that `prepare` makes, and a failure ends the list as it does there. The later
+/// raise finds the chunks held. Answers true when nothing is left.
+pub fn ChunkPipeline.prefetch_terrain(mut p: ChunkPipeline, spots: Vec<(i32, i32)>, over: () -> bool) -> bool needs { std.tasks.Tasks } fails { DataError } {
+    if !prepare_starts(mut p, spots, over) { return false }
+    let done: u64 = 0
+    while done < spots.len() {
+        let n = std.num.min(TERRAIN_WORKERS, spots.len() - done)
+        ensure_batch(mut p, spots[done..done + n])?
+        done += n
+        if over() { return false }
+    }
+    true
+}
+
+/// The noise biomes of some chunks that the server thread does not hold yet.
+priv struct NoiseJob {
+    kit: TerrainKit
+    spots: Vec<(i32, i32)>
+    done: Vec<(i64, Vec<u32>)> = []
+}
+
+/// The `TERRAIN` step of one chunk. The noise biomes of the 3 x 3 chunks and the beard come from
+/// the server thread, which keeps the caches that they read.
+priv struct TerrainJob {
+    kit: TerrainKit
+    cx: i32
+    cz: i32
+    noise: Vec<Vec<u32>>
+    beard: Beardifier
+    chunk: Option<ProtoChunk> = .None
+    error: Option<DataError> = .None
+}
+
+priv fn run_noise(mut job: NoiseJob, min_y: i32, height: i32) {
+    for i in 0..job.spots.len() {
+        let (x, z) = job.spots[i]
+        let v = job.kit.source.noise_chunk(job.kit.gen.rs.samplers, job.kit.climate, x, z, min_y, height)
+        job.done.push((world.chunk_key(x, z), v))
+    }
+}
+
+priv fn run_terrain(mut job: TerrainJob, pack: DataPack, tags: BlockTags, zoom_seed: i64) {
+    let biomes = ChunkBiomes.upscale(job.noise, job.cx, job.cz, job.kit.gen.level_min_y, job.kit.gen.level_height, zoom_seed)
+    let made: Result<ProtoChunk, DataError> = try { terrain_proto(mut job.kit.gen, pack, mut job.kit.source, job.kit.climate, tags, job.cx, job.cz, biomes, job.beard.clone())? }
+    match made {
+        .Ok(c) => { job.chunk = .Some(c) },
+        .Err(e) => { job.error = .Some(e) },
+    }
+}
+
+/// The kits of `n` workers, made from the generator when the pipeline has fewer.
+priv fn ChunkPipeline.lend_kits(mut p: ChunkPipeline, n: u64) -> Vec<TerrainKit> {
+    while p.kits.len() < n { p.kits.push(TerrainKit.of(p.wg)) }
+    let all = std.mem.take(mut p.kits)
+    let out: Vec<TerrainKit> = []
+    for kit in move all {
+        if out.len() < n { out.push(kit) } else { p.kits.push(kit) }
+    }
+    out
+}
+
+/// At most `TERRAIN_WORKERS` chunks of `spots` that the pipeline does not hold. The structure
+/// starts within 8 chunks of each must be in the cache already.
+priv fn ensure_batch(mut p: ChunkPipeline, spots: [(i32, i32)]) needs { std.tasks.Tasks } fails { DataError } {
+    let todo: Vec<(i32, i32)> = []
+    let forgotten: Option<DataError> = .None
+    for i in 0..spots.len() {
+        let (x, z) = spots[i]
+        let key = world.chunk_key(x, z)
+        if p.protos.contains(key) { continue }
+        if p.forgotten.contains(key) {
+            forgotten = .Some(DataError { fault: .MissingChunk, detail: "chunk $x $z was forgotten with its generation state; load it with load_proto" })
+            break
+        }
+        todo.push((x, z))
+    }
+    if todo.len() == 1 {
+        let (x, z) = todo[0]
+        ensure_terrain(mut p, x, z)?
+    } else if todo.len() > 1 {
+        p.terrain_parallel(todo)?
+    }
+    let .Some(e) = forgotten else { return }
+    fail e
+}
+
+priv fn ChunkPipeline.terrain_parallel(mut p: ChunkPipeline, todo: Vec<(i32, i32)>) needs { std.tasks.Tasks } fails { DataError } {
+    let min_y = p.wg.gen.level_min_y
+    let height = p.wg.gen.level_height
+    let zoom_seed = p.wg.zoom_seed
+    let missing: Vec<(i32, i32)> = []
+    for (x, z) in todo {
+        for dx in -1i32..=1 {
+            for dz in -1i32..=1 {
+                if p.wg.noise_cache.contains(world.chunk_key(x + dx, z + dz)) || missing.contains((x + dx, z + dz)) { continue }
+                missing.push((x + dx, z + dz))
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let n = std.num.min(TERRAIN_WORKERS, missing.len())
+        let noise_jobs: Vec<NoiseJob> = []
+        for kit in move p.lend_kits(n) { noise_jobs.push(NoiseJob { kit, spots: [] }) }
+        for i in 0..missing.len() { noise_jobs[i % n].spots.push(missing[i]) }
+        std.tasks.par_for_chunks_mut(mut noise_jobs, 1, { _, mut part => run_noise(mut part[0], min_y, height) })
+        for job in move noise_jobs {
+            let NoiseJob { kit, done, .. } = job
+            p.kits.push(kit)
+            for (key, v) in move done { p.wg.noise_cache.insert(key, v) }
+        }
+    }
+    let jobs: Vec<TerrainJob> = []
+    let k: u64 = 0
+    for kit in move p.lend_kits(todo.len()) {
+        let (x, z) = todo[k]
+        k += 1
+        let noise: Vec<Vec<u32>> = []
+        for dx in -1i32..=1 {
+            for dz in -1i32..=1 { noise.push(p.wg.noise_cache.lookup(world.chunk_key(x + dx, z + dz)) ?? []) }
+        }
+        jobs.push(TerrainJob { kit, cx: x, cz: z, noise, beard: p.wg.beardifier(x, z) })
+    }
+    let pack = p.wg.pack
+    let tags = p.data.tags
+    std.tasks.par_for_chunks_mut(mut jobs, 1, { _, mut part => run_terrain(mut part[0], pack, tags, zoom_seed) })
+    // Vanilla's order: a chunk is done before the next one is looked at, and the first failure
+    // ends the list.
+    let failed: Option<DataError> = .None
+    for job in move jobs {
+        let TerrainJob { kit, cx, cz, chunk, error, .. } = job
+        p.kits.push(kit)
+        if failed.is_some() { continue }
+        if error.is_some() {
+            failed = error
+            continue
+        }
+        let .Some(c) = chunk else { continue }
+        hold_terrain(mut p, cx, cz, move c)
+    }
+    let .Some(e) = failed else { return }
+    fail e
+}

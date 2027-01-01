@@ -15,6 +15,8 @@ pub struct ChunkTrackers {
     players_per_chunk: Map<i64, u64> = Map.new()
     /// The forced chunks the simulation tracker has, by ChunkPos.pack.
     forced: Set<i64> = Set.new()
+    /// The lowest FORCED ticket level of each of those chunks.
+    forced_levels: Map<i64, i32> = Map.new()
     /// The lowest level of the other simulation tickets (portal, dragon) of each chunk, by ChunkPos.pack.
     others: Map<i64, i32> = Map.new()
     /// The PLAYER_SIMULATION ticket level the player chunks have.
@@ -139,13 +141,10 @@ priv fn ChunkTrackers.set_view_distance(mut t: ChunkTrackers, vd: i32) {
     }
 }
 
-/// ChunkMap.FORCED_TICKET_LEVEL.
-priv const FORCED_SIMULATION_LEVEL: i32 = 31
-
 /// TicketStorage.getTicketLevelAt(chunk, true) for the simulation tickets modelled here.
 priv fn ChunkTrackers.simulation_level(t: ChunkTrackers, node: i64) -> Option<i32> {
     let player: Option<i32> = if (t.players_per_chunk.lookup(node) ?? 0) > 0 { .Some(t.player_level) } else { .None }
-    let forced: Option<i32> = if t.forced.contains(node) { .Some(FORCED_SIMULATION_LEVEL) } else { .None }
+    let forced: Option<i32> = if t.forced.contains(node) { t.forced_levels.lookup(node) } else { .None }
     let lowest: Option<i32> = match (player, forced) {
         (.Some(a), .Some(b)) => .Some(std.num.min(a, b)),
         (.Some(a), .None) => .Some(a),
@@ -187,13 +186,18 @@ priv fn ChunkTrackers.add_player(mut t: ChunkTrackers, section: (i32, i32, i32))
     t.refresh_simulation(node)
 }
 
+/// DistanceManager uses Java int subtraction even for extreme server.properties values.
+@overflow(wrap)
+fn Settings.simulation_ticket_level(s: Settings) -> i32 {
+    std.num.max(0, world.LEVEL_ENTITY_TICKING - s.simulation_distance)
+}
+
 /// Brings the trackers of level `li` to the players and forced chunks of this tick, with the
 /// calls that vanilla makes as they change (ChunkMap.move: removePlayer, then addPlayer, when the
 /// section changes), then runs their updates (ServerChunkCache.runDistanceManagerUpdates).
 pub fn World.sync_chunk_trackers(mut w: World, li: u64) {
     let t = std.mem.replace(mut w.levels[li].chunks.trackers, ChunkTrackers {})
-    // DistanceManager.getPlayerTicketLevel: max(0, 31 - simulation distance).
-    let level = std.num.max(0, world.LEVEL_ENTITY_TICKING - std.num.clamp(w.core.settings.simulation_distance.to_i32(), 2, 32))
+    let level = w.core.settings.simulation_ticket_level()
     if level != t.player_level {
         // TicketStorage.replaceTicketLevelOfType for PLAYER_SIMULATION: each ticket is removed and
         // added again at the new level.
@@ -205,7 +209,7 @@ pub fn World.sync_chunk_trackers(mut w: World, li: u64) {
         for node in t.players_per_chunk.keys() { t.refresh_simulation(node) }
     }
     // ChunkMap.setServerViewDistance: the server view distance, clamped to 2..32.
-    t.set_view_distance(std.num.clamp(w.core.settings.view_distance.to_i32(), 2, 32))
+    t.set_view_distance(std.num.clamp(w.core.settings.view_distance, 2, 32))
     let spectators = w.core.rules.flag("spectators_generate_chunks")
     let present: Map<i32, (i32, i32, i32)> = Map.new()
     let order: Vec<i32> = []
@@ -240,17 +244,25 @@ pub fn World.sync_chunk_trackers(mut w: World, li: u64) {
     for node in t.forced.items_view().to_vec() {
         if !forced.contains(node) {
             let _ = t.forced.remove(node)
+            let _ = t.forced_levels.remove(node)
             t.refresh_simulation(node)
         }
     }
+    // FORCED tickets simulate at their own level: a saved one can be below or above 31.
     for key in w.levels[li].forced {
+        if !world.ticket_pos_in_range(world.key_x(key), world.key_z(key)) { continue }
         let node = world.chunk_pos_pack(world.key_x(key), world.key_z(key))
-        if t.forced.insert(node) { t.refresh_simulation(node) }
+        let level = w.levels[li].chunks.map.storage.lowest_level(node, .Forced) ?? world.LEVEL_ENTITY_TICKING
+        let added = t.forced.insert(node)
+        if added || t.forced_levels.lookup(node) != .Some(level) {
+            t.forced_levels.insert(node, level)
+            t.refresh_simulation(node)
+        }
     }
     let others: Map<i64, i32> = Map.new()
     let others_order: Vec<i64> = []
     for ticket in w.levels[li].chunks.map.tickets {
-        if !ticket.simulates || ticket.kind == .Forced { continue }
+        if !ticket.simulates || ticket.kind == .Forced || !world.ticket_pos_in_range(ticket.x, ticket.z) { continue }
         let node = world.chunk_pos_pack(ticket.x, ticket.z)
         match others.lookup(node) {
             .Some(l) => if ticket.level < l { others.insert(node, ticket.level) },
@@ -278,7 +290,7 @@ pub fn World.sync_chunk_trackers(mut w: World, li: u64) {
     t.simulation.run_all()
     t.run_player_tickets()
     for op in std.mem.take(mut t.ops) {
-        if op.add { w.levels[li].chunks.map.storage.add(op.key, op.kind, op.level) } else { w.levels[li].chunks.map.storage.remove(op.key, op.kind, op.level) }
+        let _ = if op.add { w.levels[li].chunks.map.storage.add(op.key, op.kind, op.level) } else { w.levels[li].chunks.map.storage.remove(op.key, op.kind, op.level) }
     }
     w.levels[li].chunks.trackers = t
 }
@@ -307,6 +319,17 @@ pub fn World.entity_ticking_chunks(w: World, li: u64) -> Vec<(i32, i32)> {
 pub fn World.position_ticking(w: World, li: u64, cx: i32, cz: i32) -> bool {
     w.levels[li].chunks.map.is_ticking_ready(cx, cz)
         && w.levels[li].chunks.trackers.simulation.level(world.chunk_pos_pack(cx, cz)) <= world.LEVEL_BLOCK_TICKING
+}
+
+/// Gives block code the level's block-ticking chunks (DistanceManager.inBlockTickingRange) after
+/// the chunk source tick, for runBlockEvents and tickBlockEntities.
+pub fn World.sync_block_ticking(mut w: World, li: u64) {
+    let t = w.levels[li].chunks.trackers.simulation
+    let keys: Set<i64> = Set.new()
+    for (x, z) in t.chunks_in_order() {
+        if t.level(world.chunk_pos_pack(x, z)) <= world.LEVEL_BLOCK_TICKING { keys.insert(world.chunk_key(x, z)) }
+    }
+    w.levels[li].level.block_ticking = keys
 }
 
 /// Gives the level's block and fluid tick queues the chunks of their due ticks that may run now.

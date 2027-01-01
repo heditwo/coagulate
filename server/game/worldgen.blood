@@ -7,15 +7,40 @@ priv const OVERWORLD_KEY: str = "minecraft:overworld"
 /// The dimensions that every world preset has, in the order a start checks them.
 priv fn preset_dimensions() -> Vec<str> { ["minecraft:overworld", "minecraft:the_end", "minecraft:the_nether"].to_vec() }
 
+/// Takes the pipeline of `dim` for work and lends it the server's unique seed sequence, which
+/// put_pipeline takes back.
+pub fn World.take_pipeline(mut w: World, dim: str) -> Option<worldgen.ChunkPipeline> {
+    let held = w.worldgen.remove(dim)?
+    let p = held
+    p.seeds = w.core.seeds
+    .Some(p)
+}
+
+/// Puts a pipeline back after work: takes back the unique seed sequence (and draws those of the
+/// level creation), and runs its POI changes on the level, as the tasks that vanilla's
+/// generation queues on the server thread.
+pub fn World.put_pipeline(mut w: World, dim: str, move p: worldgen.ChunkPipeline) {
+    let held = p
+    w.core.seeds = w.core.seeds.newer(held.seeds)
+    let n = held.take_unique_draws()
+    for _ in 0..n { let _ = w.unique_seed() }
+    let changes = held.take_poi_changes()
+    if !changes.is_empty() {
+        if w.level_index(dim) is .Some(li) {
+            for (x, y, z, old, new) in changes { w.levels[li].level.poi.on_block_change(core.BlockPos { x, y, z }, old, new) }
+        }
+    }
+    w.worldgen.insert(dim.clone(), move held)
+}
+
 priv fn saved_stem(generator: nbt.Compound, dim: str) -> Option<nbt.Compound> {
     .Some(generator.get_compound("dimensions")?.get_compound(dim)?.to_owned())
 }
 
 /// The pipeline of dimension `dim`: from the stem of the saved world_gen_settings, so that a
-/// restart keeps the stored generator, or from the world preset of a new world. `.None` for a
-/// flat overworld (the server keeps its flat template for it). A missing stem or a stem without
+/// restart keeps the stored generator, or from the world preset of a new world. A missing stem or a stem without
 /// a generator type is refused, so that a broken file never falls back to another generator.
-priv fn level_pipeline(level_type: str, generator: Option<nbt.Compound>, dim: str, seed: i64) -> Option<worldgen.ChunkPipeline> fails { worldgen.DataError } {
+priv fn level_pipeline(level_type: str, generator: Option<nbt.Compound>, dim: str, seed: i64, pack: worldgen.DataPack) -> Option<worldgen.ChunkPipeline> fails { worldgen.DataError } {
     match generator {
         .Some(saved) => {
             let .Some(stem) = saved_stem(saved, dim) else {
@@ -26,12 +51,10 @@ priv fn level_pipeline(level_type: str, generator: Option<nbt.Compound>, dim: st
                 .None => "",
             }
             if kind == "" { fail worldgen.DataError { fault: .BadField, detail: "world_gen_settings has no generator type for $dim" } }
-            if dim == OVERWORLD_KEY && kind == "minecraft:flat" { return .None }
-            .Some(worldgen.ChunkPipeline.from_saved(dim, stem, seed)?)
+            .Some(worldgen.ChunkPipeline.from_saved(pack, dim, stem, seed)?)
         },
         .None => {
-            if dim == OVERWORLD_KEY && level_type == "minecraft:flat" { return .None }
-            .Some(worldgen.ChunkPipeline.new(level_type, dim, seed)?)
+            .Some(worldgen.ChunkPipeline.new(pack, level_type, dim, seed)?)
         },
     }
 }
@@ -40,10 +63,10 @@ priv fn level_pipeline(level_type: str, generator: Option<nbt.Compound>, dim: st
 /// the Nether that neither the flat template nor pkg/worldgen can make. Each saved noise
 /// generator is built once here to find out. A saved world without the End or the Nether stem
 /// has no such level (vanilla's WorldDimensions); one without the overworld stem is refused.
-pub fn worldgen_generator_problem(level_type: str, generator: Option<nbt.Compound>, seed: i64) -> Option<str> {
+pub fn worldgen_generator_problem(level_type: str, generator: Option<nbt.Compound>, seed: i64, pack: worldgen.DataPack) -> Option<str> {
     for dim in preset_dimensions() {
         if dim != OVERWORLD_KEY && generator is .Some(saved) && saved_stem(saved, dim).is_none() { continue }
-        let built: Result<bool, worldgen.DataError> = try { level_pipeline(level_type, generator, dim, seed)?.is_some() }
+        let built: Result<bool, worldgen.DataError> = try { level_pipeline(level_type, generator, dim, seed, pack)?.is_some() }
         if built is .Err(e) { return .Some("the world generator cannot make this world (${e.fault}: ${e.detail})") }
     }
     .None
@@ -60,15 +83,25 @@ pub fn World.worldgen_init(mut w: World) -> Option<str> {
 /// Builds the pipeline of level `li` (vanilla's ChunkGenerator of the level's LevelStem), with
 /// the world seed. Answers why the world cannot start, or `.None`.
 pub fn World.worldgen_init_level(mut w: World, li: u64) -> Option<str> {
+    let pack = w.worldgen_data_pack(li)
+    w.levels[li].level.generation_files = pack.files.clone()
+    w.levels[li].level.generation_vanilla = pack.vanilla
     let s = w.core.settings
     let dim = w.levels[li].key.clone()
-    let built: Result<Option<worldgen.ChunkPipeline>, worldgen.DataError> = try { level_pipeline(s.level_type, s.generator, dim, s.seed)? }
+    // A new world generates from the generator it saves: the world preset, or the flat layers of
+    // generator-settings (FlatLevelSource, with its structures as vanilla's flat worlds have).
+    let generator: Option<nbt.Compound> = match s.generator {
+        .Some(saved) => .Some(saved.clone()),
+        .None => .Some(coagulate.persist.new_generator(w.info())),
+    }
+    let built: Result<Option<worldgen.ChunkPipeline>, worldgen.DataError> = try { level_pipeline(s.level_type, generator, dim, s.seed, pack)? }
     match built {
         .Err(e) => .Some("the world generator cannot make this world (${e.fault}: ${e.detail})"),
         .Ok(.None) => .None,
         .Ok(.Some(p)) => {
             p.set_generate_structures(s.generate_structures)
-            w.worldgen.insert(dim, move p)
+            p.wg.structures.templates = w.generation_templates()
+            w.put_pipeline(dim, move p)
             w.levels[li].level.template = []
             .None
         },
@@ -86,6 +119,62 @@ priv struct StagedChunk {
     generation: Option<nbt.Compound>
 }
 
+/// The dependency work that the tick loop spreads over ticks for raising chunk (cx, cz) from `before`
+/// to `now`: the chunks that get their `FEATURES` step (the 3 x 3 of a chunk that goes on to LIGHT,
+/// or the chunk itself). None when the raise has none and the chunk has its terrain.
+priv fn World.generation_plan(w: World, li: u64, cx: i32, cz: i32, before: u8, now: u8) -> Option<Vec<(i32, i32)>> {
+    if now < world.STATUS_TERRAIN { return .None }
+    let decorate: Vec<(i32, i32)> = []
+    if before < world.STATUS_LIGHT && now >= world.STATUS_LIGHT {
+        for dx in -1i32..=1 {
+            for dz in -1i32..=1 {
+                let has_features = match w.levels[li].level.chunks.get_view(world.chunk_key(cx + dx, cz + dz)) {
+                    .Some(c) => c.status >= world.STATUS_FEATURES,
+                    .None => false,
+                }
+                if !has_features || (dx == 0 && dz == 0) { decorate.push((cx + dx, cz + dz)) }
+            }
+        }
+    } else if before < world.STATUS_FEATURES && now >= world.STATUS_FEATURES {
+        decorate.push((cx, cz))
+    }
+    if before < world.STATUS_TERRAIN || !decorate.is_empty() { .Some(decorate) } else { .None }
+}
+
+/// Holders that `prefetch_generation` looks at, and the chunks whose terrain it makes, at most.
+priv const PREFETCH_HOLDERS: u64 = 16
+priv const PREFETCH_TERRAIN: u64 = 16
+
+/// The `TERRAIN` steps that the next raises of the tick will need, on worker threads, until
+/// `deadline_ns`: the chunks of the first pending holders, the same that `worldgen_generate` makes
+/// in its `prepare` (`generation_plan`). The raises then find the terrain held and do the rest
+/// serially. Vanilla's workers do this beside the server thread; the unique seeds of the chunks
+/// are drawn in this order, not in the order of the raises.
+pub fn World.prefetch_generation(mut w: World, deadline_ns: u64) needs { std.tasks.Tasks } {
+    if std.perf.now_ns() >= deadline_ns { return }
+    let .Some((li, batch)) = pending_batch(mut w, PREFETCH_HOLDERS) else { return }
+    let dim = w.levels[li].key.clone()
+    let .Some(held) = w.take_pipeline(dim.clone()) else { return }
+    let p = held
+    let spots: Vec<(i32, i32)> = []
+    for (key, _, target) in batch {
+        let before = chunk_status(w, li, key)
+        let now = generated_target(w, li, target)
+        // A holder that is not in the level yet is restored by its own raise first.
+        if now <= before || !w.levels[li].level.chunks.contains(key) { continue }
+        let cx = world.key_x(key)
+        let cz = world.key_z(key)
+        let .Some(decorate) = w.generation_plan(li, cx, cz, before, now) else { continue }
+        for s in p.terrain_spots(cx, cz, now, decorate) {
+            if !spots.contains(s) { spots.push(s) }
+        }
+        if spots.len() >= PREFETCH_TERRAIN { break }
+    }
+    // A failure comes again in the raise, which reports it.
+    let _ = try { p.prefetch_terrain(spots, { => std.perf.now_ns() >= deadline_ns })? }
+    w.put_pipeline(dim, move p)
+}
+
 /// Raises chunk (cx, cz) from `before` to `now` in the pipeline and puts the result into the
 /// level: the chunk itself from TERRAIN on, and after FEATURES also the neighbours that the
 /// features wrote into. Answers .NotHandled when the overworld has no pipeline (flat). A failure
@@ -93,9 +182,35 @@ priv struct StagedChunk {
 /// generation as a crash.
 pub fn World.worldgen_generate(mut w: World, li: u64, cx: i32, cz: i32, before: u8, now: u8) -> Generation {
     if w.worldgen_failure is .Some(_) { return .Failed }
+    if now >= world.STATUS_SPAWN {
+        // finalizeSpawn reads the live ServerLevel's difficulty, moon and game time through the
+        // WorldGenRegion; a chunk generated at startup has not synced the entity environment yet.
+        w.sync_entity_env()
+        w.levels[li].entities.game_time = w.levels[li].level.game_time
+    }
     let dim = w.levels[li].key.clone()
-    let .Some(held) = w.worldgen.remove(dim) else { return .NotHandled }
+    let .Some(held) = w.take_pipeline(dim) else {
+        // The flat template has no pipeline, but FlatLevelSource.applyBiomeDecoration draws too.
+        if before < world.STATUS_FEATURES && now >= world.STATUS_FEATURES { let _ = w.unique_seed() }
+        return .NotHandled
+    }
     let p = held
+    // In the tick loop, the dependency work (structure starts, terrain) goes on over several ticks,
+    // as vanilla's worker threads do it beside the server thread.
+    if w.generation_deadline_ns != 0 {
+        let plan = w.generation_plan(li, cx, cz, before, now)
+        if plan is .Some(decorate) {
+            let deadline = w.generation_deadline_ns
+            // A failure comes again in the raise below, which reports it.
+            let ready = (try p.prepare(cx, cz, now, decorate, { => std.perf.now_ns() >= deadline }, { tag, biome, structures, finalize, mut random, mut seeds => w.finalize_structure_entity(li, tag, biome, structures, finalize, mut random, mut seeds) })).ok() ?? true
+            // The chunks that prepare decorated constructed their entities now; the raise below finds them done.
+            w.take_worldgen_entity_creations(li, mut p)
+            if !ready {
+                w.put_pipeline(dim.clone(), move p)
+                return .Deferred
+            }
+        }
+    }
     let staged: Result<(Vec<StagedChunk>, Option<worldgen.GeneratedChunk>), worldgen.DataError> = try {
         // Structure entities get finalizeSpawn at vanilla's point in the placement, with the region
         // random (raise_with).
@@ -119,15 +234,19 @@ pub fn World.worldgen_generate(mut w: World, li: u64, cx: i32, cz: i32, before: 
                             .Some(c) => c.status >= world.STATUS_FEATURES,
                             .None => false,
                         }
-                        if !has_features || (dx == 0 && dz == 0) { p.raise_with(cx + dx, cz + dz, world.STATUS_FEATURES, { tag, biome, structures, finalize, mut random => w.finalize_structure_entity(li, tag, biome, structures, finalize, mut random) })? }
+                        if !has_features || (dx == 0 && dz == 0) {
+                            p.raise_with(cx + dx, cz + dz, world.STATUS_FEATURES, { tag, biome, structures, finalize, mut random, mut seeds => w.finalize_structure_entity(li, tag, biome, structures, finalize, mut random, mut seeds) })?
+                            w.take_worldgen_entity_creations(li, mut p)
+                        }
                     }
                 }
             } else if s == world.STATUS_FEATURES {
-                p.raise_with(cx, cz, s, { tag, biome, structures, finalize, mut random => w.finalize_structure_entity(li, tag, biome, structures, finalize, mut random) })?
+                p.raise_with(cx, cz, s, { tag, biome, structures, finalize, mut random, mut seeds => w.finalize_structure_entity(li, tag, biome, structures, finalize, mut random, mut seeds) })?
+                w.take_worldgen_entity_creations(li, mut p)
             } else if s == world.STATUS_SPAWN {
                 w.worldgen_spawn(li, mut p, cx, cz)?
             } else {
-                p.raise_with(cx, cz, s, { tag, biome, structures, finalize, mut random => w.finalize_structure_entity(li, tag, biome, structures, finalize, mut random) })?
+                p.raise_with(cx, cz, s, { tag, biome, structures, finalize, mut random, mut seeds => w.finalize_structure_entity(li, tag, biome, structures, finalize, mut random, mut seeds) })?
             }
             s += 1
         }
@@ -151,7 +270,7 @@ pub fn World.worldgen_generate(mut w: World, li: u64, cx: i32, cz: i32, before: 
     }
     match staged {
         .Err(e) => {
-            w.worldgen.insert(dim.clone(), move p)
+            w.put_pipeline(dim.clone(), move p)
             w.worldgen_fail("World generation failed for chunk ${cx} ${cz}: ${e.fault}: ${e.detail}")
             .Failed
         },
@@ -161,10 +280,21 @@ pub fn World.worldgen_generate(mut w: World, li: u64, cx: i32, cz: i32, before: 
                 w.worldgen_finish(li, g, cx, cz, p.saved_structures(cx, cz, world.STATUS_FULL))
                 p.forget(cx, cz)
             }
-            w.worldgen.insert(dim.clone(), move p)
+            w.put_pipeline(dim.clone(), move p)
             .Generated
         },
     }
+}
+
+/// Gives the level an entity id for each entity that a feature constructed in the `FEATURES`
+/// steps since the last call (EndSpikeFeature creates its crystal there, taking an id whose
+/// entity is then saved as NBT only).
+priv fn World.take_worldgen_entity_creations(mut w: World, li: u64, mut p: worldgen.ChunkPipeline) {
+    let n = p.take_entity_creations()
+    if n == 0 { return }
+    w.take_entity_ids(li)
+    for _ in 0..n.to_u64() { let _ = w.levels[li].entities.next_id() }
+    w.give_entity_ids(li)
 }
 
 /// ChunkStatusTasks.generateSpawn (NoiseBasedChunkGenerator.spawnOriginalMobs): the mobs that
@@ -177,9 +307,12 @@ priv fn World.worldgen_spawn(mut w: World, li: u64, mut p: worldgen.ChunkPipelin
     let picked = p.spawn_in_level(cx, cz, rules, { (x: i32, y: i32, z: i32) -> i32 => w.levels[li].blocks.light.raw_brightness(x, y, z, 0) }, w.levels[li].level)?
     if picked.is_empty() { return }
     let spawns: Vec<entity.ChunkSpawn> = []
-    for m in picked { spawns.push(entity.ChunkSpawn { type_id: m.type_id, x: m.x, y: m.y, z: m.z, yaw: m.yaw, group: m.group, accepted: m.accepted }) }
+    for m in picked { spawns.push(entity.ChunkSpawn { type_id: m.type_id, x: m.x, y: m.y, z: m.z, yaw: m.yaw, group: m.group, accepted: m.accepted, biome: m.biome }) }
     let random = p.region_random(cx, cz)
+    // The mobs' own randoms come after the SPAWN step's draw, from the sequence the pipeline holds.
+    w.core.seeds = w.core.seeds.newer(p.seeds)
     let tags = w.finalize_original_mobs(li, spawns, mut random)
+    p.seeds = p.seeds.newer(w.core.seeds)
     p.add_entities(cx, cz, tags)?
 }
 
@@ -194,6 +327,15 @@ priv fn World.worldgen_fail(mut w: World, move why: str) {
 priv fn stage(mut p: worldgen.ChunkPipeline, cx: i32, cz: i32, status: u8) -> StagedChunk fails { worldgen.DataError } {
     let g = p.export(cx, cz)?
     let generation: Option<nbt.Compound> = if status < world.STATUS_FULL { .Some(p.generation_nbt(cx, cz)) } else { .None }
+    // A new proto chunk before TERRAIN has no heightmaps yet, even when a neighbour's step made
+    // its terrain early; it gets the worldgen ones only when it is loaded again (persist).
+    if status < world.STATUS_TERRAIN {
+        if generation is .Some(g) {
+            let early = g.clone()
+            early.put("Heightmaps", nbt.Tag.compound(nbt.Compound.new()))
+            generation = .Some(early)
+        }
+    }
     StagedChunk { cx, cz, status, g, structures: p.saved_structures(cx, cz, status), generation }
 }
 
@@ -205,18 +347,37 @@ priv fn World.worldgen_copy(mut w: World, li: u64, move s: StagedChunk) {
     let .Some(stored) = w.levels[li].level.chunks.remove(key) else { return }
     let c = stored
     let g = s.g
+    let proto_order = g.chunk.block_entity_order.clone()
     c.sections = g.chunk.sections
     c.block_entities = g.chunk.block_entities
+    let dim = w.levels[li].level.dimension
+    let now = w.levels[li].level.game_time
     for (x, y, z, tag) in g.block_entity_data {
         let k = world.block_entity_key(x, y, z)
         if c.block_entities.remove(k) is .Some(be) {
             let merged = be
             if tag.as_compound() is .Some(extra) {
-                for e in extra.entries() { merged.data.put(e.key, e.value.clone()) }
+                if (extra.get_str("id") ?? "") != "DUMMY" {
+                    let state = world.state_in_sections(c.sections.view_of(), dim, x, y, z)
+                    merged.data = provide { world.BlockEntityCodec = entity.BlockEntityCodecs } { world.load_block_entity_data(w.gameplay.items, merged.kind.clone(), state, merged.data, extra.to_owned(), now) }
+                }
             }
             c.block_entities.insert(k, merged)
         }
     }
+    // BeehiveDecorator stores its bees through WorldGenRegion.getBlockEntity, so a filled nest is live.
+    for (x, y, z, ticks) in g.hive_bees {
+        let k = world.block_entity_key(x, y, z)
+        if c.block_entities.remove(k) is .Some(be) {
+            let filled = be
+            filled.data.put("bees", worldgen.hive_occupants_nbt(ticks.clone()))
+            c.block_entities.insert(k, filled)
+            proto_order.promote((x, y, z))
+        }
+    }
+    // ChunkStatusTasks.full turns the proto chunk into a LevelChunk: its block entity maps are
+    // copied through a new fastutil map and a fresh pending HashMap.
+    c.block_entity_order = if s.status >= world.STATUS_FULL { proto_order.to_level_chunk() } else { proto_order.clone() }
     // The level keeps live heightmaps (pkg/world/heightmap.blood); the generated blocks replace the
     // sections at once, so they are primed again from them.
     c.prime_heightmaps(world.LIVE_HEIGHTMAPS.to_vec(), w.levels[li].level.dimension.min_y, w.levels[li].level.air)
@@ -262,7 +423,7 @@ priv fn World.worldgen_finish(mut w: World, li: u64, move g: worldgen.GeneratedC
 pub fn World.worldgen_chunk_loaded(mut w: World, li: u64, cx: i32, cz: i32) -> bool {
     if w.worldgen_failure is .Some(_) { return false }
     let dim = w.levels[li].key.clone()
-    let .Some(held) = w.worldgen.remove(dim) else { return true }
+    let .Some(held) = w.take_pipeline(dim) else { return true }
     let p = held
     let problem: Option<str> = try {
         if w.levels[li].level.chunks.get_view(world.chunk_key(cx, cz)) is .Some(c) {
@@ -276,7 +437,7 @@ pub fn World.worldgen_chunk_loaded(mut w: World, li: u64, cx: i32, cz: i32) -> b
         .None
     } catch { worldgen.DataError { fault, detail } => .Some("${fault}: ${detail}") }
     for line in move p.take_restore_warnings() { w.core.logs.push(move line) }
-    w.worldgen.insert(dim.clone(), move p)
+    w.put_pipeline(dim.clone(), move p)
     if problem is .Some(why) {
         w.worldgen_fail("Cannot restore the generation state of chunk ${cx} ${cz}: ${why}")
         return false
@@ -296,7 +457,7 @@ pub fn World.worldgen_before_chunk_write(mut w: World, li: u64, cx: i32, cz: i32
         .None => return,
     }
     let dim = w.levels[li].key.clone()
-    let .Some(held) = w.worldgen.remove(dim) else { return }
+    let .Some(held) = w.take_pipeline(dim) else { return }
     let p = held
     let key = world.chunk_key(cx, cz)
     if w.levels[li].level.chunks.remove(key) is .Some(stored) {
@@ -320,7 +481,7 @@ pub fn World.worldgen_before_chunk_write(mut w: World, li: u64, cx: i32, cz: i32
         }
         w.levels[li].level.chunks.insert(key, c)
     }
-    w.worldgen.insert(dim.clone(), move p)
+    w.put_pipeline(dim.clone(), move p)
 }
 
 /// A chunk left the level: the pipeline drops its proto chunk (the saved copy restores it; a
@@ -331,10 +492,10 @@ pub fn World.worldgen_chunk_unloaded(mut w: World, li: u64, cx: i32, cz: i32) {
         .Some(c) => c.status,
         .None => world.STATUS_EMPTY,
     }
-    let .Some(held) = w.worldgen.remove(dim) else { return }
+    let .Some(held) = w.take_pipeline(dim) else { return }
     let p = held
     if status < world.STATUS_TERRAIN { p.drop_regenerable(cx, cz) } else { p.forget(cx, cz) }
-    w.worldgen.insert(dim.clone(), move p)
+    w.put_pipeline(dim.clone(), move p)
 }
 
 /// The block of a chunk at a world position in its columns, void air outside its height.
@@ -359,12 +520,12 @@ priv fn chunk_height(c: world.Chunk, tags: worldgen.BlockTags, min_y: i32, kind:
 /// MinecraftServer.setInitialSpawn for a new world: the spawn column of the climate, then the
 /// spiral of chunks around it with PlayerSpawnFinder.getSpawnPosInChunk, then the bonus chest.
 pub fn World.worldgen_new_world(mut w: World) {
-    let .Some(held) = w.worldgen.remove(OVERWORLD_KEY) else { return }
+    let .Some(held) = w.take_pipeline(OVERWORLD_KEY) else { return }
     let p = held
     let origin: Option<(i32, i32)> = try { .Some(p.spawn_origin_chunk()?) } catch { worldgen.DataError { .. } => .None }
     let tags = p.data.tags.clone()
     let spawn_height = p.spawn_height()
-    w.worldgen.insert(OVERWORLD_KEY.clone(), move p)
+    w.put_pipeline(OVERWORLD_KEY.clone(), move p)
     let .Some((ox, oz)) = origin else { return }
     w.core.spawn_x = ox * 16 + 8
     w.core.spawn_y = spawn_height
@@ -392,7 +553,8 @@ pub fn World.worldgen_new_world(mut w: World) {
             for dz in -1i32..=1 { w.worldgen_load_full((w.core.spawn_x >> 4) + dx, (w.core.spawn_z >> 4) + dz) }
         }
         let random = worldgen.Random.from_core(core.RandomSource.from_legacy(w.levels[OVERWORLD].level.rng))
-        let placed = try { worldgen.place_bonus_chest_at_spawn(mut w.levels[OVERWORLD].level, w.core.spawn_x, w.core.spawn_y, w.core.spawn_z, mut random)? } catch { worldgen.DataError { fault, detail } => {
+        let pack = w.worldgen_data_pack(OVERWORLD)
+        let placed = try { provide { world.BlockEntityCodec = entity.BlockEntityCodecs } { worldgen.place_bonus_chest_at_spawn(mut w.levels[OVERWORLD].level, w.core.spawn_x, w.core.spawn_y, w.core.spawn_z, mut random, pack)? } } catch { worldgen.DataError { fault, detail } => {
             w.core.logs.push("Cannot place the bonus chest: ${fault}: ${detail}")
             false
         } }

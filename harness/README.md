@@ -188,7 +188,7 @@ Named vanilla traces in `~/.cache/coagulate/traces/java-ref/` (links to trace fi
 
 | Name | Content |
 |---|---|
-| `first-join.jsonl` (and `first-join.txt`, a readable dump) | First join in a new world, 20 s stay, with the first keep-alive. `server/golden_tests.blood` reads it. `join.sh` does not change this link; replace it only with another first join into a new world (`JOIN_FRESH=1`). |
+| `first-join.jsonl` (and `first-join.txt`, a readable dump) | First join in a new world, 20 s stay, with the first keep-alive. `server/net/golden_tests.blood` reads it. `join.sh` does not change this link; replace it only with another first join into a new world (`JOIN_FRESH=1`). |
 | `known-packs-core.jsonl` | Client confirms `minecraft:core 26.4.1`: registries without NBT |
 | `known-packs-none.jsonl` | Client confirms no pack (`client.py --known-packs none`): registries with full NBT |
 | `op0.jsonl`, `op4.jsonl` | Play Commands packet at op level 0 and at op level 4 |

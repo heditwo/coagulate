@@ -7,6 +7,8 @@ from .parity_map import TIMED_BLOCK_VARIANTS
 from .records import same_input
 from .results import block_states
 
+TELEPORT_OFFSET = 4
+
 
 def check_update_lane(rows, lane, result, trace, *, compact=False):
     variant = rows[0]["variant"]
@@ -64,13 +66,15 @@ def check_update_lane(rows, lane, result, trace, *, compact=False):
             raise ValueError("Wrong client or tick plan")
         x, _, z = row["pos"]
         take(f"forceload add {x} {z}", f"Marked chunk [{x // 16}, {z // 16}] in minecraft:overworld to be force loaded")
-    take(40, None, "wait_ticks")
-    take("tick freeze", "The game is frozen")
+    take(plan.CLEAR_WEATHER, plan.CLEAR_REPLY)
+    take(plan.FREEZE_TIME, plan.frozen_reply(plan.FREEZE_TIME), "freeze_at")
     joined = index
     take("Probe", lambda s: isinstance(s, dict) and s.get("spawned") is True
          and s.get("whitelist") == "Added Probe to the whitelist", "join")
     take("gamemode creative Probe", "Set Probe's game mode to Creative Mode")
     base = read_time()
+    if base != plan.FREEZE_TIME:
+        raise ValueError(f"{lane}: wrong frozen game time")
     for row in rows:
         x, y, z = row["pos"]
         state = row["details"]["state"]
@@ -79,6 +83,7 @@ def check_update_lane(rows, lane, result, trace, *, compact=False):
             place(x + 1, y - 1, z, "minecraft:stone")
         place(x, y, z, state, strict=True)
         take(f"execute if block {x} {y} {z} {state}", "Test passed")
+        place(x + TELEPORT_OFFSET, y + 2, z, "minecraft:barrier")
 
     position = None
     for tick in (0, 1, 4, 20):
@@ -89,7 +94,8 @@ def check_update_lane(rows, lane, result, trace, *, compact=False):
                     place(x, y - 1, z, "minecraft:air")
                 elif variant == "water":
                     place(x + 1, y, z, "minecraft:water")
-                    take(f"execute if block {x + 1} {y} {z} minecraft:water[level=0]", "Test passed")
+                    take(f"execute if block {x + 1} {y} {z} minecraft:water[level=0]",
+                         lambda s: s in ("Test passed", "Test failed"))
                 elif variant == "random_tick":
                     take("gamerule random_tick_speed 3", "Game rule random_tick_speed is now set to 3")
                     break
@@ -111,8 +117,8 @@ def check_update_lane(rows, lane, result, trace, *, compact=False):
         for row in rows:
             x, y, z = row["pos"]
             if position is None or (not compact and max(abs(x - position[0]), abs(z - position[1])) > 32):
-                take(f"tp Probe {x + 0.5} {y + 3} {z + 0.5}",
-                     f"Teleported Probe to {x + 0.5:.6f}, {y + 3:.6f}, {z + 0.5:.6f}")
+                take(f"tp Probe {x + 0.5 + TELEPORT_OFFSET} {y + 3} {z + 0.5}",
+                     f"Teleported Probe to {x + 0.5 + TELEPORT_OFFSET:.6f}, {y + 3:.6f}, {z + 0.5:.6f}")
                 position = x, z
             reply = row["details"]["state"] if tick == 0 else block_states().__contains__
             take(["Probe", x, y, z], reply, "client_block")

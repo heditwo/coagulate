@@ -73,34 +73,69 @@ pub struct TicketStorage {
     /// deactivatedTickets: the loaded tickets until activateAllDeactivatedTickets.
     deactivated_keys: core.FastutilLongBytes = core.FastutilLongBytes.new()
     deactivated: Map<i64, Vec<StoredTicket>> = Map.new()
+    /// chunksWithForcedTickets (a LongOpenHashSet): an added FORCED ticket puts its chunk, a
+    /// removed one rebuilds the set from the ticket map (updateForcedChunks).
+    forced_chunks: core.FastutilLongBytes = core.FastutilLongBytes.new()
 }
 
 /// TicketStorage.addTicket: a ticket of the same type and level resets the ticks left instead.
 /// The key is made even then (getOrCreateTickets).
-pub fn TicketStorage.add(mut s: TicketStorage, key: i64, kind: TicketType, level: i32) {
+pub fn TicketStorage.add(mut s: TicketStorage, key: i64, kind: TicketType, level: i32) -> bool {
+    s.add_stored(key, StoredTicket { kind, level, ticks_left: kind.timeout() })
+}
+
+/// TicketStorage.addTicket with a ticket object that keeps its ticks left (a loaded ticket).
+/// False when the chunk has a ticket of that type and level already: its ticks left reset.
+pub fn TicketStorage.add_stored(mut s: TicketStorage, key: i64, t: StoredTicket) -> bool {
     let _ = s.keys.put(key, 1)
     let list = s.lists.remove(key) ?? []
-    match list.find_index({ t => t.kind == kind && t.level == level }) {
-        .Some(i) => list[i].ticks_left = kind.timeout(),
-        .None => list.push(StoredTicket { kind, level, ticks_left: kind.timeout() }),
+    let added = match list.find_index({ e => e.kind == t.kind && e.level == t.level }) {
+        .Some(i) => {
+            list[i].ticks_left = t.kind.timeout()
+            false
+        },
+        .None => {
+            list.push(t)
+            true
+        },
     }
     s.lists.insert(key, list)
+    if added && t.kind == .Forced { let _ = s.forced_chunks.put(key, 1) }
+    added
 }
 
 /// TicketStorage.removeTicket: the first ticket of that type and level goes; the key goes with
 /// the last ticket of the chunk.
-pub fn TicketStorage.remove(mut s: TicketStorage, key: i64, kind: TicketType, level: i32) {
-    let .Some(list) = s.lists.remove(key) else { return }
+/// False when the chunk has no ticket of that type and level.
+pub fn TicketStorage.remove(mut s: TicketStorage, key: i64, kind: TicketType, level: i32) -> bool {
+    let .Some(list) = s.lists.remove(key) else { return false }
     let l = list
-    if l.find_index({ t => t.kind == kind && t.level == level }) is .Some(i) {
-        let _ = (try l.remove(i)).ok()
+    let .Some(i) = l.find_index({ t => t.kind == kind && t.level == level }) else {
+        s.lists.insert(key, l)
+        return false
     }
+    let _ = (try l.remove(i)).ok()
     if l.is_empty() {
         let _ = s.keys.remove(key)
     } else {
         s.lists.insert(key, l)
     }
+    if kind == .Forced { s.update_forced_chunks() }
+    true
 }
+
+/// TicketStorage.updateForcedChunks: a new set of the chunks with a FORCED ticket, in the ticket
+/// map's order.
+priv fn TicketStorage.update_forced_chunks(mut s: TicketStorage) {
+    let fresh = core.FastutilLongBytes.new()
+    for key in s.keys.keys_in_order() {
+        if s.has(key, .Forced) { let _ = fresh.put(key, 1) }
+    }
+    s.forced_chunks = fresh
+}
+
+/// getForceLoadedChunks in its iteration order.
+pub fn TicketStorage.forced_in_order(s: TicketStorage) -> Vec<i64> { s.forced_chunks.keys_in_order() }
 
 /// TicketStorage.purgeStaleTickets: over the map's iteration, timed tickets that may expire lose
 /// a tick and go when they time out; an emptied chunk leaves through the iterator (no shrink).
@@ -115,7 +150,7 @@ pub fn TicketStorage.purge(mut s: TicketStorage, ready: (i64) -> bool) {
                 kept.push(t)
                 continue
             }
-            let left = t.ticks_left - 1
+            let left = ticks_decreased(t.ticks_left)
             if left >= 0 { kept.push(StoredTicket { kind: t.kind, level: t.level, ticks_left: left }) }
         }
         if kept.is_empty() {
@@ -125,6 +160,10 @@ pub fn TicketStorage.purge(mut s: TicketStorage, ready: (i64) -> bool) {
         }
     }
 }
+
+/// Ticket.decreaseTicksLeft: a Java long, so the lowest value wraps to the highest.
+@overflow(wrap)
+priv fn ticks_decreased(ticks: i64) -> i64 { ticks - 1 }
 
 /// The saved tickets in TicketStorage.packTickets order: the persistent tickets of the active
 /// map, then those of the deactivated map, each chunk's tickets in their list order.
@@ -159,7 +198,7 @@ pub fn TicketStorage.activate_all(mut s: TicketStorage) -> Vec<(i64, StoredTicke
     let out: Vec<(i64, StoredTicket)> = []
     for key in s.deactivated_keys.keys_in_order() {
         for t in s.deactivated.lookup(key) ?? [] {
-            s.add(key, t.kind, t.level)
+            let _ = s.add_stored(key, t)
             out.push((key, t))
         }
     }
@@ -173,4 +212,24 @@ pub fn TicketStorage.keys_in_order(s: TicketStorage) -> Vec<i64> { s.keys.keys_i
 
 pub fn TicketStorage.has(s: TicketStorage, key: i64, kind: TicketType) -> bool {
     (s.lists.lookup(key) ?? []).any({ t => t.kind == kind })
+}
+
+/// TicketStorage.getTickets: the chunk's tickets in their list order.
+pub fn TicketStorage.tickets_at(s: TicketStorage, key: i64) -> Vec<StoredTicket> { s.lists.lookup(key) ?? [] }
+
+pub fn TicketStorage.has_level(s: TicketStorage, key: i64, kind: TicketType, level: i32) -> bool {
+    (s.lists.lookup(key) ?? []).any({ t => t.kind == kind && t.level == level })
+}
+
+/// The lowest level of the chunk's tickets of a type.
+pub fn TicketStorage.lowest_level(s: TicketStorage, key: i64, kind: TicketType) -> Option<i32> {
+    let out: Option<i32> = .None
+    for t in s.lists.lookup(key) ?? [] {
+        if t.kind != kind { continue }
+        out = match out {
+            .Some(l) => .Some(std.num.min(l, t.level)),
+            .None => .Some(t.level),
+        }
+    }
+    out
 }

@@ -23,7 +23,10 @@ fn World.block_spawner_tick(mut w: World, li: u64, x: i32, y: i32, z: i32) {
     if be.kind != "minecraft:mob_spawner" { return }
     let s = entity.base_spawner_of(be.data)
     let events_before = w.levels[li].level.events.len()
+    // The spawn rules and custom spawn rules read the stored light.
+    let lent = w.lend_light_to_entities(li)
     let ticked = try w.levels[li].entities.block_spawner_tick(mut w.levels[li].level, mut s, core.BlockPos { x, y, z })
+    if lent { w.take_light_from_entities(li) }
     w.queue_spawner_block_events(li, events_before)
     if ticked is .Err(f) {
         w.core.logs.push("Spawner at ${x}, ${y}, ${z}: BaseSpawner.delay: Bound must be positive (MinSpawnDelay ${f.min}, MaxSpawnDelay ${f.max}) (vanilla stops the server here)")
@@ -50,12 +53,13 @@ priv fn World.queue_spawner_block_events(mut w: World, li: u64, from: u64) {
 }
 
 /// Runs what commands and packets between ticks queued for the level code: entity requests and
-/// gameplay drops (vanilla makes those entities at once, inside the command) and the block
-/// changes to send. A save must come after it.
+/// gameplay drops (vanilla makes those entities at once, inside the command) and immediate
+/// events. A save must come after it.
 pub fn World.settle_queued_work(mut w: World, mut out: Vec<Outgoing>) needs { blocks.Host } {
     for li in 0..w.levels.len() {
         w.drain_entity_requests(li, mut out)
-        w.flush_changes(li, mut out)
+        w.flush_events(li, mut out)
+        w.run_light(li)
     }
     w.take_gameplay_drops(mut out)
 }
@@ -98,4 +102,82 @@ fn World.drop_item_stack_now(mut w: World, li: u64, x: f64, y: f64, z: f64, item
         e.delta = entity.v3(dx, dy, dz)
         w.add_entity(li, e, mut out)
     }
+}
+
+/// `Direction.getYRot`: south 0, west 90, north 180, east -90.
+priv fn direction_y_rot(facing: u64) -> f32 {
+    match facing {
+        3 => 0.0,
+        4 => 90.0,
+        2 => 180.0,
+        _ => -90.0,
+    }
+}
+
+/// `DriedGhastBlock.spawnGhastling`: the baby happy ghast at the bottom centre of the block,
+/// with head yaw and yaw `Direction.getYRot(facing)`, then `GHASTLING_SPAWN` from it.
+fn World.apply_spawn_ghastling(mut w: World, li: u64, x: i32, y: i32, z: i32, facing: u64, mut out: Vec<Outgoing>) {
+    let .Some(made) = w.levels[li].entities.create(vanilla.id.entity_type.HAPPY_GHAST) else { return }
+    let e = made
+    let yaw = direction_y_rot(facing)
+    entity.set_age(mut e, -24000)
+    e.y_head_rot = yaw
+    e.set_pos(x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5)
+    e.y_rot = yaw
+    e.x_rot = 0.0
+    e.set_old_pos_and_rot()
+    let sound_at = e.clone()
+    w.add_entity(li, e, mut out)
+    w.levels[li].entities.sound_from_entity(sound_at, entity.sound_named("minecraft:entity.ghastling.spawn"), entity.sound_source("block"), 1.0, 1.0)
+    w.flush_entity_out(li, mut out)
+}
+
+/// `WardenSpawnTracker.tryWarn` gives the raised tracker to the server players.
+fn World.apply_warden_warn(mut w: World, trackers: Vec<(i32, i32, i32, i32)>) {
+    for (id, ticks, warning, cooldown) in trackers {
+        for k in 0..w.players.len() {
+            if w.players[k].entity_id == id {
+                w.players[k].warden = entity.WardenSpawnTracker { ticks_since_last_warning: ticks, warning_level: warning, cooldown_ticks: cooldown }
+            }
+        }
+    }
+}
+
+/// `Warden.applyDarknessAround` of the shrieker at the block centre with no source, radius 40.
+fn World.apply_warden_darkness(mut w: World, li: u64, x: i32, y: i32, z: i32) {
+    w.levels[li].entities.shrieker_darkness(core.BlockPos { x, y, z })
+}
+
+/// `playWardenReplySound` of a reason that could not answer at once: the sound goes out
+/// now, as Level.playSound broadcasts it, not at the next block-event dispatch.
+fn World.send_warden_reply_sound(mut w: World, li: u64, x: i32, y: i32, z: i32, warning: i32, mut out: Vec<Outgoing>) {
+    let .Some(ev) = blocks.warden_reply_sound_event(mut w.levels[li].level, x, y, z, warning) else { return }
+    for (conn, payload) in w.world_event_deliveries(.Some(li), ev) { send(w.core, mut out, conn, [payload.clone()]) }
+}
+
+/// `SpawnUtil.trySpawnMob` of a WARDEN for a shrieker that could not answer at once.
+fn World.apply_summon_warden(mut w: World, li: u64, x: i32, y: i32, z: i32, warning: i32, mut out: Vec<Outgoing>) {
+    let made = w.levels[li].entities.try_summon_warden(mut w.levels[li].level, core.BlockPos { x, y, z })
+    if made.is_none() && warning > 0 { w.send_warden_reply_sound(li, x, y, z, warning, mut out) }
+}
+
+/// `SculkShriekerBlockEntity.tryRespond` when the shrieker block is already gone.
+fn World.apply_shrieker_respond(mut w: World, li: u64, x: i32, y: i32, z: i32, warning: i32, mut out: Vec<Outgoing>) {
+    let made: Option<i32> = if warning >= 4 { w.levels[li].entities.try_summon_warden(mut w.levels[li].level, core.BlockPos { x, y, z }) } else { .None }
+    if made.is_none() { w.send_warden_reply_sound(li, x, y, z, warning, mut out) }
+    w.levels[li].entities.shrieker_darkness(core.BlockPos { x, y, z })
+}
+
+/// ShulkerBoxBlockEntity.moveCollidedEntities for a queued lid step.
+fn World.apply_shulker_box_push(mut w: World, li: u64, x: i32, y: i32, z: i32, facing: u64, progress_old: f32, progress: f32) {
+    w.sync_entity_players()
+    w.levels[li].entities.game_time = w.levels[li].level.game_time
+    w.levels[li].entities.shulker_box_push(mut w.levels[li].level, x, y, z, direction_of(facing), progress_old, progress)
+    w.levels[li].entities.publish_boxes(mut w.levels[li].level)
+}
+
+
+/// CopperGolemStatueBlockEntity.removeStatue then addFreshEntity.
+fn World.apply_statue_golem(mut w: World, li: u64, x: f64, y: f64, z: f64, yaw: f32, name: Option<nbt.Tag>, mut out: Vec<Outgoing>) {
+    if w.levels[li].entities.copper_golem_from_statue(x, y, z, yaw, name) is .Some(e) { w.add_entity(li, e, mut out) }
 }

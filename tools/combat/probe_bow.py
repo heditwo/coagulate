@@ -117,6 +117,19 @@ def main():
         pos = cmd("data get entity Bob Pos")
         print("PEARL moved", pos, flush=True)
 
+
+        print("CASE spear stab", flush=True)
+        cmd("clear Bob")
+        cmd("kill @e[type=!player]")
+        cmd("give Bob minecraft:iron_spear")
+        x, y, z = bot.position[:3]
+        cmd(f"tp Bob {x} {y} {z} 0 0")
+        cmd(f"summon minecraft:husk {x} {y} {z + 2.5} " + '{NoAI:1b,PersistenceRequired:1b}')
+        time.sleep(1.5)
+        bot.player_action(9)
+        time.sleep(0.5)
+        cmd("data get entity @e[type=husk,limit=1] Health")
+        cmd("data get entity Bob SelectedItem")
     finally:
         if bot is not None:
             bot.close()

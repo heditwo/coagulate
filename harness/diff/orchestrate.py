@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Runs differential scenarios in the lab: for each scenario and each server, a fresh world, the
 scenario runner (through a recording proxy), the traces and the saved world. Then compare_runs.py.
+Set COAGULATE_PARALLEL_LANES=1 to run a single reference and candidate pair concurrently.
 Runs on the host; uses docker compose in harness/. Standard library only.
 """
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime
 import fcntl
 import glob
@@ -18,8 +20,10 @@ import subprocess
 import sys
 import tarfile
 import io
+from threading import Lock
 import time
 
+from harness import compose_log
 from harness.config import render
 from harness.diff import plan
 from harness.project_lock import lock_folder, lock_project
@@ -137,6 +141,8 @@ def save_server_log(lane, server, env):
             compose("logs", "--no-color", server, env=env, log_file=handle)
             if handle.tell() == 0:
                 raise RuntimeError(f"empty server log for {server}")
+        if not compose_log.has_output(lane / "server.log", server):
+            raise RuntimeError(f"no output from {server} in Compose log")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"  server log incomplete for {lane}: {error}", file=sys.stderr)
         try:
@@ -273,10 +279,85 @@ def run(args) -> int:
         lock.close()
 
 
+def run_lane(folder, label, server, env, save, current_services, services_lock):
+    print(f"-- {folder.name} on {server}" + (f" (as {label})" if label != server else ""), flush=True)
+    with services_lock:
+        current_services.discard(server)
+    reset_failed = False
+    try:
+        try:
+            fresh_server(server, env)
+        except ServerResetError as error:
+            # A failed reset can leave the previous container in place.
+            reset_failed = True
+            if not isinstance(error.__cause__, RuntimeError):
+                raise error.__cause__
+            lane_failed(folder, label, server, str(error))
+            print(f"  {server} reset failed", file=sys.stderr)
+            return
+        except RuntimeError as error:
+            lane_failed(folder, label, server, f"server did not start: {error}")
+            print(f"  {server} did not start", file=sys.stderr)
+            return
+        run_client(folder, label, server, env, save)
+    finally:
+        if not reset_failed:
+            with services_lock:
+                current_services.add(server)
+            save_server_log(folder / label, server, env)
+
+
+def run_client(folder, label, server, env, save):
+    from harness.diff.compare_runs import read_result
+
+    lane = folder / label
+    lane_started = time.time()
+    # Compose gives each one-off runner a unique suffix, including concurrent runs of the same service.
+    completed = compose("--profile", "diff", "run", "--rm", "-T", "diff-runner",
+                        "--scenario", f"/out/{folder.name}/scenario.json", "--server", server,
+                        "--via", f"diff-proxy-{server}", "--out", f"/out/{folder.name}/{label}",
+                        check=False, capture=True, env=env)
+    result_path = lane / "result.json"
+    if completed.returncode != 0 or not result_path.is_file():
+        error = completed.stderr.decode(errors="replace")[-2000:]
+        print(f"  runner failed: {error[-600:]}", file=sys.stderr)
+        lane_failed(folder, label, server, f"runner failed (exit {completed.returncode}): {error}")
+        return
+    try:
+        result = read_result(result_path, folder.name, server)
+    except (OSError, ValueError, RecursionError) as error:
+        print(f"  invalid result on {label}: {error}", file=sys.stderr)
+    else:
+        collect_traces(str(folder.parent), server, result, label, lane_started)
+    if save:
+        error = copy_world(server, str(lane / "world"), env)
+        if error:
+            # No world folder: compare_runs reports the saved world as missing (a run failure).
+            shutil.rmtree(lane / "world", ignore_errors=True)
+            (lane / "world-copy-error.txt").write_text(error + "\n")
+            print(f"  world copy failed on {server}: {error}", file=sys.stderr)
+
+
+_profile_lock = Lock()
+_cycle_profiles = {}
+
+
+def rendered_profile(profile, cycle_root):
+    if cycle_root is None:
+        return render.render(profile)
+    # Another worker can have this file mounted. Never truncate it during a cycle.
+    with _profile_lock:
+        key = cycle_root, profile
+        if key not in _cycle_profiles:
+            _cycle_profiles[key] = render.render(profile)
+        return _cycle_profiles[key]
+
+
 def run_locked(args, out: str, env: dict) -> int:
-    from harness.diff.compare_runs import read_result, validate_definition
+    from harness.diff.compare_runs import validate_definition
 
     current_services = getattr(args, "current_services", set())
+    services_lock = Lock()
     scenarios = []
     for item in args.scenarios or [os.path.join(HARNESS, "scenarios")]:
         scenarios += sorted(glob.glob(os.path.join(item, "*.json"))) if os.path.isdir(item) else [item]
@@ -310,69 +391,36 @@ def run_locked(args, out: str, env: dict) -> int:
     # --self runs vanilla twice (as java-ref and as coagulate), to show that the harness finds no
     # difference between two vanilla runs.
     lanes = [("java-ref", "java-ref"), ("coagulate", "java-ref")] if args.self else [(s, s) for s in servers]
-    compose("--profile", "diff", "up", "-d", "--force-recreate", "--wait",
-            *sorted({f"diff-proxy-{server}" for _, server in lanes}), env=env)
+    parallel = not args.self and set(servers) == set(SERVERS) and env.get("COAGULATE_PARALLEL_LANES") == "1"
+    services = {f"diff-proxy-{server}" for _, server in lanes}
+    if parallel and any(case.get("reference_runs", 1) == 1 for _, case in definitions.values()):
+        # Both server services depend on the same healthy session service.
+        services.add("mocksession")
+    compose("--profile", "diff", "up", "-d", "--force-recreate", "--wait", *sorted(services), env=env)
     profiles: dict = {}
     for name, (_, definition) in definitions.items():
         # Each scenario names its lab profile (harness/config/<profile>.properties); both servers get the
         # same rendered server.properties.
         profile = args.lab_profile or definition.get("profile", "default")
         if profile not in profiles:
-            profiles[profile] = render.render(profile)
+            profiles[profile] = rendered_profile(profile, getattr(args, "cycle_root", None))
         env["COAGULATE_LAB_CONFIG"] = profiles[profile]
-        folder = os.path.join(out, name)
+        folder = Path(out) / name
         scenario_lanes = list(lanes)
         # More vanilla runs give the vanilla_unstable mask (canon.RULES): java-ref-2, java-ref-3, ...
         for extra in range(2, definition.get("reference_runs", 1) + 1):
             scenario_lanes.insert(extra - 1, (f"java-ref-{extra}", "java-ref"))
-        for label, server in scenario_lanes:
-            print(f"-- {name} on {server}" + (f" (as {label})" if label != server else ""), flush=True)
-            current_services.discard(server)
-            reset_failed = False
-            try:
-                try:
-                    fresh_server(server, env)
-                except ServerResetError as error:
-                    reset_failed = True
-                    if not isinstance(error.__cause__, RuntimeError):
-                        raise error.__cause__
-                    lane_failed(folder, label, server, str(error))
-                    print(f"  {server} reset failed", file=sys.stderr)
-                    continue
-                except RuntimeError as error:
-                    # A server that does not start fails this lane (run failure in the comparison), not the run.
-                    lane_failed(folder, label, server, f"server did not start: {error}")
-                    print(f"  {server} did not start", file=sys.stderr)
-                    continue
-                lane_started = time.time()
-                completed = compose("--profile", "diff", "run", "--rm", "-T", "diff-runner",
-                                    "--scenario", f"/out/{name}/scenario.json", "--server", server,
-                                    "--via", f"diff-proxy-{server}", "--out", f"/out/{name}/{label}",
-                                    check=False, capture=True, env=env)
-                result_path = os.path.join(folder, label, "result.json")
-                if completed.returncode != 0 or not os.path.isfile(result_path):
-                    error = completed.stderr.decode(errors="replace")[-2000:]
-                    print(f"  runner failed: {error[-600:]}", file=sys.stderr)
-                    lane_failed(folder, label, server, f"runner failed (exit {completed.returncode}): {error}")
-                    continue
-                try:
-                    result = read_result(result_path, name, server)
-                except (OSError, ValueError, RecursionError) as error:
-                    print(f"  invalid result on {label}: {error}", file=sys.stderr)
-                else:
-                    collect_traces(out, server, result, label, lane_started)
-                if any("save" in step for step in definition["steps"]):
-                    error = copy_world(server, os.path.join(folder, label, "world"), env)
-                    if error:
-                        # No world folder: compare_runs reports the saved world as missing (a run failure).
-                        shutil.rmtree(os.path.join(folder, label, "world"), ignore_errors=True)
-                        with open(os.path.join(folder, label, "world-copy-error.txt"), "w") as handle:
-                            handle.write(error + "\n")
-                        print(f"  world copy failed on {server}: {error}", file=sys.stderr)
-            finally:
-                if not reset_failed:
-                    current_services.add(server)
-                    save_server_log(Path(folder) / label, server, env)
+        save = any("save" in step for step in definition["steps"])
+        if parallel and len(scenario_lanes) == 2:
+            # The executor joins both workers before cleanup, even if a lane raises.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(run_lane, folder, label, server, env.copy(), save, current_services, services_lock)
+                           for label, server in scenario_lanes]
+                for future in as_completed(futures):
+                    future.result()
+        else:
+            for label, server in scenario_lanes:
+                run_lane(folder, label, server, env, save, current_services, services_lock)
     unmatched = os.path.join(out, "proxy-traces", "unmatched")
     if os.path.isdir(unmatched):
         shutil.move(unmatched, os.path.join(out, "unmatched-traces"))

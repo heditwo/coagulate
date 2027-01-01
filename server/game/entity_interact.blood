@@ -11,9 +11,14 @@ pub fn World.entity_packet(mut w: World, i: u64, id: i32, body: [u8], now_ms: u6
         .Interact(x) => w.entity_interact(i, x, mut out),
         .Attack(a) => w.entity_attack(i, a.entity_id, mut out),
         .PlayerInput(flags) => {
+            // handlePlayerInput: setLastClientInput, then, once the client has loaded, the shift
+            // key is the player's sneaking.
             w.levels[li].entities.set_player_input(w.players[i].entity_id, entity.PlayerInput.of_flags(flags))
+            let id = gp_id(w, i)
+            w.gameplay.set_player_input(id, flags)
+            if w.players[i].client_loaded() { w.gameplay.set_crouching(id, entity.PlayerInput.of_flags(flags).shift) }
         },
-        .MoveVehicle(m) => w.entity_move_vehicle(i, m, mut out),
+        .MoveVehicle(m) => w.entity_move_vehicle(i, m, now_ms, mut out),
         .PaddleBoat(p) => w.levels[li].entities.paddle_boat(w.players[i].entity_id, p.left, p.right),
         .TeleportToEntity(p) => w.entity_teleport_to_entity(i, p),
         _ => {},
@@ -24,7 +29,7 @@ pub fn World.entity_packet(mut w: World, i: u64, id: i32, body: [u8], now_ms: u6
 /// plus the tolerance of the box.
 priv fn World.within_entity_range(w: World, i: u64, b: core.Aabb) -> bool { w.within_entity_range_plus(i, b, 3.0) }
 
-priv fn World.within_entity_range_plus(w: World, i: u64, b: core.Aabb, extra: f64) -> bool {
+pub fn World.within_entity_range_plus(w: World, i: u64, b: core.Aabb, extra: f64) -> bool {
     let p = w.players[i]
     let id = p.entity_id.to_u64()
     let eye = match w.gameplay.players.get_view(id) {
@@ -55,6 +60,7 @@ priv fn World.entity_interact(mut w: World, i: u64, x: protocol.Interact, mut ou
     let main_hand = x.hand == .Main
     let slot: u64 = if main_hand { w.selected_slot(i) } else { gameplay.SLOT_OFFHAND }
     let held = w.gameplay.player_slot(player, slot.to_i32()) ?? component.Stack.empty()
+    if w.gameplay.entity_use_on_cooldown(player, held) { return }
     w.sync_entity_players()
     w.sync_entity_env()
     for p in mut w.levels[li].entities.players {
@@ -65,43 +71,60 @@ priv fn World.entity_interact(mut w: World, i: u64, x: protocol.Interact, mut ou
     w.gameplay.apply_entity_use(player, gameplay.EntityUseChange { main_hand, hand: u.hand.clone(), give: u.give.clone(), hurt_hand: u.hurt_hand, used_item: u.used_item })
     if u.menu is .Some(.Merchant { entity: merchant, level }) { w.open_merchant_menu(i, li, merchant, level) }
     if u.menu is .Some(.Container(target)) { w.open_container_entity_menu(i, li, target) }
+    if u.menu is .Some(.MountInventory(target)) { w.open_mount_inventory(i, li, target) }
     if u.ride is .Some(v) {
-        // TODO(server): the player's own vehicle state and its seat position (#1280).
-        let _ = w.levels[li].entities.player_start_riding(mut w.levels[li].level, w.players[i].entity_id, v)
+        if w.levels[li].entities.player_start_riding(mut w.levels[li].level, w.players[i].entity_id, v) { w.player_started_riding(i) }
     }
-    if u.result == .Success || u.result == .SuccessServer {
-        let awarded = if u.item_interaction { held.clone() } else { component.Stack.empty() }
-        if w.levels[li].entities.loot_info(x.entity_id) is .Some(info) {
-            if w.gameplay.take_player(player) is .Some(found) {
-                let ps = found
-                w.gameplay.fire(mut ps, "minecraft:player_interacted_with_entity", .Interact { stack: awarded, entity: info })
-                w.gameplay.put_player(ps)
-            }
+    let succeeded = u.result == .Success || u.result == .SuccessServer
+    // The interaction's own criteria (taming, shearing, buckets, riding) were queued inside
+    // mobInteract; PLAYER_INTERACTED_WITH_ENTITY comes after them in handleInteract. CONSUME is a
+    // Success too: it fires the trigger but does not swing.
+    let interacted: Option<loot.EntityInfo> = if u.result.consumes_action() { w.levels[li].entities.loot_info(x.entity_id) } else { .None }
+    w.levels[li].entities.publish_boxes(mut w.levels[li].level)
+    // ChunkMap.addEntity pairs what the use spawned (a sheared wool item, a bucketed mob's drop)
+    // with the players at once, before the slot and swing packets of the use.
+    w.track_new_entities(li, mut out)
+    if interacted is .Some(info) {
+        let awarded = if u.without_item { component.Stack.empty() } else { held.clone() }
+        if w.gameplay.take_player(player) is .Some(found) {
+            let ps = found
+            w.gameplay.fire(mut ps, "minecraft:player_interacted_with_entity", .Interact { stack: awarded, entity: info })
+            w.gameplay.put_player(ps)
         }
+    }
+    if succeeded {
         // swingSource != PREDICTED: SUCCESS is predicted by the client, SUCCESS_SERVER is not.
         w.gameplay.swing_hand(player, main_hand, held, u.result == .SuccessServer)
     }
-    w.levels[li].entities.publish_boxes(mut w.levels[li].level)
-    w.flush_entity_out(li, mut out)
     w.gameplay_flush(mut out)
 }
 
 /// ContainerEntity.interactWithContainerVehicle: Player.openMenu with the entity as the container
-/// (createMenu refuses a spectator while a loot table is pending). A chest boat posts
-/// CONTAINER_OPEN and angers the piglins that see the player. Coagulate gap: the loot table is
-/// not unpacked for the player first.
-priv fn World.open_container_entity_menu(mut w: World, i: u64, li: u64, target: i32) {
+/// (createMenu refuses a spectator while a loot table is pending). The entity side posts
+/// CONTAINER_OPEN and angers the piglins. Coagulate gap: the loot table is not unpacked for the
+/// player first.
+pub fn World.open_container_entity_menu(mut w: World, i: u64, li: u64, target: i32) {
     let .Some(found) = w.levels[li].entities.get(target) else { return }
     let e = found.to_owned()
     if entity.container_entity_has_loot_table(e) && w.players[i].game_mode == gameplay.SPECTATOR { return }
+    if entity.container_entity_has_loot_table(e) {
+        // AbstractMinecartContainer.createMenu: unpackChestVehicleLootTable(player), the
+        // GENERATE_LOOT trigger first.
+        let saved = nbt.Compound.new()
+        entity.save_container_entity(e, mut saved)
+        let table = saved.get_str("LootTable") ?? ""
+        w.gameplay.fire_player(gp_id(w, i), "minecraft:player_generates_container_loot", progress.Fired.LootTable { table: table.to_owned() })
+        let info = w.entity_player_info(i)
+        if w.levels[li].entities.take(target) is .Some(taken) {
+            let cart = taken
+            w.levels[li].entities.unpack_container_loot(mut cart, .Some(info))
+            e = cart.clone()
+            w.levels[li].entities.put(cart)
+        }
+    }
     let items = entity.container_entity_items(e)
     let dimension = w.levels[li].level.dimension.name.clone()
     w.gameplay.open_entity_container(gp_id(w, i), target, dimension, items, entity_display_title(e))
-    if entity.is_chest_boat(e) {
-        let source = w.players[i].entity_id
-        w.levels[li].level.request_entity(.GameEvent { event: "minecraft:container_open", x: e.pos.x.floor().to_i32(), y: e.pos.y.floor().to_i32(), z: e.pos.z.floor().to_i32(), source, state: .None })
-        w.levels[li].level.request_entity(.AngerPiglins { player: source, only_if_seen: true })
-    }
 }
 
 /// The container entities in menus: changed items go to the entities, the others are read again.
@@ -110,14 +133,29 @@ pub fn World.sync_entity_containers(mut w: World) {
         let li = w.level_index_of_dimension(dimension)
         if w.levels[li].entities.take(id) is .Some(found) {
             let e = found
-            entity.set_container_entity_items(mut e, items)
+            if entity.is_mount_inventory_type(e.type_id) {
+                entity.set_mount_container_items(mut e, items)
+            } else {
+                entity.set_container_entity_items(mut e, items)
+            }
             w.levels[li].entities.put(e)
         }
     }
+    w.refresh_entity_container_caches()
+}
+
+/// The menu caches of the container entities read the entities again, so that a change made
+/// outside the menu (an interaction, a hopper) is what the next click sees, as the menu slots of
+/// vanilla read the entity's own container.
+pub fn World.refresh_entity_container_caches(mut w: World) {
     for id in w.gameplay.open_entity_container_ids() {
         for li in 0..w.levels.len() {
             if w.levels[li].entities.get(id) is .Some(e) {
-                if entity.is_container_entity(e) { w.gameplay.refresh_entity_container(id, entity.container_entity_items(e)) }
+                if entity.is_container_entity(e) {
+                    w.gameplay.refresh_entity_container(id, entity.container_entity_items(e))
+                } else if entity.is_mount_inventory_type(e.type_id) {
+                    w.gameplay.refresh_entity_container(id, entity.mount_container_items(e))
+                }
             }
         }
     }
@@ -236,31 +274,73 @@ priv fn World.entity_teleport_to_entity(mut w: World, i: u64, p: protocol.Telepo
     }
 }
 
-/// `handleMoveVehicle`: pkg/entity checks the move; a refused move answers Move Vehicle.
-priv fn World.entity_move_vehicle(mut w: World, i: u64, m: protocol.MoveVehicleServerbound, mut out: Vec<Outgoing>) {
-    let li = w.players[i].level
-    if !w.players[i].client_loaded() { return }
-    let target = entity.v3(m.x, m.y, m.z)
-    let rested = w.vehicle_rests(i)
-    let .Some(c) = w.levels[li].entities.player_move_vehicle(mut w.levels[li].level, w.players[i].entity_id, target, m.yaw, m.pitch, m.on_ground) else {
-        w.update_vehicle_floating(i, rested)
-        w.entity_player_moved(i, mut out)
-        return
-    }
-    let pw = protocol.Writer.new()
-    pw.var_int(vanilla.packet.play.clientbound.MOVE_VEHICLE.to_i32())
-    protocol.MoveVehicleClientbound { x: c.pos.x, y: c.pos.y, z: c.pos.z, yaw: c.y_rot, pitch: c.x_rot }.encode(mut pw)
-    send(w.core, mut out, w.players[i].conn, [pw.view_of().to_vec()])
-}
-
 /// The riding part of the player's connection tick: the move checks start from the vehicle's
-/// position, and a player that holds shift gets off (`Player.rideTick`).
-/// TODO(server): teleport the player to the dismount position, and keep a riding player at its
-/// seat (`player_seat`) (#1280).
+/// position, and a player that holds shift gets off (`Player.rideTick`) and goes to the dismount
+/// position.
 pub fn World.entity_player_ride_tick(mut w: World, i: u64, mut out: Vec<Outgoing>) {
     let li = w.players[i].level
     let id = w.players[i].entity_id
     w.levels[li].entities.rider_connection_tick(id)
-    let _ = w.levels[li].entities.player_ride_tick(mut w.levels[li].level, id)
+    if w.levels[li].entities.player_ride_tick(mut w.levels[li].level, id) is .Some(at) { w.dismount_player_to(i, at) }
+    w.player_ride_seat(i)
     w.flush_entity_out(li, mut out)
+}
+
+/// ServerPlayer.rideTick after Player.rideTick: the vehicle's positionRider puts the player at its
+/// seat, then checkRidingStatistics awards the distance the seat moved.
+priv fn World.player_ride_seat(mut w: World, i: u64) {
+    let li = w.players[i].level
+    let id = w.players[i].entity_id
+    let .Some(ride) = w.levels[li].entities.player_ride(id) else { return }
+    let .Some(seat) = w.levels[li].entities.player_seat(id) else { return }
+    let vehicle = match w.levels[li].entities.get(ride.vehicle) {
+        .Some(v) => entity.type_name(v.type_id),
+        .None => return,
+    }
+    let (dx, dy, dz) = (seat.x - w.players[i].x, seat.y - w.players[i].y, seat.z - w.players[i].z)
+    w.players[i].x = seat.x
+    w.players[i].y = seat.y
+    w.players[i].z = seat.z
+    let cx = chunk_of(seat.x)
+    let cz = chunk_of(seat.z)
+    if cx != w.players[i].center_x || cz != w.players[i].center_z {
+        // ServerChunkCache.move for the riding player.
+        let payloads: Vec<Vec<u8>> = []
+        w.players[i].center_x = cx
+        w.players[i].center_z = cz
+        payloads.push(coagulate.packets.set_chunk_cache_center(cx, cz))
+        update_view(w.core, w.levels[li], mut w.players[i], mut payloads)
+        for pl in move payloads { w.players[i].outbox.push(pl) }
+    }
+    w.gameplay.riding_statistics(gp_id(w, i), dx, dy, dz, vehicle)
+}
+
+/// The rest of `ServerPlayer.startRiding` after `Entity.startRiding` succeeded: the player sits at
+/// the seat at once, gets a teleport that keeps its rotation, the effects of a living vehicle and
+/// the vehicle's passengers before the tracker sends them to everyone.
+pub fn World.player_started_riding(mut w: World, i: u64) {
+    let li = w.players[i].level
+    let id = w.players[i].entity_id
+    let .Some(ride) = w.levels[li].entities.player_ride(id) else { return }
+    let .Some(seat) = w.levels[li].entities.player_seat(id) else { return }
+    let .Some(found) = w.levels[li].entities.get(ride.vehicle) else { return }
+    let v = found.to_owned()
+    w.teleport_player_to(i, commands.Vec3 { x: seat.x, y: seat.y, z: seat.z }, 0.0, 0.0, commands.REL_Y_ROT | commands.REL_X_ROT, false)
+    w.gameplay_sync(i)
+    if v.is_living() {
+        for x in v.living.effects {
+            let flags = (if x.ambient { 1u8 } else { 0u8 }) | (if x.visible { 2u8 } else { 0u8 }) | (if x.show_icon { 4u8 } else { 0u8 })
+            w.levels[li].entities.out.push(.ToPlayer { player: id, event: .MobEffect { id: v.id, effect: x.effect, amplifier: x.amplifier, duration: x.duration, flags } })
+        }
+    }
+    w.levels[li].entities.out.push(.ToPlayer { player: id, event: .SetPassengers { vehicle: v.id, passengers: v.passengers.clone() } })
+    w.flush_entity_out_to_outboxes(li)
+}
+
+/// `ServerPlayer.dismountTo` (`teleportTo(x, y, z)`): a teleport that keeps the rotation and the
+/// motion (Relative.DELTA and Relative.ROTATION).
+pub fn World.dismount_player_to(mut w: World, i: u64, at: core.Vec3) {
+    let li = w.players[i].level
+    let rel = commands.REL_Y_ROT | commands.REL_X_ROT | commands.REL_DELTA_X | commands.REL_DELTA_Y | commands.REL_DELTA_Z | commands.REL_ROTATE_DELTA
+    let _ = w.teleport_player_in_level(i, li, commands.Vec3 { x: at.x, y: at.y, z: at.z }, 0.0, 0.0, rel)
 }

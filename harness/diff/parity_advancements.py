@@ -122,7 +122,7 @@ def scenario(probes):
         items, = groups
     if not recipes and not at_join and not food:
         grants = [{"rcon": f"give Probe {items[-1]}"}]
-    steps = [{"rcon": "tick freeze", "expect": "The game is frozen"}, {"join": "Probe"}]
+    steps = [*plan.freeze_steps(), {"join": "Probe"}]
     if food:
         steps.extend([{"rcon": "gamemode creative Probe", "expect": "Set Probe's game mode to Creative Mode"},
                       {"hold": ["Probe", food, 0], "expect": "held"},
@@ -191,9 +191,13 @@ def observations(case, owners, result):
             probe, planned, _ = owners[index]
             if planned != tick or step.get("end_game_time") != f"The game time is {base + tick} tick(s)":
                 raise ValueError("criterion outside frozen window")
-            positive = parity_adventure.PASS if parity_adventure.supported(probe) else YES
-            if output in (positive, NO):
+            adventure = parity_adventure.supported(probe)
+            positive, negative = (parity_adventure.PASS, parity_adventure.FAIL) if adventure else (YES, NO)
+            if output in (positive, negative):
                 reads[probe["id"], "live", tick] = output == positive
+        elif step["kind"] == "rcon" and command.startswith("item replace "):
+            if not isinstance(output, str) or not re.fullmatch(r"Replaced 1 slot\(s\) on Probe with \[.+\]", output):
+                raise ValueError("failed smithing ingredient setup")
         elif step["kind"] == "rcon" and command.startswith("give "):
             if not isinstance(output, str) or not re.fullmatch(r"Gave 1 \[.+\] to Probe", output):
                 raise ValueError("failed item grant")

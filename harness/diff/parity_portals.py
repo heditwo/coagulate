@@ -33,6 +33,7 @@ def scenario(probes):
     compiled = compile_case(area, name, case)
     if compiled["profile"] != "flat":
         raise ValueError("expected a flat portal world")
+    plan.freeze_suite_case(compiled)
     indices = results.observation_indices(compiled)
     owners = {len(plan.PRELUDE) + i: (probe, *compiled["steps"][i]["note"]) for i in indices}
     return compiled, owners
@@ -49,7 +50,7 @@ def observations(case, owners, result):
     indices = {i - offset for i in owners}
     transfer = portals.transfer_steps(case, indices)
     reads = {}
-    base = None
+    clock = None
     for i, record in enumerate(records):
         output = record.get("output")
         if record.get("error") or record.get("errors") or not isinstance(output, str):
@@ -57,15 +58,15 @@ def observations(case, owners, result):
         if i < offset:
             continue
         tick, field = case["steps"][i - offset]["note"]
-        if field == "clock":
+        if field == "freeze":
+            plan.require_probe_setup([record])
+        elif field == "clock":
             clock = plan.game_time(output)
-            if base is None:
-                base = clock
-            if clock is None or clock != base + tick:
+            if clock != plan.FREEZE_TIME + tick:
                 raise ValueError(f"wrong portal clock at tick {tick}")
         elif i in owners:
             probe, planned, label = owners[i]
-            if (base is None or (tick, field) != (planned, label)
+            if (clock != plan.FREEZE_TIME + tick or (tick, field) != (planned, label)
                     or field == "portal" and output != "Test passed"
                     or field == "dragon" and output != portals.ABSENT):
                 raise ValueError(f"invalid portal observation at step {i}")

@@ -1,7 +1,7 @@
 // Villager gossip (vanilla GossipContainer, GossipType): reputation values by target and type,
 // decay, transfer between villagers and the `Gossips` codec. Targets keep the iteration order of
 // vanilla's HashMap<UUID, ...>; the order of the types inside one target is not repeatable in
-// vanilla (identity hash codes), so declaration order is used.
+// vanilla (identity hash codes), so we keep their insertion order.
 namespace entity
 
 @derive(Copy, Eq, Show)
@@ -66,20 +66,30 @@ priv fn GossipContainer.find(g: GossipContainer, target: core.Uuid) -> Option<u6
 }
 
 priv fn GossipContainer.get_or_create(mut g: GossipContainer, target: core.Uuid) -> u64 {
+    // HashMap.computeIfAbsent checks the load before the lookup, even for an existing key.
+    if g.targets.len() * 4 > g.capacity * 3 { g.capacity *= 2 }
     if g.find(target) is .Some(i) { return i }
+    if g.capacity < 64 {
+        let mask = g.capacity - 1
+        let bucket = uuid_hash(target).to_u32().to_u64() & mask
+        let collisions: i32 = 0
+        for e in g.targets {
+            if (uuid_hash(e.target).to_u32().to_u64() & mask) == bucket { collisions += 1 }
+        }
+        if collisions >= 7 { g.capacity *= 2 }
+    }
     g.targets.push(EntityGossips { target })
-    while g.targets.len() * 4 > g.capacity * 3 { g.capacity *= 2 }
     g.targets.len() - 1
 }
 
-/// The target indexes in HashMap iteration order: by bucket, then by insertion.
+// computeIfAbsent puts a new key at the head of its bucket. A resize preserves that order.
 pub fn GossipContainer.ordered(g: GossipContainer) -> Vec<u64> {
     let keyed: Vec<(u64, u64)> = []
     let mask = g.capacity - 1
     for i in 0..g.targets.len() {
         let bucket = uuid_hash(g.targets[i].target).to_u32().to_u64() & mask
         let at = keyed.len()
-        while at > 0 && keyed[at - 1].0 > bucket { at -= 1 }
+        while at > 0 && keyed[at - 1].0 >= bucket { at -= 1 }
         keyed.insert(at, (bucket, i)) catch { std.NotFound { .. } => continue }
     }
     let out: Vec<u64> = []
@@ -104,11 +114,19 @@ priv fn gossip_set_value(mut e: EntityGossips, t: GossipType, v: i32) {
     e.values.push((t, v))
 }
 
+pub fn GossipContainer.put_all(mut g: GossipContainer, source: GossipContainer) {
+    for i in source.ordered() {
+        let dest = g.get_or_create(source.targets[i].target)
+        for v in source.targets[i].values { gossip_set_value(mut g.targets[dest], v.0, v.1) }
+    }
+}
+
 priv fn gossip_remove_value(mut e: EntityGossips, t: GossipType) { e.values.retain { v => v.0 != t } }
 
 priv fn GossipContainer.drop_empty(mut g: GossipContainer) { g.targets.retain { e => !e.values.is_empty() } }
 
 /// `GossipContainer.getReputation` with every type.
+@overflow(wrap)
 pub fn GossipContainer.reputation(g: GossipContainer, target: core.Uuid) -> i32 {
     let .Some(i) = g.find(target) else { return 0 }
     let sum: i32 = 0
@@ -122,6 +140,7 @@ pub fn GossipContainer.value(g: GossipContainer, target: core.Uuid, t: GossipTyp
 }
 
 /// `GossipContainer.add` (merge for addition, then clamp to the type's range).
+@overflow(wrap)
 pub fn GossipContainer.add(mut g: GossipContainer, target: core.Uuid, t: GossipType, amount: i32) {
     let i = g.get_or_create(target)
     let max = gossip_params(t).1
@@ -172,6 +191,7 @@ priv fn GossipContainer.unpack(g: GossipContainer) -> Vec<GossipEntry> {
 }
 
 /// `GossipContainer.transferFrom`: picks up to `max_count` gossips of `source` by weight.
+@overflow(wrap)
 pub fn GossipContainer.transfer_from(mut g: GossipContainer, source: GossipContainer, mut random: core.LegacyRandom, max_count: i32) -> i32 {
     let entries = source.unpack()
     if entries.is_empty() { return 0 }
@@ -182,15 +202,24 @@ pub fn GossipContainer.transfer_from(mut g: GossipContainer, source: GossipConta
         end += if w < 0 { -w } else { w }
         ranges.push(end - 1)
     }
+    // Positive values from a save can still overflow the signed weight sum.
+    if end <= 0 { return 0 }
     let picked: Vec<u64> = []
     for _ in 0..max_count {
         let choice = random.next_int_bound(end)
-        let idx: u64 = 0
-        while idx < ranges.len() && ranges[idx] < choice { idx += 1 }
-        if !picked.contains(idx) { picked.push(idx) }
+        let lo: u64 = 0
+        let hi = ranges.len()
+        while lo < hi {
+            let mid = lo + (hi - lo - 1) / 2
+            if ranges[mid] == choice {
+                lo = mid
+                break
+            }
+            if ranges[mid] < choice { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < entries.len() && !picked.contains(lo) { picked.push(lo) }
     }
-    // Vanilla iterates an identity hash set here; the order only matters for equal targets and
-    // types, where the max merge gives the same result.
+    // The identity set has no stable iteration order. Each selected entry merges once.
     for idx in picked {
         let en = entries[idx]
         let decayed = en.value - gossip_params(en.kind).3
@@ -225,10 +254,10 @@ pub fn gossips_of(t: nbt.Tag) -> GossipContainer {
     let .Some(items) = t.as_list() else { return g }
     for x in items {
         let .Some(c) = x.as_compound() else { continue }
-        let .Some(ut) = c.get("Target") else { continue }
-        let .Some(target) = uuid_of_tag(ut.clone()) else { continue }
+        let .Some(target) = input_uuid(c, "Target") else { continue }
         let .Some(kind) = gossip_type_of(c.get_str("Type") ?? "") else { continue }
-        let value = (c.get_i64("Value") ?? 0).to_i32()
+        let .Some(vt) = c.get("Value") else { continue }
+        let .Some(value) = codec_int(vt.to_owned()) else { continue }
         if value <= 0 { continue }
         let i = g.get_or_create(target)
         gossip_set_value(mut g.targets[i], kind, value)

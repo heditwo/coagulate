@@ -1,0 +1,279 @@
+namespace coagulate.game
+
+// The server's own movement of a player in ServerPlayer.doTick (LivingEntity.aiStep and
+// travelInAir with no input). The client is authoritative: tickPlayer snaps the position back to
+// firstGood afterwards, so only the delta movement (saved as Motion) and the box of the pickup in
+// Player.aiStep see the moved position.
+
+priv const PLAYER_GRAVITY: f64 = 0.08
+
+/// LivingEntity.aiStep before travel: a player's tiny horizontal or vertical delta movement
+/// becomes zero.
+/// The player's delta movement is LivingEntity's (PlayerState.combat motion): knockback, pushes
+/// and the server travel all change the same vector.
+pub fn World.motion_x(w: World, i: u64) -> f64 { match w.gameplay.players.get_view(gp_id(w, i)) { .Some(p) => p.combat.motion_x, .None => 0.0 } }
+pub fn World.motion_y(w: World, i: u64) -> f64 { match w.gameplay.players.get_view(gp_id(w, i)) { .Some(p) => p.combat.motion_y, .None => 0.0 } }
+pub fn World.motion_z(w: World, i: u64) -> f64 { match w.gameplay.players.get_view(gp_id(w, i)) { .Some(p) => p.combat.motion_z, .None => 0.0 } }
+
+pub fn World.set_motion_x(mut w: World, i: u64, v: f64) {
+    let .Some(found) = w.gameplay.take_player(gp_id(w, i)) else { return }
+    let p = found
+    p.combat.motion_x = v
+    w.gameplay.put_player(p)
+}
+
+pub fn World.set_motion_y(mut w: World, i: u64, v: f64) {
+    let .Some(found) = w.gameplay.take_player(gp_id(w, i)) else { return }
+    let p = found
+    p.combat.motion_y = v
+    w.gameplay.put_player(p)
+}
+
+pub fn World.set_motion_z(mut w: World, i: u64, v: f64) {
+    let .Some(found) = w.gameplay.take_player(gp_id(w, i)) else { return }
+    let p = found
+    p.combat.motion_z = v
+    w.gameplay.put_player(p)
+}
+
+/// Entity.setDeltaMovement of a player from server code (an attached firework rocket, for example).
+pub fn World.set_player_motion(mut w: World, i: u64, v: core.Vec3) {
+    w.set_motion_x(i, v.x)
+    w.set_motion_y(i, v.y)
+    w.set_motion_z(i, v.z)
+}
+
+priv fn settled_y(v: f64) -> f64 { if v.abs() < 0.003 { 0.0 } else { v } }
+
+/// Entity.move for a player: a vertical move that a block stops sets onGround (the client is not
+/// authoritative on the server, so a move without vertical delta leaves the flag unchanged).
+/// A move packet from the client sets the flag again later in the tick.
+priv fn World.settle_on_ground(mut w: World, i: u64, wanted_y: f64, moved_y: f64) {
+    if wanted_y == 0.0 { return }
+    w.players[i].collision_below = moved_y != wanted_y && wanted_y < 0.0
+    w.players[i].on_ground = w.players[i].collision_below
+}
+
+/// The position of player `i` after this tick's server travel. The server has no movement input
+/// for a player (xxa and zza stay 0).
+pub fn World.player_server_travel(mut w: World, i: u64) -> core.Vec3 {
+    let here = core.Vec3 { x: w.players[i].x, y: w.players[i].y, z: w.players[i].z }
+    let li = w.players[i].level
+    let id = gp_id(w, i)
+    let .Some(p) = w.gameplay.players.get_view(id) else { return here }
+    if p.is_spectator() || p.is_dead() || p.is_sleeping() { return here }
+    if w.levels[li].entities.player_ride(w.players[i].entity_id).is_some() { return here }
+    let levitation = p.effect_amplifier("minecraft:levitation")
+    let slow_falling = p.has_effect("minecraft:slow_falling")
+    let on_ground = w.players[i].on_ground
+    let block_friction: f32 = if on_ground {
+        let below = w.levels[li].level.block_at(std.f64.floor(here.x).to_i32(), std.f64.floor(here.y - 0.500001).to_i32(), std.f64.floor(here.z).to_i32())
+        entity.friction_of(below)
+    } else { 1.0 }
+    let friction = (block_friction * 0.91f32).to_f64()
+    let body = entity.Entity {
+        id: w.players[i].entity_id, uuid: w.players[i].uuid, type_id: vanilla.id.entity_type.PLAYER, random: core.LegacyRandom.new(0), pos: here, on_ground,
+        eye_height: if w.players[i].pose_height == 0.6 { 0.4 } else { p.eye_height().to_f32() },
+        bb: player_box(here.x, here.y, here.z, w.players[i].pose_height),
+    }
+    let crouching = p.crouching
+    // Entity.baseTick: updateFluidInteraction before aiStep. Player.isPushedByFluid: not in
+    // creative flight, where the currents are not even collected.
+    let wet = body.clone()
+    let pushed = !w.players[i].flying
+    wet.delta = core.Vec3 { x: w.motion_x(i), y: w.motion_y(i), z: w.motion_z(i) }
+    let _ = w.levels[li].entities.update_fluid_trackers(mut w.levels[li].level, mut wet, !pushed)
+    if pushed { entity.apply_currents(mut wet, w.levels[li].blocks.fast_lava) }
+    // LivingEntity.aiStep: a tiny delta movement becomes zero, after the currents pushed it.
+    let (hx, hz) = (wet.delta.x, wet.delta.z)
+    let still = hx * hx + hz * hz < 0.000009
+    let (dx, dy, dz) = (if still { 0.0 } else { hx }, settled_y(wet.delta.y), if still { 0.0 } else { hz })
+    let fall_flying = p.fall_flying
+    let sprinting = p.sprinting
+    let was_swimming = p.swimming
+    // Entity.updateSwimming.
+    let in_water = wet.is_in_water()
+    let eyes_in_water = wet.fluids.any { t => t.fluid == vanilla.id.fluid.WATER && t.eyes_inside }
+    w.players[i].in_water = in_water
+    w.players[i].in_lava = wet.is_in_lava()
+    w.players[i].eyes_in_water = eyes_in_water
+    // Entity.isInWater for gameplay's readers (riptide, critical hits, elytra start, death messages).
+    if w.gameplay.take_player(id) is .Some(found) {
+        let g = found
+        g.combat.in_water = in_water
+        w.gameplay.put_player(g)
+    }
+    let feet_in_water = w.fluid_kind_at(li, here.x, here.y, here.z) is .Water
+    let swimming = if was_swimming { sprinting && in_water } else { sprinting && eyes_in_water && feet_in_water }
+    if swimming != was_swimming { w.gameplay.set_movement(id, sprinting, swimming) }
+    if swimming && !w.players[i].flying {
+        // Player.travel: a swimming player turns its vertical movement toward its look.
+        let look_y = entity.view_vector(w.players[i].pitch, w.players[i].yaw).y
+        let multiplier = if look_y < -0.2 { 0.085 } else { 0.06 }
+        let head_wet = !(w.fluid_kind_at(li, here.x, here.y + 1.0 - 0.1, here.z) is .Empty)
+        if look_y <= 0.0 || head_wet { dy = dy + (look_y - dy) * multiplier }
+    }
+    let .Some(p) = w.gameplay.players.get_view(id) else { return here }
+    if !w.players[i].flying && (wet.is_in_water() || wet.is_in_lava()) {
+        let gravity = if slow_falling && dy <= 0.0 { std.num.min(PLAYER_GRAVITY, 0.01) } else { PLAYER_GRAVITY }
+        let sprint = p.sprinting
+        let slow_down: f32 = if sprint { 0.9 } else { 0.8 }
+        let walker = p.attribute("minecraft:water_movement_efficiency").to_f32()
+        if !on_ground { walker = walker * 0.5f32 }
+        if walker > 0.0f32 { slow_down = slow_down + (0.54600006f32 - slow_down) * walker }
+        if p.has_effect("minecraft:dolphins_grace") { slow_down = 0.96 }
+        let lava_height = entity.fluid_height_of(wet, vanilla.id.fluid.LAVA)
+        return w.travel_in_fluid(i, body, core.Vec3 { x: dx, y: dy, z: dz }, gravity, wet.is_in_water(), slow_down, sprint, lava_height)
+    }
+    if fall_flying {
+        let gravity = if slow_falling && dy <= 0.0 { std.num.min(PLAYER_GRAVITY, 0.01) } else { PLAYER_GRAVITY }
+        return w.travel_fall_flying(i, body, core.Vec3 { x: dx, y: dy, z: dz }, gravity)
+    }
+    let climbing = w.levels[li].entities.on_climbable(mut w.levels[li].level, body)
+    let wanted = if climbing { climbed(core.Vec3 { x: dx, y: dy, z: dz }, crouching) } else { core.Vec3 { x: dx, y: dy, z: dz } }
+    let moved = w.levels[li].entities.collide(mut w.levels[li].level, body, wanted)
+    w.settle_on_ground(i, wanted.y, moved.y)
+    // Entity.move: a blocked axis stops.
+    let horizontal = moved.x != wanted.x || moved.z != wanted.z
+    let mx = if moved.x != wanted.x { 0.0 } else { wanted.x }
+    let mz = if moved.z != wanted.z { 0.0 } else { wanted.z }
+    let my = if moved.y != wanted.y {
+        let ny = here.y + moved.y
+        let below = w.levels[li].level.block_at(std.f64.floor(here.x).to_i32(), std.f64.floor(ny - 0.2).to_i32(), std.f64.floor(here.z).to_i32())
+        fall_on(below, wanted.y, crouching)
+    } else { wanted.y }
+    if moved.y != wanted.y && wanted.y < 0.0 && my.abs() < 0.1 && !crouching {
+        // SlimeBlock.stepOn slows a player that walks on it.
+        let ny = here.y + moved.y
+        let below = w.levels[li].level.block_at(std.f64.floor(here.x).to_i32(), std.f64.floor(ny - 0.2).to_i32(), std.f64.floor(here.z).to_i32())
+        if vanilla.block.name(entity.block_of(below)) == .Some("minecraft:slime_block") {
+            let factor = 0.4 + my.abs() * 0.2
+            mx = mx * factor
+            mz = mz * factor
+        }
+    }
+    // handleRelativeFrictionAndCalculateMovement: a climbing player that runs into a wall goes up.
+    if horizontal && climbing { my = 0.2 }
+    let vy = if levitation >= 0 {
+        my + (0.05 * (levitation + 1).to_f64() - my) * 0.2
+    } else if slow_falling && my <= 0.0 {
+        my - std.num.min(PLAYER_GRAVITY, 0.01)
+    } else {
+        my - PLAYER_GRAVITY
+    }
+    w.set_motion_x(i, mx * friction)
+    // Player.travel: creative flight keeps 0.6 of the vertical delta movement from before.
+    w.set_motion_y(i, if w.players[i].flying { dy * 0.6 } else { vy * 0.98f32.to_f64() })
+    w.set_motion_z(i, mz * friction)
+    core.Vec3 { x: here.x + moved.x, y: here.y + moved.y, z: here.z + moved.z }
+}
+/// LivingEntity.handleOnClimbable: at most 0.15 in each horizontal direction and 0.15 down; a
+/// crouching player does not slide down.
+priv fn climbed(d: core.Vec3, crouching: bool) -> core.Vec3 {
+    let max = 0.15f32.to_f64()
+    let y = std.num.max(d.y, -max)
+    core.Vec3 { x: std.f64.clamp(d.x, -max, max), y: if y < 0.0 && crouching { 0.0 } else { y }, z: std.f64.clamp(d.z, -max, max) }
+}
+
+/// Block.updateEntityMovementAfterFallOn for the block under a player that landed: slime blocks
+/// and beds bounce a falling player up unless it crouches (isSuppressingBounce); other blocks stop it.
+priv fn fall_on(state: u32, y: f64, crouching: bool) -> f64 {
+    if crouching || y >= 0.0 { return 0.0 }
+    let .Some(name) = vanilla.block.name(entity.block_of(state)) else { return 0.0 }
+    if name == "minecraft:slime_block" { return -y }
+    if name.ends_with("_bed") { return -y * 0.66f32.to_f64() }
+    0.0
+}
+
+/// LivingEntity.getFluidFallingAdjustedMovement.
+priv fn fluid_falling(gravity: f64, falling: bool, sprinting: bool, y: f64) -> f64 {
+    if gravity == 0.0 || sprinting { return y }
+    if falling && (y - 0.005).abs() >= 0.003 && (y - gravity / 16.0).abs() < 0.003 { return -0.003 }
+    y - gravity / 16.0
+}
+
+/// LivingEntity.travelInFluid: travelInWater with the water drag, travelInLava with the lava drag.
+/// The player has no movement input on the server and does not jump (jumpOutOfFluid does nothing).
+priv fn World.travel_in_fluid(mut w: World, i: u64, body: entity.Entity, d: core.Vec3, gravity: f64, water: bool, slow_down: f32, sprinting: bool, lava_height: f64) -> core.Vec3 {
+    let li = w.players[i].level
+    let falling = d.y <= 0.0
+    let climbing = w.levels[li].entities.on_climbable(mut w.levels[li].level, body)
+    let moved = w.levels[li].entities.collide(mut w.levels[li].level, body, d)
+    w.settle_on_ground(i, d.y, moved.y)
+    let mx = if moved.x != d.x { 0.0 } else { d.x }
+    let my = if moved.y != d.y { 0.0 } else { d.y }
+    let mz = if moved.z != d.z { 0.0 } else { d.z }
+    if water {
+        if (moved.x != d.x || moved.z != d.z) && climbing { my = 0.2 }
+        let sd = slow_down.to_f64()
+        w.set_motion_x(i, mx * sd)
+        w.set_motion_z(i, mz * sd)
+        w.set_motion_y(i, fluid_falling(gravity, falling, sprinting, my * 0.8f32.to_f64()))
+    } else {
+        let drag = 0.5f32.to_f64()
+        if lava_height > 0.4 {
+            w.set_motion_x(i, mx * drag)
+            w.set_motion_y(i, my * drag)
+            w.set_motion_z(i, mz * drag)
+        } else {
+            w.set_motion_x(i, mx * drag)
+            w.set_motion_z(i, mz * drag)
+            w.set_motion_y(i, fluid_falling(gravity, falling, sprinting, my * 0.8f32.to_f64()))
+        }
+        if gravity != 0.0 { w.set_motion_y(i, w.motion_y(i) - gravity / 4.0) }
+    }
+    core.Vec3 { x: body.pos.x + moved.x, y: body.pos.y + moved.y, z: body.pos.z + moved.z }
+}
+
+/// LivingEntity.updateFallFlyingMovement.
+priv fn fall_flying_movement(m0: core.Vec3, x_rot: f32, y_rot: f32, gravity: f64) -> core.Vec3 {
+    let look = entity.view_vector(x_rot, y_rot)
+    let lean = x_rot * 0.017453292f32
+    let look_hor = std.f64.sqrt(look.x * look.x + look.z * look.z)
+    let move_hor = std.f64.sqrt(m0.x * m0.x + m0.z * m0.z)
+    let c = std.f64.cos(lean.to_f64())
+    let lift = c * c
+    let m = core.Vec3 { x: m0.x, y: m0.y + gravity * (-1.0 + lift * 0.75), z: m0.z }
+    if m.y < 0.0 && look_hor > 0.0 {
+        let convert = m.y * -0.1 * lift
+        m = core.Vec3 { x: m.x + look.x * convert / look_hor, y: m.y + convert, z: m.z + look.z * convert / look_hor }
+    }
+    if lean < 0.0f32 && look_hor > 0.0 {
+        let convert = move_hor * (-core.mth_sin(lean.to_f64())).to_f64() * 0.04
+        m = core.Vec3 { x: m.x - look.x * convert / look_hor, y: m.y + convert * 3.2, z: m.z - look.z * convert / look_hor }
+    }
+    if look_hor > 0.0 {
+        m = core.Vec3 { x: m.x + (look.x / look_hor * move_hor - m.x) * 0.1, y: m.y, z: m.z + (look.z / look_hor * move_hor - m.z) * 0.1 }
+    }
+    core.Vec3 { x: m.x * 0.99f32.to_f64(), y: m.y * 0.98f32.to_f64(), z: m.z * 0.99f32.to_f64() }
+}
+
+/// LivingEntity.travelFallFlying: the glide moves the player with collision, and a wall that
+/// slows it down hurts (handleFallFlyingCollisions).
+priv fn World.travel_fall_flying(mut w: World, i: u64, body: entity.Entity, delta: core.Vec3, gravity: f64) -> core.Vec3 {
+    let li = w.players[i].level
+    let last_speed = std.f64.sqrt(delta.x * delta.x + delta.z * delta.z)
+    let wanted = fall_flying_movement(delta, w.players[i].pitch, w.players[i].yaw, gravity)
+    let moved = w.levels[li].entities.collide(mut w.levels[li].level, body, wanted)
+    w.settle_on_ground(i, wanted.y, moved.y)
+    let x_blocked = moved.x != wanted.x
+    let z_blocked = moved.z != wanted.z
+    w.set_motion_x(i, if x_blocked { 0.0 } else { wanted.x })
+    w.set_motion_y(i, if moved.y != wanted.y { 0.0 } else { wanted.y })
+    w.set_motion_z(i, if z_blocked { 0.0 } else { wanted.z })
+    if x_blocked || z_blocked {
+        let (nx, nz) = (w.motion_x(i), w.motion_z(i))
+        let dmg = ((last_speed - std.f64.sqrt(nx * nx + nz * nz)) * 10.0 - 3.0).to_f32()
+        if dmg > 0.0f32 {
+            let id = gp_id(w, i)
+            if w.gameplay.players.get_view(id) is .Some(p) {
+                let sound = if dmg.to_i32() > 4 { "minecraft:entity.player.big_fall" } else { "minecraft:entity.player.small_fall" }
+                if gameplay.sound_id_of(sound) is .Some(sid) { w.gameplay.player_sound(p, sid, 1.0, 1.0) }
+            }
+            let _ = w.gameplay.hurt(mut w.levels[li].level, id, gameplay.damage_of("minecraft:fly_into_wall"), dmg)
+            // Player.aiStep picks up nothing once the health is 0.
+            w.sync_dead(i)
+        }
+    }
+    core.Vec3 { x: body.pos.x + moved.x, y: body.pos.y + moved.y, z: body.pos.z + moved.z }
+}

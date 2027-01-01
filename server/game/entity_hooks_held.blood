@@ -3,13 +3,28 @@
 // block entities tick (World.tick_block_entities_held). Every other op goes to the plain layer.
 namespace coagulate.game
 
-/// What the held layer reads: the level's entities and the spawn rule facts.
 /// Coagulate gap: the light engine stays with the blocks (block entities read it while they tick),
 /// so the light of trial spawner spawns reads 0. Vanilla's trial spawner configs have no custom
 /// spawn rules and TRIAL_SPAWNER ignores the light requirements; only data pack rules differ.
 pub struct HeldEntities {
     pub entities: entity.EntityWorld
     pub spawn: entity.SpawnLight
+    pub trackers: Map<i32, entity.WardenSpawnTracker>
+    pub wardens_may_respond: bool
+}
+
+priv fn HeldEntities.try_warn(mut h: HeldEntities, pos: core.BlockPos, player: i32) -> i32 {
+    if h.entities.has_nearby_warden(pos) || !h.trackers.contains(player) { return -1 }
+    let ids = h.entities.warden_warning_players(pos)
+    if !ids.contains(player) { ids.push(player) }
+    let trackers: Vec<entity.WardenSpawnTracker> = []
+    for id in ids {
+        let .Some(t) = h.trackers.lookup(id) else { return -1 }
+        trackers.push(t)
+    }
+    let .Some(warning) = entity.warden_try_warn(mut trackers) else { return -1 }
+    for i in 0..ids.len() { h.trackers.insert(ids[i], trackers[i]) }
+    warning
 }
 
 pub layer EntityHooks.Held(move held: std.sync.Shared<std.sync.Mutex<HeldEntities>>): blocks.EntityHost needs { blocks.EntityHost } {
@@ -31,11 +46,14 @@ pub layer EntityHooks.Held(move held: std.sync.Shared<std.sync.Mutex<HeldEntitie
     fn game_event_with_state(mut level: world.Level, event: str, x: i32, y: i32, z: i32, source: i32, state: u32) {
         blocks.EntityHost.game_event_with_state(mut level, event, x, y, z, source, state)
     }
-    fn arrow_in(level: world.Level, state: u32, x: i32, y: i32, z: i32) -> bool {
-        blocks.EntityHost.arrow_in(level, state, x, y, z)
+    fn first_arrow_in(level: world.Level, state: u32, x: i32, y: i32, z: i32) -> i32 {
+        blocks.EntityHost.first_arrow_in(level, state, x, y, z)
     }
     fn piston_entities(mut level: world.Level, x: i32, y: i32, z: i32, m: world.MovingPiston, next: f32) {
         blocks.EntityHost.piston_entities(mut level, x, y, z, m, next)
+    }
+    fn shulker_box_entities(mut level: world.Level, x: i32, y: i32, z: i32, facing: u64, progress_old: f32, progress: f32) {
+        blocks.EntityHost.shulker_box_entities(mut level, x, y, z, facing, progress_old, progress)
     }
     fn spawn_falling_block(mut level: world.Level, x: i32, y: i32, z: i32, state: u32, drops: bool, hurt_per_distance: f32) {
         blocks.EntityHost.spawn_falling_block(mut level, x, y, z, state, drops, hurt_per_distance)
@@ -66,6 +84,19 @@ pub layer EntityHooks.Held(move held: std.sync.Shared<std.sync.Mutex<HeldEntitie
     }
     fn push_entities_up(mut level: world.Level, x: i32, y: i32, z: i32, old: u32, new: u32) {
         blocks.EntityHost.push_entities_up(mut level, x, y, z, old, new)
+    }
+    fn unpack_container_entity_loot(mut level: world.Level, entity: i32) {
+        held.with_mutex { h =>
+            if h.entities.take(entity) is .Some(found) {
+                let e = found
+                // The level random fills a table without a seed.
+                h.entities.take_ids(level)
+                h.entities.unpack_container_loot(mut e, .None)
+                h.entities.give_ids(mut level)
+                h.entities.put(e)
+                h.entities.publish_boxes(mut level)
+            }
+        }
     }
     fn drop_item_stack(mut level: world.Level, x: f64, y: f64, z: f64, item: nbt.Compound) {
         blocks.EntityHost.drop_item_stack(mut level, x, y, z, item)
@@ -107,7 +138,12 @@ pub layer EntityHooks.Held(move held: std.sync.Shared<std.sync.Mutex<HeldEntitie
         blocks.EntityHost.conduit_power(mut level, x, y, z, range)
     }
     fn conduit_attack(mut level: world.Level, x: i32, y: i32, z: i32, target: Option<core.Uuid>, hunting: bool) -> Option<core.Uuid> {
-        blocks.EntityHost.conduit_attack(mut level, x, y, z, target, hunting)
+        held.with_mutex { h =>
+            h.entities.take_ids(level)
+            let next = h.entities.conduit_attack(mut level, x, y, z, target, hunting)
+            h.entities.give_ids(mut level)
+            next
+        }
     }
     fn monsters_spawn(level: world.Level) -> bool {
         blocks.EntityHost.monsters_spawn(level)
@@ -132,6 +168,9 @@ pub layer EntityHooks.Held(move held: std.sync.Shared<std.sync.Mutex<HeldEntitie
             })
         }
     }
+    fn creaking_player_stuck(mut level: world.Level, entity: i32) -> bool {
+        held.with_mutex { h => h.entities.creaking_heart_stuck(entity) }
+    }
     fn creaking_remove(mut level: world.Level, entity: i32, how: blocks.CreakingRemoval) {
         held.with_mutex { h =>
             let src: Option<entity.DamageSource> = match how {
@@ -148,19 +187,36 @@ pub layer EntityHooks.Held(move held: std.sync.Shared<std.sync.Mutex<HeldEntitie
         held.with_mutex { h => h.entities.creaking_sound(entity, sound) }
     }
     fn shrieker_player(level: world.Level, entity: Option<i32>, source: Option<core.Uuid>, projectile_owner: Option<core.Uuid>) -> i32 {
-        blocks.EntityHost.shrieker_player(level, entity, source, projectile_owner)
+        held.with_mutex { h =>
+            if projectile_owner is .Some(u) {
+                if h.entities.shrieker_player_by_uuid(u) is .Some(found) { return found }
+            }
+            let id = entity ?? -1
+            if h.trackers.contains(id) { return id }
+            if id < 0 && source is .Some(u) {
+                if h.entities.player_by_uuid(u) is .Some(p) { return p.id }
+                id = h.entities.find_uuid(u) ?? -1
+            }
+            h.entities.shrieker_player_by_id(id)
+        }
     }
     fn warden_try_warn(mut level: world.Level, x: i32, y: i32, z: i32, player: i32) -> i32 {
-        blocks.EntityHost.warden_try_warn(mut level, x, y, z, player)
+        held.with_mutex { h => h.try_warn(core.BlockPos { x, y, z }, player) }
     }
     fn wardens_may_respond(level: world.Level) -> bool {
-        blocks.EntityHost.wardens_may_respond(level)
+        held.with_mutex { h => h.wardens_may_respond }
     }
     fn summon_warden(mut level: world.Level, x: i32, y: i32, z: i32) -> bool {
-        blocks.EntityHost.summon_warden(mut level, x, y, z)
+        held.with_mutex { h =>
+            h.entities.take_ids(level)
+            let made = h.entities.try_summon_warden(mut level, core.BlockPos { x, y, z })
+            if made.is_some() { h.entities.publish_boxes(mut level) }
+            h.entities.give_ids(mut level)
+            made.is_some()
+        }
     }
     fn warden_darkness(mut level: world.Level, x: i32, y: i32, z: i32) {
-        blocks.EntityHost.warden_darkness(mut level, x, y, z)
+        held.with_mutex { h => h.entities.shrieker_darkness(core.BlockPos { x, y, z }) }
     }
     fn spawner_tick(mut level: world.Level, x: i32, y: i32, z: i32) {
         blocks.EntityHost.spawner_tick(mut level, x, y, z)
@@ -186,24 +242,29 @@ pub layer EntityHooks.Held(move held: std.sync.Shared<std.sync.Mutex<HeldEntitie
     fn trial_spawner_mob(level: world.Level, uuid: core.Uuid) -> Option<blocks.TrialSpawnerMob> {
         held.with_mutex { h => h.entities.trial_mob(uuid) }
     }
-    fn trial_spawner_spawn_mob(mut level: world.Level, x: i32, y: i32, z: i32, spawn_data: blocks.TrialSpawnerSpawnData, spawn_range: i32, is_ominous: bool) -> Option<core.Uuid> {
+    fn trial_spawner_spawn_mob(cx: blocks.Context, mut level: world.Level, x: i32, y: i32, z: i32, spawn_data: blocks.SpawnData, spawn_range: i32, is_ominous: bool) -> Option<core.Uuid> {
         held.with_mutex { h =>
             h.entities.take_ids(level)
-            let made = h.entities.trial_spawn_mob(mut level, x, y, z, spawn_data, spawn_range, h.spawn, { _sx: i32, _sy: i32, _sz: i32 => 0 }, { _sx: i32, _sy: i32, _sz: i32 => 0 })
-            if made is .Some(u) {
+            let made = h.entities.trial_spawn_mob(
+                mut level, x, y, z, spawn_data, spawn_range, h.spawn,
+                { sx: i32, sy: i32, sz: i32 => cx.light.sky_light(sx, sy, sz).to_i32() },
+                { sx: i32, sy: i32, sz: i32 => cx.light.block_light(sx, sy, sz).to_i32() },
+            )
+            let spawned_uuid: Option<core.Uuid> = .None
+            if made is .Some((u, bx, by, bz)) {
+                spawned_uuid = .Some(u)
                 let flame: i32 = if is_ominous { 1 } else { 0 }
                 level.emit(.Level { event: 3011, x, y, z, data: flame, global: false, except: 0 })
+                level.emit(.Level { event: 3012, x: bx, y: by, z: bz, data: flame, global: false, except: 0 })
                 if h.entities.find_uuid(u) is .Some(id) {
                     if h.entities.get(id) is .Some(e) {
                         let spawned = e.to_owned()
-                        let (bx, by, bz) = (spawned.block_x(), spawned.block_y(), spawned.block_z())
-                        level.emit(.Level { event: 3012, x: bx, y: by, z: bz, data: flame, global: false, except: 0 })
                         h.entities.entity_game_event_at(spawned, vanilla.id.game_event.ENTITY_PLACE, entity.v3(bx.to_f64() + 0.5, by.to_f64() + 0.5, bz.to_f64() + 0.5), .None)
                     }
                 }
             }
             h.entities.give_ids(mut level)
-            made
+            spawned_uuid
         }
     }
     fn trial_spawner_display_entity(mut level: world.Level, entity_data: nbt.Compound) -> bool {
@@ -229,4 +290,45 @@ pub layer EntityHooks.Held(move held: std.sync.Shared<std.sync.Mutex<HeldEntitie
             h.entities.give_ids(mut level)
         }
     }
+}
+
+/// `tick_block_entities` with the level's entity world lent to EntityHooks.Held, so that the
+/// block entity ops that answer at once (trial spawners) see the live entities.
+pub fn World.tick_block_entities_held(mut w: World, li: u64, run: bool) needs { blocks.Host } {
+    let held = std.sync.Shared.new_mutex(w.take_held_entities(li))
+    // take_held_entities lent the server's random sequences to the held entity world.
+    w.levels[li].blocks.sequences = held.with_mutex { h => std.mem.replace(mut h.entities.loot_env.sequences, loot.RandomSequences {}) }
+    provide { blocks.EntityHost = EntityHooks.Held(held.share()) } {
+        w.gameplay.run_block_tickers(mut w.levels[li].blocks, mut w.levels[li].level, run)
+    }
+    let sequences = std.mem.replace(mut w.levels[li].blocks.sequences, loot.RandomSequences {})
+    held.with_mutex { h => h.entities.loot_env.sequences = sequences }
+    match held.try_unwrap_mutex() {
+        .Ok(h) => w.restore_held_entities(li, move h),
+        .Err(rest) => rest.release_mutex_with({ move h => w.restore_held_entities(li, move h) }),
+    }
+}
+
+priv fn World.take_held_entities(mut w: World, li: u64) -> HeldEntities {
+    w.take_entity_ids(li)
+    let spawn = w.spawn_light(li)
+    let min_y = w.levels[li].level.dimension.min_y
+    let height = w.levels[li].level.dimension.height.to_i32()
+    let ents = std.mem.replace(mut w.levels[li].entities, entity.EntityWorld.new(min_y, height, 0))
+    let trackers: Map<i32, entity.WardenSpawnTracker> = Map.new()
+    for p in w.players {
+        if p.level == li && !p.won_game { trackers.insert(p.entity_id, p.warden) }
+    }
+    HeldEntities { entities: ents, spawn, trackers, wardens_may_respond: w.core.settings.difficulty != 0 && w.core.rules.flag("spawn_wardens") }
+}
+
+priv fn World.restore_held_entities(mut w: World, li: u64, move h: HeldEntities) {
+    for i in 0..w.players.len() {
+        if h.trackers.lookup(w.players[i].entity_id) is .Some(t) { w.players[i].warden = t }
+    }
+    w.levels[li].entities = h.entities
+    // Block code reserved ids (hive occupants) and drew from the level random during the tick, so
+    // the level holds the newer state; handing the entity world's older copy back would undo it.
+    w.levels[li].entities.take_ids(w.levels[li].level)
+    w.give_entity_ids(li)
 }

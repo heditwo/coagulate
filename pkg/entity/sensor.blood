@@ -70,9 +70,30 @@ priv fn EntityWorld.sort_by_distance(w: EntityWorld, e: Entity, ids: Vec<i32>) -
     out
 }
 
-/// `Sensor.isEntityTargetable` (non-combat conditions at the follow range).
-priv fn EntityWorld.sensor_targetable(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, t: TargetInfo, combat: bool) -> bool {
-    w.targeting_test(mut lvl, mut e, Targeting { combat, range: w.sensor_range }, t)
+priv fn EntityWorld.sensor_targetable(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, b: Brain, t: TargetInfo) -> bool {
+    let current = entity_memory(b, mem("attack_target")) == .Some(t.id)
+    w.targeting_test(mut lvl, mut e, Targeting { combat: false, range: w.sensor_range, test_invisible: !current }, t)
+}
+
+// Call only after the behavior's predicate passes for an id from visible_candidates.
+pub fn EntityWorld.visible_candidate(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, id: i32) -> bool {
+    if b.memories.visibility.get_view(id) is .Some(result) { return result.to_owned() }
+    let .Some(t) = w.target_info(id) else { return false }
+    let result = w.sensor_targetable(mut lvl, mut e, b, t)
+    b.memories.visibility.insert(id, result)
+    result
+}
+
+pub fn EntityWorld.visible_contains(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, id: i32) -> bool {
+    b.memories.has_visible_candidate(id) && w.visible_candidate(mut lvl, mut e, mut b, id)
+}
+
+pub fn EntityWorld.closest_visible(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, pred: (EntityWorld, TargetInfo) -> bool) -> Option<TargetInfo> {
+    for id in visible_candidates(b) {
+        let .Some(t) = w.target_info(id) else { continue }
+        if pred(w, t) && w.visible_candidate(mut lvl, mut e, mut b, id) { return .Some(t) }
+    }
+    .None
 }
 
 /// `Sensor.doTick` by kind.
@@ -91,14 +112,8 @@ pub fn EntityWorld.sensor_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: 
                 if !p.dead && p.bb.intersects(bb) { ids.push(p.id) }
             }
             let sorted = w.sort_by_distance(e, ids)
-            // TODO: vanilla tests the line of sight lazily, when a behavior asks.
-            let visible: Vec<i32> = []
-            for id in sorted {
-                let .Some(t) = w.target_info(id) else { continue }
-                if w.sensor_targetable(mut lvl, mut e, t, false) { visible.push(id) }
-            }
-            b.memories.set(mem("mobs"), .Entities(sorted))
-            b.memories.set(mem("visible_mobs"), .Entities(visible))
+            b.memories.set(mem("mobs"), .Entities(sorted.clone()))
+            b.memories.set(mem("visible_mobs"), .VisibleMobs(sorted))
         },
         .NearestPlayers => {
             let r = e.attribute(gameplay.ATTR_FOLLOW_RANGE)
@@ -110,12 +125,12 @@ pub fn EntityWorld.sensor_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: 
             let visible: Vec<i32> = []
             for id in sorted {
                 let .Some(t) = w.target_info(id) else { continue }
-                if w.sensor_targetable(mut lvl, mut e, t, false) { visible.push(id) }
+                if w.sensor_targetable(mut lvl, mut e, b, t) { visible.push(id) }
             }
             let attackable: Vec<i32> = []
             for id in visible {
                 let .Some(t) = w.target_info(id) else { continue }
-                if w.sensor_targetable(mut lvl, mut e, t, true) { attackable.push(id) }
+                if w.sensor_attackable(mut lvl, mut e, b, t, true) { attackable.push(id) }
             }
             b.memories.set(mem("nearest_players"), .Entities(sorted))
             if visible.is_empty() { b.memories.erase(mem("nearest_visible_player")) } else { b.memories.set(mem("nearest_visible_player"), .Entity(visible[0])) }
@@ -125,6 +140,9 @@ pub fn EntityWorld.sensor_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: 
         .NearestItems => {
             let ids = w.sort_by_distance(e, w.entities_in(e.bb.inflate(32.0, 16.0, 32.0), e.id))
             let found: Option<i32> = .None
+            // Mob.wantsToPickUp of piglins reads the brain, which is out of the entity while it ticks.
+            let lent = e.brain.is_none()
+            if lent { e.brain = .Some(b.clone()) }
             for id in ids {
                 let .Some(o) = w.get(id) else { continue }
                 if !(o.kind is .Item(_)) { continue }
@@ -136,6 +154,7 @@ pub fn EntityWorld.sensor_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: 
                 found = .Some(id)
                 break
             }
+            if lent { e.brain = .None }
             match found {
                 .Some(id) => b.memories.set(mem("nearest_visible_wanted_item"), .Entity(id)),
                 .None => b.memories.erase(mem("nearest_visible_wanted_item")),
@@ -182,7 +201,7 @@ pub fn EntityWorld.sensor_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: 
         },
         .VillagerHostiles => {
             let me = e.pos
-            let found = w.find_visible(b, { t => hostile_distance(t.type_id) > 0.0f32 && t.pos.distance_to_sqr(me) <= (hostile_distance(t.type_id) * hostile_distance(t.type_id)).to_f64() })
+            let found = w.closest_visible(mut lvl, mut e, mut b, { _world, t => hostile_distance(t.type_id) > 0.0f32 && t.pos.distance_to_sqr(me) <= (hostile_distance(t.type_id) * hostile_distance(t.type_id)).to_f64() })
             match found {
                 .Some(t) => b.memories.set(mem("nearest_hostile"), .Entity(t.id)),
                 .None => b.memories.erase(mem("nearest_hostile")),
@@ -190,11 +209,9 @@ pub fn EntityWorld.sensor_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: 
         },
         .VillagerBabies => {
             let babies: Vec<i32> = []
-            if b.memories.get(mem("visible_mobs")) is .Some(.Entities(ids)) {
-                for id in ids {
-                    let .Some(o) = w.get(id) else { continue }
-                    if is_villager(o) && o.is_baby() { babies.push(id) }
-                }
+            for id in visible_candidates(b) {
+                let .Some(o) = w.get(id) else { continue }
+                if is_villager(o) && o.is_baby() && w.visible_candidate(mut lvl, mut e, mut b, id) { babies.push(id) }
             }
             b.memories.set(mem("visible_villager_babies"), .Entities(babies))
         },
@@ -208,7 +225,7 @@ pub fn EntityWorld.sensor_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: 
                     for y in -2i32..3 {
                         for z in -4i32..5 {
                             let p = core.BlockPos { x: here.x + x, y: here.y + y, z: here.z + z }
-                            if block_of(block(mut lvl, p.x, p.y, p.z)) == vanilla.id.block.FARMLAND { sites.push(GlobalPos { dimension: "minecraft:overworld", pos: p }) }
+                            if block_of(block(mut lvl, p.x, p.y, p.z)) == vanilla.id.block.FARMLAND { sites.push(GlobalPos { dimension: w.env.dimension.clone(), pos: p }) }
                         }
                     }
                 }
@@ -227,7 +244,7 @@ pub fn EntityWorld.sensor_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: 
             w.breeze_attack_sensor(mut lvl, mut e, mut b)
         },
         .Animal(k) => w.animal_sensor_tick(mut lvl, mut e, mut b, k),
-        .NearestAdultAnyType => w.nearest_adult_any_type_sensor(mut b),
+        .NearestAdultAnyType => w.nearest_adult_any_type_sensor(mut lvl, mut e, mut b),
         .GolemDetected => {
             let .Some(.Entities(ids)) = b.memories.get(mem("mobs")) else { return }
             for id in ids {

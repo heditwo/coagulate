@@ -32,37 +32,38 @@ priv fn Context.keeps_block_entity(cx: Context, old: u32, state: u32) -> bool {
     keeps && world.kind_of(vanilla.block.name(block_of(old)) ?? "") == world.kind_of(vanilla.block.name(block_of(state)) ?? "")
 }
 
-/// The state-dependent fields of EntityBlock.newBlockEntity (CrafterBlock: triggered).
-priv fn Context.init_block_entity(cx: Context, mut level: world.Level, state: u32, x: i32, y: i32, z: i32) {
-    if cx.kind(state) is .Crafter { set_crafter_triggered(mut level, x, y, z, is_on(state, "triggered")) }
-}
-
 /// Level.setBlock(pos, state, flags, updateLimit). Answers whether the block was set.
 pub fn Context.set_block(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, state: u32, flags: u32, limit: i32) -> bool needs { Host } {
     if !level.in_height(y) { return false }
     if !level.has_chunk(x >> 4, z >> 4) && !level.ensure(x >> 4, z >> 4) { return false }
     let old: u32 = get(level, x, y, z)
     let was_empty: bool = section_empty(level, x, y, z)
-    let block_changed_with_entity: bool = block_of(old) != block_of(state) && cx.data.has(old, F_BLOCK_ENTITY)
-    let kept: Option<world.BlockEntity> = if block_changed_with_entity && cx.keeps_block_entity(old, state) { level.block_entity(x, y, z) } else { .None }
-    let removed: Option<world.BlockEntity> = if block_changed_with_entity && kept.is_none() && !(cx.kind(old) is .MovingPiston) { level.block_entity(x, y, z) } else { .None }
-    if !level.set_block(x, y, z, state, flags) { return false }
-    if kept is .Some(be) { level.put_block_entity(x, y, z, be) }
-    if block_changed_with_entity || block_of(old) != block_of(state) { cx.init_block_entity(mut level, state, x, y, z) }
-    if removed is .Some(be) {
-        // The opener counter lives in the chest block entity: a new chest starts at zero.
-        cx.set_opener_count(x, y, z, 0)
-        cx.block_entity_removed(mut level, x, y, z, old, be, (flags & UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS) == 0)
-    }
-    // LevelChunk.setBlockState: light, removal effects, placement effects.
-    let is_empty: bool = section_empty(level, x, y, z)
-    let change: light.SectionChange = if was_empty == is_empty { .Same } else if is_empty { .BecameEmpty } else { .BecameNotEmpty }
-    cx.light.on_block_changed(level, x, y, z, old, state, change)
     let old_block: u32 = block_of(old)
     let new_block: u32 = block_of(state)
     let block_changed: bool = old_block != new_block
-    if block_changed && cx.kind(old) is .MovingPiston && level.moving_piston(x, y, z).is_some() {
-        cx.moving_piston_removed(mut level, x, y, z, flags)
+    let old_had_entity: bool = block_changed && cx.data.has(old, F_BLOCK_ENTITY)
+    let keep: bool = old_had_entity && cx.keeps_block_entity(old, state)
+    let kept: Option<world.BlockEntity> = if keep { level.block_entity(x, y, z) } else { .None }
+    let removed: Option<world.BlockEntity> = if old_had_entity && !keep && !(cx.kind(old) is .MovingPiston) { level.block_entity(x, y, z) } else { .None }
+    if !level.set_block(x, y, z, state, flags) { return false }
+    if !cx.light_deferred { level.mark_last_change_lit() }
+    if kept is .Some(be) { level.put_block_entity(x, y, z, be.clone()) }
+    // LevelChunk.setBlockState: the light update comes before removal and placement effects.
+    let is_empty: bool = section_empty(level, x, y, z)
+    let change: light.SectionChange = if was_empty == is_empty { .Same } else if is_empty { .BecameEmpty } else { .BecameNotEmpty }
+    if !cx.light_deferred { cx.light.on_block_changed(level, x, y, z, old, state, change) }
+    // LevelChunk.setBlockState creates a new block entity after onPlace.
+    let new_has_entity: bool = block_changed && cx.data.has(state, F_BLOCK_ENTITY) && !(cx.kind(state) is .MovingPiston)
+    let pending: Option<world.BlockEntity> = if new_has_entity && kept.is_none() { level.remove_block_entity(x, y, z) } else { .None }
+    if old_had_entity && !keep {
+        if cx.kind(old) is .MovingPiston {
+            cx.moving_piston_removed(mut level, x, y, z, flags)
+        } else if removed is .Some(be) {
+            // The opener counter lives in the chest block entity: a new chest starts at zero.
+            level.set_open_count(x, y, z, 0)
+            cx.block_entity_removed(mut level, x, y, z, old, be, (flags & UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS) == 0)
+        }
+        cx.remove_ticker(x, y, z)
     }
     let moved: bool = (flags & UPDATE_MOVE_BY_PISTON) != 0
     if (block_changed || cx.is_rail(state)) && ((flags & UPDATE_NEIGHBORS) != 0 || moved) {
@@ -72,7 +73,12 @@ pub fn Context.set_block(mut cx: Context, mut level: world.Level, x: i32, y: i32
     if (flags & UPDATE_SKIP_ON_PLACE) == 0 {
         cx.on_place(mut level, state, x, y, z, old, moved)
     }
-    cx.block_entity_changed(level, old, state, x, y, z)
+    if block_of(get(level, x, y, z)) == new_block && cx.data.has(state, F_BLOCK_ENTITY) {
+        if pending is .Some(be) {
+            level.put_block_entity(x, y, z, be)
+        }
+        cx.block_entity_changed(level, state, x, y, z)
+    }
     // Level.setBlock after the chunk accepted the state.
     if get(level, x, y, z) != state { return true }
     if (flags & UPDATE_NEIGHBORS) != 0 {
@@ -110,7 +116,7 @@ pub fn Context.destroy_block_by(mut cx: Context, mut level: world.Level, x: i32,
     let state: u32 = get(level, x, y, z)
     if cx.data.is_air(state) { return false }
     destroy_effects(mut level, x, y, z, state)
-    if drop { EntityHost.drop_resources(mut level, x, y, z, state, breaker) }
+    if drop { EntityHost.drop_resources(mut level, x, y, z, level.loot_state(x, y, z, state), breaker) }
     let fluid: u32 = cx.fluid_block(state)
     let destroyed: bool = cx.set_block(mut level, x, y, z, fluid, UPDATE_ALL, limit)
     if destroyed { WorldHost.block_destroyed(mut level, x, y, z, state, breaker) }
@@ -119,19 +125,7 @@ pub fn Context.destroy_block_by(mut cx: Context, mut level: world.Level, x: i32,
 
 /// FluidState.createLegacyBlock: the block of the state's fluid (air for none).
 pub fn Context.fluid_block(cx: Context, state: u32) -> u32 {
-    let f: FluidState = cx.data.fluid(state)
-    match f.kind {
-        .Empty => cx.ids.air,
-        .Water => liquid_state(cx.ids.water, f),
-        .Lava => liquid_state(cx.ids.lava, f),
-    }
-}
-
-/// The liquid block state for a fluid state (LiquidBlock level: 0 source, 8 - amount flowing,
-/// plus 8 when falling).
-priv fn liquid_state(liquid: u32, f: FluidState) -> u32 {
-    let level: u32 = if f.source { 0 } else { (8 - f.amount.to_u32()) }
-    vanilla.block.with_value(liquid, "level", "$level") ?? liquid
+    cx.legacy_block(cx.data.fluid(state))
 }
 
 /// Block.updateOrDestroy.

@@ -1,10 +1,11 @@
+from copy import deepcopy
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from harness.diff import parity_gametests, test_parity_gametests
+from harness.diff import parity_gametests, plan, test_parity_gametests
 from harness.joinkit.wire import Tag
 from .gametest_reads import check_batch, replay
 
@@ -72,6 +73,13 @@ class ScheduledGameTest(unittest.TestCase):
             (folder / "batch.json").write_text(json.dumps(files[folder / "batch.json"] | {
                 "parity": passed, "differences": [], "unassigned": []}))
             self.assertEqual(replay(folder, "180", image, None), (6, "pass"))
+            shifted = deepcopy(result)
+            for record in shifted["steps"]:
+                if record["phase"] == "steps" and record["input"] == "time query gametime":
+                    record["output"] = f"The game time is {plan.game_time(record['output']) + 1} tick(s)"
+            (scenario / "coagulate/result.json").write_text(json.dumps(shifted | {"server": "coagulate"}))
+            with self.assertRaisesRegex(ValueError, "wrong GameTest clock"):
+                check_batch(folder, "180", image)
             step = next(s for s in result["steps"] if s["input"] == row["details"]["observe"])
             step["output"] = step["output"].replace("x:4,y:65", "y:65,x:4")
             (scenario / "coagulate/result.json").write_text(json.dumps(result | {"server": "coagulate"}))

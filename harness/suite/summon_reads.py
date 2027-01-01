@@ -84,6 +84,8 @@ def check_lane(rows, lane, result, *, world=None):
         command, output = wanted["input"], record["output"]
         if wanted["kind"] == "wait_ticks":
             valid = output is None
+        elif wanted["kind"] == "freeze_at":
+            valid = output == plan.frozen_reply(command)
         elif "expect" in wanted:
             valid = output == wanted["expect"]
         elif command == "time query gametime":

@@ -16,12 +16,21 @@ pub struct CommandSystem {
     /// /debug start waits for the next tick; then the profiler holds the start (wall ms, tick).
     profiler_delay_start: bool = false
     profiler: Option<(i64, i64)> = .None
+    /// /perf start waits for the next tick; then the recording runs.
+    metrics_will_start: Option<commands.Source> = .None
+    metrics: Option<MetricsRecording> = .None
+    /// The /perf report zip names of this run.
+    perf_reports: Vec<str> = []
     /// The events of a running /debug function trace.
     trace: Vec<commands.DebugTraceEvent> = []
     /// Score events of gameplay that came while the state was out, in their order.
     pending_scores: Vec<gameplay.Event> = []
+    pending_lecterns: Vec<(u64, i32, i32, i32)> = []
     /// Advancement reward functions (player, function) that wait for the command state.
     pending_reward_functions: Vec<(u64, str)> = []
+    /// Sign click commands that arrived while a command held the state.
+    pending_sign_commands: Vec<PendingSignCommand> = []
+    profiles: ProfileFetches = ProfileFetches {}
 }
 
 /// Takes the command state out for pkg/commands, which needs the world and the state at once.
@@ -37,6 +46,14 @@ pub fn World.restore_command_state(mut w: World, move state: commands.State) {
     w.commands.state = state
     w.commands.state_out = false
     w.apply_pending_scores()
+    for (li, x, y, z) in std.mem.take(mut w.commands.pending_lecterns) {
+        w.resolve_lectern(li, x, y, z)
+    }
+    while !w.commands.pending_sign_commands.is_empty() {
+        for c in std.mem.take(mut w.commands.pending_sign_commands) {
+            w.run_sign_command_now(c.player, c.dimension, c.x, c.y, c.z, c.line)
+        }
+    }
 }
 
 /// Host.apply_score_events: the command's state comes back for a moment, so that the waiting
@@ -148,13 +165,48 @@ priv fn player_info(p: Player, dimension: str) -> commands.EntityInfo {
     }
 }
 
+/// Entity.removeAction: the component without click events, also in its siblings.
+priv fn without_click(c: commands.Component) -> commands.Component {
+    let out = c.clone()
+    out.style.click_event = .None
+    out.extra = c.extra.map({ x => without_click(x) })
+    out
+}
+
+/// Entity.getTypeName: the type's description, a villager's profession name, or a falling
+/// block's "Falling <block>".
+priv fn entity_type_name(e: entity.Entity, kind: str) -> commands.Component {
+    if e.type_id == vanilla.id.entity_type.VILLAGER {
+        let profession = match vanilla.Registry.by_name("minecraft:villager_profession") {
+            .Some(reg) => reg.entry_name(entity.villager_data(e).profession) ?? "minecraft:none",
+            .None => "minecraft:none",
+        }
+        let parts = profession.split(":")
+        return commands.tr("entity.${parts[0]}.villager.${parts[1]}")
+    }
+    if e.type_id == vanilla.id.entity_type.FALLING_BLOCK {
+        let block = vanilla.block.block_of(entity.falling_block_state(e).state) ?? 0
+        let id = vanilla.Registry.BLOCK.entry_name(block) ?? "minecraft:air"
+        return commands.translatable("entity.minecraft.falling_block_type", [.Text(commands.tr("block.${id.replace(":", ".")}"))])
+    }
+    commands.tr("entity.${kind.replace(":", ".")}")
+}
+
 priv fn entity_info(items: component.Schemas, e: entity.Entity, dimension: str) -> commands.EntityInfo {
     let kind = entity.type_name(e.type_id)
-    // ItemEntity.getName is the item's name; other entities use the type's description.
+    let custom: Option<commands.Component> = match entity.entity_custom_name(e) {
+        .Some(t) => commands.component_from_tag(t).ok(),
+        .None => .None,
+    }
+    // Entity.getName: the custom name without click events, else the type name. ItemEntity.getName:
+    // the custom name as it is, else the item's name.
     let name = if kind == "minecraft:item" {
-        commands.stack_item_name(items, entity.item_stack(e))
+        custom ?? commands.stack_item_name(items, entity.item_stack(e))
     } else {
-        commands.tr("entity.${kind.replace(":", ".")}")
+        match custom {
+            .Some(c) => without_click(c),
+            .None => entity_type_name(e, kind),
+        }
     }
     let display = entity_display(kind, e.uuid, name)
     commands.EntityInfo {
@@ -163,11 +215,6 @@ priv fn entity_info(items: component.Schemas, e: entity.Entity, dimension: str) 
         bbox: commands.Aabb { min_x: e.bb.min_x, min_y: e.bb.min_y, min_z: e.bb.min_z, max_x: e.bb.max_x, max_y: e.bb.max_y, max_z: e.bb.max_z },
         alive: e.is_alive(), player: false, name: display.plain(), display, tags: e.tags.clone(),
     }
-}
-
-priv fn degrees_wrapped(v: f64) -> f64 {
-    let r = v % 360.0
-    if r >= 180.0 { r - 360.0 } else if r < -180.0 { r + 360.0 } else { r }
 }
 
 // ---- Reads that do not load chunks ----
@@ -191,17 +238,6 @@ priv fn peek_biome(l: world.Level, x: i32, y: i32, z: i32) -> u32 {
         .Some(c) => c.sections[s].biomes.get(i),
         .None => if s < l.template.len() { l.template[s].biomes.get(i) } else { 0 },
     }
-}
-
-priv fn peek_block_entity(l: world.Level, x: i32, y: i32, z: i32) -> Option<nbt.Compound> {
-    if !l.in_height(y) { return .None }
-    // Moving pistons live in the level's store; they are minecraft:piston block entities.
-    if l.moving_piston(x, y, z) is .Some(p) {
-        return .Some(world.full_tag(world.BlockEntity { kind: "minecraft:piston", data: coagulate.persist.moving_piston_data(p) }, x, y, z))
-    }
-    let .Some(c) = l.chunks.get_view(world.chunk_key(world.chunk_coord(x), world.chunk_coord(z))) else { return .None }
-    let .Some(be) = c.block_entities.get_view(world.block_entity_key(x, y, z)) else { return .None }
-    .Some(world.full_tag(be.to_owned(), x, y, z))
 }
 
 priv fn time_marker_names() -> Vec<str> {
@@ -281,6 +317,12 @@ impl commands.Host for World {
         let i = h.player_index_by_uuid(to_core_uuid(u))?
         .Some(h.players[i].entity_id.to_u64())
     }
+    fn entity_loot_table(h: World, e: u64) -> Option<str> { h.entity_death_loot_table(e) }
+    fn test_instance_ids(h: World) -> Vec<str> { h.test_registries.instance_ids.clone() }
+    fn entity_display_name(h: World, e: u64) -> Option<commands.Component> {
+        let t = h.gameplay.players.get_view(e)?.combat.display_name.clone()?
+        commands.component_from_tag(t).ok()
+    }
     fn entity_by_uuid(h: World, u: commands.Uuid) -> Option<u64> {
         let wanted = to_core_uuid(u)
         if h.player_index_by_uuid(wanted) is .Some(i) { return .Some(h.players[i].entity_id.to_u64()) }
@@ -298,7 +340,12 @@ impl commands.Host for World {
         let .Some(li) = h.level_index(dimension) else { return [] }
         let ids: Vec<i32> = []
         for p in h.players { if p.level == li { ids.push(p.entity_id) } }
-        for id in h.levels[li].entities.tick_order { ids.push(id) }
+        // Level.getEntities holds the visible entities only: one summoned into an unloaded chunk
+        // stays in its hidden section.
+        for id in h.levels[li].entities.tick_order {
+            let .Some(e) = h.levels[li].entities.get(id) else { continue }
+            if h.chunk_loaded(li, e.pos.x.floor().to_i32() >> 4, e.pos.z.floor().to_i32() >> 4) { ids.push(id) }
+        }
         ids.sort()
         let out: Vec<u64> = []
         for id in ids { out.push(id.to_u64()) }
@@ -307,6 +354,10 @@ impl commands.Host for World {
     fn entity(h: World, e: u64) -> Option<commands.EntityInfo> {
         if h.player_index(e) is .Some(i) {
             let info = player_info(h.players[i], h.levels[h.players[i].level].key)
+            let b = h.player_box(i)
+            info.bbox = commands.Aabb { min_x: b.min_x, min_y: b.min_y, min_z: b.min_z, max_x: b.max_x, max_y: b.max_y, max_z: b.max_z }
+            let (_, _, eye) = h.player_dimensions(e)
+            info.eye_height = eye.to_f64()
             // Experience lives in gameplay's player state.
             if h.gameplay.players.get_view(e) is .Some(p) {
                 info.tags = p.tags.clone()
@@ -318,7 +369,7 @@ impl commands.Host for World {
         let id = handle_id(e)?
         let li = h.entity_level(id)?
         let found = h.levels[li].entities.get(id)?
-        .Some(entity_info(h.gameplay.items, found, h.levels[li].key))
+        .Some(h.with_team_owner(entity_info(h.gameplay.items, found, h.levels[li].key), found.to_owned()))
     }
     fn entity_nbt(h: World, e: u64) -> nbt.Compound {
         if h.player_index(e) is .Some(i) { return player_nbt(h.players[i], h.levels[h.players[i].level].key, h.gameplay.player_nbt_fields(h.players[i].entity_id.to_u64())) }
@@ -348,6 +399,7 @@ impl commands.Host for World {
             causing: match causing { .Some(c) => h.command_damage_source(c), .None => .None },
             position: match at { .Some(p) => .Some((p.x, p.y, p.z)), .None => .None },
         }
+        h.gameplay_sync_rules()
         let hurt = h.gameplay.damage_player(mut h.levels[li].level, e, src, amount)
         h.sync_player_death(e)
         h.gameplay_flush_to_outboxes()
@@ -359,8 +411,7 @@ impl commands.Host for World {
         h.gameplay_flush_to_outboxes()
     }
     fn enchant_main_hand(mut h: World, e: u64, enchantment: str, level: i32) -> (u8, str) {
-        if h.player_index(e).is_none() { return (2, "") }
-        let out = h.gameplay.enchant_main_hand(e, enchantment, level)
+        let out = h.enchant_command_main_hand(e, enchantment, level)
         h.gameplay_flush_to_outboxes()
         out
     }
@@ -369,6 +420,7 @@ impl commands.Host for World {
     fn attribute_base(h: World, e: u64, attribute: str) -> f64 { if h.player_index(e).is_some() { h.gameplay.attribute_base(e, attribute) } else { h.entity_attribute_base(e, attribute) } }
     fn set_attribute_base(mut h: World, e: u64, attribute: str, value: f64) { if h.player_index(e).is_some() { h.gameplay.set_attribute_base(e, attribute, value) } else { h.entity_set_attribute_base(e, attribute, value) } }
     fn reset_attribute_base(mut h: World, e: u64, attribute: str) -> bool { if h.player_index(e).is_some() { h.gameplay.reset_attribute_base(e, attribute) } else { h.entity_reset_attribute_base(e, attribute) } }
+    fn attribute_modifier_ids(h: World, e: u64, attribute: str) -> Vec<str> { h.attribute_modifier_ids(e, attribute) }
     fn attribute_modifier(h: World, e: u64, attribute: str, id: str) -> Option<f64> { if h.player_index(e).is_some() { h.gameplay.attribute_modifier(e, attribute, id) } else { h.entity_attribute_modifier(e, attribute, id) } }
     fn add_attribute_modifier(mut h: World, e: u64, attribute: str, id: str, amount: f64, operation: str) { if h.player_index(e).is_some() { h.gameplay.add_attribute_modifier(e, attribute, id, amount, operation) } else { h.entity_add_attribute_modifier(e, attribute, id, amount, operation) } }
     fn remove_attribute_modifier(mut h: World, e: u64, attribute: str, id: str) -> bool { if h.player_index(e).is_some() { h.gameplay.remove_attribute_modifier(e, attribute, id) } else { h.entity_remove_attribute_modifier(e, attribute, id) } }
@@ -460,12 +512,19 @@ impl commands.Host for World {
         n
     }
     fn all_advancements(h: World) -> Vec<str> { h.gameplay.all_advancements() }
+    fn advancement_family(h: World, id: str, parents: bool, children: bool) -> Vec<str> { h.command_advancement_family(id, parents, children) }
     fn advancement_criteria(h: World, id: str) -> Vec<str> { h.gameplay.advancement_criteria(id) }
     fn advancement_progress(h: World, player: u64, id: str) -> Option<(bool, Vec<(str, bool)>)> { h.gameplay.advancement_progress(player, id) }
     fn sends_scores_now(h: World) -> bool { true }
     fn send_score_packets(mut h: World, move packets: Vec<commands.ScorePacket>) { h.broadcast_score_packets(packets) }
+    fn sends_boss_events_now(h: World) -> bool { true }
+    fn find_exploration_maps(mut h: World, dimension: str, move requests: Vec<loot.MapRequest>) -> Vec<Option<component.Stack>> {
+        let li = h.level_index(dimension) ?? OVERWORLD
+        h.find_exploration_maps(li, requests)
+    }
+    fn send_boss_events(mut h: World, move events: Vec<commands.BossBarEvent>) { h.send_boss_events_now(events) }
     fn apply_score_events(mut h: World, mut st: commands.State) { h.lend_command_state(mut st) }
-    fn team_changed(mut h: World, st: commands.State) { h.sync_player_display_names(st) }
+    fn team_changed(mut h: World, st: commands.State) { h.team_changed_effects(st) }
     // PlayerAdvancements.award broadcasts its announcement at once, before the feedback.
     fn advancement_award(mut h: World, player: u64, id: str, grant: bool) -> bool {
         let changed = h.gameplay.advancement_award(player, id, grant)
@@ -497,7 +556,7 @@ impl commands.Host for World {
         h.gameplay_flush_to_outboxes()
     }
     fn set_xp_points(mut h: World, player: u64, amount: i32) {
-        h.gameplay.set_xp_points(player, amount)
+        h.command_set_xp_points(player, amount)
         h.gameplay_flush_to_outboxes()
     }
     fn set_xp_levels(mut h: World, player: u64, amount: i32) {
@@ -505,9 +564,11 @@ impl commands.Host for World {
         h.gameplay_flush_to_outboxes()
     }
     fn xp_progress(h: World, player: u64) -> f32 { h.gameplay.xp_progress(player) }
-    fn xp_needed_for_next_level(h: World, player: u64) -> i32 { h.gameplay.xp_needed_for_next_level(player) }
+    fn xp_needed_for_next_level(h: World, player: u64) -> i32 { h.command_xp_needed(player) }
     fn take_level_random(mut h: World, dimension: str) -> core.LegacyRandom { h.level_random(dimension) }
-    fn loot_entity_info(h: World, e: u64) -> Option<loot.EntityInfo> { h.loot_entity_info(e) }
+    fn loot_entity_info(h: World, e: u64) -> Option<loot.EntityInfo> { h.loot_entity_info_detailed(e) }
+    fn loot_location(h: World, dimension: str, x: i32, y: i32, z: i32) -> Option<loot.LocationInfo> { h.command_loot_location(dimension, x, y, z) }
+    fn loot_structures(mut h: World, dimension: str, x: i32, y: i32, z: i32) -> Vec<str> { h.command_loot_structures(dimension, x, y, z) }
     fn weather(h: World, dimension: str) -> (bool, bool) {
         if !is_overworld(dimension) { return (false, false) }
         // Level.isRaining: rain level above 0.2; isThundering: thunder level (times rain) above 0.9.
@@ -525,20 +586,22 @@ impl commands.Host for World {
     fn reset_random_sequence(mut h: World, id: str, seed: i64, salt: Option<(i32, bool, bool)>) { h.host_reset_random_sequence(id, seed, salt) }
     fn clear_random_sequences(mut h: World, defaults: Option<(i32, bool, bool)>) -> i32 { h.host_clear_random_sequences(defaults) }
     fn random_sequences(h: World) -> Vec<str> { h.host_random_sequences() }
+    /// LootCommand.getSourceHandItem: the hand item of any living entity; None for others.
     fn held_item(h: World, e: u64, offhand: bool) -> Option<component.Stack> {
-        if h.player_index(e).is_none() { return .None }
-        h.gameplay.player_slot(e, if offhand { 99 } else { 98 })
+        if h.player_index(e).is_some() { return h.gameplay.player_slot(e, if offhand { 99 } else { 98 }) }
+        let info = h.loot_entity_info(e)?
+        if !info.living { return .None }
+        info.equipment.get_cloned(if offhand { loot.EQUIP_OFFHAND } else { loot.EQUIP_MAINHAND })
     }
     fn container_item(h: World, dimension: str, pos: commands.BlockPos, slot: i32) -> component.Stack {
         let .Some(li) = h.level_index(dimension) else { return component.Stack.empty() }
         h.container_slot_in(li, pos.x, pos.y, pos.z, slot) ?? component.Stack.empty()
     }
-    fn set_container_item(mut h: World, dimension: str, pos: commands.BlockPos, slot: i32, move stack: component.Stack) {
-        let .Some(li) = h.level_index(dimension) else { return }
-        let _ = h.set_container_slot_in(li, pos.x, pos.y, pos.z, slot, stack)
-    }
+    fn set_container_item(mut h: World, dimension: str, pos: commands.BlockPos, slot: i32, move stack: component.Stack) { h.host_set_container_item(dimension, pos, slot, stack) }
+    fn put_container_item(mut h: World, dimension: str, pos: commands.BlockPos, slot: i32, move stack: component.Stack) { h.host_put_container_item(dimension, pos, slot, stack) }
+    fn container_changed(mut h: World, dimension: str, pos: commands.BlockPos) { h.host_container_changed(dimension, pos) }
     fn set_entity_slot(mut h: World, e: u64, slot: i32, move stack: component.Stack) -> bool {
-        if h.player_index(e).is_none() { return false }
+        if h.player_index(e).is_none() { return h.set_world_entity_slot(e, slot, stack) }
         let done = h.gameplay.set_player_slot(e, slot, stack)
         if done { h.gameplay.broadcast_player_menu(e) }
         h.gameplay_flush_to_outboxes()
@@ -577,10 +640,8 @@ impl commands.Host for World {
         if out is .Ok(c) { h.after_slot_write(container, c) }
         out
     }
-    fn modify_slots(mut h: World, dimension: str, source: nbt.Tag, container: loot.SlotOwner, this_entity: Option<u64>, origin: commands.Vec3, modifier: nbt.Tag) -> Result<loot.SlotChanges, loot.SlotSourceError> {
+    fn modify_slots(mut h: World, dimension: str, source: nbt.Tag, container: loot.SlotOwner, this_entity: Option<u64>, origin: commands.Vec3, modifier: nbt.Tag, mut mctx: loot.Context) -> Result<loot.SlotChanges, loot.SlotSourceError> {
         let ctx = slot_context(dimension, container, this_entity, origin, h.gameplay.loot_registries.clone())
-        // Coagulate gap: the COMMAND_MODIFIER context has no this_entity loot data and no level random yet.
-        let mctx = loot.Context { data: h.gameplay.loot_registries.clone(), origin: .Some(loot.Pos3 { x: origin.x, y: origin.y, z: origin.z }), dimension: dimension.clone() }
         let sch = h.gameplay.items.clone()
         let previous = h.slot_level
         h.slot_level = h.level_index(dimension) ?? OVERWORLD
@@ -589,8 +650,7 @@ impl commands.Host for World {
         if out is .Ok(c) { h.after_slot_write(container, c) }
         out
     }
-    fn apply_item_modifier(mut h: World, dimension: str, origin: commands.Vec3, this_entity: Option<u64>, modifier: nbt.Tag, move stack: component.Stack) -> component.Stack {
-        let mctx = loot.Context { data: h.gameplay.loot_registries.clone(), origin: .Some(loot.Pos3 { x: origin.x, y: origin.y, z: origin.z }), dimension: dimension.clone() }
+    fn apply_item_modifier(mut h: World, modifier: nbt.Tag, move stack: component.Stack, mut mctx: loot.Context) -> component.Stack {
         let sch = h.gameplay.items.clone()
         let out = loot.apply_modifier(sch, modifier, stack, mut mctx)
         // ItemStack.limitSize(getMaxStackSize).
@@ -604,6 +664,8 @@ impl commands.Host for World {
     fn kill(mut h: World, e: u64) {
         if h.player_index(e) is .Some(i) {
             let li = h.players[i].level
+            // Death reads the game rules now (keep_inventory, show_death_messages).
+            h.gameplay_sync_rules()
             h.gameplay.kill_player(mut h.levels[li].level, e)
             h.sync_player_death(e)
             h.gameplay_flush_to_outboxes()
@@ -654,8 +716,10 @@ impl commands.Host for World {
         h.entity_start_riding(e, vehicle)
     }
     fn stop_riding(mut h: World, e: u64) {
-        if h.player_index(e) is .Some(i) { h.entity_player_stop_riding(i) } else { h.entity_stop_riding(e) }
+        if h.player_index(e) is .Some(i) { h.entity_player_dismount(i) } else { h.entity_stop_riding(e) }
     }
+    fn locate_biome(mut h: World, dimension: str, target: (str, bool), from: commands.BlockPos) -> Option<(commands.BlockPos, str)> { h.host_locate_biome(dimension, target, from) }
+    fn locate_structure(mut h: World, dimension: str, target: (str, bool), from: commands.BlockPos) -> Option<(commands.BlockPos, str)> { h.host_locate_structure(dimension, target, from) }
     fn locate_poi(mut h: World, dimension: str, target: (str, bool), from: commands.BlockPos) -> Option<(commands.BlockPos, str)> { h.find_closest_poi(dimension, target, from) }
     fn summon(mut h: World, dimension: str, data: nbt.Compound, pos: commands.Vec3, finalize: bool) -> Result<u64, u8> {
         let .Some(li) = h.level_index(dimension) else { return .Err(0) }
@@ -684,9 +748,7 @@ impl commands.Host for World {
         had
     }
     fn teleport(mut h: World, e: u64, dimension: str, pos: commands.Vec3, y_rot: f32, x_rot: f32, relative: i32) -> bool {
-        let .Some(li) = h.level_index(dimension) else { return false }
-        if h.player_index(e) is .Some(i) { return h.teleport_player_in_level(i, li, pos, y_rot, x_rot, relative) }
-        h.teleport_entity_in_level(e, li, pos, y_rot, x_rot, relative)
+        h.command_teleport_to(e, dimension, pos, y_rot, x_rot, relative)
     }
     fn open_dialog(mut h: World, player: u64, dialog: commands.ResourceArg) { h.show_command_dialog(player, dialog) }
     fn clear_dialog(mut h: World, player: u64) { h.clear_command_dialog(player) }
@@ -708,13 +770,20 @@ impl commands.Host for World {
     fn place_feature(mut h: World, dimension: str, feature: commands.ResourceArg, pos: commands.BlockPos) -> commands.PlaceOutcome {
         h.host_place_feature(dimension, feature, pos)
     }
+    fn place_test_template(mut h: World, dimension: str, id: str, pos: commands.BlockPos, rotation: i32, ignore_entities: bool) -> bool {
+        h.host_place_test_template(dimension, id, pos, rotation, ignore_entities)
+    }
     fn place_jigsaw(mut h: World, dimension: str, pool: str, target: str, max_depth: i32, pos: commands.BlockPos) -> commands.PlaceOutcome {
         h.host_place_jigsaw(dimension, pool, target, max_depth, pos)
     }
+    fn place_structure(mut h: World, dimension: str, id: str, pos: commands.BlockPos) -> commands.PlaceOutcome { h.host_place_structure(dimension, id, pos) }
     fn filename_date_time(h: World) -> str { h.host_filename_date_time() }
     fn profiler_running(h: World) -> bool { h.host_profiler_running() }
     fn start_profiler(mut h: World) { h.host_start_profiler() }
     fn stop_profiler(mut h: World) -> Option<(i64, i32)> { h.host_stop_profiler() }
+    fn metrics_recording(h: World) -> bool { h.host_metrics_recording() }
+    fn start_metrics_recording(mut h: World, src: commands.Source) { h.host_start_metrics_recording(src) }
+    fn finish_metrics_recording(mut h: World) { h.host_finish_metrics_recording() }
     fn debug_trace_event(mut h: World, event: commands.DebugTraceEvent) { h.host_debug_trace_event(event) }
     fn take_debug_trace(mut h: World) -> Vec<commands.DebugTraceEvent> { h.host_take_debug_trace() }
     fn write_debug_trace(mut h: World, name: str, text: str) -> Result<str, str> { h.host_write_debug_trace(name, text) }
@@ -744,7 +813,9 @@ impl commands.Host for World {
     fn disconnect(mut h: World, player: u64, reason: commands.Component) {
         if h.player_index(player) is .Some(i) { h.disconnect_player(i, protocol.Text.from_tag(reason.to_tag()), reason.plain()) }
     }
-    fn kick_unlisted(mut h: World) { h.kick_unlisted_players() }
+    fn kick_unlisted(mut h: World) {
+        if !h.core.whitelist_reload { h.kick_unlisted_players() }
+    }
     fn heightmap_height(h: World, dimension: str, heightmap: str, x: i32, z: i32) -> Option<i32> {
         h.heightmap_height(h.level_index(dimension)?, heightmap, x, z)
     }
@@ -784,6 +855,9 @@ impl commands.Host for World {
     fn stop_sound(mut h: World, player: u64, sound: Option<str>, category: Option<str>) {
         if h.player_index(player) is .Some(i) { h.stop_sound_for(i, sound, category) }
     }
+    fn send_particle(mut h: World, player: u64, particle: commands.ParticleArg, force: bool, pos: commands.Vec3, delta: (f32, f32, f32), speed: f32, count: i32) {
+        h.host_send_particle(player, particle, force, pos, delta, speed, count)
+    }
     fn fill_biomes(mut h: World, dimension: str, min: commands.BlockPos, max: commands.BlockPos, biome: str, filter: Option<(str, bool)>) -> Option<i32> {
         let .Some(li) = h.level_index(dimension) else { return .None }
         h.fill_biomes_in(li, (min.x, min.y, min.z), (max.x, max.y, max.z), biome, filter)
@@ -816,6 +890,8 @@ impl commands.Host for World {
         let (canonical, uuid) = h.resolve_profile(name)?
         .Some((canonical, to_command_uuid(uuid)))
     }
+    fn fetch_profile(mut h: World, src: commands.Source, query: commands.ProfileQuery) { h.host_fetch_profile(src, query) }
+    fn set_camera(mut h: World, player: u64, target: Option<u64>) { h.host_set_camera(player, target) }
     fn is_op_profile(h: World, u: commands.Uuid) -> bool { h.operator_level(to_core_uuid(u)).is_some() }
     fn op(mut h: World, name: str, u: commands.Uuid) {
         let uuid = to_core_uuid(u)
@@ -883,8 +959,15 @@ impl commands.Host for World {
     }
     fn load_block_entity(mut h: World, dimension: str, x: i32, y: i32, z: i32, data: nbt.Compound) -> bool {
         let .Some(li) = h.level_index(dimension) else { return false }
-        if h.load_test_instance(li, x, y, z, data) { return true }
         h.set_block_entity_data(li, x, y, z, data)
+    }
+    fn publish_test_instance(mut h: World, dimension: str, x: i32, y: i32, z: i32, data: nbt.Compound) -> bool {
+        let .Some(li) = h.level_index(dimension) else { return false }
+        h.load_test_instance(li, x, y, z, data)
+    }
+    fn clone_block_entity(mut h: World, dimension: str, x: i32, y: i32, z: i32, data: nbt.Compound) -> bool {
+        let .Some(li) = h.level_index(dimension) else { return false }
+        h.clone_block_entity_data(li, x, y, z, data)
     }
     /// BlockInput.place: the shape update, the state, then the block entity data, which counts
     /// as a change even when the state stays the same.
@@ -895,7 +978,7 @@ impl commands.Host for World {
             h.levels[li].blocks.place_block_input(mut h.levels[li].level, x, y, z, state, named, flags.to_u32())
         }
         h.drain_command_entity_requests()
-        if data is .Some(extra) && h.place_block_entity_data(li, x, y, z, extra) { return true }
+        if data is .Some(extra) && h.place_block_input_data(li, x, y, z, extra) { return true }
         changed
     }
     fn update_neighbours_on_block_set(mut h: World, dimension: str, x: i32, y: i32, z: i32, old: u32) {
@@ -914,16 +997,35 @@ impl commands.Host for World {
     // ---- Chunks ----
     fn forced_chunks(h: World, dimension: str) -> Vec<(i32, i32)> {
         let .Some(li) = h.level_index(dimension) else { return [] }
+        // ServerLevel.getForceLoadedChunks: a LongOpenHashSet, so "forceload remove all" goes in
+        // its order.
         let out: Vec<(i32, i32)> = []
-        for key in h.levels[li].forced { out.push((world.key_x(key), world.key_z(key))) }
+        for key in h.levels[li].chunks.map.storage.forced_in_order() { out.push((world.chunk_pos_x(key), world.chunk_pos_z(key))) }
         out
+    }
+    fn note_chunk_read(mut h: World, dimension: str, cx: i32, cz: i32) {
+        if h.level_index(dimension) is .Some(li) { h.note_chunk_access(li, cx, cz) }
     }
     fn set_chunk_forced(mut h: World, dimension: str, x: i32, z: i32, forced: bool) -> bool {
         let .Some(li) = h.level_index(dimension) else { return false }
+        // TicketStorage.updateChunkForced: add or remove the FORCED ticket at level 31; a chunk
+        // stays forced while it has a FORCED ticket of any level.
+        let pos = world.chunk_pos_pack(x, z)
+        let changed = if forced { h.levels[li].chunks.map.storage.add(pos, .Forced, world.LEVEL_ENTITY_TICKING) } else { h.levels[li].chunks.map.storage.remove(pos, .Forced, world.LEVEL_ENTITY_TICKING) }
+        if !changed { return false }
         let key = world.chunk_key(x, z)
-        if h.levels[li].forced.contains(key) == forced { return false }
-        if forced { h.levels[li].forced.push(key) } else { h.levels[li].forced.retain { k => k != key } }
+        if h.levels[li].chunks.map.storage.has(pos, .Forced) {
+            if !h.levels[li].forced.contains(key) { h.levels[li].forced.push(key) }
+        } else {
+            h.levels[li].forced.retain { k => k != key }
+        }
         h.commands.forced_dirty = true
+        // ServerLevel.setChunkForced loads the new forced chunk with a main-thread getChunk, so the
+        // next command finds it loaded.
+        if forced {
+            h.settle_forced_tickets()
+            h.note_chunk_access(li, x, z)
+        }
         true
     }
     // Coagulate loads a chunk's saved entities in the same step as the chunk, so a full chunk
@@ -942,9 +1044,7 @@ impl commands.Host for World {
     }
 
     // ---- Clocks and weather ----
-    fn default_clock(h: World, dimension: str) -> Option<str> {
-        if is_overworld(dimension) { .Some(OVERWORLD_NAME) } else { .None }
-    }
+    fn default_clock(h: World, dimension: str) -> Option<str> { h.default_clock_of(dimension) }
     fn clock_ticks(h: World, clock: str) -> i64 {
         if clock == OVERWORLD_NAME { h.core.clock } else if clock == END_CLOCK_NAME { h.core.end_clock.ticks } else { 0 }
     }
@@ -980,26 +1080,12 @@ impl commands.Host for World {
         if clock == OVERWORLD_NAME { h.core.clock_rate = rate } else if clock == END_CLOCK_NAME { h.core.end_clock.rate = rate } else { return }
         h.broadcast_clock_change(clock)
     }
-    /// ServerClockManager.moveToTimeMarker: forward to the next tick of the day with the marker.
-    fn move_to_time_marker(mut h: World, clock: str, marker: str) -> u8 {
-        if clock != OVERWORLD_NAME { return 0 }
-        let .Some(mark) = marker_ticks(marker) else { return 0 }
-        let now = h.core.clock
-        let into = ((now % DAY_TICKS) + DAY_TICKS) % DAY_TICKS
-        if into == mark { return 1 }
-        h.core.clock = now - into + mark + (if mark < into { DAY_TICKS } else { 0 })
-        h.core.clock_partial = 0.0
-        h.broadcast_clock_change(clock)
-        2
-    }
-    fn timeline(h: World, id: str) -> Option<(str, i64, i64)> {
-        if id != "minecraft:day" { return .None }
-        let into = ((h.core.clock % DAY_TICKS) + DAY_TICKS) % DAY_TICKS
-        .Some((OVERWORLD_NAME, into, (h.core.clock - into) / DAY_TICKS))
-    }
-    fn time_markers(h: World, clock: str) -> Vec<str> {
-        if clock == OVERWORLD_NAME { time_marker_names() } else { [] }
-    }
+    /// ServerClockManager.moveToTimeMarker: 0 no such marker, 1 already there, 2 moved.
+    fn move_to_time_marker(mut h: World, clock: str, marker: str) -> u8 { h.move_to_clock_marker(clock, marker) }
+    /// A timeline's clock, its current ticks and its period count.
+    fn timeline(h: World, id: str) -> Option<(str, i64, i64)> { h.clock_timeline(id) }
+    /// ServerClockManager.commandTimeMarkersForClock.
+    fn time_markers(h: World, clock: str) -> Vec<str> { h.clock_command_markers(clock) }
     fn set_weather(mut h: World, clear_time: i32, rain_time: i32, raining: bool, thundering: bool) {
         h.core.clear_time = clear_time.to_i64()
         h.core.rain_time = rain_time.to_i64()
@@ -1008,13 +1094,10 @@ impl commands.Host for World {
         h.core.thundering = thundering
     }
     /// RAIN_DELAY, RAIN_DURATION and THUNDER_DURATION.
-    fn sample_weather(mut h: World, kind: u8) -> i32 {
-        let ticks = match kind {
-            0 => h.uniform(12000, 180000),
-            1 => h.uniform(12000, 24000),
-            _ => h.uniform(3600, 15600),
-        }
-        ticks.to_i32()
+    fn sample_weather(mut h: World, dimension: str, kind: u8) -> i32 {
+        let li = h.level_index(dimension) ?? OVERWORLD
+        let (lo, hi): (i32, i32) = match kind { 0 => (12000, 180000), 1 => (12000, 24000), _ => (3600, 15600) }
+        h.levels[li].level.rng.int_between_inclusive(lo, hi)
     }
 
     // ---- Tick rate ----
@@ -1024,15 +1107,11 @@ impl commands.Host for World {
         h.core.pending_ticking_state = true
     }
     fn is_frozen(h: World) -> bool { h.core.frozen }
-    fn set_frozen(mut h: World, frozen: bool) {
-        h.core.frozen = frozen
-        if !frozen { h.core.step_remaining = 0 }
-        h.core.pending_ticking_state = true
-    }
-    fn is_sprinting(h: World) -> bool { h.core.sprint_remaining > 0 }
-    fn stop_sprinting(mut h: World) -> bool {
+    fn set_frozen(mut h: World, frozen: bool) { h.set_frozen_state(frozen) }
+    fn is_sprinting(h: World) -> bool { h.core.sprint_scheduled > 0 }
+    fn stop_sprinting(mut h: World, src: commands.Source) -> bool {
         if h.core.sprint_remaining <= 0 { return false }
-        h.core.sprint_remaining = 0
+        h.finish_sprint()
         true
     }
     fn is_stepping(h: World) -> bool { h.core.step_remaining > 0 }
@@ -1048,11 +1127,7 @@ impl commands.Host for World {
         h.broadcast_ticking_step()
         true
     }
-    fn request_sprint(mut h: World, ticks: i32) -> bool {
-        let interrupted = h.core.sprint_remaining > 0
-        h.core.sprint_remaining = ticks.to_i64()
-        interrupted
-    }
+    fn request_sprint(mut h: World, ticks: i32) -> bool { h.request_sprint(ticks) }
     fn average_tick_nanos(h: World) -> i64 {
         if h.core.tick_times.is_empty() { return 0 }
         let total: u64 = 0
@@ -1062,6 +1137,8 @@ impl commands.Host for World {
     fn tick_times(h: World) -> Vec<i64> {
         let out: Vec<i64> = []
         for t in h.core.tick_times { out.push(t.to_i64()) }
+        // TickCommand sorts the full sample array, including unused slots during startup.
+        while out.len() < 100 { out.push(0) }
         out
     }
 
@@ -1080,7 +1157,7 @@ impl commands.Host for World {
 
     // ---- Server ----
     fn seed(h: World) -> i64 { h.core.settings.seed }
-    fn max_players(h: World) -> i32 { std.num.min(h.core.settings.max_players, 2147483647u64).to_i32() }
+    fn max_players(h: World) -> i32 { h.core.settings.max_players }
     fn stop(mut h: World) { h.core.stopping = true }
     fn rule(h: World, name: str) -> Option<i64> {
         let k = h.core.rules.find(name)?
@@ -1092,13 +1169,12 @@ impl commands.Host for World {
         h.rule_changed(name, value)
     }
     fn difficulty(h: World) -> u8 { h.core.settings.difficulty }
-    fn set_difficulty(mut h: World, d: u8) {
-        h.core.settings.difficulty = d
-        h.core.pending_difficulty = true
-        h.update_mob_spawning_flags()
-    }
+    /// MinecraftServer.setDifficulty(difficulty, true): hard on a hardcore world, the spawn flags,
+    /// then Change Difficulty to every player before the command's feedback.
+    fn set_difficulty(mut h: World, d: u8) { h.set_difficulty(d, true) }
     fn default_gamemode(h: World) -> u8 { h.core.settings.game_mode }
     fn set_default_gamemode(mut h: World, mode: u8) { h.core.settings.game_mode = mode }
+    fn force_gamemode(h: World) -> bool { h.core.settings.force_gamemode }
     /// DedicatedServer.setPlayerIdleTimeout: the value also goes to server.properties.
     fn set_idle_timeout(mut h: World, minutes: i32) { h.set_idle_timeout_value(minutes) }
     fn game_time(h: World) -> i64 { h.core.game_time }
@@ -1106,12 +1182,6 @@ impl commands.Host for World {
         commands.Vec3 { x: h.core.spawn_x.to_f64(), y: h.core.spawn_y.to_f64(), z: h.core.spawn_z.to_f64() }
     }
     fn set_world_spawn(mut h: World, dimension: str, pos: commands.BlockPos, yaw: f32, pitch: f32) {
-        h.core.spawn_x = pos.x
-        h.core.spawn_y = pos.y
-        h.core.spawn_z = pos.z
-        let packet = coagulate.packets.set_default_spawn_position(pos.x, pos.y, pos.z)
-        for i in 0..h.players.len() {
-            h.players[i].outbox.push(packet.clone())
-        }
+        h.set_world_respawn(dimension, pos, yaw, pitch)
     }
 }

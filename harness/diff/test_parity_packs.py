@@ -1,5 +1,6 @@
 """Offline checks for the built-in pack startup probes."""
 
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -7,7 +8,7 @@ from unittest.mock import patch
 
 from harness.config import render
 from harness.diff import parity_packs as packs, parity_schedule
-from harness.diff.parity_fixtures import flat_steps
+from harness.diff.parity_fixtures import command_steps, flat_steps
 from harness.joinkit.wire import Tag
 from harness.suite import world_map
 
@@ -60,12 +61,18 @@ class DirectoryPackTest(unittest.TestCase):
         details = row["details"]
         out = Path(self.enterContext(TemporaryDirectory()))
         services = {}
-        packs.mount_packs(services, out, row)
+        self.assertTrue(packs.mount_packs(services, out, row))
         for server in ("java-ref", "coagulate"):
             root = out / "packs" / server
-            self.assertEqual(services[server]["volumes"], [f"{root}:/data/world/datapacks:ro"])
+            world = out / "worlds" / server
+            self.assertEqual(services[server]["volumes"],
+                             [f"{world}:/data/world", f"{root}:/data/world/datapacks:ro"])
+            self.assertTrue((world / "datapacks").is_dir())
+            (world / "session.lock").touch(exist_ok=False)
+            self.assertEqual(world.stat().st_uid, os.getuid())
             for name, body in details["files"].items():
                 self.assertEqual((root / name).read_text(), body)
+        self.assertEqual(services["java-ref"]["environment"], {"UID": str(os.getuid()), "GID": str(os.getgid())})
         (out / "world").mkdir()
         (out / "packs/java-ref").rename(out / "world/datapacks")
         value = {"source": Tag("string", details["source"])}
@@ -99,14 +106,43 @@ class DirectoryPackTest(unittest.TestCase):
             with patch.dict(details, files={name: ""}), self.assertRaisesRegex(ValueError, "path"):
                 packs.mount_packs({}, out, row)
 
+    def test_registry_pack_joins_a_player_and_reads_world_start_entries(self):
+        details = {key: value for key, _, value in world_map.directory_packs()}["registries"]
+        row = probe("file/registries") | {"details": {"enabled": ["vanilla", "file/registries"]} | details}
+        self.enterContext(patch.object(packs, "manifest_probes", return_value=[row]))
+        case, owners = packs.scenario([row])
+        self.assertEqual(render.read_overrides(case["profile"])["initial-enabled-packs"], "vanilla,file/registries")
+        records = command_steps(case)
+        for record in records:
+            record.setdefault("output", None)
+        replies = {"summon": "Summoned new Wolf", "variant": 'Wolf has the following entity data: "demo:aaa"',
+                   "give": "Gave 1 [Diamond Sword] to Probe", "enchant": "Applied enchantment Zap I to Probe's item",
+                   "selected": 'Probe has the following entity data: {components: {"minecraft:enchantments": {"demo:zap": 1}}}',
+                   "drop": 'Diamond has the following entity data: {id: "minecraft:diamond"}'}
+        for index, (_, _, key) in owners.items():
+            records[index]["output"] = replies.get(key, records[index].get("expect", "x"))
+        records[0]["output"] = "The game time is 30 tick(s)"
+        bot = {"errors": [], "disconnect_reason": None}
+        result = {"scenario": case["name"], "steps": records, "bots": {"Probe": bot}}
+        self.assertEqual(len(packs.observations(case, owners, result)[row["id"], "live", 0]), 11)
+        with patch.dict(records[[i for i, (_, _, k) in owners.items() if k == "drop"][0]], output="Item"):
+            with self.assertRaises(ValueError):
+                packs.observations(case, owners, result)
+
 
 class BuiltInPackTest(unittest.TestCase):
     def setUp(self):
         self.rows = [probe(name) for name in ("vanilla", "minecart_improvements", "redstone_experiments", "trade_rebalance")]
         self.enterContext(patch.object(packs, "manifest_probes", return_value=self.rows))
 
+    def test_builtin_packs_keep_default_mounts(self):
+        services = {}
+        for row in self.rows:
+            self.assertFalse(packs.mount_packs(services, None, row))
+        self.assertEqual(services, {})
+
     def test_isolation_and_profiles(self):
-        rows = self.rows + [probe("file/current"), probe("vanilla") | {"variant": "unknown"}]
+        rows = self.rows + [probe("file/unknown"), probe("vanilla") | {"variant": "unknown"}]
         batches = parity_schedule.queues([row | {"group": "packs"} for row in rows])
         self.assertEqual(batches, {"packs/load": [[row] for row in self.rows]})
         for bad in ([], self.rows, rows[-1:], rows[-2:-1], [self.rows[1] | {"details": self.rows[0]["details"]}]):

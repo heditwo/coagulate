@@ -29,8 +29,10 @@ class GameTestProbeTest(unittest.TestCase):
             output = replies.get(record["input"], tests.CONTROL_REPLIES.get(field, record.get("expect", "Test passed")))
             if record["phase"] == "prelude":
                 output = self.prelude[record["step"]]
+            if field == "freeze":
+                output = plan.frozen_reply(plan.FREEZE_TIME) if "freeze_at" in step else plan.CLEAR_REPLY
             if field == "clock":
-                output = f"The game time is {20 + tick} tick(s)"
+                output = f"The game time is {plan.FREEZE_TIME + tick} tick(s)"
             if field == "instance":
                 status = "cleared" if tick < 3 else "finished"
                 output = ('4, 65, 7 has the following block data: {x:4,y:65,z:7,components:{},'
@@ -47,6 +49,17 @@ class GameTestProbeTest(unittest.TestCase):
                 tests.scenario([row, row])
             with patch.object(tests, "manifest_probes", return_value=[row]), self.assertRaises(ValueError):
                 tests.scenario([row | {"pos": [4, 66, 7]}])
+
+    def test_only_the_initial_freeze_changes_before_save(self):
+        for turn in range(4):
+            _, case, owners, result = self.lane(turn)
+            original = tests.gametest.expected_plan(case["name"])
+            self.assertEqual(case["steps"][2:-1], original["steps"][1:])
+            for index, action in enumerate(plan.freeze_steps(), len(plan.PRELUDE)):
+                record = result["steps"][index]
+                self.assertEqual(record["input"], action[record["kind"]])
+                with patch.dict(record, output="The game is frozen"), self.assertRaises(ValueError):
+                    tests.observations(case, owners, result)
 
     def test_saved_instance_matches_final_typed_read(self):
         for turn in range(4):
@@ -109,7 +122,8 @@ class GameTestProbeTest(unittest.TestCase):
         first, _, early, finish, _, last = owners
         for index, old, new in [(first, "always_pass", "other"), (first, "clockwise_90", "none"),
                                 (early, "cleared", "finished"), (finish, "finished", "cleared"),
-                                (last, 'status:', 'error:"failed",status:'), (finish - 1, "23", "22"),
+                                (last, 'status:', 'error:"failed",status:'),
+                                (finish - 1, str(plan.FREEZE_TIME + 3), str(plan.FREEZE_TIME + 2)),
                                 (first - 2, "Test passed", "Test failed"), (-1, "Saved", "Failed")]:
             record = steps[index]
             self.assertIn(old, record["output"])

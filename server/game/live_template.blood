@@ -52,7 +52,19 @@ pub fn World.cached_structure_template(mut w: World, id: str) -> Option<worldgen
 /// sources read again.
 pub fn World.reset_template_manager(mut w: World) needs { std.sys.Fs } {
     w.templates = Map.new()
+    w.stored_template_authors = Map.new()
     w.preload_template_files()
+    let cache = w.generation_templates()
+    w.worldgen.for_each_mut { _, mut p => p.wg.structures.templates = cache.clone() }
+}
+
+fn World.generation_templates(w: World) -> worldgen.TemplateCache {
+    let cache = worldgen.TemplateCache.new()
+    cache.files = w.template_files.clone()
+    for id in w.stored_template_authors.keys() {
+        if w.templates.lookup(id) is .Some(.Some(t)) { cache.put(id, move t) }
+    }
+    cache
 }
 
 /// The template sources without the built-in data, read for cached_structure_template, and
@@ -141,7 +153,12 @@ priv fn walk_structure_dir(ns: str, dir: str, prefix: str, mut out: Vec<(str, st
 
 /// StructureTemplateManager.store: the template answers later lookups of `id`.
 pub fn World.store_structure_template(mut w: World, id: str, move t: worldgen.Template) {
-    w.templates.insert(worldgen.full_id(id), .Some(t))
+    let full = worldgen.full_id(id)
+    let template = t
+    template.id = full.clone()
+    w.worldgen.for_each_mut { _, mut p => p.wg.structures.templates.put(full, template.clone()) }
+    w.stored_template_authors.insert(full.clone(), "?")
+    w.templates.insert(full, .Some(template))
 }
 
 /// StructureTemplateManager.save: writes the kept template to
@@ -154,7 +171,7 @@ pub fn World.save_structure_template(mut w: World, id: str) -> bool {
     let colon = try { full.find(":")? } catch { std.NotFound { .. } => return false }
     let ns = full[0..colon].clone()
     let path = full[colon + 1..full.len()].clone()
-    if !core.valid_namespace(ns) || !core.valid_path(path) { return false }
+    if !core.valid_namespace(ns) || !core.valid_path(path) || !portable_template_path("$path.nbt") { return false }
     let dir = std.path.join(std.path.join(std.path.join(w.core.settings.world_dir, "generated"), ns), "structure")
     let file = std.path.join(dir, "$path.nbt")
     let .Some(bytes) = (try anvil.write_gzip_nbt("", nbt.Tag.compound(structure_template_nbt(t)))).ok() else {
@@ -163,6 +180,7 @@ pub fn World.save_structure_template(mut w: World, id: str) -> bool {
     }
     if !w.template_ids.contains(full) { w.template_ids.push(full.clone()) }
     w.template_files.insert(full.clone(), bytes.clone())
+    w.worldgen.for_each_mut { _, mut p => p.wg.structures.templates.files.insert(full.clone(), bytes.clone()) }
     w.core.files.push((file, bytes))
     true
 }
@@ -170,10 +188,15 @@ pub fn World.save_structure_template(mut w: World, id: str) -> bool {
 /// StructureBlockEntity.saveStructure: StructureTemplate.createFromWorld (structure voids and
 /// `ignore_blocks` are left out), StructureTemplateManager.store, then save when `to_disk`.
 pub fn World.save_structure(mut w: World, li: u64, id: str, origin: core.BlockPos, size: core.BlockPos, ignore_entities: bool, to_disk: bool, ignore_blocks: [u32]) -> bool {
+    w.save_authored_structure(li, id, origin, size, ignore_entities, to_disk, ignore_blocks, "")
+}
+
+fn World.save_authored_structure(mut w: World, li: u64, id: str, origin: core.BlockPos, size: core.BlockPos, ignore_entities: bool, to_disk: bool, ignore_blocks: [u32], author: str) -> bool {
     let ignored: Vec<u32> = ignore_blocks.to_vec()
     ignored.push(blocks.block_of(vanilla.block.parse_state("minecraft:structure_void") ?? 0))
     let t = w.capture_structure_template(li, worldgen.full_id(id), origin, size, !ignore_entities, ignored)
     w.store_structure_template(id, move t)
+    w.stored_template_authors.insert(worldgen.full_id(id), author.clone())
     if !to_disk { return true }
     w.save_structure_template(id)
 }
@@ -188,6 +211,11 @@ fn World.capture_structure_template(mut w: World, li: u64, id: str, origin: core
     let corner = core.BlockPos { x: origin.x + size.x - 1, y: origin.y + size.y - 1, z: origin.z + size.z - 1 }
     let min = core.BlockPos { x: std.num.min(origin.x, corner.x), y: std.num.min(origin.y, corner.y), z: std.num.min(origin.z, corner.z) }
     let max = core.BlockPos { x: std.num.max(origin.x, corner.x), y: std.num.max(origin.y, corner.y), z: std.num.max(origin.z, corner.z) }
+    for cx in (min.x >> 4)..=(max.x >> 4) {
+        for cz in (min.z >> 4)..=(max.z >> 4) {
+            if !w.levels[li].level.has_chunk(cx, cz) { w.note_chunk_access(li, cx, cz) }
+        }
+    }
     let states: Vec<u32> = []
     let blocks_out: Vec<nbt.Tag> = []
     for y in min.y..=max.y {
@@ -333,7 +361,10 @@ priv fn block_state_nbt(state: u32) -> nbt.Tag {
 
 /// StructureTemplateManager.remove: the next lookup of `id` reads the sources again.
 pub fn World.forget_structure_template(mut w: World, id: str) {
-    let _ = w.templates.remove(worldgen.full_id(id))
+    let full = worldgen.full_id(id)
+    let _ = w.templates.remove(full)
+    let _ = w.stored_template_authors.remove(full)
+    w.worldgen.for_each_mut { _, mut p => p.wg.structures.templates.forget(full) }
 }
 
 /// StructureTemplateManager.tryLoad: the world's generated folder first, then the packs (the
@@ -345,14 +376,34 @@ priv fn World.load_template(mut w: World, full: str) -> Option<worldgen.Template
     let path = full[colon + 1..full.len()].clone()
     if !core.valid_namespace(ns) || !core.valid_path(path) { return .None }
     let file = std.path.join(std.path.join(std.path.join(std.path.join(w.core.settings.world_dir, "generated"), ns), "structure"), "$path.nbt")
-    if queued_write(w.core.files, file) is .Some(bytes) {
-        if template_root(bytes) is .Some(root) { return .Some(worldgen.template_from_nbt(full, root)) }
-    } else if read_template_file(file) is .Some(root) {
-        return .Some(worldgen.template_from_nbt(full, root))
+    // TemplatePathFactory refuses a path that is not portable with an exception, and tryLoad
+    // goes on to the packs.
+    if portable_template_path("$path.nbt") {
+        if queued_write(w.core.files, file) is .Some(bytes) {
+            if template_root(bytes) is .Some(root) { return .Some(worldgen.template_from_nbt(full, root)) }
+        } else if read_template_file(file) is .Some(root) {
+            return .Some(worldgen.template_from_nbt(full, root))
+        }
     }
     let gz = w.pack_structure_template(full)?
     let root = template_root(gz)?
     .Some(worldgen.template_from_nbt(full, root))
+}
+
+/// TemplatePathFactory.createAndValidatePathToStructure: FileUtil.decomposePath (no empty, "." or
+/// ".." segment) and FileUtil.isPathPartPortable for each segment (no Windows reserved name, no
+/// name that ends with a dot).
+priv fn portable_template_path(path: str) -> bool {
+    for part in path.split("/") {
+        if part == "" || part == "." || part == ".." || part.ends_with(".") { return false }
+        let base = (if part.contains(".") { part[0..part.find(".") ?? part.len()].clone() } else { part.clone() }).upper()
+        if base == "COM" || base == "CLOCK$" || base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" { return false }
+        if base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) {
+            let d = base.byte(3)
+            if d >= 49 && d <= 57 { return false }
+        }
+    }
+    true
 }
 
 /// The last queued write of `file`: what the file holds once the queue is written.
@@ -378,20 +429,12 @@ priv fn template_root(gz: Vec<u8>) -> Option<nbt.Compound> {
     .Some(c.to_owned())
 }
 
-/// PlaceCommand.placeTemplate after checkLoaded: `.None` when no template has this id
-/// (ERROR_TEMPLATE_INVALID), `.Some(false)` when placeInWorld places nothing
-/// (ERROR_TEMPLATE_FAILED).
-pub fn World.place_live_template(mut w: World, li: u64, template: str, pos: worldgen.Pos, rotation: i32, mirror: i32, integrity: f32, seed: i32, strict: bool, mut out: Vec<Outgoing>) -> Option<bool> needs { blocks.Host, std.sys.Fs } {
-    let t = w.structure_template(template)?
-    .Some(w.place_template_at(li, t, pos, TemplatePlacement { rotation, mirror, integrity, seed: seed.to_i64(), strict }, mut out))
-}
-
 /// StructureTemplate.placeInWorld(level, pos, pos, settings, createRandom(seed), flags) with the
 /// settings that PlaceCommand and StructureBlockEntity build: false when nothing is placed.
 pub fn World.place_template_at(mut w: World, li: u64, t: worldgen.Template, pos: worldgen.Pos, place: TemplatePlacement, mut out: Vec<Outgoing>) -> bool needs { blocks.Host } {
     let .Some(ctx) = live_ctx(w, li) else { return false }
-    // Rotation and mirror turn the template around pos, so the box covers every turn.
-    let bb = worldgen.BBox.new(pos.x - t.size.x, pos.y, pos.z - t.size.z, pos.x + t.size.x, pos.y + t.size.y, pos.z + t.size.z)
+    if t.size.x < 1 || t.size.y < 1 || t.size.z < 1 { return false }
+    let bb = t.bbox_full(pos, place.rotation, worldgen.Pos.of(0, 0, 0), place.mirror)
     if !w.live_region_loaded(li, bb, false) { return false }
     let settings = worldgen.PlaceSettings.new()
     settings.rotation = place.rotation
@@ -434,6 +477,7 @@ priv fn World.place_in_world(mut w: World, li: u64, mut area: LiveRegion, t: wor
     let to_fill: Vec<worldgen.Pos> = []
     let locked: Vec<worldgen.Pos> = []
     let placed: Vec<worldgen.Pos> = []
+    let loaded: Vec<worldgen.Pos> = []
     let min = worldgen.Pos.of(std.i32.MAX, std.i32.MAX, std.i32.MAX)
     let max = worldgen.Pos.of(std.i32.MIN, std.i32.MIN, std.i32.MIN)
     for info in processed {
@@ -456,6 +500,7 @@ priv fn World.place_in_world(mut w: World, li: u64, mut area: LiveRegion, t: wor
                     if tag.contains("LootTable") { let _ = tag.remove("Items") }
                 }
                 live_apply_block_entities(mut w, li, [(p, tag)])
+                loaded.push(p)
             }
         }
         if s.waterlogging {
@@ -500,6 +545,11 @@ priv fn World.place_in_world(mut w: World, li: u64, mut area: LiveRegion, t: wor
             w.levels[li].blocks.update_neighbors_at(mut w.levels[li].level, p.x, p.y, p.z, blocks.block_of(ns))
         }
     }
+    // StructureTemplate calls setChanged after neighbour shapes have settled.
+    for p in loaded {
+        let .Some(be) = w.levels[li].level.block_entity(p.x, p.y, p.z) else { continue }
+        w.levels[li].blocks.block_entity_set_changed(mut w.levels[li].level, p.x, p.y, p.z, be.data)
+    }
     if !s.ignore_entities && !t.entities.is_empty() {
         // Only the entities: the blocks are already in the level.
         let only_entities = worldgen.Template { id: t.id.clone(), size: t.size, palettes: [worldgen.TemplatePalette { blocks: [], jigsaws: [] }], entities: t.entities.clone() }
@@ -507,7 +557,7 @@ priv fn World.place_in_world(mut w: World, li: u64, mut area: LiveRegion, t: wor
         entity_settings.shared_random = false
         let _ = try {
             worldgen.place_template_with(mut area.fw, mut area.out, only_entities, pos, pos, entity_settings, mut random, flags.to_i32(), .None, {
-                tag, biome, structures, finalize, mut r => w.finalize_structure_entity(li, tag, biome, structures, finalize, mut r)
+                tag, biome, structures, finalize, mut r, mut seeds => w.finalize_structure_entity(li, tag, biome, structures, finalize, mut r, mut seeds)
             })?
         } catch { worldgen.DataError { .. } => false }
         let entities = area.out.entities.clone()

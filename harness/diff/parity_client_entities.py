@@ -31,8 +31,7 @@ def scenario(probes):
     x, y, z = probe["pos"]
     tag = probe["details"]["tag"]
     target = f"type={probe['entry']}"
-    steps = [{"rcon": f"forceload add {x} {z}"}, {"wait_ticks": 40},
-             {"rcon": "tick freeze", "expect": "The game is frozen"}, {"join": "Probe"},
+    steps = [{"rcon": f"forceload add {x} {z}"}, *plan.freeze_steps(), {"join": "Probe"},
              {"rcon": "gamemode creative Probe", "expect": "Set Probe's game mode to Creative Mode"},
              {"rcon": f"setblock {x} {y-1} {z} minecraft:stone", "expect": f"Changed the block at {x}, {y-1}, {z}"},
              {"rcon": f"tp Probe {x}.5 {y} {z}.5 0 0", "settle": 2,

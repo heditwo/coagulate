@@ -1,8 +1,28 @@
-// Server wiring of fetchprofile: the ResolvableProfile of players and mannequins.
+// Server wiring of fetchprofile: the ResolvableProfile of players and mannequins, and the name
+// and id lookups that the auth workers run.
 namespace coagulate.game
 
 priv fn profile_uuid_tag(u: core.Uuid) -> nbt.Tag {
     .IntArray { value: [(u.hi >> 32).to_u32().to_i32(), u.hi.to_u32().to_i32(), (u.lo >> 32).to_u32().to_i32(), u.lo.to_u32().to_i32()] }
+}
+
+/// ResolvableProfile.createResolved(gameProfile) in codec form.
+pub fn resolved_profile_tag(uuid: core.Uuid, name: str, properties: [protocol.ProfileProperty]) -> nbt.Tag {
+    let c = nbt.Compound.new()
+    c.put("id", profile_uuid_tag(uuid))
+    c.put_string("name", name)
+    if !properties.is_empty() {
+        let items: Vec<nbt.Tag> = []
+        for prop in properties {
+            let pc = nbt.Compound.new()
+            pc.put_string("name", prop.name)
+            pc.put_string("value", prop.value)
+            if prop.signature is .Some(sig) { pc.put_string("signature", sig) }
+            items.push(nbt.Tag.compound(move pc))
+        }
+        c.put("properties", nbt.Tag.list(move items))
+    }
+    nbt.Tag.compound(move c)
 }
 
 /// ResolvableProfile.createResolved(gameProfile) for a player, or the saved profile of a
@@ -10,21 +30,7 @@ priv fn profile_uuid_tag(u: core.Uuid) -> nbt.Tag {
 pub fn World.host_entity_profile(w: World, e: u64) -> Option<nbt.Tag> {
     if w.player_index(e) is .Some(i) {
         let p = w.players[i]
-        let c = nbt.Compound.new()
-        c.put("id", profile_uuid_tag(p.uuid))
-        c.put_string("name", p.name)
-        if !p.properties.is_empty() {
-            let items: Vec<nbt.Tag> = []
-            for prop in p.properties {
-                let pc = nbt.Compound.new()
-                pc.put_string("name", prop.name)
-                pc.put_string("value", prop.value)
-                if prop.signature is .Some(sig) { pc.put_string("signature", sig) }
-                items.push(nbt.Tag.compound(move pc))
-            }
-            c.put("properties", nbt.Tag.list(move items))
-        }
-        return .Some(nbt.Tag.compound(move c))
+        return .Some(resolved_profile_tag(p.uuid, p.name, p.properties))
     }
     let id = handle_id(e)?
     let li = w.entity_level(id)?
@@ -34,5 +40,168 @@ pub fn World.host_entity_profile(w: World, e: u64) -> Option<nbt.Tag> {
     match saved.get("profile") {
         .Some(t) => .Some(t.to_owned()),
         .None => .Some(nbt.Tag.compound(nbt.Compound.new())),
+    }
+}
+
+/// fetchprofile lookups for the auth workers, and the commands that wait for them by id.
+pub struct ProfileFetches {
+    pending: Vec<coagulate.online.ProfileFetch> = []
+    waiting: Vec<(u64, commands.Source, commands.ProfileQuery)> = []
+    next: u64 = 0
+    /// ProfileResolver.Cached: the answers by name and by id, kept 10 minutes after the last access.
+    by_name: Vec<ResolvedProfile> = []
+    by_id: Vec<ResolvedProfile> = []
+    /// Answers from the resolver cache, for the next tick (vanilla answers from a server task).
+    ready: Vec<(commands.Source, commands.ProfileQuery, Option<coagulate.online.Profile>)> = []
+}
+
+/// One ProfileResolver.Cached entry: the key (a name as typed, or an id) and the answer.
+pub struct ResolvedProfile {
+    name: str = ""
+    uuid: core.Uuid = core.Uuid { hi: 0, lo: 0 }
+    profile: Option<coagulate.online.Profile> = .None
+    accessed_ms: i64 = 0
+}
+
+priv const RESOLVED_KEEP_MS: i64 = 600000
+priv const RESOLVED_LIMIT: u64 = 256
+
+priv fn resolved_find(mut list: Vec<ResolvedProfile>, now: i64, hit: (ResolvedProfile) -> bool) -> Option<Option<coagulate.online.Profile>> {
+    list.retain { e => now - e.accessed_ms < RESOLVED_KEEP_MS }
+    let i = list.find_index(hit)?
+    list[i].accessed_ms = now
+    .Some(list[i].profile.clone())
+}
+
+priv fn resolved_put(mut list: Vec<ResolvedProfile>, move entry: ResolvedProfile) {
+    if list.len() >= RESOLVED_LIMIT {
+        let oldest = loop (i: u64 = 1, best: u64 = 0) {
+            if i >= list.len() { break best }
+            continue(i + 1, if list[i].accessed_ms < list[best].accessed_ms { i } else { best })
+        }
+        let _ = try list.remove(oldest)
+    }
+    list.push(entry)
+}
+
+/// CachedUserNameToIdResolver.get when the name is in the cache and not expired; an expired
+/// entry goes and the cache is saved.
+priv fn World.usercache_hit(mut w: World, lower: str) -> Option<core.Uuid> {
+    let i = w.core.usercache.find_index({ e => e.name.lower() == lower })?
+    let .Ok(entry) = try w.core.usercache.remove(i) else { return .None }
+    if w.core.wall_ms >= entry.expires_ms {
+        w.save_usercache()
+        return .None
+    }
+    let uuid = entry.uuid
+    w.core.usercache.insert(0, entry) ?? ()
+    .Some(uuid)
+}
+
+/// FetchProfileCommand.resolveName and resolveId: the answer comes later, from the resolver
+/// cache at the next tick or from an auth worker.
+pub fn World.host_fetch_profile(mut w: World, src: commands.Source, query: commands.ProfileQuery) {
+    let now = w.core.wall_ms
+    let fetch = coagulate.online.ProfileFetch { id: w.commands.profiles.next, offline_names: !w.chat.settings.online }
+    match query {
+        .Name(name) => {
+            if !coagulate.offline.valid_name(name) {
+                w.commands.profiles.ready.push((src.clone(), query.clone(), .None))
+                return
+            }
+            if resolved_find(mut w.commands.profiles.by_name, now, { e => e.name == name }) is .Some(answer) {
+                w.commands.profiles.ready.push((src.clone(), query.clone(), answer))
+                return
+            }
+            let lower = name.lower()
+            match w.usercache_hit(lower) {
+                .Some(u) => {
+                    if resolved_find(mut w.commands.profiles.by_id, now, { e => e.uuid == u }) is .Some(answer) {
+                        resolved_put(mut w.commands.profiles.by_name, ResolvedProfile { name: name.clone(), profile: answer.clone(), accessed_ms: now })
+                        w.commands.profiles.ready.push((src.clone(), query.clone(), answer))
+                        return
+                    }
+                    fetch.uuid = .Some(u)
+                },
+                .None => fetch.name = lower,
+            }
+        },
+        .Id(id) => {
+            let u = core.Uuid { hi: id.hi, lo: id.lo }
+            if resolved_find(mut w.commands.profiles.by_id, now, { e => e.uuid == u }) is .Some(answer) {
+                w.commands.profiles.ready.push((src.clone(), query.clone(), answer))
+                return
+            }
+            fetch.uuid = .Some(u)
+        },
+    }
+    // LoadingCache.getUnchecked: a second lookup of a key that is loading waits for that load.
+    if w.profile_fetch_in_flight(query, fetch.uuid) is .Some(id) {
+        w.commands.profiles.waiting.push((id, src.clone(), query.clone()))
+        return
+    }
+    w.commands.profiles.next += 1
+    w.commands.profiles.waiting.push((fetch.id, src.clone(), query.clone()))
+    w.commands.profiles.pending.push(fetch)
+}
+
+/// The fetch that already loads this key: the same name, or the same id (also a name whose id
+/// the user cache knows, as profileCacheByName loads through profileCacheById).
+priv fn World.profile_fetch_in_flight(w: World, query: commands.ProfileQuery, uuid: Option<core.Uuid>) -> Option<u64> {
+    for (id, _, q) in w.commands.profiles.waiting {
+        let same = match (q, query) {
+            (.Name(a), .Name(b)) => a == b,
+            (.Id(a), .Id(b)) => a.hi == b.hi && a.lo == b.lo,
+            _ => false,
+        }
+        if same { return .Some(id) }
+        if uuid is .Some(u) && q is .Id(other) && other.hi == u.hi && other.lo == u.lo { return .Some(id) }
+    }
+    .None
+}
+
+priv fn World.answer_profile(mut w: World, src: commands.Source, query: commands.ProfileQuery, profile: Option<coagulate.online.Profile>) {
+    let tag: Option<nbt.Tag> = match profile {
+        .Some(p) => .Some(resolved_profile_tag(p.uuid, p.name, p.properties)),
+        .None => .None,
+    }
+    commands.fetchprofile_answer(mut w, src, query, tag)
+}
+
+/// The server task after an auth worker's lookup.
+pub fn World.answer_fetched_profile(mut w: World, fetched: coagulate.online.FetchedProfile) {
+    let joined: Vec<(commands.Source, commands.ProfileQuery)> = []
+    for (id, src, query) in w.commands.profiles.waiting {
+        if id == fetched.id { joined.push((src.clone(), query.clone())) }
+    }
+    w.commands.profiles.waiting.retain { e => e.0 != fetched.id }
+    for (src, query) in joined { w.answer_fetched_for(fetched, src, query) }
+}
+
+priv fn World.answer_fetched_for(mut w: World, fetched: coagulate.online.FetchedProfile, src: commands.Source, query: commands.ProfileQuery) {
+    let now = w.core.wall_ms
+    if fetched.looked_up is .Some((name, uuid)) { w.cache_profile(uuid, name) }
+    let id: Option<core.Uuid> = match fetched.looked_up {
+        .Some((_, u)) => .Some(u),
+        .None => match query {
+            .Id(u) => .Some(core.Uuid { hi: u.hi, lo: u.lo }),
+            .Name(_) => match fetched.profile { .Some(p) => .Some(p.uuid), .None => .None },
+        },
+    }
+    if id is .Some(u) {
+        w.commands.profiles.by_id.retain { e => e.uuid != u }
+        resolved_put(mut w.commands.profiles.by_id, ResolvedProfile { uuid: u, profile: fetched.profile.clone(), accessed_ms: now })
+    }
+    if query is .Name(name) {
+        w.commands.profiles.by_name.retain { e => e.name != name }
+        resolved_put(mut w.commands.profiles.by_name, ResolvedProfile { name: name.clone(), profile: fetched.profile.clone(), accessed_ms: now })
+    }
+    w.answer_profile(src, query, fetched.profile.clone())
+}
+
+/// The answers from the resolver cache, at the start of a tick.
+pub fn World.answer_ready_profiles(mut w: World) {
+    for (src, query, profile) in std.mem.take(mut w.commands.profiles.ready) {
+        w.answer_profile(src, query, profile)
     }
 }

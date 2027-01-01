@@ -1,0 +1,192 @@
+// Server wiring of /perf: MinecraftServer's metrics recorder (ActiveMetricsRecorder with
+// ServerMetricsSamplersProvider) and PerfCommand.saveResults.
+//
+// Differences from vanilla, all in the values and not in the file layout:
+// - "heap MiB" is the resident set size of the process: Blood has no heap of used objects.
+// - The queue samplers (pending tasks of the server and of the chunk sources, the worldgen,
+//   light, dispatcher, entity and region worker queues) have names as in vanilla but record 0.0:
+//   the server has no such queues.
+// - The profile has root, root.tick and root.nextTickWait only: the server does not time the
+//   parts of a tick.
+namespace coagulate.game
+
+/// A running /perf recording.
+pub struct MetricsRecording {
+    source: commands.Source
+    start_ms: i64
+    /// ActiveMetricsRecorder.currentTick: the ticks that started since the recording began.
+    ticks: i32 = 0
+    /// finishRecordingMetrics: the recording ends at the end of the tick.
+    kill: bool = false
+    /// Util.getNanos when the recorder started, when the running tick started and when the
+    /// profiler of the running tick (singleTickProfiler) started.
+    start_ns: u64 = 0
+    tick_start_ns: u64 = 0
+    single_start_ns: u64 = 0
+    /// The work of the last tick (the server's tick without the wait for the next one).
+    last_work_ns: i64 = 0
+    /// The sums of the ticks' whole time (root) and work (root.tick) for the profile.
+    root_ns: i64 = 0
+    work_ns: i64 = 0
+    samplers: Vec<commands.PerfSampler> = []
+    /// ValueIncreasedByPercentage.previousValue of the ticktime sampler (none before the first tick).
+    has_previous_ticktime: bool = false
+    previous_ticktime: f64 = 0.0
+    deviations: Vec<commands.PerfDeviation> = []
+    /// CpuStats: the counters of the last poll, the loads it found and when it ran.
+    cpu_before: Vec<CpuTicks> = []
+    cpu_load: Vec<f64> = []
+    cpu_polled_ms: i64 = 0
+    host: PerfHost = PerfHost {}
+    host_read: bool = false
+}
+
+/// ActiveMetricsRecorder.PROFILING_MAX_DURATION_SECONDS.
+priv const PERF_MAX_NS: u64 = 10000000000
+
+/// Where the samplers are in MetricsRecording.samplers.
+priv const PERF_SAMPLER_TICKTIME: u64 = 0
+priv const PERF_SAMPLER_HEAP: u64 = 1
+priv const PERF_SAMPLER_QUEUES: u64 = 2
+
+/// The names of ServerMetricsSamplersProvider's and MetricsRegistry's samplers that the server
+/// has no number for. Executors that exist once for each level have one sampler that averages
+/// them (MetricsRegistry.AggregatedMetricSampler).
+priv fn perf_queue_samplers(w: World) -> Vec<(str, commands.PerfCategory)> {
+    let out: Vec<(str, commands.PerfCategory)> = [("Server-pending-tasks", commands.PerfCategory.EventLoops)]
+    for slot in w.levels {
+        out.push(("Chunk source main thread executor for ${slot.key}-pending-tasks", commands.PerfCategory.EventLoops))
+    }
+    // The order of the consecutive-executors columns in the lab's vanilla report.
+    for name in ["light", "entity-deserializer", "worldgen", "dispatcher", "IOWorker-poi", "IOWorker-chunk", "IOWorker-entities"] {
+        out.push(("${name}-queue-size", commands.PerfCategory.ConsecutiveExecutors))
+    }
+    out
+}
+
+priv fn perf_queue_sampler_count(w: World) -> u64 { 1 + w.levels.len() + 7 }
+
+priv fn perf_new_sampler(name: str, category: commands.PerfCategory, first_tick: i32) -> commands.PerfSampler {
+    commands.PerfSampler { name: name.clone(), category, first_tick, values: [] }
+}
+
+priv fn World.perf_new_samplers(w: World) -> Vec<commands.PerfSampler> {
+    let out: Vec<commands.PerfSampler> = [
+        perf_new_sampler("ticktime", commands.PerfCategory.TickLoop, 1),
+        perf_new_sampler("heap MiB", commands.PerfCategory.Jvm, 1),
+    ]
+    for (name, category) in perf_queue_samplers(w) { out.push(perf_new_sampler(name, category, 1)) }
+    out
+}
+
+/// MinecraftServer.isRecordingMetrics: false until the tick after /perf start.
+pub fn World.host_metrics_recording(w: World) -> bool {
+    w.commands.metrics.is_some()
+}
+
+/// MinecraftServer.startRecordingMetrics: the recorder starts with the next tick; a second
+/// /perf start before it replaces the callbacks.
+pub fn World.host_start_metrics_recording(mut w: World, src: commands.Source) {
+    w.commands.metrics_will_start = .Some(src.clone())
+}
+
+pub fn World.host_finish_metrics_recording(mut w: World) {
+    let .Some(m) = std.mem.take(mut w.commands.metrics) else { return }
+    m.kill = true
+    w.commands.metrics = .Some(m)
+}
+
+/// MetricSampler.onEndTick of "ticktime": the time since the tick started, with the wait for the
+/// next tick (the stopwatch runs from startTick to endTick), and the threshold alert that keeps
+/// the profile of the tick.
+priv fn perf_sample_ticktime(mut m: MetricsRecording, wall_ms: i64, zone_offset: i64, now: u64) {
+    let elapsed: i64 = (now - m.tick_start_ns).to_i64()
+    let value = elapsed.to_f64()
+    m.samplers[PERF_SAMPLER_TICKTIME].values.push(value)
+    let work = std.num.min(m.last_work_ns, elapsed)
+    m.root_ns += elapsed
+    m.work_ns += work
+    let previous = m.previous_ticktime
+    let had_previous = m.has_previous_ticktime
+    m.previous_ticktime = value
+    m.has_previous_ticktime = true
+    if !had_previous || commands.perf_deviation_ticks(0, [previous, value]).is_empty() {
+        m.single_start_ns = now
+        return
+    }
+    let separator = commands.perf_path_separator()
+    let entries: Vec<commands.PerfPathEntry> = [
+        commands.PerfPathEntry { path: "root", duration: elapsed, count: 1 },
+        commands.PerfPathEntry { path: "root${separator}tick", duration: work, count: 1 },
+        commands.PerfPathEntry { path: "root${separator}nextTickWait", duration: elapsed - work, count: 1 },
+    ]
+    let text = commands.perf_profile_text(entries, now.to_i64(), m.single_start_ns.to_i64(), m.ticks - 1, now.to_i64(), m.ticks)
+    let dt = std.time.at_offset(std.time.Timestamp { ns: wall_ms * 1000000 }, zone_offset)
+    let stamp = commands.perf_deviation_stamp(dt.date.year, dt.date.month.to_i32(), dt.date.day.to_i32(), dt.time.hour.to_i32(), dt.time.minute.to_i32(), dt.time.second.to_i32(), (wall_ms % 1000).to_i32())
+    m.deviations.push(commands.PerfDeviation { sampler: "ticktime", tick: m.ticks, stamp, text })
+    m.single_start_ns = now
+}
+
+/// ActiveMetricsRecorder.endTick of the last tick: vanilla runs it after the wait for the next
+/// tick, where console and RCON commands run.
+pub fn World.metrics_end_last_tick(mut w: World) {
+    let .Some(m) = std.mem.take(mut w.commands.metrics) else { return }
+    let now = std.perf.now_ns()
+    if m.ticks > 0 { perf_sample_ticktime(mut m, w.core.wall_ms, w.core.zone_offset, now) }
+    if !m.kill && now <= m.start_ns + PERF_MAX_NS {
+        w.commands.metrics = .Some(m)
+        return
+    }
+    commands.perf_stopped(mut w, m.source, ((now - m.start_ns) / 1000000).to_i64(), m.ticks)
+    let report = w.save_perf_report(m, now)
+    commands.perf_report_saved(mut w, m.source, report)
+}
+
+/// MinecraftServer.createProfiler: a requested recorder starts, then ActiveMetricsRecorder.startTick.
+pub fn World.metrics_start_tick(mut w: World) {
+    if std.mem.take(mut w.commands.metrics_will_start) is .Some(src) {
+        let now = std.perf.now_ns()
+        let m = MetricsRecording { source: src, start_ms: w.core.wall_ms, start_ns: now, single_start_ns: now }
+        m.samplers = w.perf_new_samplers()
+        w.commands.metrics = .Some(m)
+    }
+    let .Some(m) = std.mem.take(mut w.commands.metrics) else { return }
+    m.ticks += 1
+    m.tick_start_ns = std.perf.now_ns()
+    w.commands.metrics = .Some(m)
+}
+
+/// The samplers of the END_TICK phase other than "ticktime", taken when the tick's work has
+/// ended; `work_ns` is the server's time for the tick without the wait. The first call of a
+/// recording reads the machine (CpuStats' constructor and the system report values); CpuStats
+/// polls the counters at most every 501 ms and the other calls return its last result.
+pub fn World.metrics_record_tick(mut w: World, work_ns: u64) needs { std.sys.Fs } {
+    let .Some(m) = std.mem.take(mut w.commands.metrics) else { return }
+    m.last_work_ns = work_ns.to_i64()
+    if !m.host_read {
+        m.host_read = true
+        read_host_static(mut m.host)
+        read_host_live(mut m.host)
+        m.cpu_before = read_cpu_ticks()
+        m.cpu_polled_ms = w.core.wall_ms
+        for i in 0..m.cpu_before.len() {
+            m.cpu_load.push(0.0)
+            m.samplers.push(perf_new_sampler("cpu#${i}", commands.PerfCategory.Cpu, m.ticks))
+        }
+    } else if m.cpu_polled_ms + 501 < w.core.wall_ms {
+        let after = read_cpu_ticks()
+        for i in 0..std.num.min(after.len(), m.cpu_before.len()) {
+            m.cpu_load[i] = perf_cpu_load(m.cpu_before[i], after[i])
+        }
+        m.cpu_before = after
+        m.cpu_polled_ms = w.core.wall_ms
+        read_host_live(mut m.host)
+    }
+    let rss: u64 = std.perf.rss_bytes() ?? 0
+    m.samplers[PERF_SAMPLER_HEAP].values.push(commands.perf_size_in_mib(rss.to_i64()))
+    let queues = perf_queue_sampler_count(w)
+    for i in 0..queues { m.samplers[PERF_SAMPLER_QUEUES + i].values.push(0.0) }
+    let cpu_base = PERF_SAMPLER_QUEUES + queues
+    for i in 0..m.cpu_load.len() { m.samplers[cpu_base + i].values.push(m.cpu_load[i]) }
+    w.commands.metrics = .Some(m)
+}

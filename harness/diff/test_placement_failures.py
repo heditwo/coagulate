@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from harness.diff import parity_lab, parity_map
-from harness.diff.parity_fixtures import flat_steps
+from harness.diff.parity_fixtures import placement_steps
 from harness.diff.records import cell
 from harness.suite.parity_map import probe
 
@@ -70,15 +70,9 @@ class PlacementFailuresTest(unittest.TestCase):
         self.last = max(self.owners)
 
     def lane(self, server, negative=False):
-        steps = flat_steps(self.case)
-        for row in steps:
-            command = row["input"]
-            if command == "time query gametime":
-                row["output"] = "The game time is 42 tick(s)"
-            elif row["kind"] == "rcon" and command.startswith("setblock "):
-                row["output"] = "Changed the block at " + ", ".join(command.split()[1:4])
+        steps = placement_steps(self.case)
         if negative:
-            self.assertEqual(steps[self.target]["expect"], "Test passed")
+            self.assertNotIn("expect", steps[self.target])
             steps[self.target]["output"] = "Test failed"
         return {"scenario": "placement", "server": server, "bots": {}, "steps": steps}
 
@@ -123,31 +117,37 @@ class PlacementFailuresTest(unittest.TestCase):
             with self.subTest(tick=tick, value=value), self.assertRaises(ValueError):
                 parity_map.batch_report(self.probes, {"java-ref": lane, "coagulate": lane}, [])
 
-    def test_negative_target_only_loses_its_own_read(self):
-        for servers in (("java-ref",), ("coagulate",), ("java-ref", "coagulate")):
+    def test_a_state_that_does_not_stay_is_an_observation(self):
+        self.assertEqual([row["status"] for row in self.report(("java-ref", "coagulate"))["parity"]], ["pass"] * 3)
+        for servers in (("java-ref",), ("coagulate",)):
             with self.subTest(servers=servers):
                 report = self.report(servers)
-                self.assertEqual(report["missing_reads"], [(self.middle, "live", 0)])
-                self.assertEqual(report["missing_reads_by_server"],
-                                 {s: [(self.middle, "live", 0)] if s in servers else []
-                                  for s in ("java-ref", "coagulate")})
-                self.assertEqual([row["status"] for row in report["parity"]], ["pass", "missing", "pass"])
+                self.assertEqual(report["missing_reads"], [])
+                self.assertEqual([row["status"] for row in report["parity"]], ["pass", "fail", "pass"])
+
+    def test_only_negative_reads_allow_another_saved_state(self):
+        result = self.lane("java-ref", negative=True)
+        reads = parity_lab.observations(self.case, self.owners, result)
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        diffs = []
+        with (patch.object(parity_lab.anvil, "read_chunks", return_value={}),
+              patch.object(parity_lab, "saved_state", side_effect=["minecraft:stone", "minecraft:air", "minecraft:air"])):
+            parity_lab.verify_block_lane(folder, self.probes, result, "java-ref", diffs, reads)
+        self.assertEqual([d["probe_id"] for d in diffs], [self.probes[-1]["id"]])
+        self.assertEqual(json.loads((folder / "saved-blocks.json").read_text())[self.middle], "minecraft:air")
 
     def test_missing_saves_keep_lane_identity_without_guessing(self):
         absent = {"kind": "world", "key": "saved block", "probe_id": self.middle, "actual": None}
-        report = self.report(("coagulate",), absent, absent | {"server": "java-ref"},
-                             absent | {"server": "java-ref"})
-        live = (self.middle, "live", 0)
+        report = self.report((), absent, absent | {"server": "java-ref"}, absent | {"server": "java-ref"})
         saved = (self.middle, "save", 0)
-        self.assertEqual(report["missing_reads"], [live, saved])
-        self.assertEqual(report["missing_reads_by_server"],
-                         {"java-ref": [saved], "coagulate": [live], "unknown": [saved]})
+        self.assertEqual(report["missing_reads"], [saved])
+        self.assertEqual(report["missing_reads_by_server"], {"java-ref": [saved], "coagulate": [], "unknown": [saved]})
 
     def test_unassigned_world_difference_still_fails_neighbors(self):
         world = {"kind": "world", "key": "chunk", "field": "block_ticks"}
         report = self.report(("java-ref", "coagulate"), world)
         self.assertIn(world, [report["differences"][i] for i in report["unassigned"]])
-        self.assertEqual([row["status"] for row in report["parity"]], ["fail", "missing", "fail"])
+        self.assertEqual([row["status"] for row in report["parity"]], ["fail", "fail", "fail"])
 
     def test_invalid_lane_despite_negative_target(self):
         for index, output in ((self.last + 1, "The game time is 43 tick(s)"),
@@ -163,7 +163,7 @@ class PlacementFailuresTest(unittest.TestCase):
 
     def test_negative_requires_exact_reply_and_expectation(self):
         for change in ({"output": "Test failed "}, {"output": "Unknown command"}, {"output": False},
-                       {"expect": "Test failed"}, {"expect": None}, {"input": "execute if block 0 0 0 air"}):
+                       {"expect": "Test failed"}, {"expect": "Test passed"}, {"input": "execute if block 0 0 0 air"}):
             with self.subTest(change=change):
                 result = self.lane("java-ref", negative=True)
                 result["steps"][self.target].update(change)

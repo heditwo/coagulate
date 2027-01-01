@@ -170,7 +170,8 @@ def main() -> None:
     parser.add_argument("runs", nargs="*")
     parser.add_argument("--json", help="write the results to this file")
     args = parser.parse_args()
-    runs = args.runs or sorted(glob.glob(os.path.join(plan.runs_folder(), "self", "*")))
+    runs = args.runs or sorted(run for run in glob.glob(os.path.join(plan.runs_folder(), "self", "*"))
+                               if os.path.isfile(os.path.join(run, "report.json")) and not os.path.islink(run))
     if not runs:
         print("no vanilla-vs-vanilla runs; make one with: harness/diff/self_check.sh")
         sys.exit(1)

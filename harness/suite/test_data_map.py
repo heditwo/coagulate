@@ -34,7 +34,7 @@ class DataMap(unittest.TestCase):
         with patch.object(data_map, "pack_format", return_value=[129, 0]):
             rows = list(parity_map.world_probes("packs", {}, ("restart",)))
         self.assertEqual([r["details"]["enabled"] for r in rows[:2]], [["vanilla"], ["vanilla", "test"]])
-        self.assertEqual(len({row["id"] for row in rows}), 7)
+        self.assertEqual(len({row["id"] for row in rows}), 8)
         self.assertTrue(all(r["details"]["restart"] for r in rows))
 
     def test_world_packs_include_bad_metadata_and_reverse_precedence(self):

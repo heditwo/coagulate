@@ -12,8 +12,8 @@ Portal travel between the levels, as vanilla 26.4.1 does it: nether portals, End
 | `exit.blood` | `closest_portal` (the choice among nether portal points of interest; `Search.Unloaded` when a candidate's chunk is not loaded), `relative_position` and `exit_target` (vanilla `PortalShape.getRelativePosition` and `NetherPortalBlock.createDimensionTransition`), `horizontal_axis` |
 | `processor.blood` | `enter`, `tick`, `Processor`: vanilla `Entity.setAsInsidePortal`, `Entity.handlePortal` and `PortalProcessor` (portal time, decay, cooldown); `transition_time` (the two nether portal delay game rules for players), `dimension_changing_delay`, `TickState`, `User` |
 | `end.blood` | `end_arrival`, `end_exit` (an entity that is no player leaving the End) and `create_end_platform`: vanilla `EndPortalBlock.getPortalDestination` into the End and `EndPlatformFeature.createEndPlatform` |
-| `dragon_fight.blood` | `FightState` (vanilla `EnderDragonFight` saved fields, read and written as its CODEC), `RespawnStage`, `init_gateways` (the seeded gateway order), `next_gateway` and `gateway_position` (`spawnNewGateway`) |
-| `gateway.blood` | `tentative_exit_xz`, `valid_spawn_in_chunk`, `tallest_block`, `gateway_exit_position`, `chunk_is_empty`: vanilla `TheEndGatewayBlockEntity` exit search (loaded chunks only) |
+| `dragon_fight.blood` | `FightState` (vanilla `EnderDragonFight` saved fields, read and written as its CODEC), `RespawnStage` |
+| `gateway.blood` | `valid_spawn_in_chunk`, `tallest_block`, `gateway_exit_position`, `chunk_is_empty`: vanilla `TheEndGatewayBlockEntity` exit search (loaded chunks only) |
 | `forcer.blood` | `create_portal`: vanilla `PortalForcer.createPortal` (spiral search, frame or fallback platform); `portal_chunk_box`: the chunks it reads and writes (-17 to +18 blocks along the portal axis, -17 to +17 across), which must be in the level; `spiral_columns`, `motion_blocking_height` |
 
 ## Status
@@ -22,7 +22,7 @@ Started. Done: the creation of a new nether portal, the choice of an existing ex
 
 ## Tests
 
-`forcer_tests.blood`: the spiral order and size, the dimension facts, the border, a new portal on a floor and on a fallback platform, the chunk box, no portal and no writes when a chunk of the box is missing, and an obstruction across a chunk boundary. Parity against vanilla is in `harness/scenarios/suite/dimensions/` and needs the level split in the server.
+Parity against vanilla is in `harness/scenarios/suite/dimensions/` and needs the level split in the server.
 
 ## Loaded chunks
 

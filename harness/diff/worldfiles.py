@@ -83,10 +83,11 @@ def scan_worlds(scenario, reference, candidate):
 
 
 def flatten_tag(tag: Tag, path: tuple = ()) -> dict:
-    """path -> 'type:value' for every leaf of a typed NBT tag. Compound entries are keyed by name (their
-    order in the file has no meaning); list elements keep their index and the list its element type."""
+    """path -> 'type:value' for every leaf of a typed NBT tag, plus the key order of every compound
+    (vanilla writes a CompoundTag's HashMap order, so the saved bytes follow it); list elements keep their
+    index and the list its element type."""
     if tag.type == "compound":
-        out = {} if tag.value else {path: "compound:{}"}
+        out = {path + (KEYS,): list(tag.value)} if tag.value else {path: "compound:{}"}
         for key, inner in tag.value.items():
             out.update(flatten_tag(inner, path + (key,)))
         return out
@@ -185,9 +186,25 @@ def read_file(world: str, relative: str) -> dict:
         for (cx, cz), tag in sorted(chunks.items()):
             for key, value in flatten(tag).items():
                 flat[(("chunk", cx, cz),) + key] = value
-        entities = region[1] == "entities"
-        return sorted_attribute_lists(flat, entities=True) if entities and on("saved_attribute_order") else flat
+        if region[1] != "entities":
+            return flat
+        if on("entity_uuids"):
+            flat = aliased_entity_uuids(flat)
+        return sorted_attribute_lists(flat, entities=True) if on("saved_attribute_order") else flat
     return {(("bytes",),): data.hex()}
+
+
+def aliased_entity_uuids(flat: dict) -> dict:
+    """Rule entity_uuids: the UUID of each saved entity (also a passenger) as <uN> by first appearance."""
+    seen: dict = {}
+    out = {}
+    for key, value in flat.items():
+        if (len(key) >= 4 and key[1] == "Entities" and isinstance(key[2], int) and key[-1] == "UUID"
+                and all(p == "Passengers" or isinstance(p, int) for p in key[3:-1])
+                and isinstance(value, str) and value.startswith("int_array:[") and value.count(",") == 3):
+            value = "int_array:" + seen.setdefault(value, f"<u{len(seen) + 1}>")
+        out[key] = value
+    return out
 
 
 def sorted_list(flat: dict, prefix: tuple) -> dict:
@@ -238,6 +255,9 @@ def _attribute_list_valid(flat: dict, prefix: tuple) -> bool:
         if key[:len(prefix)] != prefix or len(key) <= len(prefix) + 1 or not isinstance(key[len(prefix)], int):
             continue
         rest = key[len(prefix) + 1:]
+        if rest == (KEYS,) or (len(rest) == 3 and rest[0] == "modifiers" and isinstance(rest[1], int)
+                               and rest[2] == KEYS):
+            continue
         if rest in (("id",), ("base",)):
             if not str(value).startswith("string:" if rest == ("id",) else "double:"):
                 return False
@@ -299,6 +319,10 @@ def normalise_json(relative: str, flat: dict) -> dict:
 
 def normalise_data(relative: str, flat: dict) -> dict:
     """The rules for saved data files (canon.RULES)."""
+    if relative == "data/minecraft/game_rules.dat" and on("unordered_saved_game_rules"):
+        keys = flat.get(("data", KEYS))
+        if isinstance(keys, list):
+            flat = flat | {("data", KEYS): sorted(keys)}
     if PLAYER_FILE.match(relative) and on("saved_attribute_order"):
         flat = sorted_attribute_lists(flat)
     if PLAYER_FILE.match(relative) and on("player_tick_counters"):
@@ -324,7 +348,7 @@ def json_path(path: tuple) -> list:
     return [list(c) if isinstance(c, tuple) else c for c in path]
 
 
-def compare_world_files(scenario: str, reference: str, candidate: str, *, files=None) -> list:
+def compare_world_files(scenario: str, reference: str, candidate: str, *, files=None, counts=None) -> list:
     if files is None:
         files, errors = scan_worlds(scenario, reference, candidate)
         if errors:
@@ -346,6 +370,8 @@ def compare_world_files(scenario: str, reference: str, candidate: str, *, files=
         for name in sorted(a ^ b):
             if kind == "file" and (name in skipped[0] or name in skipped[1]):
                 continue
+            if counts is not None:
+                counts.world += 1
             side = "coagulate" if name in a else "java-ref"
             diffs.append(diff(scenario, "world", f"{kind} {name}", field=f"missing in {side}",
                               cells=[cell([name], name in a, name in b)]))
@@ -359,6 +385,8 @@ def compare_world_files(scenario: str, reference: str, candidate: str, *, files=
                 except (OSError, ValueError) as error:
                     diffs.append(diff(scenario, "world", f"file {name}", field=f"read {side}", detail=str(error)))
                     continue
+                if counts is not None:
+                    counts.world += 1
                 diffs.append(diff(scenario, "world", f"file {name}", field=f"orphan in {side}",
                                   cells=[cell([name], *values)]))
             continue
@@ -374,7 +402,10 @@ def compare_world_files(scenario: str, reference: str, candidate: str, *, files=
         except (OSError, ValueError) as error:
             diffs.append(diff(scenario, "world", f"file {name}", field="read coagulate", detail=str(error)))
             continue
-        changed = sorted((key for key in set(a) | set(b) if a.get(key) != b.get(key)), key=lambda k: json.dumps(json_path(k)))
+        keys = a.keys() | b.keys()
+        if counts is not None:
+            counts.world += len(keys)
+        changed = sorted((key for key in keys if a.get(key) != b.get(key)), key=lambda k: json.dumps(json_path(k)))
         if changed:
             diffs.append(diff(scenario, "world", f"file {name}", field="content", count=len(changed),
                               examples=[f"{json.dumps(json_path(k))}: {str(a.get(k))[:80]} vs {str(b.get(k))[:80]}"

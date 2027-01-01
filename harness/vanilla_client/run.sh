@@ -6,6 +6,7 @@
 # 20261227T210606Z lost the end of both traces).
 #
 # Environment:
+#   CLIENT_SESSION=walk                 run the walking course (default: smoke)
 #   CLIENT_SERVERS="java-ref coagulate"   servers to test, one at a time
 #   CLIENT_BUILD_COAGULATE=1              rebuild the Coagulate binary (default: build only if missing)
 #   CLIENT_PROJECT=coagulate-client       compose project name (never coagulate-lab)
@@ -43,6 +44,11 @@ for switch in CLIENT_TRACE CLIENT_SELF CLIENT_SEEDED CLIENT_BUILD_COAGULATE KEEP
     *) echo "$switch must be 0 or 1" >&2; exit 2 ;;
   esac
 done
+export CLIENT_SESSION="${CLIENT_SESSION:-smoke}"
+case "$CLIENT_SESSION" in
+  smoke|walk) ;;
+  *) echo "CLIENT_SESSION must be smoke or walk" >&2; exit 2 ;;
+esac
 read -ra servers <<< "${requested//$'\n'/ }"
 case "${servers[*]}" in
   java-ref|coagulate|"java-ref coagulate"|"coagulate java-ref") ;;
@@ -148,7 +154,7 @@ for lane in "${lanes[@]}"; do
     target="proxy-$server"
   fi
   COAGULATE_CLIENT_OUT="$out" compose run --rm vanilla-client \
-    --server "$target:25565" --rcon "$server:25575" --label "$label" "${client_auth[@]}" || status=1
+    --server "$target:25565" --rcon "$server:25575" --label "$label" --session "$CLIENT_SESSION" "${client_auth[@]}" || status=1
   if [[ "$target" != "$server" ]]; then
     # The proxy writes a trace's end line when both sides have closed.
     compose stop -t 30 "proxy-$server" >/dev/null || status=1
@@ -169,7 +175,8 @@ for lane in "${lanes[@]}"; do
   done
   compose stop "$server" >/dev/null
   echo "Incomplete server log for $server" > "$out/server-log-error.txt"
-  if compose logs --no-color "$server" > "$out/server.log" 2>&1 && [[ -s "$out/server.log" ]]; then
+  if compose logs --no-color "$server" > "$out/server.log" 2>&1 &&
+      python3 -m harness.compose_log "$out/server.log" "$server"; then
     rm "$out/server-log-error.txt"
   else
     status=1

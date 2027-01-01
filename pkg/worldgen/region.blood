@@ -80,12 +80,20 @@ pub struct ProtoChunk {
     pub status: i32
     pub blocks: Vec<u32>
     pub biomes: Vec<u32>
+    /// The block states of each section as vanilla's paletted containers hold them, with the
+    /// palette history of generation (`blocks` is the flat copy that the code reads).
+    pub block_sections: Vec<world.Container>
+    /// The biome containers of the `BIOMES` step; empty when the chunk has none (its sections
+    /// are then built from `biomes`).
+    pub biome_sections: Vec<world.Container> = []
     /// First available y per column for each heightmap type; empty when the type is absent.
     pub heightmaps: Vec<Vec<i32>>
     pub section_non_air: Vec<i32>
     pub post_processing: Vec<i64>
     /// Positions with a block entity marker (`DUMMY` in vanilla proto chunks).
     pub block_entities: Vec<i64>
+    /// Vanilla's ProtoChunk blockEntities (fastutil) and pendingBlockEntities (HashMap) maps.
+    pub block_entity_order: world.BlockEntityOrder = world.BlockEntityOrder.new()
     /// Scheduled block ticks: packed position and block id, in schedule order. Proto chunks
     /// keep one tick per position and type, and save every delay as 0.
     pub block_ticks: Vec<(i64, u32)>
@@ -106,7 +114,7 @@ pub fn ProtoChunk.new(x: i32, z: i32, min_y: i32, height: i32) -> ProtoChunk {
     for _ in 0..6 { hms.push([]) }
     ProtoChunk {
         x, z, min_y, height, status: STATUS_EMPTY, blocks: Vec.filled((256 * height).to_u64(), AIR), biomes: Vec.filled((256 * height).to_u64(), 0u32),
-        heightmaps: hms, section_non_air: Vec.filled((height / 16).to_u64(), 0i32), post_processing: [], block_entities: [], block_ticks: [], fluid_ticks: [], hive_bees: [], block_entity_data: [], entities: [],
+        block_sections: new_block_sections((height / 16).to_u64()), heightmaps: hms, section_non_air: Vec.filled((height / 16).to_u64(), 0i32), post_processing: [], block_entities: [], block_entity_order: world.BlockEntityOrder.new(), block_ticks: [], fluid_ticks: [], hive_bees: [], block_entity_data: [], entities: [],
     }
 }
 
@@ -130,21 +138,21 @@ pub fn ProtoChunk.put(mut c: ProtoChunk, x: i32, y: i32, z: i32, state: u32) -> 
     let old = c.blocks[i]
     c.blocks[i] = state
     let s = ((y - c.min_y) >> 4).to_u64()
+    c.block_sections[s].set(i & 4095, state, world.Format.blocks())
     if is_air(old) && !is_air(state) { c.section_non_air[s] += 1 }
     if !is_air(old) && is_air(state) { c.section_non_air[s] -= 1 }
     old
 }
 
-/// Takes the blocks of a terrain result.
-pub fn ProtoChunk.from_terrain(mut c: ProtoChunk, t: TerrainChunk) {
-    for y in t.min_y..t.min_y + t.height {
-        for z in 0i32..16 {
-            for x in 0i32..16 {
-                let s = t.get(x, y, z)
-                if s != AIR { let _ = c.put(x, y, z, s) }
-            }
-        }
+/// Takes the blocks of a terrain result and the containers that its writes built.
+pub fn ProtoChunk.from_terrain(mut c: ProtoChunk, t: TerrainChunk, move sections: Vec<world.Container>) {
+    for i in 0..t.blocks.len() {
+        let state = t.blocks[i]
+        if state == AIR { continue }
+        c.blocks[i] = state
+        if !is_air(state) { c.section_non_air[i / 4096] += 1 }
     }
+    c.block_sections = sections
     for p in t.post_processing { c.post_processing.push(p) }
 }
 
@@ -242,6 +250,12 @@ pub struct Region {
     pub sea_level: i32
     /// The number of successful `set_block` calls, for per-feature comparisons with the oracle.
     pub sets: i64 = 0
+    /// `ServerLevel.updatePOIOnBlockStateChange` of each set that changes the POI type: (x, y, z,
+    /// old state, new state) in placement order, for the server's POI storage.
+    pub poi_changes: Vec<(i32, i32, i32, u32, u32)> = []
+    /// Entities whose constructor a feature runs in the region (EndSpikeFeature's crystal): each
+    /// takes an id from the level counter, and the server advances that counter in placement order.
+    pub entity_creations: u32 = 0
 }
 
 pub fn Region.chunk_index(r: Region, cx: i32, cz: i32) -> Option<u64> {
@@ -285,6 +299,9 @@ pub fn Region.set_block(mut r: Region, x: i32, y: i32, z: i32, state: u32, flags
     let .Some(i) = r.chunk_index(x >> 4, z >> 4) else { return false }
     let old = r.chunks[i].set_block(r.tags, x, y, z, state)
     r.sets += 1
+    if old is .Some(o) {
+        if o != state && world.poi_type_of_state(o) != world.poi_type_of_state(state) { r.poi_changes.push((x, y, z, o, state)) }
+    }
     let p = pack_block_pos(x, y, z)
     if vanilla.block.flag(state, .BlockEntity) {
         if !r.chunks[i].block_entities.contains(p) { r.chunks[i].block_entities.push(p) }
@@ -293,6 +310,7 @@ pub fn Region.set_block(mut r: Region, x: i32, y: i32, z: i32, state: u32, flags
         if vanilla.block.flag(o, .BlockEntity) {
             r.chunks[i].block_entities.retain { q => q != p }
             r.chunks[i].block_entity_data.retain { e => e.0 != p }
+            r.chunks[i].block_entity_order.remove_both((x, y, z))
         }
     }
     if (flags & 16) == 0 {
@@ -303,22 +321,15 @@ pub fn Region.set_block(mut r: Region, x: i32, y: i32, z: i32, state: u32, flags
     true
 }
 
-/// `WorldGenRegion.setBlock` of a block with a block entity in a proto chunk: the pending NBT
-/// becomes `{id:"DUMMY",x,y,z}` until something reads the block entity. A block entity that was
-/// already read (data with a real id) stays, as the chunk keeps it over the pending NBT.
+/// `WorldGenRegion.setBlock` of a block with a block entity in a proto chunk:
+/// ChunkAccess.setBlockEntityNbt puts a new `{id:"DUMMY",x,y,z}` NBT into pendingBlockEntities,
+/// unless a live block entity already has the position. A pending position keeps its place in the
+/// HashMap, as HashMap.put of an existing key replaces only the value.
 pub fn ProtoChunk.set_dummy_block_entity(mut c: ProtoChunk, x: i32, y: i32, z: i32) {
+    let pos = (x, y, z)
+    if c.block_entity_order.live_contains(pos) { return }
+    c.block_entity_order.set_nbt(pos)
     let p = pack_block_pos(x, y, z)
-    let real = loop (j: u64 = 0) {
-        if j >= c.block_entity_data.len() { break false }
-        if c.block_entity_data[j].0 == p {
-            let real_id = if c.block_entity_data[j].1.as_compound() is .Some(cc) {
-                if cc.get_str("id") is .Some(id) { id != "DUMMY" } else { true }
-            } else { false }
-            break real_id
-        }
-        continue(j + 1)
-    }
-    if real { return }
     c.block_entity_data.retain { e => e.0 != p }
     let d = nbt.Compound.new()
     d.put("id", nbt.Tag.string("DUMMY"))
@@ -326,6 +337,11 @@ pub fn ProtoChunk.set_dummy_block_entity(mut c: ProtoChunk, x: i32, y: i32, z: i
     d.put("y", nbt.Tag.Int { value: y })
     d.put("z", nbt.Tag.Int { value: z })
     c.block_entity_data.push((p, nbt.Tag.compound(move d)))
+}
+
+/// `ProtoChunk.setBlockEntity`: a pending block entity that something reads becomes live.
+pub fn ProtoChunk.promote_block_entity(mut c: ProtoChunk, x: i32, y: i32, z: i32) {
+    c.block_entity_order.promote((x, y, z))
 }
 
 /// `BlockState.getPostProcessPos`: mushrooms mark themselves, soul sand and magma mark the

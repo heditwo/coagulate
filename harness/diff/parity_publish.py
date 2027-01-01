@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
-from harness.diff import parity_sample
+from harness.diff import parity_cells, parity_sample
 from harness.suite import class_ledger, parity_report
 from harness.suite.records import read_json, same_input
 
@@ -26,7 +26,7 @@ def report_time(value: str) -> datetime:
     return datetime.fromisoformat(value)
 
 
-def validate(latest, sample, commit):
+def validate(latest, sample, commit, *, size=None, allocation=None, runnable_only=False):
     if (not isinstance(latest, dict) or latest.get("commit") != commit or not re.fullmatch("[0-9a-f]{7,40}", commit)
             or latest.get("method") != "sample" or type(latest.get("seed")) is not int
             or not isinstance(latest.get("at"), str)):
@@ -50,15 +50,27 @@ def validate(latest, sample, commit):
     if all(status == "missing" for status in statuses.values()):
         raise ValueError("All sampled probes are missing")
 
-    plan = ({key: row[key] for key in ("id", "group", "class")} for row in parity_report.all_probes())
+    rows = parity_report.all_probes()
+    if runnable_only:
+        from harness.diff import parity_schedule
+        rows = [row for row in rows if parity_schedule.runnable(row)]
+    plan = ({key: row[key] for key in ("id", "group", "class")} for row in rows)
     seed = latest["seed"]
-    selected, populations = parity_sample.draw(plan, parity_sample.SAMPLE_SIZE, seed)
+    size = parity_sample.SAMPLE_SIZE if size is None else size
+    allocation = "proportional" if allocation is None else allocation
+    if type(size) is not int or size <= 0:
+        raise ValueError("Invalid sample size")
+    if not isinstance(allocation, str):
+        raise ValueError("Invalid sample allocation")
+    selected, populations = parity_sample.draw(plan, size, seed, allocation)
     expected, rows = parity_sample.report(commit, seed, populations, selected, statuses)
     if rows != sample:
         raise ValueError("Sample differs from the generated probe roster")
     for field in (*COUNTS, "groups", "ci_method", "sample_sha256"):
         if not same_input(latest.get(field), expected[field]):
             raise ValueError(f"Wrong sample {field}")
+    if "cells" in latest:
+        parity_cells.validate(latest["cells"], latest["sampled"])
     for field in ("estimate_pct", "ci95_pct"):
         value = latest.get(field)
         if (type(value) not in (int, float) or not 0 <= value <= 100
@@ -154,6 +166,68 @@ def publish(run, commit):
         publish_generation(folder, files)
 
 
+# The launcher's smoke knobs; a smoke.json from another plan would not compare with the earlier ones.
+SMOKE_PLAN = {"sample_size": 100, "seed": 20261231, "allocation": "equal", "runnable_only": True}
+
+
+def publish_smoke(run, commit):
+    latest = read_report(run / "latest.json")
+    if not isinstance(latest, dict) or latest.get("cycle_id") != run.resolve().name:
+        raise ValueError("Report does not belong to this cycle")
+    sample = read_report(run / "sample.json")
+    plan = {key: latest.get(key) for key in SMOKE_PLAN}
+    if plan != SMOKE_PLAN:
+        raise ValueError(f"Not the fixed smoke plan: {plan}")
+    validate(latest, sample, commit, size=SMOKE_PLAN["sample_size"], allocation=SMOKE_PLAN["allocation"],
+             runnable_only=True)
+    validate_execution(latest, run / "source/harness/coagulate/bin/coagulate")
+    ledger = Path.home() / ".local/share/coagulate/ledger.sqlite"
+    classes = class_ledger.resolve_classes(ledger, {row["class"] for row in sample})
+    areas = defaultdict(lambda: {"sampled": 0, "passed": 0})
+    failures = defaultdict(list)
+    missing = defaultdict(list)
+    for row in sample:
+        owner = classes[row["class"]]["owner"]
+        areas[owner]["sampled"] += 1
+        if row["status"] == "pass":
+            areas[owner]["passed"] += 1
+        else:
+            # Leads work from observed failures; a missing probe is a harness or setup problem.
+            (missing if row["status"] == "missing" else failures)[owner].append(row["id"])
+    report = {
+        "commit": latest["commit"],
+        "at": latest["at"],
+        "cycle_id": latest["cycle_id"],
+        "sampled": latest["sampled"],
+        "passed": latest["passed"],
+        "failed": latest["failed"],
+        "missing": latest["missing"],
+        **SMOKE_PLAN,
+        "sample_sha256": latest["sample_sha256"],
+    }
+    if "estimate_pct" in latest:
+        report["estimate_pct"] = latest["estimate_pct"]
+    report["cells"] = latest.get("cells")
+    report["areas"] = dict(sorted(areas.items()))
+    report["failures"] = dict(sorted(failures.items()))
+    report["missing_ids"] = dict(sorted(missing.items()))
+    report["stop_reason"] = latest.get("stop_reason")
+    report["missing_by_reason"] = latest.get("missing_by_reason")
+    folder = Path.home() / ".cache/coagulate/parity"
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / ".smoke.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = folder / "smoke.json"
+        if current.is_file():
+            old = read_report(current)
+            old_time, new_time = report_time(old["at"]), report_time(report["at"])
+            if old_time > new_time or (old_time == new_time and not same_input(old, report)):
+                raise ValueError("A newer or conflicting smoke report is already published")
+        temp = folder / "smoke.json.tmp"
+        temp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+        temp.replace(folder / "smoke.json")
+
+
 def link_reports(folder, pending, files):
     for name in files:
         path = folder / name
@@ -233,11 +307,15 @@ def publish_generation(folder, files):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--smoke", action="store_true")
     parser.add_argument("run", type=Path)
     parser.add_argument("commit")
     args = parser.parse_args()
     try:
-        publish(args.run, args.commit)
+        if args.smoke:
+            publish_smoke(args.run, args.commit)
+        else:
+            publish(args.run, args.commit)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

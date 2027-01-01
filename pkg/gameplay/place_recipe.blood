@@ -83,8 +83,8 @@ priv fn recipe_placement(recipe: Recipe) -> Placement {
             for _ in 0..max { ings.push(material.clone()) }
             placement_from_list(ings)
         },
-        .Cooking { ingredient, .. } => placement_single(ingredient.clone()),
-        .Stonecutting { ingredient } => placement_single(ingredient.clone()),
+        .Cooking { ingredient, .. } => placement_single(ingredient),
+        .Stonecutting { ingredient } => placement_single(ingredient),
         .SmithingTransform { template, base, addition } => {
             let opts: Vec<Option<Ingredient>> = []
             match template {
@@ -168,33 +168,6 @@ priv fn place_recipe_cells(grid_width: u64, grid_height: u64, recipe: Recipe, en
     out
 }
 
-/// Inventory.placeItemBackInInventory with shouldSendSetSlotPacket false: answers the stack that
-/// did not fit and was dropped (still full, as vanilla leaves the stack after drop).
-priv fn Game.place_back_silent(mut g: Game, mut p: PlayerState, move st: component.Stack) -> component.Stack {
-    let rest = st
-    while !rest.is_empty() {
-        let found: Option<u64> = match p.inventory.slot_with_space(g.items, rest) {
-            .Some(s) => .Some(s),
-            .None => p.inventory.free_slot(),
-        }
-        let .Some(slot) = found else {
-            g.drop_item(mut p, rest.clone(), false)
-            return rest
-        }
-        let space = item.max_stack_size(g.items, rest) - p.inventory.get(slot).count
-        let n = std.num.min(space, rest.count)
-        if n <= 0 {
-            g.drop_item(mut p, rest.clone(), false)
-            return rest
-        }
-        let part = rest.with_count(n)
-        rest.count -= n
-        let infinite = p.has_infinite_materials()
-        let _ = p.inventory.add_at(g.items, .Some(slot), mut part, infinite)
-    }
-    rest
-}
-
 /// ServerPlaceRecipe.testClearGrid.
 priv fn Game.test_clear_grid(g: Game, p: PlayerState, m: Menu, input_slots: Vec<u64>) -> bool {
     let free_slots: Vec<component.Stack> = []
@@ -264,7 +237,7 @@ priv fn Game.grow_recipe_slot(mut g: Game, mut m: Menu, slot_index: u64, amount:
 priv fn Game.clear_recipe_grid(mut g: Game, mut p: PlayerState, mut m: Menu, slots_to_clear: Vec<u64>, suppress: bool) {
     for slot in slots_to_clear {
         let copy = g.slot_stack(p, m, slot)
-        let rest = g.place_back_silent(mut p, copy)
+        let rest = g.place_back_with(mut p, copy, false)
         g.set_recipe_slot(mut p, mut m, slot, rest, suppress)
     }
     if m.kind == .Player || m.kind == .Crafting {
@@ -280,16 +253,7 @@ priv fn Game.clear_recipe_grid(mut g: Game, mut p: PlayerState, mut m: Menu, slo
 /// ServerPlaceRecipe.moveItemToGrid.
 priv fn Game.move_item_to_grid(mut g: Game, mut p: PlayerState, mut m: Menu, target_slot: u64, item_used: u32, count: i32, suppress: bool) -> i32 {
     let target = g.slot_stack(p, m, target_slot)
-    let found: Option<u64> = .None
-    for i in 0..INVENTORY_SIZE {
-        let inv = p.inventory.get(i)
-        if !inv.is_empty() && inv.item == item_used && usable_for_crafting(g.items, inv)
-            && (target.is_empty() || component.same_item_same_components(target, inv)) {
-            found = .Some(i)
-            break
-        }
-    }
-    let .Some(inv_slot) = found else { return -1 }
+    let .Some(inv_slot) = p.inventory.find_slot_matching_crafting_ingredient(g.items, item_used, target) else { return -1 }
     let inv_item = p.inventory.get(inv_slot)
     let taken = if count < inv_item.count {
         p.inventory.remove_item(inv_slot, count)
@@ -305,28 +269,6 @@ priv fn Game.move_item_to_grid(mut g: Game, mut p: PlayerState, mut m: Menu, tar
         g.grow_recipe_slot(mut m, target_slot, taken_count)
     }
     count - taken_count
-}
-
-/// RecipeManager.getRecipeFor for a crafting grid with a recipe hint (CraftingMenu's
-/// finishPlacingRecipe): the hint wins when it still matches.
-priv fn Game.update_craft_result_hint(mut g: Game, mut p: PlayerState, mut m: Menu, recipe: Recipe, ri: u64) {
-    let w: u64 = if m.kind == .Player { 2 } else { 3 }
-    let input = CraftingInput.positioned(w, w, m.input)
-    let result = component.Stack.empty()
-    m.recipe_used = .None
-    let found: Option<u64> = if !input.is_empty() && g.recipe_matches(recipe, input) {
-        .Some(ri)
-    } else {
-        g.find_crafting(input)
-    }
-    if found is .Some(i) {
-        m.recipe_used = .Some(i)
-        result = g.assemble(g.recipes.all[i], input)
-    }
-    if m.output.len() > 0 { m.output[0] = result.clone() }
-    if m.remote.len() > 0 { m.remote[0] = .Known(result.clone()) }
-    let state = m.increment_state_id()
-    g.emit(.SetSlot { player: p.id, container: m.container_id, state, slot: 0, stack: result })
 }
 
 /// ServerPlaceRecipe.calculateAmountToCraft.
@@ -352,8 +294,22 @@ priv fn clamp_to_max_stack_size(s: component.Schemas, value: i32, items_used: Ve
     out
 }
 
-/// ServerPlaceRecipe.placeRecipe.
-priv fn Game.place_recipe_items(mut g: Game, mut p: PlayerState, mut m: Menu, recipe: Recipe, placement: Placement, available: StackedItemContents, use_max: bool, grid_width: u64, grid_height: u64, input_slots: Vec<u64>, slots_to_clear: Vec<u64>, matches: bool, suppress: bool) {
+/// The recipe types that the crafting menus accept. Vanilla casts the recipe without a check, so
+/// another type throws a ClassCastException where the menu uses it.
+priv fn is_crafting_recipe(kind: RecipeKind) -> bool {
+    match kind {
+        .Cooking { .. } | .Stonecutting { .. } | .SmithingTransform { .. } | .SmithingTrim { .. } | .Brewing { .. } => false,
+        _ => true,
+    }
+}
+
+/// ServerPlaceRecipe.placeRecipe. `matches_or_throw` is None when vanilla's recipeMatches throws a
+/// ClassCastException for the recipe type of the menu.
+priv fn Game.place_recipe_items(mut g: Game, mut p: PlayerState, mut m: Menu, recipe: Recipe, placement: Placement, available: StackedItemContents, use_max: bool, grid_width: u64, grid_height: u64, input_slots: Vec<u64>, slots_to_clear: Vec<u64>, matches_or_throw: Option<bool>, suppress: bool) {
+    let .Some(matches) = matches_or_throw else {
+        p.kick_requested = true
+        return
+    }
     let biggest = available.try_pick_all(placement.ingredients, 2147483647)
     if matches {
         for slot in input_slots {
@@ -392,7 +348,7 @@ priv fn Game.place_recipe_items(mut g: Game, mut p: PlayerState, mut m: Menu, re
 }
 
 /// ServerPlaceRecipe.placeRecipe (the static entry): the menu access, then tryPlaceRecipe.
-priv fn Game.server_place_recipe(mut g: Game, mut p: PlayerState, mut m: Menu, recipe: Recipe, placement: Placement, use_max: bool, grid_width: u64, grid_height: u64, input_slots: Vec<u64>, slots_to_clear: Vec<u64>, matches: bool, suppress: bool, allow_dropping: bool) -> PostPlace {
+priv fn Game.server_place_recipe(mut g: Game, mut p: PlayerState, mut m: Menu, recipe: Recipe, placement: Placement, use_max: bool, grid_width: u64, grid_height: u64, input_slots: Vec<u64>, slots_to_clear: Vec<u64>, matches: Option<bool>, suppress: bool, allow_dropping: bool) -> PostPlace {
     if !allow_dropping && !g.test_clear_grid(p, m, input_slots) {
         return .Nothing
     }
@@ -427,11 +383,17 @@ priv fn Game.crafting_placement(mut g: Game, mut p: PlayerState, mut m: Menu, re
     let input_slots = grid_slots(width)
     let slots_to_clear = input_slots.clone()
     let suppress = m.kind == .Crafting
+    let type_ok = is_crafting_recipe(recipe.kind)
     let input = CraftingInput.positioned(width, width, m.input)
-    let matches = g.recipe_matches(recipe, input)
+    let matches: Option<bool> = if type_ok { .Some(g.recipe_matches(recipe, input)) } else { .None }
     let result = g.server_place_recipe(mut p, mut m, recipe, placement, use_max, width, width, input_slots, slots_to_clear, matches, suppress, p.is_creative())
+    // finishPlacingRecipe runs in a finally block and feeds the recipe to the crafting lookup.
     if m.kind == .Crafting {
-        g.update_craft_result_hint(mut p, mut m, recipe, ri)
+        if type_ok {
+            g.update_craft_result_hinted(mut p, mut m, .Some(ri))
+        } else {
+            p.kick_requested = true
+        }
     }
     result
 }
@@ -440,9 +402,9 @@ priv fn Game.crafting_placement(mut g: Game, mut p: PlayerState, mut m: Menu, re
 priv fn Game.furnace_placement(mut g: Game, mut p: PlayerState, mut m: Menu, recipe: Recipe, placement: Placement, use_max: bool) -> PostPlace {
     let .Block(key) = m.slots[0].store else { return .Nothing }
     let input = g.block_stack(key, m.slots[0].index)
-    let matches = match recipe.kind {
-        .Cooking { ingredient, .. } => ingredient.test(input),
-        _ => false,
+    let matches: Option<bool> = match recipe.kind {
+        .Cooking { ingredient, .. } => .Some(ingredient.test(input)),
+        _ => .None,
     }
     let input_slots: Vec<u64> = [0]
     let slots_to_clear: Vec<u64> = [0, 2]
@@ -500,7 +462,7 @@ priv fn Game.place_recipe_in_menu(mut g: Game, mut p: PlayerState, mut m: Menu, 
         .Furnace | .BlastFurnace | .Smoker => g.furnace_placement(mut p, mut m, recipe, placement, use_max_items),
         _ => PostPlace.Nothing,
     }
-    if outcome is .PlaceGhost {
+    if outcome is .PlaceGhost && !p.kick_requested {
         g.emit(.PlaceGhostRecipe { player: p.id, container: m.container_id, display: display.to_u32() })
     }
 }

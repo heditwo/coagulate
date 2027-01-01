@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from harness.diff import parity_commands as commands, parity_lab, parity_map, parity_schedule
-from harness.diff.parity_fixtures import flat_steps
+from harness.diff.parity_fixtures import command_steps
 from harness.joinkit.wire import Tag
 
 
@@ -20,14 +20,7 @@ class CommandTest(unittest.TestCase):
     def prepare_lane(self):
         self.case, self.owners, self.read = parity_lab.prepare([self.row])
         self.index, = self.owners
-        self.steps = flat_steps(self.case)
-        for step in self.steps:
-            clock = "The game time is 50 tick(s)"
-            if step["input"] == "time query gametime":
-                step["output"] = clock
-            if step["kind"] == "join":
-                step["output"] = {"spawned": True, "whitelist": "Added Probe to the whitelist"}
-            step["end_game_time"] = clock
+        self.steps = command_steps(self.case)
         if "expect" not in self.steps[self.index]:
             self.steps[self.index]["output"] = "Probe has no tags"
         self.result = {"server": "java-ref", "scenario": self.case["name"], "steps": self.steps,
@@ -119,6 +112,104 @@ class CommandTest(unittest.TestCase):
             state.side_effect = ["minecraft:test_instance_block", "minecraft:air"]
             with self.assertRaisesRegex(ValueError, "floor"):
                 commands.verify_lane(Path("lane"), self.result)
+
+    def test_new_roots_support_only_safe_forms(self):
+        cases = (
+            ("fill", "execute", "fill 8 65 8 8 65 8 minecraft:stone", True),
+            ("fill", "execute", "fill 8 65 8 8 65 8 minecraft:stone destroy", True),
+            ("clone", "execute", "clone 8 65 8 8 65 8 8 65 8 replace force", True),
+            ("me", "execute", "me probe", True),
+            ("msg", "execute", "msg Probe probe", True),
+            ("tell", "redirect", "tell Probe probe", True),
+            ("w", "redirect", "w Probe probe", True),
+            ("random", "execute", "random reset *", True),
+            ("random", "execute", "random reset suite:probe 1 true", True),
+            ("random", "execute", "random value 1..2", False),
+            ("random", "execute", "random roll 1..2 suite:probe", True),
+            ("random", "execute", "random value 1..2 suite:probe", True),
+            ("random", "execute", "random roll 1..2", False),
+            ("rotate", "execute", "rotate Probe 0 0", True),
+            ("rotate", "execute", "rotate Probe facing 8 65 8", True),
+            ("defaultgamemode", "execute", "defaultgamemode survival", True),
+            ("datapack", "execute", "datapack list", True),
+            ("datapack", "execute", "datapack list available", True),
+            ("datapack", "execute", "datapack list enabled", True),
+            ("datapack", "execute", 'datapack create "probe" "probe"', True),
+            ("datapack", "execute", 'datapack enable "probe"', False),
+            ("datapack", "execute", 'datapack disable "probe"', False),
+            ("datapack", "execute", 'datapack enable "probe" after "probe"', False),
+        )
+        for entry, variant, command, expected in cases:
+            row = dict(self.row, entry=entry, variant=variant, id=f"command/{entry}/1/{variant}/{variant}",
+                       details=dict(self.row["details"], command=command))
+            with self.subTest(entry=entry, command=command):
+                self.assertEqual(commands.supported(row), expected)
+
+    def prepare_command(self, entry, variant, command):
+        self.row.update(entry=entry, variant=variant, id=f"command/{entry}/1/{variant}/{variant}")
+        self.row["details"]["command"] = command
+        self.prepare_lane()
+
+    def test_new_roots_scenario_setup_and_replies(self):
+        cases = (
+            ("fill", "execute", "fill 8 65 8 8 65 8 minecraft:stone", "Successfully filled 1 block(s)"),
+            ("fill", "execute", "fill 8 65 8 8 65 8 minecraft:stone destroy",
+             "Successfully filled 1 block(s)"),
+            ("clone", "execute", "clone 8 65 8 8 65 8 8 65 8 replace force",
+             "Successfully cloned 1 block(s)"),
+            ("me", "execute", "me probe", ""),
+            ("msg", "execute", "msg Probe probe", "You whisper to Probe: probe"),
+            ("tell", "redirect", "tell Probe probe", "You whisper to Probe: probe"),
+            ("w", "redirect", "w Probe probe", "You whisper to Probe: probe"),
+            ("random", "execute", "random reset *", "Reset 0 random sequence(s)"),
+            ("random", "execute", "random reset suite:probe", "Reset random sequence suite:probe"),
+            ("rotate", "execute", "rotate Probe 0 0", "Rotated Probe"),
+            ("defaultgamemode", "execute", "defaultgamemode survival", "The default game mode is now Survival Mode"),
+            ("datapack", "execute", "datapack list", "There are 1 data pack(s) enabled: vanilla"),
+            ("datapack", "execute", "datapack list available", "There are no more data packs available"),
+            ("datapack", "execute", "datapack list enabled", "There are 1 data pack(s) enabled: vanilla"),
+            ("datapack", "execute", 'datapack create "probe" "probe"',
+             "Created new empty pack with name 'probe'"),
+        )
+        for entry, variant, command, reply in cases:
+            with self.subTest(entry=entry, command=command):
+                self.prepare_command(entry, variant, command)
+                steps = self.case["steps"]
+                if entry == "fill" and command.endswith(" destroy"):
+                    index = steps.index(commands.DROP_SETUP)
+                    self.assertEqual(steps[index - 1], {"join": "Probe"})
+                    self.assertEqual(steps[index + 1], {"rcon": "time query gametime"})
+                else:
+                    self.assertNotIn(commands.DROP_SETUP, steps)
+                action, = [step for step in steps if step.get("note") == "command"]
+                self.assertEqual(action["rcon"], command)
+                self.steps[self.index]["output"] = reply
+                reads = self.read(self.case, self.owners, self.result)
+                self.assertEqual(reads, {(self.row["id"], "live", 0): reply})
+
+    def test_me_accepts_only_empty_reply_and_other_roots_require_a_reply(self):
+        self.prepare_command("me", "execute", "me probe")
+        self.steps[self.index]["output"] = ""
+        self.assertEqual(self.read(self.case, self.owners, self.result),
+                         {(self.row["id"], "live", 0): ""})
+        self.steps[self.index]["output"] = "Unknown command"
+        with self.assertRaises(ValueError):
+            self.read(self.case, self.owners, self.result)
+        self.prepare_command("tell", "redirect", "tell Probe probe")
+        self.steps[self.index]["output"] = ""
+        with self.assertRaisesRegex(ValueError, "vanilla rejected"):
+            self.read(self.case, self.owners, self.result)
+
+    def test_unsupported_new_root_forms_are_not_prepared(self):
+        for entry, variant, command in (
+                ("random", "execute", "random value 1..2"),
+                ("random", "execute", "random roll 1..2"),
+                ("datapack", "execute", 'datapack enable "probe"'),
+                ("datapack", "execute", 'datapack disable "probe"')):
+            self.row.update(entry=entry, variant=variant, id=f"command/{entry}/1/{variant}/{variant}")
+            self.row["details"]["command"] = command
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                parity_lab.prepare([self.row])
 
     def test_login_barriers_and_save_are_required(self):
         folder = Path("lane")

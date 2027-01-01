@@ -36,7 +36,7 @@ pub fn Game.create_map_stack(mut g: Game, origin_x: i32, origin_z: i32, scale: u
 
 /// EmptyMapItem.use: one empty map becomes a filled map of the player's block column, with the
 /// cartography sound from the player.
-pub fn Game.empty_map_use(mut g: Game, mut p: PlayerState, slot: u64, main_hand: bool, item: u32) -> Interaction {
+pub fn Game.empty_map_use(mut g: Game, mut level: world.Level, mut p: PlayerState, slot: u64, main_hand: bool, item: u32) -> Interaction {
     let held = p.inventory.get(slot)
     if !p.has_infinite_materials() {
         let left = held.clone()
@@ -44,7 +44,7 @@ pub fn Game.empty_map_use(mut g: Game, mut p: PlayerState, slot: u64, main_hand:
         p.inventory.set(slot, if left.count <= 0 { component.Stack.empty() } else { left })
     }
     g.award_used(mut p, component.Stack.of(item, 1))
-    let seed = g.random.next_long()
+    let seed = level.sound_seeds.next_long()
     g.emit(.SoundFromPlayer { player: p.id, sound: sound_id_of("minecraft:ui.cartography_table.take_result") ?? 0, category: SOUND_SOURCE_PLAYERS, volume: 1.0, pitch: 1.0, seed })
     let map = g.create_map_stack(p.x.floor().to_i32(), p.z.floor().to_i32(), 0, p.dimension)
     if p.inventory.get(slot).is_empty() {
@@ -54,9 +54,7 @@ pub fn Game.empty_map_use(mut g: Game, mut p: PlayerState, slot: u64, main_hand:
     let rest = map.clone()
     let infinite = p.has_infinite_materials()
     if !p.inventory.add_at(g.items, .None, mut rest, infinite) || !rest.is_empty() {
-        // Player.drop(map, false, SERVER_ONLY): the swing goes to the player too.
-        let _ = g.swing(mut p, true, SwingAnimation {}, true)
-        g.drop_item(mut p, map, false)
+        g.drop_item_server_only(mut p, map, false)
     }
     let _ = main_hand
     .Success
@@ -64,7 +62,7 @@ pub fn Game.empty_map_use(mut g: Game, mut p: PlayerState, slot: u64, main_hand:
 
 /// mapMatcher with Inventory.contains: a filled map of this id in any slot.
 priv fn Game.carries_map(g: Game, p: PlayerState, id: i32) -> bool {
-    for i in 0..SLOT_OFFHAND + 1 {
+    for i in 0..CONTAINER_SIZE {
         if g.map_id_of(p.inventory.get(i)) == .Some(id) { return true }
     }
     false
@@ -104,34 +102,54 @@ priv fn Game.static_map_icons(g: Game, st: component.Stack) -> Vec<(str, u32, f6
     out
 }
 
-/// Inventory.tick for the maps (ItemStack.inventoryTick of MapItem): every map in the 36 main
-/// slots ticks its holders, and the selected one scans the world when it is not locked. The
-/// other players are `viewers` of the holder checks.
-pub fn Game.map_inventory_tick(mut g: Game, mut cx: blocks.Context, mut level: world.Level, player: u64) {
-    if g.map_data.is_empty() { return }
-    let .Some(pv) = g.players.get_view(player) else { return }
+/// ItemStack.inventoryTick of MapItem for the maps a player carries: Player.aiStep's
+/// Inventory.tick first (the 36 main slots, the selected one as MAINHAND), then the
+/// EntityEquipment.tick of LivingEntity.aiStep (the equipment slots in EquipmentSlot order,
+/// offhand first). Every map
+/// ticks its holders; a map in a hand scans the world when it is not locked. The other players
+/// are `viewers` of the holder checks.
+///
+/// The ticks start at position `from` of that slot order. With `load_missing`, a scan that
+/// reaches a chunk the level does not hold leaves that slot's map as it was and answers the
+/// position and the chunk: the server loads the chunk (level.getChunk) and calls again from there.
+pub fn Game.map_inventory_tick(mut g: Game, mut cx: blocks.Context, mut level: world.Level, player: u64, from: u64, load_missing: bool) -> Option<(u64, i32, i32)> {
+    if g.map_data.is_empty() { return .None }
+    let .Some(pv) = g.players.get_view(player) else { return .None }
     let p = pv.to_owned()
-    for i in 0..36u64 {
-        let st = p.inventory.get(i)
-        let .Some(id) = g.map_id_of(st) else { continue }
-        let .Some(found) = g.map_data.remove(id) else { continue }
-        let m = found
-        let viewers: Vec<MapViewer> = []
-        for (_, other) in g.players.entries() { viewers.push(g.map_viewer(other, id)) }
-        let me = g.map_viewer(p, id)
-        m.tick_carried_by(me, viewers, .None, g.game_time, g.static_map_icons(st))
-        if !m.locked && i == p.inventory.selected {
-            m.scan(cx, mut level, p.id, p.combat.name, p.x, p.z, g.game_time)
-        }
-        g.map_data.insert(id, m)
+    let order: Vec<u64> = [i for i in 0..36u64]
+    for i in [SLOT_OFFHAND, SLOT_FEET, SLOT_LEGS, SLOT_CHEST, SLOT_HEAD, SLOT_BODY, SLOT_SADDLE] { order.push(i) }
+    for k in from..order.len() {
+        let i = order[k]
+        let hand = if k < 36 { i == p.inventory.selected } else { i == SLOT_OFFHAND }
+        if g.map_slot_tick(mut cx, mut level, p, i, hand, load_missing) is .Some((chunk_x, chunk_z)) { return .Some((k, chunk_x, chunk_z)) }
     }
+    .None
+}
+
+priv fn Game.map_slot_tick(mut g: Game, mut cx: blocks.Context, mut level: world.Level, p: PlayerState, i: u64, hand: bool, load_missing: bool) -> Option<(i32, i32)> {
+    let st = p.inventory.get(i)
+    let id = g.map_id_of(st)?
+    let found = g.map_data.remove(id)?
+    let m = found
+    let before = m.clone()
+    let viewers: Vec<MapViewer> = []
+    for (_, other) in g.players.entries() { viewers.push(g.map_viewer(other, id)) }
+    m.tick_carried_by(g.map_viewer(p, id), viewers, .None, g.game_time, g.static_map_icons(st))
+    let missing = if !m.locked && hand { m.scan(cx, mut level, p.id, p.combat.name, p.x, p.z, g.game_time, load_missing) } else { .None }
+    g.map_data.insert(id, if missing.is_some() { before } else { m })
+    missing
 }
 
 /// ServerPlayer.synchronizeSpecialItemUpdates for every slot: the map updates for the player.
 pub fn Game.map_sync(mut g: Game, p: PlayerState) {
     if g.map_data.is_empty() { return }
-    for i in 0..SLOT_OFFHAND + 1 {
-        let .Some(id) = g.map_id_of(p.inventory.get(i)) else { continue }
+    for i in 0..CONTAINER_SIZE {
+        // MapItem.getSavedData reads MAP_ID of any item, not only filled maps.
+        let st = p.inventory.get(i)
+        if st.is_empty() { continue }
+        let .Some(tag) = g.items.get(st, vanilla.id.data_component_type.MAP_ID) else { continue }
+        let .Some(raw) = tag.as_i64() else { continue }
+        let id = raw.to_i32()
         let .Some(found) = g.map_data.remove(id) else { continue }
         let m = found
         let update = m.next_update(id, p.id)

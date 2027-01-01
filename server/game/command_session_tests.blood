@@ -1,0 +1,147 @@
+namespace coagulate.game
+
+priv const LAB_FLAT: str = r#"{"layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:stone","height":2},{"block":"minecraft:dirt","height":1},{"block":"minecraft:grass_block","height":1}],"biome":"minecraft:plains"}"#
+
+/// The captures, their command rows and the first 16 hex digits of their SHA-256: a capture that
+/// is added, removed or changed (also only in its waits) fails the tests until this list says so.
+priv const WORLD_SESSIONS: [(str, u64, str); 13] = [
+    ("world_blocks.jsonl", 77, "c14a276dbf0197fe"), ("world_entities.jsonl", 68, "8c7edbe8fe87cfb9"),
+    ("world_execute.jsonl", 71, "ead9e703262e8225"),
+    ("world_functions.jsonl", 37, "cd948b91474810db"), ("world_items.jsonl", 43, "2ca88032f74e11a7"),
+    ("world_lootitems.jsonl", 98, "27e25c28245cf859"), ("world_mobs.jsonl", 69, "d7607bf3d9754040"),
+    ("world_place.jsonl", 35, "800693a3e4a1fc13"), ("world_player.jsonl", 61, "723de8a83d4ceb12"),
+    ("world_player2.jsonl", 70, "c487a9177d0d0524"),
+    ("world_player3.jsonl", 53, "94d1847acfbcc7e8"),
+    ("world_player4.jsonl", 43, "c337068a8cea4a10"),
+    ("world_state.jsonl", 75, "9150bbd856c66ed3"),
+]
+
+/// The rows checked and the mismatches of the world sessions that `pick` selects by file name.
+priv fn run_world_sessions(pick: (str) -> bool) -> (u64, u64) needs { std.sys.Env, std.sys.Fs, blocks.Host } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.Overflow } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return (0, 0) }
+    let dir = "$home/.cache/coagulate/commands-lab/seq"
+    if !std.sys.Fs.exists(dir)? { return (0, 0) }
+    let checked: u64 = 0
+    let bad: u64 = 0
+    let seen: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        let name = entry.name.clone()
+        if !name.starts_with("world_") || !name.ends_with(".jsonl") { continue }
+        let pinned: Vec<(u64, str)> = []
+        for e in WORLD_SESSIONS { if e.0 == name { pinned.push((e.1, e.2.clone())) } }
+        assert pinned.len() == 1
+        seen.push(name.clone())
+        if !pick(name) { continue }
+        let text = std.sys.Fs.read_text(std.path.join(dir, name))?
+        let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+        assert digest[0..16] == pinned[0].1
+        let .Ok(flat) = coagulate.flat.parse_settings(LAB_FLAT) else { assert false; return (0, 0) }
+        // A capture that starts with "#datapacks <name>" ran with the pack commands-lab/dpw/<name> in
+        // the world's datapacks folder; the world here reads it from commands-lab/dpw-world.
+        // The lab's server.properties: level-seed, max-players and difficulty.
+        let pack_world: str = if text.starts_with("[\"#datapacks ") { "$home/.cache/coagulate/commands-lab/dpw-world" } else { "" }
+        let w = World.new(Settings { seed: 123456789, max_players: 20, difficulty: 0, world_dir: pack_world.clone() }, coagulate.flat.World.new(flat))
+        if !pack_world.is_empty() {
+            let started = w.datapack_start(PackStart { existing: .None, initial_enabled: "vanilla", initial_disabled: "", function_level: 2 })
+            assert started.problem.is_none()
+        }
+        let out: Vec<Outgoing> = []
+        let now: u64 = 0
+        let before = checked
+        for line in text.lines() {
+            if line.is_empty() { continue }
+            let pair = std.json.decode<Vec<str>>(line)?
+            assert pair.len() == 2
+            if pair[0].starts_with("#datapacks ") { continue }
+            // The game time of the capture before a command that prints it (it depends on how long
+            // the vanilla server took to start).
+            if pair[0].starts_with("#gametime ") {
+                let t = pair[0][10..].parse_i64()?
+                w.core.game_time = t
+                for li in 0..w.levels.len() { w.levels[li].level.game_time = t }
+                continue
+            }
+            // A player that joined the vanilla server (an offline-mode bot), then the capture's pause.
+            if pair[0].starts_with("#join ") {
+                assert pair[1].is_empty()
+                let name: str = pair[0][6..].clone()
+                let token = w.players.len() + 1
+                w.join(token, coagulate.session.Joined { name: name.clone(), uuid: core.offline_uuid(name), view_distance: 4 }, now, mut out)
+                let i = w.players.len() - 1
+                w.players[i].loaded = true
+                w.players[i].client_load_timer = 0
+                w.gameplay_sync(i)
+                for _ in 0..60 {
+                    now += 50
+                    w.tick(now, mut out)
+                }
+                continue
+            }
+            // A pause in the capture, where vanilla's chunk loading caught up.
+            if pair[0].starts_with("#wait ") {
+                // A malformed count fails the test.
+                let ticks = pair[0][6..].parse_u64()?
+                assert ticks > 0 && pair[1].is_empty()
+                for _ in 0..ticks {
+                    now += 50
+                    w.tick(now, mut out)
+                }
+                continue
+            }
+            let got = provide { coagulate.game.EntityHost } { w.perform_command(pair[0]) }
+            // As tick.blood's request handling: send_state_changes sends the disconnects that the
+            // command asked for, and those players leave.
+            w.send_disconnects(mut out)
+            checked += 1
+            if got != pair[1] {
+                bad += 1
+                dbg("$name: ${pair[0]}\n   vanilla: ${pair[1]}\n   coagulate: $got")
+            }
+        }
+        assert checked - before == pinned[0].0
+    }
+    for e in WORLD_SESSIONS { assert seen.any({ n => n == e.0 }) }
+    dbg("checked $checked, mismatches $bad")
+    (checked, bad)
+}
+
+@timeout(ms: 600000)
+test "world command sessions match vanilla" {
+    provide { std.sys.Host, blocks.Host.Quiet } {
+        let (_, bad) = run_world_sessions({ (n: str) -> bool => n != "world_lootitems.jsonl" && n != "world_mobs.jsonl" && n != "world_player2.jsonl" && n != "world_player.jsonl" && n != "world_player4.jsonl" })?
+        assert bad == 0
+    }
+}
+
+// pkg/loot has no set_attributes, set_contents, copy_custom_data, set_banner_pattern,
+// set_fireworks, set_firework_explosion, set_book_cover, set_written_book_pages,
+// set_writable_book_pages, toggle_tooltips or set_custom_model_data yet (board #5800).
+@timeout(ms: 600000)
+test "gap: loot functions on /loot match the vanilla world session" {
+    provide { std.sys.Host, blocks.Host.Quiet } {
+        let (_, bad) = run_world_sessions({ (n: str) -> bool => n == "world_lootitems.jsonl" })?
+        assert bad == 0
+    }
+}
+
+// pkg/entity's look_at_from rounds Mth.RAD_TO_DEG in two steps (#5823), entity Tags save in
+// insertion order instead of HashSet order (#5824), and pkg/nbt keeps -0.0 floats that
+// FloatTag.valueOf makes 0.0 (#5823).
+@timeout(ms: 600000)
+test "gap: mob and player rotations and tags match the vanilla world sessions" {
+    provide { std.sys.Host, blocks.Host.Quiet } {
+        let (_, bad) = run_world_sessions({ (n: str) -> bool => n == "world_mobs.jsonl" || n == "world_player2.jsonl" })?
+        assert bad == 0
+    }
+}
+
+// A kicked player leaves the player list at once (send_state_changes after the command); vanilla
+// removes it in the next tick's connection tick, so a command right after the kick still lists it
+// (board #5845). Player.killedEntity does not award the minecraft.killed:<type> statistic (#5846).
+@timeout(ms: 600000)
+test "gap: kicks and kill statistics match the vanilla player sessions" {
+    provide { std.sys.Host, blocks.Host.Quiet } {
+        let (_, bad) = run_world_sessions({ (n: str) -> bool => n == "world_player.jsonl" || n == "world_player4.jsonl" })?
+        assert bad == 0
+    }
+}

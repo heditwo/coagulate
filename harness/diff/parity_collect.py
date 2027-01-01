@@ -1,15 +1,29 @@
 """Retry archive and report transfers without restarting the lab."""
 
 import argparse
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import time
 
 
 def upload(run, remote, deadline):
+    sources = [str(run / "source.tar")]
+    # The lab host has no ledger. Send only the columns needed by resolve_classes.
+    ledger = Path.home() / ".local/share/coagulate/ledger.sqlite"
+    if ledger.is_file() and (run / "source.tar").is_file():
+        snapshot = run / "classes.sqlite"
+        with (closing(sqlite3.connect(ledger.as_uri() + "?mode=ro", uri=True)) as source,
+              closing(sqlite3.connect(snapshot)) as target):
+            target.execute("DROP TABLE IF EXISTS classes")
+            target.execute("CREATE TABLE classes (name TEXT, owner TEXT, status TEXT)")
+            target.executemany("INSERT INTO classes VALUES (?, ?, ?)", source.execute("SELECT name, owner, status FROM classes"))
+            target.commit()
+        sources.append(str(snapshot))
     command = ["rsync", "--mkpath", "--timeout=60", "-a", "--checksum",
-               str(run / "source.tar"), f"hedi@x570:{remote}/"]
+               *sources, f"hedi@x570:{remote}/"]
     return transfer(command, min(deadline, time.time() + 300), "Archive")
 
 

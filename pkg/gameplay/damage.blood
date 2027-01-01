@@ -149,6 +149,7 @@ pub fn Game.hurt_player(mut g: Game, mut level: world.Level, mut p: PlayerState,
     }
     if p.abilities_invulnerable() && !src.is("minecraft:bypasses_invulnerability") { return false }
     if p.dead_or_dying() { return false }
+    g.emit(.RemoveShoulder { player: p.id })
     let damage = amount0
     if src.scales_with_difficulty() {
         let d = g.rules.difficulty
@@ -173,6 +174,22 @@ pub fn item_is(st: component.Stack, tag: str) -> bool {
     vanilla.config.tag_entries(reg, t).contains(st.item)
 }
 
+/// Entity.lavaHurt of a player: 4 lava damage, then the burn sound when it hurt.
+pub fn Game.lava_hurt(mut g: Game, mut level: world.Level, player: u64) -> bool {
+    let .Some(found) = g.take_player(player) else { return false }
+    let p = found
+    let hurt = g.hurt_player(mut level, mut p, damage_of("minecraft:lava"), 4.0)
+    if hurt {
+        if sound_id_of("minecraft:entity.generic.burn") is .Some(sid) {
+            let pitch = 2.0 + p.random.next_float() * 0.4
+            g.sound_at_player(p, sid, 0.4, pitch, 0)
+        }
+    }
+    g.flush_living(mut p)
+    g.put_player(p)
+    hurt
+}
+
 /// LivingEntity.hurtServer.
 priv fn Game.living_hurt(mut g: Game, mut level: world.Level, mut p: PlayerState, src: DamageSource, amount: f32) -> bool {
     if g.player_invulnerable_to(p, src) || p.dead_or_dying() { return false }
@@ -180,7 +197,7 @@ priv fn Game.living_hurt(mut g: Game, mut level: world.Level, mut p: PlayerState
     let damage = std.f32.max(amount, 0.0)
     let original = damage
     let blocking_with = g.blocking_item(p)
-    let blocked_amount = g.apply_item_blocking(mut p, src, damage)
+    let blocked_amount = g.apply_item_blocking(mut level, mut p, src, damage)
     let blocked = blocked_amount.is_some()
     if blocked_amount is .Some(b) { damage -= b }
     if src.is("minecraft:is_freezing") && player_type_is("minecraft:freeze_hurts_extra_types") { damage *= 5.0 }
@@ -192,27 +209,23 @@ priv fn Game.living_hurt(mut g: Game, mut level: world.Level, mut p: PlayerState
     let full = true
     if p.combat.damage_cooldown.to_f32() > 10.0 && !src.is("minecraft:bypasses_cooldown") {
         if damage <= p.combat.last_hurt { return false }
-        g.actually_hurt(mut p, src, damage - p.combat.last_hurt)
+        g.actually_hurt(mut level, mut p, src, damage - p.combat.last_hurt)
         p.combat.last_hurt = damage
         full = false
     } else {
         p.combat.last_hurt = damage
         p.combat.damage_cooldown = 20
-        g.actually_hurt(mut p, src, damage)
+        g.actually_hurt(mut level, mut p, src, damage)
         p.combat.hurt_time = 10
     }
     p.resolve_responsible(src)
     let marked = false
     if full {
         let blocks = if blocking_with is .Some(st) { component.blocks_attacks_of(g.items, st) } else { Option<component.BlocksAttacks>.None }
-        if blocked && blocks.is_some() {
+        // A broken stack loses its components. Disabling leaves the original stack intact.
+        if blocked && blocks.is_some() && !(p.using_item && p.use_item.is_empty()) {
             if blocks is .Some(b) {
-                if b.block_sound is .Some(sd) {
-                    if sound_holder_id(sd) is .Some(sid) {
-                        let pitch = 0.8 + g.random.next_float() * 0.4
-                        g.sound_at_player(p, sid, 1.0, pitch, 0)
-                    }
-                }
+                g.blocking_sound(mut level, p, b.block_sound, 1.0)
             }
         } else {
             g.emit_damage_event(p, src)
@@ -317,9 +330,9 @@ priv fn Game.default_knockback(mut g: Game, mut p: PlayerState, src: DamageSourc
         xd = sx - p.x
         zd = sz - p.z
     }
-    g.knockback(mut p, 0.4, xd, zd)
+    g.knockback(mut p, 0.4f32.to_f64(), xd, zd)
     if !blocked {
-        p.combat.hurt_dir = (core.mth_atan2(zd, xd) * 180.0 / std.f64.PI - p.yaw.to_f64()).to_f32()
+        p.combat.hurt_dir = (core.mth_atan2(zd, xd) * (180.0f32 / std.f32.PI).to_f64() - p.yaw.to_f64()).to_f32()
         g.emit(.HurtAnimation { player: p.id, yaw: p.combat.hurt_dir })
     }
 }
@@ -348,7 +361,7 @@ pub fn Game.knockback(mut g: Game, mut p: PlayerState, power0: f64, xd0: f64, zd
 priv const STAT_DAMAGE_LIMIT: f32 = 3.4028235E37
 
 /// Player.actuallyHurt.
-priv fn Game.actually_hurt(mut g: Game, mut p: PlayerState, src: DamageSource, dmg0: f32) {
+priv fn Game.actually_hurt(mut g: Game, mut level: world.Level, mut p: PlayerState, src: DamageSource, dmg0: f32) {
     if g.player_invulnerable_to(p, src) { return }
     let dmg = g.damage_after_armor(mut p, src, dmg0)
     dmg = g.damage_after_magic(mut p, src, dmg)
@@ -358,7 +371,7 @@ priv fn Game.actually_hurt(mut g: Game, mut p: PlayerState, src: DamageSource, d
     if absorbed > 0.0 && absorbed < STAT_DAMAGE_LIMIT { g.award_damage_stat(mut p, "damage_absorbed", absorbed) }
     if rest != 0.0 {
         p.cause_food_exhaustion(damage_type(src.kind).exhaustion)
-        g.record_damage(mut p, src, rest)
+        g.record_damage(mut level, mut p, src, rest)
         p.set_health(p.health - rest)
         if rest < STAT_DAMAGE_LIMIT { g.award_damage_stat(mut p, "damage_taken", rest) }
     }
@@ -451,15 +464,15 @@ pub fn equipment_break_event(slot: EquipmentSlot) -> u8 {
 
 /// LivingEntity.getItemBlockingWith: the used item with blocks_attacks after its block delay.
 pub fn Game.blocking_item(g: Game, p: PlayerState) -> Option<component.Stack> {
-    if !p.using_item { return .None }
+    if !p.using_item || p.use_item.is_empty() { return .None }
     let .Some(b) = component.blocks_attacks_of(g.items, p.use_item) else { return .None }
     let elapsed = g.use_duration(p.use_item) - p.use_remaining
-    if elapsed >= (b.block_delay_seconds * 20.0).round().to_i32() { return .Some(p.use_item.clone()) }
+    if elapsed >= core.java_f2i((b.block_delay_seconds * 20.0).round()) { return .Some(p.use_item.clone()) }
     .None
 }
 
 /// LivingEntity.applyItemBlocking with BlocksAttacks.resolveBlockedDamage and hurtBlockingItem.
-priv fn Game.apply_item_blocking(mut g: Game, mut p: PlayerState, src: DamageSource, damage: f32) -> Option<f32> {
+pub fn Game.apply_item_blocking(mut g: Game, mut level: world.Level, mut p: PlayerState, src: DamageSource, damage: f32) -> Option<f32> {
     let .Some(with) = g.blocking_item(p) else { return .None }
     let .Some(b) = component.blocks_attacks_of(g.items, with) else { return .None }
     if b.bypassed_by is .Some(set) {
@@ -489,15 +502,18 @@ priv fn Game.apply_item_blocking(mut g: Game, mut p: PlayerState, src: DamageSou
     let blocked = resolve_blocked(b, src, damage, angle)
     // BlocksAttacks.hurtBlockingItem.
     g.award_used(mut p, with)
-    let item_damage = if (blocked ?? 0.0) < b.item_damage_threshold { 0 } else { (b.item_damage_base + b.item_damage_factor * (blocked ?? 0.0)).floor().to_i32() }
+    let absorbed = blocked ?? 0.0
+    let item_damage = if absorbed < b.item_damage_threshold { 0 } else { core.floor_f32(b.item_damage_base + b.item_damage_factor * absorbed) }
     if item_damage > 0 {
         let slot: EquipmentSlot = if p.using_main_hand { .MainHand } else { .OffHand }
         g.hurt_and_break_slot(mut p, slot, item_damage)
+        // The reference keeps the hand and the item in use on the same stack.
+        p.use_item = p.inventory.get(if p.using_main_hand { p.inventory.selected } else { SLOT_OFFHAND })
     }
     if blocked is .Some(amount) {
         if !src.is("minecraft:is_projectile") {
             if src.direct is .Some(d) {
-                if d.living { g.block_using_item(mut p, d, damage, amount >= damage) }
+                if d.living { g.block_using_item(mut level, mut p, d, damage, amount >= damage) }
             }
         }
     }
@@ -529,9 +545,12 @@ priv fn resolve_blocked(b: component.BlocksAttacks, src: DamageSource, dealt: f3
 
 /// Player.blockUsingItem: the attacker's blockedByItem, then the attacker's weapon can disable
 /// the shield.
-priv fn Game.block_using_item(mut g: Game, mut p: PlayerState, attacker: SourceEntity, damage: f32, fully: bool) {
+priv fn Game.block_using_item(mut g: Game, mut level: world.Level, mut p: PlayerState, attacker: SourceEntity, damage: f32, fully: bool) {
     g.attacker_blocked_by_item(mut p, attacker, damage, fully)
     let seconds = attacker.disable_blocking_seconds
+    if attacker.player is .Some(id) {
+        if g.players.get_view(id) is .Some(source) { seconds = source.seconds_to_disable_blocking(g.items) }
+    }
     let .Some(with) = g.blocking_item(p) else { return }
     let .Some(b) = component.blocks_attacks_of(g.items, with) else { return }
     if seconds <= 0.0 { return }
@@ -540,12 +559,15 @@ priv fn Game.block_using_item(mut g: Game, mut p: PlayerState, attacker: SourceE
     if ticks <= 0 { return }
     g.add_cooldown(mut p, cooldown_group(g.items, with), ticks)
     g.stop_using_item(mut p)
-    if b.disabled_sound is .Some(sd) {
-        if sound_holder_id(sd) is .Some(sid) {
-            let pitch = 0.8 + g.random.next_float() * 0.4
-            g.sound_at_player(p, sid, 0.8, pitch, 0)
-        }
-    }
+    g.blocking_sound(mut level, p, b.disabled_sound, 0.8)
+}
+
+priv fn Game.blocking_sound(mut g: Game, mut level: world.Level, p: PlayerState, holder: Option<nbt.Tag>, volume: f32) {
+    let .Some(sd) = holder else { return }
+    let .Some(sound) = sound_holder_id(sd) else { return }
+    let pitch: f32 = 0.8 + level.rng.next_float() * 0.4
+    let seed = level.sound_seeds.next_long()
+    g.emit_world(.Sound { sound, category: 7, x: p.x, y: p.y, z: p.z, volume, pitch, seed, except: 0 })
 }
 
 /// LivingEntity.checkTotemDeathProtection.
@@ -567,9 +589,11 @@ priv fn Game.check_totem(mut g: Game, mut level: world.Level, mut p: PlayerState
 }
 
 /// CombatTracker.recordDamage.
-priv fn Game.record_damage(mut g: Game, mut p: PlayerState, src: DamageSource, damage: f32) {
+priv fn Game.record_damage(mut g: Game, mut level: world.Level, mut p: PlayerState, src: DamageSource, damage: f32) {
     g.recheck_combat(mut p)
-    let fell_from = if p.combat.on_climbable { "other_climbable" } else if p.combat.in_water { "water" } else { "" }
+    // FellFromLocation.getCurrentFellFromLocation reads the block at lastClimbablePos now.
+    let climbable: Option<u32> = match p.combat.last_climbable { .Some((x, y, z)) => .Some(level.block_at(x, y, z)), .None => .None }
+    let fell_from = combat.fell_from_location(climbable, p.combat.in_water)
     p.combat.entries.push(CombatEntry { source: src.clone(), damage, fell_from, fall_distance: p.fall_distance.to_f32() })
     p.combat.last_damage_time = p.combat.tick_count
     p.combat.taking_damage = true
@@ -583,11 +607,20 @@ priv fn Game.record_damage(mut g: Game, mut p: PlayerState, src: DamageSource, d
 }
 
 /// Player.causeFallDamage and LivingEntity.causeFallDamage: the server gives the fall distance
-/// when the player lands. `multiplier` comes from the block (Block.fallOn).
-pub fn Game.cause_fall_damage(mut g: Game, mut level: world.Level, player: u64, fall_distance: f64, multiplier: f32) -> bool {
+/// when the player lands. `landed_from` is the fall distance at the landing, `fall_distance` and
+/// `multiplier` come from the block (Block.fallOn).
+pub fn Game.cause_fall_damage(mut g: Game, mut level: world.Level, player: u64, landed_from: f64, fall_distance: f64, multiplier: f32) -> bool {
+    g.cause_fall_damage_from(mut level, player, landed_from, fall_distance, multiplier, damage_of("minecraft:fall"))
+}
+
+/// Game.cause_fall_damage with the damage source of the block (PointedDripstoneBlock.fallOn: stalagmite).
+pub fn Game.cause_fall_damage_from(mut g: Game, mut level: world.Level, player: u64, landed_from: f64, fall_distance: f64, multiplier: f32, src: DamageSource) -> bool {
     let .Some(found) = g.take_player(player) else { return false }
     let p = found
-    let hurt = g.player_fall_damage(mut level, mut p, fall_distance, multiplier, damage_of("minecraft:fall"))
+    // LivingEntity.checkFallDamage: onChangedBlock (frost walker on landing) comes before
+    // Block.fallOn; the server sends the landing particles (World.player_landing_particles).
+    g.run_location_changed(mut level, mut p)
+    let hurt = g.player_fall_damage(mut level, mut p, fall_distance, multiplier, src)
     g.flush_living(mut p)
     g.put_player(p)
     hurt
@@ -596,8 +629,15 @@ pub fn Game.cause_fall_damage(mut g: Game, mut level: world.Level, player: u64, 
 pub fn Game.player_fall_damage(mut g: Game, mut level: world.Level, mut p: PlayerState, fall_distance: f64, multiplier: f32, src: DamageSource) -> bool {
     if p.may_fly() { return false }
     g.award_fall_stat(mut p, fall_distance)
-    let dmg = p.fall_damage_amount(fall_distance, multiplier)
+    // LivingEntity.causeFallDamage: a wind charge's own impulse counts only below the impact.
+    let effective = fall_distance
+    if p.impulse.impact is .Some(impact) {
+        effective = std.num.min(fall_distance, impact.y - p.y)
+        if effective <= 0.0 { p.reset_impulse() } else { p.try_reset_impulse() }
+    }
+    let dmg = p.fall_damage_amount(effective, multiplier)
     if dmg <= 0 { return false }
+    p.reset_impulse()
     let sound = if dmg > 4 { "minecraft:entity.player.big_fall" } else { "minecraft:entity.player.small_fall" }
     if sound_id_of(sound) is .Some(sid) { g.player_sound(p, sid, 1.0, 1.0) }
     g.block_fall_sound(mut level, p)

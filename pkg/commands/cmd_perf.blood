@@ -5,26 +5,773 @@ pub fn cmd_perf<H: Host>(mut h: H, ctx: Context, src: Source) -> Result<i32, Fai
     match ctx.word(1) {
         "start" => {
             if h.metrics_recording() { return .Err(fail_tr("commands.perf.alreadyRunning", [])) }
-            h.start_metrics_recording()
+            h.start_metrics_recording(src)
             src.success(mut h, tr("commands.perf.started"), false)
             .Ok(0)
         },
         "stop" => {
             if !h.metrics_recording() { return .Err(fail_tr("commands.perf.notRunning", [])) }
-            let result = h.stop_metrics_recording()
-            if result.has_results {
-                let seconds = result.elapsed_ms.to_f64() / 1000.0
-                let tps = result.ticks.to_f64() / seconds
-                src.success(mut h, translatable("commands.perf.stopped", [.Str(core.java_fixed(seconds, 2)), .Int(result.ticks.to_i64()), .Str(core.java_fixed(tps, 2))]), false)
-            }
-            match result.report {
-                .Some(zip) => src.success(mut h, translatable("commands.perf.reportSaved", [.Str(zip)]), false),
-                .None => src.failure(mut h, tr("commands.perf.reportFailed")),
-            }
+            h.finish_metrics_recording()
             .Ok(0)
         },
         _ => .Err(fail_tr("command.failed", [])),
     }
+}
+
+/// PerfCommand.whenStopped: the summary that the recording sends to its source when it ends.
+pub fn perf_stopped<H: Host>(mut h: H, src: Source, elapsed_ms: i64, ticks: i32) {
+    let seconds = elapsed_ms.to_f64() / 1000.0
+    let tps = ticks.to_f64() / seconds
+    src.success(mut h, translatable("commands.perf.stopped", [.Str(core.java_fixed(seconds, 2)), .Int(ticks.to_i64()), .Str(core.java_fixed(tps, 2))]), false)
+}
+
+/// PerfCommand.saveResults: the saved report zip name, or None when report creation failed.
+pub fn perf_report_saved<H: Host>(mut h: H, src: Source, report: Option<str>) {
+    match report {
+        .Some(zip) => src.success(mut h, translatable("commands.perf.reportSaved", [.Str(zip.clone())]), false),
+        .None => src.failure(mut h, tr("commands.perf.reportFailed")),
+    }
+}
+
+/// FileUtil.findAvailableName's base name: FileUtil.sanitizeName of PerfCommand's
+/// "<date time>-<level name>-<version id>", cut to the 255 UTF-16 units of a file name minus ".zip".
+pub fn perf_report_base_name(date_time: str, level_name: str, version: str) -> str {
+    let out: str = ""
+    let units: u64 = 0
+    // ILLEGAL_FILE_CHARACTERS, then "." too.
+    let illegal: [u32] = [0x2f, 0x0a, 0x0d, 0x09, 0x00, 0x0c, 0x60, 0x3f, 0x2a, 0x5c, 0x3c, 0x3e, 0x7c, 0x22, 0x3a, 0x2e]
+    for c in "${date_time}-${level_name}-${version}".chars() {
+        units += if c >= 0x10000 { 2 } else { 1 }
+        if units > PERF_MAX_BASE_UNITS { break }
+        if (illegal.any { x => x == c }) { out.push("_") } else { std.text.push_scalar(mut out, c) }
+    }
+    out
+}
+
+priv const PERF_MAX_BASE_UNITS: u64 = 251
+
+/// One profiler path of a recording (ActiveProfiler.PathEntry): the path segments are joined by
+/// perf_path_separator.
+pub struct PerfPathEntry {
+    pub path: str
+    pub duration: i64
+    pub count: i64
+    pub counters: Vec<(str, i64)> = []
+}
+
+/// ProfileResults.PATH_SEPARATOR.
+pub fn perf_path_separator() -> str {
+    let out: str = ""
+    std.text.push_scalar(mut out, 0x1e)
+    out
+}
+
+/// ResultField.
+priv struct PerfResultField {
+    name: str
+    percentage: f64
+    global_percentage: f64
+    count: i64
+}
+
+/// ReportType.PROFILE nuggets.
+priv fn perf_nuggets() -> Vec<str> {
+    [
+        "I'd Rather Be Surfing",
+        "Shiny numbers!",
+        "Am I not running fast enough? :(",
+        "I'm working as hard as I can!",
+        "Will I ever be good enough for you? :(",
+        "Speedy. Zoooooom!",
+        "Hello world",
+        "40% better than a crash report.",
+        "Now with extra numbers",
+        "Now with less numbers",
+        "Now with the same numbers",
+        "You should add flames to things, it makes them go faster!",
+        "Do you feel the need for... optimization?",
+        "*cracks redstone whip*",
+        "Maybe if you treated it better then it'll have more motivation to work faster! Poor server.",
+    ]
+}
+
+/// "%0<width>d".
+priv fn perf_pad(value: i64, width: u64) -> str {
+    let digits: str = ""
+    let magnitude: i64 = if value < 0 { 0 - value } else { value }
+    std.text.push_i64(mut digits, magnitude)
+    let out: str = if value < 0 { "-" } else { "" }
+    let used: u64 = digits.len() + out.len()
+    if used < width {
+        for _ in 0..(width - used) { out.push("0") }
+    }
+    out.push(digits)
+    out
+}
+
+priv fn perf_name_cmp(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a.byte(i) < b.byte(i) { return Ordering.Less }
+        if a.byte(i) > b.byte(i) { return Ordering.Greater }
+    }
+    if a.len() < b.len() { Ordering.Less } else if a.len() > b.len() { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// ResultField.compareTo.
+priv fn perf_field_cmp(a: PerfResultField, b: PerfResultField) -> Ordering {
+    if b.percentage < a.percentage { return Ordering.Less }
+    if b.percentage > a.percentage { return Ordering.Greater }
+    perf_name_cmp(b.name, a.name)
+}
+
+priv fn perf_entry_duration(entries: [PerfPathEntry], path: str) -> i64 {
+    for e in entries {
+        if e.path == path { return e.duration }
+    }
+    0
+}
+
+priv fn perf_entry_count(entries: [PerfPathEntry], path: str) -> i64 {
+    for e in entries {
+        if e.path == path { return e.count }
+    }
+    0
+}
+
+/// FilledProfileResults.isDirectChild.
+priv fn perf_direct_child(path: str, candidate: str) -> bool {
+    if candidate.len() <= path.len() || !candidate.starts_with(path) { return false }
+    let separator: u8 = 0x1e
+    let i: u64 = path.len() + 1
+    while i < candidate.len() {
+        if candidate.byte(i) == separator { return false }
+        i += 1
+    }
+    true
+}
+
+/// FilledProfileResults.getTimes: the row of the path itself first, then its children by share.
+priv fn perf_times(entries: [PerfPathEntry], raw_path: str) -> Vec<PerfResultField> {
+    let global_time = perf_entry_duration(entries, "root")
+    let self_time = perf_entry_duration(entries, raw_path)
+    let self_count = perf_entry_count(entries, raw_path)
+    let result: Vec<PerfResultField> = []
+    let path: str = raw_path.clone()
+    if !path.is_empty() { path.push(perf_path_separator()) }
+    let total_time: i64 = 0
+    for e in entries {
+        if perf_direct_child(path, e.path) { total_time += e.duration }
+    }
+    let old_time: f32 = total_time.to_f32()
+    if total_time < self_time { total_time = self_time }
+    if global_time < total_time { global_time = total_time }
+    for e in entries {
+        if perf_direct_child(path, e.path) {
+            let time = e.duration.to_f64()
+            result.push(PerfResultField {
+                name: e.path[path.len()..e.path.len()].clone(),
+                percentage: time * 100.0 / total_time.to_f64(),
+                global_percentage: time * 100.0 / global_time.to_f64(),
+                count: e.count,
+            })
+        }
+    }
+    if total_time.to_f32() > old_time {
+        let unspecified = (total_time.to_f32() - old_time).to_f64() * 100.0
+        result.push(PerfResultField {
+            name: "unspecified",
+            percentage: unspecified / total_time.to_f64(),
+            global_percentage: unspecified / global_time.to_f64(),
+            count: self_count,
+        })
+    }
+    result.sort_by { a, b => perf_field_cmp(a, b) }
+    let rows: Vec<PerfResultField> = [PerfResultField {
+        name: raw_path.clone(),
+        percentage: 100.0,
+        global_percentage: total_time.to_f64() * 100.0 / global_time.to_f64(),
+        count: self_count,
+    }]
+    for f in result { rows.push(f.clone()) }
+    rows
+}
+
+/// FilledProfileResults.indentLine.
+priv fn perf_indent_line(mut out: str, depth: u64) {
+    out.push("[")
+    out.push(perf_pad(depth.to_i64(), 2))
+    out.push("] ")
+    for _ in 0..depth { out.push("|   ") }
+}
+
+/// Long division by a tick span; vanilla throws on zero, which loses the whole file, so the
+/// recorder never reaches it: a recording has at least one tick.
+priv fn perf_per_tick(value: i64, ticks: i32) -> i64 {
+    if ticks == 0 { 0 } else { value / ticks.to_i64() }
+}
+
+/// FilledProfileResults.appendProfilerResults.
+priv fn perf_append_tree(entries: [PerfPathEntry], ticks: i32, depth: u64, path: str, mut out: str) {
+    let rows = perf_times(entries, path)
+    for e in entries {
+        if e.path == path {
+            for (id, value) in e.counters {
+                perf_indent_line(mut out, depth)
+                out.push("#${id} ${value}/${perf_per_tick(value, ticks)}\n")
+            }
+        }
+    }
+    if rows.len() < 3 { return }
+    for i in 1..rows.len() {
+        let r = rows[i].clone()
+        perf_indent_line(mut out, depth)
+        let per_tick: f32 = if ticks == 0 { 0.0f32 } else { r.count.to_f32() / ticks.to_f32() }
+        out.push("${r.name}(${r.count}/${core.java_fixed(per_tick.to_f64(), 0)}) - ${core.java_fixed(r.percentage, 2)}%/${core.java_fixed(r.global_percentage, 2)}%\n")
+        if r.name != "unspecified" {
+            let child: str = path.clone()
+            child.push(perf_path_separator())
+            child.push(r.name)
+            perf_append_tree(entries, ticks, depth + 1, child, mut out)
+        }
+    }
+}
+
+/// FilledProfileResults.CounterCollector: a node of the counter tree, children as indexes.
+priv struct PerfCounterNode {
+    name: str
+    self_value: i64
+    total_value: i64
+    children: Vec<u64> = []
+}
+
+priv fn perf_counter_child(nodes: [PerfCounterNode], parent: u64, name: str) -> Option<u64> {
+    for c in nodes[parent].children {
+        if nodes[c].name == name { return .Some(c) }
+    }
+    .None
+}
+
+/// FilledProfileResults.appendCounterResults.
+priv fn perf_append_counter_node(nodes: [PerfCounterNode], index: u64, ticks: i32, depth: u64, mut out: str) {
+    let node = nodes[index].clone()
+    perf_indent_line(mut out, depth)
+    out.push("${node.name} total:${node.self_value}/${node.total_value} average: ${perf_per_tick(node.self_value, ticks)}/${perf_per_tick(node.total_value, ticks)}\n")
+    let order: Vec<u64> = [c for c in node.children]
+    order.sort_by { a, b => if nodes[b].total_value < nodes[a].total_value { Ordering.Less } else if nodes[b].total_value > nodes[a].total_value { Ordering.Greater } else { Ordering.Equal } }
+    for c in order { perf_append_counter_node(nodes, c, ticks, depth + 1, mut out) }
+}
+
+/// The "--- BEGIN COUNTER DUMP ---" section (empty when no path has a counter).
+priv fn perf_counter_dump(entries: [PerfPathEntry], ticks: i32) -> str {
+    let names: Vec<str> = []
+    for e in entries {
+        for (id, _) in e.counters {
+            if !names.contains(id) { names.push(id.clone()) }
+        }
+    }
+    if names.is_empty() { return "" }
+    names.sort_by { a, b => perf_name_cmp(a, b) }
+    let out: str = "--- BEGIN COUNTER DUMP ---\n\n"
+    for counter in names {
+        let nodes: Vec<PerfCounterNode> = [PerfCounterNode { name: "", self_value: 0, total_value: 0 }]
+        for e in entries {
+            for (id, value) in e.counters {
+                if id != counter { continue }
+                let at: u64 = 0
+                nodes[0].total_value += value
+                for segment in e.path.split(perf_path_separator()) {
+                    let next: u64 = match perf_counter_child(nodes, at, segment) {
+                        .Some(c) => c,
+                        .None => {
+                            nodes.push(PerfCounterNode { name: segment.clone(), self_value: 0, total_value: 0 })
+                            let created = nodes.len() - 1
+                            nodes[at].children.push(created)
+                            created
+                        },
+                    }
+                    at = next
+                    nodes[at].total_value += value
+                }
+                nodes[at].self_value += value
+            }
+        }
+        out.push("-- Counter: ${counter} --\n")
+        if !nodes[0].children.is_empty() { perf_append_counter_node(nodes, nodes[0].children[0], ticks, 0, mut out) }
+        out.push("\n\n")
+    }
+    out.push("--- END COUNTER DUMP ---\n\n")
+    out
+}
+
+/// FilledProfileResults.saveResults text, the content of every profiling.txt of the report:
+/// ReportType.PROFILE's header, the tick rate line, the profile dump and the counter dump.
+/// `nano_time` is System.nanoTime() at the time of the save: it picks the header comment.
+/// A tick span of zero is not possible for a recording, so the tick rate line is not guarded.
+pub fn perf_profile_text(entries: [PerfPathEntry], nano_time: i64, start_nano: i64, start_ticks: i32, end_nano: i64, end_ticks: i32) -> str {
+    let timespan = end_nano - start_nano
+    let tickspan = end_ticks - start_ticks
+    let nuggets = perf_nuggets()
+    let nugget_at = nano_time % nuggets.len().to_i64()
+    let nugget: str = if nugget_at < 0 { "Witty comment unavailable :(" } else { nuggets[nugget_at.to_u64()].clone() }
+    let out: str = "---- Minecraft Profiler Results ----\n// ${nugget}\n\n"
+    out.push("Version: ${vanilla.VERSION_ID}\n")
+    out.push("Time span: ${timespan / 1000000} ms\n")
+    out.push("Tick span: ${tickspan} ticks\n")
+    let rate: f32 = tickspan.to_f32() / (timespan.to_f32() / 1.0e9f32)
+    out.push("// This is approximately ${core.java_fixed(rate.to_f64(), 2)} ticks per second. It should be 20 ticks per second\n\n")
+    out.push("--- BEGIN PROFILE DUMP ---\n\n")
+    perf_append_tree(entries, tickspan, 0, "root", mut out)
+    out.push("--- END PROFILE DUMP ---\n\n")
+    out.push(perf_counter_dump(entries, tickspan))
+    out
+}
+
+/// MetricCategory, in declaration order (the categories of a dedicated server's recording).
+@derive(Copy, Eq)
+pub enum PerfCategory {
+    PathFinding
+    EventLoops
+    ConsecutiveExecutors
+    TickLoop
+    Jvm
+    Cpu
+}
+
+/// MetricCategory.getDescription.
+pub fn PerfCategory.description(c: PerfCategory) -> str {
+    match c {
+        .PathFinding => "pathfinding",
+        .EventLoops => "event-loops",
+        .ConsecutiveExecutors => "consecutive-executors",
+        .TickLoop => "ticking",
+        .Jvm => "jvm",
+        .Cpu => "cpu",
+    }
+}
+
+/// The order in which MetricsPersister.saveMetrics writes the category files: the iteration order
+/// of a HashMap keyed by the MetricCategory enum, whose hash is an identity hash. The order that
+/// a vanilla 26.4.1 server on Java 25 gave in the lab is fixed here.
+priv fn perf_categories() -> Vec<PerfCategory> {
+    [.PathFinding, .EventLoops, .Cpu, .TickLoop, .Jvm, .ConsecutiveExecutors]
+}
+
+/// A MetricSampler's recording: one value for each tick from `first_tick` on.
+pub struct PerfSampler {
+    pub name: str
+    pub category: PerfCategory
+    pub first_tick: i32
+    pub values: Vec<f64>
+}
+
+/// Util.sanitizeName with Identifier.validPathChar.
+priv fn perf_sanitize(value: str) -> str {
+    let out: str = ""
+    for c in value.chars() {
+        let lower: u32 = if c >= 0x41 && c <= 0x5a { c + 32 } else { c }
+        // '_', '-', 'a'-'z', '0'-'9', '/' and '.'.
+        let valid = lower == 0x5f || lower == 0x2d || (lower >= 0x61 && lower <= 0x7a) || (lower >= 0x30 && lower <= 0x39) || lower == 0x2f || lower == 0x2e
+        if valid {
+            std.text.push_scalar(mut out, lower)
+        } else {
+            out.push("_")
+            if c >= 0x10000 { out.push("_") }
+        }
+    }
+    out
+}
+
+/// StringEscapeUtils.escapeCsv.
+priv fn perf_csv_escape(value: str) -> str {
+    if !(value.contains(",") || value.contains("\"") || value.contains("\r") || value.contains("\n")) { return value.clone() }
+    "\"${value.replace("\"", "\"\"")}\""
+}
+
+/// CsvOutput: one line per row, CRLF line ends, the header first.
+pub fn perf_csv_text(headers: [str], rows: [Vec<str>]) -> str {
+    let out: str = ""
+    let lines: Vec<Vec<str>> = [[h.clone() for h in headers]]
+    for r in rows { lines.push(r.clone()) }
+    for line in lines {
+        let first = true
+        for field in line {
+            if !first { out.push(",") }
+            first = false
+            out.push(perf_csv_escape(field))
+        }
+        out.push("\r\n")
+    }
+    out
+}
+
+/// The csv text "null" of CsvOutput for a null cell.
+pub fn perf_csv_null() -> str { "[null]" }
+
+/// MetricsPersister.saveMetrics: "server/metrics/<category>.csv" for each category that has a
+/// sampler. The columns of a category follow the iteration order of the java.util.HashSet that
+/// the recorder copies its samplers into (by the hash of the sampler name); a tick that a sampler
+/// has no value for reads 0.0 (Int2DoubleMap's default).
+pub fn perf_metrics_files(samplers: [PerfSampler]) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
+    let names: Vec<str> = [s.name.clone() for s in samplers]
+    let slots: i64 = core.java_f2l(names.len().to_f32() / 0.75f32) + 1
+    let (order, _) = core.java_string_order_in(names, std.num.max(slots, 16).to_u64())
+    for category in perf_categories() {
+        let group: Vec<u64> = []
+        // The hash of an executor sampler that averages several levels counts the identity hashes
+        // of its delegates, so its place in the set is not known: the lab's order is the order of
+        // the samplers.
+        let by_name: bool = category == PerfCategory.ConsecutiveExecutors
+        let walk: Vec<u64> = if by_name { [] } else { order.clone() }
+        if by_name {
+            for i in 0..samplers.len() { walk.push(i) }
+        }
+        for i in walk {
+            if samplers[i].category == category { group.push(i) }
+        }
+        if group.is_empty() { continue }
+        let headers: Vec<str> = ["@tick"]
+        let first: i64 = samplers[group[0]].first_tick.to_i64()
+        let last: i64 = first + samplers[group[0]].values.len().to_i64() - 1
+        for i in group {
+            headers.push(samplers[i].name.clone())
+            let start = samplers[i].first_tick.to_i64()
+            first = std.num.min(first, start)
+            last = std.num.max(last, start + samplers[i].values.len().to_i64() - 1)
+        }
+        let rows: Vec<Vec<str>> = []
+        let tick = first
+        while tick <= last {
+            let row: Vec<str> = ["${tick}"]
+            for i in group {
+                let at = tick - samplers[i].first_tick.to_i64()
+                let value: f64 = if at >= 0 && at < samplers[i].values.len().to_i64() { samplers[i].values[at.to_u64()] } else { 0.0 }
+                row.push(core.java_double(value))
+            }
+            rows.push(row)
+            tick += 1
+        }
+        files.push(("server/metrics/${perf_sanitize(category.description())}.csv", perf_csv_text(headers, rows)))
+    }
+    files
+}
+
+/// MetricSampler.ValueIncreasedByPercentage(2.0F) on a sampler's values: the ticks where a value
+/// is at least three times the value before it. Only the "ticktime" sampler has a threshold.
+pub fn perf_deviation_ticks(first_tick: i32, values: [f64]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let previous: f64 = 0.0 - std.f64.INFINITY
+    for i in 0..values.len() {
+        let value = values[i]
+        let hit = if previous != 0.0 - std.f64.INFINITY && !(value <= previous) { (value - previous) / previous >= 2.0 } else { false }
+        previous = value
+        if hit { out.push(first_tick + i.to_i32()) }
+    }
+    out
+}
+
+/// DateTimeFormatter "yyyy-MM-dd_HH.mm.ss.SSS" of a deviation's timestamp.
+pub fn perf_deviation_stamp(year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32, milli: i32) -> str {
+    "${perf_pad(year.to_i64(), 4)}-${perf_pad(month.to_i64(), 2)}-${perf_pad(day.to_i64(), 2)}_${perf_pad(hour.to_i64(), 2)}.${perf_pad(minute.to_i64(), 2)}.${perf_pad(second.to_i64(), 2)}.${perf_pad(milli.to_i64(), 3)}"
+}
+
+/// A RecordedDeviation: the single-tick profile (perf_profile_text of that tick) that the
+/// recorder kept when the sampler's threshold test fired.
+pub struct PerfDeviation {
+    pub sampler: str
+    pub tick: i32
+    pub stamp: str
+    pub text: str
+}
+
+/// SystemReport.sizeInMiB, as the double that the "heap MiB" sampler records.
+pub fn perf_size_in_mib(bytes: i64) -> f64 {
+    (bytes.to_f32() / 1048576.0f32).to_f64()
+}
+
+/// SystemReport.sizeInMiB printed with "%.2f".
+pub fn perf_mib_text(bytes: i64) -> str {
+    core.java_fixed(perf_size_in_mib(bytes), 2)
+}
+
+/// SystemReport's "Process Loads" value.
+pub fn perf_process_loads(user_ms: i64, kernel_ms: i64, up_ms: i64) -> str {
+    let user = user_ms.to_f64() / 1000.0
+    let kernel = kernel_ms.to_f64() / 1000.0
+    let up = up_ms.to_f64() / 1000.0
+    let total = kernel + user
+    "Uptime: ${core.java_fixed(up, 0)}s, user: ${core.java_fixed(user, 0)}s (${core.java_fixed(user / up * 100.0, 2)}%), kernel: ${core.java_fixed(kernel, 0)}s (${core.java_fixed(kernel / up * 100.0, 2)}%), total: ${core.java_fixed(total, 0)}s (${core.java_fixed(total / up * 100.0, 2)}%)"
+}
+
+/// SystemReport's "available: %.2f, total: %.2f" storage value.
+pub fn perf_storage_text(usable: i64, total: i64) -> str {
+    "available: ${perf_mib_text(usable)}, total: ${perf_mib_text(total)}"
+}
+
+/// Runtime.freeMemory, totalMemory and maxMemory.
+pub struct PerfMemory {
+    pub free: i64
+    pub total: i64
+    pub max: i64
+}
+
+/// java.lang.management.MemoryUsage.
+pub struct PerfMemoryUsage {
+    pub init: i64
+    pub used: i64
+    pub committed: i64
+    pub max: i64
+}
+
+priv fn perf_usage_text(u: PerfMemoryUsage) -> str {
+    "init: ${perf_pad(u.init / 1048576, 3)}MiB, used: ${perf_pad(u.used / 1048576, 3)}MiB, committed: ${perf_pad(u.committed / 1048576, 3)}MiB, max: ${perf_pad(u.max / 1048576, 3)}MiB"
+}
+
+/// A data pack of PackRepository.displayPackList.
+pub struct PerfPack {
+    pub id: str
+    pub compatible: bool
+}
+
+priv fn perf_pack_list(packs: [PerfPack]) -> str {
+    let out: str = ""
+    for i in 0..packs.len() {
+        if i > 0 { out.push(", ") }
+        out.push(packs[i].id)
+        if !packs[i].compatible { out.push(" (incompatible)") }
+    }
+    out
+}
+
+/// What the host reads for system.txt (SystemReport plus MinecraftServer.fillSystemReport).
+/// `hardware` and `software` hold the entries of SystemReport.putHardware and putSoftware as
+/// (key, value) pairs in vanilla's order, for example ("Processor Name", ...), with the values
+/// formatted by perf_mib_text, perf_process_loads and perf_storage_text.
+pub struct PerfSystemInfo {
+    pub operating_system: str
+    pub java_version: str
+    pub java_vm_version: str
+    pub memory: PerfMemory
+    pub heap: PerfMemoryUsage
+    pub non_heap: PerfMemoryUsage
+    pub cpus: i64
+    pub hardware: Vec<(str, str)> = []
+    pub software: Vec<(str, str)> = []
+    pub jvm_flags: Vec<str> = []
+    pub debug_flags: Vec<str> = []
+    pub running: bool
+    pub max_players: i32
+    /// PlayerList players' ServerPlayer.debugInfo(true).
+    pub players: Vec<str> = []
+    pub active_packs: Vec<PerfPack> = []
+    pub available_packs: Vec<PerfPack> = []
+    /// The ids of the enabled feature flags, in FeatureFlags.REGISTRY.toNames order.
+    pub feature_flags: Vec<str> = []
+    /// Lifecycle.toString of the world generation settings: "Stable", "Experimental" or "Deprecated...".
+    pub world_generation: str
+    pub world_seed: i64
+    /// SuppressedExceptionCollector.dump: "~~NONE~~" when nothing was suppressed.
+    pub suppressed_exceptions: str
+    pub server_id: Option<str> = .None
+}
+
+/// The entries that SystemReport holds before MinecraftServer.fillSystemReport adds its own: the
+/// entries of the "System Details" section of a crash report.
+priv fn perf_system_base_lines(info: PerfSystemInfo) -> Vec<str> {
+    let lines: Vec<str> = []
+    lines.push("Minecraft Version: ${vanilla.VERSION_NAME}")
+    lines.push("Minecraft Version ID: ${vanilla.VERSION_ID}")
+    lines.push("Operating System: ${info.operating_system}")
+    lines.push("Java Version: ${info.java_version}")
+    lines.push("Java VM Version: ${info.java_vm_version}")
+    let m = info.memory
+    lines.push("Memory: ${m.free} bytes (${m.free / 1048576} MiB) / ${m.total} bytes (${m.total / 1048576} MiB) up to ${m.max} bytes (${m.max / 1048576} MiB)")
+    lines.push("Memory (heap): ${perf_usage_text(info.heap)}")
+    lines.push("Memory (non-heap): ${perf_usage_text(info.non_heap)}")
+    lines.push("CPUs: ${info.cpus}")
+    for (key, value) in info.hardware { lines.push("${key}: ${value}") }
+    for (key, value) in info.software { lines.push("${key}: ${value}") }
+    lines.push("JVM Flags: ${info.jvm_flags.len()} total; ${std.text.join(info.jvm_flags, " ")}")
+    lines.push("Debug Flags: ${info.debug_flags.len()} total; ${std.text.join(info.debug_flags, " ")}")
+    lines
+}
+
+/// SystemReport.appendToCrashReportString: the "System Details" section of a crash report, with no
+/// line end after the last entry.
+pub fn perf_system_details_text(info: PerfSystemInfo) -> str {
+    let out: str = "-- System Details --\nDetails:"
+    for line in perf_system_base_lines(info) { out.push("\n\t${line}") }
+    out
+}
+
+/// SystemReport.toLineSeparatedString: the content of system.txt.
+pub fn perf_system_text(info: PerfSystemInfo) -> str {
+    let lines = perf_system_base_lines(info)
+    lines.push("Server Running: ${info.running}")
+    lines.push("All players: ${info.players.len()} / ${info.max_players}; ${std.text.join(info.players, ", ")}")
+    lines.push("Active Data Packs: ${perf_pack_list(info.active_packs)}")
+    lines.push("Available Data Packs: ${perf_pack_list(info.available_packs)}")
+    lines.push("Enabled Feature Flags: ${std.text.join(info.feature_flags, ", ")}")
+    lines.push("World Generation: ${info.world_generation}")
+    lines.push("World Seed: ${info.world_seed}")
+    lines.push("Suppressed Exceptions: ${info.suppressed_exceptions}")
+    if info.server_id is .Some(id) { lines.push("Server Id: ${id}") }
+    // ModCheck.identify on the unmodified vanilla server jar.
+    lines.push("Is Modded: Probably not. Server jar signature and brand is untouched")
+    lines.push("Type: Dedicated Server")
+    std.text.join(lines, "\n")
+}
+
+/// DedicatedServer.dumpServerProperties: the content of server.properties.txt.
+pub struct PerfServerProperties {
+    pub sync_chunk_writes: bool
+    /// The GameType constant name, such as "SURVIVAL".
+    pub game_mode: str
+    pub entity_broadcast_range_percentage: i32
+    pub max_world_size: i32
+    pub view_distance: i32
+    pub simulation_distance: i32
+    pub generate_structures: bool
+    pub use_native: bool
+    pub rate_limit: i32
+    pub command_spam_threshold_seconds: i32
+    pub chat_spam_threshold_seconds: i32
+}
+
+pub fn perf_server_properties_text(p: PerfServerProperties) -> str {
+    let out: str = ""
+    out.push("sync-chunk-writes=${p.sync_chunk_writes}\n")
+    out.push("gamemode=${p.game_mode}\n")
+    out.push("entity-broadcast-range-percentage=${p.entity_broadcast_range_percentage}\n")
+    out.push("max-world-size=${p.max_world_size}\n")
+    out.push("view-distance=${p.view_distance}\n")
+    out.push("simulation-distance=${p.simulation_distance}\n")
+    out.push("generate-structures=${p.generate_structures}\n")
+    out.push("use-native=${p.use_native}\n")
+    out.push("rate-limit=${p.rate_limit}\n")
+    out.push("command-spam-threshold-seconds=${p.command_spam_threshold_seconds}\n")
+    out.push("chat-spam-threshold-seconds=${p.chat_spam_threshold_seconds}\n")
+    out
+}
+
+/// MinecraftServer.dumpGameRules: "<identifier>=<value>" per game rule, in visit order.
+pub fn perf_gamerules_text(rules: [(str, str)]) -> str {
+    let out: str = ""
+    for (id, value) in rules { out.push("${id}=${value}\n") }
+    out
+}
+
+/// MinecraftServer.dumpMiscStats: the content of the server's stats.txt. `tick_times` are the
+/// 100 MinecraftServer.tickTimesNanos and `queue` is the text of Util.backgroundExecutor().
+pub fn perf_server_stats_text(pending_tasks: i32, average_tick_time: f32, tick_times: [i64], queue: str) -> str {
+    let times: Vec<str> = ["${t}" for t in tick_times]
+    "pending_tasks: ${pending_tasks}\naverage_tick_time: ${core.java_fixed(average_tick_time.to_f64(), 6)}\ntick_times: [${std.text.join(times, ", ")}]\nqueue: ${queue}\n"
+}
+
+/// ServerLevel.saveDebugReport's stats.txt. `spawn_counts` is empty while the chunk source has
+/// no spawn state.
+pub fn perf_level_stats_text(spawning_chunks: i32, spawn_counts: [(str, i32)], entities: str, block_entity_tickers: i32, block_ticks: i32, fluid_ticks: i32, distance_manager: str, pending_tasks: i32) -> str {
+    let out: str = "spawning_chunks: ${spawning_chunks}\n"
+    for (category, count) in spawn_counts { out.push("spawn_count.${category}: ${count}\n") }
+    out.push("entities: ${entities}\n")
+    out.push("block_entity_tickers: ${block_entity_tickers}\n")
+    out.push("block_ticks: ${block_ticks}\n")
+    out.push("fluid_ticks: ${fluid_ticks}\n")
+    out.push("distance_manager: ${distance_manager}\n")
+    out.push("pending_tasks: ${pending_tasks}\n")
+    out
+}
+
+/// ChunkMap.dumpChunks: a row holds the 16 columns as text.
+pub fn perf_chunks_csv(rows: [Vec<str>]) -> str {
+    perf_csv_text(["x", "z", "level", "in_memory", "status", "full_status", "accessible_ready", "ticking_ready", "entity_ticking_ready", "ticket", "spawning", "block_entity_count", "ticking_ticket", "ticking_level", "block_ticks", "fluid_ticks"], rows)
+}
+
+/// PersistentEntitySectionManager.dumpSections.
+pub fn perf_entity_chunks_csv(rows: [Vec<str>]) -> str {
+    perf_csv_text(["x", "y", "z", "visibility", "load_status", "entity_count"], rows)
+}
+
+/// ServerLevel.dumpEntities: the doubles as java_double text, a missing custom name as perf_csv_null.
+pub fn perf_entities_csv(rows: [Vec<str>]) -> str {
+    perf_csv_text(["x", "y", "z", "uuid", "type", "alive", "display_name", "custom_name"], rows)
+}
+
+/// ServerLevel.dumpBlockEntityTickers.
+pub fn perf_block_entities_csv(rows: [Vec<str>]) -> str {
+    perf_csv_text(["x", "y", "z", "type"], rows)
+}
+
+/// The files that ServerLevel.saveDebugReport writes for one level. `example_crash` is the
+/// friendly report (ReportType.TEST) of a "Level dump" crash report.
+pub struct PerfLevelDump {
+    pub id: str
+    pub stats: str
+    pub example_crash: str
+    pub chunks: str
+    pub entity_chunks: str
+    pub entities: str
+    pub block_entities: str
+}
+
+/// Everything that one /perf recording saves (the tree of the report before it is zipped).
+pub struct PerfReport {
+    pub system: str
+    pub samplers: Vec<PerfSampler>
+    pub deviations: Vec<PerfDeviation>
+    pub profile: str
+    pub levels: Vec<PerfLevelDump>
+    pub gamerules: str
+    /// MinecraftServer.dumpClasspath: one entry per line.
+    pub classpath: str
+    pub stats: str
+    /// MinecraftServer.dumpThreads.
+    pub threads: str
+    pub server_properties: str
+}
+
+/// The zip entries of PerfCommand.saveResults: system.txt, then FileZipper.add of the report
+/// directory, with the directory entries that the zip file system creates before their files.
+/// modules.txt is empty because NativeModuleLister lists modules only on Windows.
+pub fn perf_report_entries(r: PerfReport) -> Vec<(str, Vec<u8>)> {
+    let files: Vec<(str, str)> = [("system.txt", r.system.clone())]
+    for f in perf_metrics_files(r.samplers) { files.push(f.clone()) }
+    for d in r.deviations {
+        files.push(("server/deviations/${perf_sanitize(d.sampler)}/${d.tick}@${d.stamp}.txt", d.text.clone()))
+    }
+    files.push(("server/profiling.txt", r.profile.clone()))
+    for level in r.levels {
+        let parts = level.id.split(":")
+        let dir: str = if parts.len() == 2 { "server/levels/${parts[0]}/${parts[1]}" } else { "server/levels/minecraft/${level.id}" }
+        files.push(("${dir}/stats.txt", level.stats.clone()))
+        files.push(("${dir}/example_crash.txt", level.example_crash.clone()))
+        files.push(("${dir}/chunks.csv", level.chunks.clone()))
+        files.push(("${dir}/entity_chunks.csv", level.entity_chunks.clone()))
+        files.push(("${dir}/entities.csv", level.entities.clone()))
+        files.push(("${dir}/block_entities.csv", level.block_entities.clone()))
+    }
+    files.push(("server/gamerules.txt", r.gamerules.clone()))
+    files.push(("server/classpath.txt", r.classpath.clone()))
+    files.push(("server/stats.txt", r.stats.clone()))
+    files.push(("server/threads.txt", r.threads.clone()))
+    files.push(("server/server.properties.txt", r.server_properties.clone()))
+    files.push(("server/modules.txt", ""))
+    let entries: Vec<(str, Vec<u8>)> = []
+    let made: Vec<str> = []
+    for (path, text) in files {
+        for i in 0..path.len() {
+            if path.byte(i) == '/' {
+                let dir: str = path[0..i + 1].clone()
+                if !made.contains(dir) {
+                    made.push(dir.clone())
+                    entries.push((dir, []))
+                }
+            }
+        }
+        entries.push((path.clone(), std.bytes.of_str(text)))
+    }
+    entries
 }
 
 pub fn cmd_jfr<H: Host>(mut h: H, ctx: Context, src: Source) -> Result<i32, Fail> {

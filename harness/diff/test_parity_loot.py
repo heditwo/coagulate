@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from harness.diff import parity_lab, parity_loot, parity_map, parity_schedule
+from harness.diff import parity_lab, parity_loot, parity_map, parity_schedule, plan
 from harness.diff import parity_shearing as shearing
 from harness.diff.parity_fixtures import flat_steps
 from harness.joinkit.wire import Tag
@@ -25,7 +25,7 @@ class LootTest(unittest.TestCase):
         self.steps = flat_steps(self.case)
         for step in self.steps:
             if step["input"] == "time query gametime":
-                step["output"] = "The game time is 57 tick(s)"
+                step["output"] = f"The game time is {plan.FREEZE_TIME} tick(s)"
         self.fields = {field: self.steps[i] for i, (_, _, field) in self.owners.items()}
         self.fields["before"]["output"] = EMPTY
         self.fields["after"]["output"] = FULL
@@ -68,7 +68,7 @@ class LootTest(unittest.TestCase):
         steps = flat_steps(case)
         result = {"steps": steps, "scenario": case["name"], "bots": {"Probe": {"errors": [], "disconnect_reason": None}}}
         for row in steps:
-            row["end_game_time"] = "The game time is 40 tick(s)"
+            row["end_game_time"] = f"The game time is {plan.FREEZE_TIME} tick(s)"
             if row["input"] == "time query gametime":
                 row["output"] = row["end_game_time"]
             if row["kind"] == "join":

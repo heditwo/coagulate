@@ -1,0 +1,392 @@
+// The files of one level in a /perf report: ServerLevel.saveDebugReport (stats.txt,
+// example_crash.txt, chunks.csv, entity_chunks.csv, entities.csv, block_entities.csv).
+//
+// Differences from vanilla:
+// - chunks.csv rows: vanilla lists the holders in the order in which they were created (the
+//   order of the ticket level propagation). Here the forced chunks come first, then the rest by
+//   ticket level and position. The server makes the structure_starts chunks of the holders at
+//   levels 42 to 44 that vanilla does not generate: the rows show them as not in memory, as
+//   vanilla does.
+// - entity_chunks.csv follows the iteration order of fastutil's LongOpenHashSet of chunk keys,
+//   filled in the order of the sorted section keys.
+// - entities.csv lists players and the entities of the level's entity world by entity id (the
+//   insertion order of the level's entity lookup); the display name of an entity is its custom
+//   name or the translated type name (no team colours, no villager profession or falling block
+//   name).
+// - block_entities.csv lists the block entities of the chunks that tick blocks: the server does
+//   not keep the list of the types that have a ticker.
+// - stats.txt: the entities line counts the entities and sections that the server has (the last
+//   two numbers, the entity chunks that load and unload, are 0); the distance manager line is
+//   the idle state of its task throttler; pending_tasks is 0.
+// - example_crash.txt has the report of a "Level dump". The Java stack traces are one
+//   placeholder line each (PERF_TRACE_SAVE and PERF_TRACE_DETAILS). The "Level was modded",
+//   "Known server brands" and "Level storage version" lines are constants of an unmodified
+//   dedicated server; "Commands" is always false because the server does not keep
+//   allowCommands.
+namespace coagulate.game
+
+/// MobCategory.getName, in declaration order.
+priv fn perf_mob_categories() -> Vec<str> {
+    ["monster", "creature", "ambient", "axolotls", "underground_water_creature", "water_creature", "water_ambient", "misc"]
+}
+
+/// ReportType.TEST's nuggets.
+priv fn perf_test_nuggets() -> Vec<str> {
+    [
+    "Don't mind me",
+    "One day I will be a real crash!",
+    "Booo! Haha, did I scare you?",
+    "Help, I'm trapped in a report factory!",
+    "Have I answered your question?",
+    "No hugs here, sorry",
+    "I Can't Believe It's Not A Crash Report!",
+    "Where's the kaboom!?",
+    ]
+}
+
+priv fn perf_pad2(value: i64) -> str {
+    if value < 10 { "0${value}" } else { "${value}" }
+}
+
+/// CrashReport.DATE_TIME_FORMATTER: "yyyy-MM-dd HH:mm:ss".
+priv fn perf_crash_time_text(wall_ms: i64, zone_offset: i64) -> str {
+    let dt = std.time.at_offset(std.time.Timestamp { ns: wall_ms * 1000000 }, zone_offset)
+    "${dt.date.year}-${perf_pad2(dt.date.month.to_i64())}-${perf_pad2(dt.date.day.to_i64())} ${perf_pad2(dt.time.hour.to_i64())}:${perf_pad2(dt.time.minute.to_i64())}:${perf_pad2(dt.time.second.to_i64())}"
+}
+
+priv fn perf_ticket_simulates(kind: world.TicketType) -> bool {
+    kind == world.TicketType.Dragon || kind == world.TicketType.PlayerSimulation || kind == world.TicketType.Forced || kind == world.TicketType.Portal || kind == world.TicketType.EnderPearl
+}
+
+/// TicketStorage.getTicketDebugString: the lowest ticket that loads, or that simulates.
+priv fn perf_ticket_text(tickets: [world.StoredTicket], simulate: bool) -> str {
+    let best: Option<world.StoredTicket> = .None
+    for t in tickets {
+        let counts = if simulate { perf_ticket_simulates(t.kind) } else { t.kind != world.TicketType.PlayerSimulation }
+        if !counts { continue }
+        let better = match best {
+            .Some(b) => t.level < b.level,
+            .None => true,
+        }
+        if better { best = .Some(t.clone()) }
+    }
+    let .Some(t) = best else { return "no_ticket" }
+    let timeout = t.kind.timeout()
+    if timeout > 0 {
+        return "Ticket[${t.kind.name()} ${t.level}] with ${t.ticks_left} ticks left ( out of${timeout})"
+    }
+    "Ticket[${t.kind.name()} ${t.level}] with no timeout"
+}
+
+/// ChunkLevel.fullStatus.
+priv fn perf_full_status_name(level: i32) -> str {
+    if level <= world.LEVEL_ENTITY_TICKING { return "ENTITY_TICKING" }
+    if level <= world.LEVEL_BLOCK_TICKING { return "BLOCK_TICKING" }
+    if level <= world.LEVEL_FULL { return "FULL" }
+    "INACCESSIBLE"
+}
+
+/// ChunkMap.printFuture of a holder's future for a level limit: a holder above the limit has the
+/// completed "unloaded" future.
+priv fn perf_future_text(level: i32, limit: i32, reached: bool) -> str {
+    if level > limit { return "unloaded" }
+    if reached { "done" } else { "not completed" }
+}
+
+priv fn perf_bool_text(v: bool) -> str { if v { "true" } else { "false" } }
+
+/// ChunkLevel.generationStatus is null for the holders at these levels and above: the chunk is
+/// not in memory.
+priv const PERF_LEVEL_NO_STATUS: i32 = 42
+
+priv fn perf_has_forced(tickets: [world.StoredTicket]) -> bool {
+    tickets.any { t => t.kind == world.TicketType.Forced }
+}
+
+/// ChunkMap.anyPlayerCloseEnoughForSpawning: the natural spawn chunk counter's distance decides
+/// within 5 and beyond 8 chunks; between, a player that is not a spectator within 128 blocks of
+/// the chunk centre.
+priv fn perf_spawning(w: World, li: u64, cx: i32, cz: i32, distance: i32) -> bool {
+    // NaturalSpawner.INSCRIBED_SQUARE_SPAWN_DISTANCE_CHUNK.
+    if distance <= 5 { return true }
+    if distance > 8 { return false }
+    let x = world.section_to_block(cx, 8).to_f64()
+    let z = world.section_to_block(cz, 8).to_f64()
+    for p in w.players {
+        if p.level != li || p.game_mode == 3 { continue }
+        let dx = x - p.x
+        let dz = z - p.z
+        if dx * dx + dz * dz < 16384.0 { return true }
+    }
+    false
+}
+
+/// ChunkMap.dumpChunks.
+priv fn perf_chunk_rows(mut w: World, li: u64) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let order: Vec<(i32, i32, i64)> = []
+    for key in w.levels[li].chunks.map.holders.keys_view() {
+        let .Some(h) = w.levels[li].chunks.map.holders.lookup(key) else { continue }
+        let pack = world.chunk_pos_pack(world.key_x(key), world.key_z(key))
+        let forced = perf_has_forced(w.levels[li].chunks.map.storage.tickets_at(pack))
+        order.push((if forced { 0 } else { 1 }, h.level, key))
+    }
+    order.sort_by { (a: (i32, i32, i64), b: (i32, i32, i64)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    for (_, _, key) in order {
+        let .Some(h) = w.levels[li].chunks.map.holders.lookup(key) else { continue }
+        let cx = world.key_x(key)
+        let cz = world.key_z(key)
+        let pack = world.chunk_pos_pack(cx, cz)
+        let tickets = w.levels[li].chunks.map.storage.tickets_at(pack)
+        let status: str = commands.perf_csv_null()
+        let full_status: str = commands.perf_csv_null()
+        let block_entities: i64 = 0
+        let in_memory = false
+        if w.levels[li].level.chunks.get_view(key) is .Some(c) {
+            if h.level < PERF_LEVEL_NO_STATUS || c.status > world.STATUS_STRUCTURE_STARTS {
+                in_memory = true
+                status = world.status_name(c.status)
+                if c.status == world.STATUS_FULL {
+                    full_status = perf_full_status_name(h.level)
+                    block_entities = c.block_entities.len().to_i64()
+                }
+            }
+        }
+        let full = w.levels[li].chunks.map.is_full(cx, cz)
+        let spawning = perf_spawning(w, li, cx, cz, w.levels[li].chunks.trackers.spawn_counter.level(pack))
+        rows.push([
+            "${cx}", "${cz}", "${h.level}", perf_bool_text(in_memory), status, full_status,
+            perf_future_text(h.level, world.LEVEL_FULL, full),
+            perf_future_text(h.level, world.LEVEL_BLOCK_TICKING, w.levels[li].chunks.map.is_ticking_ready(cx, cz)),
+            perf_future_text(h.level, world.LEVEL_ENTITY_TICKING, w.levels[li].chunks.map.is_entity_ticking(cx, cz)),
+            perf_ticket_text(tickets, false), perf_bool_text(spawning), "${block_entities}",
+            perf_ticket_text(tickets, true), "${w.levels[li].chunks.trackers.simulation.level(pack)}",
+            "${w.levels[li].level.block_ticks.in_chunk(cx, cz).len()}", "${w.levels[li].level.fluid_ticks.in_chunk(cx, cz).len()}",
+        ])
+    }
+    rows
+}
+
+/// The entities in each section of the level's entity storage: the players are entities of the
+/// section storage too, the server keeps them apart.
+priv fn perf_section_counts(w: World, li: u64) -> Map<i64, u64> {
+    let counts: Map<i64, u64> = Map.new()
+    for key in w.levels[li].entities.sections.keys_view() {
+        let count = (w.levels[li].entities.sections.lookup(key) ?? []).len()
+        if count > 0 { counts.insert(key, count) }
+    }
+    for p in w.players {
+        if p.level != li { continue }
+        let key = entity.section_of(core.Vec3 { x: p.x, y: p.y, z: p.z })
+        counts.insert(key, (counts.lookup(key) ?? 0) + 1)
+    }
+    counts
+}
+
+/// PersistentEntitySectionManager.dumpSections: the chunks come in the order of the
+/// LongOpenHashSet of EntitySectionStorage.getAllChunksWithExistingSections, the sections of a
+/// chunk by key; the chunk is loaded when its holder is.
+priv fn perf_entity_chunk_rows(w: World, li: u64) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let counts = perf_section_counts(w, li)
+    let keys: Vec<i64> = [k for k in counts.keys_view()]
+    keys.sort()
+    let chunks = core.FastutilLongBytes.new()
+    for key in keys {
+        let _ = chunks.put(world.chunk_pos_pack(entity.section_key_x(key), entity.section_key_z(key)), 1)
+    }
+    for chunk in chunks.keys_in_order() {
+        for key in keys {
+            let sx = entity.section_key_x(key)
+            let sz = entity.section_key_z(key)
+            if world.chunk_pos_pack(sx, sz) != chunk { continue }
+            let loaded = w.levels[li].chunks.map.is_full(sx, sz)
+            let visibility: str = if w.levels[li].chunks.map.is_entity_ticking(sx, sz) { "TICKING" } else if loaded { "TRACKED" } else { "HIDDEN" }
+            rows.push(["${sx}", "${entity.section_key_y(key)}", "${sz}", visibility, if loaded { "LOADED" } else { "PENDING" }, "${counts.lookup(key) ?? 0}"])
+        }
+    }
+    rows
+}
+
+priv fn perf_custom_name_text(e: entity.Entity) -> Option<str> {
+    let tag = entity.entity_custom_name(e)?
+    let component = commands.component_from_tag(tag).ok()?
+    .Some(component.plain())
+}
+
+/// ServerLevel.dumpEntities: EntityLookup.getAllEntities iterates its Int2ObjectLinkedOpenHashMap
+/// in insertion order, which the entity ids follow.
+priv fn perf_entity_rows(w: World, li: u64) -> Vec<Vec<str>> {
+    let ids: Vec<i32> = []
+    let all: Vec<Vec<str>> = []
+    for p in w.players {
+        if p.level != li { continue }
+        ids.push(p.entity_id)
+        all.push([core.java_double(p.x), core.java_double(p.y), core.java_double(p.z), p.uuid.text(), "minecraft:player", perf_bool_text(!p.dead), p.name.clone(), commands.perf_csv_null()])
+    }
+    for id in w.levels[li].entities.tick_order {
+        let .Some(e) = w.levels[li].entities.get(id) else { continue }
+        let kind = entity.type_name(e.type_id)
+        let display: str = vanilla.lang.format("entity.${kind.replace(":", ".")}", [])
+        let custom: str = commands.perf_csv_null()
+        if perf_custom_name_text(e) is .Some(name) {
+            display = name.clone()
+            custom = name
+        }
+        ids.push(e.id)
+        all.push([core.java_double(e.pos.x), core.java_double(e.pos.y), core.java_double(e.pos.z), e.uuid.text(), kind, perf_bool_text(e.is_alive()), display, custom])
+    }
+    let order: Vec<u64> = []
+    for i in 0..ids.len() { order.push(i) }
+    order.sort_by { a, b => if ids[a] < ids[b] { Ordering.Less } else if ids[a] > ids[b] { Ordering.Greater } else { Ordering.Equal } }
+    [all[i].clone() for i in order]
+}
+/// ServerLevel.dumpBlockEntityTickers.
+priv fn perf_block_entity_rows(w: World, li: u64) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let keys: Vec<i64> = [k for k in w.levels[li].level.chunks.keys_view()]
+    keys.sort()
+    for key in keys {
+        let cx = world.key_x(key)
+        let cz = world.key_z(key)
+        if !w.levels[li].chunks.map.is_block_ticking(cx, cz) { continue }
+        let .Some(c) = w.levels[li].level.chunks.get_view(key) else { continue }
+        let positions: Vec<i64> = [k for k in c.block_entities.keys_view()]
+        positions.sort()
+        for position in positions {
+            let .Some(be) = c.block_entities.get_view(position) else { continue }
+            let (x, y, z) = world.block_entity_pos(cx, cz, position)
+            rows.push(["${x}", "${y}", "${z}", be.kind.clone()])
+        }
+    }
+    rows
+}
+
+priv fn perf_loaded_entity_count(w: World, li: u64) -> i64 {
+    let count: i64 = 0
+    for p in w.players {
+        if p.level == li { count += 1 }
+    }
+    for id in w.levels[li].entities.tick_order {
+        if w.levels[li].entities.get(id) is .Some(e) && e.removed.is_none() { count += 1 }
+    }
+    count
+}
+
+/// ServerLevel.saveDebugReport's stats.txt.
+priv fn perf_level_stats(mut w: World, li: u64) -> str {
+    let spawn_counts: Vec<(str, i32)> = []
+    if w.levels[li].spawn_state is .Some(state) {
+        let names = perf_mob_categories()
+        for i in 0..names.len() {
+            if state.counts[i] != 0 { spawn_counts.push((names[i].clone(), state.counts[i])) }
+        }
+    }
+    let spawning = w.natural_spawn_chunk_count(li).to_i32()
+    let entities = perf_loaded_entity_count(w, li)
+    // PersistentEntitySectionManager.gatherStats: the known uuids, the visible entities, the
+    // sections, the chunks with a load status and with a visibility (the holders that are at
+    // least FULL), and the entity chunks that load and unload.
+    let accessible: u64 = 0
+    for key in w.levels[li].chunks.map.holders.keys_view() {
+        if w.levels[li].chunks.map.holders.lookup(key) is .Some(h) && h.level <= world.LEVEL_FULL { accessible += 1 }
+    }
+    let stats = "${entities},${entities},${perf_section_counts(w, li).len()},${accessible},${accessible},0,0"
+    let tickers: i32 = 0
+    for key in w.levels[li].level.chunks.keys_view() {
+        if w.levels[li].chunks.map.is_block_ticking(world.key_x(key), world.key_z(key)) {
+            if w.levels[li].level.chunks.get_view(key) is .Some(c) { tickers += c.block_entities.len().to_i32() }
+        }
+    }
+    commands.perf_level_stats_text(spawning, spawn_counts, stats, tickers, w.levels[li].level.block_ticks.len().to_i32(), w.levels[li].level.fluid_ticks.len().to_i32(), "player ticket throttler=[], s=true", 0)
+}
+
+/// The stack trace lines that a Java report prints and that the server has no counterpart for:
+/// the exception of the "Level dump" report, and the frame of a report category.
+priv const PERF_TRACE_SAVE: str = "coagulate.ServerLevel.saveDebugReport(Unknown Source)"
+priv const PERF_TRACE_DETAILS: str = "coagulate.ServerLevel.fillReportDetails(Unknown Source)"
+
+/// CrashReportUtil.formatLocation.
+priv fn perf_location_text(x: i32, y: i32, z: i32, min_y: i32, max_y: i32) -> str {
+    let sx = x >> 4
+    let sy = y >> 4
+    let sz = z >> 4
+    let rx = x >> 9
+    let rz = z >> 9
+    let world_text = "World: (${x},${y},${z})"
+    let section = "Section: (at ${x & 15},${y & 15},${z & 15} in ${sx},${sy},${sz}; chunk contains blocks ${sx << 4},${min_y},${sz << 4} to ${((sx + 1) << 4) - 1},${max_y},${((sz + 1) << 4) - 1})"
+    let area = "Region: (${rx},${rz}; contains chunks ${rx << 5},${rz << 5} to ${((rx + 1) << 5) - 1},${((rz + 1) << 5) - 1}, blocks ${rx << 9},${min_y},${rz << 9} to ${((rx + 1) << 9) - 1},${max_y},${((rz + 1) << 9) - 1})"
+    "${world_text}, ${section}, ${area}"
+}
+
+/// GameType.getName.
+priv fn perf_game_type_id_name(mode: i32) -> str {
+    match mode {
+        0 => "survival",
+        1 => "creative",
+        2 => "adventure",
+        _ => "spectator",
+    }
+}
+
+/// The entries of the "Affected level" category of ServerLevel.fillReportDetails, in order.
+priv fn perf_level_details(w: World, li: u64) -> Vec<(str, str)> {
+    let players: Vec<str> = []
+    let in_level: i64 = 0
+    for i in 0..w.players.len() {
+        if w.players[i].level != li { continue }
+        in_level += 1
+        players.push(w.player_debug_text(i, false))
+    }
+    let dimension = w.levels[li].level.dimension
+    let min_y = dimension.min_y
+    let max_y = min_y + dimension.height.to_i32() - 1
+    let mode = w.core.settings.game_mode.to_i32()
+    let details: Vec<(str, str)> = [
+        ("Players in level", "${in_level} total; ${std.text.join(players, ", ")}"),
+        ("Chunk stats", "${w.levels[li].chunks.map.holders.len()}"),
+        ("Level dimension", w.levels[li].key.clone()),
+        ("Level time", "${w.levels[li].level.game_time} game time, ${w.levels[li].level.clock} day time"),
+    ]
+    // DerivedLevelData: every level but the overworld.
+    if li != OVERWORLD { details.push(("Derived", "true")) }
+    details.push(("Level spawn location", perf_location_text(w.core.spawn_x, w.core.spawn_y, w.core.spawn_z, min_y, max_y)))
+    details.push(("Level name", w.core.settings.level_name.clone()))
+    details.push(("Level game mode", "Game mode: ${perf_game_type_id_name(mode)} (ID ${mode}). Hardcore: ${perf_bool_text(w.core.settings.hardcore)}. Commands: false"))
+    details.push(("Known server brands", "vanilla"))
+    details.push(("Removed feature flags", ""))
+    details.push(("Level was modded", "false"))
+    details.push(("Level storage version", "0x04ABD - Anvil"))
+    details.push(("Loaded entity count", "${perf_loaded_entity_count(w, li)}"))
+    details.push(("Server weather", "Rain time: ${w.core.rain_time} (now: ${perf_bool_text(w.core.raining)}), thunder time: ${w.core.thunder_time} (now: ${perf_bool_text(w.core.thundering)})"))
+    details
+}
+
+/// The friendly report of a CrashReport("Level dump") for ReportType.TEST. `system_details` is
+/// the "System Details" section that every crash report ends with.
+priv fn perf_example_crash(w: World, li: u64, now_ns: u64, system_details: str) -> str {
+    let nuggets = perf_test_nuggets()
+    let nugget = nuggets[now_ns % nuggets.len()].clone()
+    let out: str = "---- Minecraft Test Report ----\n// ${nugget}\n\n"
+    out.push("Time: ${perf_crash_time_text(w.core.wall_ms, w.core.zone_offset)}\nDescription: Level dump\n\njava.lang.Exception: dummy\n\tat ${PERF_TRACE_SAVE}\n")
+    out.push("\n\nA detailed walkthrough of the error, its code path and all known details is as follows:\n${"-".repeat(87)}\n\n")
+    out.push("-- Head --\nThread: Server thread\nStacktrace:\n\tat ${PERF_TRACE_DETAILS}\n\n")
+    out.push("-- Affected level --\nDetails:")
+    for (key, value) in perf_level_details(w, li) { out.push("\n\t${key}: ${value}") }
+    out.push("\nStacktrace:\n\tat ${PERF_TRACE_DETAILS}\n\n")
+    out.push(system_details)
+    out
+}
+
+/// ServerLevel.saveDebugReport of level `li`.
+pub fn World.perf_level_dump(mut w: World, li: u64, now_ns: u64, system_details: str) -> commands.PerfLevelDump {
+    commands.PerfLevelDump {
+        id: w.levels[li].key.clone(),
+        stats: perf_level_stats(mut w, li),
+        example_crash: perf_example_crash(w, li, now_ns, system_details),
+        chunks: commands.perf_chunks_csv(perf_chunk_rows(mut w, li)),
+        entity_chunks: commands.perf_entity_chunks_csv(perf_entity_chunk_rows(w, li)),
+        entities: commands.perf_entities_csv(perf_entity_rows(w, li)),
+        block_entities: commands.perf_block_entities_csv(perf_block_entity_rows(w, li)),
+    }
+}

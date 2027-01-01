@@ -145,8 +145,13 @@ priv fn Ticket.stored(t: Ticket) -> Option<TicketType> {
     }
 }
 
+/// A ticket that the ticket storage has already (a loaded ticket after its activation).
+pub fn ChunkMap.restore_ticket(mut m: ChunkMap, t: Ticket) {
+    m.tickets.push(t)
+}
+
 pub fn ChunkMap.add_ticket(mut m: ChunkMap, t: Ticket) {
-    if t.stored() is .Some(kind) { m.storage.add(chunk_pos_pack(t.x, t.z), kind, t.level) }
+    if t.stored() is .Some(kind) { let _ = m.storage.add(chunk_pos_pack(t.x, t.z), kind, t.level) }
     m.tickets.push(t)
 }
 
@@ -157,7 +162,7 @@ priv fn ChunkMap.forget_tickets(mut m: ChunkMap, gone: (Ticket) -> bool) {
             kept.push(t)
             continue
         }
-        if t.stored() is .Some(kind) { m.storage.remove(chunk_pos_pack(t.x, t.z), kind, t.level) }
+        if t.stored() is .Some(kind) { let _ = m.storage.remove(chunk_pos_pack(t.x, t.z), kind, t.level) }
     }
     m.tickets = kept
 }
@@ -166,14 +171,43 @@ pub fn ChunkMap.remove_ticket(mut m: ChunkMap, kind: TicketKind, x: i32, z: i32,
     m.forget_tickets({ t => t.kind == kind && t.x == x && t.z == z && t.owner == owner })
 }
 
+/// A ticket that follows the lowest level of the storage's tickets of its type (the loading
+/// listener of TicketStorage): the chunk map ticket moves, the storage stays as it is.
+pub fn ChunkMap.move_ticket_level(mut m: ChunkMap, kind: TicketKind, x: i32, z: i32, owner: i64, level: i32) {
+    for i in 0..m.tickets.len() {
+        if m.tickets[i].kind == kind && m.tickets[i].x == x && m.tickets[i].z == z && m.tickets[i].owner == owner {
+            m.tickets[i].level = level
+        }
+    }
+}
+
+/// The main thread's chunk request ticket (TicketType.UNKNOWN at FULL, one tick): a chunk that
+/// has one gets its ticks back, as TicketStorage.addTicket does for the same type and level.
+pub fn ChunkMap.add_load_ticket(mut m: ChunkMap, x: i32, z: i32) {
+    let _ = m.storage.add(chunk_pos_pack(x, z), .Unknown, LEVEL_FULL)
+    for i in 0..m.tickets.len() {
+        let t = m.tickets[i]
+        if t.kind == .Unknown && t.vanilla == .Unknown && t.owner == 0 && t.timed && t.x == x && t.z == z && t.level == LEVEL_FULL {
+            m.tickets[i].ticks_left = 1
+            return
+        }
+    }
+    m.tickets.push(Ticket { kind: .Unknown, x, z, level: LEVEL_FULL, timed: true, ticks_left: 1 })
+}
+
+pub fn ChunkMap.remove_level_ticket(mut m: ChunkMap, kind: TicketKind, x: i32, z: i32, owner: i64, level: i32) {
+    m.forget_tickets({ t => t.kind == kind && t.x == x && t.z == z && t.owner == owner && t.level == level })
+}
+
 pub fn ChunkMap.remove_owner(mut m: ChunkMap, kind: TicketKind, owner: i64) {
     m.forget_tickets({ t => t.kind == kind && t.owner == owner })
 }
 
-/// TicketStorage.shouldKeepDimensionActive for the tickets modelled here: forced chunks. Player
-/// simulation tickets also keep a level active; the caller counts players.
+/// TicketStorage.shouldKeepDimensionActive for the tickets modelled here: forced chunks and
+/// the PORTAL and ENDER_PEARL tickets (flags include keep-dimension-active). Player simulation
+/// tickets also keep a level active; the caller counts players.
 pub fn ChunkMap.keeps_active(m: ChunkMap) -> bool {
-    m.tickets.find_index({ t => t.kind == .Forced }).is_some()
+    m.tickets.find_index({ t => t.kind == .Forced || (t.kind == .Unknown && (t.vanilla == .Portal || t.vanilla == .EnderPearl)) }).is_some()
 }
 
 /// TicketStorage.purgeStaleTickets: timed tickets lose a tick; those below zero end. Vanilla
@@ -188,13 +222,26 @@ pub fn ChunkMap.purge(mut m: ChunkMap) {
     m.tickets.retain { t => !t.timed || t.ticks_left >= 0 }
 }
 
+priv const TICKET_RADIUS_MAX: i32 = 64
+priv const CHUNK_POS_LIMIT: i32 = 2147483647 - LEVEL_MAX - TICKET_RADIUS_MAX - 1
+
+/// Whether a ticket's chunk is far enough from the i32 edge for the area of its levels.
+pub fn ticket_pos_in_range(x: i32, z: i32) -> bool {
+    x <= CHUNK_POS_LIMIT && x >= -CHUNK_POS_LIMIT && z <= CHUNK_POS_LIMIT && z >= -CHUNK_POS_LIMIT
+}
+
 /// The level of every chunk that has one at or below LEVEL_MAX: the lowest ticket level plus
 /// the Chebyshev distance to the ticket.
 pub fn ChunkMap.levels(m: ChunkMap) -> Map<i64, i32> {
     let out: Map<i64, i32> = Map.new()
     for t in m.tickets {
+        // A saved ticket can have any level and position: only those that reach a level in range
+        // and whose area fits in i32 chunk positions count.
+        if t.level < 0 || t.level > LEVEL_MAX || t.radius < 0 || t.radius > TICKET_RADIUS_MAX {
+            continue
+        }
         let reach = LEVEL_MAX - t.level + t.radius
-        if reach < t.radius {
+        if !ticket_pos_in_range(t.x, t.z) {
             continue
         }
         for dx in -reach..=reach {
@@ -280,6 +327,24 @@ pub fn ChunkMap.take_ready_to_tick(mut m: ChunkMap) -> Vec<i64> {
     }
     for key in ready { let _ = m.unprepared.remove(key) }
     ready
+}
+
+/// ChunkHolder.isReadyForSaving: the save sync waits for the ticking future of a holder at a
+/// block-ticking level (the chunk and its eight neighbours FULL, postProcessGeneration done) and
+/// for the entity ticking future of one at level 31 (the 5x5 chunks around it FULL).
+pub fn ChunkMap.ready_for_saving(m: ChunkMap, key: i64) -> bool {
+    let .Some(h) = m.holders.lookup(key) else { return true }
+    if h.level <= LEVEL_BLOCK_TICKING && m.unprepared.contains(key) { return false }
+    if h.level <= LEVEL_ENTITY_TICKING {
+        let (cx, cz) = (key_x(key), key_z(key))
+        for dx in -2i32..=2i32 {
+            for dz in -2i32..=2i32 {
+                let n = m.holders.lookup(chunk_key(cx + dx, cz + dz))
+                if !(n is .Some(nh) && nh.status == STATUS_FULL) { return false }
+            }
+        }
+    }
+    true
 }
 
 /// Whether the chunk's ticking future has completed (ChunkHolder.getTickingChunkFuture).

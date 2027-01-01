@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 from uuid import UUID
 
+from harness.diff import plan
 from harness.diff.parity_fixtures import flat_steps
 from harness.diff import parity_client_entities as client, parity_lab, parity_map, snbt
 from harness.joinkit.wire import Tag
@@ -28,7 +29,7 @@ class ClientEntityTest(unittest.TestCase):
         scenario, owners, observe = parity_lab.prepare([self.row])
         steps = flat_steps(scenario)
         self.steps = steps
-        clock = 120
+        clock = plan.FREEZE_TIME
         for step in steps:
             if step["kind"] == "join":
                 step["output"] = {"spawned": True, "whitelist": "Added Probe to the whitelist"}
@@ -57,11 +58,11 @@ class ClientEntityTest(unittest.TestCase):
         queries, observe = self.lane()
         self.assertEqual(list(observe()), parity_map.planned_reads(self.row))
         advance = next(s for s in self.steps if s["input"] == "tick step 16")
-        for clock in (124, 130, 140):
-            with patch.dict(advance, end_game_time=f"The game time is {clock} tick(s)"):
+        for tick in (4, 10, 20):
+            with patch.dict(advance, end_game_time=f"The game time is {plan.FREEZE_TIME + tick} tick(s)"):
                 observe()
-        for clock in (123, 141):
-            with patch.dict(advance, end_game_time=f"The game time is {clock} tick(s)"), self.assertRaises(ValueError):
+        for tick in (3, 21):
+            with patch.dict(advance, end_game_time=f"The game time is {plan.FREEZE_TIME + tick} tick(s)"), self.assertRaises(ValueError):
                 observe()
         queries[1]["end_game_time"] = queries[0]["end_game_time"]
         with self.assertRaisesRegex(ValueError, "window"):

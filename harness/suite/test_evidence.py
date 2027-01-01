@@ -183,7 +183,7 @@ class EvidenceControls(unittest.TestCase):
             for real_client in (False, True):
                 run = self.out / str(real_client)
                 run.mkdir()
-                with lab.project(run, False, True, image=None, real_client=real_client):
+                with lab.project(lab.PROJECT, run, False, True, image=None, real_client=real_client):
                     services = json.loads((run / "lab.json").read_text())["services"]
                     self.assertEqual(services["java-ref"]["mem_limit"], "2g")
                     self.assertEqual(services["diff-runner"]["mem_limit"], "2g" if real_client else "512m")

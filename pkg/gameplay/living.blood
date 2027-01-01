@@ -58,6 +58,10 @@ pub struct CombatState {
     /// Entity.syncVelocity (markHurt): the next flush sends the motion to the player.
     pub sync_velocity: bool = false
     pub hurt_time: i32 = 0
+    /// LivingEntity DATA_ARROW_COUNT_ID and removeArrowTime: arrows stuck in the player.
+    pub arrow_count: i32 = 0
+    pub remove_arrow_time: i32 = 0
+    pub last_sent_arrows: i32 = 0
     /// LivingEntity.invulnerableTime (damageCooldownTime): 20 after a hurt, counts down in ServerPlayer.tick.
     pub damage_cooldown: i32 = 0
     pub last_hurt: f32 = 0.0
@@ -71,6 +75,8 @@ pub struct CombatState {
     pub last_equipment: Vec<component.Stack> = Vec.filled(8, component.Stack.empty())
     pub in_water: bool = false
     pub on_climbable: bool = false
+    /// LivingEntity.lastClimbablePos: set by onClimbable, cleared when the entity lands.
+    pub last_climbable: Option<(i32, i32, i32)> = .None
     pub passenger: bool = false
     /// Entity.getDeltaMovement as the server knows it.
     pub motion_x: f64 = 0.0
@@ -103,7 +109,7 @@ pub struct CombatState {
     /// Team.isAllowFriendlyFire of the player's team.
     pub friendly_fire: bool = true
     pub death_message_visibility: str = "always"
-    /// Item cooldowns: (cooldown group, end tick) on the cooldown tick counter.
+    /// Item cooldowns: (cooldown group, start tick, end tick) on the cooldown tick counter.
     pub cooldowns: Vec<(str, i32, i32)> = []
     pub cooldown_ticks: i32 = 0
     /// The last death position (dimension, x, y, z) for the saved data and the respawn packet.
@@ -187,22 +193,43 @@ pub fn Game.flush_living(mut g: Game, mut p: PlayerState) {
     let health: Option<f32> = if p.health != p.combat.last_sent_health { .Some(p.health) } else { .None }
     let absorption: Option<f32> = if p.combat.absorption != p.combat.last_sent_absorption { .Some(p.combat.absorption) } else { .None }
     let air: Option<i32> = if p.air_supply != p.last_sent_air { .Some(p.air_supply) } else { .None }
-    if health.is_some() || absorption.is_some() || air.is_some() {
+    let arrows: Option<i32> = if p.combat.arrow_count != p.combat.last_sent_arrows { .Some(p.combat.arrow_count) } else { .None }
+    if health.is_some() || absorption.is_some() || air.is_some() || arrows.is_some() {
         p.combat.last_sent_health = p.health
         p.combat.last_sent_absorption = p.combat.absorption
         p.last_sent_air = p.air_supply
-        g.emit(.LivingData { player: p.id, health, absorption, air })
-    }
-    if p.combat.sync_velocity {
-        p.combat.sync_velocity = false
-        g.emit(.PlayerMotion { player: p.id, x: p.combat.motion_x, y: p.combat.motion_y, z: p.combat.motion_z })
+        p.combat.last_sent_arrows = p.combat.arrow_count
+        g.emit(.LivingData { player: p.id, health, absorption, air, arrows })
     }
     g.flush_effect_visuals(mut p)
 }
 
-/// The part of ServerPlayer.tick (level tick) that combat needs: the damage cooldown.
+/// AbstractArrow.onHitEntity after a hurt that succeeded: one more arrow sticks in the player.
+pub fn Game.add_stuck_arrow(mut g: Game, player: u64) {
+    let .Some(found) = g.take_player(player) else { return }
+    let p = found
+    p.combat.arrow_count += 1
+    g.put_player(p)
+}
+
+/// The end of ServerEntity.sendChanges for the player: a hurt marked its velocity for sync, so
+/// the delta movement of that moment (with the pushes after the hurt) goes out.
+pub fn Game.flush_velocity(mut g: Game, player: u64) {
+    let .Some(found) = g.take_player(player) else { return }
+    let p = found
+    if p.combat.sync_velocity {
+        p.combat.sync_velocity = false
+        g.emit(.PlayerMotion { player: p.id, x: p.combat.motion_x, y: p.combat.motion_y, z: p.combat.motion_z })
+    }
+    g.put_player(p)
+}
+
+/// Entity.commonTick and the part of ServerPlayer.tick (level tick) that combat needs: the
+/// damage cooldown and the tick count. The level ticks players before their client has loaded,
+/// so the peaceful regeneration phase (tickCount % 20) counts from the join.
 pub fn Game.combat_level_tick(mut g: Game, mut p: PlayerState) {
     if p.combat.damage_cooldown > 0 { p.combat.damage_cooldown -= 1 }
+    p.combat.tick_count += 1
     g.flush_living(mut p)
 }
 
@@ -234,13 +261,24 @@ pub fn Game.living_tick(mut g: Game, mut level: world.Level, mut p: PlayerState)
         p.combat.last_hurt_by_mob = .None
     }
     g.tick_effects(mut level, mut p)
+}
+
+/// Item use can change equipment and start a cooldown. Both must tick after that change.
+pub fn Game.tick_using_item(mut g: Game, mut level: world.Level, mut p: PlayerState) {
+    g.tick_active_item(mut level, mut p)
     g.tick_fall_flying(mut p)
+    // LivingEntity.aiStep: the impulse grace time runs down.
+    if p.impulse.grace > 0 { p.impulse.grace -= 1 }
     // LivingEntity.aiStep: slow falling and levitation keep the fall distance at 0.
     if p.has_effect("minecraft:slow_falling") || p.has_effect("minecraft:levitation") { g.reset_fall_distance(mut p) }
     g.tick_auto_spin(mut p)
     g.sync_shared_flags(mut p)
-    p.combat.tick_count += 1
     p.touch_movement_speed()
+    if p.combat.arrow_count > 0 {
+        if p.combat.remove_arrow_time <= 0 { p.combat.remove_arrow_time = 20 * (30 - p.combat.arrow_count) }
+        p.combat.remove_arrow_time -= 1
+        if p.combat.remove_arrow_time <= 0 { p.combat.arrow_count -= 1 }
+    }
     g.detect_equipment_updates(mut level, mut p)
     p.refresh_dirty_attributes()
     g.recheck_combat(mut p)
@@ -252,7 +290,7 @@ pub fn Game.living_tick(mut g: Game, mut level: world.Level, mut p: PlayerState)
         if p.combat.last_main_hand.item != held.item || p.combat.last_main_hand.is_empty() != held.is_empty() { p.reset_attack_strength() }
         p.combat.last_main_hand = held
     }
-    p.combat.cooldown_ticks += 1
+    p.combat.cooldown_ticks = p.combat.cooldown_ticks.wrapping_add(1)
     let now = p.combat.cooldown_ticks
     // ServerItemCooldowns.onCooldownEnded: a zero cooldown to the player.
     for c in p.combat.cooldowns {
@@ -271,7 +309,10 @@ pub fn PlayerState.reset_attack_strength(mut p: PlayerState) {
 /// ItemCooldowns.isOnCooldown for the cooldown group of a stack.
 pub fn PlayerState.on_cooldown(p: PlayerState, group: str) -> bool {
     for c in p.combat.cooldowns {
-        if c.0 == group { return true }
+        if c.0 == group {
+            // A duration below one tick sends the packet but does not block a second use.
+            return c.2.to_f32() > p.combat.cooldown_ticks.to_f32()
+        }
     }
     false
 }
@@ -288,7 +329,7 @@ pub fn cooldown_group(s: component.Schemas, st: component.Stack) -> str {
 pub fn Game.add_cooldown(mut g: Game, mut p: PlayerState, group: str, ticks: i32) {
     let now = p.combat.cooldown_ticks
     p.combat.cooldowns.retain { c => c.0 != group }
-    p.combat.cooldowns.push((group.clone(), now, now + ticks))
+    p.combat.cooldowns.push((group.clone(), now, now.wrapping_add(ticks)))
     g.emit(.Cooldown { player: p.id, group: group.clone(), ticks })
 }
 

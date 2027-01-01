@@ -36,8 +36,44 @@ priv fn percentile(sorted: Vec<u64>, pct: u64) -> u64 {
     sorted[i]
 }
 
+/// ServerTickRateManager.requestGameToSprint: a sprint also runs a frozen game, which freezes
+/// again when it ends.
+pub fn World.request_sprint(mut w: World, ticks: i32) -> bool {
+    let interrupted = w.core.sprint_remaining > 0
+    w.core.sprint_time_ns = 0
+    w.core.sprint_scheduled = ticks.to_i64()
+    w.core.sprint_remaining = ticks.to_i64()
+    w.core.sprint_previous_frozen = w.core.frozen
+    w.set_frozen_state(false)
+    interrupted
+}
+
+/// ServerTickRateManager.finishTickSprint: the report goes out as the server's message.
+pub fn World.finish_sprint(mut w: World) {
+    let completed = w.core.sprint_scheduled - w.core.sprint_remaining
+    let ms = std.num.max(1.0, w.core.sprint_time_ns.to_f64()) / 1000000.0
+    let tps = core.java_d2i(1000.0 * completed.to_f64() / ms)
+    let per_tick = if completed == 0 { 1000.0 / w.core.tick_rate } else { ms / completed.to_f64() }
+    w.core.sprint_scheduled = 0
+    w.core.sprint_time_ns = 0
+    let src = commands.server_source(w, .Console)
+    src.success(mut w, commands.translatable("commands.tick.sprint.report", [.Int(tps.to_i64()), .Str(core.java_fixed(per_tick, 2))]), true)
+    w.core.sprint_remaining = 0
+    w.set_frozen_state(w.core.sprint_previous_frozen)
+    // MinecraftServer.onTickRateChanged: a shorter autosave interval takes effect at once.
+    let next = coagulate.game.autosave_interval(w.core.tick_rate)
+    if next < w.core.ticks_until_autosave { w.core.ticks_until_autosave = next }
+}
+
+/// ServerTickRateManager.setFrozen: the state goes to every player.
+pub fn World.set_frozen_state(mut w: World, frozen: bool) {
+    w.core.frozen = frozen
+    if !frozen { w.core.step_remaining = 0 }
+    w.core.pending_ticking_state = true
+}
+
 pub fn World.status_text(w: World) -> str {
-    if w.core.sprint_remaining > 0 {
+    if w.core.sprint_scheduled > 0 {
         "The game is sprinting"
     } else if w.core.frozen {
         "The game is frozen"
@@ -49,12 +85,6 @@ pub fn World.status_text(w: World) -> str {
 // ---- gamerule ----
 
 // ---- time and weather ----
-
-/// Time markers of the minecraft:overworld clock (ticks into the day).
-pub fn marker_ticks(name: str) -> Option<i64> {
-    let short = if name.starts_with("minecraft:") { name[10..].clone() } else { name.clone() }
-    if short == "day" { .Some(1000) } else if short == "noon" { .Some(6000) } else if short == "night" { .Some(13000) } else if short == "midnight" { .Some(18000) } else { .None }
-}
 
 // ---- the game tick ----
 
@@ -168,14 +198,17 @@ pub fn World.advance(mut w: World, mut out: Vec<Outgoing>) -> bool needs { block
     if w.core.frozen && w.core.step_remaining > 0 {
         w.core.step_remaining -= 1
     }
-    if w.core.sprint_remaining > 0 {
-        w.core.sprint_remaining -= 1
+    // MinecraftServer.runServer: checkShouldSprintThisTick before the tick; the tick after the
+    // last sprint tick finishes the sprint.
+    if w.core.sprint_scheduled > 0 {
+        if w.core.sprint_remaining > 0 { w.core.sprint_remaining -= 1 } else { w.finish_sprint() }
     }
     if run {
         w.core.game_time = java_next_tick(w.core.game_time)
         if w.core.rules.flag("advance_time") && !w.core.clock_paused {
             w.core.clock_partial += w.core.clock_rate
-            let full = w.core.clock_partial.floor().to_i64()
+            // Mth.floor: the int cast saturates before the long add.
+            let full = core.floor_f32(w.core.clock_partial).to_i64()
             w.core.clock_partial -= full.to_f32()
             if full != 0 { w.core.clock = clock_ticks_add(w.core.clock, full) }
         }
@@ -193,6 +226,7 @@ pub fn World.advance(mut w: World, mut out: Vec<Outgoing>) -> bool needs { block
     // The ticking futures complete on the server thread in a frozen tick too.
     for li in 0..w.levels.len() { w.prepare_ticking_chunks(li) }
     if run {
+        w.run_scheduled_functions()
         w.sync_level_view()
         w.sync_block_settings()
         // ServerLevel.tick for every level: scheduled block and fluid ticks, the chunk source,
@@ -200,13 +234,27 @@ pub fn World.advance(mut w: World, mut out: Vec<Outgoing>) -> bool needs { block
         for li in 0..w.levels.len() {
             w.levels[li].level.game_time = w.core.game_time
             w.sync_tick_checks(li)
-            w.levels[li].blocks.run_block_ticks(mut w.levels[li].level)
+            w.levels[li].blocks.begin_block_ticks(mut w.levels[li].level)
+            while w.gameplay.run_next_block_tick(mut w.levels[li].blocks, mut w.levels[li].level) {
+                if !w.levels[li].level.entity_requests.is_empty() { w.drain_entity_requests(li, mut out) }
+            }
             w.levels[li].blocks.run_fluid_ticks(mut w.levels[li].level)
-            w.systems_after_fluid_ticks(mut out)
+            w.systems_after_fluid_ticks(li, mut out)
             w.tick_chunks(li)
+            // ServerChunkCache.tickChunks ends with broadcastChangedChunks.
+            w.flush_changes(li, mut out)
+            // ServerChunkCache.tick: ChunkMap.tick after the ticking chunks, before block events.
+            w.apply_requested_views(li, mut out)
+            w.sync_block_ticking(li)
             w.levels[li].blocks.run_block_events(mut w.levels[li].level)
             // ServerLevel.runBlockEvents broadcasts each block event at once, inside the level tick.
             w.dispatch_events(li, mut out)
+        }
+    } else {
+        // ServerLevel.tick still runs ServerChunkCache.tick (and its ChunkMap.tick) while frozen.
+        for li in 0..w.levels.len() {
+            w.flush_changes(li, mut out)
+            w.apply_requested_views(li, mut out)
         }
     }
     for li in 0..w.levels.len() { w.update_empty_time(li, run) }
@@ -218,6 +266,8 @@ pub fn World.advance(mut w: World, mut out: Vec<Outgoing>) -> bool needs { block
 pub fn World.finish_level_tick(mut w: World, li: u64, run: bool, mut out: Vec<Outgoing>) needs { blocks.Host } {
     if w.level_active(li) {
         w.tick_block_entities_held(li, run)
+        w.gameplay_flush_in(.Some(li), mut out)
+        w.gameplay_end_failed(mut out)
         // Piston block entities push entities inside their tick (moveCollidedEntities).
         w.drain_entity_requests(li, mut out)
     }
@@ -268,7 +318,7 @@ pub struct WorldClock {
 pub fn WorldClock.tick(mut c: WorldClock) {
     if c.paused { return }
     c.partial += c.rate
-    let full = c.partial.floor().to_i64()
+    let full = core.floor_f32(c.partial).to_i64()
     c.partial -= full.to_f32()
     c.ticks = clock_ticks_add(c.ticks, full)
 }
@@ -327,16 +377,34 @@ pub fn World.broadcast_ticking_step(mut w: World) {
     }
 }
 
+/// PlayerList sends the configured distance before ChunkMap clamps its tracking radius.
+pub fn World.set_view_distance(mut w: World, distance: i32, mut out: Vec<Outgoing>) {
+    let old = std.num.clamp(w.core.settings.view_distance, 2, 32)
+    w.core.settings.view_distance = distance
+    broadcast(w, mut out, coagulate.packets.play_out(.SetChunkCacheRadius(distance)))
+    if old == std.num.clamp(distance, 2, 32) { return }
+    for li in 0..w.levels.len() {
+        w.sync_level_player_tickets(li, true)
+        w.sync_chunk_trackers(li)
+        w.apply_requested_views(li, mut out)
+    }
+}
+
+pub fn World.set_simulation_distance(mut w: World, distance: i32, mut out: Vec<Outgoing>) {
+    w.core.settings.simulation_distance = distance
+    broadcast(w, mut out, coagulate.packets.play_out(.SetSimulationDistance(distance)))
+    for li in 0..w.levels.len() {
+        w.sync_chunk_trackers(li)
+        w.sync_simulation_ticking(li)
+    }
+}
+
 pub fn World.send_state_changes(mut w: World, mut out: Vec<Outgoing>) {
     w.send_disconnects(mut out)
     let payloads: Vec<Vec<u8>> = []
     if w.core.pending_ticking_state {
         w.core.pending_ticking_state = false
         payloads.push(coagulate.packets.ticking_state(w.core.tick_rate.to_f32(), w.core.frozen))
-    }
-    if w.core.pending_difficulty {
-        w.core.pending_difficulty = false
-        payloads.push(coagulate.packets.change_difficulty(w.core.settings.difficulty, w.core.settings.difficulty_locked))
     }
     for (event, value) in move std.mem.take(mut w.core.weather_events) {
         payloads.push(coagulate.packets.game_event(event, value))
@@ -357,28 +425,56 @@ pub fn World.send_state_changes(mut w: World, mut out: Vec<Outgoing>) {
 /// global level events go to everyone. Entity events go to the entity's trackers and itself.
 pub fn World.dispatch_events(mut w: World, li: u64, mut out: Vec<Outgoing>) {
     for e in w.levels[li].level.take_events() {
-        w.send_world_event(e, mut out)
+        w.send_level_event(li, e, mut out)
     }
 }
 
 /// Sends one level event, sound, block destruction or block event now, as vanilla's
 /// PlayerList.broadcast does inside the action that causes it. Use it for events that must keep
 /// their place among the other packets of an action.
-pub fn World.send_world_event(mut w: World, move e: world.Event, mut out: Vec<Outgoing>) {
-    for (conn, payload) in w.world_event_deliveries(e) {
+fn World.send_level_event(mut w: World, li: u64, e: world.Event, mut out: Vec<Outgoing>) {
+    for (conn, payload) in w.world_event_deliveries(.Some(li), e) {
         send(w.core, mut out, conn, [payload.clone()])
     }
+}
+
+priv fn global_sound_pos(p: Player, li: u64, center: core.Vec3) -> core.BlockPos {
+    let origin = core.vec3(p.x, p.y, p.z)
+    let pos = if p.level != li { origin } else if origin.distance_to_sqr(center) < 1024.0 {
+        center
+    } else {
+        origin.add(center.subtract(origin).normalize().scale(32.0))
+    }
+    core.BlockPos.containing(pos.x, pos.y, pos.z)
 }
 
 /// The connections that get a world event and its payload: players within the range of the
 /// position, except the player who caused it; global level events go to everyone. An entity
 /// event goes to the players that track the entity, then to the entity itself if it is a player
 /// (Level.broadcastEntityEvent, ServerChunkCache.broadcastAndSend).
-pub fn World.world_event_deliveries(w: World, e: world.Event) -> Vec<(u64, Vec<u8>)> {
+fn World.world_event_deliveries(w: World, level: Option<u64>, e: world.Event) -> Vec<(u64, Vec<u8>)> {
     let deliveries: Vec<(u64, Vec<u8>)> = []
+    if level is .Some(li) && e is .Level { event, x, y, z, data, global, .. } && global && w.core.rules.flag("global_sound_events") {
+        let center = core.vec3(x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5)
+        for p in w.players {
+            let pos = global_sound_pos(p, li, center)
+            deliveries.push((p.conn, coagulate.packets.level_event(event, pos.x, pos.y, pos.z, data, true)))
+        }
+        return deliveries
+    }
     let (payload, x, y, z, range, except, everyone): (Vec<u8>, f64, f64, f64, f64, u64, bool) = match e {
-        .Level { event, x, y, z, data, global, except } => (coagulate.packets.level_event(event, x, y, z, data, global), x.to_f64(), y.to_f64(), z.to_f64(), 64.0, except, global),
+        .Level { event, x, y, z, data, global, except } => {
+            let all = global && w.core.rules.flag("global_sound_events")
+            (coagulate.packets.level_event(event, x, y, z, data, all), x.to_f64(), y.to_f64(), z.to_f64(), 64.0, except, all)
+        },
         .Sound { sound, category, x, y, z, volume, pitch, seed, except } => (coagulate.packets.sound(sound, protocol.SoundSource.from_id(category.to_i32()) ?? .Master, x, y, z, volume, pitch, seed), x, y, z, sound_range(sound, volume), except, false),
+        .DirectSound { sound, category, x, y, z, volume, pitch, seed } => {
+            let payload = coagulate.packets.play_out(.Sound(protocol.SoundEffect {
+                sound: .Direct { id: sound.clone(), range: .None }, source: protocol.SoundSource.from_id(category.to_i32()) ?? .Master,
+                x: (x * 8.0).to_i32(), y: (y * 8.0).to_i32(), z: (z * 8.0).to_i32(), volume, pitch, seed,
+            }))
+            (payload, x, y, z, 16.0 * std.num.max(1.0, volume.to_f64()), 0u64, false)
+        },
         .BlockDestruction { breaker, x, y, z, stage, except } => {
             // ServerLevel.destroyBlockProgress: within 32 blocks, never to the breaker.
             let _ = except
@@ -387,15 +483,26 @@ pub fn World.world_event_deliveries(w: World, e: world.Event) -> Vec<(u64, Vec<u
         },
         .BlockEvent { x, y, z, block, a, b } => (coagulate.packets.block_event(x, y, z, a, b, block), x.to_f64(), y.to_f64(), z.to_f64(), 64.0, 0u64, false),
         .EntityEvent { entity, event, except } => {
-            w.entity_event_deliveries(mut deliveries, entity, event, except)
+            w.entity_event_deliveries(level ?? OVERWORLD, mut deliveries, entity, event, except)
             return deliveries
         },
         .Particles { kind, force, x, y, z, dx, dy, dz, speed, count } => {
-            w.particle_deliveries(mut deliveries, kind, force, x, y, z, dx, dy, dz, speed, count)
+            w.particle_deliveries(level, mut deliveries, protocol.Particle.simple(kind), force, false, x, y, z, dx, dy, dz, speed, count)
+            return deliveries
+        },
+        .Trail { x, y, z, tx, ty, tz, color, duration, force } => {
+            let particle = protocol.Particle { kind: vanilla.id.particle_type.TRAIL, options: .Trail { x: tx, y: ty, z: tz, color, duration } }
+            w.particle_deliveries(level, mut deliveries, particle, force, force, x, y, z, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1)
+            return deliveries
+        },
+        .Vibration { x, y, z, bx, by, bz, ticks } => {
+            let particle = protocol.Particle { kind: vanilla.id.particle_type.VIBRATION, options: .Vibration { destination: .Block(core.BlockPos { x: bx, y: by, z: bz }), arrival_ticks: ticks } }
+            w.particle_deliveries(level, mut deliveries, particle, false, false, x, y, z, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1)
             return deliveries
         },
     }
     for q in w.players {
+        if level is .Some(li) && q.level != li && !everyone { continue }
         if except != 0 && q.entity_id.to_u64() == except {
             continue
         }
@@ -411,13 +518,14 @@ pub fn World.world_event_deliveries(w: World, e: world.Event) -> Vec<(u64, Vec<u
 
 /// ServerLevel.sendParticles: every player whose block position's centre is within 32 blocks
 /// (512 with `force`), in the level's player order.
-priv fn World.particle_deliveries(w: World, mut deliveries: Vec<(u64, Vec<u8>)>, kind: u32, force: bool, x: f64, y: f64, z: f64, dx: f32, dy: f32, dz: f32, speed: f32, count: i32) {
+fn World.particle_deliveries(w: World, level: Option<u64>, mut deliveries: Vec<(u64, Vec<u8>)>, particle: protocol.Particle, force: bool, always_show: bool, x: f64, y: f64, z: f64, dx: f32, dy: f32, dz: f32, speed: f32, count: i32) {
     let payload = coagulate.packets.play_out(.LevelParticles(protocol.LevelParticles {
-        particle: protocol.Particle.simple(kind), override_limiter: force, always_show: false, pos: core.Vec3 { x, y, z },
+        particle: particle.clone(), override_limiter: force, always_show, pos: core.Vec3 { x, y, z },
         x_dist: dx, y_dist: dy, z_dist: dz, x_max_speed: speed, y_max_speed: speed, z_max_speed: speed, count,
     }))
     let range = if force { 512.0 } else { 32.0 }
     for q in w.players {
+        if level is .Some(li) && q.level != li { continue }
         let cx = q.x.floor() + 0.5 - x
         let cy = q.y.floor() + 0.5 - y
         let cz = q.z.floor() + 0.5 - z
@@ -427,7 +535,7 @@ priv fn World.particle_deliveries(w: World, mut deliveries: Vec<(u64, Vec<u8>)>,
     }
 }
 
-priv fn World.entity_event_deliveries(w: World, mut deliveries: Vec<(u64, Vec<u8>)>, entity: i32, event: u8, except: u64) {
+priv fn World.entity_event_deliveries(w: World, li: u64, mut deliveries: Vec<(u64, Vec<u8>)>, entity: i32, event: u8, except: u64) {
     let payload = coagulate.packets.entity_event(entity, event)
     let receivers: Vec<u64> = []
     match w.players.find_index({ p => p.entity_id == entity }) {
@@ -438,7 +546,7 @@ priv fn World.entity_event_deliveries(w: World, mut deliveries: Vec<(u64, Vec<u8
             receivers.push(w.players[i].conn)
         },
         .None => {
-            if w.levels[OVERWORLD].tracking.trackers.get_view(entity) is .Some(tr) {
+            if w.levels[li].tracking.trackers.get_view(entity) is .Some(tr) {
                 for pid in tr.seen_by {
                     if w.players.find_index({ p => p.entity_id == pid }) is .Some(k) {
                         receivers.push(w.players[k].conn)
@@ -467,15 +575,29 @@ priv fn section_key(x: i32, y: i32, z: i32) -> i64 {
     ((x.to_i64() & 0x3FFFFF) << 42) | ((z.to_i64() & 0x3FFFFF) << 20) | (y.to_i64() & 0xFFFFF)
 }
 
-/// Sends the block changes of the last commands to the players that have those chunks: one Block
-/// Update for a single change in a section, a Section Blocks Update for more.
+/// The packets that commands and player actions between ticks queued outside the chunk broadcast
+/// (world events, cross-level chunk packets); their block changes wait for broadcastChangedChunks.
+pub fn World.flush_events(mut w: World, li: u64, mut out: Vec<Outgoing>) {
+    for o in move std.mem.take(mut w.core.chunk_out) {
+        out.push(o)
+    }
+    w.dispatch_events(li, mut out)
+    for (x, y, z, message) in w.levels[li].blocks.take_test_logs() {
+        if !gameplay.is_blank(message) { w.core.logs.push("Test log (at BlockPos{x=$x, y=$y, z=$z}): $message") }
+    }
+}
+
+/// ServerChunkCache.broadcastChangedChunks, inside each level's ServerChunkCache.tick (also while
+/// frozen): the block changes since the last broadcast go to the players that have those chunks:
+/// one Block Update for a single change in a section, a Section Blocks Update for more.
 pub fn World.flush_changes(mut w: World, li: u64, mut out: Vec<Outgoing>) {
     for o in move std.mem.take(mut w.core.chunk_out) {
         out.push(o)
     }
     w.dispatch_events(li, mut out)
-    // The light of this tick's block changes goes out in the same broadcast as the changes.
-    w.run_light(li)
+    // The light that the engine has finished goes out with the changes: vanilla's light worker
+    // finishes the light of changes from between ticks before the broadcast, while the light of
+    // this tick's block ticks comes with the next one (World.tick runs the light between ticks).
     let lights = w.light_updates(li)
     let changes = w.levels[li].level.take_changes()
     for c in changes {
@@ -490,7 +612,7 @@ pub fn World.flush_changes(mut w: World, li: u64, mut out: Vec<Outgoing>) {
     // change of the same position does.
     let visible: Vec<world.Change> = []
     for c in changes {
-        if (c.flags & blocks.UPDATE_CLIENTS) != 0 { visible.push(c) }
+        if (c.flags & blocks.UPDATE_CLIENTS) != 0 && w.levels[li].chunks.map.is_block_ticking(c.x >> 4, c.z >> 4) { visible.push(c) }
     }
     if !visible.is_empty() || !lights.is_empty() {
         w.send_block_changes(li, visible, lights, mut out)
@@ -505,7 +627,6 @@ priv fn World.send_block_changes(mut w: World, li: u64, changes: Vec<world.Chang
     let chunks: Vec<i64> = []
     let sections: Vec<Vec<(i32, ShortSet)>> = []
     for c in changes {
-        w.systems_block_changed(c.x, c.y, c.z, c.old, c.state)
         let key = world.chunk_key(c.x >> 4, c.z >> 4)
         let k = match chunks.find_index({ o => o == key }) {
             .Some(k) => k,
@@ -570,11 +691,7 @@ priv fn World.send_block_changes(mut w: World, li: u64, changes: Vec<world.Chang
                 }
                 // ChunkHolder.broadcastBlockEntityIfNeeded, in the order of the changes.
                 for c in g {
-                    if w.levels[li].level.block_entity(c.x, c.y, c.z) is .Some(be) {
-                        if world.sends_update_packet(be.kind) {
-                            payloads.push(coagulate.packets.block_entity_data(c.x, c.y, c.z, be.kind, world.update_tag(be, c.state)))
-                        }
-                    }
+                    append_block_entity_update(w.levels[li].level, c.x, c.y, c.z, c.state, mut payloads)
                 }
             }
         }
@@ -595,6 +712,9 @@ priv fn changes_chunk_x(changes: Vec<world.Change>, key: i64) -> (i32, i32) {
 
 /// Records how long the last tick took, for `tick query`.
 pub fn World.record_tick_time(mut w: World, ns: u64) {
+    // ServerTickRateManager.endTickWork.
+    if w.core.sprint_scheduled > 0 { w.core.sprint_time_ns += ns }
+    w.core.smoothed_tick_ms = w.core.smoothed_tick_ms * 0.8 + ns.to_f32() / 1000000.0 * 0.19999999
     w.core.tick_times.push(ns)
     if w.core.tick_times.len() > 100 {
         w.core.tick_times = w.core.tick_times.view_of()[1..].to_vec()

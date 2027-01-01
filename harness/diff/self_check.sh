@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Vanilla-against-vanilla check: runs every scenario with vanilla in both lanes (orchestrate --self),
-# keeps the newest runs in <runs folder>/self/ (SELF_KEEP, default 3), then proves the
-# normalisation rules on exactly those runs (prove_rules). Run it on the x570:
+# proves the normalisation rules on the newest reported runs (SELF_KEEP, default 3).
+# Only a successful proof retires older reported runs. Run it on the x570:
 #   x570-run harness/diff/self_check.sh
 # Exit status 3: another self check or another run on the same Compose project is active (nothing done).
 # The exit status is not zero if the run or its comparison fails (vanilla differs from vanilla with all
@@ -54,15 +54,23 @@ fi
 mapfile -t runs < <(cd "$self_dir" && ls -1dt -- */ 2>/dev/null | sed 's:/$::' \
   | grep -E '^[0-9]{8}T[0-9]{6}Z$' | grep -vx "$stamp")
 kept=("$run")
+expired=()
 for name in "${runs[@]}"; do
+  # Interrupted captures remain available for diagnosis outside the retention limit.
+  [[ -f "$self_dir/$name/report.json" && ! -L "$self_dir/$name" ]] || continue
   if (( ${#kept[@]} < keep )); then
     kept+=("$self_dir/$name")
-  elif (( status == 0 )); then
-    # Only a good new run replaces older captures; after a failed run they all stay.
-    rm -rf -- "${self_dir:?}/$name"
+  else
+    expired+=("$self_dir/$name")
   fi
 done
 proof=0
 "${prove[@]}" --json "$run/prove.json" "${kept[@]}" || proof=$?
 (( status == 0 )) && status=$proof
+if (( status == 0 )); then
+  for folder in "${expired[@]}"; do
+    [[ -f "$folder/report.json" && ! -L "$folder" ]] || continue
+    rm -rf -- "$folder" || exit 1
+  done
+fi
 exit "$status"

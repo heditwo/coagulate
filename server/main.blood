@@ -21,7 +21,7 @@ priv fn parse_port(text: str) -> Option<u16> {
 
 /// The game thread's tick loop with the blocks host of a level with entities. The host layers
 /// with state must be provided on the thread itself.
-priv fn run_game_thread(move l: coagulate.tick.Link) -> coagulate.tick.Completion needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+priv fn run_game_thread(move l: coagulate.tick.Link) -> coagulate.tick.Completion needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
     provide { coagulate.game.EntityHost } { coagulate.tick.run(move l) }
 }
 
@@ -184,10 +184,6 @@ pub fn read_world_start(c: coagulate.config.Config, seed: i64, flat_settings: co
             return .None
         }
     }
-    if coagulate.game.worldgen_generator_problem(info.level_type, info.generator, info.seed) is .Some(problem) {
-        log("Cannot start the world: ${problem}; the server stops so that it does not change the world")
-        return .None
-    }
     let saved_flat = match coagulate.flat.settings_from(info.flat_layers, info.flat_biome) {
         .Ok(s) => s,
         .Err(e) => {
@@ -199,7 +195,7 @@ pub fn read_world_start(c: coagulate.config.Config, seed: i64, flat_settings: co
 }
 
 /// Runs the server with `c` until it stops. Answers the process exit status.
-pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.sys.Random, std.sys.Fs, coagulate.peer.PeerSys } {
+pub fn serve(c: coagulate.config.Config) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.sys.Random, std.sys.Fs, coagulate.peer.PeerSys, std.tasks.Tasks } {
     serve_in(c, "")
 }
 
@@ -211,7 +207,7 @@ fn stop_after_generation_failure(world: coagulate.game.World) -> bool needs { st
     true
 }
 
-fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.sys.Random, std.sys.Fs, coagulate.peer.PeerSys } {
+fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.sys.Random, std.sys.Fs, coagulate.peer.PeerSys, std.tasks.Tasks } {
     let .Some(ip) = coagulate.client.parse_ipv4(if c.server_ip.is_empty() { "0.0.0.0" } else { c.server_ip }) else {
         log("server-ip must be an IPv4 address: ${c.server_ip}")
         return 1
@@ -246,10 +242,6 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
         coagulate.log.warn("main", "Failed to load world data from ${std.path.join(world_dir, "level.dat")}")
         coagulate.log.info("main", "Attempting to use fallback ${std.path.join(world_dir, "level.dat_old")}")
     }
-    info.restore_backup(world_dir, stamp)
-    if info.restore_failed {
-        coagulate.log.warn("main", "Failed to restore ${std.path.join(world_dir, "level.dat")} from ${std.path.join(world_dir, "level.dat_old")}")
-    }
     let packs = coagulate.game.load_server_packs(world_dir, player_dir, coagulate.game.PackStart {
         existing: if existing { info.data_packs.clone() } else { .None },
         initial_enabled: c.initial_enabled_packs.clone(), initial_disabled: c.initial_disabled_packs.clone(),
@@ -261,6 +253,18 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
     if packs.result.problem is .Some(problem) {
         log("Failed to load datapacks, can't proceed with server load: ${problem}")
         return 1
+    }
+    let .Some(generator_pack) = packs.worldgen_pack() else {
+        log("Cannot start the world: the world generation data pack is missing; the server stops so that it does not change the world")
+        return 1
+    }
+    if coagulate.game.worldgen_generator_problem(info.level_type, info.generator, info.seed, generator_pack) is .Some(problem) {
+        log("Cannot start the world: ${problem}; the server stops so that it does not change the world")
+        return 1
+    }
+    info.restore_backup(world_dir, stamp)
+    if info.restore_failed {
+        coagulate.log.warn("main", "Failed to restore ${std.path.join(world_dir, "level.dat")} from ${std.path.join(world_dir, "level.dat_old")}")
     }
     if !existing {
         coagulate.log.info("Worker-Main-1", "No existing world data, creating new world")
@@ -353,28 +357,34 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
         return 1
     }
     let discovery = coagulate.online.Discovery.start()
+    for warning in move std.mem.take(mut discovery.warnings) {
+        coagulate.log.warn(coagulate.online.DISCOVERY_THREAD, warning)
+    }
+    if std.mem.take(mut discovery.error) is .Some(message) {
+        coagulate.log.error(coagulate.online.DISCOVERY_THREAD, message)
+    }
     // Lab only: the repeatable seeds of the test agent that the vanilla lab server uses.
-    let seeds = coagulate.game.Seeds { repeatable: (std.sys.Env.var("COAGULATE_TEST_SEED") ?? "") == "1", entropy: random_seed().to_u64() }
+    let seeds = core.Seeds { repeatable: (std.sys.Env.var("COAGULATE_TEST_SEED") ?? "") == "1", entropy: random_seed().to_u64() }
     let world = coagulate.game.World.new_seeded(coagulate.game.Settings {
         chat: chat.Policy {
             online: c.online_mode, enforce: c.enforce_secure_profile,
             chat_seconds: c.chat_seconds, command_seconds: c.command_seconds,
-            keys: if c.online_mode { discovery.keys() } else { [] },
+            keys: discovery.keys(),
         },
         seed: info.seed, max_players: c.max_players, view_distance: c.view_distance, simulation_distance: c.simulation_distance,
         max_chained_neighbor_updates: c.max_chained_neighbor_updates,
-        difficulty: c.difficulty, game_mode: c.game_mode, player_idle_timeout: c.player_idle_timeout, allow_flight: c.allow_flight, hardcore: c.hardcore, spawn_protection: c.spawn_protection, motd: c.motd.clone(), compression,
+        difficulty: c.difficulty, game_mode: c.game_mode, player_idle_timeout: c.player_idle_timeout, allow_flight: c.allow_flight, force_gamemode: c.force_gamemode, hardcore: c.hardcore, spawn_protection: c.spawn_protection, motd: c.motd.clone(), compression,
         level_name: info.level_name.clone(), world_dir: world_dir.clone(), player_dir: player_dir.clone(), ops_path: coagulate.serverfiles.path(player_dir, coagulate.serverfiles.OPS), flat_layers: info.flat_layers.clone(), flat_biome: info.flat_biome.clone(),
         level_type: info.level_type.clone(), generate_structures: info.generate_structures, bonus_chest: info.bonus_chest,
         generator: info.generator.clone(),
     }, flat, seeds)
     world.profile_services = discovery.services.clone()
+    world.apply_server_packs(packs)
     if world.systems_init() is .Some(problem) {
         log("Cannot start the world: ${problem}; the server stops so that it does not change the world")
         waker.release()
         return 1
     }
-    world.apply_server_packs(packs)
     world.reset_template_manager()
     let status_icon = coagulate.session.load_status_icon(world_dir)
     world.core.status_icon = status_icon.clone()
@@ -421,6 +431,7 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
             waker.release()
             return 1
         }
+        world.log_saved_data_errors()
         if !load_saved_chunks(mut world) {
             waker.release()
             return 1
@@ -446,12 +457,14 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
             waker.release()
             return 1
         }
+        world.log_saved_data_errors()
         if !load_saved_chunks(mut world) {
             waker.release()
             return 1
         }
         world.sync_all_forced_tickets()
-        world.request_spawn_chunk()
+        // setInitialSpawn reads no chunk in a debug world: the spawn is 0, 80, 0.
+        if !world.is_debug_world() { world.request_spawn_chunk() }
         // A new world that cannot generate its spawn area writes no file.
         if stop_after_generation_failure(world) {
             waker.release()
@@ -467,6 +480,7 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
             return 1
         }
     }
+    world.freeze_debug_world()
     log_info("Loading ${world.total_persistent_chunks()} persistent chunks...")
     log_info("Preparing spawn area: 100%")
     log_info("Time elapsed: ${(std.sys.Clock.now() - prepare) / 1000000} ms")
@@ -480,6 +494,7 @@ fn serve_in(c: coagulate.config.Config, player_dir: str) -> u8 needs { std.sys.P
     if link_warning is .Some(warning) { coagulate.log.warn("ServerMain", warning) }
     let packs = world.pack_offer()
     let link = coagulate.tick.Link {
+        pause_when_empty_seconds: c.pause_when_empty_seconds,
         packs: packs.clone(),
         status: coagulate.tick.StatusCache { hide_players: c.hide_online_players, random: core.LegacyRandom.new(random_seed()), secure },
         requests: requests.with_receiver { rx => rx.share() },
@@ -569,7 +584,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys
     if o.port is .Some(p) {
         c.server_port = p
     }
-    provide { coagulate.peer.PeerSys } {
+    provide { coagulate.peer.PeerSys, std.tasks.PoolTasks } {
         serve(c)
     }
 }

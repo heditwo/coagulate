@@ -1,0 +1,102 @@
+// The delivery of the entity world's output: packets to trackers, players and nearby players,
+// level events and particles, and the requests that act on players and blocks.
+namespace coagulate.game
+
+/// The packets of the entity world's pending output, per connection, in output order.
+pub fn World.entity_out_deliveries(mut w: World, li: u64, mut wire: Vec<Outgoing>) -> Vec<(u64, Vec<u8>)> {
+    let out: Vec<(u64, Vec<u8>)> = []
+    // Game events that commands and player actions posted reach the entity listeners in the same tick.
+    w.levels[li].entities.run_pending_game_events(mut w.levels[li].level)
+    let failed_hits: Vec<(i32, i32)> = []
+    for o in std.mem.take(mut w.levels[li].entities.out) {
+        match o {
+            .PearlImpact { owner, pos, random, cooldown } => {
+                for (conn, payload) in move std.mem.take(mut out) { send(w.core, mut wire, conn, [payload]) }
+                w.resolve_pearl_owner(li, owner, pos, random, cooldown, mut wire)
+            },
+            .PlayerPearlTeleport { player, pos } => {
+                let .Some(i) = w.player_index_by_entity(player) else { continue }
+                if w.players[i].level != li {
+                    for (conn, payload) in move std.mem.take(mut out) { send(w.core, mut wire, conn, [payload]) }
+                    w.change_player_level(i, li, LevelArrival { x: pos.x, y: pos.y, z: pos.z, yaw: w.players[i].yaw, pitch: w.players[i].pitch, relative: RELATIVE_Y_ROT | RELATIVE_X_ROT }, mut wire)
+                    w.reset_pearl_motion(i)
+                } else {
+                    let _ = w.apply_player_out(li, .PlayerPearlTeleport { player, pos }, mut failed_hits, mut out)
+                }
+            },
+            .PlayerHurt { player, source, amount, push, resisted } => {
+                let hit = entity.Out.PlayerHurt { player, source, amount, push, resisted }
+                let _ = w.apply_player_out(li, hit, mut failed_hits, mut out)
+                if source.kind == .EnderPearl {
+                    // Damage packets must precede the teleport sound.
+                    for (conn, payload) in move std.mem.take(mut out) { send(w.core, mut wire, conn, [payload]) }
+                    w.gameplay_flush(mut wire)
+                }
+            },
+            .PearlCooldown { player } => {
+                if w.player_index_by_entity(player) is .Some(i) { w.players[i].portal_cooldown = portal.dimension_changing_delay(.Player, false) }
+            },
+            .ToTrackers { entity, and_self, event } => {
+                let .Some(payload) = w.entity_payload(li, event.clone()) else { continue }
+                if w.levels[li].tracking.trackers.get_view(entity) is .Some(tr) {
+                    for pid in tr.seen_by {
+                        if w.conn_of_entity(pid) is .Some(c) { out.push((c, payload.clone())) }
+                    }
+                }
+                if and_self {
+                    if w.conn_of_entity(entity) is .Some(c) { out.push((c, payload.clone())) }
+                }
+            },
+            .ToPlayer { player, event } => {
+                // ServerExplosion.hurtEntities: a server player also simulates its movement, so the
+                // knockback goes into its delta movement too (Entity.pushFromExplosion).
+                if event is .AddMotion { id, impulse } && id == player {
+                    if w.players.find_index({ q => q.entity_id == player }) is .Some(j) {
+                        w.set_player_motion(j, entity.v3(w.motion_x(j) + impulse.x, w.motion_y(j) + impulse.y, w.motion_z(j) + impulse.z))
+                    }
+                }
+                let shown = w.merchant_offers_for_menu(li, player, event.clone())
+                let .Some(payload) = w.entity_payload(li, shown) else { continue }
+                if w.conn_of_entity(player) is .Some(c) { out.push((c, payload)) }
+            },
+            .Near { x, y, z, range, except, event } => {
+                let .Some(payload) = w.entity_payload(li, event.clone()) else { continue }
+                for p in w.players {
+                    if p.level != li || p.entity_id == except { continue }
+                    let dx = x - p.x
+                    let dy = y - p.y
+                    let dz = z - p.z
+                    if dx * dx + dy * dy + dz * dz < range * range { out.push((p.conn, payload.clone())) }
+                }
+            },
+            .World(ev) => w.levels[li].level.emit(ev),
+            .Particles { particle, pos, count, delta, speed, force } => w.entity_particles(li, mut out, move protocol.Particle.simple(particle), pos, count, delta, speed, force),
+            .VibrationParticle { origin, entity: target, y_offset, ticks } => w.entity_particles(li, mut out, move protocol.Particle { kind: vanilla.id.particle_type.VIBRATION, options: .Vibration { destination: .Entity { entity_id: target, y_offset }, arrival_ticks: ticks } }, origin, 1, entity.ZERO, 0.0, false),
+            .AlternativeParticles { particle, spell, pos, count, delta, speed } => {
+                let options = match spell {
+                    .Some(s) => protocol.ParticleOptions.Spell { color: s.0, power: s.1 },
+                    .None => protocol.ParticleOptions.Simple,
+                }
+                w.entity_particles_spread(li, mut out, move protocol.Particle { kind: particle, options }, pos, count, delta, speed, .AlternativeWithSpeed, false)
+            },
+            .BlockParticles { state, pos, count, delta, speed } => w.entity_particles(li, mut out, move protocol.Particle { kind: vanilla.id.particle_type.BLOCK, options: .BlockState(state) }, pos, count, delta, speed, false),
+            .OutputSignalChanged { pos } => w.levels[li].entities.pending_output_signals.push(pos),
+            .FramedMapRemoved { map_id, pos, frame } => w.gameplay.map_removed_from_frame(map_id, pos, frame),
+            .FramedMapTick { stack, pos, direction_2d, frame } => {
+                let players: Vec<u64> = [p.entity_id.to_u64() for p in w.players if p.level == li]
+                w.gameplay.map_frame_tick(stack, gameplay.MapFrameView { pos, direction_2d, entity_id: frame }, players)
+                w.gameplay_flush_to_outboxes()
+            },
+            // The heart runs with the blocks context when the level's requests drain.
+            .CreakingHeartHurt { pos } => w.levels[li].level.request_entity(.CreakingHeartHurt { x: pos.x, y: pos.y, z: pos.z }),
+            .DragonFight(r) => w.apply_end_fight_request(li, r),
+            .VanillaCrash { entity, reason } => w.core.logs.push("Entity ${entity}: ${reason} (vanilla stops the server here)"),
+            .GameEvent(post) => w.post_block_game_event(li, post),
+            other => {
+                // Combat applies the mob hits on players; the other player outputs are the entity lead's.
+                if w.apply_player_out(li, other, mut failed_hits, mut out) is .Some(rest) { let _ = w.apply_entity_player_out(li, rest) }
+            },
+        }
+    }
+    out
+}

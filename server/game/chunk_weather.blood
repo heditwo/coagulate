@@ -1,0 +1,118 @@
+namespace coagulate.game
+
+priv fn block_precipitation(p: worldgen.Precipitation) -> blocks.Precipitation {
+    match p {
+        .Rain => .Rain,
+        .Snow => .Snow,
+        .None => .None,
+    }
+}
+
+pub fn World.tick_precipitation(mut w: World, li: u64, x: i32, z: i32) needs { blocks.Host } {
+    if w.levels[li].biome_weather is .None {
+        w.levels[li].biome_weather = (try worldgen.BiomeWeather.from_pack(w.worldgen_data_pack(li))).ok()
+    }
+    let .Some(weather) = w.levels[li].biome_weather else { return }
+    let y = level_height(w.levels[li].level, world.HM_MOTION_BLOCKING, x, z)
+    // Both temperature checks use the biome at the top, even across a biome boundary.
+    let biome = peek_biome(w.levels[li].level, x, y, z)
+    let sea = w.levels[li].level.sea_level
+    let climate = blocks.ColumnClimate {
+        cold_below: weather.cold_enough_to_snow(biome, x, y - 1, z, sea),
+        top: block_precipitation(weather.precipitation_at(biome, x, y, z, sea)),
+        below: block_precipitation(weather.precipitation_at(biome, x, y - 1, z, sea)),
+    }
+    let rain = w.levels[li].level.is_raining()
+    let max_snow = w.core.rules.int("max_snow_accumulation_height").to_i32()
+    w.levels[li].blocks.tick_precipitation(mut w.levels[li].level, x, y, z, rain, max_snow, climate)
+}
+
+priv fn lightning_rod(level: world.Level, center: core.BlockPos) -> Option<core.BlockPos> {
+    let closest: Option<core.BlockPos> = .None
+    let best: i32 = 128 * 128 + 1
+    for r in level.poi.in_range([world.poi_type("lightning_rod")], center, 128, .Any) {
+        let p = r.pos
+        if p.y + 1 != level_height(level, world.HM_WORLD_SURFACE, p.x, p.z) { continue }
+        let dx = p.x - center.x
+        let dy = p.y - center.y
+        let dz = p.z - center.z
+        let distance = dx * dx + dy * dy + dz * dz
+        if distance < best {
+            closest = .Some(p.offset(0, 1, 0))
+            best = distance
+        }
+    }
+    closest
+}
+
+priv fn World.lightning_target(mut w: World, li: u64, x: i32, z: i32) -> core.BlockPos {
+    let y = level_height(w.levels[li].level, world.HM_MOTION_BLOCKING, x, z)
+    let center = core.BlockPos { x, y, z }
+    if lightning_rod(w.levels[li].level, center) is .Some(rod) { return rod }
+    let min_y = w.levels[li].level.dimension.min_y
+    let top = min_y + w.levels[li].level.dimension.height.to_i32()
+    let area = core.Aabb {
+        min_x: x.to_f64() - 3.0, min_y: y.to_f64() - 3.0, min_z: z.to_f64() - 3.0,
+        max_x: x.to_f64() + 4.0, max_y: top.to_f64() + 4.0, max_z: z.to_f64() + 4.0,
+    }
+    // (section x, section key, target) in EntitySectionStorage's order: columns by x, then the
+    // column's sections by their packed key, then each section's entities.
+    let targets: Vec<(i32, i64, core.BlockPos)> = []
+    for id in w.levels[li].entities.entities_in(area, -1) {
+        let .Some(e) = w.levels[li].entities.get(id) else { continue }
+        if !e.is_living() || !e.is_alive() { continue }
+        let p = entity.block_pos_of(e)
+        let s = entity.section_of(e.pos)
+        if w.levels[li].blocks.light.sky_light(p.x, p.y, p.z) == 15 { targets.push((entity.section_key_x(s), s, p)) }
+    }
+    for player in w.levels[li].entities.players {
+        if player.dead || player.health <= 0.0f32 || !player.bb.intersects(area) { continue }
+        let p = core.BlockPos.containing(player.pos.x, player.pos.y, player.pos.z)
+        if w.levels[li].blocks.light.sky_light(p.x, p.y, p.z) != 15 { continue }
+        // Players are outside the entity section lists here: each goes after the mobs of its
+        // section, as a player usually entered its section after the mobs there.
+        let s = entity.section_of(player.pos)
+        let sx = entity.section_key_x(s)
+        let at: u64 = 0
+        while at < targets.len() && (targets[at].0 < sx || (targets[at].0 == sx && targets[at].1 <= s)) { at += 1 }
+        let _ = try targets.insert(at, (sx, s, p))
+    }
+    if !targets.is_empty() {
+        let index = w.levels[li].level.rng.next_int_bound(targets.len().to_i32())
+        return targets[index.to_u64()].2
+    }
+    if y == min_y - 1 { center.offset(0, 2, 0) } else { center }
+}
+
+pub fn World.tick_thunder(mut w: World, li: u64, cx: i32, cz: i32) needs { blocks.Host } {
+    if !w.levels[li].level.is_raining() || !w.levels[li].level.is_thundering() { return }
+    if w.levels[li].level.rng.next_int_bound(100000) != 0 { return }
+    let (x, _, z) = w.levels[li].level.random.next(world.section_to_block(cx, 0), 0, world.section_to_block(cz, 0))
+    let p = w.lightning_target(li, x, z)
+    if w.levels[li].blocks.light.sky_light(p.x, p.y, p.z) != 15 || !blocks.WorldHost.raining_at(w.levels[li].level, p.x, p.y, p.z) { return }
+    let difficulty = w.levels[li].entities.difficulty_at_pos(w.levels[li].level, p)
+    // The trap roll precedes the rod check, even when the rod prevents a trap.
+    let trap = w.core.rules.flag("spawn_mobs")
+        && w.levels[li].level.rng.next_double() < difficulty.effective.to_f64() * 0.01
+        && !w.levels[li].blocks.is_lightning_rod(peek_block(w.levels[li].level, p.x, p.y - 1, p.z))
+    w.take_entity_ids(li)
+    if trap {
+        let horse = w.levels[li].entities.new_mob(vanilla.id.entity_type.SKELETON_HORSE)
+        w.levels[li].entities.skeleton_horse_set_trap(mut horse, true)
+        entity.set_age(mut horse, 0)
+        horse.set_pos(p.x.to_f64(), p.y.to_f64(), p.z.to_f64())
+        w.levels[li].entities.add_with_passengers(horse)
+    }
+    if w.levels[li].entities.new_effect_entity(vanilla.id.entity_type.LIGHTNING_BOLT) is .Some(created) {
+        let bolt = created
+        bolt.set_pos(p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5)
+        bolt.set_old_pos_and_rot()
+        if bolt.kind is .Lightning(state) {
+            let lightning = state.clone()
+            lightning.visual_only = trap
+            bolt.kind = .Lightning(lightning)
+        }
+        w.levels[li].entities.add_with_passengers(bolt)
+    }
+    w.give_entity_ids(li)
+}

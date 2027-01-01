@@ -9,20 +9,33 @@ from harness.suite import gametest
 from harness.suite.results import COMMAND_ERROR, EXECUTION_ERROR
 from harness.suite.trace import barrier_failure
 
-ROOTS = frozenset("data execute gamerule list loot playsound scoreboard stopsound tag team time".split())
+ROOTS = frozenset("clone data defaultgamemode execute fill gamerule list loot me msg playsound rotate"
+                  " scoreboard stopsound tag team tell time w".split())
+RANDOM_RESET = "random reset "
+DATAPACK_COMMANDS = frozenset(("datapack list", "datapack list available", "datapack list enabled",
+                               'datapack create "probe" "probe"'))
+DROP_SETUP = {"rcon": "gamerule block_drops false", "expect": "Game rule block_drops is now set to false"}
 CREATE = "test create suite:probe 1 1 1"
 CLEAR_THESE = "test clearthese"
 FLAT_SPAWN = (0, -59, 0)
 INSTANCE = (FLAT_SPAWN[0], FLAT_SPAWN[1], FLAT_SPAWN[2] + 3)
 QUERY = "data get block %d %d %d" % INSTANCE
+PLACE = "setblock 8 65 8 minecraft:stone"
 
 
 def supported(probe):
     if (probe["registry"] != "command" or probe["variant"] not in parity_map.COMMAND_VARIANTS
             or probe["details"]["available"] is not True):
         return False
+    command = probe["details"]["command"]
     if probe["entry"] == "test":
-        return probe["details"]["command"] in (*gametest.FAILED_RUNS, CREATE, CLEAR_THESE)
+        return command in (*gametest.FAILED_RUNS, CREATE, CLEAR_THESE)
+    if probe["entry"] == "random":
+        # A named sequence is seeded from the world seed (RandomSequences); without one the draw is unseeded.
+        words = command.split()
+        return command.startswith(RANDOM_RESET) or (len(words) == 4 and words[1] in ("value", "roll"))
+    if probe["entry"] == "datapack":
+        return command in DATAPACK_COMMANDS
     return probe["entry"] in ROOTS
 
 
@@ -39,7 +52,12 @@ def scenario(probes):
         action["expect"] = gametest.start("commands--test-clear")[0][gametest.NEARBY]
     if command == CREATE:
         action["expect"] = gametest.start("commands--test-create-forms")[0][gametest.UNIT_CREATE]
-    steps = [{"rcon": "tick freeze", "expect": "The game is frozen"}, {"join": "Probe"},
+    # The generated arguments name the block at 8 65 8 as minecraft:stone, so "execute if block" must hold.
+    setup = [DROP_SETUP] if probe["entry"] == "fill" and command.endswith(" destroy") else []
+    # No chunk stays loaded at the spawn in 26.4: load the one that holds the stone.
+    steps = [{"rcon": "forceload add 8 8", "expect": "Marked chunk [0, 0] in minecraft:overworld to be force loaded"},
+             {"rcon": PLACE, "expect": "Changed the block at 8, 65, 8"},
+             *plan.freeze_steps(), {"join": "Probe"}, *setup,
              {"rcon": "time query gametime"}, action, {"rcon": "time query gametime"}]
     if command == CREATE:
         steps.extend([{"rcon": QUERY}, {"rcon": "execute if block 0 -58 4 minecraft:bedrock", "expect": "Test passed"}])
@@ -74,7 +92,10 @@ def observations(case, owners, result):
     output = steps[index].get("output")
     if not isinstance(output, str) or output == EXECUTION_ERROR:
         raise ValueError("invalid command reply")
-    if result["server"] == "java-ref" and (not output.strip() or COMMAND_ERROR.search(output) or "<--[HERE]" in output):
+    # /me sends chat only and writes nothing to the RCON source.
+    if result["server"] == "java-ref" and (
+            (not output.strip() and probe["entry"] != "me")
+            or COMMAND_ERROR.search(output) or "<--[HERE]" in output):
         raise ValueError("vanilla rejected the generated command")
     if steps[index]["input"] == "time query gametime" and plan.game_time(output) != origin:
         raise ValueError("command clock disagrees with frozen window")

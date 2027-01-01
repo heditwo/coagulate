@@ -1,0 +1,488 @@
+// java.net.URI's parser (`new URI(String)`): the RFC 2396 grammar as Java 25 implements it with
+// RFC 2732 IPv6 literals. Vanilla validates every link with it (Util.parseAndValidateUntrustedUri:
+// ClickEvent.OpenUrl, the bug-report server link), and its URISyntaxException text reaches players
+// and logs. Provenance: restated in Blood from the grammar's character classes and the behaviour of
+// the Java 25 parser (checked against the JDK source of 25.0.5 for the order of the checks, the
+// error texts and the error indexes); no source was copied.
+//
+// Positions are UTF-16 indexes of the input, as in Java. A server-based authority that fails to
+// parse falls back to a registry-based authority; the parse keeps only what callers need (the
+// scheme), because the other components are only checked.
+//
+// The error text has the error index and the input. Java drops both when the JDK property
+// jdk.includeInExceptions has no hostInfoExclSocket; the captured vanilla text has them.
+namespace core
+
+/// A java.net.URISyntaxException: the reason, the UTF-16 index of the fault (-1 for none), the input.
+@derive(Eq, Show)
+pub struct JavaUriError {
+    pub input: str
+    pub reason: str
+    pub index: i64
+}
+
+/// URISyntaxException.getMessage.
+pub fn JavaUriError.message(e: JavaUriError) -> str {
+    let out: str = e.reason.clone()
+    if e.index > -1 { out.push(" at index ${e.index}") }
+    out.push(": ")
+    out.push(e.input)
+    out
+}
+
+/// A parsed URI; `scheme` is None for a relative reference.
+@derive(Eq, Show)
+pub struct JavaUri {
+    pub scheme: Option<str>
+}
+
+priv struct UriParser {
+    text: str
+    input: Vec<u16>
+    ipv6_bytes: u64
+}
+
+priv const URI_L_DIGIT: u64 = 0x3FF000000000000
+priv const URI_H_DIGIT: u64 = 0
+priv const URI_L_ALPHA: u64 = 0
+priv const URI_H_ALPHA: u64 = 0x7FFFFFE07FFFFFE
+priv const URI_L_ALPHANUM: u64 = URI_L_DIGIT | URI_L_ALPHA
+priv const URI_H_ALPHANUM: u64 = URI_H_DIGIT | URI_H_ALPHA
+priv const URI_L_HEX: u64 = URI_L_DIGIT
+priv const URI_H_HEX: u64 = 0x7E0000007E
+priv const URI_L_MARK: u64 = 0x678200000000
+priv const URI_H_MARK: u64 = 0x4000000080000000
+priv const URI_L_UNRESERVED: u64 = URI_L_ALPHANUM | URI_L_MARK
+priv const URI_H_UNRESERVED: u64 = URI_H_ALPHANUM | URI_H_MARK
+priv const URI_L_RESERVED: u64 = 0xAC00985000000000
+priv const URI_H_RESERVED: u64 = 0x28000001
+// Bit 0 (NUL, which no URI accepts) stands for "escape pairs and non-ASCII characters are allowed".
+priv const URI_L_ESCAPED: u64 = 1
+priv const URI_L_URIC: u64 = URI_L_RESERVED | URI_L_UNRESERVED | URI_L_ESCAPED
+priv const URI_H_URIC: u64 = URI_H_RESERVED | URI_H_UNRESERVED
+priv const URI_L_PCHAR: u64 = URI_L_UNRESERVED | URI_L_ESCAPED | 0x2400185000000000
+priv const URI_H_PCHAR: u64 = URI_H_UNRESERVED | 0x1
+priv const URI_L_PATH: u64 = URI_L_PCHAR | 0x800800000000000
+priv const URI_H_PATH: u64 = URI_H_PCHAR
+priv const URI_L_DASH: u64 = 0x200000000000
+priv const URI_L_DOT: u64 = 0x400000000000
+priv const URI_L_USERINFO: u64 = URI_L_UNRESERVED | URI_L_ESCAPED | 0x2C00185000000000
+priv const URI_H_USERINFO: u64 = URI_H_UNRESERVED
+priv const URI_L_REG_NAME: u64 = URI_L_UNRESERVED | URI_L_ESCAPED | 0x2C00185000000000
+priv const URI_H_REG_NAME: u64 = URI_H_UNRESERVED | 0x1
+priv const URI_L_SERVER: u64 = URI_L_USERINFO | URI_L_ALPHANUM | URI_L_DASH | 0x400400000000000
+priv const URI_H_SERVER: u64 = URI_H_USERINFO | URI_H_ALPHANUM | 0x28000001
+// A server authority with a "%" that is no escape (the scope id of an IPv6 literal).
+priv const URI_L_SERVER_PERCENT: u64 = URI_L_SERVER | 0x2000000000
+priv const URI_L_SCHEME: u64 = URI_L_ALPHA | URI_L_DIGIT | 0x680000000000
+priv const URI_H_SCHEME: u64 = URI_H_ALPHA
+priv const URI_L_SCOPE_ID: u64 = URI_L_ALPHANUM | 0x400000000000
+priv const URI_H_SCOPE_ID: u64 = URI_H_ALPHANUM | 0x80000000
+
+/// `new URI(text)`: the parsed URI, or the URISyntaxException.
+pub fn java_uri_parse(text: str) -> Result<JavaUri, JavaUriError> {
+    let ps = UriParser { text: text.clone(), input: std.utf16.utf8_to_utf16(text), ipv6_bytes: 0 }
+    try uri_parse_uri(mut ps)
+}
+
+priv fn uri_fault(ps: UriParser, reason: str, index: u64) -> JavaUriError {
+    JavaUriError { input: ps.text.clone(), reason: reason.clone(), index: index.to_i64() }
+}
+
+priv fn uri_fault_no_index(ps: UriParser, reason: str) -> JavaUriError {
+    JavaUriError { input: ps.text.clone(), reason: reason.clone(), index: -1 }
+}
+
+priv fn uri_expecting(ps: UriParser, what: str, index: u64) -> JavaUriError {
+    uri_fault(ps, "Expected ${what}", index)
+}
+
+priv fn uri_in_mask(u: u16, low: u64, high: u64) -> bool {
+    if u == 0 { return false }
+    if u < 64 { return ((1u64 << u.to_u64()) & low) != 0 }
+    if u < 128 { return ((1u64 << (u.to_u64() - 64)) & high) != 0 }
+    false
+}
+
+priv fn uri_in_chars(u: u16, chars: str) -> bool {
+    for i in 0..chars.len() {
+        if chars.byte(i).to_u64() == u.to_u64() { return true }
+    }
+    false
+}
+
+priv fn uri_at(ps: UriParser, start: u64, end: u64, c: u16) -> bool {
+    start < end && ps.input[start] == c
+}
+
+priv fn uri_at_pair(ps: UriParser, start: u64, end: u64, first: u16, second: u16) -> bool {
+    start + 1 < end && ps.input[start] == first && ps.input[start + 1] == second
+}
+
+priv fn uri_scan_char(ps: UriParser, start: u64, end: u64, c: u16) -> u64 {
+    if uri_at(ps, start, end, c) { start + 1 } else { start }
+}
+
+/// The index of the first unit in `stop`, or `end`.
+priv fn uri_scan_stop(ps: UriParser, start: u64, end: u64, stop: str) -> u64 {
+    loop (p: u64 = start) {
+        if p >= end || uri_in_chars(ps.input[p], stop) { break p }
+        continue(p + 1)
+    }
+}
+
+// Character.isSpaceChar for a unit above ASCII: the Unicode categories Zs, Zl and Zp.
+priv fn uri_is_space_char(u: u16) -> bool {
+    u == 0xA0 || u == 0x1680 || (u >= 0x2000 && u <= 0x200A) || u == 0x2028 || u == 0x2029 || u == 0x202F
+        || u == 0x205F || u == 0x3000
+}
+
+priv fn uri_is_iso_control(u: u16) -> bool {
+    u <= 0x1F || (u >= 0x7F && u <= 0x9F)
+}
+
+// After a "%" or a non-ASCII unit in a class that allows escapes: the end of the escape pair, the
+// end of the unit when it is a visible non-ASCII character, else `p`.
+priv fn uri_scan_escape(ps: UriParser, p: u64, end: u64, c: u16) -> u64 fails { JavaUriError } {
+    if c == '%' {
+        if p + 3 <= end && uri_in_mask(ps.input[p + 1], URI_L_HEX, URI_H_HEX) && uri_in_mask(ps.input[p + 2], URI_L_HEX, URI_H_HEX) {
+            return p + 3
+        }
+        fail uri_fault(ps, "Malformed escape pair", p)
+    }
+    // Java tests "> 128", so U+0080 (a control anyway) is never a visible character.
+    if c > 128 && !uri_is_space_char(c) && !uri_is_iso_control(c) { return p + 1 }
+    p
+}
+
+priv fn uri_scan_mask(ps: UriParser, start: u64, end: u64, low: u64, high: u64) -> u64 fails { JavaUriError } {
+    loop (p: u64 = start) {
+        if p >= end { break p }
+        let c = ps.input[p]
+        if uri_in_mask(c, low, high) { continue(p + 1) }
+        if (low & URI_L_ESCAPED) != 0 {
+            let q = uri_scan_escape(ps, p, end, c)?
+            if q > p { continue(q) }
+        }
+        break p
+    }
+}
+
+priv fn uri_check_chars(ps: UriParser, start: u64, end: u64, low: u64, high: u64, what: str) fails { JavaUriError } {
+    let p = uri_scan_mask(ps, start, end, low, high)?
+    if p < end { fail uri_fault(ps, "Illegal character in ${what}", p) }
+}
+
+// [<scheme>:]<scheme-specific-part>[#<fragment>]
+priv fn uri_parse_uri(mut ps: UriParser) -> JavaUri fails { JavaUriError } {
+    let n = ps.input.len()
+    let scheme: Option<str> = .None
+    let p: u64 = 0
+    // A "/", "?" or "#" before the first ":" means there is no scheme.
+    let colon = loop (i: u64 = 0) {
+        if i >= n { break n }
+        let u = ps.input[i]
+        if u == '/' || u == '?' || u == '#' { break n + 1 }
+        if u == ':' { break i }
+        continue(i + 1)
+    }
+    if colon < n {
+        if colon == 0 { fail uri_expecting(ps, "scheme name", 0) }
+        uri_check_chars(ps, 0, 1, URI_L_ALPHA, URI_H_ALPHA, "scheme name")?
+        uri_check_chars(ps, 1, colon, URI_L_SCHEME, URI_H_SCHEME, "scheme name")?
+        // The checked scheme is ASCII, so a unit index is a byte index.
+        scheme = .Some(ps.text[0..colon].clone())
+        p = colon + 1
+        if uri_at(ps, p, n, '/') {
+            p = uri_parse_hierarchical(mut ps, p, n)?
+        } else {
+            let q = uri_scan_stop(ps, p, n, "#")
+            if q <= p { fail uri_expecting(ps, "scheme-specific part", p) }
+            uri_check_chars(ps, p, q, URI_L_URIC, URI_H_URIC, "opaque part")?
+            p = q
+        }
+    } else {
+        p = uri_parse_hierarchical(mut ps, 0, n)?
+    }
+    if uri_at(ps, p, n, '#') {
+        uri_check_chars(ps, p + 1, n, URI_L_URIC, URI_H_URIC, "fragment")?
+        p = n
+    }
+    if p < n { fail uri_fault(ps, "end of URI", p) }
+    JavaUri { scheme }
+}
+
+// [//authority]<path>[?<query>]. Java allows an empty authority before a path, query or fragment
+// ("file:///x"), and an empty relative path ("#f").
+priv fn uri_parse_hierarchical(mut ps: UriParser, start: u64, n: u64) -> u64 fails { JavaUriError } {
+    let p = start
+    if uri_at_pair(ps, p, n, '/', '/') {
+        p += 2
+        let q = uri_scan_stop(ps, p, n, "/?#")
+        if q > p {
+            p = uri_parse_authority(mut ps, p, q)?
+        } else if q >= n {
+            fail uri_expecting(ps, "authority", p)
+        }
+    }
+    let q = uri_scan_stop(ps, p, n, "?#")
+    uri_check_chars(ps, p, q, URI_L_PATH, URI_H_PATH, "path")?
+    p = q
+    if uri_at(ps, p, n, '?') {
+        p += 1
+        q = uri_scan_stop(ps, p, n, "#")
+        uri_check_chars(ps, p, q, URI_L_URIC, URI_H_URIC, "query")?
+        p = q
+    }
+    p
+}
+
+// authority = server | reg_name. An authority that does not parse as a server is a registry name
+// when all its units are registry characters; the first server failure is reported otherwise.
+priv fn uri_parse_authority(mut ps: UriParser, start: u64, n: u64) -> u64 fails { JavaUriError } {
+    let p = start
+    // Java asks for the "]" search here and gets a non-empty prefix for nearly every authority, so
+    // a "%" is accepted as a server character for all of them.
+    let server_chars = if uri_scan_stop(ps, p, n, "]") > p {
+        uri_scan_mask(ps, p, n, URI_L_SERVER_PERCENT, URI_H_SERVER)? == n
+    } else {
+        uri_scan_mask(ps, p, n, URI_L_SERVER, URI_H_SERVER)? == n
+    }
+    let qreg = uri_scan_mask(ps, p, n, URI_L_REG_NAME, URI_H_REG_NAME)?
+    let reg_chars = qreg == n
+    if reg_chars && !server_chars { return n }
+
+    let first_error: Option<JavaUriError> = .None
+    let q = p
+    if server_chars {
+        match try uri_parse_server(mut ps, p, n, reg_chars) {
+            .Ok(end) => {
+                if end < n {
+                    // With registry characters the rest is a registry name; otherwise Java's own
+                    // "end of authority" failure is caught like any server failure.
+                    if !reg_chars { first_error = .Some(uri_expecting(ps, "end of authority", end)) }
+                } else {
+                    q = end
+                }
+            },
+            .Err(e) => { first_error = .Some(e) },
+        }
+    }
+    if q < n && !reg_chars {
+        if first_error is .Some(e) { fail e.clone() }
+        fail uri_fault(ps, "Illegal character in authority", if server_chars { q } else { qreg })
+    }
+    n
+}
+
+// [<userinfo>@]<host>[:<port>]. `lenient` is Java's skipParseException: the authority is also a
+// valid registry name, so a host that does not fit ends the server parse quietly.
+priv fn uri_parse_server(mut ps: UriParser, start: u64, n: u64, lenient: bool) -> u64 fails { JavaUriError } {
+    let p = start
+    // The authority holds no "/", "?" or "#", so only an "@" ends the user info.
+    let q = uri_scan_stop(ps, p, n, "@")
+    if uri_at(ps, q, n, '@') {
+        uri_check_chars(ps, p, q, URI_L_USERINFO, URI_H_USERINFO, "user info")?
+        p = q + 1
+    }
+
+    if uri_at(ps, p, n, '[') {
+        p += 1
+        q = uri_scan_stop(ps, p, n, "]")
+        if q > p && uri_at(ps, q, n, ']') {
+            let r = uri_scan_stop(ps, p, q, "%")
+            if r > p {
+                uri_parse_ipv6_reference(mut ps, p, r)?
+                if r + 1 == q { fail uri_fault_no_index(ps, "scope id expected") }
+                uri_check_chars(ps, r + 1, q, URI_L_SCOPE_ID, URI_H_SCOPE_ID, "scope id")?
+            } else {
+                uri_parse_ipv6_reference(mut ps, p, q)?
+            }
+            p = q + 1
+        } else {
+            fail uri_expecting(ps, "closing bracket for IPv6 address", q)
+        }
+    } else {
+        q = match uri_parse_ipv4_address(ps, p, n) {
+            .Some(end) => end,
+            .None => p,
+        }
+        if q <= p { q = uri_parse_hostname(ps, p, n, lenient)? }
+        p = q
+    }
+
+    if uri_at(ps, p, n, ':') {
+        p += 1
+        q = uri_scan_stop(ps, p, n, "/")
+        if q > p {
+            uri_check_chars(ps, p, q, URI_L_DIGIT, URI_H_DIGIT, "port number")?
+            // Integer.parseInt: a port beyond 2147483647 is a NumberFormatException.
+            let port: u64 = 0
+            for i in p..q {
+                port = port * 10 + (ps.input[i].to_u64() - 48)
+                if port > 2147483647 { fail uri_fault(ps, "Malformed port number", p) }
+            }
+            p = q
+        }
+    } else if p < n && lenient {
+        return p
+    }
+    if p < n { fail uri_expecting(ps, "port number", p) }
+    p
+}
+
+// A run of decimal digits whose value fits in a byte: its end, or `start` when it is too large.
+priv fn uri_scan_byte(ps: UriParser, start: u64, n: u64) -> u64 fails { JavaUriError } {
+    let q = uri_scan_mask(ps, start, n, URI_L_DIGIT, URI_H_DIGIT)?
+    if q <= start { return q }
+    let i = start
+    while i < q && ps.input[i] == '0' { i += 1 }
+    let significant = q - i
+    if significant < 3 { return q }
+    if significant > 3 { return start }
+    let value: u64 = 0
+    for k in start..q { value = value * 10 + (ps.input[k].to_u64() - 48) }
+    if value > 255 { return start }
+    q
+}
+
+// The end of an IPv4 address at `start` (digits and dots only, four bytes), or None. With `strict`
+// the interval must hold nothing else, and a malformed address is an error.
+priv fn uri_scan_ipv4(ps: UriParser, start: u64, n: u64, strict: bool) -> Option<u64> fails { JavaUriError } {
+    let m = uri_scan_mask(ps, start, n, URI_L_DIGIT | URI_L_DOT, URI_H_DIGIT)?
+    if m <= start || (strict && m != n) { return .None }
+    let p = start
+    let q = start
+    // Seven steps: byte, dot, byte, dot, byte, dot, byte. `q` keeps the end of the step that failed.
+    for step in 0..7 {
+        q = if step % 2 == 0 { uri_scan_byte(ps, p, m)? } else { uri_scan_char(ps, p, m, '.') }
+        if q <= p {
+            if strict { fail uri_fault(ps, "Malformed IPv4 address", q) }
+            return .None
+        }
+        p = q
+    }
+    if q < m {
+        if strict { fail uri_fault(ps, "Malformed IPv4 address", q) }
+        return .None
+    }
+    .Some(q)
+}
+
+// An IPv4 address that may be followed by ":" and more; None when there is none.
+priv fn uri_parse_ipv4_address(ps: UriParser, start: u64, n: u64) -> Option<u64> {
+    let end = match try uri_scan_ipv4(ps, start, n, false) {
+        .Ok(.Some(end)) => end,
+        _ => return .None,
+    }
+    if end > start && end < n && ps.input[end] != ':' { return .None }
+    .Some(end)
+}
+
+// hostname = domainlabel [ "." ] | 1*( domainlabel "." ) toplabel [ "." ]
+// domainlabel = alphanum | alphanum *( alphanum | "-" ) alphanum
+// toplabel = alpha | alpha *( alphanum | "-" ) alphanum
+priv fn uri_parse_hostname(ps: UriParser, start: u64, n: u64, lenient: bool) -> u64 fails { JavaUriError } {
+    let p = start
+    let label: Option<u64> = .None
+    while true {
+        let q = uri_scan_mask(ps, p, n, URI_L_ALPHANUM, URI_H_ALPHANUM)?
+        if q <= p { break }
+        label = .Some(p)
+        p = q
+        q = uri_scan_mask(ps, p, n, URI_L_ALPHANUM | URI_L_DASH, URI_H_ALPHANUM)?
+        if q > p {
+            if ps.input[q - 1] == '-' { fail uri_fault(ps, "Illegal character in hostname", q - 1) }
+            p = q
+        }
+        q = uri_scan_char(ps, p, n, '.')
+        if q <= p { break }
+        p = q
+        if p >= n { break }
+    }
+    if p < n && !uri_at(ps, p, n, ':') {
+        if lenient { return p }
+        fail uri_fault(ps, "Illegal character in hostname", p)
+    }
+    let .Some(last) = label else { fail uri_expecting(ps, "hostname", start) }
+    // The last label of a qualified name must start with a letter.
+    if last > start && !uri_in_mask(ps.input[last], URI_L_ALPHA, URI_H_ALPHA) {
+        fail uri_fault(ps, "Illegal character in hostname", last)
+    }
+    p
+}
+
+// IPv6address = hexseq [ ":" IPv4address ] | hexseq [ "::" [ hexpost ] ] | "::" [ hexpost ]
+// hexpost = hexseq | hexseq ":" IPv4address | IPv4address. Without "::" the address has exactly 16
+// bytes; with it, fewer.
+priv fn uri_parse_ipv6_reference(mut ps: UriParser, start: u64, n: u64) -> u64 fails { JavaUriError } {
+    let p = start
+    let compressed = false
+    let seq_end = uri_scan_hex_seq(mut ps, p, n)?
+    if seq_end is .Some(q) {
+        p = q
+        if uri_at_pair(ps, p, n, ':', ':') {
+            compressed = true
+            p = uri_scan_hex_post(mut ps, p + 2, n)?
+        } else if uri_at(ps, p, n, ':') {
+            p = uri_take_ipv4(ps, p + 1, n, "IPv4 address")?
+            ps.ipv6_bytes += 4
+        }
+    } else if uri_at_pair(ps, p, n, ':', ':') {
+        compressed = true
+        p = uri_scan_hex_post(mut ps, p + 2, n)?
+    }
+    if p < n { fail uri_fault(ps, "Malformed IPv6 address", start) }
+    if ps.ipv6_bytes > 16 { fail uri_fault(ps, "IPv6 address too long", start) }
+    if !compressed && ps.ipv6_bytes < 16 { fail uri_fault(ps, "IPv6 address too short", start) }
+    if compressed && ps.ipv6_bytes == 16 { fail uri_fault(ps, "Malformed IPv6 address", start) }
+    p
+}
+
+// A whole IPv4 address in the interval, or a failure that says what was expected.
+priv fn uri_take_ipv4(ps: UriParser, start: u64, n: u64, what: str) -> u64 fails { JavaUriError } {
+    let .Some(end) = uri_scan_ipv4(ps, start, n, true)? else { fail uri_expecting(ps, what, start) }
+    if end <= start { fail uri_expecting(ps, what, start) }
+    end
+}
+
+priv fn uri_scan_hex_post(mut ps: UriParser, start: u64, n: u64) -> u64 fails { JavaUriError } {
+    let p = start
+    if p == n { return p }
+    if uri_scan_hex_seq(mut ps, p, n)? is .Some(q) {
+        p = q
+        if uri_at(ps, p, n, ':') {
+            p = uri_take_ipv4(ps, p + 1, n, "hex digits or IPv4 address")?
+            ps.ipv6_bytes += 4
+        }
+    } else {
+        p = uri_take_ipv4(ps, p, n, "hex digits or IPv4 address")?
+        ps.ipv6_bytes += 4
+    }
+    p
+}
+
+// hexseq = hex4 *( ":" hex4 ). None when there is no hex digit, or the run is the start of an IPv4
+// address.
+priv fn uri_scan_hex_seq(mut ps: UriParser, start: u64, n: u64) -> Option<u64> fails { JavaUriError } {
+    let p = start
+    let q = uri_scan_mask(ps, p, n, URI_L_HEX, URI_H_HEX)?
+    if q <= p || uri_at(ps, q, n, '.') { return .None }
+    if q > p + 4 { fail uri_fault(ps, "IPv6 hexadecimal digit sequence too long", p) }
+    ps.ipv6_bytes += 2
+    p = q
+    while p < n {
+        if !uri_at(ps, p, n, ':') || uri_at(ps, p + 1, n, ':') { break }
+        p += 1
+        q = uri_scan_mask(ps, p, n, URI_L_HEX, URI_H_HEX)?
+        if q <= p { fail uri_expecting(ps, "digits for an IPv6 address", p) }
+        if uri_at(ps, q, n, '.') {
+            p -= 1
+            break
+        }
+        if q > p + 4 { fail uri_fault(ps, "IPv6 hexadecimal digit sequence too long", p) }
+        ps.ipv6_bytes += 2
+        p = q
+    }
+    .Some(p)
+}

@@ -1,4 +1,4 @@
-"""Replay negative placement assertions without changing their missing status."""
+"""Check the recorded outcomes for block states that did not stay in place."""
 
 import argparse
 import json
@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 import zlib
 
-from harness.diff import anvil, compare_runs, parity_lab
+from harness.diff import anvil, compare_runs, parity_lab, parity_map
 from harness.joinkit.wire import DecodeError, Tag
 from .batch_reads import read_batch
 from .cycle_outcomes import classify
@@ -45,18 +45,24 @@ def item_locations(world):
 
 
 def check_differences(rows, owners, results, lanes, differences):
-    expected = [d | {"probe_id": owners[d["step"]]} for d in compare_runs.compare_steps("placement", results)
-                if d["kind"] == "expect"]
-    recorded = [d for d in differences if d["kind"] == "expect"]
+    # The report writer adds cell_count; compare in the same form.
+    expected = [compare_runs._brief(d) for d in compare_runs.compare_steps("placement", results)]
+    for diff in expected:
+        index = int(diff["key"].split()[1])
+        if index in owners:
+            diff["probe_id"] = owners[index]
+    reads = {lane: data["reads"] for lane, data in lanes.items()}
+    expected = parity_map.batch_report(rows, reads, expected)["differences"]
+    recorded = [d for d in differences if d["kind"] in ("expect", "observation", "read")]
     if not same_input(recorded, expected):
-        raise ValueError("Placement expectations disagree with the raw replies")
+        raise ValueError("Placement differences disagree with the raw replies")
     saved = []
     for lane, data in lanes.items():
         for row in rows:
             key = row["id"]
             actual = data["cells"][key]
             state = row["details"]["state"]
-            if actual != state:
+            if key not in data["failed"] and actual != state:
                 saved.append(dict(kind="world", key="saved block", server=lane, probe_id=key,
                                   pos=row["pos"], tick=0, expected=state, actual=actual))
     recorded = [d for d in differences if d.get("key") == "saved block"]
@@ -71,11 +77,11 @@ def replay(folder, digest, image):
     case, owners = parity_lab.placement(rows)
     check_scenario(folder, case)
     batch = read_batch(folder, rows, image, require_image=True)
-    classes = classify(batch)
+    classify(batch)
+    statuses = {row["id"]: row["status"] for row in batch["parity"]}
     if any(d["kind"] == "run" for d in batch["differences"]):
         raise ValueError("Cannot isolate placement failures after a run error")
     lanes = {}
-    missing = {}
     results = {}
     for lane in ("java-ref", "coagulate"):
         path = folder / "placement" / lane
@@ -84,26 +90,27 @@ def replay(folder, digest, image):
         failed = set()
         clock = check_lane(rows, lane, result, failed=failed)
         reads = parity_lab.observations(case, owners, result)
-        if failed != {r["id"] for r in rows if (r["id"], "live", 0) not in reads}:
+        if len(reads) != len(rows) or failed != {key for (key, _, _), reply in reads.items() if reply == "Test failed"}:
             raise ValueError(f"{lane}: wrong negative placement reads")
-        missing[lane] = [[key, "live", 0] for key in sorted(failed)]
         cells = saved_cells(path, rows)
         items = item_locations(path / "world")
-        lanes[lane] = dict(clock=clock, cells=cells, items=items, failed=failed)
+        lanes[lane] = dict(clock=clock, cells=cells, items=items, failed=failed, reads=reads)
     check_differences(rows, owners, results, lanes, batch["differences"])
+    if batch["missing_reads"]:
+        raise ValueError("Unexpected missing placement reads")
+    for key, status in statuses.items():
+        if status == "pass" and lanes["java-ref"]["cells"][key] != lanes["coagulate"]["cells"][key]:
+            raise ValueError("Placement pass disagrees with the saved cells")
     ids = set().union(*(data["failed"] for data in lanes.values()))
-    if (not ids or ids != {key for key, status in classes.items() if status == "missing"}
-            or not same_input(batch["missing_reads"], [[key, "live", 0] for key in sorted(ids)])):
-        raise ValueError("Wrong missing placement probes")
-    if "missing_reads_by_server" in batch and not same_input(batch["missing_reads_by_server"], missing):
-        raise ValueError("Wrong missing placement lanes")
+    if not ids:
+        raise ValueError("No negative placement reads")
     output = []
     for row in rows:
         key = row["id"]
         if key not in ids:
             continue
         pos = row["pos"]
-        entry = dict(id=key, pos=pos, expected=row["details"]["state"], status="missing")
+        entry = dict(id=key, pos=pos, expected=row["details"]["state"], status=statuses[key])
         for lane, data in lanes.items():
             entry[lane] = dict(clock=data["clock"], failed=key in data["failed"], saved=data["cells"][key],
                                items=None if data["items"] is None else data["items"].get(tuple(pos), []))
@@ -123,7 +130,7 @@ def main():
             EOFError, DecodeError, anvil.AnvilError, zlib.error) as error:
         parser.error(str(error))
     print(json.dumps(report, indent=2))
-    return 1
+    return int(any(row["status"] == "fail" for row in report))
 
 
 if __name__ == "__main__":

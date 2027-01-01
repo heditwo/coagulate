@@ -24,6 +24,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 from harness.diff import canon
 from harness.diff import plan
+from harness.diff.cell_counts import CellCounts
 from harness.diff.records import cell, diff
 from harness.suite.records import read_json
 
@@ -34,8 +35,11 @@ TICK_QUERY_TIMES = re.compile(r"\d+(?:\.\d+)?ms")
 # Observations ----------------------------------------------------------------------------------
 
 def normalize_output(step: dict, state: dict):
-    """Applies the RCON rules (rcon_timing, game_time_base, unordered_rcon_attributes) to a step output."""
+    """Applies the RCON rules (rcon_timing, game_time_base, unordered_rcon_attributes, entity_uuids) to a step
+    output."""
     output = step.get("output")
+    if step.get("kind") == "join" and isinstance(step.get("input"), str):
+        state.setdefault("players", set()).add(step["input"])
     if step.get("kind") != "rcon" or not isinstance(output, str):
         return output
     value = plan.game_time(output)
@@ -48,7 +52,8 @@ def normalize_output(step: dict, state: dict):
         return f"The game time is base+{value - state['game_time_base']} tick(s)"
     if step["input"].strip().startswith("tick query") and canon.on("rcon_timing"):
         return TICK_QUERY_TIMES.sub("<time>", output).split("Percentiles")[0]
-    return canon.rcon_entity_data(step["input"], output)
+    output = canon.rcon_entity_data(step["input"], output)
+    return canon.rcon_entity_uuids(output, state)
 
 
 def lane_failures(scenario: str, definition: dict, results: dict, dirs: dict) -> list:
@@ -79,10 +84,12 @@ def _same_value(a, b):
     return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
-def compare_steps(scenario: str, results: dict) -> list:
+def compare_steps(scenario: str, results: dict, *, counts=None) -> list:
     diffs = []
     states = {server: {} for server in results}
     ref_steps, cand_steps = results[REFERENCE]["steps"], results[CANDIDATE]["steps"]
+    if counts is not None:
+        counts.outputs += max(len(ref_steps), len(cand_steps))
     # Client errors and disconnects (for example a kick) are compared between the servers, not failed on
     # their own: vanilla kicks too.
     errors = {server: (result.get("error"), {name: (bot.get("errors", []), bot.get("disconnect_reason"))
@@ -102,6 +109,8 @@ def compare_steps(scenario: str, results: dict) -> list:
         plan_a = [a.get(k) for k in STEP_PLAN]
         plan_b = [b.get(k) for k in STEP_PLAN]
         if not _same_value(plan_a, plan_b):
+            if counts is not None:
+                counts.outputs -= 1
             # The two results did not run the same step here: nothing at this index can be compared.
             diffs.append(diff(scenario, "run", f"step {index}", field="misaligned",
                               detail=f"{dict(zip(STEP_PLAN, plan_a))} vs {dict(zip(STEP_PLAN, plan_b))}"))
@@ -220,7 +229,7 @@ def shift_tracker_events(ref: canon.Canonical, cand: canon.Canonical, ref_steps:
 
 
 def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon.Canonical, steps: list,
-                   labels: dict | None = None, cand_steps: list | None = None) -> list:
+                   labels: dict | None = None, cand_steps: list | None = None, *, counts=None) -> list:
     """labels: the lane folder of each side (the candidate side is java-ref-N for the vanilla mask).
     cand_steps: the candidate lane's step records (for the rules that need both lanes' step data)."""
     diffs = []
@@ -246,7 +255,7 @@ def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon
         for key, (ea, eb) in sorted(groups.items()):
             name = key.rsplit("/", 1)[1]
             if name in ("level_chunk_with_light", "light_update"):
-                diffs += _keyed_chunks(scenario, player, label, key, ea, eb)
+                diffs += _keyed_chunks(scenario, player, label, key, ea, eb, counts=counts)
                 if name == "light_update":
                     oa, ob = _light_groups(ref_events), _light_groups(cand_events)
                 elif not canon.on("chunk_order"):
@@ -261,8 +270,20 @@ def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon
             left, right = [e.text() for e in ea], [e.text() for e in eb]
             if name in canon.PERIODIC and canon.on("timestamps"):
                 ta, tb = sorted(set(left)), sorted(set(right))
+            elif name == "player_info_update" and step == -1 and canon.on("latency_timing"):
+                # The 600-tick latency broadcast runs on the wall clock while frozen: a run near that length
+                # ends just before or after the first one (vanilla self runs: one update against none).
+                # One run can have one more broadcast than the other (self runs: 1 vs 0, 22 vs 23).
+                ta, tb = sorted(left), sorted(right)
+                short, long = sorted((left, right), key=len)
+                extra = collections.Counter(long) - collections.Counter(short)
+                if (extra.total() == 1 and not collections.Counter(short) - collections.Counter(long)
+                        and (not short or set(short) == set(long))):
+                    ta = tb = []
             else:
                 ta, tb = sorted(left), sorted(right)
+            if counts is not None:
+                counts.events(player, label, key, ta, tb)
             if ta == tb:
                 if give and left != right and name not in canon.PERIODIC and ea[0].dir == "s2c":
                     cells = [cell(i, x, y, show=True) for i, (x, y) in enumerate(zip(left, right)) if x != y]
@@ -315,8 +336,43 @@ def compare_traces(scenario: str, player: str, ref: canon.Canonical, cand: canon
     return diffs
 
 
+BROADCAST = ("light_update", "block_update", "section_blocks_update")
+
+
+def _change_chunk(event):
+    payload = event.payload
+    if event.name == "light_update":
+        return payload.get("x"), payload.get("z")
+    try:
+        first = payload[0] if event.name == "block_update" else payload[0][0]
+        return first[0] >> 4, first[2] >> 4
+    except (IndexError, KeyError, TypeError):
+        return None
+
+
+def _broadcast_units(events):
+    """Rule chunk_broadcast_units: each run of consecutive light and block change packets in a step as the sorted
+    list of its packets (kind and chunk); the contents are compared by the per-key comparison. Only a kept packet
+    of another kind ends a run: frames that the rules drop or move to another step (item motion, set_time) fall at
+    other places in each run (reviewer #7666, #7752)."""
+    groups, inside = [], False
+    for index, event in enumerate(events):
+        if event.name not in BROADCAST:
+            inside = False
+            continue
+        if not inside:
+            groups.append((index, []))
+            inside = True
+        chunk = _change_chunk(event)
+        groups[-1][1].append([event.name, list(chunk) if chunk else None])
+    return [(start, sorted(packets, key=json.dumps)) for start, packets in groups
+            if any(name == "light_update" for name, _ in packets)]
+
+
 def _light_groups(events):
     """Keep the offset in this step. A dropped or periodic frame also breaks adjacency."""
+    if canon.on("chunk_broadcast_units"):
+        return _broadcast_units(events)
     groups = []
     previous = None
     for index, event in enumerate(events):
@@ -381,7 +437,7 @@ def _light_examples(ea, eb):
                        "java_seq": left.seq, "coagulate_seq": right.seq}
 
 
-def _keyed_chunks(scenario: str, player: str, label: str, key: str, ea: list, eb: list) -> list:
+def _keyed_chunks(scenario: str, player: str, label: str, key: str, ea: list, eb: list, *, counts=None) -> list:
     """Rule chunk_order: chunks are keyed by coordinates; report missing, extra and changed chunks."""
     def by_coords(events):
         out = collections.defaultdict(list)
@@ -397,6 +453,10 @@ def _keyed_chunks(scenario: str, player: str, label: str, key: str, ea: list, eb
     (a, left), (b, right) = by_coords(ea), by_coords(eb)
     groups = {"missing in coagulate": [], "only in coagulate": [], "count": []}
     for coords in sorted(set(a) | set(b), key=lambda c: (c[0] == "?", c)):
+        if counts is not None:
+            left_values, right_values = ([json.dumps(p.get("parts", p.get("sha1")), sort_keys=True)
+                                          for p in side.get(coords, ())] for side in (a, b))
+            counts.events(player, label, key, left_values, right_values, coords)
         if coords not in b:
             groups["missing in coagulate"].append(coords)
         elif coords not in a:
@@ -505,7 +565,7 @@ def read_result(path, scenario, server):
         if (not isinstance(step, dict) or not isinstance(step.get("kind"), str)
                 or "input" not in step or "output" not in step or type(step.get("start")) not in (int, float)
                 or step["kind"] in ("rcon", "join") and not isinstance(step["input"], str)
-                or step["kind"] == "rcon" and not step.get("error") and not isinstance(step["output"], str)):
+                or step["kind"] in ("rcon", "freeze_at", "wait_until") and not step.get("error") and not isinstance(step["output"], str)):
             raise ValueError("invalid runner step")
         start = step["start"]
         end = step.get("end", start)
@@ -580,7 +640,8 @@ def _compare_scenario(folder: str, candidate_dir: str, self_test: bool, definiti
     # Traces are paired by step: with a lane that is not the plan (or has a runner error) the pairing
     # means nothing, so the traces are not compared; the lane failure already fails the scenario.
     pair_traces = not diffs
-    diffs += compare_steps(scenario, results)
+    counts = CellCounts()
+    diffs += compare_steps(scenario, results, counts=counts)
     players = sorted(set(results[REFERENCE].get("bots", {})) | set(results[CANDIDATE].get("bots", {})))
     for server in (REFERENCE, CANDIDATE):
         starts = [s["start"] for s in results[server]["steps"]]
@@ -588,7 +649,8 @@ def _compare_scenario(folder: str, candidate_dir: str, self_test: bool, definiti
         for player in players:
             path = os.path.join(folder, dirs[server], "traces", f"{player}.jsonl")
             if os.path.isfile(path):
-                canonicals[(server, player)] = canon.canonicalize(path, players, starts, commands)
+                canonicals[(server, player)] = canon.canonicalize(path, players, starts, commands,
+                                                                  real_client=definition.get("client") == "vanilla")
     for server in (REFERENCE, CANDIDATE):
         lane = {p: c for (s, p), c in canonicals.items() if s == server}
         for problem in canon.chat_time_problems(lane) + canon.chat_session_problems(lane):
@@ -596,7 +658,7 @@ def _compare_scenario(folder: str, candidate_dir: str, self_test: bool, definiti
     for player in players if pair_traces else []:
         if (REFERENCE, player) in canonicals and (CANDIDATE, player) in canonicals:
             diffs += compare_traces(scenario, player, canonicals[(REFERENCE, player)], canonicals[(CANDIDATE, player)],
-                                    results[REFERENCE]["steps"], dirs, results[CANDIDATE]["steps"])
+                                    results[REFERENCE]["steps"], dirs, results[CANDIDATE]["steps"], counts=counts)
         else:
             lanes = [dirs[s] for s in (REFERENCE, CANDIDATE) if (s, player) not in canonicals]
             diffs.append(diff(scenario, "run", f"traces/{player}", detail=f"no trace in {', '.join(lanes)}"))
@@ -604,7 +666,7 @@ def _compare_scenario(folder: str, candidate_dir: str, self_test: bool, definiti
     saves = any("save" in step for step in definition.get("steps", []))
     if all(os.path.isdir(w) for w in worlds):
         from harness.diff import worlddiff
-        diffs += worlddiff.compare_worlds(scenario, *worlds)
+        diffs += worlddiff.compare_worlds(scenario, *worlds, counts=counts)
     elif saves:
         for server, world in zip((REFERENCE, CANDIDATE), worlds):
             if not os.path.isdir(world):
@@ -614,6 +676,7 @@ def _compare_scenario(folder: str, candidate_dir: str, self_test: bool, definiti
         diffs.append(diff(scenario, "world", "world folder", field="missing",
                           detail="only one server produced a saved world"))
     unstable = []
+    before = None
     if candidate_dir == CANDIDATE:
         evidence = []
         for lane, lane_diffs in reference_lane_diffs(folder, definition):
@@ -624,6 +687,7 @@ def _compare_scenario(folder: str, candidate_dir: str, self_test: bool, definiti
             else:
                 evidence += [dict(d, lane=lane) for d in lane_diffs]
         if evidence:
+            before = counts.differing(diffs)
             diffs, unstable = mask_vanilla_unstable(diffs, evidence)
     if definition.get("negative_control"):
         required = {(server, index) for index, step in enumerate(plan.steps(definition)) if "expect" in step
@@ -631,7 +695,7 @@ def _compare_scenario(folder: str, candidate_dir: str, self_test: bool, definiti
         detected = {(d.get("server"), d.get("step")) for d in diffs if d["kind"] == "expect"}
         if not required or required != detected:
             diffs.append(diff(scenario, "run", "negative control", detail="expected every assertion to fail on both lanes"))
-    return {"scenario": scenario, "diffs": diffs, "unstable": unstable,
+    return {"scenario": scenario, "diffs": diffs, "unstable": unstable, "cells": counts.report(diffs, before),
             "negative_control": bool(definition.get("negative_control"))}
 
 
@@ -676,17 +740,62 @@ def _order_sequences(sequences):
     return {"first_seq": java, "java_seq": java, "coagulate_seq": candidate, "order_sequences": sequences}
 
 
+def _world_chunk(place):
+    if _is_block(place):
+        return [place[0] >> 4, place[2] >> 4]
+    return [place[0], place[1]]
+
+
+def _cell_example(difference, item):
+    place = item[0]
+    if difference.get("key") == "chunk typed value":
+        return f"chunk {place[0]},{place[1]} {json.dumps(place[2])}: {item[3]} vs {item[4]}"[:300]
+    if difference.get("field") == "content" and str(difference.get("key", "")).startswith("file "):
+        return f"{json.dumps(place[1])}: {item[3][:80]} vs {item[4][:80]}"
+    if len(item) <= 3:
+        return f"{place[0]},{place[1]}"
+    if _is_block(place):
+        return f"{place[0]},{place[1]},{place[2]}: {item[3]} vs {item[4]}"
+    return f"chunk {place[0]},{place[1]}: {item[3][:150]} vs {item[4][:150]}"
+
+
 def _cell_subset(difference, cells):
-    out = dict(difference, cells=cells, count=len(cells))
+    out = dict(difference, cells=cells)
+    if "count" in difference:
+        out["count"] = len(cells)
     if "order_sequences" in difference:
         indices = {item[0] for item in cells}
         out.update(_order_sequences([row for row in difference["order_sequences"] if row[0] in indices]))
     if "coords" in difference:
         coords = [cell[0] for cell in cells]
         out.update(coords=coords, examples=[f"{x},{z}" for x, z in coords[:5]])
+        if "count" in difference:
+            out["count"] = len(coords)
         for field in ("sections", "light_masks"):
             if field in difference:
                 out[field] = [example for example in difference[field] if example["chunk"] in coords]
+        return out
+    if "chunks" in difference and difference.get("key") == "chunk typed value":
+        out.update(chunks=[[cell[0][0], cell[0][1]] for cell in cells],
+                   examples=[_cell_example(difference, cell) for cell in cells[:3]])
+        return out
+    if "chunks" in difference:
+        chunks = sorted({tuple(_world_chunk(cell[0])) for cell in cells})
+        examples, seen = [], set()
+        for cell in cells:
+            chunk = tuple(_world_chunk(cell[0]))
+            if chunk in seen:
+                continue
+            seen.add(chunk)
+            examples.append(_cell_example(difference, cell))
+            if len(examples) == 3:
+                break
+        out.update(chunks=[list(chunk) for chunk in chunks], examples=examples)
+        if "count" in difference:
+            out["count"] = len(chunks)
+        return out
+    if "examples" in difference:
+        out["examples"] = [_cell_example(difference, cell) for cell in cells[:3]]
     return out
 
 
@@ -783,6 +892,7 @@ def main() -> None:
     used = set()
     for folder in folders:
         result = compare_scenario(folder, self_test=args.self, skip_capture=True)
+        result.setdefault("cells", CellCounts().report([]))
         if result.get("capture_only"):
             report["scenarios"].append(result)
             continue
@@ -803,6 +913,7 @@ def main() -> None:
                      "masked_in_vanilla": [_masked_entry(d) for d in result.get("unstable", [])]}
             if args.verbose:
                 entry["known_diffs"] = known_diffs
+        entry["cells"] = result["cells"]
         all_ok = all_ok and ok
         report["scenarios"].append(entry)
     _, _, stale = classify([], [entry for entry in known if entry["id"] not in used], positive)

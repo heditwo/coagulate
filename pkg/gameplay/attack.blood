@@ -14,6 +14,9 @@ pub struct AttackTarget {
     pub height: f64 = 1.8
     /// Entity.isAttackable and not skipAttackInteraction.
     pub attackable: bool = true
+    /// The target is an EnderDragonPart: it is not living, but its parentMob is, and
+    /// itemAttackInteraction runs hurtEnemy and postHurtEnemy on that parent.
+    pub parent_living: bool = false
     /// An item entity, an experience orb, the player itself or an arrow that cannot be attacked:
     /// vanilla disconnects the player.
     pub invalid: bool = false
@@ -140,6 +143,22 @@ priv fn Game.attack_start_with(mut g: Game, player: u64, target: AttackTarget) -
     plan
 }
 
+/// Player.attack up to deflectProjectile for a #redirectable_projectile target: the checks of
+/// plan_attack, the attack strength reset and the no-damage sound. Answers false when the attack
+/// does not happen; the caller then deflects the projectile (EntityWorld.deflect_aim).
+pub fn Game.attack_deflect(mut g: Game, player: u64) -> bool {
+    let .Some(found) = g.take_player(player) else { return false }
+    let p = found
+    let weapon = p.inventory.selected_stack()
+    let attacks = !p.is_spectator() && !g.cannot_attack_with(p, weapon, 5)
+    if attacks {
+        p.combat.attack_strength_ticker = 0
+        g.server_side_sound(p, "minecraft:entity.player.attack.nodamage")
+    }
+    g.put_player(p)
+    attacks
+}
+
 priv fn Game.plan_attack(mut g: Game, mut p: PlayerState, move target: AttackTarget) -> Option<AttackPlan> {
     if p.is_spectator() { return .None }
     if target.invalid {
@@ -242,11 +261,12 @@ priv fn Game.attack_finish_with(mut g: Game, mut level: world.Level, plan: Attac
     p.combat.last_hurt_mob = if plan.target.entity.living { .Some(plan.target.entity.clone()) } else { .None }
     p.combat.last_hurt_mob_timestamp = p.combat.tick_count
     let weapon = p.inventory.selected_stack()
-    let item_hurt_enemy = plan.target.entity.living && component.weapon_of(g.items, weapon).is_some()
+    let item_target_living = plan.target.entity.living || plan.target.parent_living
+    let item_hurt_enemy = item_target_living && component.weapon_of(g.items, weapon).is_some()
     // ItemStack.hurtEnemy: a weapon adds to its used statistic.
     if item_hurt_enemy { g.award_used(mut p, weapon) }
     g.post_attack_effects(mut level, mut p, plan.target.entity, plan.target.entity.player.is_some(), plan.hit.source, .Some(weapon.clone()), mut out.effects)
-    if !weapon.is_empty() && plan.target.entity.living && item_hurt_enemy {
+    if !weapon.is_empty() && item_target_living && item_hurt_enemy {
         if component.weapon_of(g.items, weapon) is .Some(w) { g.hurt_and_break_slot(mut p, .MainHand, w.item_damage_per_attack) }
     }
     if plan.target.entity.living {
@@ -278,12 +298,17 @@ priv fn Game.sweep_attack(mut g: Game, mut level: world.Level, mut p: PlayerStat
         if n.player is .Some(other) {
             if g.take_player(other) is .Some(found) {
                 let v = found
+                // The attacker is in Game.players while the victim is hurt, so that a kill reaches
+                // the attacker's awardKillScore.
+                let weapon = p.inventory.selected_stack()
+                g.put_player(p.clone())
                 if g.hurt_player(mut level, mut v, hit.source, damage) {
                     g.knockback(mut v, 0.4, hit.dir_x, hit.dir_z)
-                    g.post_attack_effects(mut level, mut v, n, true, hit.source, .Some(p.inventory.selected_stack()), mut out.effects)
+                    g.post_attack_effects(mut level, mut v, n, true, hit.source, .Some(weapon), mut out.effects)
                 }
                 g.flush_living(mut v)
                 g.put_player(v)
+                if g.take_player(p.id) is .Some(back) { p = back }
                 continue
             }
         }
@@ -292,7 +317,7 @@ priv fn Game.sweep_attack(mut g: Game, mut level: world.Level, mut p: PlayerStat
     let rad = (p.yaw * (std.f32.PI / 180.0)).to_f64()
     let dx = -core.mth_sin(rad).to_f64()
     let dz = core.mth_cos(rad).to_f64()
-    g.emit(.Particles { particle: "minecraft:sweep_attack", x: p.x + dx, y: p.y + 0.9, z: p.z + dz, count: 0, dx, dy: 0.0, dz, speed: 0.0 })
+    g.emit(.Particles { particle: "minecraft:sweep_attack", x: p.x + dx, y: p.y + p.bb_height() * 0.5, z: p.z + dz, count: 0, dx, dy: 0.0, dz, speed: 0.0 })
 }
 
 /// EnchantmentHelper.doPostAttackEffects for a sweep victim that is not a player, after the
@@ -323,5 +348,54 @@ pub fn Game.post_attack_on_player(mut g: Game, mut level: world.Level, player: u
     g.flush_living(mut p)
     rng = g.take_mob_random(rng)
     g.put_player(p)
+    out
+}
+
+/// EnchantmentHelper.doPostAttackEffectsWithItemSource when the victim is not a player and the
+/// attacker is a mob, a player or nobody: the post_attack effects of the victim's equipment
+/// (`victim_equipment` in EquipmentSlot order), then of `weapon` when the causing entity is
+/// living. `victim_rng` and `attacker_rng` are the Entity.random of the victim and of the causing
+/// mob; both come back after the draws.
+pub fn Game.post_attack_on_entities(mut g: Game, mut level: world.Level, victim: SourceEntity, victim_equipment: [(EquipmentSlot, component.Stack)], src: DamageSource, weapon: Option<component.Stack>, mut victim_rng: core.LegacyRandom, mut attacker_rng: core.LegacyRandom) -> Vec<TargetEffect> {
+    let out: Vec<TargetEffect> = []
+    let attacker_player: Option<u64> = if src.causing is .Some(c) { c.player } else { .None }
+    // A PlayerState that no entity is: the effects reach players of the game through the map.
+    let p = PlayerState { id: std.u64.MAX }
+    if attacker_player is .Some(id) {
+        if g.take_player(id) is .Some(found) { p = found }
+    }
+    g.mob_random = .Some((victim.id, victim_rng))
+    if attacker_player.is_none() {
+        if src.causing is .Some(c) { g.attacker_random = .Some((c.id, attacker_rng)) }
+    }
+    let victim_info = source_loot_entity(g, victim)
+    if victim.living {
+        for (slot, st) in victim_equipment {
+            for e in enchantments_on(g.loot_registries, g.items, st) {
+                if !enchantment_matches_slot(e.data, slot) { continue }
+                g.run_post_attack(mut level, mut p, e, "victim", victim, victim_info, src, ItemInUse { owner: .None, slot: .Some(slot), mob: victim.id }, mut out)
+            }
+        }
+    }
+    let causing_living = if src.causing is .Some(c) { c.living } else { false }
+    if causing_living {
+        if weapon is .Some(w) {
+            let c = src.causing ?? victim
+            let item_in_use = if attacker_player.is_some() { ItemInUse { owner: attacker_player, slot: .Some(.MainHand) } } else { ItemInUse { owner: .None, slot: .Some(.MainHand), mob: c.id } }
+            if !w.is_empty() {
+                for e in enchantments_on(g.loot_registries, g.items, w) {
+                    if !enchantment_matches_slot(e.data, .MainHand) { continue }
+                    g.run_post_attack(mut level, mut p, e, "attacker", victim, victim_info, src, item_in_use, mut out)
+                }
+            }
+        }
+    }
+    victim_rng = g.take_mob_random(victim_rng)
+    if g.attacker_random is .Some((_, x)) { attacker_rng = x }
+    g.attacker_random = .None
+    if p.id != std.u64.MAX {
+        g.flush_living(mut p)
+        g.put_player(p)
+    }
     out
 }

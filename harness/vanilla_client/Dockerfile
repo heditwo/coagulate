@@ -14,7 +14,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # The client tools are the harness.vanilla_client package; the image needs only these modules.
-COPY __init__.py launch.py session.py compare.py options.txt /opt/lab/harness/vanilla_client/
+COPY __init__.py launch.py session.py walk.py compare.py options.txt /opt/lab/harness/vanilla_client/
 RUN touch /opt/lab/harness/__init__.py
 WORKDIR /opt/lab
 

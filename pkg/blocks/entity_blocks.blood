@@ -6,6 +6,7 @@ namespace blocks
 /// The block entity fields that vanilla keeps only in memory. Each entry has the generation of
 /// the block entity ticker, so a new block entity at the same position starts clean.
 pub struct EntityMemory {
+    priv hopper_ticks: Map<i64, i64> = Map.new()
     priv bells: Map<i64, Bell> = Map.new()
     priv sign_editors: Map<i64, SignEditor> = Map.new()
     priv sign_actions: Vec<SignAction> = []
@@ -22,10 +23,10 @@ pub struct EntityMemory {
     priv vibration_avoided: Vec<i32> = []
     /// TestBlockEntity.triggered.
     priv test_triggered: Set<i64> = Set.new()
+    priv test_logs: Vec<(i32, i32, i32, str)> = []
     /// TrialSpawnerStateData.displayEntity (whether one exists) and dispensing.
     priv trial_spawners: Map<i64, TrialSpawnerMemory> = Map.new()
-    /// VaultServerData.lastInsertFailTimestamp.
-    priv vault_fails: Map<i64, i64> = Map.new()
+    priv vaults: Map<i64, VaultMemory> = Map.new()
 }
 
 /// The generation of the ticker at a position, or -1 when there is none.
@@ -48,12 +49,6 @@ priv fn peek_block_entity(level: world.Level, x: i32, y: i32, z: i32) -> Option<
     .Some(be.data.clone())
 }
 
-/// Replaces the saved data of the block entity at a position (BlockEntity.setChanged).
-priv fn save_block_entity(mut level: world.Level, x: i32, y: i32, z: i32, data: nbt.Compound) {
-    let .Some(be) = level.block_entity(x, y, z) else { return }
-    level.put_block_entity(x, y, z, world.BlockEntity { kind: be.kind.clone(), data: data.clone() })
-}
-
 /// A field change of a ticker that vanilla makes without setChanged: the chunk stays saved.
 priv fn store_quietly(mut level: world.Level, x: i32, y: i32, z: i32, data: nbt.Compound) {
     let .Some(be) = level.block_entity(x, y, z) else { return }
@@ -66,8 +61,32 @@ priv fn send_block_updated(mut level: world.Level, x: i32, y: i32, z: i32) { lev
 /// BlockEntity.setChanged: the new data is saved, and comparators hear about it
 /// (Level.blockEntityChanged, then updateNeighbourForOutputSignal for a block that is not air).
 pub fn Context.block_entity_set_changed(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, data: nbt.Compound) needs { Host } {
-    save_block_entity(mut level, x, y, z, data)
-    let state: u32 = get(level, x, y, z)
+    store_quietly(mut level, x, y, z, data)
+    cx.mark_block_entity_changed(mut level, x, y, z)
+}
+
+/// A comparator must see the live contents, including all parts of an inventory transfer.
+pub fn Context.mark_block_entity_changed(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32) needs { Host } {
+    let state = get(level, x, y, z)
+    if cx.kind(state) is .Beehive && cx.hive_fire_nearby(level, x, y, z) {
+        let _ = cx.beehive_empty_all(mut level, state, x, y, z, -1, .Emergency)
+    }
+    cx.block_entity_changed_for_state(mut level, x, y, z, state)
+    if cx.kind(state) is .Shelf {
+        EntityHost.game_event_with_state(mut level, "minecraft:block_activate", x, y, z, -1, state)
+    }
+    if cx.kind(state) is .Shelf | .TestInstance { send_block_updated(mut level, x, y, z) }
+}
+
+/// Static setChanged and super.setChanged bypass the subclass hooks.
+pub fn Context.base_block_entity_changed(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32) needs { Host } {
+    let state = get(level, x, y, z)
+    cx.block_entity_changed_for_state(mut level, x, y, z, state)
+}
+
+/// Removal callbacks still use the old block entity's state.
+pub fn Context.block_entity_changed_for_state(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, state: u32) needs { Host } {
+    level.block_entity_changed(x, z)
     if !cx.data.is_air(state) { cx.update_neighbour_for_output_signal(mut level, x, y, z, block_of(state)) }
 }
 
@@ -150,14 +169,22 @@ pub fn items_of(s: component.Schemas, data: nbt.Compound, size: u64) -> Vec<nbt.
     out
 }
 
-/// A saved Items list that block code must not rewrite: it is not a list, or an entry holds a
-/// stack that does not decode (an unknown component or a bad value, kept raw since the load).
-/// items_of reads such an entry as empty, so a rewrite with put_items would delete it; the use,
-/// hopper and tick paths leave these containers as they are (as the hopper paths do, #4074).
-pub fn items_locked(s: component.Schemas, data: nbt.Compound) -> bool {
+/// A saved Items list of a `size`-slot container that block code must not rewrite: it is not a
+/// list, or an entry is not a compound, has no Slot, a Slot outside the container or the same
+/// Slot as an earlier entry, or holds a stack that does not decode (an unknown component or a bad
+/// value, kept raw since the load). items_of skips such entries, so a rewrite with put_items would
+/// delete them; the use, hopper and tick paths leave these containers as they are (#4074).
+pub fn items_locked(s: component.Schemas, data: nbt.Compound, size: u64) -> bool {
     let .Some(t) = data.get("Items") else { return false }
     let .Some(list) = t.as_list() else { return true }
+    let seen: Vec<bool> = Vec.filled(size, false)
     for entry in list {
+        let .Some(c) = entry.as_compound() else { return true }
+        let .Some(slot_tag) = c.get("Slot") else { return true }
+        let .Some(slot) = component.java_int_value(slot_tag.to_owned()) else { return true }
+        let index: u64 = (slot & 255).to_u64()
+        if index >= size || seen[index] { return true }
+        seen[index] = true
         if (try component.Stack.from_codec(s, entry.clone())).is_err() { return true }
     }
     false
@@ -268,7 +295,7 @@ pub fn Context.entity_block_tick(mut cx: Context, mut level: world.Level, state:
     match cx.kind(state) {
         .StandingSign | .WallSign | .CeilingHangingSign | .WallHangingSign => cx.sign_tick(level, x, y, z),
         .Bell => cx.bell_tick(mut level, x, y, z),
-        .Campfire => if prop(state, "lit") == "true" { cx.campfire_cook_tick(mut level, x, y, z) } else { campfire_cooldown_tick(mut level, x, y, z) },
+        .Campfire => if prop(state, "lit") == "true" { cx.campfire_cook_tick(mut level, x, y, z) } else { cx.campfire_cooldown_tick(mut level, x, y, z) },
         .Jukebox => if prop(state, "has_record") == "true" { cx.jukebox_tick_with_record(mut level, x, y, z) } else { cx.jukebox_advance_playlist(mut level, x, y, z, false) },
         _ => {},
     }
@@ -320,13 +347,16 @@ priv fn Context.lectern_removed(mut cx: Context, mut level: world.Level, old: u3
 /// then BlockEntity.setRemoved. Call it after the level has the new state.
 pub fn Context.block_entity_removed(mut cx: Context, mut level: world.Level, x: i32, y: i32, z: i32, old: u32, be: world.BlockEntity, side_effects: bool) needs { Host } {
     let key: i64 = pos_key(x, y, z)
+    let _ = cx.entity_memory.hopper_ticks.remove(key)
     let _ = cx.entity_memory.bells.remove(key)
     let _ = cx.entity_memory.sign_editors.remove(key)
     let _ = cx.entity_memory.brushables.remove(key)
     let _ = cx.entity_memory.test_triggered.remove(key)
     let _ = cx.entity_memory.trial_spawners.remove(key)
+    let _ = cx.entity_memory.vaults.remove(key)
+    level.remove_shulker_lid(x, y, z)
     match cx.kind(old) {
-        .CreakingHeart => if side_effects { cx.creaking_heart_removed(mut level, x, y, z, be.data) },
+        .CreakingHeart => if side_effects { cx.creaking_heart_removed(mut level, x, y, z, old, be.data) },
         .SculkShrieker => if side_effects { cx.sculk_shrieker_removed(mut level, old, x, y, z, be.data) },
         .Shelf => if side_effects { drop_contents(mut level, x, y, z, items_of(cx.items, be.data, 3)) },
         .Campfire => if side_effects { drop_contents(mut level, x, y, z, items_of(cx.items, be.data, 4)) },
@@ -342,7 +372,7 @@ pub fn Context.block_entity_removed(mut cx: Context, mut level: world.Level, x: 
         },
         .Jukebox => {
             if side_effects { cx.jukebox_removed(mut level, x, y, z, old, be.data) }
-            EntityHost.game_event(mut level, "minecraft:jukebox_stop_play", x, y, z, -1)
+            EntityHost.game_event_with_state(mut level, "minecraft:jukebox_stop_play", x, y, z, -1, old)
             level.emit(.Level { event: 1011, x, y, z, data: 0, global: false, except: 0 })
         },
         _ => if side_effects {

@@ -16,6 +16,7 @@ pub struct LevelArrival {
     /// The Relative flags of the transition (vanilla Relative ids as bits): the Player Position
     /// carries the rotation of a relative axis as a change, and a relative delta keeps the motion.
     relative: i32 = 0
+    post: PortalPost = .None
 }
 
 /// Relative.Y_ROT and Relative.X_ROT as bits.
@@ -31,14 +32,18 @@ pub fn World.transition_teleport(mut w: World, i: u64, to: LevelArrival, mut pay
     let next = w.players[i].teleport_seq + 1
     let id = if next == std.i32.MAX { 0 } else { next }
     let (old_yaw, old_pitch) = (w.players[i].yaw, w.players[i].pitch)
-    w.players[i].teleport_seq = id
-    w.players[i].pending_teleport = id
     w.players[i].above_ground_ticks = 0
+    w.players[i].vehicle_above_ground_ticks = 0
     w.players[i].x = to.x
     w.players[i].y = to.y
     w.players[i].z = to.z
     w.players[i].yaw = to.yaw
     w.players[i].pitch = std.f32.clamp(to.pitch % 360.0f32, -90.0, 90.0)
+    w.players[i].expect_teleport(id)
+    w.players[i].reset_good_position()
+    // Entity.teleportSetPosition: without Relative.DELTA the movement becomes the transition's
+    // zero delta.
+    if to.relative & RELATIVE_DELTA == 0 { w.set_player_motion(i, entity.v3(0.0, 0.0, 0.0)) }
     let yaw = if to.relative & RELATIVE_Y_ROT != 0 { w.players[i].yaw - old_yaw } else { w.players[i].yaw }
     let pitch = if to.relative & RELATIVE_X_ROT != 0 { w.players[i].pitch - old_pitch } else { w.players[i].pitch }
     payloads.push(coagulate.packets.player_position(coagulate.packets.Teleport { id, x: to.x, y: to.y, z: to.z, yaw, pitch, relative: to.relative }))
@@ -61,16 +66,27 @@ pub fn World.change_player_level(mut w: World, i: u64, li: u64, to: LevelArrival
     w.drop_removed_player_chunks(i)
     send(w.core, mut out, conn, first)
     w.player_left_level(i, old_li, mut out)
+    // oldLevel.removePlayerImmediately: after the level removal, Player.remove clears the
+    // inventory menu and closes an open container; both send their packets before the move.
+    w.gameplay.player_removed(gp_id(w, i), true)
+    let removed: Vec<Vec<u8>> = []
+    w.gameplay_events(mut removed, i, mut out)
+    if !removed.is_empty() { send(w.core, mut out, conn, removed) }
     if w.levels[old_li].level.dimension.id is .Overworld && w.levels[li].level.dimension.id is .Nether {
         w.players[i].entered_nether = .Some((w.players[i].x, w.players[i].y, w.players[i].z))
     }
     w.players[i].level = li
     let arrive: Vec<Vec<u8>> = []
+    let (old_yaw, old_pitch) = (w.players[i].yaw, w.players[i].pitch)
     w.transition_teleport(i, to, mut arrive)
+    // addDuringTeleport adds the player to a new level: its tracker starts again at the arrival
+    // position and rotation.
+    w.players[i].tracking = Tracking.start(w.players[i].x, w.players[i].y, w.players[i].z, w.players[i].yaw, w.players[i].pitch)
     w.respawn_chunk_view(i, mut arrive)
     send(w.core, mut out, conn, arrive)
-    w.player_joined_level(i, mut out)
+    // The new level is in effect before the level's tracking and sleeping list update.
     w.gameplay_sync(i)
+    w.player_joined_level(i, mut out)
     let last: Vec<Vec<u8>> = []
     w.dimension_change_triggers(i, old_li, li)
     w.gameplay.stop_using_item_by_id(gp_id(w, i))
@@ -81,27 +97,33 @@ pub fn World.change_player_level(mut w: World, i: u64, li: u64, to: LevelArrival
     let pid = gp_id(w, i)
     if w.gameplay.take_player(pid) is .Some(found) {
         let p = found
+        // PlayerList.sendAllPlayerInfo reuses the player's inventory menu: its state id and
+        // carried stack stay as they were, only every slot is sent again.
         let m = std.mem.replace(mut p.inventory_menu, gameplay.Menu.new(.Player, 0))
         w.gameplay.send_all(mut p, mut m)
         p.inventory_menu = m
         w.gameplay_events(mut last, i, mut out)
-        last.push(coagulate.packets.set_held_slot(w.selected_slot(i).to_i32()))
+        last.push(coagulate.packets.set_held_slot(p.inventory.selected.to_i32()))
         w.gameplay.send_active_effects(p.clone())
         w.gameplay.put_player(p)
         w.gameplay_events(mut last, i, mut out)
     }
     w.send_post_effects_now(i, mut last)
-    w.gameplay.dimension_change_sync(gp_id(w, i))
     send(w.core, mut out, conn, last)
-    w.teleport_spectators(old_li, w.players[i].entity_id, li, to, mut out)
+    w.portal_post(li, to.post, to.x, to.z, .Some(conn), mut out)
+    w.gameplay.dimension_change_sync(gp_id(w, i))
+    w.teleport_spectators(old_li, w.players[i].entity_id, li, to, old_yaw, old_pitch, mut out)
 }
 
 /// Entity.teleportSpectators: the players of the old level whose camera is the entity that
 /// changed level follow it there, then their camera goes back to themselves.
-pub fn World.teleport_spectators(mut w: World, old_li: u64, followed: i32, li: u64, to: LevelArrival, mut out: Vec<Outgoing>) {
+pub fn World.teleport_spectators(mut w: World, old_li: u64, followed: i32, li: u64, to: LevelArrival, old_yaw: f32, old_pitch: f32, mut out: Vec<Outgoing>) {
     let watchers: Vec<u64> = [k for k in 0..w.players.len() if w.players[k].level == old_li && w.players[k].camera == .Some(followed)]
     for k in watchers {
-        w.change_player_level(k, li, to, mut out)
+        let target = to
+        if to.relative & RELATIVE_Y_ROT != 0 { target.yaw = w.players[k].yaw + (to.yaw - old_yaw) }
+        if to.relative & RELATIVE_X_ROT != 0 { target.pitch = w.players[k].pitch + (to.pitch - old_pitch) }
+        w.change_player_level(k, li, target, mut out)
         w.spectator_camera_reset(k)
     }
 }
@@ -110,24 +132,6 @@ pub fn World.teleport_spectators(mut w: World, old_li: u64, followed: i32, li: u
 /// already removed (a level change, the End credits, a respawn): isAlive is false, so
 /// PlayerChunkSender.dropChunk sends no Forget Level Chunk; the view just becomes empty.
 pub fn World.drop_removed_player_chunks(mut w: World, i: u64) {
-    w.players[i].sent = Set.new()
-    w.players[i].queue = PendingChunks.new()
-    w.players[i].waiting = []
-}
-
-/// ChunkMap.updatePlayerStatus(player, false): the view becomes empty. PlayerChunkSender.dropChunk
-/// forgets every tracked position that is not pending, in the order of ChunkTrackingView.forEach
-/// (x, then z); a pending chunk is dropped without a packet.
-pub fn World.forget_player_chunks(mut w: World, i: u64, mut payloads: Vec<Vec<u8>>) {
-    let all: Vec<(i32, i32)> = []
-    for key in w.players[i].sent.items_view() { all.push(((key >> 32).to_i32(), key.to_i32())) }
-    for c in w.players[i].waiting { all.push(c) }
-    for c in w.players[i].queue.iter_order() { all.push(c) }
-    all.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
-    let dead = w.players[i].dead
-    for c in all {
-        if !w.players[i].queue.contains(c.0, c.1) && !dead { payloads.push(coagulate.packets.forget_level_chunk(c.0, c.1)) }
-    }
     w.players[i].sent = Set.new()
     w.players[i].queue = PendingChunks.new()
     w.players[i].waiting = []

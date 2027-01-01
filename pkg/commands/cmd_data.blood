@@ -2,24 +2,30 @@
 namespace commands
 
 /// The target or source accessor whose literal is at word \`index\` and whose argument is \`name\`.
-pub fn data_target<H: Host>(h: H, mut st: State, ctx: Context, src: Source, index: u64, name: str) -> Result<DataTarget, Fail> {
+pub fn data_target<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source, index: u64, name: str) -> Result<DataTarget, Fail> {
     let kind = ctx.word(index)
     match kind {
         "block" => {
             let pos = arg_loaded_pos(h, ctx, src, name)?
-            if h.block_entity(src.dimension, pos.x, pos.y, pos.z).is_none() {
+            if read_block_entity(mut h, src.dimension, pos.x, pos.y, pos.z).is_none() {
                 return .Err(fail_tr("commands.data.block.invalid", []))
             }
             .Ok(.Block { dimension: src.dimension.clone(), x: pos.x, y: pos.y, z: pos.z })
         },
-        "entity" => .Ok(.Entity(arg_entity(h, mut st, ctx, src, name)?)),
+        "entity" => .Ok(.Entity(arg_entity(mut h, mut st, ctx, src, name)?)),
         _ => .Ok(.Storage(arg_str(ctx, name))),
     }
 }
 
-pub fn data_get<H: Host>(h: H, st: State, a: DataTarget) -> nbt.Compound {
+/// CommandStorage.getContainer for a storage target: vanilla's accessor loads the namespace at
+/// getData, which every read of a target starts with.
+pub fn touch_data_target(mut st: State, a: DataTarget) {
+    if a is .Storage(id) { st.touch_storage(id) }
+}
+
+pub fn data_get<H: Host>(mut h: H, st: State, a: DataTarget) -> nbt.Compound {
     match a {
-        .Block { dimension, x, y, z } => h.block_entity(dimension, x, y, z) ?? nbt.Compound.new(),
+        .Block { dimension, x, y, z } => read_block_entity(mut h, dimension, x, y, z) ?? nbt.Compound.new(),
         .Entity(e) => h.entity_nbt(e),
         .Storage(id) => st.storage.get_cloned(id) ?? nbt.Compound.new(),
     }
@@ -68,9 +74,11 @@ pub fn path_arg(ctx: Context, name: str) -> Option<NbtPath> {
     .None
 }
 
-/// CompoundTag.merge.
+/// CompoundTag.merge: the source's keys in its HashMap order; new values are Tag.copy copies.
 pub fn merge_compound(mut target: nbt.Compound, source: nbt.Compound) {
-    for e in source.entries() {
+    let entries = source.entries()
+    for i in component.java_key_order(source) {
+        let e = entries[i]
         let both: Option<nbt.Compound> = match (e.value, target.get(e.key)) {
             (.Compound { value: sv }, .Some(t)) => match t.to_owned() {
                 .Compound { value: tv } => {
@@ -84,7 +92,7 @@ pub fn merge_compound(mut target: nbt.Compound, source: nbt.Compound) {
         }
         match both {
             .Some(m) => target.put(e.key, nbt.Tag.compound(m)),
-            .None => target.put(e.key, e.value.clone()),
+            .None => target.put(e.key, component.java_copied(e.value)),
         }
     }
 }
@@ -101,10 +109,13 @@ priv fn java_len(s: str) -> i32 {
 
 pub fn cmd_data<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> Result<i32, Fail> {
     let action = ctx.word(1)
-    let target = data_target(h, mut st, ctx, src, 2, "target")?
+    // DataCommands.manipulateData takes the source tags as an argument, so vanilla reads them before the target.
+    if action == "modify" { return modify_data(mut h, mut st, ctx, src) }
+    let target = data_target(mut h, mut st, ctx, src, 2, "target")?
+    touch_data_target(mut st, target)
     match action {
         "get" => {
-            let data = data_get(h, st, target)
+            let data = data_get(mut h, st, target)
             let .Some(path) = path_arg(ctx, "path") else {
                 src.success(mut h, print_message(h, st, target, nbt.Tag.compound(data)), false)
                 return .Ok(1)
@@ -136,19 +147,19 @@ pub fn cmd_data<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> 
             .Ok(result)
         },
         "merge" => {
-            let old = data_get(h, st, target)
+            let old = data_get(mut h, st, target)
             let add = if ctx.arg("nbt") is .Some(v) { if v is .Compound(c) { c.clone() } else { nbt.Compound.new() } } else { nbt.Compound.new() }
             check_depth(nbt.Tag.compound(add.clone()), 0)?
             let result = old.clone()
             merge_compound(mut result, add)
-            if nbt.Tag.compound(old) == nbt.Tag.compound(result.clone()) { return .Err(fail_tr("commands.data.merge.failed", [])) }
+            if nbt.Tag.compound(old).equivalent(nbt.Tag.compound(result.clone())) { return .Err(fail_tr("commands.data.merge.failed", [])) }
             data_set(mut h, mut st, target, result)?
             src.success(mut h, modified_message(h, st, target), true)
             .Ok(1)
         },
         "remove" => {
             let .Some(path) = path_arg(ctx, "path") else { return .Ok(0) }
-            let root = nbt.Tag.compound(data_get(h, st, target))
+            let root = nbt.Tag.compound(data_get(mut h, st, target))
             let count = path.remove(mut root)
             if count == 0 { return .Err(fail_tr("commands.data.merge.failed", [])) }
             let data = match root.as_compound() { .Some(c) => c.to_owned(), .None => nbt.Compound.new() }
@@ -156,7 +167,7 @@ pub fn cmd_data<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> 
             src.success(mut h, modified_message(h, st, target), true)
             .Ok(count)
         },
-        _ => modify_data(mut h, mut st, ctx, src, target),
+        _ => .Ok(0),
     }
 }
 
@@ -183,7 +194,7 @@ priv fn java_substring(s: str, start: i32, end: i32) -> Result<str, Fail> {
     .Ok(out)
 }
 
-priv fn modify_data<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source, target: DataTarget) -> Result<i32, Fail> {
+priv fn modify_data<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> Result<i32, Fail> {
     let .Some(target_path) = path_arg(ctx, "targetPath") else { return .Ok(0) }
     // The words: data modify <kind> <target> <targetPath> <operation> [index] <source kind> ...
     let op_index: u64 = 5
@@ -193,8 +204,9 @@ priv fn modify_data<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source,
     let sources: Vec<nbt.Tag> = if source_kind == "value" {
         if ctx.arg("value") is .Some(v) { if v is .Tag(t) { [t.clone()] } else { [] } } else { [] }
     } else if source_kind == "from" || source_kind == "string" {
-        let acc = data_target(h, mut st, ctx, src, kind_index + 1, "source")?
-        let data = data_get(h, st, acc)
+        let acc = data_target(mut h, mut st, ctx, src, kind_index + 1, "source")?
+        touch_data_target(mut st, acc)
+        let data = data_get(mut h, st, acc)
         let raw: Vec<nbt.Tag> = match path_arg(ctx, "sourcePath") {
             .Some(p) => p.get(nbt.Tag.compound(data))?,
             .None => [nbt.Tag.compound(data)],
@@ -217,7 +229,29 @@ priv fn modify_data<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source,
     } else {
         return .Err(fail_tr("command.failed", []))
     }
-    let root = nbt.Tag.compound(data_get(h, st, target))
+    let target = data_target(mut h, mut st, ctx, src, 2, "target")?
+    touch_data_target(mut st, target)
+    let root = nbt.Tag.compound(data_get(mut h, st, target))
+    let outcome = apply_modify(op, ctx, target_path, sources, mut root)
+    let result = match outcome {
+        .Ok(n) => n,
+        .Err(f) => {
+            keep_storage_changes(mut st, target, root)
+            return .Err(f)
+        },
+    }
+    if result == 0 {
+        keep_storage_changes(mut st, target, root)
+        return .Err(fail_tr("commands.data.merge.failed", []))
+    }
+    let data = match root.as_compound() { .Some(c) => c.to_owned(), .None => nbt.Compound.new() }
+    data_set(mut h, mut st, target, data)?
+    src.success(mut h, modified_message(h, st, target), true)
+    .Ok(result)
+}
+
+/// The operation of data modify on the target's root tag, changed in place.
+priv fn apply_modify(op: str, ctx: Context, target_path: NbtPath, sources: Vec<nbt.Tag>, mut root: nbt.Tag) -> Result<i32, Fail> {
     let result: i32 = match op {
         "set" => {
             let .Some(last) = sources.get_cloned(sources.len() - 1) else { return .Ok(0) }
@@ -240,7 +274,7 @@ priv fn modify_data<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source,
                 let .Compound { value } = t else { return .Err(fail_tr("commands.data.modify.expected_object", [.Str(nbt.snbt_text(t))])) }
                 let merged = value.clone()
                 merge_compound(mut merged, combined)
-                if nbt.Tag.compound(merged.clone()) != t {
+                if !nbt.Tag.compound(merged.clone()).equivalent(t) {
                     changed += 1
                     root = with_tag_at(root, ptr, nbt.Tag.compound(merged))
                 }
@@ -248,9 +282,13 @@ priv fn modify_data<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source,
             changed
         },
     }
-    if result == 0 { return .Err(fail_tr("commands.data.merge.failed", [])) }
-    let data = match root.as_compound() { .Some(c) => c.to_owned(), .None => nbt.Compound.new() }
-    data_set(mut h, mut st, target, data)?
-    src.success(mut h, modified_message(h, st, target), true)
     .Ok(result)
+}
+
+/// StorageDataAccessor.getData gives the stored compound itself, so vanilla keeps the changes
+/// that an operation made before it failed. A storage that did not exist was a new compound.
+priv fn keep_storage_changes(mut st: State, target: DataTarget, root: nbt.Tag) {
+    let .Storage(id) = target else { return }
+    if !st.storage.contains(id) { return }
+    if root.as_compound() is .Some(c) { st.storage.insert(id.clone(), c.to_owned()) }
 }

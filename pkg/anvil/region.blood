@@ -4,11 +4,11 @@
 /// writes the image (or only the changed byte ranges) back. This package does no file IO.
 namespace anvil
 
-pub const SECTOR_BYTES: u64 = 4096
+priv const SECTOR_BYTES: u64 = 4096
 pub const HEADER_BYTES: u64 = 8192
-pub const REGION_CHUNKS: u64 = 1024
+priv const REGION_CHUNKS: u64 = 1024
 /// A chunk record that needs this many sectors or more goes to an external `.mcc` file.
-pub const EXTERNAL_SECTORS: u64 = 256
+priv const EXTERNAL_SECTORS: u64 = 256
 priv const EXTERNAL_FLAG: u8 = 0x80
 
 /// Why a region header entry or a chunk record is not valid.
@@ -20,13 +20,11 @@ pub enum SlotFault {
     ZeroSectors
     /// The record starts after the end of the file.
     PastEnd
-    /// The record starts in the file (or exactly at its end) but its sectors go past the end.
+    /// The record starts exactly at the end of the file (nothing to read).
     RunsPastEnd
-    /// The sectors overlap the sectors of a chunk with a lower index.
-    Overlap
     /// The length field is 0.
     ZeroLength
-    /// The length field is larger than the sectors of the entry.
+    /// The length field is larger than the bytes of the entry's sectors that the file has.
     LengthPastSectors
     /// An unknown compression id.
     BadCompression { id: u8 }
@@ -85,7 +83,8 @@ pub struct Write {
     pub changed: Vec<Range>
     /// The bytes to write to `c.X.Z.mcc`, for a chunk that is too large for the region file.
     pub external: Option<Vec<u8>>
-    /// The chunk was external before and is not now: delete its `.mcc` file.
+    /// Delete the chunk's `.mcc` file if it exists (RegionFile.write of an inline chunk and
+    /// RegionFile.clear call Files.deleteIfExists).
     pub remove_external: bool
 }
 
@@ -137,7 +136,7 @@ pub fn Region.new() -> Region {
 /// Opens a region file image. An empty file gives an empty region. An image whose length is
 /// not a whole number of sectors gets zero padding, as vanilla does.
 ///
-/// Bad entries do not stop the parse: [[Region.faults]] lists them, reads of them fail with
+/// Bad entries do not stop the parse: [[region_faults]] lists them, reads of them fail with
 /// `BadSlot`, and the next write to that chunk replaces them. As in vanilla's RegionFile, the
 /// sectors of every entry that starts after the header and in the file stay reserved, whatever
 /// its record holds, so no write reuses them. Entries that point into the header, have no
@@ -148,9 +147,7 @@ pub fn Region.parse(move data: Vec<u8>) -> Region fails { RegionFault } {
     let file_len: u64 = data.len()
     let image: Vec<u8> = data
     // RegionFile reads the header bytes the file has; the rest of the header stays zero.
-    while image.len() < HEADER_BYTES {
-        image.push(0)
-    }
+    if HEADER_BYTES > image.len() { image.resize_u8(HEADER_BYTES, 0) }
     let rem: u64 = image.len() % SECTOR_BYTES
     if rem != 0 {
         for _ in 0..(SECTOR_BYTES - rem) {
@@ -161,7 +158,6 @@ pub fn Region.parse(move data: Vec<u8>) -> Region fails { RegionFault } {
     let used: Vec<bool> = Vec.filled(sectors, false)
     used[0] = true
     used[1] = true
-    let stored: Vec<bool> = Vec.filled(sectors, false)
     let slots: Vec<Slot> = Vec.filled(REGION_CHUNKS, Slot.Empty)
     let external: Vec<bool> = Vec.filled(REGION_CHUNKS, false)
     let cleared: Vec<u64> = []
@@ -183,14 +179,11 @@ pub fn Region.parse(move data: Vec<u8>) -> Region fails { RegionFault } {
                 used.push(false)
             }
         }
-        let slot: Slot = check_slot(image, stored, offset, count)
+        let slot: Slot = check_slot(image, offset, count)
         for s in offset..(offset + count) {
             used[s] = true
         }
         if slot is .Stored { .. } {
-            for s in offset..(offset + count) {
-                stored[s] = true
-            }
             let kind: u8 = image[offset * SECTOR_BYTES + 4]
             external[i] = (kind & EXTERNAL_FLAG) != 0
         }
@@ -199,20 +192,20 @@ pub fn Region.parse(move data: Vec<u8>) -> Region fails { RegionFault } {
     Region { image, slots, external, used, cleared }
 }
 
-/// Checks the record of an entry that starts after the header and in the file. `stored` marks
-/// the sectors of valid entries with a lower index.
-priv fn check_slot(image: [u8], stored: [bool], offset: u64, count: u64) -> Slot {
+/// Checks the record of an entry that starts after the header and in the file.
+priv fn check_slot(image: [u8], offset: u64, count: u64) -> Slot {
     let sectors: u64 = image.len() / SECTOR_BYTES
-    if offset >= sectors || count > sectors - offset { return .Bad { fault: .RunsPastEnd, offset, count } }
-    for s in offset..(offset + count) {
-        if stored[s] { return .Bad { fault: .Overlap, offset, count } }
-    }
+    if offset >= sectors { return .Bad { fault: .RunsPastEnd, offset, count } }
+    // RegionFile.getChunkDataInputStream reads the sector run up to the end of the file, and an
+    // entry that overlaps another one reads like any other.
     let at: u64 = offset * SECTOR_BYTES
+    let available: u64 = std.num.min(count, sectors - offset) * SECTOR_BYTES
     let length: u64 = be32(image, at)
     if length == 0 { return .Bad { fault: .ZeroLength, offset, count } }
-    if length > count * SECTOR_BYTES - 4 { return .Bad { fault: .LengthPastSectors, offset, count } }
+    let external: bool = (image[at + 4] & EXTERNAL_FLAG) != 0
+    if !external && length > available - 4 { return .Bad { fault: .LengthPastSectors, offset, count } }
     let kind: u8 = image[at + 4] & 0x7F
-    if Compression.from_id(kind).is_none() { return .Bad { fault: .BadCompression { id: image[at + 4] }, offset, count } }
+    if compression_from_id(kind).is_none() { return .Bad { fault: .BadCompression { id: image[at + 4] }, offset, count } }
     .Stored { offset, count }
 }
 
@@ -235,13 +228,13 @@ pub fn Region.bytes(r: Region) -> [u8] {
 }
 
 /// The file image, by move.
-pub fn Region.into_bytes(move r: Region) -> Vec<u8> {
+priv fn region_bytes(move r: Region) -> Vec<u8> {
     let Region { image, .. } = r
     image
 }
 
 /// The bad header entries, as (index, fault).
-pub fn Region.faults(r: Region) -> Vec<(u64, SlotFault)> {
+priv fn region_faults(r: Region) -> Vec<(u64, SlotFault)> {
     let out: Vec<(u64, SlotFault)> = []
     for i in 0..REGION_CHUNKS {
         if r.slots[i] is .Bad { fault, .. } { out.push((i, fault)) }
@@ -260,7 +253,7 @@ pub fn Region.has(r: Region, index: u64) -> bool {
 }
 
 /// The timestamp (Unix seconds) of the chunk at `index`, or 0.
-pub fn Region.timestamp(r: Region, index: u64) -> u32 {
+priv fn region_timestamp(r: Region, index: u64) -> u32 {
     if index >= REGION_CHUNKS { return 0 }
     be32(r.image, SECTOR_BYTES + index * 4).to_u32()
 }
@@ -275,7 +268,7 @@ pub fn Region.raw(r: Region, index: u64) -> Option<RawChunk> fails { ChunkFault 
             let at: u64 = offset * SECTOR_BYTES
             let length: u64 = be32(r.image, at)
             let kind: u8 = r.image[at + 4]
-            let compression: Compression = Compression.from_id(kind & 0x7F) ?? .None
+            let compression: Compression = compression_from_id(kind & 0x7F) ?? .None
             if (kind & EXTERNAL_FLAG) != 0 {
                 return .Some(RawChunk { compression, external: true, data: [] })
             }
@@ -304,11 +297,12 @@ pub fn decode_external(data: [u8], compression: Compression, options: ReadOption
 }
 
 /// Decompresses and decodes chunk data.
-pub fn decode_payload(data: [u8], compression: Compression, options: ReadOptions) -> nbt.Compound fails { ChunkFault } {
+priv fn decode_payload(data: [u8], compression: Compression, options: ReadOptions) -> nbt.Compound fails { ChunkFault } {
     let raw: Vec<u8> = decompress(data, compression, options.max_bytes) catch {
         f => fail .Compression { fault: f }
     }
-    let d: nbt.Decoded = nbt.decode_named(raw, options.nbt) catch {
+    // NbtIo.read reads one tag and leaves the rest of the stream unread.
+    let d: nbt.Decoded = nbt.read_named(raw, options.nbt) catch {
         e => fail .Nbt { error: e }
     }
     match move d.tag {
@@ -319,7 +313,8 @@ pub fn decode_payload(data: [u8], compression: Compression, options: ReadOptions
 
 /// Encodes and compresses a chunk root.
 pub fn encode_payload(root: nbt.Compound, compression: Compression) -> Vec<u8> fails { ChunkFault } {
-    let raw: Vec<u8> = nbt.encode_named("", nbt.Tag.Compound { value: root.clone() }) catch {
+    // Vanilla's CompoundTag is a HashMap, so its chunks list the keys in HashMap order.
+    let raw: Vec<u8> = nbt.encode_named("", component.java_ordered(nbt.Tag.Compound { value: root.clone() })) catch {
         e => fail .Encode { error: e }
     }
     compress(raw, compression)
@@ -348,15 +343,15 @@ pub fn Region.write_raw(mut r: Region, index: u64, compression: Compression, dat
     }
     if external {
         r.image.put_u32_be(at, 1)
-        r.image[at + 4] = compression.id() | EXTERNAL_FLAG
+        r.image[at + 4] = compression_id(compression) | EXTERNAL_FLAG
     } else {
         r.image.put_u32_be(at, (data.len() + 1).to_u32())
-        r.image[at + 4] = compression.id()
+        r.image[at + 4] = compression_id(compression)
         for k in 0..data.len() {
             r.image[at + 5 + k] = data[k]
         }
     }
-    let was_external: bool = r.release(index)
+    let _ = r.release(index)
     let changed: Vec<Range> = r.flush_cleared()
     r.slots[index] = .Stored { offset, count: sectors }
     r.external[index] = external
@@ -368,25 +363,32 @@ pub fn Region.write_raw(mut r: Region, index: u64, compression: Compression, dat
     Write {
         changed,
         external: if external { .Some(data.to_vec()) } else { .None },
-        remove_external: was_external && !external,
+        // RegionFile.write deletes the external file (if any) whenever the chunk is stored inline.
+        remove_external: !external,
     }
 }
 
-/// Removes the chunk at `index`. Its sectors become free; the file does not get shorter.
-pub fn Region.remove(mut r: Region, index: u64) -> Write fails { ChunkFault } {
+/// Removes the chunk at `index` (RegionFile.clear): its sectors become free, the file does not
+/// get shorter, the timestamp becomes `timestamp` and an external file of the chunk goes.
+pub fn Region.remove_at(mut r: Region, index: u64, timestamp: u32) -> Write fails { ChunkFault } {
     if index >= REGION_CHUNKS { fail .BadCoordinate }
-    let was_external: bool = r.release(index)
+    let _ = r.release(index)
     let changed: Vec<Range> = r.flush_cleared()
     r.slots[index] = .Empty
     r.image.put_u32_be(index * 4, 0)
-    r.image.put_u32_be(SECTOR_BYTES + index * 4, 0)
+    r.image.put_u32_be(SECTOR_BYTES + index * 4, timestamp)
     changed.push(Range { from: index * 4, to: index * 4 + 4 })
     changed.push(Range { from: SECTOR_BYTES + index * 4, to: SECTOR_BYTES + index * 4 + 4 })
     Write {
         changed,
         external: .None,
-        remove_external: was_external,
+        remove_external: true,
     }
+}
+
+/// Region.remove_at with timestamp 0.
+pub fn Region.remove(mut r: Region, index: u64) -> Write fails { ChunkFault } {
+    r.remove_at(index, 0)?
 }
 
 /// The sectors of the entry at `index` (none for an empty entry or one that vanilla clears).
@@ -443,7 +445,7 @@ priv fn Region.allocate(mut r: Region, count: u64) -> u64 {
 
 /// A new image with the valid chunks packed in index order and no free sectors. Bad entries
 /// are dropped.
-pub fn Region.compact(r: Region) -> Region {
+priv fn compact_region(r: Region) -> Region {
     let out: Region = Region.new()
     for i in 0..REGION_CHUNKS {
         if r.slots[i] is .Stored { offset, count } {
@@ -459,7 +461,7 @@ pub fn Region.compact(r: Region) -> Region {
             out.slots[i] = .Stored { offset: new_offset, count }
             out.external[i] = (kind & EXTERNAL_FLAG) != 0
             out.image.put_u32_be(i * 4, ((new_offset << 8) | count).to_u32())
-            out.image.put_u32_be(SECTOR_BYTES + i * 4, r.timestamp(i))
+            out.image.put_u32_be(SECTOR_BYTES + i * 4, region_timestamp(r, i))
         }
     }
     out

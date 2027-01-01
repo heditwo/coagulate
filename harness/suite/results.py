@@ -92,6 +92,15 @@ def hand_matches(action, output):
     return slot in inventory and inventory[slot][0].value == item and inventory[slot][1].value == 1
 
 
+ENTITY_PATH = re.compile(r"data get entity \S+ (\S+)")
+
+
+def missing_path_replies(path):
+    """The replies of a data get for a path whose first missing node is any prefix of it (vanilla names that node)."""
+    ends = [m.start() for m in re.finditer(r"[.\[]", path)] + [len(path)]
+    return {f"Found no elements matching {path[:end]}" for end in ends if end}
+
+
 def has_change(records, indices, *, test_instance=False):
     initial = None
     for index in indices:
@@ -118,9 +127,13 @@ def has_change(records, indices, *, test_instance=False):
             value = output
         else:
             _, found, text = output.partition(" has the following entity data: ")
-            if not found:
+            if found:
+                value = snbt.parse(text)
+            elif (path := ENTITY_PATH.fullmatch(row["input"])) and output in missing_path_replies(path[1]):
+                # A path that appears later (a name tag, a new effect) is a change from absent to present.
+                value = ("absent",)
+            else:
                 continue
-            value = snbt.parse(text)
         if initial is None:
             initial = value
         elif value != initial:

@@ -266,18 +266,45 @@ def step_diffs(outputs_a: list, outputs_b: list) -> list:
     return compare_runs.compare_steps("selftest", {"java-ref": result(outputs_a), "coagulate": result(outputs_b)})
 
 
+# Released from hold by the self run 20261231T194857Z; their tests start with the rule off.
+RELEASED = {"advancement_file_times", "entity_uuids", "light_update_order", "player_tick_counters", "random_place_delay",
+            "saved_attribute_order", "unordered_stat_types", "weather_timers", "world_clock_ticks",
+            "saved_recipe_book_order", "unordered_chunk_tickets"}
+
+
+def start_released_off(test):
+    canon.DISABLED.update(RELEASED)
+    test.addCleanup(canon.DISABLED.difference_update, RELEASED)
+
+
+def turn_on(test, rule):
+    canon.DISABLED.discard(rule)
+    canon.PROOF_ENABLED.add(rule)
+    test.addCleanup(canon.PROOF_ENABLED.discard, rule)
+
+
 class RuleTest(unittest.TestCase):
     """One test per rule: assertSame for the ignored-field pair, assertDiffer for the kept-field pair."""
 
+    def setUp(self):
+        start_released_off(self)
+
     def enable_held(self, rule: str) -> None:
         """Self-tests of a held rule run with the rule on, as prove_rules does."""
-        self.assertIn(rule, canon.HELD)
-        canon.PROOF_ENABLED.add(rule)
-        self.addCleanup(canon.PROOF_ENABLED.discard, rule)
+        turn_on(self, rule)
 
     def test_held_rules_are_not_applied(self):
         for rule in canon.HELD:
             self.assertFalse(canon.on(rule), rule)
+
+    def test_entity_uuids(self):
+        # The cases are in test_entity_uuids.py.
+        self.enable_held("entity_uuids")
+        state = {}
+        reply = "Pig has the following entity data: {UUID: [I; %s]}"
+        a = [compare_runs.normalize_output({"kind": "rcon", "input": "data get entity @e[limit=1]",
+                                            "output": reply % u}, state) for u in ("1, 2, 3, 4", "5, 6, 7, 8")]
+        self.assertEqual(a, [reply.replace("[I; %s]", '"<u1>"'), reply.replace("[I; %s]", '"<u2>"')])
 
     def same(self, diffs):
         self.assertEqual(diffs, [], json.dumps(diffs, default=str)[:800])
@@ -423,12 +450,25 @@ class RuleTest(unittest.TestCase):
         self.assertEqual(compare_runs.compare_traces("selftest", "Alice", ca, cb, []), [])
         c = number(base + [latency(3)])
         c[-1]["t"] = 5.0
-        self.assertNotEqual(compare_runs.compare_traces("selftest", "Alice", ca, canon.canonicalize(c, PLAYERS, starts), []), [])
+        with mock.patch.object(canon, "DISABLED", {"latency_value"}):
+            ca_strict = canon.canonicalize(a, PLAYERS, starts)
+            self.assertNotEqual(compare_runs.compare_traces("selftest", "Alice", ca_strict, canon.canonicalize(c, PLAYERS, starts), []), [])
         # A Player Info Update with other actions keeps its step.
         d, e = number(base + [player_info(alice, 0, 0)]), number(base + [player_info(alice, 0, 0)])
         d[-1]["t"], e[-1]["t"] = 0.1, 5.0
         self.assertNotEqual(compare_runs.compare_traces("selftest", "Alice", canon.canonicalize(d, PLAYERS, starts),
                                                         canon.canonicalize(e, PLAYERS, starts), []), [])
+
+    def test_latency_value(self):
+        alice, bob = offline_uuid("Alice"), offline_uuid("Bob")
+
+        def latency(player, value: int) -> dict:
+            return frame("play", "s2c", "player_info_update", bytes([0x10]) + encode_varint(1) + player.bytes
+                         + encode_varint(value))
+        base = session()
+        self.same(trace_diffs(base + [latency(alice, 1)], base + [latency(alice, 24)]))
+        self.differ(trace_diffs(base + [latency(alice, 1)], base + [latency(bob, 1)]))
+        self.differ(trace_diffs(base + [player_info(alice, 0, 3)], base + [player_info(alice, 0, 250)]))
 
     def test_unordered_gamerule_nodes(self):
         """Gamerule children in another order compare equal; another child order elsewhere, another node
@@ -545,7 +585,33 @@ class RuleTest(unittest.TestCase):
         self.assertEqual([(d["section_y"], d["light"], d["java"], d["coagulate"]) for d in repeated["light_masks"]],
                          [(-4, "block", "empty", "absent"), (-3, "block", "empty", "absent")])
 
+    def test_chunk_broadcast_units(self):
+        def update(x, value):
+            body = encode_varint(x) + encode_varint(0) + b"\x00\x01\x01"
+            body += b"\x00\x00\x00\x01" + encode_varint(2048) + bytes([value]) * 2048
+            return frame("play", "s2c", "light_update", body)
+
+        def block(x, state):
+            position = ((x * 16) & 0x3FFFFFF) << 38 | 64
+            return frame("play", "s2c", "block_update", struct.pack(">q", position) + encode_varint(state))
+
+        base = session() + [center(0, 0), chunk(0, 0)]
+        a, b, placed = update(0, 1), update(1, 2), block(0, 1)
+        self.same(trace_diffs(base + [a, placed, b], base + [placed, b, a]))
+        self.same(trace_diffs(base + [a, b, placed], base + [placed, a, b]))
+        # The packets and their contents stay: another chunk, another state or a missing packet differ.
+        self.differ(trace_diffs(base + [a, placed, b], base + [placed, update(2, 2), a]))
+        self.differ(trace_diffs(base + [a, placed, b], base + [block(0, 2), b, a]))
+        self.differ(trace_diffs(base + [a, placed, b], base + [placed, a]))
+        # A dropped frame (keep-alive) does not split the run (reviewer #7666).
+        alive = frame("play", "s2c", "keep_alive", struct.pack(">q", 7))
+        self.same(trace_diffs(base + [a, alive, placed, b], base + [placed, b, a]))
+        # A packet of another kind between them still splits the run.
+        self.differ(trace_diffs(base + [a, placed, center(1, 0), b], base + [b, placed, center(1, 0), a]))
+
     def test_light_update_order(self):
+        self.enterContext(mock.patch.object(canon, "DISABLED", canon.DISABLED | {"chunk_broadcast_units"}))
+
         def update(x, value):
             body = encode_varint(x) + encode_varint(0) + b"\x00\x01\x01"
             body += b"\x00\x00\x00\x01" + encode_varint(2048) + bytes([value]) * 2048
@@ -728,6 +794,28 @@ class RuleTest(unittest.TestCase):
         self.same(trace_diffs([frame("login", "c2s", "key", bytes(48))], [frame("login", "c2s", "key", b"\x05" * 48)]))
         self.differ(trace_diffs([frame("login", "c2s", "key", bytes(48))], [frame("login", "c2s", "key", bytes(40))]))
 
+    def test_client_chat_signature(self):
+        def sent(timestamp: int, salt: int, signature: int, checksum: int, text: str = "hi") -> dict:
+            body = encode_string(text) + struct.pack(">qq", timestamp, salt) + b"\x01" + bytes([signature]) * 256
+            body += encode_varint(0) + b"\x00\x00\x00" + bytes([checksum])
+            return frame("play", "c2s", "chat", body)
+
+        def echo(timestamp: int, salt: int, signature: int, text: str = "hi") -> dict:
+            body = encode_varint(0) + uuidlib.UUID(int=0).bytes + encode_varint(0) + b"\x01" + bytes([signature]) * 256
+            body += encode_string(text) + struct.pack(">qq", timestamp, salt) + encode_varint(0) + b"\x00"
+            body += encode_varint(0) + encode_varint(1) + b"\x00" + b"\x00"
+            return frame("play", "s2c", "player_chat", body)
+
+        def diffs(a, b):
+            ca = canon.canonicalize(number(session() + a), PLAYERS, real_client=True)
+            cb = canon.canonicalize(number(session() + b), PLAYERS, real_client=True)
+            return compare_runs.compare_traces("selftest", "Alice", ca, cb, [])
+
+        self.same(diffs([sent(1, 2, 3, 4), echo(1, 2, 3)], [sent(9, 8, 7, 6), echo(9, 8, 7)]))
+        # The echo must carry the client's own values.
+        self.differ(diffs([sent(1, 2, 3, 4), echo(1, 2, 3)], [sent(9, 8, 7, 6), echo(9, 5, 7)]))
+        self.differ(diffs([sent(1, 2, 3, 4, "a"), echo(1, 2, 3, "a")], [sent(9, 8, 7, 6, "b"), echo(9, 8, 7, "b")]))
+
     def test_unsigned_chat_time(self):
         def chat(timestamp: int, salt: int = 0, signed: bool = False, content: str = "Hello Bob", sender: int = 0,
                  index: int = 0) -> dict:
@@ -836,6 +924,17 @@ class RuleTest(unittest.TestCase):
         twice = [("minecraft:mob_drops", "true"), ("minecraft:mob_drops", "false")]
         self.differ(trace_diffs(base + [values(twice)], base + [values(twice[::-1])]))
 
+    def test_unordered_item_enchantments(self):
+        sort = canon._sorted_enchantments
+        stack = (1, 1, ("minecraft:damage", 3), ("minecraft:enchantments", ((40, 1), (8, 2))))
+        swapped = (1, 1, ("minecraft:damage", 3), ("minecraft:enchantments", ((8, 2), (40, 1))))
+        packet = {"window": 1, "slots": [stack, None], "carried": None}
+        self.assertEqual(sort(packet), {"window": 1, "slots": [sort(swapped), None], "carried": None})
+        self.assertEqual(sort(("minecraft:stored_enchantments", ((40, 1), (8, 2)))),
+                         ("minecraft:stored_enchantments", ((8, 2), (40, 1))))
+        self.assertNotEqual(sort(stack), sort((1, 1, ("minecraft:damage", 3), ("minecraft:enchantments", ((8, 3), (40, 1))))))
+        self.assertEqual(sort(("minecraft:custom_name", ((40, 1), (8, 2)))), ("minecraft:custom_name", ((40, 1), (8, 2))))
+
     def test_unordered_rcon_attributes(self):
         self.enable_held("unordered_rcon_attributes")
         cat = "Cat has the following entity data: "
@@ -927,7 +1026,6 @@ class RuleTest(unittest.TestCase):
         self.differ(diffs(29.9, 30.1))
 
     def test_real_client_cadence(self):
-        self.enable_held("real_client_cadence")
 
         def move(name, *values):
             layout = {"move_player_pos": ">dddB", "move_player_pos_rot": ">dddffB", "move_player_rot": ">ffB",
@@ -959,8 +1057,8 @@ class RuleTest(unittest.TestCase):
         self.differ(diffs([zero, move("move_player_pos", -0.0, -60.0, 0.5, 1)], [zero]))
         # A short packet is a trace problem, not a state.
         self.differ(diffs([frame("play", "c2s", "move_player_pos", b"\x00" * 5)], []))
-        canon.PROOF_ENABLED.discard("real_client_cadence")
-        self.differ(diffs([here, here], [here]))
+        with mock.patch.object(canon, "DISABLED", {"real_client_cadence"}):
+            self.differ(diffs([here, here], [here]))
 
     def test_chat_session(self):
         def update(seed: int, key_length: int = 294) -> dict:
@@ -1136,6 +1234,9 @@ class WorldRuleTest(unittest.TestCase):
     GRASS_STONE = section(-4, ["minecraft:grass_block[snowy=false]", "minecraft:stone"], [1] * 4000 + [0] * 96)
     LEVEL = {"spawn": {"pos": [0, -59, 0]}, "LastPlayed": ("long", 1), "Time": ("long", 5)}
 
+    def setUp(self):
+        start_released_off(self)
+
     def compare(self, chunks_a: dict, chunks_b: dict, level_a=None, level_b=None) -> list:
         with tempfile.TemporaryDirectory() as root:
             a, b = os.path.join(root, "a"), os.path.join(root, "b")
@@ -1222,6 +1323,16 @@ class WorldRuleTest(unittest.TestCase):
         diffs = self.compare({(0, 0): dict(same, block_entities=[chest, sign])}, {(0, 0): dict(same, block_entities=[sign, swapped])})
         # The tag type check ignores the order (the order itself is rule unordered_chunk_lists).
         self.assertIn(("chunk typed value", "block_entities/*/keepPacked"), [(d["key"], d["field"]) for d in diffs])
+
+    def test_world_tag_key_order(self):
+        """Vanilla writes each compound in its HashMap order: a block entity with the same keys in another
+        order is a difference (reviewer #7437)."""
+        same = chunk_nbt(0, 0, [self.STONE_GRASS])
+        chest = {"id": "minecraft:chest", "x": 1, "y": -60, "z": 1, "keepPacked": False}
+        moved = {"x": 1, "y": -60, "z": 1, "keepPacked": False, "id": "minecraft:chest"}
+        self.assertEqual(self.compare({(0, 0): dict(same, block_entities=[chest])}, {(0, 0): dict(same, block_entities=[chest])}), [])
+        diffs = self.compare({(0, 0): dict(same, block_entities=[chest])}, {(0, 0): dict(same, block_entities=[moved])})
+        self.assertEqual([(d["key"], d["field"]) for d in diffs], [("chunk typed value", "block_entities/*/keys")])
 
     def test_world_tag_types_per_entry(self):
         """Reviewer #333: mixed widths in several entries are compared entry by entry, with multiplicity."""
@@ -1479,6 +1590,19 @@ class WorldRuleTest(unittest.TestCase):
         self.assertNotEqual(order([chest, sign], [sign, dict(chest, x=3)]), [])
         self.assertNotEqual(order([chest, sign, sign], [sign, chest, chest]), [])
 
+    def test_random_place_delay(self):
+        same = chunk_nbt(0, 0, [self.STONE_GRASS])
+        fire = {"i": "minecraft:fire", "x": 1, "y": -60, "z": 1, "t": 31, "p": 0}
+        wire = {"i": "minecraft:redstone_wire", "x": 2, "y": -60, "z": 1, "t": 2, "p": 0}
+        ticks = lambda a, b: self.compare({(0, 0): dict(same, block_ticks=a)}, {(0, 0): dict(same, block_ticks=b)})
+        self.assertNotEqual(ticks([fire], [dict(fire, t=38)]), [])
+        turn_on(self, "random_place_delay")
+        self.assertEqual(ticks([fire, wire], [dict(fire, t=38), wire]), [])
+        for other in (dict(fire, x=2), dict(fire, p=1), dict(fire, i="minecraft:soul_fire")):
+            self.assertNotEqual(ticks([fire], [other]), [])
+        self.assertNotEqual(ticks([wire], [dict(wire, t=3)]), [])
+        self.assertNotEqual(ticks([fire], []), [])
+
     def block_difference(self, diffs):
         self.assertCountEqual([d["field"] for d in diffs], ["blocks", "block_encoding", "sections/*/block_states/data"])
         return next(d for d in diffs if d["field"] == "blocks")
@@ -1531,6 +1655,68 @@ class WorldRuleTest(unittest.TestCase):
                                                      "coagulate": "minecraft:grass_block[snowy=false]",
                                                      "vanilla": ["minecraft:dirt", "minecraft:stone"]}])
 
+    def test_partial_file_mask_rebuilds_count_and_examples(self):
+        """Reviewer #5929: demo.json changes a,b,c,d; vanilla masks a,b,c. Both subsets list only their own
+        fields, and the count counts fields."""
+        base = b'{"a": 0, "b": 0, "c": 0, "d": 0}'
+        vanilla = b'{"a": 1, "b": 1, "c": 1, "d": 0}'
+        candidate = b'{"a": 1, "b": 1, "c": 1, "d": 1}'
+        diffs = self.files({"demo.json": base}, {"demo.json": candidate})
+        evidence = self.files({"demo.json": base}, {"demo.json": vanilla})
+        self.assertEqual(compare_runs.mask_vanilla_unstable(diffs, [])[0], diffs)
+        diff, = diffs
+        self.assertEqual((diff["count"], diff["examples"]),
+                         (4, ['["a"]: 0 vs 1', '["b"]: 0 vs 1', '["c"]: 0 vs 1']))
+        kept, masked = compare_runs.mask_vanilla_unstable(diffs, evidence)
+        for rows, fields, examples in ((kept, ["d"], ['["d"]: 0 vs 1']),
+                                       (masked, ["a", "b", "c"], ['["a"]: 0 vs 1', '["b"]: 0 vs 1', '["c"]: 0 vs 1'])):
+            row, = rows
+            self.assertEqual([cell[0][1] for cell in row["cells"]], [[field] for field in fields])
+            self.assertEqual((row["count"], row["chunks"] if "chunks" in row else None, row["examples"]),
+                             (len(fields), None, examples))
+        self.assertEqual(diffs, [diff])
+
+    def test_partial_block_mask_keeps_chunk_count_and_examples(self):
+        """Reviewer #5929: four changed block positions in one chunk, the first masked. The subset counts
+        chunks (1, not 3) and its example is the first kept block."""
+        reference = [0] * 4096
+        candidate = list(reference)
+        vanilla = list(reference)
+        for index in (0x123, 0x124, 0x125, 0x126):
+            candidate[index] = 1
+        vanilla[0x123] = 1
+        diffs = self.worlds(reference, candidate)[0]
+        evidence = self.worlds(reference, vanilla)[0]
+        self.assertEqual(compare_runs.mask_vanilla_unstable(diffs, [])[0], diffs)
+        diff, = [d for d in diffs if d["field"] == "blocks"]
+        self.assertEqual((diff["count"], diff["chunks"]), (1, [[0, 0]]))
+        kept, masked = compare_runs.mask_vanilla_unstable(diffs, evidence)
+        for rows, places, example in (
+                (kept, [[4, -63, 2], [5, -63, 2], [6, -63, 2]],
+                 "4,-63,2: minecraft:stone vs minecraft:grass_block[snowy=false]"),
+                (masked, [[3, -63, 2]],
+                 "3,-63,2: minecraft:stone vs minecraft:grass_block[snowy=false]")):
+            row, = [d for d in rows if d["field"] == "blocks"]
+            self.assertEqual([cell[0] for cell in row["cells"]], places)
+            self.assertEqual((row["count"], row["chunks"], row["examples"]), (1, [[0, 0]], [example]))
+        self.assertEqual(diff["cells"][0][0], [3, -63, 2])
+
+    def test_partial_world_file_count_counts_fields(self):
+        base = b'{"outer": {"x": 0, "y": 0, "z": 0}}'
+        vanilla = b'{"outer": {"x": 1, "y": 1, "z": 0}}'
+        candidate = b'{"outer": {"x": 1, "y": 1, "z": 1}}'
+        name = "data/example.json"
+        diffs = self.files({name: base}, {name: candidate})
+        evidence = self.files({name: base}, {name: vanilla})
+        self.assertEqual(compare_runs.mask_vanilla_unstable(diffs, [])[0], diffs)
+        kept, masked = compare_runs.mask_vanilla_unstable(diffs, evidence)
+        row, = kept
+        self.assertEqual([cell[0][1] for cell in row["cells"]], [["outer", "z"]])
+        self.assertEqual((row["count"], row["examples"]), (1, ['["outer", "z"]: 0 vs 1']))
+        row, = masked
+        self.assertEqual(row["count"], 2)
+        self.assertEqual(row["examples"], ['["outer", "x"]: 0 vs 1', '["outer", "y"]: 0 vs 1'])
+
     def test_unordered_stat_types(self):
         from harness.diff import worldfiles
         def stats(*types):
@@ -1541,8 +1727,7 @@ class WorldRuleTest(unittest.TestCase):
         def compare(a, b):
             return self.files({"players/stats/u.json": a.encode()}, {"players/stats/u.json": b.encode()})
         self.assertNotEqual(compare(stats(mined, custom), stats(custom, mined)), [])
-        canon.PROOF_ENABLED.add("unordered_stat_types")
-        self.addCleanup(canon.PROOF_ENABLED.discard, "unordered_stat_types")
+        turn_on(self, "unordered_stat_types")
         self.assertEqual(compare(stats(mined, custom), stats(custom, mined)), [])
         swapped = ("minecraft:mined", {"minecraft:stone": 2, "minecraft:dirt": 1})
         self.assertNotEqual(compare(stats(mined, custom), stats(custom, swapped)), [])
@@ -1554,9 +1739,7 @@ class WorldRuleTest(unittest.TestCase):
         self.assertNotEqual(self.files({"players/advancements/u.json": a}, {"players/advancements/u.json": b}), [])
 
     def held(self, rule: str) -> None:
-        self.assertIn(rule, canon.HELD)
-        canon.PROOF_ENABLED.add(rule)
-        self.addCleanup(canon.PROOF_ENABLED.discard, rule)
+        turn_on(self, rule)
 
     @staticmethod
     def tag(kind: int, name: str, payload: bytes) -> bytes:
@@ -1731,6 +1914,18 @@ class WorldRuleTest(unittest.TestCase):
         other = "data/minecraft/raids.dat"
         self.assertNotEqual(self.files({other: tickets(a, b)[name]}, {other: tickets(b, a)[name]}), [])
 
+    def test_unordered_saved_game_rules(self):
+        def game_rules(*rules, name="data/minecraft/game_rules.dat"):
+            body = b"".join(b"\x03" + struct.pack(">H", len(k)) + k.encode() + struct.pack(">i", v) for k, v in rules)
+            return {name: self.nbt_file(b"\x0a\x00\x04data" + body + b"\x00")}
+        a, b = ("minecraft:a", 1), ("minecraft:b", 2)
+        self.assertEqual(self.files(game_rules(a, b), game_rules(b, a)), [])
+        self.assertNotEqual(self.files(game_rules(a, b), game_rules(a, ("minecraft:b", 3))), [])
+        other = "data/minecraft/raids.dat"
+        self.assertNotEqual(self.files(game_rules(a, b, name=other), game_rules(b, a, name=other)), [])
+        with mock.patch.object(canon, "DISABLED", {"unordered_saved_game_rules"}):
+            self.assertNotEqual(self.files(game_rules(a, b), game_rules(b, a)), [])
+
     @staticmethod
     def nbt_file(entries: bytes) -> bytes:
         import gzip
@@ -1766,7 +1961,9 @@ class WorldRuleTest(unittest.TestCase):
         self.assertEqual(self.files(board, dict(board), ["datapacks"], ["datapacks"]), [])
         # Compound order in NBT has no meaning.
         swapped = dict(board, **{"data/minecraft/scoreboard.dat": self.nbt_file(int_tag("x", 2) + int_tag("DataVersion", 5141))})
-        self.assertEqual(self.files(board, swapped), [])
+        # Vanilla writes a compound in its HashMap order, so the saved key order is compared too.
+        order, = self.files(board, swapped)
+        self.assertEqual(order["examples"], ["[[\"keys\"]]: ['DataVersion', 'x'] vs ['x', 'DataVersion']"])
         cases = [dict(board, **{"data/minecraft/scoreboard.dat": self.nbt_file(int_tag("DataVersion", 5141) + byte_tag("x", 2))}),
                  dict(board, **{"players/advancements/u.json": b'{"DataVersion": 5141, "a": {"done": true}}'}),
                  dict(board, **{"players/advancements/u.json": b'{"a": {"done": false}, "DataVersion": 5141}'}),
@@ -2431,20 +2628,22 @@ class ParityMapTest(unittest.TestCase):
 
     def test_placement_only_accepts_the_planned_read(self):
         from harness.diff import parity_lab, plan
+        from harness.diff.parity_fixtures import flat_steps
         probe = self.probe()
         probe["details"]["ticks"] = [0]
         scenario, owners = parity_lab.placement([probe])
-        steps = plan.expected(scenario)
+        steps = flat_steps(scenario)
         result = {"steps": steps}
-        steps[min(owners) - 2]["output"] = "The game is frozen"
         for index in (min(owners) - 1, max(owners) + 1):
             self.assertEqual(steps[index]["input"], "time query gametime")
-            steps[index]["output"] = "The game time is 51 tick(s)"
+            steps[index]["output"] = f"The game time is {plan.FREEZE_TIME} tick(s)"
         steps[min(owners)]["output"] = "Test passed"
+        steps[max(owners)]["output"] = "Unknown command"
         self.assertEqual(parity_lab.observations(scenario, owners, result), {})
-        steps[max(owners)]["output"] = "Test passed"
-        self.assertEqual(parity_lab.observations(scenario, owners, result),
-                         {(probe["id"], "live", 0): "Test passed"})
+        for reply in ("Test failed", "Test passed"):
+            steps[max(owners)]["output"] = reply
+            self.assertEqual(parity_lab.observations(scenario, owners, result),
+                             {(probe["id"], "live", 0): reply})
         for bad in (None, "The game time is 52 tick(s)", "invalid"):
             with mock.patch.dict(steps[max(owners) + 1], output=bad), self.assertRaises(ValueError):
                 parity_lab.observations(scenario, owners, result)
@@ -2456,6 +2655,7 @@ class ParityMapTest(unittest.TestCase):
 
     def test_debug_reads_generated_cells_without_placement(self):
         from harness.diff import parity_lab, plan
+        from harness.diff.parity_fixtures import flat_steps
         probe = self.probe("block/3/debug", variant="debug", pos=[3, 70, 1])
         probe["details"].update(state_id=3, ticks=[0])
         report = {"names": {i: "minecraft:stone" for i in range(5)}}
@@ -2468,11 +2668,10 @@ class ParityMapTest(unittest.TestCase):
         commands = [step.get("rcon", "") for step in scenario["steps"]]
         self.assertFalse(any(c.startswith("setblock") for c in commands))
         index, = owners
-        steps = plan.expected(scenario)
+        steps = flat_steps(scenario)
         self.assertEqual(steps[index]["input"], "execute if block 3 70 1 minecraft:stone")
-        steps[index - 2]["output"] = "The game is frozen"
         for clock in (index - 1, index + 1):
-            steps[clock]["output"] = "The game time is 51 tick(s)"
+            steps[clock]["output"] = f"The game time is {plan.FREEZE_TIME} tick(s)"
         steps[index]["output"] = "Test failed"
         self.assertEqual(observe(scenario, owners, {"steps": steps}), {})
         steps[index]["output"] = "Test passed"
@@ -3096,12 +3295,15 @@ class SelfCheckTest(unittest.TestCase):
     SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "self_check.sh")
     OLD = ("20261201T000000Z", "20261202T000000Z", "20261203T000000Z")
 
-    def check(self, orchestrate_status: int, write_report: bool, keep: str = "3") -> tuple:
+    def check(self, orchestrate_status: int, write_report: bool, keep: str = "3", *, proof_status=0, interrupted=None) -> tuple:
         import subprocess
         with tempfile.TemporaryDirectory() as root:
             self_dir = os.path.join(root, "scratch", "harness", "runs", "self")
             for index, old in enumerate(self.OLD + ("notes",)):
                 os.makedirs(os.path.join(self_dir, old))
+                if old != interrupted:
+                    with open(os.path.join(self_dir, old, "report.json"), "w") as report:
+                        report.write("{}")
                 os.utime(os.path.join(self_dir, old), (1000 + index, 1000 + index))
             orchestrate = os.path.join(root, "orchestrate.sh")
             with open(orchestrate, "w") as handle:
@@ -3110,7 +3312,7 @@ class SelfCheckTest(unittest.TestCase):
                              + f"exit {orchestrate_status}\n")
             prove = os.path.join(root, "prove.sh")
             with open(prove, "w") as handle:
-                handle.write(f"#!/bin/sh\necho \"$@\" > {root}/prove-args\nexit 0\n")
+                handle.write(f"#!/bin/sh\necho \"$@\" > {root}/prove-args\nexit {proof_status}\n")
             os.chmod(orchestrate, 0o755)
             os.chmod(prove, 0o755)
             env = dict(os.environ, COAGULATE_CACHE=root, SELF_CHECK_ORCHESTRATE=orchestrate, SELF_CHECK_PROVE=prove,
@@ -3222,6 +3424,16 @@ class SelfCheckTest(unittest.TestCase):
         status, _, kept, _ = self.check(1, True, keep="1")
         self.assertEqual(status, 1)
         self.assertTrue(set(self.OLD) <= set(kept))
+
+    def test_interrupted_run_survives_retention_without_displacing_evidence(self):
+        oldest, completed, interrupted = self.OLD
+        for proof in (0, 7):
+            with self.subTest(proof=proof):
+                status, proved, kept, _ = self.check(0, True, keep="2", proof_status=proof, interrupted=interrupted)
+                self.assertEqual(status, proof)
+                self.assertEqual(proved[1:], [completed])
+                self.assertIn(interrupted, kept)
+                self.assertEqual(oldest in kept, proof != 0)
 
     def test_only_owned_runs_are_removed(self):
         status, proved, kept, _ = self.check(0, True, keep="1")

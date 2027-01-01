@@ -1,14 +1,17 @@
 """Tests for the load test helpers (harness.load.swarm)."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, mock_open, patch
 
 from harness.load import swarm
+from harness.load.report import summarize
 from harness.load.swarm import parse_tick_query
 
 VANILLA = ("The game is running normallyTarget tick rate: 20.0 per second.\nAverage time per tick: 2.4ms "
@@ -64,6 +67,48 @@ class WalkerTest(unittest.TestCase):
     def test_normal_shutdown_keeps_valid_run(self):
         report = self.simulate(stages="2")
         swarm.validate(report, "test", [2])
+
+    def test_nested_input_does_not_hide_the_other_server(self):
+        report = self.simulate()
+        servers = ["java-ref", "coagulate"]
+        for name in ("java-ref.exit", "java-ref.json"):
+            with self.subTest(name=name), TemporaryDirectory() as directory:
+                out = Path(directory)
+                for server in servers:
+                    (out / f"{server}.json").write_text(json.dumps(report | {"server": server}))
+                    (out / f"{server}.exit").write_text("0")
+                nested = "[" * 10000 + "]" * 10000
+                if name.endswith(".json"):
+                    nested = '{"server":"java-ref","errors":' + nested + '}'
+                (out / name).write_text(nested)
+                with patch("builtins.print"):
+                    self.assertEqual(summarize(out, servers, [1], require_exit=True), 1)
+                summary = json.loads((out / "summary.json").read_text())
+                self.assertIn(name, summary["java-ref_errors"][0])
+                self.assertEqual(summary["coagulate_errors"], [])
+                self.assertEqual(summary["coagulate"][0]["bots"], 1)
+
+    def test_each_join_requires_a_nonnegative_integer_duration(self):
+        report = self.simulate(stages="1,2")
+        report["joins"][0]["ms"] = 0
+        report["joins"][1]["ms"] = 19
+        swarm.validate(report, "test", [1, 2])
+        for index, join in enumerate(report["joins"]):
+            for value in (False, True, None, -1, 1.5, "5", [], {}):
+                with self.subTest(index=index, value=value), patch.dict(join, ms=value):
+                    with self.assertRaisesRegex(ValueError, join["bot"]):
+                        swarm.validate(report, "test", [1, 2])
+            with patch.dict(join):
+                del join["ms"]
+                with self.assertRaisesRegex(ValueError, join["bot"]):
+                    swarm.validate(report, "test", [1, 2])
+
+    def test_invalid_join_records_do_not_count_as_successes(self):
+        report = self.simulate(stages="2")
+        for record in (None, [], {}, {"bot": "  ", "ms": 5}, report["joins"][0]):
+            with self.subTest(record=record), self.assertRaisesRegex(ValueError, "distinct bot names"):
+                report["joins"][1] = record
+                swarm.validate(report, "test", [2])
 
     def test_move_counts_include_untimed_samples(self):
         report = self.simulate(stages="1,1")

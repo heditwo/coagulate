@@ -1,0 +1,782 @@
+// NBT paths (vanilla's NbtPathArgument): parsing, reading and changing the tags they select.
+// Selected tags are kept as pointers (keys and list indices from the root), so that a change
+// reaches the tree as Java's shared references do.
+namespace nbt
+
+pub enum PathNode {
+    All
+    Child(str)
+    MatchObject { name: str, pattern: Compound }
+    MatchRoot(Compound)
+    Index(i32)
+    MatchElement(Compound)
+}
+
+pub struct Path {
+    pub original: str
+    pub nodes: Vec<PathNode>
+    /// The position after each node in the original text.
+    pub positions: Vec<u64>
+}
+
+@derive(Eq)
+pub enum PathStep {
+    Key(str)
+    Idx(u64)
+}
+
+pub enum PathError {
+    InvalidNode
+    NothingFound(str)
+    TooDeep
+    ExpectedList(Tag)
+    InvalidIndex(i64)
+}
+
+priv struct PathReader {
+    s: str
+    cursor: u64
+}
+
+pub fn Path.parse(text: str) -> Result<Path, SnbtError> {
+    let cursor: u64 = 0
+    read_path(text, mut cursor)
+}
+
+pub fn read_path(text: str, mut cursor: u64) -> Result<Path, SnbtError> {
+    if cursor > text.len() || !text.is_char_boundary(cursor) {
+        return .Err(SnbtError { at: cursor, key: "arguments.nbtpath.node.invalid", arg: "" })
+    }
+    let r = PathReader { s: text.clone(), cursor }
+    let result = r.parse()
+    // SNBT reports the error position separately and leaves the cursor at the opening brace.
+    cursor = r.cursor
+    result
+}
+
+priv fn PathReader.can_read(r: PathReader) -> bool { r.cursor < r.s.len() }
+
+priv fn PathReader.peek(r: PathReader) -> u8 {
+    if r.can_read() { r.s.byte(r.cursor) } else { 0 }
+}
+
+priv fn PathReader.skip(mut r: PathReader) { r.cursor += 1 }
+
+priv fn PathReader.error(r: PathReader, key: str, arg: str) -> SnbtError {
+    SnbtError { at: r.cursor, key: key.clone(), arg: arg.clone() }
+}
+
+priv fn PathReader.expect(mut r: PathReader, symbol: str) -> Result<(), SnbtError> {
+    if r.peek() != symbol.byte(0) { return .Err(r.error("parsing.expected", symbol)) }
+    r.skip()
+    .Ok(())
+}
+
+priv fn PathReader.read_compound_argument(mut r: PathReader) -> Result<Compound, SnbtError> {
+    let (tag, end) = read_snbt(r.s, r.cursor)?
+    r.cursor = end
+    match move tag {
+        .Compound { value } => .Ok(value),
+        _ => .Err(r.error("argument.nbt.expected.compound", "")),
+    }
+}
+
+priv fn PathReader.read_int(mut r: PathReader) -> Result<i32, SnbtError> {
+    let start = r.cursor
+    while r.can_read() {
+        let c = r.peek()
+        if !(c >= '0' && c <= '9') && c != '.' && c != '-' { break }
+        r.skip()
+    }
+    if start == r.cursor { return .Err(r.error("parsing.int.expected", "")) }
+    let text: str = r.s[start..r.cursor].clone()
+    let value = std.num.parse_i32(text) catch {
+        _ => {
+            r.cursor = start
+            return .Err(r.error("parsing.int.invalid", text))
+        },
+    }
+    .Ok(value)
+}
+
+// Brigadier permits only the delimiter and backslash after an escape in a path key.
+priv fn PathReader.read_string(mut r: PathReader) -> Result<str, SnbtError> {
+    let quote = r.peek()
+    r.skip()
+    let out = std.bytes.Bytes.new()
+    while r.can_read() {
+        let c = r.peek()
+        r.skip()
+        if c == quote { return .Ok(std.bytes.Bytes.into_str_lossy(move out)) }
+        if c == '\\' {
+            if !r.can_read() { break }
+            c = r.peek()
+            if c != quote && c != '\\' {
+                let end = r.cursor + 1
+                while end < r.s.len() && !r.s.is_char_boundary(end) { end += 1 }
+                // Brigadier reports one UTF-16 unit. An isolated high surrogate encodes as "?".
+                let escaped = if end - r.cursor == 4 { "?" } else { r.s[r.cursor..end].clone() }
+                return .Err(r.error("parsing.quote.escape", escaped))
+            }
+            r.skip()
+        }
+        out.push_byte(c)
+    }
+    .Err(r.error("parsing.quote.expected.end", ""))
+}
+
+priv fn name_char(c: u8) -> bool {
+    c != ' ' && c != '"' && c != '\'' && c != '[' && c != ']' && c != '.' && c != '{' && c != '}'
+}
+
+priv fn PathReader.parse(mut r: PathReader) -> Result<Path, SnbtError> {
+    let nodes: Vec<PathNode> = []
+    let positions: Vec<u64> = []
+    let start = r.cursor
+    let first = true
+    while r.can_read() && r.peek() != ' ' {
+        let node = parse_path_node(mut r, first)?
+        nodes.push(node)
+        positions.push(r.cursor - start)
+        first = false
+        if r.can_read() {
+            let next = r.peek()
+            if next != ' ' && next != '[' && next != '{' {
+                r.expect(".")?
+            }
+        }
+    }
+    // Vanilla maps nodes to positions by identity; the [] node is one shared object, so every
+    // [] gets the position of the last one.
+    let last_all: Option<u64> = loop (i: u64 = nodes.len(), found: Option<u64> = .None) {
+        if i == 0 { break found }
+        if found.is_none() && nodes[i - 1] is .All { continue(i - 1, .Some(positions[i - 1])) }
+        continue(i - 1, found)
+    }
+    if last_all is .Some(p) {
+        for i in 0..nodes.len() {
+            if nodes[i] is .All { positions[i] = p }
+        }
+    }
+    .Ok(Path { original: r.s[start..r.cursor].clone(), nodes, positions })
+}
+
+priv fn parse_path_node(mut r: PathReader, first: bool) -> Result<PathNode, SnbtError> {
+    let c = r.peek()
+    if c == '"' || c == '\'' {
+        let name = r.read_string()?
+        return object_node(mut r, name)
+    }
+    if c == '[' {
+        r.skip()
+        // Brigadier wraps the failed StringReader.peek in a dispatcher parse error.
+        if !r.can_read() {
+            let n = java_units(java_text(r.s))
+            return .Err(r.error("command.exception", "Index $n out of bounds for length $n"))
+        }
+        let next = r.peek()
+        if next == '{' {
+            let pattern = r.read_compound_argument()?
+            r.expect("]")?
+            return .Ok(.MatchElement(pattern))
+        }
+        if next == ']' {
+            r.skip()
+            return .Ok(.All)
+        }
+        let index = r.read_int()?
+        r.expect("]")?
+        return .Ok(.Index(index))
+    }
+    if c == '{' {
+        if !first { return .Err(r.error("arguments.nbtpath.node.invalid", "")) }
+        return .Ok(.MatchRoot(r.read_compound_argument()?))
+    }
+    let start = r.cursor
+    while r.can_read() && name_char(r.peek()) {
+        r.skip()
+    }
+    if r.cursor == start { return .Err(r.error("arguments.nbtpath.node.invalid", "")) }
+    let name: str = r.s[start..r.cursor].clone()
+    object_node(mut r, name)
+}
+
+priv fn object_node(mut r: PathReader, move name: str) -> Result<PathNode, SnbtError> {
+    if name.is_empty() { return .Err(r.error("arguments.nbtpath.node.invalid", "")) }
+    name = java_text(name)
+    if r.can_read() && r.peek() == '{' {
+        return .Ok(.MatchObject { name, pattern: r.read_compound_argument()? })
+    }
+    .Ok(.Child(name))
+}
+
+// ---- Tree access ----
+
+/// The items of a list.
+pub fn list_values(t: Tag) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    if t is .List { items, .. } {
+        for it in items { out.push(it.clone()) }
+    }
+    out
+}
+
+priv fn collection_len(t: Tag) -> Option<u64> {
+    match t {
+        .List { items, .. } => .Some(items.len()),
+        .ByteArray { value } => .Some(value.len()),
+        .IntArray { value } => .Some(value.len()),
+        .LongArray { value } => .Some(value.len()),
+        _ => .None,
+    }
+}
+
+priv fn collection_get(t: Tag, i: u64) -> Tag {
+    match t {
+        .List { items, .. } => items[i].clone(),
+        .ByteArray { value } => .Byte { value: signed_byte(value[i]) },
+        .IntArray { value } => .Int { value: value[i] },
+        .LongArray { value } => .Long { value: value[i] },
+        _ => .End,
+    }
+}
+
+// NumericTag narrows integers by keeping low bits, but floors and saturates floats.
+priv fn array_value(t: Tag, min: i64, max: i64) -> Option<i64> {
+    if t.as_i64() is .Some(n) { return .Some(n) }
+    let x = t.as_f64()?
+    if x != x { return .Some(0) }
+    if x <= min.to_f64() { return .Some(min) }
+    if x >= max.to_f64() { return .Some(max) }
+    .Some(x.floor().to_i64())
+}
+
+priv fn byte_bits(v: i64) -> u8 { (v & 0xFF).to_u8() }
+
+/// CollectionTag.setTag / addTag. None when the array refuses the value.
+priv fn collection_put(t: Tag, i: u64, value: Tag, insert: bool) -> Option<Tag> {
+    let len = collection_len(t)?
+    if i > len || (!insert && i == len) { return .None }
+    match t {
+        .List { .. } => {
+            let vals = list_values(t)
+            if insert {
+                let out: Vec<Tag> = []
+                for k in 0..vals.len() {
+                    if k == i { out.push(value.clone()) }
+                    out.push(vals[k].clone())
+                }
+                if i == vals.len() { out.push(value.clone()) }
+                return .Some(Tag.list(out))
+            }
+            vals[i] = value.clone()
+            .Some(Tag.list(vals))
+        },
+        .ByteArray { value: arr } => {
+            let n = array_value(value, -128, 127)?
+            let out: Vec<u8> = arr.clone()
+            if insert { out.insert(i, byte_bits(n)) ?? return .None } else { out[i] = byte_bits(n) }
+            .Some(.ByteArray { value: out })
+        },
+        .IntArray { value: arr } => {
+            let n = array_value(value, -2147483648, 2147483647)?
+            let out: Vec<i32> = arr.clone()
+            let v = snbt_i32_bits((n & 0xFFFF_FFFF).to_u64())
+            if insert { out.insert(i, v) ?? return .None } else { out[i] = v }
+            .Some(.IntArray { value: out })
+        },
+        .LongArray { value: arr } => {
+            let n = array_value(value, std.i64.MIN, std.i64.MAX)?
+            let out: Vec<i64> = arr.clone()
+            if insert { out.insert(i, n) ?? return .None } else { out[i] = n }
+            .Some(.LongArray { value: out })
+        },
+        _ => .None,
+    }
+}
+
+priv fn collection_remove(t: Tag, i: u64) -> Option<Tag> {
+    match t {
+        .List { .. } => {
+            let vals = list_values(t)
+            if i >= vals.len() { return .None }
+            let out: Vec<Tag> = []
+            for k in 0..vals.len() {
+                if k != i { out.push(vals[k].clone()) }
+            }
+            .Some(Tag.list(out))
+        },
+        .ByteArray { value } => {
+            let out = value.clone()
+            let _ = out.remove(i) catch { NotFound { .. } => return .None }
+            .Some(.ByteArray { value: out })
+        },
+        .IntArray { value } => {
+            let out = value.clone()
+            let _ = out.remove(i) catch { NotFound { .. } => return .None }
+            .Some(.IntArray { value: out })
+        },
+        .LongArray { value } => {
+            let out = value.clone()
+            let _ = out.remove(i) catch { NotFound { .. } => return .None }
+            .Some(.LongArray { value: out })
+        },
+        _ => .None,
+    }
+}
+
+priv fn collection_clear(t: Tag) -> Tag {
+    match t {
+        .List { .. } => Tag.empty_list(TagType.End),
+        .ByteArray { .. } => .ByteArray { value: [] },
+        .IntArray { .. } => .IntArray { value: [] },
+        .LongArray { .. } => .LongArray { value: [] },
+        _ => t.clone(),
+    }
+}
+
+pub fn tag_at(root: Tag, ptr: [PathStep]) -> Tag {
+    let cur = root.clone()
+    for s in ptr {
+        let next = match s {
+            .Key(k) => match cur.as_compound() {
+                .Some(c) => match c.get(k) { .Some(v) => v.to_owned(), .None => Tag.End },
+                .None => Tag.End,
+            },
+            .Idx(i) => match collection_len(cur) {
+                .Some(n) => if i < n { collection_get(cur, i) } else { Tag.End },
+                .None => Tag.End,
+            },
+        }
+        cur = next
+    }
+    cur
+}
+
+/// The tree with the tag at \`ptr\` replaced.
+pub fn with_tag_at(root: Tag, ptr: [PathStep], value: Tag) -> Tag {
+    if ptr.is_empty() { return value.clone() }
+    let child = tag_at(root, ptr[0..1])
+    let changed = with_tag_at(child, ptr[1..], value)
+    match ptr[0] {
+        .Key(k) => {
+            let c = match root.as_compound() { .Some(c) => c.to_owned(), .None => Compound.new() }
+            c.put(k, changed)
+            Tag.compound(move c)
+        },
+        .Idx(i) => collection_put(root, i, changed, false) ?? root.clone(),
+    }
+}
+
+priv fn push_ptr(ptr: [PathStep], move s: PathStep) -> Vec<PathStep> {
+    let out: Vec<PathStep> = []
+    for x in ptr { out.push(x.clone()) }
+    out.push(s)
+    out
+}
+
+priv fn matches_pattern(pattern: Compound, t: Tag) -> bool {
+    compare_nbt(Tag.compound(pattern.clone()), t, true)
+}
+
+/// Node.getTag over one parent: pointers to the selected children.
+priv fn node_get(root: Tag, parent: [PathStep], node: PathNode) -> Vec<Vec<PathStep>> {
+    let t = tag_at(root, parent)
+    let out: Vec<Vec<PathStep>> = []
+    match node {
+        .All => {
+            if collection_len(t) is .Some(n) {
+                for i in 0..n { out.push(push_ptr(parent, .Idx(i))) }
+            }
+        },
+        .Child(name) => {
+            if t.as_compound() is .Some(c) {
+                if c.contains(name) { out.push(push_ptr(parent, .Key(name.clone()))) }
+            }
+        },
+        .MatchObject { name, pattern } => {
+            if t.as_compound() is .Some(c) {
+                if c.get(name) is .Some(v) {
+                    if matches_pattern(pattern, v.to_owned()) { out.push(push_ptr(parent, .Key(name.clone()))) }
+                }
+            }
+        },
+        .MatchRoot(pattern) => {
+            if t.as_compound().is_some() && matches_pattern(pattern, t) { out.push(parent.to_vec()) }
+        },
+        .Index(index) => {
+            if collection_len(t) is .Some(n) {
+                let actual = if index < 0 { n.to_i64() + index.to_i64() } else { index.to_i64() }
+                if actual >= 0 && actual < n.to_i64() { out.push(push_ptr(parent, .Idx(actual.to_u64()))) }
+            }
+        },
+        .MatchElement(pattern) => {
+            if t is .List { .. } {
+                let vals = list_values(t)
+                for i in 0..vals.len() {
+                    if matches_pattern(pattern, vals[i]) { out.push(push_ptr(parent, .Idx(i))) }
+                }
+            }
+        },
+    }
+    out
+}
+
+priv fn preferred_parent(node: PathNode) -> Tag {
+    match node {
+        .All | .Index(_) | .MatchElement(_) => Tag.empty_list(TagType.End),
+        _ => Tag.compound(Compound.new()),
+    }
+}
+
+/// Node.getOrCreateTag: may add the child to the tree.
+priv fn node_get_or_create(mut root: Tag, parent: [PathStep], node: PathNode, child: Tag) -> Vec<Vec<PathStep>> {
+    let t = tag_at(root, parent)
+    match node {
+        .All => {
+            let .Some(n) = collection_len(t) else { return [] }
+            if n == 0 {
+                match collection_put(t, 0, child, true) {
+                    .Some(nt) => {
+                        root = with_tag_at(root, parent, nt)
+                        return [push_ptr(parent, .Idx(0))]
+                    },
+                    .None => return [],
+                }
+            }
+            node_get(root, parent, node)
+        },
+        .Child(name) => {
+            let .Some(c) = t.as_compound() else { return [] }
+            if !c.contains(name) {
+                let nc = c.to_owned()
+                nc.put(name, child.clone())
+                root = with_tag_at(root, parent, Tag.compound(move nc))
+            }
+            [push_ptr(parent, .Key(name.clone()))]
+        },
+        .MatchObject { name, pattern } => {
+            let .Some(c) = t.as_compound() else { return [] }
+            match c.get(name) {
+                .None => {
+                    let nc = c.to_owned()
+                    nc.put(name, Tag.compound(pattern.clone()))
+                    root = with_tag_at(root, parent, Tag.compound(move nc))
+                    [push_ptr(parent, .Key(name.clone()))]
+                },
+                .Some(v) => if matches_pattern(pattern, v.to_owned()) { [push_ptr(parent, .Key(name.clone()))] } else { [] },
+            }
+        },
+        .MatchElement(pattern) => {
+            if !(t is .List { .. }) { return [] }
+            let found = node_get(root, parent, node)
+            if !found.is_empty() { return found }
+            let vals = list_values(t)
+            let n = vals.len()
+            vals.push(Tag.compound(pattern.clone()))
+            root = with_tag_at(root, parent, Tag.list(vals))
+            [push_ptr(parent, .Idx(n))]
+        },
+        _ => node_get(root, parent, node),
+    }
+}
+
+/// Node.setTag on one parent: the number of changed tags.
+priv fn node_set(mut root: Tag, parent: [PathStep], node: PathNode, value: Tag, array_number: Option<i64>) -> i32 {
+    let t = tag_at(root, parent)
+    let stored = value.clone()
+    if array_number is .Some(n) && value.as_i64().is_some() {
+        match t {
+            .ByteArray { .. } | .LongArray { .. } => stored = .Long { value: n },
+            .IntArray { .. } => stored = .Int { value: snbt_i32_bits((n & 0xFFFF_FFFF).to_u64()) },
+            _ => {},
+        }
+    }
+    match node {
+        .All => {
+            let .Some(n) = collection_len(t) else { return 0 }
+            if n == 0 {
+                match collection_put(t, 0, stored, true) {
+                    .Some(nt) => {
+                        root = with_tag_at(root, parent, nt)
+                        return 1
+                    },
+                    // Vanilla counts an empty collection even if addTag rejects the value.
+                    .None => return 1,
+                }
+            }
+            let changed: i32 = 0
+            for i in 0..n {
+                if !collection_get(t, i).equivalent(value) { changed += 1 }
+            }
+            if changed == 0 { return 0 }
+            let cur = collection_clear(t)
+            for i in 0..n {
+                match collection_put(cur, i, stored, true) {
+                    .Some(nt) => cur = nt,
+                    .None => {
+                        if i == 0 {
+                            root = with_tag_at(root, parent, cur)
+                            return 0
+                        }
+                    },
+                }
+            }
+            root = with_tag_at(root, parent, cur)
+            changed
+        },
+        .Child(name) => {
+            let .Some(c) = t.as_compound() else { return 0 }
+            let previous = c.get(name)
+            let same = match previous { .Some(p) => p.to_owned().equivalent(value), .None => false }
+            let nc = c.to_owned()
+            nc.put(name, value.clone())
+            root = with_tag_at(root, parent, Tag.compound(move nc))
+            if same { 0 } else { 1 }
+        },
+        .Index(index) => {
+            let .Some(n) = collection_len(t) else { return 0 }
+            let actual = if index < 0 { n.to_i64() + index.to_i64() } else { index.to_i64() }
+            if actual < 0 || actual >= n.to_i64() { return 0 }
+            let i = actual.to_u64()
+            if collection_get(t, i).equivalent(value) { return 0 }
+            match collection_put(t, i, stored, false) {
+                .Some(nt) => {
+                    root = with_tag_at(root, parent, nt)
+                    1
+                },
+                .None => 0,
+            }
+        },
+        .MatchElement(pattern) => {
+            if !(t is .List { .. }) { return 0 }
+            let vals = list_values(t)
+            if vals.is_empty() {
+                vals.push(value.clone())
+                root = with_tag_at(root, parent, Tag.list(vals))
+                return 1
+            }
+            let changed: i32 = 0
+            for i in 0..vals.len() {
+                if matches_pattern(pattern, vals[i]) && !vals[i].equivalent(value) {
+                    vals[i] = value.clone()
+                    changed += 1
+                }
+            }
+            root = with_tag_at(root, parent, Tag.list(vals))
+            changed
+        },
+        .MatchObject { name, pattern } => {
+            let .Some(c) = t.as_compound() else { return 0 }
+            let current: Tag = match c.get(name) { .Some(v) => v.to_owned(), .None => Tag.End }
+            if !matches_pattern(pattern, current) || current.equivalent(value) { return 0 }
+            let nc = c.to_owned()
+            nc.put(name, value.clone())
+            root = with_tag_at(root, parent, Tag.compound(move nc))
+            1
+        },
+        .MatchRoot(_) => 0,
+    }
+}
+
+priv fn node_remove(mut root: Tag, parent: [PathStep], node: PathNode) -> i32 {
+    let t = tag_at(root, parent)
+    match node {
+        .All => {
+            let n = collection_len(t) ?? 0
+            if n == 0 { return 0 }
+            root = with_tag_at(root, parent, collection_clear(t))
+            n.to_i32()
+        },
+        .Child(name) => {
+            let .Some(c) = t.as_compound() else { return 0 }
+            if !c.contains(name) { return 0 }
+            let nc = c.to_owned()
+            let _ = nc.remove(name)
+            root = with_tag_at(root, parent, Tag.compound(move nc))
+            1
+        },
+        .Index(index) => {
+            let .Some(n) = collection_len(t) else { return 0 }
+            let actual = if index < 0 { n.to_i64() + index.to_i64() } else { index.to_i64() }
+            if actual < 0 || actual >= n.to_i64() { return 0 }
+            let .Some(updated) = collection_remove(t, actual.to_u64()) else { return 0 }
+            root = with_tag_at(root, parent, updated)
+            1
+        },
+        .MatchElement(pattern) => {
+            if !(t is .List { .. }) { return 0 }
+            let vals = list_values(t)
+            let kept: Vec<Tag> = []
+            let removed: i32 = 0
+            for v in vals {
+                if matches_pattern(pattern, v) { removed += 1 } else { kept.push(v.clone()) }
+            }
+            if removed > 0 { root = with_tag_at(root, parent, Tag.list(kept)) }
+            removed
+        },
+        .MatchObject { name, pattern } => {
+            let .Some(c) = t.as_compound() else { return 0 }
+            let current: Tag = match c.get(name) { .Some(v) => v.to_owned(), .None => Tag.End }
+            if !matches_pattern(pattern, current) { return 0 }
+            let nc = c.to_owned()
+            let _ = nc.remove(name)
+            root = with_tag_at(root, parent, Tag.compound(move nc))
+            1
+        },
+        .MatchRoot(_) => 0,
+    }
+}
+
+priv fn not_found(p: Path, i: u64) -> PathError {
+    let pos = p.positions.get_cloned(i) ?? p.original.len()
+    let at = p.original.floor_char_boundary(std.num.min(pos, p.original.len()))
+    .NothingFound(p.original[0..at].clone())
+}
+
+/// Path.get: the selected tags, or "Found no elements matching".
+pub fn Path.get(p: Path, root: Tag) -> Result<Vec<Tag>, PathError> {
+    let ptrs = p.select(root)?
+    let out: Vec<Tag> = []
+    for ptr in ptrs { out.push(tag_at(root, ptr)) }
+    .Ok(out)
+}
+
+pub fn Path.select(p: Path, root: Tag) -> Result<Vec<Vec<PathStep>>, PathError> {
+    let level: Vec<Vec<PathStep>> = [[]]
+    for i in 0..p.nodes.len() {
+        let next: Vec<Vec<PathStep>> = []
+        for ptr in level {
+            for c in move node_get(root, ptr, p.nodes[i]) { next.push(c) }
+        }
+        if next.is_empty() { return .Err(not_found(p, i)) }
+        level = next
+    }
+    .Ok(level)
+}
+
+pub fn Path.count(p: Path, root: Tag) -> i32 {
+    match p.select(root) {
+        .Ok(l) => l.len().to_i32(),
+        .Err(_) => 0,
+    }
+}
+
+priv fn get_or_create_parents(p: Path, mut root: Tag) -> Result<Vec<Vec<PathStep>>, PathError> {
+    if p.nodes.is_empty() { return .Err(.InvalidNode) }
+    let level: Vec<Vec<PathStep>> = [[]]
+    for i in 0..p.nodes.len() - 1 {
+        let next: Vec<Vec<PathStep>> = []
+        let child = preferred_parent(p.nodes[i + 1])
+        for ptr in level {
+            for c in move node_get_or_create(mut root, ptr, p.nodes[i], child) { next.push(c) }
+        }
+        if next.is_empty() { return .Err(not_found(p, i)) }
+        level = next
+    }
+    .Ok(level)
+}
+
+priv fn too_deep(t: Tag, depth: u64) -> bool {
+    if depth >= 512 { return true }
+    match t {
+        .Compound { value } => {
+            for e in value.entries() {
+                if too_deep(e.value, depth + 1) { return true }
+            }
+            false
+        },
+        .List { items, .. } => {
+            for it in items {
+                if too_deep(it, depth + 1) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn check_depth(t: Tag, depth: u64) -> Result<(), PathError> {
+    if too_deep(t, depth) { return .Err(.TooDeep) }
+    .Ok(())
+}
+
+/// Path.set.
+pub fn Path.set(p: Path, mut root: Tag, value: Tag) -> Result<i32, PathError> {
+    p.set_with_array_number(mut root, value, .None)
+}
+
+// A caller can supply the Java long conversion for numeric arrays without changing list elements.
+pub fn Path.set_with_array_number(p: Path, mut root: Tag, value: Tag, array_number: Option<i64>) -> Result<i32, PathError> {
+    check_depth(value, p.nodes.len())?
+    let parents = get_or_create_parents(p, mut root)?
+    let last = p.nodes[p.nodes.len() - 1].clone()
+    let total: i32 = 0
+    for ptr in parents {
+        total = total.wrapping_add(node_set(mut root, ptr, last, value, array_number))
+    }
+    .Ok(total)
+}
+
+/// Path.remove.
+pub fn Path.remove(p: Path, mut root: Tag) -> i32 {
+    if p.nodes.is_empty() { return 0 }
+    let level: Vec<Vec<PathStep>> = [[]]
+    for i in 0..p.nodes.len() - 1 {
+        let next: Vec<Vec<PathStep>> = []
+        for ptr in level {
+            for c in move node_get(root, ptr, p.nodes[i]) { next.push(c) }
+        }
+        level = next
+    }
+    let last = p.nodes[p.nodes.len() - 1].clone()
+    let total: i32 = 0
+    for ptr in level { total = total.wrapping_add(node_remove(mut root, ptr, last)) }
+    total
+}
+
+/// Path.getOrCreate: the targets, made as lists when missing.
+pub fn Path.get_or_create(p: Path, mut root: Tag, value: Tag) -> Result<Vec<Vec<PathStep>>, PathError> {
+    let parents = get_or_create_parents(p, mut root)?
+    let last = p.nodes[p.nodes.len() - 1].clone()
+    let out: Vec<Vec<PathStep>> = []
+    for ptr in parents {
+        for c in move node_get_or_create(mut root, ptr, last, value) { out.push(c) }
+    }
+    .Ok(out)
+}
+
+/// Path.insert: adds the values into each target list at \`index\`.
+pub fn Path.insert(p: Path, mut root: Tag, index: i32, values: Vec<Tag>) -> Result<i32, PathError> {
+    for v in values { check_depth(v, p.nodes.len())? }
+    let targets = p.get_or_create(mut root, Tag.empty_list(TagType.End))?
+    let modified: i32 = 0
+    for ptr in targets {
+        let t = tag_at(root, ptr)
+        let .Some(n) = collection_len(t) else {
+            return .Err(.ExpectedList(t))
+        }
+        let actual = if index < 0 { n.to_i64() + index.to_i64() + 1 } else { index.to_i64() }
+        let changed = false
+        let cur = t
+        for v in values {
+            // Primitive arrays reject non-numeric tags before checking the index.
+            if !(cur is .List { .. }) && v.as_f64().is_none() { continue }
+            let len = collection_len(cur) ?? 0
+            if actual < 0 || actual > len.to_i64() {
+                return .Err(.InvalidIndex(actual))
+            }
+            match collection_put(cur, actual.to_u64(), v, true) {
+                .Some(nt) => {
+                    cur = nt
+                    actual += 1
+                    changed = true
+                },
+                .None => {},
+            }
+        }
+        root = with_tag_at(root, ptr, cur)
+        if changed { modified += 1 }
+    }
+    .Ok(modified)
+}

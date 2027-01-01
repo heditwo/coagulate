@@ -38,8 +38,9 @@ pub enum EntityMenu {
 @derive(Eq, Show)
 pub struct EntityUse {
     pub result: InteractResult = .Pass
-    /// `InteractionResult.Success.wasItemInteraction`: the criteria trigger gets the used stack.
-    pub item_interaction: bool = false
+    /// `InteractionResult.withoutItem`: a success whose criteria trigger gets an empty stack, not
+    /// the used one (`Success.wasItemInteraction` is true by default).
+    pub without_item: bool = false
     /// The stack that the hand holds now (`setItemInHand`); `None` when it did not change.
     pub hand: Option<component.Stack> = .None
     /// Items for the player's inventory, dropped at the player when it is full
@@ -82,18 +83,18 @@ priv fn EntityWorld.entity_interact(mut w: EntityWorld, mut lvl: world.Level, p:
     match t.kind {
         .ArmorStand(_) => {
             let r = w.armor_stand_interact(id, p, held, location)
-            return EntityUse { result: r.result, hand: r.hand, item_interaction: r.hand.is_some() }
+            return EntityUse { result: r.result, hand: r.hand }
         },
         .ItemFrame(_) => {
             let r = w.item_frame_interact(id, p, held)
-            return EntityUse { result: r.result, hand: r.hand, item_interaction: r.hand.is_some() }
+            return EntityUse { result: r.result, hand: r.hand }
         },
         .LeashKnot(_) => {
             let r = w.leash_knot_interact(mut lvl, id, p, held.item)
             return w.from_interaction(p, id, held, r)
         },
         .Interaction(_) => return EntityUse { result: w.interaction_used(id, p.uuid) },
-        .Boat(_) => return w.boat_interact(mut lvl, p, t),
+        .Boat(_) => if w.boat_leash_interact(mut lvl, id, p, held.item) is .Some(r) { return w.from_interaction(p, id, held, r) } else { return w.boat_interact(mut lvl, p, t) },
         .Minecart(_) => return w.minecart_interact(mut lvl, p, t, held),
         _ => {},
     }
@@ -114,23 +115,33 @@ priv fn EntityWorld.entity_interact(mut w: EntityWorld, mut lvl: world.Level, p:
         let menu: Option<EntityMenu> = if r.trading { .Some(.Merchant { entity: id, level: r.level }) } else { .None }
         return EntityUse { result: r.result, menu }
     }
-    let r = w.interact_living(mut lvl, p.id, id, hand, held.item)
-    w.from_interaction(p, id, held, r)
+    let r = w.interact_living_stack(mut lvl, p.id, id, hand, held)
+    let out = w.from_interaction(p, id, held, r)
+    out
 }
 
 /// The hand change, the items given and the screen of an `Interaction`.
 priv fn EntityWorld.from_interaction(mut w: EntityWorld, p: PlayerInfo, target: i32, held: component.Stack, r: Interaction) -> EntityUse {
-    let out = EntityUse { result: r.result, hurt_hand: r.damage_tool }
+    let out = EntityUse { result: r.result, hurt_hand: r.damage_tool, without_item: r.without_item }
     if r.consume > 0 && !held.is_empty() {
         out.hand = .Some(held.with_count(std.num.max(0i32, held.count - r.consume)))
-        out.item_interaction = true
+        if r.fill == .Remainder && r.replace_with.is_none() {
+            let schemas = w.take_schemas()
+            if component.use_remainder_of(schemas, held) is .Some(tag) {
+                if item_template_of_tag(tag) is .Some(rest) { w.fill_hand(mut out, p, held, rest, r.fill) }
+            }
+            w.put_schemas(schemas)
+        }
     }
     if r.replace_with is .Some(item) {
         let filled = component.Stack.of(item, 1)
-        if r.fill == .Bucketed { w.bucket_mob(target, mut filled) }
+        if r.fill == .Bucketed {
+            w.bucket_mob(target, mut filled)
+            // Bucketable.bucketMobPickup: CriteriaTriggers.FILLED_BUCKET with the mob bucket.
+            w.out.push(.PlayerCriterion { player: p.uuid, trigger: "minecraft:filled_bucket", fired: progress.Fired.Item { stack: filled.clone() } })
+        }
         if r.fill == .Stew { w.mooshroom_fill_stew(target, mut filled) }
         w.fill_hand(mut out, p, held, filled, r.fill)
-        out.item_interaction = true
     }
     if r.hand_to_target && !held.is_empty() {
         let one = held.with_count(1)
@@ -145,7 +156,6 @@ priv fn EntityWorld.from_interaction(mut w: EntityWorld, p: PlayerInfo, target: 
             if !given.is_empty() { out.give.push(given) }
         }
     }
-    if r.damage_tool > 0 { out.item_interaction = true }
     if r.open_inventory { out.menu = .Some(.MountInventory(target)) }
     if r.ride { out.ride = .Some(target) }
     out
@@ -190,7 +200,7 @@ priv fn EntityWorld.name_tag_interact(mut w: EntityWorld, p: PlayerInfo, target:
         w.put(e)
         return EntityUse {}
     }
-    let out = EntityUse { result: .Success, item_interaction: true }
+    let out = EntityUse { result: .Success }
     if e.is_alive() {
         // `Vindicator.setCustomName`: the plain name "Johnny" makes it Johnny (never cleared).
         if e.type_id == vanilla.id.entity_type.VINDICATOR && gameplay.plain_text(n) == "Johnny" {
@@ -199,6 +209,8 @@ priv fn EntityWorld.name_tag_interact(mut w: EntityWorld, p: PlayerInfo, target:
             put_raider_state(mut e, s)
         }
         e.data.set(data_custom_name(), DataValue.OptionalComponent(.Some(n)))
+        // `WitherBoss.setCustomName`: the boss bar takes the new name.
+        if e.type_id == vanilla.id.entity_type.WITHER { w.wither_name_changed(e) }
         if e.mob.active { e.mob.persistence_required = true }
         out.hand = .Some(held.with_count(if p.creative { held.count } else { held.count - 1 }))
     }
@@ -302,7 +314,7 @@ priv fn EntityWorld.equip_on_interact(mut w: EntityWorld, p: PlayerInfo, target:
     e.set_item_slot(slot, held.with_count(1))
     if e.mob.active { e.set_drop_chance(slot, 2.0) }
     w.put(e)
-    EntityUse { result: .Success, item_interaction: true, hand: .Some(held.with_count(if p.creative { held.count } else { held.count - 1 })) }
+    EntityUse { result: .Success, hand: .Some(held.with_count(if p.creative { held.count } else { held.count - 1 })) }
 }
 
 // ---- Vehicles ----
@@ -319,8 +331,21 @@ priv fn EntityWorld.boat_interact(mut w: EntityWorld, mut lvl: world.Level, p: P
     }
     if !s.chest || can_add && !p.sneaking { return EntityUse {} }
     w.entity_game_event_by(t, vanilla.id.game_event.CONTAINER_OPEN, .Some(p.id))
-    // TODO(monsters): PiglinAi.angerNearbyPiglins(level, player, true).
+    w.anger_nearby_piglins(p.id, true)
     EntityUse { result: .Success, menu: .Some(.Container(t.id)) }
+}
+
+/// `AbstractChestBoat.openCustomInventoryScreen` for the OPEN_INVENTORY player command: the
+/// answer is the chest boat whose menu opens, after its container_open event and the piglin
+/// anger (mounts open their inventory through the server's mount menu).
+pub fn EntityWorld.player_open_vehicle_inventory(mut w: EntityWorld, player: i32) -> Option<i32> {
+    let r = w.player_ride(player)?
+    let .Some(found) = w.get(r.vehicle) else { return .None }
+    let v = found.to_owned()
+    if !is_chest_boat(v) { return .None }
+    w.entity_game_event_by(v, vanilla.id.game_event.CONTAINER_OPEN, .Some(player))
+    w.anger_nearby_piglins(player, true)
+    .Some(v.id)
 }
 
 /// `AbstractMinecart.interact` with the types: a rideable minecart takes a player that is not
@@ -329,7 +354,8 @@ priv fn EntityWorld.minecart_interact(mut w: EntityWorld, mut lvl: world.Level, 
     let s = mc_state(t)
     if s.rideable {
         if p.sneaking || !t.passengers.is_empty() { return EntityUse {} }
-        return EntityUse { result: .Success, ride: .Some(t.id) }
+        // `Minecart.interact` is SUCCESS_SERVER, so the server sends the swing.
+        return EntityUse { result: .SuccessServer, ride: .Some(t.id) }
     }
     if is_furnace_minecart(t) {
         let .Some(ev) = w.take(t.id) else { return EntityUse {} }
@@ -339,11 +365,17 @@ priv fn EntityWorld.minecart_interact(mut w: EntityWorld, mut lvl: world.Level, 
         let out = EntityUse { result: .Success }
         if used && !p.creative {
             out.hand = .Some(held.with_count(held.count - 1))
-            out.item_interaction = true
-        }
+            }
         return out
     }
-    if s.container { return EntityUse { result: .Success, menu: .Some(.Container(t.id)) } }
+    if s.container {
+        // `MinecartChest.interact`; a hopper minecart opens without the event and the anger.
+        if !is_hopper_minecart(t) {
+            w.entity_game_event_by(t, vanilla.id.game_event.CONTAINER_OPEN, .Some(p.id))
+            w.anger_nearby_piglins(p.id, true)
+        }
+        return EntityUse { result: .Success, menu: .Some(.Container(t.id)) }
+    }
     // TODO(server): command block minecarts open the client's command block screen for operators.
     EntityUse {}
 }

@@ -9,77 +9,175 @@ priv fn sized_text(t: nbt.Tag, max: u64) -> Result<str, TextError> {
     .Ok(text)
 }
 
+/// UUIDUtil.CODEC: a collection of four numbers, written back as an int array.
 priv fn profile_uuid(t: nbt.Tag) -> Result<nbt.Tag, TextError> {
-    let .IntArray { value } = t else { return .Err(err("Input is not a list of 4 ints")) }
-    if value.len() != 4 { return .Err(err("Input is not a list of 4 ints")) }
-    .Ok(.IntArray { value: value.clone() })
+    let v = uuid_ints(t)?
+    if v.len() != 4 {
+        return .Err(TextError { message: "Input is not a list of 4 ints", partial: v.len() > 4 })
+    }
+    .Ok(.IntArray { value: v })
 }
 
-priv fn profile_property(t: nbt.Tag) -> Result<nbt.Tag, TextError> {
+/// ExtraCodecs.PROPERTY: name (max 64), value (max 32767), optional signature (max 1024).
+priv fn profile_property(t: nbt.Tag) -> Result<(str, nbt.Tag), TextError> {
     let .Some(c) = t.as_compound() else { return .Err(err("Not a map: ${shown(t)}")) }
+    let c = c.to_owned()
     let .Some(name_tag) = c.get("name") else { return .Err(no_key(c, "name")) }
     let name = sized_text(name_tag.to_owned(), 64)?
     let .Some(value_tag) = c.get("value") else { return .Err(no_key(c, "value")) }
     let value = sized_text(value_tag.to_owned(), 32767)?
     let out = nbt.Compound.new()
-    out.put_string("name", name)
+    out.put_string("name", name.clone())
     out.put_string("value", value)
     if c.get("signature") is .Some(sig) { out.put_string("signature", sized_text(sig.to_owned(), 1024)?) }
-    .Ok(nbt.Tag.compound(move out))
+    .Ok((name, nbt.Tag.compound(move out)))
 }
 
-priv fn profile_properties(t: nbt.Tag) -> Result<nbt.Tag, TextError> {
-    let items: Vec<nbt.Tag> = match t {
-        .Compound { .. } => {
-            let map = t.as_compound() ?? return .Ok(nbt.Tag.list([]))
-            if map.len() > 16 { return .Err(err("Cannot have more than 16 properties, but was ${map.len()}")) }
-            let out: Vec<nbt.Tag> = []
-            for e in map.entries() {
-                let .Some(values) = e.value.as_list() else { return .Err(err("Not a list: ${shown(e.value)}")) }
-                for v in values {
-                    let .Some(value) = v.as_str() else { return .Err(err("Not a string: ${shown(v)}")) }
-                    let p = nbt.Compound.new()
-                    p.put_string("name", e.key)
-                    p.put_string("value", value)
-                    out.push(nbt.Tag.compound(move p))
-                }
+/// The map form of PROPERTY_MAP: string keys to lists of strings, at most 16 keys.
+priv fn profile_property_map(t: nbt.Tag) -> Result<Vec<(str, nbt.Tag)>, TextError> {
+    let .Some(map) = t.as_compound() else { return .Err(err("Not a map: ${shown(t)}")) }
+    let map = map.to_owned()
+    if map.len() > 16 { return .Err(err("Cannot have more than 16 properties, but was ${map.len()}")) }
+    let entries = map.entries()
+    let out: Vec<(str, nbt.Tag)> = []
+    for i in java_key_order(map.clone()) {
+        let e = entries[i]
+        let .Some(values) = list_items(e.value.clone()) else { return .Err(err("Not a list: ${shown(e.value)}")) }
+        for v in values {
+            let value = match string_of(v.clone()) {
+                .Ok(x) => x,
+                .Err(_) => return .Err(err("Not a string")),
             }
-            out
-        },
-        .List { items, .. } => {
-            if items.len() > 16 { return .Err(err("List has ${items.len()} elements, outside of range [0:16]")) }
-            let out: Vec<nbt.Tag> = []
-            for item in items { out.push(profile_property(item)?) }
-            out
-        },
-        _ => return .Err(err("Not a list: ${shown(t)}")),
+            let p = nbt.Compound.new()
+            p.put_string("name", e.key)
+            p.put_string("value", value)
+            out.push((e.key.clone(), nbt.Tag.compound(move p)))
+        }
     }
-    .Ok(nbt.Tag.list(items))
+    .Ok(out)
+}
+
+/// The list form of PROPERTY_MAP: a list of PROPERTY records, at most 16.
+priv fn profile_property_list(t: nbt.Tag) -> Result<Vec<(str, nbt.Tag)>, TextError> {
+    let .Some(items) = list_items(t.clone()) else { return .Err(err("Not a list: ${shown(t)}")) }
+    let out: Vec<(str, nbt.Tag)> = []
+    let errors: Vec<str> = []
+    for item in items {
+        match profile_property(item) {
+            .Ok(x) => out.push(x),
+            .Err(e) => errors.push(e.message),
+        }
+    }
+    if !errors.is_empty() { return .Err(TextError { message: list_error_message(errors), partial: true }) }
+    if out.len() > 16 { return .Err(err("List has ${out.len()} elements, outside of range [0:16]")) }
+    .Ok(out)
+}
+
+/// PROPERTY_MAP: the map form, else the list form. The map is an ImmutableMultimap, so
+/// properties with the same name are grouped at the first name position.
+priv fn profile_properties(t: nbt.Tag) -> Result<nbt.Tag, TextError> {
+    let raw = match profile_property_map(t.clone()) {
+        .Ok(v) => v,
+        .Err(map_error) => match profile_property_list(t) {
+            .Ok(v) => v,
+            .Err(list_error) => return .Err(either_failure(map_error, list_error)),
+        },
+    }
+    let out: Vec<nbt.Tag> = []
+    let seen: Vec<str> = []
+    for p in raw {
+        let seen_before = false
+        for s in seen { if s == p.0 { seen_before = true } }
+        if seen_before { continue }
+        seen.push(p.0.clone())
+        for q in raw {
+            if q.0 == p.0 { out.push(q.1.clone()) }
+        }
+    }
+    .Ok(nbt.Tag.list(out))
+}
+
+/// ExtraCodecs.STORED_GAME_PROFILE: id and name required, properties optional.
+priv fn stored_profile(c: nbt.Compound) -> Result<nbt.Compound, TextError> {
+    let .Some(id_tag) = c.get("id") else { return .Err(no_key(c, "id")) }
+    let id_tag = profile_uuid(id_tag.to_owned())?
+    let .Some(name_tag) = c.get("name") else { return .Err(no_key(c, "name")) }
+    let name = player_name(name_tag.to_owned())?
+    let props: Option<nbt.Tag> = match c.get("properties") {
+        .Some(p) => .Some(profile_properties(p.to_owned())?),
+        .None => .None,
+    }
+    let out = nbt.Compound.new()
+    out.put("id", id_tag)
+    out.put_string("name", name)
+    if props is .Some(p) {
+        if p.as_list() is .Some(items) && !items.is_empty() { out.put("properties", p) }
+    }
+    .Ok(out)
+}
+
+/// ResolvableProfile.Partial: name, id and properties all optional.
+priv fn partial_profile(c: nbt.Compound) -> Result<nbt.Compound, TextError> {
+    let name: Option<str> = match c.get("name") {
+        .Some(n) => .Some(player_name(n.to_owned())?),
+        .None => .None,
+    }
+    let id_tag: Option<nbt.Tag> = match c.get("id") {
+        .Some(id) => .Some(profile_uuid(id.to_owned())?),
+        .None => .None,
+    }
+    let props: Option<nbt.Tag> = match c.get("properties") {
+        .Some(p) => .Some(profile_properties(p.to_owned())?),
+        .None => .None,
+    }
+    let out = nbt.Compound.new()
+    if name is .Some(n) { out.put_string("name", n) }
+    if id_tag is .Some(id) { out.put("id", id) }
+    if props is .Some(p) {
+        if p.as_list() is .Some(items) && !items.is_empty() { out.put("properties", p) }
+    }
+    .Ok(out)
 }
 
 /// ResolvableProfile.CODEC in NBT form. Skin patch fields: texture, cape, elytra, model.
 pub fn normalize_profile_tag(t: nbt.Tag) -> Result<nbt.Tag, TextError> {
-    if t.as_str() is .Some(_) {
-        let name = player_name(t)?
-        let out = nbt.Compound.new()
-        out.put_string("name", name)
-        return .Ok(nbt.Tag.compound(move out))
-    }
     let .Some(c) = t.as_compound() else { return .Err(err("Not a map: ${shown(t)}")) }
-    let out = nbt.Compound.new()
-    if c.get("name") is .Some(n) { out.put_string("name", player_name(n.to_owned())?) }
-    if c.get("id") is .Some(id) { out.put("id", profile_uuid(id.to_owned())?) }
-    if c.get("properties") is .Some(props) {
-        let normalized = profile_properties(props.to_owned())?
-        if normalized.as_list() is .Some(items) && !items.is_empty() { out.put("properties", normalized) }
+    let c = c.to_owned()
+    let out = match stored_profile(c.clone()) {
+        .Ok(x) => x,
+        .Err(stored_error) => match partial_profile(c.clone()) {
+            .Ok(x) => x,
+            .Err(partial_error) => {
+                let message = "${stored_error.message}; ${partial_error.message}"
+                return .Err(TextError { message, partial: stored_error.partial || partial_error.partial })
+            },
+        },
     }
     for key in ["texture", "cape", "elytra"] {
         if c.get(key) is .Some(v) { out.put_string(key, core.Identifier.text(identifier_of(v.clone())?)) }
     }
     if c.get("model") is .Some(v) {
         let model = string_of(v.clone())?
-        if model != "wide" && model != "slim" { return .Err(err("Unknown element name:${model}")) }
+        if model != "wide" && model != "slim" { return .Err(err("Unknown element name: ${model}")) }
         out.put_string("model", model)
     }
     .Ok(nbt.Tag.compound(move out))
+}
+
+/// ResolvableProfile.CODEC: a profile compound, else a player name.
+pub fn resolvable_profile_tag(t: nbt.Tag) -> Result<nbt.Tag, TextError> {
+    if t.as_compound().is_some() {
+        return match normalize_profile_tag(t) {
+            .Ok(v) => .Ok(v),
+            .Err(e) => .Err(either_failure(e, err("Not a string"))),
+        }
+    }
+    match player_name(t.clone()) {
+        .Ok(name) => {
+            let out = nbt.Compound.new()
+            out.put_string("name", name)
+            .Ok(nbt.Tag.compound(move out))
+        },
+        .Err(e) => .Err(either_failure(err("Not a map: ${shown(t)}"), e)),
+    }
 }

@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 
 from .records import read_json
-from .lab import PROJECT, agent_sites, check_coverage
+from .lab import SLOTS, agent_sites, check_coverage
 from .results import (EVIDENCE_VERSION, candidate_lane, suite_comparison, count_observations,
                       observation_output, same_input, verify)
 from .scenario import CONTROL_FIELDS, matches_profile
@@ -92,7 +92,8 @@ def check_candidate(folder, options, image_id):
     if (folder / "candidate.txt").read_text().splitlines() != [image_id]:
         raise ValueError("Wrong Coagulate image ID")
     service = read_json((folder / "lab.json").read_text())["services"]["coagulate"]
-    if (service.get("image") != (options["image"] or f"{PROJECT}/coagulate:local")
+    images = [options["image"]] if options["image"] else [f"{name}/coagulate:local" for name, _ in SLOTS]
+    if (service.get("image") not in images
             or service.get("environment", {}).get("COAGULATE_TEST_SEED") != "1"):
         raise ValueError("Wrong Coagulate image or seed configuration")
 

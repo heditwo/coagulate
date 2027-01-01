@@ -26,13 +26,26 @@ pub struct Change {
     state: u32
     old: u32
     flags: u32
+    /// The section's emptiness change: 0 none, 1 it became empty, 2 it became not empty.
+    section: u8 = 0
+    /// The light engine has the change (LevelChunk.setBlockState queues it at once).
+    lit: bool = false
 }
 
 pub struct Level {
     dimension: Dimension
+    /// ServerLevel.shouldTickBlocksAt: the chunks (chunk_key) in block-ticking range of the
+    /// simulation tracker, as the server last set them in this tick.
+    pub block_ticking: Set<i64> = Set.new()
     chunks: Map<i64, Chunk> = Map.new()
     /// Sections that a missing chunk gets (a flat world); empty when the server supplies chunks.
     template: Vec<Section> = []
+    /// The world generation data of the level's world: the files of the selected data packs
+    /// that override the built-in vanilla worldgen data, and whether the built-in data is
+    /// available. The server fills them from the world's DataPack for live calls that only
+    /// receive a level.
+    pub generation_files: Map<str, str> = Map.new()
+    pub generation_vanilla: bool = true
     air: u32 = default_of("minecraft:air")
     /// What vanilla reads above and below the build height.
     void_air: u32 = default_of("minecraft:void_air")
@@ -52,6 +65,8 @@ pub struct Level {
     /// A generator of its own; the server sets the seed.
     sound_seeds: core.LegacyRandom = core.LegacyRandom.new(0)
     entity_requests: Vec<EntityRequest> = []
+    /// For each entity request, how many of `events` came before it (entity_request.blood).
+    entity_request_marks: Vec<u64> = []
     /// The entity snapshot for block code (entity_box.blood).
     entity_boxes: Vec<EntityBox> = []
     /// The item frames that comparators read (item_frame_box.blood).
@@ -70,6 +85,9 @@ pub struct Level {
     /// TrialSpawner.canSpawnInLevel without the override: the spawner_blocks_work and spawn_mobs
     /// game rules and a difficulty other than peaceful; the server keeps it in step.
     trial_spawners_spawn: bool = false
+    /// SculkShriekerBlockEntity.canRespond's level part: a difficulty other than peaceful and the
+    /// spawn_wardens game rule; the server keeps it in step.
+    wardens_may_respond: bool = false
     /// The spectators_generate_chunks game rule: spectators count for natural spawning distance.
     spectators_generate_chunks: bool = true
     /// The structure starts that natural spawning asks about, by chunk key (spawn_structures.blood).
@@ -83,6 +101,10 @@ pub struct Level {
     border: Border = Border {}
     /// Moving piston block entities by block_pos_key (moving_piston.blood).
     moving_pistons: Map<i64, MovingPiston> = Map.new()
+    /// Shulker box lids by block_pos_key (shulker_lid.blood).
+    shulker_lids: Map<i64, ShulkerLid> = Map.new()
+    /// Chest open counts by block_pos_key (open_counts.blood).
+    open_counts: Map<i64, i32> = Map.new()
 }
 
 priv fn default_of(name: str) -> u32 {
@@ -128,6 +150,7 @@ pub fn Level.put(mut l: Level, move chunk: Chunk) {
 }
 
 pub fn Level.remove(mut l: Level, cx: i32, cz: i32) -> Option<Chunk> {
+    l.remove_shulker_lids_in(cx, cz)
     l.chunks.remove(chunk_key(cx, cz))
 }
 
@@ -184,14 +207,22 @@ pub fn Level.set_block(mut l: Level, x: i32, y: i32, z: i32, state: u32, flags: 
         let be_key = block_entity_key(x, y, z)
         let old_block = vanilla.block.block_of(old) ?? 0
         let new_block = vanilla.block.block_of(state) ?? 0
+        let new_name = vanilla.block.name(new_block) ?? ""
         if old_block != new_block {
             let _ = c.block_entities.remove(be_key)
+            c.block_entity_order.remove_both((x, y, z))
         }
         if !c.block_entities.contains(be_key) {
-            if kind_of(vanilla.block.name(new_block) ?? "") is .Some(kind) {
-                c.block_entities.insert(be_key, BlockEntity { kind: kind.clone(), data: default_data(kind, l.game_time) })
+            if kind_of(new_name) is .Some(kind) {
+                c.block_entities.insert(be_key, BlockEntity { kind: kind.clone(), data: new_block_entity_data(state, kind, l.game_time) })
             }
         }
+        // A moving piston's block entity lives in Level.moving_pistons, but its position is in
+        // LevelChunk.blockEntities in vanilla and therefore in the saved order.
+        if (kind_of(new_name) is .Some(_) || new_name == "minecraft:moving_piston") && !c.block_entity_order.live_contains((x, y, z)) && old_block != new_block {
+            c.block_entity_order.live_put((x, y, z))
+        }
+        let was_empty = c.sections[s].non_air == 0
         c.sections[s].blocks.set(i, state, l.blocks_format)
         // LevelChunkSection.setBlockState: nonEmptyBlockCount counts the states that are not air.
         if is_air_state(old) && !is_air_state(state) {
@@ -203,7 +234,9 @@ pub fn Level.set_block(mut l: Level, x: i32, y: i32, z: i32, state: u32, flags: 
         c.dirty = true
         c.changed = true
         c.version += 1
-        l.changes.push(Change { x, y, z, state, old, flags })
+        let is_empty = c.sections[s].non_air == 0
+        let section: u8 = if was_empty == is_empty { 0 } else if is_empty { 1 } else { 2 }
+        l.changes.push(Change { x, y, z, state, old, flags, section })
         l.poi.on_block_change(core.BlockPos { x, y, z }, old, state)
     }
     l.chunks.insert(key, c)
@@ -243,6 +276,18 @@ pub fn Level.put_block_entity(mut l: Level, x: i32, y: i32, z: i32, move be: Blo
     let .Some(chunk) = l.chunks.remove(key) else { return }
     let c = chunk
     c.block_entities.insert(block_entity_key(x, y, z), be)
+    c.block_entity_order.promote((x, y, z))
+    c.dirty = true
+    c.changed = true
+    c.version += 1
+    l.chunks.insert(key, c)
+}
+
+/// A live block entity can call setChanged without replacing its data.
+pub fn Level.block_entity_changed(mut l: Level, x: i32, z: i32) {
+    let key = chunk_key(chunk_coord(x), chunk_coord(z))
+    let .Some(chunk) = l.chunks.remove(key) else { return }
+    let c = chunk
     c.dirty = true
     c.changed = true
     c.version += 1
@@ -256,6 +301,10 @@ pub fn Level.store_block_entity_quietly(mut l: Level, x: i32, y: i32, z: i32, mo
     let .Some(chunk) = l.chunks.remove(key) else { return }
     let c = chunk
     c.block_entities.insert(block_entity_key(x, y, z), be)
+    c.block_entity_order.promote((x, y, z))
+    // Vanilla builds each chunk packet's block entity tags at send time, so a quiet write
+    // still reaches the next chunk packet; the version drops the cached chunk body.
+    c.version += 1
     l.chunks.insert(key, c)
 }
 
@@ -265,6 +314,7 @@ pub fn Level.remove_block_entity(mut l: Level, x: i32, y: i32, z: i32) -> Option
     let c = chunk
     let gone = c.block_entities.remove(block_entity_key(x, y, z))
     if gone.is_some() {
+        c.block_entity_order.remove_both((x, y, z))
         c.dirty = true
         c.version += 1
     }
@@ -277,24 +327,56 @@ pub fn Level.merge_block_entity(mut l: Level, x: i32, y: i32, z: i32, extra: nbt
     let .Some(found) = l.block_entity(x, y, z) else { return }
     let be = found
     merge_known(mut be.data, extra)
-    l.put_block_entity(x, y, z, be)
+    l.store_block_entity_quietly(x, y, z, be)
 }
 
 /// BlockDataAccessor.setData: BlockEntity.loadWithComponents with the new data (see
-/// load_with_components). Answers false when there is no block entity.
-pub fn Level.load_block_entity(mut l: Level, x: i32, y: i32, z: i32, data: nbt.Compound) -> bool {
+/// load_block_entity_data). Answers false when there is no block entity.
+pub fn Level.load_block_entity(mut l: Level, s: component.Schemas, x: i32, y: i32, z: i32, data: nbt.Compound) -> bool needs { BlockEntityCodec } {
     let .Some(found) = l.block_entity(x, y, z) else { return false }
     let be = found
-    let defaults = default_data(be.kind, l.game_time)
-    be.data = load_with_components(be.kind, be.data, data, defaults)
-    l.put_block_entity(x, y, z, be)
+    be.data = load_block_entity_data(s, be.kind, l.block_at(x, y, z), be.data, data, l.game_time)
+    l.store_block_entity_quietly(x, y, z, be)
+    true
+}
+
+/// BlockEntity.loadCustomOnly of the saved fields, then setComponents: `saved` is the saved form
+/// of the source block entity (CloneCommands takes saveCustomOnly and components() of it). The
+/// components are not decoded again. Answers false when there is no block entity.
+pub fn Level.load_block_entity_custom_only(mut l: Level, s: component.Schemas, x: i32, y: i32, z: i32, saved: nbt.Compound) -> bool needs { BlockEntityCodec } {
+    let .Some(found) = l.block_entity(x, y, z) else { return false }
+    let be = found
+    let custom = saved.clone()
+    let components = custom.remove("components")
+    be.data = load_block_entity_data(s, be.kind, l.block_at(x, y, z), be.data, custom, l.game_time)
+    if components is .Some(c) { be.data.put("components", c) }
+    l.store_block_entity_quietly(x, y, z, be)
     true
 }
 /// Level.sendBlockUpdated without a state change: the clients get the block again, and its
 /// Block Entity Data when the block entity sends one (a sign edit, a changed campfire).
 pub fn Level.send_block_updated(mut l: Level, x: i32, y: i32, z: i32) {
     let state = l.block_at(x, y, z)
-    l.changes.push(Change { x, y, z, state, old: state, flags: UPDATE_CLIENTS })
+    l.changes.push(Change { x, y, z, state, old: state, flags: UPDATE_CLIENTS, lit: true })
+}
+
+/// Marks the newest change as known to the light engine.
+pub fn Level.mark_last_change_lit(mut l: Level) {
+    let n = l.changes.len()
+    if n > 0 { l.changes[n - 1].lit = true }
+}
+
+/// The changes that the light engine does not have yet (block writes that did not go through
+/// blocks.Context.set_block), in order; they count as lit from now on.
+pub fn Level.take_unlit_changes(mut l: Level) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for i in 0..l.changes.len() {
+        if !l.changes[i].lit {
+            out.push(l.changes[i])
+            l.changes[i].lit = true
+        }
+    }
+    out
 }
 
 pub fn Level.take_changes(mut l: Level) -> Vec<Change> {
@@ -302,11 +384,23 @@ pub fn Level.take_changes(mut l: Level) -> Vec<Change> {
 }
 
 pub fn Level.emit(mut l: Level, e: Event) {
-    l.events.push(e)
+    l.events.push(e.clone())
 }
 
 pub fn Level.take_events(mut l: Level) -> Vec<Event> {
+    // The taken events are the caller's to send now: no pending request waits for them.
+    for i in 0..l.entity_request_marks.len() { l.entity_request_marks[i] = 0 }
     std.mem.take(mut l.events)
+}
+
+/// Takes the events added since `mark`, in their order, and keeps the earlier ones.
+pub fn Level.take_events_from(mut l: Level, mark: u64) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for i in mark..l.events.len() {
+        out.push(l.events[i].clone())
+    }
+    l.events.truncate(mark)
+    out
 }
 
 pub fn Level.schedule_block_tick(mut l: Level, x: i32, y: i32, z: i32, block: u32, delay: i64, priority: i32) {

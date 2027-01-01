@@ -55,11 +55,20 @@ def check_scenario(folder, scenario):
 def check_slot(root, slot, rows, expected, ranking=None):
     folder = root / f"{slot:04d}"
     error = root / f"{slot:04d}-error.json"
+    skipped = root / f"{slot:04d}-skipped.json"
+    if error.exists() and skipped.exists():
+        raise ValueError(f"Batch error and deadline skip for one slot: {slot}")
     if error.exists():
         record = read_json(error.read_text())
         if not same_input({key: record[key] for key in expected}, expected):
             raise ValueError(f"Wrong failed batch: {slot}")
         return Counter(batch_error=len(rows))
+    if skipped.exists():
+        record = read_json(skipped.read_text())
+        if (not same_input({key: record.get(key) for key in expected}, expected)
+                or record.get("reason") != "deadline" or folder.exists()):
+            raise ValueError(f"Wrong skipped batch: {slot}")
+        return Counter(unstarted=len(rows))
     if rows[0]["registry"] == "block" and rows[0]["variant"] in TIMED_BLOCK_VARIANTS:
         rows = compact_batch(rows)
         require(root / f"{slot:04d}-layout.json", [dict(id=r["id"], pos=r["pos"]) for r in rows])
@@ -70,32 +79,38 @@ def check_slot(root, slot, rows, expected, ranking=None):
     return Counter(classes.values())
 
 
-def audit(root, digest, through, *, top=0):
-    if top < 0:
+def audit(root, digest, through, *, top=0, owners=0):
+    if top < 0 or owners < 0:
         raise ValueError("Negative ranking limit")
-    ranking = DifferenceRanking() if top else None
+    ranking = DifferenceRanking() if top or owners else None
     ordered, schedule, unsupported = plan(root, digest)
     if not 0 <= through < len(ordered):
         raise ValueError("Last completed slot outside schedule")
     counts = Counter()
-    for slot, (_, _, rows) in enumerate(ordered[:through + 1]):
-        counts.update(check_slot(root, slot, rows, schedule[slot], ranking))
-    pending = [len(rows) for _, _, rows in ordered[through + 1:]]
+    total = unsupported + sum(len(rows) for _, _, rows in ordered)
+    remaining = total
+    earliest = None
+    for slot, (_, _, rows) in enumerate(ordered):
+        if slot <= through:
+            observed = check_slot(root, slot, rows, schedule[slot], ranking)
+            counts.update(observed)
+            remaining -= observed["pass"] + observed["direct"] + observed["shared"]
+        else:
+            counts["unstarted"] += len(rows)
+            remaining -= len(rows)
+        if earliest is None and remaining * 10 < total:
+            earliest = slot
     missing = dict(unsupported=unsupported, batch_error=counts["batch_error"],
-                   incomplete_evidence=counts["missing"], unstarted=sum(pending))
+                   incomplete_evidence=counts["missing"], unstarted=counts["unstarted"])
     failures = dict(direct=counts["direct"], shared=counts["shared"])
-    total = counts["pass"] + sum(failures.values()) + sum(missing.values())
-    remaining = sum(missing.values())
-    earliest = through
-    for size in pending:
-        if remaining * 10 < total:
-            break
-        remaining -= size
-        earliest += 1
     report = dict(through=through, total=total, passed=counts["pass"], failed=sum(failures.values()),
                   failed_by_cause=failures, missing=sum(missing.values()), missing_by_reason=missing,
-                  earliest_below_ten_percent=earliest if remaining * 10 < total else None)
+                  earliest_below_ten_percent=earliest)
     if ranking is not None:
+        report["failed_without_ranked_cause"] = ranking.unranked
+    if owners:
+        report["owners"] = ranking.by_owner(owners)
+    if top:
         report["ranking"] = ranking.top(top)
     return report
 
@@ -105,10 +120,11 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("selection_sha256")
     parser.add_argument("--through", type=int, required=True)
-    parser.add_argument("--top", type=int, default=0, help="Rank packet fields and saved file paths")
+    parser.add_argument("--top", type=int, default=0, help="Rank differences by probe count")
+    parser.add_argument("--owners", type=int, default=0, help="Rank differences for each lead")
     args = parser.parse_args()
     try:
-        result = audit(args.root, args.selection_sha256, args.through, top=args.top)
+        result = audit(args.root, args.selection_sha256, args.through, top=args.top, owners=args.owners)
     except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))

@@ -41,31 +41,59 @@ pub struct ChunkPipeline {
     priv refused: Map<i64, bool> = Map.new()
     /// The chunks that `FEATURES` steps wrote into since the last `take_touched`.
     priv touched: Vec<i64> = []
+    /// The `RandomSupport.generateUniqueSeed` draws of the level creation (ring positions), for
+    /// `take_unique_draws`.
+    priv unique_draws: u64 = 0
+    /// The server's unique seed sequence, lent for each call (`World.take_pipeline`): generation
+    /// draws from it at vanilla's points.
+    pub seeds: core.Seeds = core.Seeds {}
+    /// The POI changes of the `FEATURES` steps since the last `take_poi_changes`, in order.
+    priv poi_changes: Vec<(i32, i32, i32, u32, u32)> = []
+    /// The generator copies of the workers that run `TERRAIN` steps in `prepare`; made at the first batch.
+    priv kits: Vec<TerrainKit> = []
+    /// The entities that the `FEATURES` steps constructed since the last `take_entity_creations`.
+    priv entity_creations: u32 = 0
 }
 
 /// A new world: the dimension of a world preset (`normal`, `amplified`, `large_biomes`).
-pub fn ChunkPipeline.new(preset: str, dimension: str, seed: i64) -> ChunkPipeline fails { DataError } {
-    let stem = preset_stem(DataPack.vanilla(), preset, dimension)?
-    ChunkPipeline.from_stem(dimension, stem, seed)?
+pub fn ChunkPipeline.new(pack: DataPack, preset: str, dimension: str, seed: i64) -> ChunkPipeline fails { DataError } {
+    let stem = preset_stem(pack, preset, dimension)?
+    ChunkPipeline.from_stem(pack, dimension, stem, seed)?
 }
 
 /// A dimension from its `LevelStem` JSON: noise, flat and debug generators. Generators that are not
 /// ported (inline noise settings, other types) fail with `UnknownType`; the caller must refuse the world,
 /// not replace it.
-pub fn ChunkPipeline.from_stem(dimension: str, stem: std.json.Value, seed: i64) -> ChunkPipeline fails { DataError } {
-    let pack = DataPack.vanilla()
+pub fn ChunkPipeline.from_stem(pack: DataPack, dimension: str, stem: std.json.Value, seed: i64) -> ChunkPipeline fails { DataError } {
     let wg = WorldGen.from_stem(pack.clone(), dimension, stem, seed)?
     let spawning = MobSpawnData.from_stem(pack, stem)?
-    let data = FeatureData.for_world(pack, wg, seed)?
-    ChunkPipeline { wg, data, spawning, stem: stem.clone(), protos: Map.new(), spawned: Map.new() }
+    let data = FeatureData.for_world(pack.clone(), wg, seed)?
+    let draws = wg.structures.state.ring_draws
+    ChunkPipeline { wg, data, spawning, stem: stem.clone(), protos: Map.new(), spawned: Map.new(), unique_draws: draws }
 }
+
+/// The `RandomSupport.generateUniqueSeed` draws of the level creation that the pipeline could not
+/// draw itself (one per concentric rings placement, `ChunkGeneratorStructureState`); the chunk
+/// steps draw from the lent `seeds`.
+pub fn ChunkPipeline.take_unique_draws(mut p: ChunkPipeline) -> u64 {
+    let n = p.unique_draws
+    p.unique_draws = 0
+    n
+}
+
+/// The (x, y, z, old state, new state) of each block that a `FEATURES` step set with another POI
+/// type, in placement order since the last call. Vanilla's `WorldGenRegion.setBlock` queues the
+/// POI change on the server thread, which runs it on the level's POI storage.
+pub fn ChunkPipeline.take_poi_changes(mut p: ChunkPipeline) -> Vec<(i32, i32, i32, u32, u32)> { std.mem.take(mut p.poi_changes) }
+
+priv fn ChunkPipeline.noise_based(p: ChunkPipeline) -> bool { p.wg.flat.is_none() && p.wg.debug.is_none() }
 
 /// An existing world: the dimension entry of the saved `world_gen_settings` (`dimensions` ->
 /// dimension id), so that a restart keeps the stored generator whatever `server.properties` says.
-pub fn ChunkPipeline.from_saved(dimension: str, saved_stem: nbt.Compound, seed: i64) -> ChunkPipeline fails { DataError } {
+pub fn ChunkPipeline.from_saved(pack: DataPack, dimension: str, saved_stem: nbt.Compound, seed: i64) -> ChunkPipeline fails { DataError } {
     let text = nbt_json_text(nbt.Tag.Compound { value: saved_stem.clone() })
     let stem = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail DataError { fault: .BadJson, detail: "saved dimension $dimension" } }
-    ChunkPipeline.from_stem(dimension, stem, seed)?
+    ChunkPipeline.from_stem(pack, dimension, stem, seed)?
 }
 
 /// `generate_structures` of the world (saved outside `dimensions` in `world_gen_settings`). Set it
@@ -124,6 +152,7 @@ priv fn ChunkPipeline.proto(mut p: ChunkPipeline, cx: i32, cz: i32) -> ProtoChun
         fail DataError { fault: .MissingChunk, detail: "chunk $cx $cz was forgotten with its generation state; load it with load_proto" }
     }
     let c = p.wg.terrain(p.data.tags, cx, cz)?
+    if p.noise_based() { let _ = p.seeds.unique() }
     p.protos.insert(key, c.clone())
     c
 }
@@ -136,12 +165,21 @@ priv fn ChunkPipeline.ensure_proto(mut p: ChunkPipeline, cx: i32, cz: i32) fails
         fail DataError { fault: .MissingChunk, detail: "chunk $cx $cz was forgotten with its generation state; load it with load_proto" }
     }
     let c = p.wg.terrain(p.data.tags, cx, cz)?
-    p.protos.insert(key, c)
+    hold_terrain(mut p, cx, cz, move c)
+}
+
+/// `ensure_proto` for the other files of the pipeline, which cannot call a private method.
+priv fn ensure_terrain(mut p: ChunkPipeline, cx: i32, cz: i32) fails { DataError } { p.ensure_proto(cx, cz)? }
+
+/// The end of a `TERRAIN` step: the draw of its unique seed, then the proto chunk joins the held ones.
+priv fn hold_terrain(mut p: ChunkPipeline, cx: i32, cz: i32, move c: ProtoChunk) {
+    if p.noise_based() { let _ = p.seeds.unique() }
+    p.protos.insert(world.chunk_key(cx, cz), c)
 }
 
 /// The `FEATURES` step of one chunk, written into the 3 x 3 proto chunks around it. The 9 proto
 /// chunks move into the region and back, so that a step copies none of them.
-priv fn ChunkPipeline.decorate(mut p: ChunkPipeline, cx: i32, cz: i32, finalize_entity: (nbt.Compound, u32, Vec<str>, bool, mut Random) -> Vec<nbt.Compound>) fails { DataError } {
+priv fn ChunkPipeline.decorate(mut p: ChunkPipeline, cx: i32, cz: i32, finalize_entity: (nbt.Compound, u32, Vec<str>, bool, mut Random, mut core.Seeds) -> Vec<nbt.Compound>) fails { DataError } {
     p.ensure_proto(cx, cz)?
     let done_already = match p.protos.get_view(world.chunk_key(cx, cz)) {
         .Some(c) => c.status >= STATUS_FEATURES,
@@ -151,6 +189,7 @@ priv fn ChunkPipeline.decorate(mut p: ChunkPipeline, cx: i32, cz: i32, finalize_
     for dx in -1i32..=1 {
         for dz in -1i32..=1 { p.ensure_proto(cx + dx, cz + dz)? }
     }
+    if p.wg.debug.is_none() { let _ = p.seeds.unique() }
     let chunks: Vec<ProtoChunk> = []
     for dx in -1i32..=1 {
         for dz in -1i32..=1 {
@@ -164,10 +203,11 @@ priv fn ChunkPipeline.decorate(mut p: ChunkPipeline, cx: i32, cz: i32, finalize_
         .Ok(level)
     } else {
         let random = p.wg.gen.rs.random_factory("minecraft:worldgen_region_random").at(cx * 16, 0, cz * 16)
-        let w = FeatureWorld { level, data: p.data.clone(), anchors: p.wg.gen.rs.anchors, random }
+        let w = FeatureWorld { level, data: p.data.clone(), anchors: p.wg.gen.rs.anchors, random, seeds: p.seeds, seeds_lent: true }
         let placed: Result<bool, DataError> = try { p.wg.decorate_with(mut w, finalize_entity)?; true }
-        let FeatureWorld { level: decorated, data: back, .. } = w
+        let FeatureWorld { level: decorated, data: back, seeds: drawn, .. } = w
         p.data = back
+        p.seeds = drawn
         match placed {
             .Ok(_) => .Ok(decorated),
             .Err(e) => {
@@ -182,6 +222,8 @@ priv fn ChunkPipeline.decorate(mut p: ChunkPipeline, cx: i32, cz: i32, finalize_
         .Ok(r) => r,
         .Err(e) => fail e,
     }
+    for change in done.poi_changes { p.poi_changes.push(change) }
+    p.entity_creations += done.entity_creations
     for c in move done.chunks {
         let k = world.chunk_key(c.x, c.z)
         if !p.touched.contains(k) { p.touched.push(k) }
@@ -189,6 +231,14 @@ priv fn ChunkPipeline.decorate(mut p: ChunkPipeline, cx: i32, cz: i32, finalize_
         if finished.x == cx && finished.z == cz { finished.status = STATUS_FEATURES }
         p.protos.insert(k, finished)
     }
+}
+
+/// The entities that the `FEATURES` steps constructed since the last call (EndSpikeFeature's
+/// crystals): the server gives each one an entity id, in generation order.
+pub fn ChunkPipeline.take_entity_creations(mut p: ChunkPipeline) -> u32 {
+    let n = p.entity_creations
+    p.entity_creations = 0
+    n
 }
 
 /// The chunks that `FEATURES` steps wrote into since the last call, in the order of their first
@@ -222,7 +272,7 @@ pub fn ChunkPipeline.raise(mut p: ChunkPipeline, cx: i32, cz: i32, status: u8) f
 /// - `finalize`: true when vanilla calls `finalizeSpawn` for this entity;
 /// - `random`: the region random, which the hook must draw from as vanilla does.
 /// The hook gives the NBT to add to the chunk, in order.
-pub fn ChunkPipeline.raise_with(mut p: ChunkPipeline, cx: i32, cz: i32, status: u8, finalize_entity: (nbt.Compound, u32, Vec<str>, bool, mut Random) -> Vec<nbt.Compound>) fails { DataError } {
+pub fn ChunkPipeline.raise_with(mut p: ChunkPipeline, cx: i32, cz: i32, status: u8, finalize_entity: (nbt.Compound, u32, Vec<str>, bool, mut Random, mut core.Seeds) -> Vec<nbt.Compound>) fails { DataError } {
     if status == world.STATUS_STRUCTURE_STARTS {
         let _ = p.wg.starts(cx, cz)
         return
@@ -240,6 +290,79 @@ pub fn ChunkPipeline.raise_with(mut p: ChunkPipeline, cx: i32, cz: i32, status: 
     if status == world.STATUS_SPAWN { fail DataError { fault: .UnknownType, detail: "chunk status spawn needs the light of the chunk: call ChunkPipeline.spawn" } }
 }
 
+/// The dependency work of raising (cx, cz) to `status` (`world.STATUS_*`), in small pieces, until
+/// `over()`: the structure starts within 8 chunks, the terrain of each chunk that the raise needs
+/// (the 3 x 3 of every chunk in `decorate`, or the chunk itself), then the `FEATURES` step of each
+/// chunk in `decorate`, in that order, with the entity hook of `raise_with`. Answers true when
+/// nothing is left. Vanilla
+/// does this work on worker threads; the server spreads it over ticks with this. Each piece gives
+/// the same result as the raise makes on demand.
+pub fn ChunkPipeline.prepare(mut p: ChunkPipeline, cx: i32, cz: i32, status: u8, decorate: Vec<(i32, i32)>, over: () -> bool, finalize_entity: (nbt.Compound, u32, Vec<str>, bool, mut Random, mut core.Seeds) -> Vec<nbt.Compound>) -> bool fails { DataError } {
+    if prepare_skipped(p, status) { return true }
+    let terrain = terrain_wanted(p, cx, cz, decorate)
+    if !prepare_starts(mut p, terrain, over) { return false }
+    for (x, z) in terrain {
+        p.ensure_proto(x, z)?
+        if over() { return false }
+    }
+    prepare_features(mut p, decorate, over, finalize_entity)?
+}
+
+/// Whether a raise to `status` has no dependency work to prepare.
+priv fn prepare_skipped(p: ChunkPipeline, status: u8) -> bool { status < world.STATUS_TERRAIN || !p.noise_based() }
+
+/// The chunks whose `TERRAIN` step `prepare` would make for this raise, for `prefetch_terrain`.
+pub fn ChunkPipeline.terrain_spots(p: ChunkPipeline, cx: i32, cz: i32, status: u8, decorate: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
+    if prepare_skipped(p, status) { return [] }
+    terrain_wanted(p, cx, cz, decorate)
+}
+
+/// The chunks whose `TERRAIN` step a raise needs and the pipeline does not hold: the 3 x 3 of every
+/// chunk in `decorate`, or the chunk itself.
+priv fn terrain_wanted(p: ChunkPipeline, cx: i32, cz: i32, decorate: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
+    let terrain: Vec<(i32, i32)> = []
+    let wanted: Vec<(i32, i32)> = if decorate.is_empty() { [(cx, cz)] } else { decorate.clone() }
+    for (x, z) in wanted {
+        let r: i32 = if decorate.is_empty() { 0 } else { 1 }
+        for dx in -r..=r {
+            for dz in -r..=r {
+                let key = world.chunk_key(x + dx, z + dz)
+                if p.protos.contains(key) || p.forgotten.contains(key) || terrain.contains((x + dx, z + dz)) { continue }
+                terrain.push((x + dx, z + dz))
+            }
+        }
+    }
+    terrain
+}
+
+/// The structure starts within 8 chunks of each chunk of `terrain`. Answers false when `over()` stopped it.
+priv fn prepare_starts(mut p: ChunkPipeline, terrain: [(i32, i32)], over: () -> bool) -> bool {
+    for (x, z) in terrain {
+        for sx in x - 8..=x + 8 {
+            for sz in z - 8..=z + 8 {
+                if p.wg.starts_cache.contains(world.chunk_key(sx, sz)) { continue }
+                let _ = p.wg.starts(sx, sz)
+                if over() { return false }
+            }
+        }
+    }
+    true
+}
+
+/// The FEATURES steps in the order of the raise, one at a time; the raise skips the done ones.
+priv fn prepare_features(mut p: ChunkPipeline, decorate: Vec<(i32, i32)>, over: () -> bool, finalize_entity: (nbt.Compound, u32, Vec<str>, bool, mut Random, mut core.Seeds) -> Vec<nbt.Compound>) -> bool fails { DataError } {
+    for (x, z) in decorate {
+        let done = match p.protos.get_view(world.chunk_key(x, z)) {
+            .Some(c) => c.status >= STATUS_FEATURES,
+            .None => true,
+        }
+        if done { continue }
+        p.decorate(x, z, finalize_entity)?
+        if over() { return false }
+    }
+    true
+}
+
 /// The `SPAWN` step of a chunk: the mobs that vanilla adds, in order, before `finalizeSpawn`.
 /// The chunk and its 8 neighbours get their features first. `light` gives the raw brightness of
 /// a block with no sky darkening, from the server's light engine after the chunk's `LIGHT` step.
@@ -249,7 +372,7 @@ pub fn ChunkPipeline.spawn(mut p: ChunkPipeline, cx: i32, cz: i32, rules: SpawnR
 }
 
 /// `spawn` with the entity hook of `raise_with` for the features it runs first.
-pub fn ChunkPipeline.spawn_with(mut p: ChunkPipeline, cx: i32, cz: i32, rules: SpawnRules, light: (i32, i32, i32) -> i32, finalize_entity: (nbt.Compound, u32, Vec<str>, bool, mut Random) -> Vec<nbt.Compound>) -> Vec<ChunkSpawn> fails { DataError } {
+pub fn ChunkPipeline.spawn_with(mut p: ChunkPipeline, cx: i32, cz: i32, rules: SpawnRules, light: (i32, i32, i32) -> i32, finalize_entity: (nbt.Compound, u32, Vec<str>, bool, mut Random, mut core.Seeds) -> Vec<nbt.Compound>) -> Vec<ChunkSpawn> fails { DataError } {
     let chunks: Vec<ProtoChunk> = []
     for dx in -1i32..=1 {
         for dz in -1i32..=1 {
@@ -262,6 +385,7 @@ pub fn ChunkPipeline.spawn_with(mut p: ChunkPipeline, cx: i32, cz: i32, rules: S
         p.spawned.insert(world.chunk_key(cx, cz), [])
         return []
     }
+    if !p.spawning.disabled { let _ = p.seeds.unique() }
     let level = Region { center_x: cx, center_z: cz, radius: 1, write_radius: 0, seed: p.wg.seed, chunks, tags: BlockTags.new(), sea_level: p.wg.gen.sea_level }
     let (mobs, _) = spawn_chunk_mobs(level, p.spawning, rules, light)?
     p.spawned.insert(world.chunk_key(cx, cz), mobs.clone())
@@ -308,6 +432,7 @@ pub fn ChunkPipeline.spawn_in_level(mut p: ChunkPipeline, cx: i32, cz: i32, rule
         }
     }
     let area = Region { center_x: cx, center_z: cz, radius: 1, write_radius: 0, seed: p.wg.seed, chunks, tags: BlockTags.new(), sea_level: p.wg.gen.sea_level }
+    if !p.spawning.disabled { let _ = p.seeds.unique() }
     // A failed step stops the server; the held chunks it took are then not needed any more.
     let (mobs, back) = spawn_chunk_mobs(area, p.spawning, rules, light)?
     let k: u64 = 0
@@ -351,7 +476,7 @@ pub fn ChunkPipeline.export(mut p: ChunkPipeline, cx: i32, cz: i32) -> Generated
 pub fn ChunkPipeline.generate(mut p: ChunkPipeline, cx: i32, cz: i32) -> GeneratedChunk fails { DataError } { p.generate_with(cx, cz, keep_entity)? }
 
 /// `generate` with the entity hook of `raise_with`.
-pub fn ChunkPipeline.generate_with(mut p: ChunkPipeline, cx: i32, cz: i32, finalize_entity: (nbt.Compound, u32, Vec<str>, bool, mut Random) -> Vec<nbt.Compound>) -> GeneratedChunk fails { DataError } {
+pub fn ChunkPipeline.generate_with(mut p: ChunkPipeline, cx: i32, cz: i32, finalize_entity: (nbt.Compound, u32, Vec<str>, bool, mut Random, mut core.Seeds) -> Vec<nbt.Compound>) -> GeneratedChunk fails { DataError } {
     for dx in -1i32..=1 {
         for dz in -1i32..=1 { p.decorate(cx + dx, cz + dz, finalize_entity)? }
     }
@@ -381,25 +506,28 @@ priv fn unpacked(p: i64) -> (i32, i32, i32) { (unpack_x(p), unpack_y(p), unpack_
 
 priv fn to_generated(c: ProtoChunk) -> GeneratedChunk {
     let sections: Vec<world.Section> = []
+    let sections_count = (c.height / 16).to_u64()
     for s in 0..(c.height / 16) {
-        let blocks: Vec<u32> = []
-        let biomes: Vec<u32> = []
         let non_air: u32 = 0
         let base = (s * 4096).to_u64()
         for i in 0..4096u64 {
-            let b = c.blocks[base + i]
-            blocks.push(b)
-            biomes.push(c.biomes[base + i])
-            if !is_air(b) { non_air += 1 }
+            if !is_air(c.blocks[base + i]) { non_air += 1 }
         }
-        sections.push(world.Section { blocks: world.Container.from_values(blocks, world.Format.blocks()), biomes: world.Container.from_values(biomes, world.Format.biomes()), non_air })
+        let biomes = if c.biome_sections.len() == sections_count { c.biome_sections[s.to_u64()].clone() } else {
+            let values: Vec<u32> = []
+            for i in 0..4096u64 { values.push(c.biomes[base + i]) }
+            world.Container.from_values(values, world.Format.biomes())
+        }
+        sections.push(world.Section { blocks: c.block_sections[s.to_u64()].clone(), biomes, non_air })
     }
     let chunk = world.Chunk { x: c.x, z: c.z, sections, status: world.STATUS_FEATURES }
+    chunk.block_entity_order = c.block_entity_order.clone()
     for p in c.block_entities {
         let (x, y, z) = unpacked(p)
-        let name = block_name_of(c.get(x, y, z))
+        let state = c.get(x, y, z)
+        let name = block_name_of(state)
         if world.kind_of(name) is .Some(kind) {
-            chunk.block_entities.insert(world.block_entity_key(x, y, z), world.BlockEntity { kind: kind.clone(), data: world.default_data(kind, 0) })
+            chunk.block_entities.insert(world.block_entity_key(x, y, z), world.BlockEntity { kind: kind.clone(), data: world.new_block_entity_data(c.get(x, y, z), kind, 0) })
         }
     }
     let block_ticks: Vec<(i32, i32, i32, u32)> = []

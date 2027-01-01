@@ -13,6 +13,14 @@ fn World.chat_packet(mut w: World, i: u64, id: i32, body: [u8], mut out: Vec<Out
     w.chat = room
 }
 
+/// Command feedback queued in a player's outbox is written before the disconnect, as vanilla sends it at once.
+pub fn World.chat_kick(mut w: World, conn: u64, reason: protocol.Text, mut out: Vec<Outgoing>) {
+    let .Some(i) = w.index_of(conn) else { return }
+    let pending = std.mem.take(mut w.players[i].outbox)
+    if !pending.is_empty() { send(w.core, mut out, conn, pending) }
+    w.kick(conn, reason, mut out)
+}
+
 pub fn ChatRoom.handle_chat(mut room: ChatRoom, mut w: World, i: u64, input: chat.Input, mut out: Vec<Outgoing>) {
     if i >= w.players.len() { return }
     let conn = w.players[i].conn
@@ -27,14 +35,32 @@ pub fn ChatRoom.handle_chat(mut room: ChatRoom, mut w: World, i: u64, input: cha
         .Signed(packet) => .Some(packet.command.clone()),
         _ => .None,
     }
-    if command is .Some(line) && commands.player_source(w, w.players[i].entity_id.to_u64()) is .Some(src) {
-        for arg in commands.signable_arguments(w.commands.tree, src, line) {
+    let is_command = command.is_some()
+    // Vanilla parses the raw command line: a leading slash is part of the command, not stripped
+    // (a client typing "//..." sends it), so it has no signable arguments.
+    if command is .Some(line) && !line.starts_with("/") && commands.player_source(w, w.players[i].entity_id.to_u64()) is .Some(src) {
+        for arg in commands.signable_arguments_in(w.commands.tree, src, line, w.gameplay.loot_registries.clone()) {
             expected.push((arg.name.clone(), arg.value.clone()))
         }
     }
     let result = w.players[i].chat.handle(input, sender, display_name, now, room.settings, expected, operator)
+    if input is .Session(update) {
+        let same = match w.players[i].chat.session() {
+            .Some(current) => current.expires_at == update.expires_at && current.public_key == update.public_key && current.key_signature == update.key_signature,
+            .None => false,
+        }
+        // handleChatSessionUpdate: a new key without the Services key set is ignored with a warning;
+        // a key that does not validate is logged before the disconnect (an expired one is not).
+        if !same && room.settings.keys.is_empty() && result.disconnect.is_none() {
+            w.core.warnings.push("Ignoring chat session from ${name} due to missing Services public key")
+        }
+        if result.disconnect is .Some(key) && key != "multiplayer.disconnect.expired_public_key" {
+            w.core.packet_errors.push("Failed to validate profile key")
+        }
+    }
+    let ignored = false
     match result.action {
-        .Ignore => {},
+        .Ignore => ignored = true,
         .Error(key) => room.chat_error(w, i, key, mut out),
         .Initialize(update) => initialize_chat(w, i, update, mut out),
         .Execute(line, signed) => room.chat_command(mut w, i, line, signed, mut out),
@@ -43,5 +69,15 @@ pub fn ChatRoom.handle_chat(mut room: ChatRoom, mut w: World, i: u64, input: cha
             room.broadcast_chat(mut w, i, message, mut out)
         },
     }
-    if result.disconnect is .Some(reason) && w.index_of(conn).is_some() { w.kick(conn, translated(reason), mut out) }
+    let reason: Option<str> = if is_command && !ignored {
+        // detectCommandRateSpam reads the op list after the command, which may have changed it.
+        match w.index_of(conn) {
+            .Some(k) => {
+                let operator_now = w.core.ops.find_index({ op => op.uuid == sender }).is_some()
+                if w.players[k].chat.spam_exceeded(true, room.settings.command_seconds) && !operator_now { .Some("disconnect.spam") } else { .None }
+            },
+            .None => .None,
+        }
+    } else { result.disconnect }
+    if reason is .Some(reason) { w.chat_kick(conn, translated(reason), mut out) }
 }

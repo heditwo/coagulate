@@ -1,6 +1,7 @@
 """Check pack lists, feature flags and function precedence in flat worlds."""
 
 import json
+import os
 from pathlib import Path
 import struct
 import zlib
@@ -13,12 +14,18 @@ from harness.suite.records import read_json, same_input
 
 BUILT_INS = {"vanilla": "flat", "minecart_improvements": "flat-minecart",
              "redstone_experiments": "flat-redstone", "trade_rebalance": "flat-trade"}
-PROFILES = BUILT_INS | {"file/alpha": "flat-alpha", "file/beta": "flat-beta"}
+# The list-only packs stay disabled, so vanilla's default initial-enabled-packs fits them.
+PROFILES = BUILT_INS | {"file/alpha": "flat-alpha", "file/beta": "flat-beta", "file/registries": "flat-registries",
+                        "file/current": "flat", "file/future": "flat", "file/broken": "flat"}
+FORCELOAD = "Marked chunk [0, 0] in minecraft:overworld to be force loaded"
+SAVED = "Saving the game (this may take a moment!)Saved the game"
+WOLF = "@e[type=minecraft:wolf,tag=probe,limit=1]"
+DIRT = (8, -59, 12)
 
 
-def mount_packs(services, out, probe):
+def mount_packs(services, out, probe) -> bool:
     if probe["entry"] in BUILT_INS:
-        return
+        return False
     for server in ("java-ref", "coagulate"):
         root = out / "packs" / server
         for name, body in probe["details"]["files"].items():
@@ -29,7 +36,13 @@ def mount_packs(services, out, probe):
             target.parent.mkdir(parents=True, exist_ok=True)
             with target.open("x") as handle:
                 handle.write(body)
-        services.setdefault(server, {}).setdefault("volumes", []).append(f"{root}:/data/world/datapacks:ro")
+        # A nested mount alone lets Docker create a root-owned world directory.
+        world = out / "worlds" / server
+        (world / "datapacks").mkdir(parents=True)
+        services.setdefault(server, {}).setdefault("volumes", []).extend(
+            [f"{world}:/data/world", f"{root}:/data/world/datapacks:ro"])
+    services["java-ref"].setdefault("environment", {}).update(UID=str(os.getuid()), GID=str(os.getgid()))
+    return True
 
 
 def source_steps(details, *, persisted):
@@ -40,6 +53,32 @@ def source_steps(details, *, persisted):
     check = {"rcon": read, "expect": value}
     steps = [check.copy()] if persisted else []
     return steps + [{"rcon": remove, "expect": reset}, {"rcon": run, "expect": "Running function suite:source"}, check]
+
+
+def registry_steps(details, *, restarted):
+    """Steps that use the world-start registry entries of the pack; the keys name the observed replies."""
+    variant = details["registries"]["wolf_variant"]
+    reply = f'Wolf has the following entity data: "{variant}"'
+    read = f"data get entity {WOLF} variant"
+    if restarted:
+        return [{"rcon": "forceload add 8 8", "expect": FORCELOAD}, {"wait_until": [read, reply, 10]}], [None, "variant"]
+    x, y, z = DIRT
+    block = f"{x} {y} {z}"
+    placed = f"Changed the block at {x}, {y}, {z}"
+    steps = [{"join": "Probe"},
+             {"rcon": f'summon minecraft:wolf 8 -59 8 {{NoAI:1b,variant:"{variant}",Tags:["probe"]}}',
+              "expect": "Summoned new Wolf"},
+             {"rcon": read, "expect": reply},
+             {"rcon": "give Probe minecraft:diamond_sword"},
+             {"rcon": "enchant Probe " + details["registries"]["enchantment"]},
+             {"rcon": "data get entity Probe SelectedItem"},
+             {"rcon": f"setblock {block} minecraft:dirt", "expect": placed},
+             {"rcon": f"setblock {block} minecraft:air destroy", "expect": placed},
+             {"rcon": "data get entity @e[type=minecraft:item,limit=1] Item"},
+             # A dropped item has a random motion in vanilla; the saved world must not depend on it.
+             {"rcon": "kill @e[type=minecraft:item]"},
+             {"leave": "Probe", "expect": "left"}]
+    return steps, [None, "summon", "variant", "give", "enchant", "selected", "place", "break", "drop", "kill", None]
 
 
 def scenario(probes, *, restarted=False):
@@ -54,18 +93,25 @@ def scenario(probes, *, restarted=False):
         enabled.extend(f"[{pack} (world)]" for pack in probe["details"]["enabled"][1:])
     elif name != "vanilla":
         enabled.append(f"[{name} (feature)]")
-    steps = []
+    steps = [] if restarted else plan.freeze_steps()
     reloading = probe["variant"] == "reload"
+    registered = directory and "registries" in probe["details"]
     if reloading:
-        if directory:
+        if directory and not registered and "commands" in probe["details"]:
             steps.extend(source_steps(probe["details"], persisted=False))
         steps.append({"rcon": "reload", "expect": "Reloading!"})
+    available = {"rcon": "datapack list available"}
+    if not directory or set(probe["details"]["discovered"]) <= set(probe["details"]["enabled"]):
+        available["expect"] = "There are no more data packs available"
     steps.extend([{"rcon": "datapack list enabled",
-                   "expect": f"There are {len(enabled)} data pack(s) enabled: {', '.join(enabled)}"},
-                  {"rcon": "datapack list available", "expect": "There are no more data packs available"}])
-    if directory:
+                   "expect": f"There are {len(enabled)} data pack(s) enabled: {', '.join(enabled)}"}, available])
+    added, registry_keys = [], []
+    if registered:
+        added, registry_keys = registry_steps(probe["details"], restarted=restarted)
+        steps.extend(added)
+    elif directory and "commands" in probe["details"]:
         steps.extend(source_steps(probe["details"], persisted=restarted or reloading))
-    steps.append({"save": True, "expect": "Saving the game (this may take a moment!)Saved the game"})
+    steps.append({"save": True, "expect": SAVED})
     case = {"name": f"pack-{name.replace('/', '-')}-{probe['variant']}", "profile": PROFILES[name], "steps": steps}
     if restarted:
         if probe["variant"] != "restart":
@@ -76,7 +122,12 @@ def scenario(probes, *, restarted=False):
                      for rule, value in rules()]
     owners = {i: (probe, 0, step["rcon"].split()[-1]) for i, step in enumerate(plan.steps(case))
               if step.get("rcon", "").startswith("datapack list ")}
-    if directory:
+    if registered:
+        planned = plan.steps(case)
+        for step, key in zip(added, registry_keys):
+            if key is not None:
+                owners[next(i for i, other in enumerate(planned) if other is step)] = (probe, 0, key)
+    elif directory and "commands" in probe["details"]:
         for i, step in enumerate(plan.steps(case)):
             if step.get("rcon") == probe["details"]["commands"][-1]:
                 owners[i] = (probe, 0, f"source:{i}")
@@ -85,11 +136,15 @@ def scenario(probes, *, restarted=False):
 
 def observations(case, owners, result):
     records = result["steps"]
-    if (result.get("error") or result.get("errors") or result.get("bots") != {}
+    players = {step["join"] for step in case["steps"] if "join" in step}
+    bots = result.get("bots")
+    if (result.get("error") or result.get("errors") or not isinstance(bots, dict) or set(bots) != players
+            or any(bot["errors"] != [] or bot["disconnect_reason"] is not None for bot in bots.values())
             or result.get("scenario") != case["name"] or plan.check(case, records)):
         raise ValueError("incomplete pack lane")
     restarted = case["name"].endswith("--reload")
     plan.require_flat_prelude(case, records, reload=restarted)
+    plan.require_probe_setup(records)
     reads = {}
     for index, record in enumerate(records):
         if (record.get("error") or record.get("errors")
@@ -97,8 +152,19 @@ def observations(case, owners, result):
             raise ValueError(f"wrong pack reply at step {index}")
         if index in owners:
             probe, tick, key = owners[index]
+            needle = registry_replies(probe["details"]).get(key)
+            if needle is not None and (not isinstance(record["output"], str) or needle not in record["output"]):
+                raise ValueError(f"wrong pack reply at step {index}")
             reads.setdefault((probe["id"], "reload" if restarted else "live", tick), {})[key] = record["output"]
     return reads
+
+
+def registry_replies(details):
+    """What the reply of each registry step must contain, beyond the comparison of the two servers."""
+    if "registries" not in details:
+        return {}
+    return {"variant": details["registries"]["wolf_variant"], "selected": details["registries"]["enchantment"],
+            "drop": "minecraft:diamond"}
 
 
 def strings(names):
@@ -159,6 +225,8 @@ def verify_source(folder, details):
     for name, body in details["files"].items():
         if (root / name).read_bytes() != body.encode():
             raise ValueError("changed pack file")
+    if "source" not in details:
+        return
     try:
         storage = anvil.read_nbt_file(folder / "world/data/suite/command_storage.dat", typed=True)
     except (EOFError, DecodeError, struct.error, zlib.error) as error:

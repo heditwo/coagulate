@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from harness.diff import parity_crafting as crafting, parity_lab, parity_map, parity_schedule
+from harness.diff import plan
 from harness.diff.parity_fixtures import flat_steps
 from harness.diff import parity_stonecutter as cutter
 from harness.joinkit.wire import encode_varint
@@ -20,7 +21,7 @@ class CraftingTest(unittest.TestCase):
         self.enterContext(patch("harness.suite.parity_map.probes", return_value=[self.row]))
         self.case, self.owners, self.observe = parity_lab.prepare([self.row])
         self.steps = flat_steps(self.case)
-        clock = 40
+        clock = plan.FREEZE_TIME
         for step in self.steps:
             command = str(step["input"])
             if command == "tick step 1":
@@ -32,7 +33,7 @@ class CraftingTest(unittest.TestCase):
             if command.startswith("item replace "):
                 step["output"] = "Replaced 1 slot(s) on Probe with [Oak Log]"
             if step["step"] in self.owners:
-                item, count = ("oak_log", 1) if clock == 40 else ("oak_planks", 4)
+                item, count = ("oak_log", 1) if clock == plan.FREEZE_TIME else ("oak_planks", 4)
                 step["output"] = f'Probe has the following entity data: [{{Slot:0b,id:"minecraft:{item}",count:{count}}}]'
             step["end_game_time"] = f"The game time is {clock} tick(s)"
         self.result = {"scenario": self.case["name"], "steps": self.steps,

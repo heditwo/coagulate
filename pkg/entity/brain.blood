@@ -15,6 +15,8 @@ pub struct BehaviorGroup {
     pub priority: i32
     pub activity: u32
     pub behaviors: Vec<BehaviorNode> = []
+    /// When the group was made, for the insertion order of vanilla's HashMap of activities.
+    pub seq: u64 = 0
 }
 
 pub struct ActivityRules {
@@ -26,7 +28,8 @@ pub struct ActivityRules {
 pub struct Brain {
     pub memories: Memories = Memories {}
     pub sensors: Vec<SensorState> = []
-    /// Sorted by priority (vanilla's TreeMap); within a priority, by activity registration order.
+    /// Sorted by priority (vanilla's TreeMap); within a priority, in the iteration order of
+    /// vanilla's `HashMap<Activity, ...>` (Activity.hashCode is the hash of its name).
     pub groups: Vec<BehaviorGroup> = []
     pub rules: Vec<ActivityRules> = []
     pub core_activities: Vec<u32> = []
@@ -54,12 +57,41 @@ pub fn Entity.make_brain(mut e: Entity, sensors: Vec<SensorKind>, memory_names: 
     b
 }
 
+/// The name of an activity without its namespace (`Activity.getName`).
+priv fn activity_short_name(act: u32) -> str { activity_name(act).replace("minecraft:", "") }
+
+/// Puts the groups of one priority (from `start` to `end`) in the iteration order of a
+/// `HashMap<Activity, ...>` that got them in the order they were made.
+priv fn Brain.order_priority_run(mut b: Brain, start: u64, end: u64) {
+    let made: Vec<u64> = []
+    for i in start..end {
+        let at = made.len()
+        while at > 0 && b.groups[made[at - 1]].seq > b.groups[i].seq { at -= 1 }
+        made.insert(at, i) catch { std.NotFound { .. } => continue }
+    }
+    let hashes: Vec<i32> = []
+    for i in made { hashes.push(core.java_string_hash(activity_short_name(b.groups[i].activity))) }
+    let moved: Vec<BehaviorGroup> = []
+    for k in core.java_hash_iteration(hashes, 16) {
+        moved.push(std.mem.replace(mut b.groups[made[k]], BehaviorGroup { priority: 0, activity: 0 }))
+    }
+    for k in 0..moved.len() {
+        b.groups[start + k] = std.mem.replace(mut moved[k], BehaviorGroup { priority: 0, activity: 0 })
+    }
+}
+
 /// `Brain.addActivityAndRemoveMemoriesWhenStopped` / `addActivityWithConditions`.
 pub fn Brain.add_activity(mut b: Brain, act: u32, move behaviors: Vec<(i32, BehaviorNode)>, move requirements: Vec<(u32, MemoryStatus)>, move erase: Vec<u32>) {
-    b.rules.push(ActivityRules { activity: act, requirements, erase_when_stopped: erase })
+    // `activityRequirements.put` replaces; the memories to erase are put only when not empty.
+    match b.rules.find_index({ r => r.activity == act }) {
+        .Some(i) => {
+            b.rules[i].requirements = requirements
+            if !erase.is_empty() { b.rules[i].erase_when_stopped = erase }
+        },
+        .None => b.rules.push(ActivityRules { activity: act, requirements, erase_when_stopped: erase }),
+    }
     for pb in behaviors {
         for m in behavior_required_memories(pb.1) { b.memories.register(m) }
-        let at = b.groups.len()
         let found: Option<u64> = .None
         for i in 0..b.groups.len() {
             if b.groups[i].priority == pb.0 && b.groups[i].activity == act { found = .Some(i) }
@@ -67,12 +99,13 @@ pub fn Brain.add_activity(mut b: Brain, act: u32, move behaviors: Vec<(i32, Beha
         match found {
             .Some(i) => b.groups[i].behaviors.push(pb.1.clone()),
             .None => {
-                // Keep groups sorted by priority, after the groups of the same priority.
-                let pos: u64 = 0
-                while pos < b.groups.len() && b.groups[pos].priority <= pb.0 { pos += 1 }
-                let g = BehaviorGroup { priority: pb.0, activity: act, behaviors: [pb.1.clone()] }
-                b.groups.insert(pos, g) catch { std.NotFound { .. } => continue }
-                let _ = at
+                let start: u64 = 0
+                while start < b.groups.len() && b.groups[start].priority < pb.0 { start += 1 }
+                let end = start
+                while end < b.groups.len() && b.groups[end].priority == pb.0 { end += 1 }
+                let g = BehaviorGroup { priority: pb.0, activity: act, behaviors: [pb.1.clone()], seq: b.groups.len() }
+                b.groups.insert(end, g) catch { std.NotFound { .. } => continue }
+                b.order_priority_run(start, end + 1)
             },
         }
     }
@@ -180,6 +213,18 @@ pub fn Brain.update_from_schedule(mut b: Brain, game_time: i64, day_time: i64) {
     if !b.active.contains(scheduled) { b.set_active_if_possible(scheduled) }
 }
 
+/// `Brain.getRunningBehaviors`: a list made before any of them ticks or stops, so a behavior that
+/// another one stopped in the same pass still gets its `tickOrStop`.
+priv fn Brain.running_behaviors(b: Brain) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for gi in 0..b.groups.len() {
+        for bi in 0..b.groups[gi].behaviors.len() {
+            if b.groups[gi].behaviors[bi].running { out.push((gi, bi)) }
+        }
+    }
+    out
+}
+
 /// `Brain.tick`: the four phases.
 pub fn EntityWorld.brain_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity) {
     let .Some(br) = std.mem.take(mut e.brain) else { return }
@@ -205,14 +250,10 @@ pub fn EntityWorld.brain_tick(mut w: EntityWorld, mut lvl: world.Level, mut e: E
             }
         }
     }
-    for gi in 0..b.groups.len() {
-        for bi in 0..b.groups[gi].behaviors.len() {
-            if b.groups[gi].behaviors[bi].running {
-                let node = std.mem.replace(mut b.groups[gi].behaviors[bi], BehaviorNode {})
-                w.behavior_tick_or_stop(mut lvl, mut e, mut b, mut node, time)
-                b.groups[gi].behaviors[bi] = node
-            }
-        }
+    for at in b.running_behaviors() {
+        let node = std.mem.replace(mut b.groups[at.0].behaviors[at.1], BehaviorNode {})
+        w.behavior_tick_or_stop(mut lvl, mut e, mut b, mut node, time)
+        b.groups[at.0].behaviors[at.1] = node
     }
     // A behavior that rebuilt the brain (a new profession) already gave the entity the new one.
     if e.brain.is_none() { e.brain = .Some(b) }
@@ -229,13 +270,9 @@ pub fn EntityWorld.brain_stop_all(mut w: EntityWorld, mut lvl: world.Level, mut 
 /// `Brain.stopAll` on a brain that is detached from its entity.
 pub fn EntityWorld.brain_stop_all_in(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain) {
     let time = w.game_time
-    for gi in 0..b.groups.len() {
-        for bi in 0..b.groups[gi].behaviors.len() {
-            if b.groups[gi].behaviors[bi].running {
-                let node = std.mem.replace(mut b.groups[gi].behaviors[bi], BehaviorNode {})
-                w.behavior_stop(mut lvl, mut e, mut b, mut node, time)
-                b.groups[gi].behaviors[bi] = node
-            }
-        }
+    for at in b.running_behaviors() {
+        let node = std.mem.replace(mut b.groups[at.0].behaviors[at.1], BehaviorNode {})
+        w.behavior_stop(mut lvl, mut e, mut b, mut node, time)
+        b.groups[at.0].behaviors[at.1] = node
     }
 }

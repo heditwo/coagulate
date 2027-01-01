@@ -24,26 +24,28 @@ class PlacementReads(unittest.TestCase):
             add(command, f"Game rule {key} is now set to {value}", "prelude")
         add("forceload add 8 8", "Marked chunk [0, 0] in minecraft:overworld to be force loaded")
         add("forceload add 8 24", "Marked chunk [0, 1] in minecraft:overworld to be force loaded")
-        add("tick freeze", "The game is frozen")
-        add(clock, "The game time is 49 tick(s)")
+        add(plan.CLEAR_WEATHER, plan.CLEAR_REPLY)
+        add(plan.FREEZE_TIME, plan.frozen_reply(plan.FREEZE_TIME), kind="freeze_at")
+        add(clock, f"The game time is {plan.FREEZE_TIME} tick(s)")
         add("setblock 8 65 8 minecraft:air", "Could not set the block")
         add("setblock 8 65 24 minecraft:stone", "Changed the block at 8, 65, 24")
         add("execute if block 8 65 8 minecraft:air", "Test passed")
         add("execute if block 8 65 24 minecraft:stone", "Test passed")
-        add(clock, "The game time is 49 tick(s)")
+        add(clock, f"The game time is {plan.FREEZE_TIME} tick(s)")
+        add(3, None, kind="sleep")
         add(True, "Saving the game (this may take a moment!)Saved the game", kind="save")
         self.result = dict(server="java-ref", scenario="placement", bots={}, steps=self.steps)
 
     def test_frozen_window_and_exact_step_binding(self):
-        self.assertEqual(check_lane(self.rows, "java-ref", self.result), "The game time is 49 tick(s)")
+        self.assertEqual(check_lane(self.rows, "java-ref", self.result), f"The game time is {plan.FREEZE_TIME} tick(s)")
         for value in ("-0", "４９", "049", "9223372036854775808"):
             reply = f"The game time is {value} tick(s)"
-            with patch.dict(self.steps[8], output=reply), patch.dict(self.steps[13], output=reply), self.assertRaises(ValueError):
+            with patch.dict(self.steps[9], output=reply), patch.dict(self.steps[14], output=reply), self.assertRaises(ValueError):
                 check_lane(self.rows, "java-ref", self.result)
-        for index, change in [(0, {"step": False}), (8, {"output": "ok"}), (9, {"error": "failed"}),
-                              (10, {"output": "Could not set the block"}), (11, {"output": "Test failed"}),
-                              (12, {"input": self.steps[11]["input"]}), (12, {"expect": "Test failed"}),
-                              (13, {"output": "The game time is 50 tick(s)"}), (14, {"input": 1})]:
+        for index, change in [(0, {"step": False}), (9, {"output": "ok"}), (10, {"error": "failed"}),
+                              (11, {"output": "Could not set the block"}), (12, {"output": "Test failed"}),
+                              (13, {"input": self.steps[12]["input"]}), (13, {"expect": "Test failed"}),
+                              (14, {"output": "The game time is 50 tick(s)"}), (15, {"input": 1})]:
             with self.subTest(index=index), patch.dict(self.steps[index], change), self.assertRaises(ValueError):
                 check_lane(self.rows, "java-ref", self.result)
         for steps in (self.steps[:-1], self.steps + [self.steps[-1]], self.steps[:8] + self.steps[9:]):
@@ -55,42 +57,44 @@ class PlacementReads(unittest.TestCase):
     def test_collect_only_explicit_placement_failures_after_validating_the_lane(self):
         rows = [row | {"id": f"probe/{i}"} for i, row in enumerate(self.rows)]
         failed = {"previous"}
-        self.steps[11].update(output="Test failed", expect="Test passed")
+        self.steps[12]["output"] = "Test failed"
         with self.assertRaises(ValueError):
             check_lane(rows, "java-ref", self.result | {"errors": ["timeout"]}, failed=failed)
         self.assertEqual(failed, {"previous"})
         with self.assertRaises(ValueError):
             check_lane(rows, "java-ref", self.result)
         for index, change in [(5, {"output": "Test failed", "expect": "Test passed"}),
-                              (10, {"output": "Could not set the block"}),
-                              (11, {"expect": "Test failed"}), (11, {"error": "bad input"}),
-                              (12, {"output": "Test failed"}), (12, {"output": "Test failed "}),
-                              (13, {"output": "The game time is 50 tick(s)"}), (14, {"output": ""})]:
+                              (11, {"output": "Could not set the block"}),
+                              (12, {"expect": "Test failed"}), (12, {"error": "bad input"}),
+                              (13, {"output": "Test failed", "expect": "Test passed"}), (13, {"output": "Test failed "}),
+                              (14, {"output": "The game time is 50 tick(s)"}), (15, {"output": ""})]:
             with self.subTest(index=index, change=change), patch.dict(self.steps[index], change):
                 with self.assertRaises(ValueError):
                     check_lane(rows, "java-ref", self.result, failed=failed)
                 self.assertEqual(failed, {"previous"})
-        self.assertEqual(check_lane(rows, "java-ref", self.result, failed=failed), "The game time is 49 tick(s)")
+        self.assertEqual(check_lane(rows, "java-ref", self.result, failed=failed), f"The game time is {plan.FREEZE_TIME} tick(s)")
         self.assertEqual(failed, {"previous", "probe/0"})
-        self.steps[12].update(output="Test failed", expect="Test passed")
+        self.steps[13]["output"] = "Test failed"
         check_lane(rows, "java-ref", self.result, failed=failed)
         self.assertEqual(failed, {"previous", "probe/0", "probe/1"})
 
     def test_debug_reads_share_one_chunk_and_do_not_write_blocks(self):
         rows = [row | {"pos": [1, 70, z]} for row, z in zip(self.rows, (1, 3))]
-        steps = self.steps[:9] + self.steps[11:]
+        frozen = [dict(kind="rcon", phase="steps", input="tick freeze", output="The game is frozen"),
+                  dict(kind="rcon", phase="steps", input="time query gametime", output="The game time is 0 tick(s)")]
+        steps = [dict(s) for s in self.steps[:6] + frozen + self.steps[12:]]
         steps[3]["output"] = "Game rule advance_weather is already set to false"
         steps[5]["input"] = "forceload add 1 1"
-        steps[6].update(kind="wait_ticks", input=40, output=None)
-        for i, row in enumerate(rows, 9):
+        steps[10]["output"] = "The game time is 0 tick(s)"
+        for i, row in enumerate(rows, 8):
             steps[i]["input"] = f"execute if block 1 70 {row['pos'][2]} {row['entry']}"
         for i, step in enumerate(steps):
             step["step"] = i
         result = self.result | {"scenario": "debug", "steps": steps}
-        self.assertEqual(check_lane(rows, "java-ref", result, "debug"), "The game time is 49 tick(s)")
+        self.assertEqual(check_lane(rows, "java-ref", result, "debug"), "The game time is 0 tick(s)")
         for i, change in [(3, {"output": "Game rule advance_weather is now set to false"}),
-                          (6, {"input": 39}), (6, {"output": "done"}), (9, {"input": "setblock 1 70 1 minecraft:air"}),
-                          (10, {"input": steps[9]["input"]}), (11, {"output": "The game time is 50 tick(s)"})]:
+                          (6, {"input": 39}), (6, {"output": "done"}), (8, {"input": "setblock 1 70 1 minecraft:air"}),
+                          (9, {"input": steps[8]["input"]}), (10, {"output": "The game time is 50 tick(s)"})]:
             with self.subTest(step=i), patch.dict(steps[i], change), self.assertRaises(ValueError):
                 check_lane(rows, "java-ref", result, "debug")
 
@@ -142,6 +146,16 @@ class PlacementReads(unittest.TestCase):
                 path.mkdir(parents=True)
                 (path / "result.json").write_text(json.dumps(self.result | {"server": lane}))
             check_batch(folder, rows, image)
+            self.steps[13]["output"] = "Test failed"
+            for lane in ("java-ref", "coagulate"):
+                path = folder / "placement" / lane
+                (path / "result.json").write_text(json.dumps(self.result | {"server": lane}))
+            cells = {row["id"]: "minecraft:air" for row in rows}
+            with patch("harness.suite.placement_reads.saved_cells", return_value=cells):
+                check_batch(folder, rows, image, saved_cells=True)
+                cells[rows[0]["id"]] = "minecraft:stone"
+                with self.assertRaisesRegex(ValueError, "expected minecraft:air"):
+                    check_batch(folder, rows, image, saved_cells=True)
             for wrong in (image[:-1], "sha256:" + "b" * 64):
                 with self.assertRaisesRegex(ValueError, "image"):
                     check_batch(folder, rows, wrong)

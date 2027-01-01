@@ -74,7 +74,11 @@ pub fn EntityWorld.send_equipment_changes(mut w: EntityWorld, mut e: Entity) {
             entries.push((i.to_u8(), now))
         }
     }
-    if !entries.is_empty() { w.out.push(.ToTrackers { entity: e.id, and_self: false, event: .Equipment { id: e.id, slots: entries } }) }
+    if !entries.is_empty() {
+        // `AbstractSkeleton.onEquipItem` reassesses its weapon goal on every equipment change.
+        if is_skeleton_type(e.type_id) { w.reassess_weapon_goal(mut e) }
+        w.out.push(.ToTrackers { entity: e.id, and_self: false, event: .Equipment { id: e.id, slots: entries } })
+    }
 }
 
 /// The equipment packet entries for a player that starts tracking the mob.
@@ -110,6 +114,12 @@ pub fn equipment_for_slot(slot: u64, tier: i32) -> u32 {
     item_named("minecraft:${material}_$piece")
 }
 
+/// Skeletons reassess their goal even on the first tick, before equipment tracking starts.
+pub fn EntityWorld.set_spawn_equipment(mut w: EntityWorld, mut e: Entity, slot: u64, move stack: component.Stack) {
+    e.set_item_slot(slot, move stack)
+    if is_skeleton_type(e.type_id) { w.reassess_weapon_goal(mut e) }
+}
+
 /// `Mob.populateDefaultEquipmentSlots` with the level random.
 pub fn EntityWorld.populate_default_armor(mut w: EntityWorld, mut e: Entity, mut r: RandomSource, d: DifficultyInstance) {
     if !(r.next_float() < 0.15f32 * d.special_multiplier()) { return }
@@ -125,13 +135,11 @@ pub fn EntityWorld.populate_default_armor(mut w: EntityWorld, mut e: Entity, mut
         first = false
         if e.item_in_slot(slot).is_empty() {
             let item = equipment_for_slot(slot, tier)
-            if item != 0 { e.set_item_slot(slot, component.Stack.of(item, 1)) }
+            if item != 0 { w.set_spawn_equipment(mut e, slot, component.Stack.of(item, 1)) }
         }
     }
 }
 
-/// `populateDefaultEquipmentEnchantments`. TODO(gameplay): enchanting needs the enchantment
-/// providers; vanilla draws `random.nextFloat()` per slot only when the chance can be met.
 /// `Mob.populateDefaultEquipmentEnchantments`: the weapon, then the armor slots in
 /// `EquipmentSlot.VALUES` order (feet, legs, chest, head).
 pub fn EntityWorld.populate_default_enchantments(mut w: EntityWorld, mut e: Entity, mut r: RandomSource, d: DifficultyInstance) {
@@ -146,7 +154,7 @@ pub fn EntityWorld.enchant_spawned_equipment(mut w: EntityWorld, mut e: Entity, 
     let special = d.special_multiplier()
     if !(r.next_float() < chance * special) { return }
     if !w.enchant_from_source(mut st, "minecraft:mob_spawn_equipment", d, mut r) { return }
-    e.set_item_slot(slot, st)
+    w.set_spawn_equipment(mut e, slot, move st)
 }
 
 /// `EnchantmentHelper.enchantItemFromProvider` with a `finalizeSpawn` random; false when the random
@@ -299,17 +307,172 @@ priv fn EntityWorld.generic_pick_up_item(mut w: EntityWorld, mut e: Entity, mut 
     if left.count <= 0 { item.discard() } else { item.data.set(item_data_item(), DataValue.ItemStack(left)) }
 }
 
-/// The equipment part of `Mob.dropCustomDeathLoot`.
-pub fn EntityWorld.drop_equipment(mut w: EntityWorld, mut e: Entity, killed_by_player: bool) {
-    for i in 0..SLOT_COUNT {
-        let stack = e.item_in_slot(i)
-        let chance = e.mob.equipment.drop_chances[i]
-        if chance == 0.0f32 { continue }
-        let preserve = chance > 1.0f32
-        if !stack.is_empty() && (killed_by_player || preserve) && e.random.next_float() < chance {
-            // TODO(gameplay): damageable items drop with random damage when not preserved.
-            w.spawn_at_location(e, stack, 0.0)
-            e.set_item_slot(i, component.Stack.empty())
+/// `Mob.dropPreservedEquipment(level)`: the defined drop chance keeps an item on the mob, so a
+/// preserved slot always drops, even when the loot rules are off.
+pub fn EntityWorld.drop_preserved_equipment(mut w: EntityWorld, mut e: Entity) {
+    for slot in 0..SLOT_COUNT {
+        let stack = e.item_in_slot(slot)
+        if stack.is_empty() { continue }
+        if e.mob.equipment.drop_chances[slot] > 1.0f32 {
+            e.set_item_slot(slot, component.Stack.empty())
+            let _ = w.spawn_death_drop(e, stack)
         }
+    }
+}
+
+/// `Entity.spawnAtLocation(level, stack, 0.0)` for a death drop: answers false for an empty or
+/// broken stack, which spawn no item entity. The shared `spawn_at_location` does not test broken
+/// stacks yet.
+pub fn EntityWorld.spawn_death_drop(mut w: EntityWorld, e: Entity, stack: component.Stack) -> bool {
+    if stack.is_empty() { return false }
+    let sch = w.take_schemas()
+    let damageable = sch.has(stack, vanilla.id.data_component_type.MAX_DAMAGE) && sch.has(stack, vanilla.id.data_component_type.DAMAGE) && !sch.has(stack, vanilla.id.data_component_type.UNBREAKABLE)
+    let max = (sch.get_int(stack, vanilla.id.data_component_type.MAX_DAMAGE) ?? 0).to_i32()
+    let damage = std.num.clamp((sch.get_int(stack, vanilla.id.data_component_type.DAMAGE) ?? 0).to_i32(), 0i32, max)
+    w.put_schemas(sch)
+    if damageable && damage >= max { return false }
+    w.spawn_at_location(e, stack.clone(), 0.0)
+    true
+}
+
+/// `ItemStack.setDamageValue` with the random damage of a non-preserved equipment drop.
+priv fn EntityWorld.damage_dropped_equipment(mut w: EntityWorld, mut e: Entity, mut st: component.Stack) {
+    let sch = w.take_schemas()
+    let damageable = sch.has(st, vanilla.id.data_component_type.MAX_DAMAGE) && sch.has(st, vanilla.id.data_component_type.DAMAGE) && !sch.has(st, vanilla.id.data_component_type.UNBREAKABLE)
+    if damageable {
+        let max = (sch.get_int(st, vanilla.id.data_component_type.MAX_DAMAGE) ?? 0).to_i32()
+        let inner = e.random.next_int_bound(std.num.max(max - 3, 1))
+        let damage = max - e.random.next_int_bound(1 + inner)
+        sch.set(mut st, vanilla.id.data_component_type.DAMAGE, nbt.Tag.Int { value: std.num.clamp(damage, 0i32, max) })
+    }
+    w.put_schemas(sch)
+}
+
+/// The `prevent_equipment_drop` enchantment effect (curse of vanishing).
+pub fn EntityWorld.prevents_equipment_drop(mut w: EntityWorld, st: component.Stack) -> bool {
+    let sch = w.take_schemas()
+    let r = gameplay.has_enchantment_effect(w.loot_registries, sch, st, "minecraft:prevent_equipment_drop")
+    w.put_schemas(sch)
+    r
+}
+
+/// The loot equipment slot of one vanilla `EquipmentSlot`.
+priv fn equipment_loot_index(slot: gameplay.EquipmentSlot) -> u64 {
+    match slot {
+        .MainHand => loot.EQUIP_MAINHAND,
+        .OffHand => loot.EQUIP_OFFHAND,
+        .Feet => loot.EQUIP_FEET,
+        .Legs => loot.EQUIP_LEGS,
+        .Chest => loot.EQUIP_CHEST,
+        .Head => loot.EQUIP_HEAD,
+        .Body => loot.EQUIP_BODY,
+        .Saddle => loot.EQUIP_SADDLE,
+    }
+}
+
+/// `EnchantmentHelper.processEquipmentDropChance` for a dying mob: the reference passes the
+/// killer as the entity, so both equipment passes read the killer's equipment and random source,
+/// and the damage context has the killer as this entity.
+priv fn EntityWorld.process_equipment_drop_chance(mut w: EntityWorld, attacker: loot.EntityInfo, blow: loot.DamageSourceInfo, chance: f32, mut random: core.LegacyRandom) -> (f32, core.LegacyRandom) {
+    let value = chance
+    let sch = w.take_schemas()
+    let level_random = w.random
+    for pass in 0..2 {
+        let enchanted_wanted = if pass == 0 { "victim" } else { "attacker" }
+        for slot in gameplay.equipment_slots() {
+            let st = attacker.equipment.get_cloned(equipment_loot_index(slot)) ?? component.Stack.empty()
+            if st.is_empty() { continue }
+            for ench in gameplay.enchantments_on(w.loot_registries, sch, st) {
+                if !gameplay.enchantment_matches_slot(ench.data, slot) { continue }
+                for tag in gameplay.enchantment_effects(ench.data, "minecraft:equipment_drops") {
+                    let .Some(tc) = tag.as_compound() else { continue }
+                    let xc = tc.to_owned()
+                    let enchanted = (xc.get_str("enchanted") ?? "").to_owned()
+                    let affected = (xc.get_str("affected") ?? "victim").to_owned()
+                    if affected != "victim" || enchanted != enchanted_wanted { continue }
+                    if xc.get("requirements") is .Some(req) {
+                        let ctx = loot.Context {
+                            data: w.loot_registries.clone(),
+                            origin: .Some(attacker.pos),
+                            this_entity: .Some(attacker.clone()),
+                            attacking_entity: blow.source.clone(),
+                            direct_attacking_entity: blow.direct.clone(),
+                            damage_source: .Some(blow.clone()),
+                            enchantment_level: .Some(ench.level),
+                            random: loot.Random.from_legacy(level_random),
+                        }
+                        let ok = loot.condition(sch, req.to_owned(), mut ctx)
+                        level_random = ctx.random.legacy
+                        if !ok { continue }
+                    }
+                    let .Some(effect) = xc.get("effect") else { continue }
+                    let rr = loot.Random.from_legacy(random)
+                    value = loot.value_effect(effect.to_owned(), ench.level, value, mut rr)
+                    random = rr.legacy
+                }
+            }
+        }
+    }
+    w.random = level_random
+    w.put_schemas(sch)
+    (value, random)
+}
+
+/// The equipment part of `Mob.dropCustomDeathLoot`: the drop chances, the attacker's equipment
+/// drop chance effects, curse of vanishing and the random damage of a non-preserved drop.
+pub fn EntityWorld.drop_equipment(mut w: EntityWorld, mut e: Entity, src: DamageSource, killed_by_player: bool) {
+    let blow = w.damage_source_loot_info(src)
+    let attacker_kind: i32 = 0
+    let attacker_id: i32 = -1
+    let attacker_info: Option<loot.EntityInfo> = .None
+    let attacker_random = e.random
+    let attacker_entity: Option<Entity> = .None
+    if src.entity is .Some(id) {
+        if w.player_by_id(id) is .Some(p) {
+            attacker_kind = 1
+            attacker_id = id
+            attacker_info = .Some(w.player_loot_info(p))
+            attacker_random = w.player_random(id)
+        } else if id == e.id && e.is_living() {
+            attacker_kind = 2
+            attacker_id = id
+            attacker_info = .Some(w.loot_info_of(e))
+            attacker_random = e.random
+        } else if w.take(id) is .Some(taken) {
+            if taken.is_living() {
+                attacker_kind = 3
+                attacker_id = id
+                attacker_info = .Some(w.loot_info_of(taken))
+                attacker_random = taken.random
+                attacker_entity = .Some(taken)
+            } else {
+                w.put(taken)
+            }
+        }
+    }
+    for slot in 0..SLOT_COUNT {
+        let chance0 = e.mob.equipment.drop_chances[slot]
+        if chance0 == 0.0f32 { continue }
+        let stack = e.item_in_slot(slot)
+        let preserve = chance0 > 1.0f32
+        let chance = chance0
+        if attacker_info is .Some(info) {
+            let r = w.process_equipment_drop_chance(info.clone(), blow.clone(), chance, mut attacker_random)
+            chance = r.0
+            attacker_random = r.1
+        }
+        if stack.is_empty() || w.prevents_equipment_drop(stack) || !(killed_by_player || preserve) { continue }
+        if !(e.random.next_float() < chance) { continue }
+        let drop = stack
+        if !preserve { w.damage_dropped_equipment(mut e, mut drop) }
+        let _ = w.spawn_death_drop(e, drop)
+        e.set_item_slot(slot, component.Stack.empty())
+    }
+    if attacker_kind == 1 { w.player_randoms.insert(attacker_id, attacker_random) }
+    if attacker_kind == 2 { e.random = attacker_random }
+    if attacker_kind == 3 {
+        let .Some(attacker) = std.mem.take(mut attacker_entity) else { return }
+        attacker.random = attacker_random
+        w.put(attacker)
     }
 }

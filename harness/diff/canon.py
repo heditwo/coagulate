@@ -42,6 +42,14 @@ RULES = {
     "chunk_order": "Chunks are compared keyed by coordinates; their order is free. Vanilla sends a chunk when its "
                    "generation finishes, so two vanilla runs already differ in order, also across distances "
                    "(vanilla-vs-vanilla run, orchestrate.py --self). Every chunk and its contents are kept.",
+    "chunk_broadcast_units": "Within a step, a run of consecutive light and block change packets is one broadcast of "
+                             "the changed chunks: vanilla walks its chunk holders in identity-hash order, and each "
+                             "holder sends its changes (self run 20270101T140511Z, gravity: the setblock chunk's "
+                             "block_update comes before, between or after the light updates, also before its own "
+                             "light update). Such a run is compared as the sorted list of its packets (kind and "
+                             "chunk); every packet, its count, its content and the position of the run in the step "
+                             "are kept. A kept packet of another kind ends a run; a frame that a rule drops or moves "
+                             "to another step (item motion, set_time) does not.",
     "light_update_order": "Within a step, consecutive light updates to distinct chunks may arrive in a different "
                           "order. Keep each packet, its count and the boundaries between groups.",
     "unordered_attributes": "Update Attributes: the attributes in one packet and the modifiers of one attribute are a "
@@ -84,15 +92,38 @@ RULES = {
                           "appearance in the trace. Every other Player Chat keeps its timestamp; content and every other "
                           "byte are kept, and every recipient of the n-th occurrence of one message must get the same "
                           "timestamp (trace check).",
+    "client_chat_signature": "Signed chat in the trace of a real vanilla client (Chat, Signed Chat Command and the Player Chat that echoes "
+                             "them): the client draws the salt at random, takes the timestamp from its own clock and "
+                             "signs them, and the last-seen checksum folds those signatures, so none repeats between "
+                             "two vanilla runs (self run 20270101T102827.559384Z signed-chat, all four messages). Each "
+                             "distinct timestamp, salt, signature and checksum becomes a token in order of first "
+                             "appearance in the player's trace, so an echo must carry the client's values. Message "
+                             "text, command, argument names, last-seen offset and acknowledgements are kept.",
     "advancement_layout": "Update Advancements: the x and y of each advancement in the client's tree are vanilla's "
                           "layout of the tree, which differs between runs; they are left out. Parent, display, "
                           "requirements and progress are kept.",
+    "latency_value": "Player Info Update with only latencies: the latency is vanilla's smoothed keep-alive round "
+                     "trip in milliseconds, measured on the wall clock, so it changes between runs (suite self runs "
+                     "20270101T130232.790662Z and two more: 1 vs 0 twice, 24 vs 0 once); in these updates the value "
+                     "is left out, the entry and its player are kept. The latency in an update with other actions "
+                     "(a join, a game mode change) is kept.",
     "latency_timing": "Player Info Update with only latencies: vanilla sends it every 600 ticks, so the step in which it "
                       "arrives depends on wall-clock time; it is compared as part of the whole trace, not per step. "
-                      "Its content is kept.",
+                      "A count that differs by one (the last broadcast falls just before or after the end of the "
+                      "run; self runs: 1 vs 0, 22 vs 23) with the same forms is not a difference; any other "
+                      "count or a changed form is.",
     "unordered_gamerule_nodes": "Commands: the children of the gamerule literal (one per game rule) come in another "
                                 "order in each vanilla run; they are sorted. The whole tree, every other child order and "
                                 "vanilla's breadth-first node numbering (trace check) are kept.",
+    "unordered_item_enchantments": "Item stacks in packets: the entries of the enchantments and stored_enchantments "
+                                   "components come from ItemEnchantments' Object2IntOpenHashMap of holders (identity "
+                                   "hash), so their order changes per run (self run 20270101T055252.586933Z "
+                                   "play-enchant-result steps 38 and 44: the same two enchantments in opposite order); "
+                                   "the entries are sorted. Every enchantment, level and other component is kept.",
+    "unordered_saved_game_rules": "Saved data/minecraft/game_rules.dat: vanilla writes the rules from a map keyed by "
+                                  "game rule objects (identity hash), so the key order of the data compound changes "
+                                  "per run (self run 20261231T194857Z, seven of 14 scenarios); that one key list is sorted. "
+                                  "Every rule, value and every other compound's key order is kept.",
     "unordered_game_rule_values": "Game Rule Values: vanilla writes a HashMap keyed by ResourceKey (identity hash), so "
                                   "the order changes per run; entries are sorted. Every rule and value is kept.",
     "respawn_head_yaw": "Add Entity of a player that this client already saw (a respawn): the head yaw is left out; "
@@ -156,13 +187,23 @@ RULES = {
                            "20-tick cadence, so their counts per step follow the client's frame timing. Client "
                            "Tick End is left out; the four Move Player packets are compared as the sequence of "
                            "player states (position, rotation, flags) that they change, each change once. Every "
-                           "change and all server-bound packets of other types are kept. Bot traces are unchanged.",
+                           "change and all server-bound packets of other types are kept. Bot traces are unchanged. "
+                           "Proof: self run 20270101T102827.559384Z signed-chat, where these are the only "
+                           "server-bound differences (15 count cells in 11 steps).",
     "unordered_rcon_attributes": "RCON 'data get entity <target> attributes' (and the attributes list of a whole "
                                  "'data get entity <target>'), also after 'execute ... run': the attributes are a map "
                                  "whose print order changes between vanilla runs; the attribute compounds are sorted by "
                                  "their exact text. Only a list in vanilla's exact form (', ' between elements) of valid "
                                  "attribute compounds (id, optional base and modifiers) with distinct ids is sorted. "
                                  "Values are kept, and the modifiers of one attribute keep their order.",
+    "random_place_delay": "Saved chunks: the delay t of a block tick that vanilla schedules with a random "
+                          "delay when the block is placed (fire: 30 + Level.random.nextInt(10), and Level.random is "
+                          "unseeded) is left out for those blocks only. The tick itself (block, position, "
+                          "priority) is kept.",
+    "entity_uuids": "Entity UUIDs come from an unseeded random in vanilla. The UUID field of an entity in an RCON "
+                    "'data get entity' reply (not of a scenario player) and of a saved entity in an entities "
+                    "region becomes <u1>, <u2>, ... in order of first appearance (in the lane's replies, and in "
+                    "each region file). Equal UUIDs stay equal; other UUID fields (Owner, Thrower) are kept.",
     "game_time_base": "RCON 'The game time is N tick(s)': N is made relative to the first game time query of "
                       "the scenario.",
 }
@@ -177,10 +218,9 @@ SCENARIO_DISABLED: set = set()
 
 # Rules on hold: written and self-tested, but not applied until a vanilla-vs-vanilla run proves them.
 # prove_rules.py turns each one on (PROOF_ENABLED) and counts the baseline differences that it removes.
-HELD = {"unordered_game_rule_values", "respawn_head_yaw", "unordered_rcon_attributes", "real_client_cadence",
-        "unordered_stat_types", "weather_timers", "world_clock_ticks", "level_dat_old", "unordered_chunk_tickets",
-        "unordered_chunk_lists", "saved_attribute_order", "advancement_file_times", "player_tick_counters",
-        "saved_recipe_book_order", "step_boundary_shift", "light_update_order", "bottom_sky_padding"}
+HELD = {"unordered_game_rule_values", "respawn_head_yaw", "unordered_rcon_attributes",
+        "level_dat_old", "unordered_chunk_lists",
+        "step_boundary_shift", "bottom_sky_padding"}
 PROOF_ENABLED: set = set()
 
 
@@ -304,6 +344,25 @@ def rcon_entity_data(command: str, output: str) -> str:
     return output
 
 
+_RCON_UUID = re.compile(r"(?<![\w.])UUID: \[I; (-?\d+), (-?\d+), (-?\d+), (-?\d+)\]")
+
+
+def uuid_alias(value, seen: dict) -> str:
+    return seen.setdefault(value, f"<u{len(seen) + 1}>")
+
+
+def rcon_entity_uuids(output: str, state: dict) -> str:
+    """Applies entity_uuids to one RCON reply; state holds the lane's players and aliases so far."""
+    if not on("entity_uuids") or ENTITY_DATA not in output:
+        return output
+    head, _, data = output.partition(ENTITY_DATA)
+    if head in state.get("players", ()) or not _RCON_UUID.search(data):
+        return output
+    seen = state.setdefault("uuids", {})
+    # A quoted alias keeps the reply valid SNBT for the readers that parse it.
+    return head + ENTITY_DATA + _RCON_UUID.sub(lambda m: f'UUID: "{uuid_alias(m.groups(), seen)}"', data)
+
+
 PERIODIC = {"set_time"}
 
 # Sound events with a random pitch in vanilla, found and proven by prove_rules.py (random_pitch_sounds).
@@ -312,6 +371,7 @@ RANDOM_PITCH_SOUNDS: frozenset = frozenset({
     "minecraft:block.chest.open",
     "minecraft:entity.arrow.hit",
     "minecraft:entity.item.pickup",
+    "minecraft:entity.pig.death",
 })
 
 _SOUND_NAMES: list = []
@@ -467,9 +527,12 @@ def _player_chat(ctx: "Context", body: bytes) -> dict:
     content = r.string(256)
     timestamp, salt = r.long(), r.long()
     rest = _hex_tail(r)
+    if signature is not None and ctx.real_client and on("client_chat_signature"):
+        timestamp, salt = _signed_token(ctx, "time", timestamp), _signed_token(ctx, "salt", salt)
+        signature = _signed_token(ctx, "signature", signature)
     # Only vanilla's server-made body (SignedMessageBody.unsigned): no signature, salt 0, no last-seen
     # messages. Its timestamp is Instant.now() on the server.
-    if signature is None and salt == 0 and rest.startswith("00"):
+    elif signature is None and salt == 0 and rest.startswith("00"):
         key = json.dumps((str(sender), index, content, rest))
         occurrence = sum(1 for k, _, _ in ctx.chat_times if k == key)
         ctx.chat_times.append((key, occurrence, timestamp))
@@ -477,6 +540,26 @@ def _player_chat(ctx: "Context", body: bytes) -> dict:
             timestamp = ctx.chat_tokens.setdefault(timestamp, f"t{len(ctx.chat_tokens) + 1}")
     return {"global_index": global_index, "sender": ctx.uuid(sender), "index": index, "signature": signature,
             "content": content, "timestamp": timestamp, "salt": salt, "rest": rest}
+
+
+def _signed_token(ctx: "Context", kind: str, value):
+    tokens = ctx.signed_tokens.setdefault(kind, {})
+    return tokens.setdefault(value, f"{kind}{len(tokens) + 1}")
+
+
+def _client_chat(ctx: "Context", name: str, r: Reader) -> dict:
+    """Chat or Signed Chat Command from the client, with client_chat_signature applied."""
+    text = r.string(256) if name == "chat" else r.string(32767)
+    timestamp, salt = _signed_token(ctx, "time", r.long()), _signed_token(ctx, "salt", r.long())
+    if name == "chat":
+        signatures = [_signed_token(ctx, "signature", r.take(256).hex())] if r.bool() else []
+    else:
+        signatures = [[r.string(16), _signed_token(ctx, "signature", r.take(256).hex())] for _ in range(r.count(8))]
+    offset, acknowledged = r.varint(), r.take(3).hex()
+    checksum = _signed_token(ctx, "checksum", r.take(1)[0])
+    r.end(name)
+    return {"text": text, "timestamp": timestamp, "salt": salt, "signatures": signatures,
+            "offset": offset, "acknowledged": acknowledged, "checksum": checksum}
 
 
 def _session_key(session) -> list:
@@ -587,6 +670,19 @@ class Canonical:
     sessions_seen: list = field(default_factory=list)
 
 
+ENCHANTMENT_COMPONENTS = ("minecraft:enchantments", "minecraft:stored_enchantments")
+
+
+def _sorted_enchantments(value):
+    if isinstance(value, tuple) and len(value) == 2 and value[0] in ENCHANTMENT_COMPONENTS and isinstance(value[1], tuple):
+        return value[0], tuple(sorted(value[1]))
+    if isinstance(value, (list, tuple)):
+        return type(value)(_sorted_enchantments(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _sorted_enchantments(item) for key, item in value.items()}
+    return value
+
+
 def _hex_tail(r: Reader) -> str:
     return r.data[r.pos:].hex()
 
@@ -608,6 +704,7 @@ class Context:
         self.player_state: tuple = (None, None, None)
         self.chat_times: list = []
         self.chat_tokens: dict = {}
+        self.signed_tokens: dict = {}  # client_chat_signature tokens by kind
         self.problems: list = []        # trace checks found while a packet is canonicalised
         self.players_added: dict = {}   # player UUID -> entity id of its last Add Entity
         self.removed: set = set()       # entity ids that a Remove Entities removed
@@ -699,7 +796,7 @@ def canonical_s2c(ctx: Context, state: str, name: str, body: bytes):
             raw_uuid = str(entry["uuid"])
             ctx.entity_uuids.add(raw_uuid)
             entry = dict(entry, uuid=ctx.uuid(entry["uuid"]))
-            if on("player_latency"):
+            if set(entry) <= {"uuid", "latency"} and on("latency_value"):
                 entry.pop("latency", None)
             if entry.get("chat"):
                 ctx.sessions_seen.append((raw_uuid, _session_key(entry["chat"])))
@@ -812,7 +909,7 @@ def canonical_s2c(ctx: Context, state: str, name: str, body: bytes):
         r.varint()
         return {"item": ctx.entity(r.varint()), "collector": ctx.entity(r.varint()), "rest": _hex_tail(r)}
     if value is not None and name not in ("registry_data",):
-        return _jsonable(value)
+        return _jsonable(_sorted_enchantments(value) if on("unordered_item_enchantments") else value)
     return {"hex": body[1:].hex() if body else ""}
 
 
@@ -914,6 +1011,8 @@ def canonical_c2s(ctx: Context, state: str, name: str, body: bytes, problems: li
         if on("chat_session"):
             return {"public_key_length": len(sent[2]), "signature_length": len(sent[3])}
         return {"hex": body[1:].hex()}
+    if ctx.real_client and state == "play" and name in ("chat", "chat_command_signed") and on("client_chat_signature"):
+        return _client_chat(ctx, name, r)
     if name == "accept_teleportation":
         teleport = r.varint()
         if teleport not in ctx.teleports:

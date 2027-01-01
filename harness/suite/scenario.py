@@ -111,7 +111,7 @@ def check_players(steps):
     active = set()
     for step in steps:
         kind, = step.keys() - {"note", "settle"}
-        if kind in ("rcon", "sleep", "wait_ticks", "save"):
+        if kind in ("rcon", "sleep", "wait_ticks", "freeze_at", "wait_until", "save"):
             continue
         value = step[kind]
         player = value[0] if isinstance(value, list) and value else value

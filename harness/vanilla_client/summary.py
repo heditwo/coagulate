@@ -14,8 +14,11 @@ from harness.vanilla_client.compare import similar
 from harness.vanilla_client.placement import packets, verify_placement
 
 SERVERS = {"java-ref": "java-ref", "java-ref-2": "java-ref", "coagulate": "coagulate"}
-STEPS = ["allow_player", "join", "window", "fix_world", "view", "view_no_hud", "walk_forward", "look_around",
-         "inventory", "chat", "emote", "msg", "chain", "break_block", "place_block", "final"]
+START = ["allow_player", "join", "window", "fix_world", "view", "view_no_hud"]
+WALK_STEPS = START + ["course", "stairs", "slab", "gate", "door", "snow", "farmland", "soul_sand",
+                      "ladder", "landing", "boat_enter", "boat_ride", "boat_exit", "final"]
+STEPS = START + ["walk_forward", "look_around",
+                 "inventory", "chat", "emote", "msg", "chain", "break_block", "place_block", "final"]
 VIEWS = ("start", "walk", "look", "inventory", "chat", "break_and_place")
 
 
@@ -76,7 +79,7 @@ def positions_after_join(trace, username, server, online):
     return count - 1 if count else None
 
 
-def lane_summary(folder: Path, label: str, traced=None) -> tuple[dict, tuple[str, bool, bool] | None]:
+def lane_summary(folder: Path, label: str, traced=None, session="smoke") -> tuple[dict, tuple[str, bool, bool] | None]:
     text = server_log(folder)
     incomplete = (folder / "server-log-error.txt").exists()
     lines = text.splitlines() if not incomplete and text.strip() else []
@@ -93,6 +96,8 @@ def lane_summary(folder: Path, label: str, traced=None) -> tuple[dict, tuple[str
         return {"ok": False, "errors": ["invalid report"], "movement": movement}, None
 
     errors = ["incomplete server log"] if incomplete else []
+    if session not in ("smoke", "walk") or data.get("session", "smoke") != session:
+        errors.append("wrong session")
     server = SERVERS[label]
     proxy = data.get("address") == f"proxy-{server}:25565"
     if traced is not None and proxy != traced:
@@ -122,14 +127,18 @@ def lane_summary(folder: Path, label: str, traced=None) -> tuple[dict, tuple[str
     elif proxy and isinstance(username, str):
         traces = list((folder / "traces").glob("*.jsonl"))
         if len(traces) != 1:
-            errors.append("expected exactly one smoke trace")
+            errors.append(f"expected exactly one {session} trace")
         else:
             movement["player_position_after_join"] = positions_after_join(traces[0], username, server, online)
-            try:
-                verify_placement(traces[0], username, server=server, online=online, steps=data.get("steps"))
-            except ValueError as error:
-                errors.append(f"invalid smoke trace: {error}")
-    expected = (["register_player"] if online is True else []) + STEPS
+            if session == "walk":
+                if movement["player_position_after_join"] is None:
+                    errors.append("invalid walk trace or missing join teleport")
+            else:
+                try:
+                    verify_placement(traces[0], username, server=server, online=online, steps=data.get("steps"))
+                except ValueError as error:
+                    errors.append(f"invalid smoke trace: {error}")
+    expected = (["register_player"] if online is True else []) + (WALK_STEPS if session == "walk" else STEPS)
     steps = data.get("steps")
     failed = []
     if not isinstance(steps, list) or not all(isinstance(s, dict) and isinstance(s.get("step"), str) for s in steps):
@@ -152,10 +161,12 @@ def lane_summary(folder: Path, label: str, traced=None) -> tuple[dict, tuple[str
         warnings = []
     lane = {"ok": not (errors or failed or disconnects), "failed_steps": failed, "errors": errors, "movement": movement,
             "log_warnings": len(warnings), "disconnects": disconnects, "resources": data.get("resources")}
+    if session == "walk":
+        lane.update(session=session, steps=steps)
     return lane, (username, online, proxy) if lane["ok"] else None
 
 
-def summarize(run: Path, labels: list[str], status: int, *, traced=None) -> dict:
+def summarize(run: Path, labels: list[str], status: int, *, traced=None, session="smoke") -> dict:
     summary = {"run": str(run), "servers": {}, "compare": {}, "status": status, "ok": False}
     if (not isinstance(labels, list) or not all(isinstance(label, str) and label in SERVERS for label in labels)
             or len(set(labels)) != len(labels) or set(labels) not in (
@@ -164,14 +175,14 @@ def summarize(run: Path, labels: list[str], status: int, *, traced=None) -> dict
         return summary
     identities = set()
     for label in labels:
-        lane, identity = lane_summary(run / label, label, traced)
+        lane, identity = lane_summary(run / label, label, traced, session)
         summary["servers"][label] = lane
         if identity is not None:
             identities.add(identity)
     if len(identities) > 1:
         summary["errors"] = ["different player names, online modes or connection modes"]
     if len(labels) == 2:
-        for view in VIEWS:
+        for view in (("start",) if session == "walk" else VIEWS):
             for suffix in ("", "-no-hud"):
                 name = f"fixed-{view}{suffix}"
                 item = run / f"compare-{name}.json"
@@ -202,7 +213,7 @@ def lane_labels(lanes: list[str]) -> list[str]:
 if __name__ == "__main__":
     folder = Path(sys.argv[1])
     result = summarize(folder, lane_labels(sys.argv[3:]), int(sys.argv[2]),
-                       traced=os.environ.get("CLIENT_TRACE", "1") != "0")
+                       session=os.environ.get("CLIENT_SESSION") or "smoke", traced=os.environ.get("CLIENT_TRACE", "1") != "0")
     text = json.dumps(result, indent=2)
     (folder / "report.json").write_text(text + "\n")
     print(text)

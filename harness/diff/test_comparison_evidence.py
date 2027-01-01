@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -156,6 +157,29 @@ class ComparisonEvidenceTest(unittest.TestCase):
                     self.assertEqual([(Path(c.args[1]).parent.name, c.args[0]) for c in worlds.call_args_list], expected)
                     self.assertEqual("--self" in compare.call_args.args[0], self_test)
 
+    def test_parallel_lanes_join_before_propagating_a_failure(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        source = root / "demo.json"
+        source.write_text('{"steps":[]}')
+        args = SimpleNamespace(scenarios=[str(source)], servers="java-ref,coagulate", self=False,
+                               lab_profile=None, verbose=False, current_services=set())
+        both = Barrier(2, timeout=5)
+
+        def start(server, env):
+            both.wait()
+            if server == "java-ref":
+                raise TimeoutError("startup deadline")
+
+        with (patch.object(orchestrate, "compose"), patch.object(orchestrate.render, "render"),
+              patch.object(orchestrate, "fresh_server", side_effect=start),
+              patch.object(orchestrate, "run_client") as client,
+              patch.object(orchestrate, "save_server_log") as logs,
+              self.assertRaisesRegex(TimeoutError, "startup deadline")):
+            orchestrate.run_locked(args, str(root / "out"), {"COAGULATE_PARALLEL_LANES": "1"})
+        self.assertEqual(args.current_services, set(orchestrate.SERVERS))
+        self.assertEqual(client.call_args.args[1:3], ("coagulate", "coagulate"))
+        self.assertCountEqual([call.args[1] for call in logs.call_args_list], orchestrate.SERVERS)
+
     def test_only_startup_failures_can_have_current_container_logs(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         source = root / "demo.json"
@@ -174,7 +198,7 @@ class ComparisonEvidenceTest(unittest.TestCase):
                 if command[0] == failure:
                     raise RuntimeError(f"{failure} failed")
                 if command[0] == "logs":
-                    options["log_file"].write(b"CURRENT" if "up" in calls else b"PREVIOUS")
+                    options["log_file"].write(b"coagulate-1 | CURRENT" if "up" in calls else b"PREVIOUS")
 
             with (self.subTest(failure=failure), patch.object(orchestrate, "compose", side_effect=compose),
                   patch.object(orchestrate.render, "render", return_value="test"),
@@ -190,7 +214,8 @@ class ComparisonEvidenceTest(unittest.TestCase):
                     self.assertNotIn("logs", calls)
                     self.assertFalse((lane / "server.log").exists())
                 else:
-                    self.assertEqual((lane / "server.log").read_bytes(), b"CURRENT")
+                    self.assertEqual((lane / "server.log").read_bytes(), b"coagulate-1 | CURRENT")
+                    self.assertFalse((lane / "server-log-error.txt").exists())
 
     def test_server_logs_are_saved_before_each_lane_is_replaced(self):
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -210,7 +235,7 @@ class ComparisonEvidenceTest(unittest.TestCase):
         def compose(*command, **options):
             if command[0] == "logs":
                 calls.append(("log", command[-1]))
-                options["log_file"].write(f"log {len(calls)}".encode())
+                options["log_file"].write(f"{command[-1]}-1 | log {len(calls)}".encode())
             elif "diff-runner" in command:
                 lane = out / "demo" / Path(command[-1]).name
                 lane.mkdir()
@@ -229,7 +254,9 @@ class ComparisonEvidenceTest(unittest.TestCase):
         self.assertEqual(calls, [(action, server) for server in ("java-ref", "java-ref", "coagulate")
                                  for action in ("start", "log")])
         for number, label in enumerate(labels, 1):
-            self.assertEqual((out / "demo" / label / "server.log").read_text(), f"log {number * 2}")
+            lane = out / "demo" / label
+            self.assertEqual((lane / "server.log").read_text(), f"{calls[number * 2 - 1][1]}-1 | log {number * 2}")
+            self.assertFalse((lane / "server-log-error.txt").exists())
 
     def test_empty_server_log_is_marked_incomplete(self):
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -239,6 +266,17 @@ class ComparisonEvidenceTest(unittest.TestCase):
                 orchestrate.save_server_log(lane, server, {})
                 self.assertEqual((lane / "server.log").read_bytes(), b"")
                 self.assertIn("empty", (lane / "server-log-error.txt").read_text())
+
+    def test_compose_noise_is_not_server_output(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        for index, text in enumerate((b"WARN[0000] Compose warning", b" \t\n", b"java-ref-1 | \r\n",
+                                      b"coagulate-1 | output", b"java-ref-2 | output")):
+            lane = root / str(index)
+            with self.subTest(text=text), patch.object(orchestrate, "compose") as compose:
+                compose.side_effect = lambda *args, log_file, **kwargs: log_file.write(text)
+                orchestrate.save_server_log(lane, "java-ref", {})
+                self.assertEqual((lane / "server.log").read_bytes(), text)
+                self.assertEqual((lane / "server-log-error.txt").exists(), index != 4)
 
     def test_log_timeout_retains_partial_output_after_deadline(self):
         lane = Path(self.enterContext(TemporaryDirectory())) / "coagulate"

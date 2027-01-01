@@ -82,6 +82,9 @@ def sample(rcon: Rcon, started: float, bots: list, walkers: list) -> dict:
     result = {"t": round(time.monotonic() - started, 1), "bots": len(bots),
               "swarm_cpu_s": round(times.user + times.system, 2)}
     reply = rcon.command("tick query")
+    # The game time over the sample times gives the achieved tick rate; 'tick query' gives only durations.
+    clock = re.fullmatch(r"The game time is (\d+) tick\(s\)", rcon.command("time query gametime"))
+    result["game_time"] = int(clock.group(1)) if clock else None
     result["alive"] = sum(1 for bot in bots if bot.alive())
     result["tick"] = parse_tick_query(reply)
     if result["tick"] is None:

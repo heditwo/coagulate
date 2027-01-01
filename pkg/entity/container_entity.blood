@@ -1,8 +1,6 @@
 // ContainerEntity of chest minecarts, hopper minecarts and chest boats: the items in their saved
 // form (`Items` of `VehicleContainer.saved`), the Container access that hoppers use, the drop of
 // the contents on removal, and the item pickup of hopper minecarts (MinecartHopper.suckInItems).
-// TODO(loot): vanilla unpacks the loot table on each item access; a container with a loot table
-// reads as empty here and keeps the table.
 namespace entity
 
 /// The `lootTable`, `lootTableSeed` and `itemStacks` of a ContainerEntity, kept as vanilla saves them
@@ -88,18 +86,6 @@ pub fn read_container_entity(mut e: Entity, c: nbt.Compound) {
     set_contents(mut e, move k)
 }
 
-/// `ItemStack.getMaxStackSize`: the `max_stack_size` component, else the item default.
-priv fn container_stack_max(st: component.Stack) -> i32 {
-    let kind = vanilla.Registry.DATA_COMPONENT_TYPE.entry_id("max_stack_size") ?? 0
-    for en in st.patch {
-        if en.kind != kind { continue }
-        if en.value is .Some(v) {
-            if codec_int(v) is .Some(n) { return n }
-        }
-    }
-    (vanilla.item.max_stack_size(st.item) ?? 64).to_i32()
-}
-
 /// `ContainerHelper.loadAllItems` into `size` slots.
 pub fn container_items_of(t: Option<view nbt.Tag>, size: i32) -> Vec<component.Stack> {
     let out: Vec<component.Stack> = [component.Stack.empty() for _ in 0..size.to_u64()]
@@ -154,7 +140,7 @@ pub fn container_entity_item(e: Entity, slot: i32) -> component.Stack {
 pub fn set_container_entity_item(mut e: Entity, slot: i32, st: component.Stack) {
     let items = container_entity_items(e)
     if slot < 0 || slot.to_u64() >= items.len() { return }
-    let max = container_stack_max(st)
+    let max = stack_max_size(st)
     items[slot.to_u64()] = if st.count > max { st.with_count(max) } else { st }
     set_container_entity_items(mut e, items)
 }
@@ -180,11 +166,11 @@ pub fn add_to_container_entity(mut e: Entity, st: component.Stack) -> component.
         if rest.is_empty() { break }
         let current = items[i].clone()
         if current.is_empty() {
-            let max = container_stack_max(rest)
+            let max = stack_max_size(rest)
             items[i] = if rest.count > max { rest.with_count(max) } else { rest.clone() }
             rest = component.Stack.empty()
-        } else if current.count <= container_stack_max(current) && component.same_item_same_components(current, rest) {
-            let n = std.num.min(rest.count, container_stack_max(rest) - current.count)
+        } else if current.count <= stack_max_size(current) && component.same_item_same_components(current, rest) {
+            let n = std.num.min(rest.count, stack_max_size(rest) - current.count)
             if n > 0 {
                 rest = rest.with_count(rest.count - n)
                 items[i] = current.with_count(current.count + n)
@@ -222,6 +208,48 @@ pub fn EntityWorld.set_container_items_from_block(mut w: EntityWorld, id: i32, i
 
 // ---- Removal ----
 
+/// `ContainerEntity.unpackChestVehicleLootTable(player)`: the table leaves the entity, then
+/// LootTable.fill with the CHEST parameters at the entity position (the player as THIS_ENTITY, with
+/// its luck) puts the loot into the empty slots. A seed of 0 takes the table's random sequence or
+/// the level random. Vanilla runs it before every item access; the player criterion
+/// (player_generates_container_loot) is the caller's.
+pub fn EntityWorld.unpack_container_loot(mut w: EntityWorld, mut e: Entity, player: Option<PlayerInfo>) {
+    let .Some(k) = contents_of(e) else { return }
+    if !k.has_loot_table { return }
+    let table = k.saved.get_str("LootTable") ?? ""
+    let seed = k.saved.get_i64("LootTableSeed") ?? 0
+    let emptied = VehicleContainer { dropped: k.dropped }
+    emptied.saved.put("Items", nbt.Tag.empty_list(.End))
+    set_contents(mut e, move emptied)
+    if table.is_empty() { return }
+    let ctx = loot.Context { data: w.loot_registries.clone(), origin: .Some(loot.Pos3 { x: e.pos.x, y: e.pos.y, z: e.pos.z }) }
+    if player is .Some(p) {
+        ctx.this_entity = .Some(w.player_loot_info(p))
+        ctx.luck = p.luck
+    }
+    let sequence: Option<str> = if seed != 0 { .None } else { loot.table_random_sequence_in(w.loot_registries.clone(), table) }
+    ctx.random = if seed != 0 {
+        loot.Random.new(seed)
+    } else {
+        match sequence {
+            .Some(key) => w.loot_env.sequences.take(key, w.loot_env.world_seed),
+            .None => loot.Random.from_legacy(w.random),
+        }
+    }
+    let sch = w.take_schemas()
+    let stacks = loot.get_table_items(sch, table, mut ctx)
+    let items = container_entity_items(e)
+    let placements = gameplay.fill_placements(sch, items, stacks, mut ctx.random)
+    w.put_schemas(sch)
+    if seed == 0 {
+        match sequence {
+            .Some(key) => w.loot_env.sequences.put(key, ctx.random),
+            .None => w.random = ctx.random.legacy,
+        }
+    }
+    for pl in placements { set_container_entity_item(mut e, pl.0.to_i32(), pl.1.clone()) }
+}
+
 /// `chestVehicleRemoved`: a container entity that is killed or discarded drops its contents
 /// (`Containers.dropContents`), which empties it. Call it after the removal is set.
 pub fn EntityWorld.container_entity_removed(mut w: EntityWorld, mut e: Entity) {
@@ -229,6 +257,8 @@ pub fn EntityWorld.container_entity_removed(mut w: EntityWorld, mut e: Entity) {
     if k.dropped || !w.env.entity_drops { return }
     let .Some(r) = e.removed else { return }
     if !r.should_destroy() { return }
+    // Containers.dropContents reads each slot through getItem, which unpacks the loot first.
+    w.unpack_container_loot(mut e, .None)
     for st in container_entity_items(e) { w.drop_item_stack(e.pos, st) }
     set_container_entity_items(mut e, [])
     let after = contents_of(e) ?? k
@@ -262,22 +292,18 @@ priv fn EntityWorld.drop_item_stack(mut w: EntityWorld, at: core.Vec3, st: compo
 // ---- Hopper minecart pickup ----
 
 /// The block entity types that are a `Container`, and the composter (`WorldlyContainerHolder`).
-priv fn is_block_container(state: u32) -> bool {
-    let b = block_of(state)
+priv fn is_block_container(mut lvl: world.Level, x: i32, y: i32, z: i32) -> bool {
+    let b = block_of(block(mut lvl, x, y, z))
     if b == vanilla.id.block.COMPOSTER { return true }
-    let kind = world.kind_of(vanilla.Registry.BLOCK.entry_name(b) ?? "") ?? ""
-    let containers: Vec<str> = [
-        "minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel", "minecraft:furnace", "minecraft:blast_furnace",
-        "minecraft:smoker", "minecraft:hopper", "minecraft:dispenser", "minecraft:dropper", "minecraft:brewing_stand",
-        "minecraft:jukebox", "minecraft:chiseled_bookshelf", "minecraft:decorated_pot", "minecraft:crafter",
-        "minecraft:shulker_box", "minecraft:shelf",
-    ]
-    containers.contains(kind)
+    if vanilla.block.block_entity_type(b).is_none() { return false }
+    let .Some(be) = lvl.block_entity(x, y, z) else { return false }
+    world.container_kind_size(be.kind) > 0 || be.kind == "minecraft:jukebox" || be.kind == "minecraft:chiseled_bookshelf"
+        || be.kind == "minecraft:decorated_pot" || be.kind == "minecraft:shelf"
 }
 
 /// `MinecartHopper.tryConsumeItems` after the minecart tick.
 pub fn EntityWorld.hopper_minecart_consume(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity) needs { blocks.Host } {
-    if e.is_removed() || !mc_state(e).hopper_enabled || container_entity_has_loot_table(e) { return }
+    if e.is_removed() || !mc_state(e).hopper_enabled { return }
     let _ = w.hopper_minecart_suck(mut lvl, mut bcx, mut e)
 }
 
@@ -297,7 +323,14 @@ priv fn EntityWorld.hopper_suck_from_above(mut w: EntityWorld, mut lvl: world.Le
     let y = e.pos.y + 0.5
     let z = e.pos.z
     let (bx, by, bz) = (floor(x), floor(y + 1.0), floor(z))
-    if is_block_container(block(mut lvl, bx, by, bz)) {
+    if is_block_container(mut lvl, bx, by, bz) {
+        if container_entity_has_loot_table(e) {
+            w.before_block_code(mut lvl, e)
+            let offered = gameplay.hopper_source_offers_item(mut bcx, mut lvl, bx, by, bz)
+            w.borrow_random(lvl)
+            if !offered { return false }
+            w.unpack_container_loot(mut e, .None)
+        }
         w.before_block_code(mut lvl, e)
         let moved = blocks.GameplayHost.hopper_minecart_take(mut bcx, mut lvl, bx, by, bz, e.id)
         w.borrow_random(lvl)
@@ -323,16 +356,25 @@ priv fn EntityWorld.hopper_suck_from_above(mut w: EntityWorld, mut lvl: world.Le
         let pick = sources[w.random.next_int_bound(sources.len().to_i32()).to_u64()]
         let .Some(source) = w.take(pick) else { return false }
         let taken = false
+        w.unpack_container_loot(mut source, .None)
         if !container_entity_has_loot_table(source) {
             for slot in 0..container_entity_size(source) {
                 let st = container_entity_item(source, slot)
                 if st.is_empty() { continue }
                 let one = remove_container_entity_item(mut source, slot, 1)
+                w.unpack_container_loot(mut e, .None)
                 if add_to_container_entity(mut e, one).is_empty() {
                     taken = true
                     break
                 }
-                set_container_entity_item(mut source, slot, st)
+                if st.count == 1 {
+                    set_container_entity_item(mut source, slot, st)
+                } else {
+                    // A failed split restores the original count without applying the slot limit.
+                    let items = container_entity_items(source)
+                    items[slot.to_u64()] = st.clone()
+                    set_container_entity_items(mut source, items)
+                }
             }
         }
         w.put(source)
@@ -353,7 +395,9 @@ priv fn EntityWorld.hopper_take_item_entity(mut w: EntityWorld, mut e: Entity, i
         w.put(item)
         return false
     }
-    let rest = add_to_container_entity(mut e, item_stack(item))
+    let stack = item_stack(item)
+    if !stack.is_empty() { w.unpack_container_loot(mut e, .None) }
+    let rest = add_to_container_entity(mut e, stack)
     let all = rest.is_empty()
     item.data.set(item_data_item(), DataValue.ItemStack(rest))
     if all { item.discard() }

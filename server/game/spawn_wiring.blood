@@ -10,6 +10,7 @@ pub struct DimensionSpawnRules {
     pub block_light_limit: i32 = 0
     pub light_min: i32 = 0
     pub light_max: i32 = 7
+    pub light_constant: bool = false
     pub has_fixed_time: bool = false
     pub has_default_clock: bool = false
 }
@@ -25,12 +26,27 @@ pub fn dimension_spawn_rules(dimension_type: str) -> DimensionSpawnRules {
         if v.as_i64() is .Some(n) {
             r.light_min = n.to_i32()
             r.light_max = n.to_i32()
+            r.light_constant = true
         } else {
-            if v.get_view("min_inclusive") is .Some(lo) {
-                if lo.as_i64() is .Some(n) { r.light_min = n.to_i32() }
+            let constant = false
+            if v.get_view("type") is .Some(t) {
+                if (t.as_str() ?? "") == "minecraft:constant" { constant = true }
             }
-            if v.get_view("max_inclusive") is .Some(hi) {
-                if hi.as_i64() is .Some(n) { r.light_max = n.to_i32() }
+            if constant {
+                if v.get_view("value") is .Some(c) {
+                    if c.as_i64() is .Some(n) {
+                        r.light_min = n.to_i32()
+                        r.light_max = n.to_i32()
+                        r.light_constant = true
+                    }
+                }
+            } else {
+                if v.get_view("min_inclusive") is .Some(lo) {
+                    if lo.as_i64() is .Some(n) { r.light_min = n.to_i32() }
+                }
+                if v.get_view("max_inclusive") is .Some(hi) {
+                    if hi.as_i64() is .Some(n) { r.light_max = n.to_i32() }
+                }
             }
         }
     }
@@ -65,6 +81,7 @@ pub fn World.spawn_light(mut w: World, li: u64) -> entity.SpawnLight {
         monster_block_light_limit: r.block_light_limit,
         monster_light_min: r.light_min,
         monster_light_max: r.light_max,
+        monster_light_constant: r.light_constant,
         thundering: world.Level.is_thundering(w.levels[li].level),
         surface_slime_spawn_chance: slime,
         spawn_point: if w.levels[li].level.dimension.id is .Overworld { entity.v3(w.core.spawn_x.to_f64(), w.core.spawn_y.to_f64(), w.core.spawn_z.to_f64()) } else { entity.v3(1000000000.0, 0.0, 1000000000.0) },
@@ -100,7 +117,22 @@ priv fn World.restore_light(mut w: World, li: u64, move eng: light.Engine) {
 /// ServerLevel.canSpawnEntitiesInChunk: the chunk is entity-ticking and inside the world border.
 pub fn World.can_spawn_entities_in_chunk(w: World, li: u64, cx: i32, cz: i32) -> bool {
     if !w.levels[li].chunks.map.is_entity_ticking(cx, cz) { return false }
+    // ChunkMap.prepareEntityTickingChunk waits for the full 5 by 5 area.
+    for dz in -2i32..=2 {
+        for dx in -2i32..=2 {
+            if !w.levels[li].chunks.map.is_full(cx + dx, cz + dz) { return false }
+        }
+    }
     w.levels[li].level.border.is_within_bounds((cx * 16).to_f64(), (cz * 16).to_f64()) && w.levels[li].level.border.is_within_bounds((cx * 16 + 15).to_f64(), (cz * 16 + 15).to_f64())
+}
+
+// Nearby spawn attempts check the same holders many times before the next chunk update.
+priv fn World.spawn_ready_this_tick(mut w: World, li: u64, cx: i32, cz: i32) -> bool {
+    let key = world.chunk_key(cx, cz)
+    if w.levels[li].spawn_ready.lookup(key) is .Some(ready) { return ready }
+    let ready = w.can_spawn_entities_in_chunk(li, cx, cz)
+    w.levels[li].spawn_ready.insert(key, ready)
+    ready
 }
 
 /// NaturalSpawner.createState and getFilteredSpawningCategories for this tick.
@@ -109,6 +141,7 @@ pub fn World.spawn_state_tick(mut w: World, li: u64) {
     w.sync_entity_env()
     w.levels[li].entities.game_time = w.levels[li].level.game_time
     let spawnable = w.natural_spawn_chunk_count(li).to_i32()
+    w.levels[li].spawn_ready = Map.new()
     // The chunks that the entity chunk getter sees: a full chunk in the level.
     let loaded: Set<i64> = Set.new()
     for key in w.levels[li].chunks.map.holders.keys_view() {
@@ -116,7 +149,7 @@ pub fn World.spawn_state_tick(mut w: World, li: u64) {
     }
     let state = w.levels[li].entities.create_spawn_state(mut w.levels[li].level, spawnable, { cx: i32, cz: i32 => loaded.contains(world.chunk_key(cx, cz)) })
     let categories: Vec<u32> = if w.core.rules.flag("spawn_mobs") {
-        entity.filtered_spawning_categories(state, w.levels[li].spawn_enemies, w.core.game_time % 400 == 0)
+        entity.filtered_spawning_categories(state, w.levels[li].spawn_enemies, w.levels[li].level.game_time % 400 == 0)
     } else {
         []
     }
@@ -129,17 +162,25 @@ pub fn World.spawn_state_tick(mut w: World, li: u64) {
 pub fn World.spawn_chunk_tick(mut w: World, li: u64, cx: i32, cz: i32) {
     let categories = w.levels[li].spawn_categories.clone()
     if categories.is_empty() { return }
-    if !w.can_spawn_entities_in_chunk(li, cx, cz) { return }
+    // Most chunks fail the local mob cap: skip the light, heightmap and structure setup for them.
+    let open = match w.levels[li].spawn_state {
+        .Some(s) => w.levels[li].entities.can_spawn_any_local(s, categories.view_of(), cx, cz),
+        .None => false,
+    }
+    if !open { return }
+    if !w.spawn_ready_this_tick(li, cx, cz) { return }
     w.ensure_spawn_structures(li, cx, cz)
     let none: Option<entity.SpawnState> = .None
     let .Some(s0) = std.mem.replace(mut w.levels[li].spawn_state, none) else { return }
     let s = s0
-    let sl = entity.SpawnLevel { light: w.spawn_light(li) }
-    let min_y = w.levels[li].level.dimension.min_y
-    w.levels[li].entities.env.local_time = match w.levels[li].level.chunks.get_view(world.chunk_key(cx, cz)) {
-        .Some(c) => c.inhabited_time,
-        .None => 0,
+    let sl = entity.SpawnLevel { light: w.spawn_light(li), inhabited: Map.with_capacity(49) }
+    for dz in -3i32..=3 {
+        for dx in -3i32..=3 {
+            let key = world.chunk_key(cx + dx, cz + dz)
+            if w.levels[li].level.chunks.get_view(key) is .Some(c) { sl.inhabited.insert(key, c.inhabited_time) }
+        }
     }
+    let min_y = w.levels[li].level.dimension.min_y
     // spawn_for_chunk asks for the top block only inside its own chunk, so the chunk's 256
     // WORLD_SURFACE columns are read once.
     let air = w.levels[li].level.air
@@ -148,14 +189,12 @@ pub fn World.spawn_chunk_tick(mut w: World, li: u64, cx: i32, cz: i32) {
         .None => Vec.filled(256, min_y),
     }
     // the chunk neighbourhood whose entity spawning the spawn attempts can ask for
-    let ticking: Set<i64> = Set.new()
     for dz in -3i32..=3 {
         for dx in -3i32..=3 {
-            let tx = cx + dx
-            let tz = cz + dz
-            if w.can_spawn_entities_in_chunk(li, tx, tz) { let _ = ticking.insert(world.chunk_key(tx, tz)) }
+            let _ = w.spawn_ready_this_tick(li, cx + dx, cz + dz)
         }
     }
+    let ready = std.mem.take(mut w.levels[li].spawn_ready)
     let eng = w.take_light(li)
     w.take_entity_ids(li)
     w.levels[li].entities.spawn_for_chunk(
@@ -168,8 +207,9 @@ pub fn World.spawn_chunk_tick(mut w: World, li: u64, cx: i32, cz: i32) {
         { x: i32, z: i32 => heights[((x & 15) + (z & 15) * 16).to_u64()] },
         { x: i32, y: i32, z: i32 => eng.sky_light(x, y, z).to_i32() },
         { x: i32, y: i32, z: i32 => eng.block_light(x, y, z).to_i32() },
-        { x: i32, z: i32 => ticking.contains(world.chunk_key(x, z)) },
+        { x: i32, z: i32 => x >= cx - 3 && x <= cx + 3 && z >= cz - 3 && z <= cz + 3 && (ready.lookup(world.chunk_key(x, z)) ?? false) },
     )
+    w.levels[li].spawn_ready = ready
     w.give_entity_ids(li)
     w.restore_light(li, move eng)
     w.levels[li].spawn_state = .Some(s)
@@ -242,17 +282,17 @@ priv fn World.trader_candidates(w: World, li: u64) -> Vec<(i32, i32, Vec<bool>)>
 /// reference: StructureManager.getStructureWithPieceAt(pos, StructureTags.CATS_SPAWN_IN). CatSpawner
 /// picks its position within 31 blocks of a player, so the chunk neighbourhood is 2 chunks around
 /// each player chunk.
-priv fn World.cat_structure_boxes(mut w: World, li: u64) -> Vec<worldgen.BBox> {
-    let names = vanilla.data.tag("worldgen/structure", "cats_spawn_in")
+priv fn World.cat_structure_boxes(mut w: World, li: u64) -> Vec<(i32, i32, worldgen.BBox)> {
+    let names = w.gameplay.loot_registries.tag("minecraft:worldgen/structure", "minecraft:cats_spawn_in") ?? vanilla.data.tag("worldgen/structure", "cats_spawn_in")
     if names.is_empty() { return [] }
     let dim = w.levels[li].key.clone()
-    let .Some(held) = w.worldgen.remove(dim.clone()) else { return [] }
+    let .Some(held) = w.take_pipeline(dim.clone()) else { return [] }
     let p = held
-    let out: Vec<worldgen.BBox> = []
-    for pl in w.players {
-        if pl.level != li { continue }
-        let pcx = core.floor(pl.x) >> 4
-        let pcz = core.floor(pl.z) >> 4
+    let out: Vec<(i32, i32, worldgen.BBox)> = []
+    for pl in w.levels[li].entities.players {
+        if pl.dead || pl.health <= 0.0 { continue }
+        let pcx = core.floor(pl.pos.x) >> 4
+        let pcz = core.floor(pl.pos.z) >> 4
         for dz in -2i32..=2 {
             for dx in -2i32..=2 {
                 let cx = pcx + dx
@@ -263,32 +303,33 @@ priv fn World.cat_structure_boxes(mut w: World, li: u64) -> Vec<worldgen.BBox> {
                     for source in p.wg.referenced_sources(si, cx, cz) {
                         for s in p.wg.starts(source.0, source.1) {
                             if s.structure != si { continue }
-                            for piece in s.pieces { out.push(piece.bb) }
+                            // A saved chunk can lack a reference that its neighbour has.
+                            for piece in s.pieces { out.push((cx, cz, piece.bb)) }
                         }
                     }
                 }
             }
         }
     }
-    w.worldgen.insert(dim, move p)
+    w.put_pipeline(dim, move p)
     out
 }
 
-/// The structure starts that natural spawning asks about, for the 5 x 5 chunks around a spawning
-/// chunk (a spawn group moves at most 20 blocks from its start: four steps of up to 5). Each chunk is listed once
-/// while it stays loaded: its references do not change after STRUCTURE_REFERENCES. Only the
-/// fortress (isInNetherFortressBounds) and structures with spawn_overrides (ChunkGenerator.getMobsAt)
-/// are listed, in structure registry order.
+/// The structure starts that natural spawning asks about, for the 7 x 7 chunks around a spawning
+/// chunk (a spawn group of up to 8 moves at most 40 blocks from its start: eight steps of up to 5).
+/// Each chunk is listed once while it stays loaded: its references do not change after
+/// STRUCTURE_REFERENCES. Only the fortress (isInNetherFortressBounds) and structures with
+/// spawn_overrides (ChunkGenerator.getMobsAt) are listed, in structure registry order.
 pub fn World.ensure_spawn_structures(mut w: World, li: u64, cx: i32, cz: i32) {
     let missing: Vec<(i32, i32)> = []
-    for dx in -2i32..=2 {
-        for dz in -2i32..=2 {
+    for dx in -3i32..=3 {
+        for dz in -3i32..=3 {
             if !w.levels[li].level.has_spawn_structures(cx + dx, cz + dz) { missing.push((cx + dx, cz + dz)) }
         }
     }
     if missing.is_empty() { return }
     let dim = w.levels[li].key.clone()
-    let .Some(held) = w.worldgen.remove(dim.clone()) else {
+    let .Some(held) = w.take_pipeline(dim.clone()) else {
         for (x, z) in missing { w.levels[li].level.set_spawn_structures(x, z, []) }
         return
     }
@@ -317,14 +358,12 @@ pub fn World.ensure_spawn_structures(mut w: World, li: u64, cx: i32, cz: i32) {
         }
         w.levels[li].level.set_spawn_structures(x, z, starts)
     }
-    w.worldgen.insert(dim, move p)
+    w.put_pipeline(dim, move p)
 }
 
-priv fn time_since_rest_of(rests: Vec<(i32, i32)>, id: i32) -> i32 {
-    for e in rests {
-        if e.0 == id { return e.1 }
-    }
-    0
+priv fn time_since_rest_of(players: Map<u64, gameplay.PlayerState>, id: i32) -> i32 {
+    let .Some(p) = players.get_view(id.to_u64()) else { return 0 }
+    p.stats.value(gameplay.Stat.custom("time_since_rest"))
 }
 
 /// ServerLevel.tickCustomSpawners (the custom spawners, in vanilla's order): PhantomSpawner,
@@ -343,27 +382,21 @@ pub fn World.custom_spawners_tick(mut w: World, li: u64) {
     let light = w.spawn_light(li)
     let has_sky_light = w.levels[li].level.dimension.has_skylight
     let bright_outside = w.levels[li].entities.env.bright_outside
-    let rests: Vec<(i32, i32)> = []
-    for p in w.players {
-        let v: i32 = match w.gameplay.players.get_view(p.entity_id.to_u64()) {
-            .Some(gp) => gp.stats.value(gameplay.Stat.custom("time_since_rest")),
-            .None => 0,
-        }
-        rests.push((p.entity_id, v))
-    }
     let eng = w.take_light(li)
     w.take_entity_ids(li)
 
     // PhantomSpawner.
     let ph = std.mem.replace(mut w.levels[li].phantom_spawner, entity.PhantomSpawner {})
+    let players = std.mem.replace(mut w.gameplay.players, Map.new())
     w.levels[li].entities.tick_phantom_spawner(
         mut w.levels[li].level,
         mut ph,
         entity.PhantomSpawnLevel { spawn_phantoms: phantoms, has_sky_light: has_sky_light },
         enemies,
-        { id: i32 => time_since_rest_of(rests, id) },
+        { id: i32 => time_since_rest_of(players, id) },
         { pos: core.BlockPos => eng.sky_light(pos.x, pos.y, pos.z).to_i32() },
     )
+    w.gameplay.players = players
     w.levels[li].phantom_spawner = ph
 
     // PatrolSpawner: candidates are only needed on the tick the countdown fires in daylight.
@@ -391,9 +424,10 @@ pub fn World.custom_spawners_tick(mut w: World, li: u64) {
 
     // CatSpawner: the structure boxes are only needed on the tick the countdown fires.
     let cs = std.mem.replace(mut w.levels[li].cat_spawner, entity.CatSpawner {})
-    let cat_boxes: Vec<worldgen.BBox> = if cs.next_tick <= 1 { w.cat_structure_boxes(li) } else { [] }
+    let cat_boxes: Vec<(i32, i32, worldgen.BBox)> = if cs.next_tick <= 1 { w.cat_structure_boxes(li) } else { [] }
     w.levels[li].entities.tick_cat_spawner(mut w.levels[li].level, mut cs, { pos: core.BlockPos =>
-        for b in cat_boxes {
+        for (cx, cz, b) in cat_boxes {
+            if cx != (pos.x >> 4) || cz != (pos.z >> 4) { continue }
             if worldgen.BBox.is_inside(b, worldgen.Pos.of(pos.x, pos.y, pos.z)) { return true }
         }
         false

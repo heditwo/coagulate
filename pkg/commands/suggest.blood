@@ -56,8 +56,8 @@ priv fn SugBuilder.add(mut b: SugBuilder, text: str) {
 
 /// SuggestionsBuilder.suggest(int).
 priv fn SugBuilder.add_int(mut b: SugBuilder, v: i32) {
+    // The integer overload also offers the current value.
     let text = "$v"
-    if text == b.remaining { return }
     b.out.push(SugItem { start: b.start, end: b.input.len(), text, tooltip: .None, num: .Some(v) })
 }
 
@@ -73,11 +73,13 @@ priv fn SugBuilder.take_from(mut b: SugBuilder, move other: SugBuilder) {
 /// Answers a command suggestion request of a player as the vanilla server does: `command` is the
 /// text of the packet (with or without the leading `/`) and the suggestions are for its end.
 /// None means that vanilla sends no reply (a provider failed with an unchecked exception).
-pub fn suggest<H: Host>(h: H, mut st: State, tree: Tree, src: Source, command: str) -> Option<Suggestions> {
+pub fn suggest<H: Host>(mut h: H, mut st: State, tree: Tree, src: Source, command: str) -> Option<Suggestions> {
     let skip: u64 = if command.len() > 0 && command.byte(0) == '/' { 1 } else { 0 }
     let r = Reader { s: command.clone(), cursor: skip }
     let root = Context { root: 0, range_start: skip, range_end: skip }
-    let parsed = parse_nodes(tree, 0, mut r, root, src.env())
+    let env = src.env()
+    env.data = h.loot_registries()
+    let parsed = parse_nodes(tree, 0, mut r, root, env)
     let cursor = command.len()
     let (ctx, parent, at) = suggestion_context(parsed.context, cursor)
     let start = std.num.min(at, cursor)
@@ -85,7 +87,7 @@ pub fn suggest<H: Host>(h: H, mut st: State, tree: Tree, src: Source, command: s
     for child in vanilla.command.children(parent) {
         if !vanilla.command.is_sent(child) { continue }
         let b = sug_builder(command, start)
-        if !list_child(h, mut st, tree, src, ctx, child, mut b) { return .None }
+        if !list_child(mut h, mut st, tree, src, ctx, child, mut b) { return .None }
         for item in move b.out { items.push(item) }
     }
     .Some(create_suggestions(command, items))
@@ -120,6 +122,7 @@ priv fn create_suggestions(command: str, items: Vec<SugItem>) -> Suggestions {
         end = std.num.max(end, it.end)
     }
     let unique: Vec<SugItem> = []
+    let plain: Map<str, bool> = Map.new()
     for it in items {
         let text: str = command[start..it.start].clone()
         text.push(it.text)
@@ -127,27 +130,54 @@ priv fn create_suggestions(command: str, items: Vec<SugItem>) -> Suggestions {
         // Suggestion.expand keeps the object (an IntegerSuggestion) only when the range is the same.
         let num: Option<i32> = if it.start == start && it.end == end { it.num } else { .None }
         let expanded = SugItem { start, end, text, tooltip: it.tooltip.clone(), num }
-        if !unique.contains(expanded) { unique.push(expanded) }
+        if expanded.tooltip.is_none() && num.is_none() {
+            if plain.contains(expanded.text) { continue }
+            plain.insert(expanded.text.clone(), true)
+        } else if unique.contains(expanded) {
+            continue
+        }
+        unique.push(expanded)
     }
-    unique.sort_by { a, b => compare_suggestions(a, b) }
+    let offset = utf16_count(command[0..start].clone())
+    let length = utf16_count(command[start..end].clone())
+    let order = suggestion_order(unique, offset, offset + length)
     let out: Vec<SuggestionEntry> = []
-    for it in move unique {
+    for i in order {
         if out.len() >= MAX_SUGGESTIONS { break }
-        out.push(SuggestionEntry { text: it.text, tooltip: it.tooltip })
+        out.push(SuggestionEntry { text: unique[i].text.clone(), tooltip: unique[i].tooltip.clone() })
     }
-    Suggestions { start: utf16_count(command[0..start].clone()), length: utf16_count(command[start..end].clone()), items: out }
+    Suggestions { start: offset, length, items: out }
 }
 
-priv fn compare_suggestions(a: SugItem, b: SugItem) -> Ordering {
-    if a.num is .Some(x) {
-        if b.num is .Some(y) { return if x < y { .Less } else if x > y { .Greater } else { .Equal } }
-    }
-    compare_ignore_case(a.text, b.text)
+// Java's stable sort preserves HashSet iteration order for case variants such as SNBT suffixes.
+// Selector and summon tooltips have distinct names even after case folding.
+@overflow(wrap)
+priv fn suggestion_hash(it: SugItem, start: i32, end: i32) -> i32 {
+    let range = (31 + start) * 31 + end
+    let hash = ((31 + range) * 31 + core.java_string_hash(it.text)) * 31
+    if it.num is .Some(value) { return (31 + hash) * 31 + value }
+    hash
 }
 
-priv fn compare_ignore_case(a: str, b: str) -> Ordering {
-    let la = ascii_lower(a)
-    let lb = ascii_lower(b)
+priv fn suggestion_order(items: Vec<SugItem>, start: u64, end: u64) -> Vec<u64> {
+    let hashes = [suggestion_hash(it, start.to_i32(), end.to_i32()) for it in items]
+    let indices = core.java_hash_iteration(hashes, 16)
+    let keyed: Vec<(str, Option<i32>, u64)> = []
+    for i in 0..indices.len() {
+        let item = items[indices[i]]
+        keyed.push((ascii_lower(item.text), item.num, i))
+    }
+    keyed.sort_by { a, b =>
+        let order = match (a.1, b.1) {
+            (.Some(x), .Some(y)) => x.cmp(y),
+            _ => compare_folded(a.0, b.0),
+        }
+        if order == .Equal { a.2.cmp(b.2) } else { order }
+    }
+    [indices[k.2] for k in keyed]
+}
+
+priv fn compare_folded(la: str, lb: str) -> Ordering {
     let n = std.num.min(la.len(), lb.len())
     for i in 0..n {
         let x = la.byte(i)
@@ -158,7 +188,7 @@ priv fn compare_ignore_case(a: str, b: str) -> Ordering {
 }
 
 /// CommandNode.listSuggestions of one child. False when vanilla sends no reply.
-priv fn list_child<H: Host>(h: H, mut st: State, tree: Tree, src: Source, ctx: Context, node: u32, mut b: SugBuilder) -> bool {
+priv fn list_child<H: Host>(mut h: H, mut st: State, tree: Tree, src: Source, ctx: Context, node: u32, mut b: SugBuilder) -> bool {
     if is_literal(node) {
         let name = node_name(node)
         if ascii_lower(name).starts_with(b.lower) { b.add(name) }
@@ -176,7 +206,7 @@ priv fn list_child<H: Host>(h: H, mut st: State, tree: Tree, src: Source, ctx: C
     } else if custom.contains("minecraft:literal") {
         suggest_names(literal_values(custom), mut b)
     } else if custom.contains("minecraft:ask_server") {
-        return suggest_server_only(h, mut st, tree, src, ctx, node, mut b)
+        return suggest_server_only(mut h, mut st, tree, src, ctx, node, mut b)
     }
     true
 }
@@ -260,12 +290,11 @@ priv fn registry_elements<H: Host>(h: H, registry: str) -> Vec<str> {
     let data = h.loot_registries()
     let kind = short_identifier(registry)
     let out: Vec<str> = []
-    if vanilla.Registry.by_name(registry) is .Some(reg) {
-        for id in registry_entries(reg) { out.push(id.clone()) }
-        for id in data.entry_ids(kind) { if !out.contains(id) { out.push(id.clone()) } }
-        return out
+    let entries = match vanilla.Registry.by_name(registry) {
+        .Some(reg) => registry_entries(reg),
+        .None => vanilla.data.ids(kind.clone()),
     }
-    for id in vanilla.data.ids(kind.clone()) {
+    for id in entries {
         if !data.hidden_id(kind.clone(), id.clone()) { out.push(id.clone()) }
     }
     for id in data.entry_ids(kind) { if !out.contains(id) { out.push(id.clone()) } }
@@ -392,6 +421,7 @@ priv fn suggest_argument<H: Host>(h: H, st: State, src: Source, t: ArgType, mut 
         .BlockState => suggest_block(h, .State, mut b),
         .ItemStack => suggest_item(h, mut b),
         .ItemPredicate => suggest_item_predicate(h, mut b),
+        .TextComponent | .Style | .NbtTag => suggest_grammar(mut b),
         .BlockPredicate => suggest_block(h, .Predicate, mut b),
         .Heightmap => suggest_names(["world_surface", "ocean_floor", "motion_blocking", "motion_blocking_no_leaves"], mut b),
         .TemplateMirror => suggest_names(["none", "left_right", "front_back"], mut b),
@@ -424,6 +454,14 @@ priv fn suggest_argument<H: Host>(h: H, st: State, src: Source, t: ArgType, mut 
         },
         _ => {},
     }
+}
+
+priv fn suggest_grammar(mut b: SugBuilder) {
+    let .Some(e) = grammar_error(b.remaining) else { return }
+    if e.at > b.remaining.len() || !b.remaining.is_char_boundary(e.at) { return }
+    let out = b.offset(b.start + e.at)
+    grammar_terms(e, b.remaining[..e.at], mut out)
+    b.take_from(move out)
 }
 
 /// ObjectiveCriteria.getCustomCriteriaNames, then the name of every statistic.
@@ -640,7 +678,7 @@ priv fn scan_options(mut r: Reader, mut p: SelParser) -> SelHint {
     hint
 }
 
-priv fn selector_kinds(data: loot.RegistryData, mut b: SugBuilder) {
+priv fn selector_kinds(mut b: SugBuilder) {
     b.add_tip("@p", tr("argument.entity.selector.nearestPlayer"))
     b.add_tip("@a", tr("argument.entity.selector.allPlayers"))
     b.add_tip("@r", tr("argument.entity.selector.randomPlayer"))
@@ -657,7 +695,7 @@ priv fn suggest_selector(data: loot.RegistryData, allow: bool, names: Vec<str>, 
     match scan.hint {
         .NameOrSelector => {
             suggest_names(names, mut ob)
-            if allow { selector_kinds(data.clone(), mut ob) }
+            if allow { selector_kinds(mut ob) }
         },
         .Name => {
             let sub = ob.offset(scan.start)
@@ -666,7 +704,7 @@ priv fn suggest_selector(data: loot.RegistryData, allow: bool, names: Vec<str>, 
         },
         .Selector => {
             let sub = ob.offset(ob.start - 1)
-            selector_kinds(data.clone(), mut sub)
+            selector_kinds(mut sub)
             ob.take_from(move sub)
         },
         .OpenOptions => ob.add("["),
@@ -732,9 +770,34 @@ priv fn context_selector(ctx: Context, name: str) -> Option<Selector> {
 }
 
 /// EntityArgument.getSuggestedEntities; empty when the argument or the lookup fails.
-priv fn suggested_entities<H: Host>(h: H, mut st: State, src: Source, ctx: Context, name: str) -> Vec<u64> {
+priv fn suggested_entities<H: Host>(mut h: H, mut st: State, src: Source, ctx: Context, name: str) -> Vec<u64> {
     let .Some(sel) = context_selector(ctx, name) else { return [] }
-    find_entities(h, mut st, sel, src).ok() ?? []
+    suggestion_targets(mut h, mut st, src, sel)
+}
+
+// EntitySelector.findSuggestions searches the levels and applies the player filter
+// after sorting and limiting, even for selectors that only return players.
+priv fn suggestion_targets<H: Host>(mut h: H, mut st: State, src: Source, sel: Selector) -> Vec<u64> {
+    let query = sel.clone()
+    query.includes_entities = true
+    let found = find_entities(mut h, mut st, query, src).ok() ?? []
+    if sel.includes_entities { return found }
+    let players: Vec<u64> = []
+    for e in found {
+        if h.entity(e) is .Some(info) && info.player { players.push(e) }
+    }
+    players
+}
+
+priv fn suggested_holders<H: Host>(mut h: H, mut st: State, src: Source, ctx: Context) -> Vec<str> {
+    if ctx.arg("targets") is .Some(v) && v is .Holder(arg) && arg is .Selector(sel) {
+        let names: Vec<str> = []
+        for e in suggestion_targets(mut h, mut st, src, sel) {
+            if h.entity(e) is .Some(info) { names.push(holder_name(info)) }
+        }
+        return names
+    }
+    holder_names(mut h, mut st, ctx, src, "targets", true).ok() ?? []
 }
 
 priv fn context_id(ctx: Context, name: str) -> Option<str> {
@@ -754,7 +817,7 @@ priv fn is_trigger(o: Objective) -> bool {
 
 /// The server-only provider of an ask_server node. False when vanilla's provider throws an
 /// unchecked exception, so that no reply goes out.
-priv fn suggest_server_only<H: Host>(h: H, mut st: State, tree: Tree, src: Source, ctx: Context, node: u32, mut b: SugBuilder) -> bool {
+priv fn suggest_server_only<H: Host>(mut h: H, mut st: State, tree: Tree, src: Source, ctx: Context, node: u32, mut b: SugBuilder) -> bool {
     let path = tree.path(node)
     let name = node_name(node)
     let first = path[0].clone()
@@ -774,9 +837,7 @@ priv fn suggest_server_only<H: Host>(h: H, mut st: State, tree: Tree, src: Sourc
         return true
     }
     if parent == "storage" {
-        let ids: Vec<str> = []
-        for k in st.storage.keys_view() { ids.push(k.clone()) }
-        suggest_resource(ids, mut b)
+        suggest_resource(st.storage_suggestions(), mut b)
         return true
     }
     if parent == "bossbar" || first == "bossbar" {
@@ -798,7 +859,7 @@ priv fn suggest_server_only<H: Host>(h: H, mut st: State, tree: Tree, src: Sourc
         "attribute" => {
             let .Some(attribute) = context_id(ctx, "attribute") else { return true }
             let ids: Vec<str> = []
-            for e in suggested_entities(h, mut st, src, ctx, "target") {
+            for e in suggested_entities(mut h, mut st, src, ctx, "target") {
                 if !h.is_living(e) { continue }
                 for id in h.attribute_modifier_ids(e, attribute) {
                     if !ids.contains(id) { ids.push(id.clone()) }
@@ -846,13 +907,13 @@ priv fn suggest_server_only<H: Host>(h: H, mut st: State, tree: Tree, src: Sourc
             let ids: Vec<str> = []
             for ev in st.timers.events {
                 // Identifier.parse of a `#tag` id throws: vanilla logs the error and sends nothing.
-                if parse_identifier(ev.id).is_none() { return false }
-                if !ids.contains(ev.id) { ids.push(ev.id.clone()) }
+                let .Some(id) = parse_identifier(ev.id) else { return false }
+                if !ids.contains(id) { ids.push(id) }
             }
             suggest_resource(ids, mut b)
         },
         "scoreboard" => {
-            let targets = holder_names(h, mut st, ctx, src, "targets", true).ok() ?? []
+            let targets = suggested_holders(mut h, mut st, src, ctx)
             let result: Vec<str> = []
             for o in st.objectives {
                 if !is_trigger(o) { continue }
@@ -863,13 +924,21 @@ priv fn suggest_server_only<H: Host>(h: H, mut st: State, tree: Tree, src: Sourc
         },
         "tag" => {
             let tags: Vec<str> = []
-            for e in suggested_entities(h, mut st, src, ctx, "targets") {
+            for e in suggested_entities(mut h, mut st, src, ctx, "targets") {
                 let .Some(info) = h.entity(e) else { continue }
                 for tag in info.tags {
                     if !tags.contains(tag) { tags.push(tag.clone()) }
                 }
             }
             suggest_names(tags, mut b)
+        },
+        "test" => {
+            let contents = b.lower.clone()
+            let loaded = h.test_instance_ids()
+            let ids = if loaded.is_empty() { registry_elements(h, "minecraft:test_instance") } else { loaded }
+            for id in ids {
+                if id_matches(contents, id) { b.add(short_identifier(id)) }
+            }
         },
         "time" => {
             let clock: Option<str> = if path.len() >= 2 && path[1] == "of" { context_id(ctx, "clock") } else { h.default_clock(src.dimension) }
@@ -878,7 +947,7 @@ priv fn suggest_server_only<H: Host>(h: H, mut st: State, tree: Tree, src: Sourc
                 suggest_resource(h.time_markers(c), mut b)
             } else {
                 let ids: Vec<str> = []
-                for id in registry_entries(vanilla.Registry.TIMELINE) {
+                for id in registry_elements(h, "minecraft:timeline") {
                     if h.timeline(id) is .Some(info) {
                         if info.0 == c { ids.push(id.clone()) }
                     }
@@ -924,11 +993,14 @@ priv fn written(arg: BlockArg, key: str) -> bool {
     arg.properties.any { p => p.0 == key }
 }
 
-priv fn tag_blocks(arg: BlockArg) -> Vec<u32> {
-    match arg.tag {
-        .Some(t) => vanilla.config.tag(vanilla.Registry.BLOCK, t),
-        .None => [],
+priv fn tag_blocks(data: loot.RegistryData, arg: BlockArg) -> Vec<u32> {
+    let .Some(t) = arg.tag else { return [] }
+    let .Some(names) = data.tag("minecraft:block", t) else { return vanilla.config.tag(vanilla.Registry.BLOCK, t) }
+    let blocks: Vec<u32> = []
+    for name in names {
+        if vanilla.block.by_name(name) is .Some(block) { blocks.push(block) }
     }
+    blocks
 }
 
 /// addSuggestions: an integer property's values as integer suggestions, others as names.
@@ -943,7 +1015,7 @@ priv fn add_property_values(block: u32, key: str, mut b: SugBuilder) {
 }
 
 priv fn suggest_block<H: Host>(h: H, mode: BlockParseMode, mut b: SugBuilder) {
-    let r = Reader { s: b.input.clone(), cursor: b.start }
+    let r = Reader { s: b.input.clone(), cursor: b.start, data: h.loot_registries() }
     let (arg, sug) = parse_block_for_suggestions(mut r, mode)
     let o = b.offset(r.cursor)
     let block = vanilla.block.block_of(arg.state) ?? 0
@@ -963,7 +1035,7 @@ priv fn suggest_block<H: Host>(h: H, mode: BlockParseMode, mut b: SugBuilder) {
             if empty_rest && arg.tag.is_some() {
                 let props = false
                 let entity = false
-                for bl in tag_blocks(arg) {
+                for bl in tag_blocks(r.data, arg) {
                     if vanilla.block.property_count(bl) > 0 { props = true }
                     if vanilla.block.block_entity_type(bl).is_some() { entity = true }
                 }
@@ -973,7 +1045,7 @@ priv fn suggest_block<H: Host>(h: H, mode: BlockParseMode, mut b: SugBuilder) {
         },
         .OpenNbt => {
             let entity = if arg.tag.is_some() {
-                tag_blocks(arg).any { bl => vanilla.block.block_entity_type(bl).is_some() }
+                tag_blocks(r.data, arg).any { bl => vanilla.block.block_entity_type(bl).is_some() }
             } else {
                 vanilla.block.block_entity_type(block).is_some()
             }
@@ -988,7 +1060,7 @@ priv fn suggest_block<H: Host>(h: H, mode: BlockParseMode, mut b: SugBuilder) {
         },
         .VaguePropertyNameOrEnd | .VaguePropertyName => {
             if sug is .VaguePropertyNameOrEnd && empty_rest { o.add("]") }
-            for bl in tag_blocks(arg) {
+            for bl in tag_blocks(r.data, arg) {
                 for n in block_properties(bl) {
                     if !written(arg, n) && n.starts_with(prefix) { o.add("$n=") }
                 }
@@ -998,7 +1070,7 @@ priv fn suggest_block<H: Host>(h: H, mode: BlockParseMode, mut b: SugBuilder) {
         .Value(key) => add_property_values(block, key, mut o),
         .VagueValue(key) => {
             let more = false
-            for bl in tag_blocks(arg) {
+            for bl in tag_blocks(r.data, arg) {
                 add_property_values(bl, key, mut o)
                 if !more && (block_properties(bl).any { n => !written(arg, n) }) { more = true }
             }
@@ -1028,7 +1100,7 @@ priv fn suggest_components(suffix: str, mut b: SugBuilder) {
 }
 
 priv fn suggest_item<H: Host>(h: H, mut b: SugBuilder) {
-    let r = Reader { s: b.input.clone(), cursor: b.start }
+    let r = Reader { s: b.input.clone(), cursor: b.start, data: h.loot_registries() }
     let sug = parse_item_for_suggestions(mut r)
     let o = b.offset(r.cursor)
     let empty_rest = o.remaining.is_empty()

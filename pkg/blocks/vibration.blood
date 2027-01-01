@@ -91,12 +91,64 @@ priv fn vibration_uuid_tag(u: core.Uuid) -> nbt.Tag {
     nbt.Tag.IntArray { value: [(u.hi >> 32).to_i32(), u.hi.to_i32(), (u.lo >> 32).to_i32(), u.lo.to_i32()] }
 }
 
+/// The elements of a `CollectionTag`, which is what NbtOps.getStream and getList accept: a list or
+/// a byte, int or long array.
+priv fn vibration_elements(t: nbt.Tag) -> Option<Vec<nbt.Tag>> {
+    match t {
+        .List { items, .. } => .Some(items.clone()),
+        .ByteArray { value } => .Some([nbt.Tag.Byte { value: b.to_i8() } for b in value]),
+        .IntArray { value } => .Some([nbt.Tag.Int { value: n } for n in value]),
+        .LongArray { value } => .Some([nbt.Tag.Long { value: n } for n in value]),
+        _ => .None,
+    }
+}
+
+/// Number.longValue of an NBT number, as Codec.LONG reads it through NbtOps.
+priv fn vibration_long_value(t: nbt.Tag) -> Option<i64> {
+    if t.as_i64() is .Some(n) { return .Some(n) }
+    match t {
+        .Float { value } => .Some(core.java_f2l(value)),
+        .Double { value } => .Some(core.java_d2l(value)),
+        _ => .None,
+    }
+}
+
+/// `UUIDUtil.CODEC`: four ints (an int array, or any collection of numbers), most significant
+/// first.
 priv fn vibration_uuid_of(t: nbt.Tag) -> Option<core.Uuid> {
-    let .IntArray { value } = t else { return .None }
-    if value.len() != 4 { return .None }
-    let hi = (value[0].to_u32().to_u64() << 32) | value[1].to_u32().to_u64()
-    let lo = (value[2].to_u32().to_u64() << 32) | value[3].to_u32().to_u64()
+    let .Some(items) = vibration_elements(t) else { return .None }
+    if items.len() != 4 { return .None }
+    let v: Vec<i32> = []
+    for i in items {
+        let .Some(n) = component.java_int_value(i) else { return .None }
+        v.push(n)
+    }
+    let hi = (v[0].to_u32().to_u64() << 32) | v[1].to_u32().to_u64()
+    let lo = (v[2].to_u32().to_u64() << 32) | v[3].to_u32().to_u64()
     .Some(core.Uuid { hi, lo })
+}
+
+/// `Vec3.CODEC`: a collection of three numbers.
+priv fn vibration_vec3_of(t: nbt.Tag) -> Option<core.Vec3> {
+    let .Some(items) = vibration_elements(t) else { return .None }
+    if items.len() != 3 { return .None }
+    let xs: Vec<f64> = []
+    for x in items {
+        let .Some(v) = x.as_f64() else { return .None }
+        xs.push(v)
+    }
+    .Some(core.Vec3 { x: xs[0], y: xs[1], z: xs[2] })
+}
+
+/// `Codec.floatRange(0, Float.MAX_VALUE)` compares with Float.compareTo: NaN is above the
+/// range and -0.0 below it.
+priv fn vibration_distance_of(t: nbt.Tag) -> Option<f32> {
+    let .Some(d) = t.as_f64() else { return .None }
+    let f = d.to_f32()
+    let wide = f.to_f64()
+    if wide != wide || wide > 3.4028234663852886e38 || wide < 0.0 { return .None }
+    if wide == 0.0 && 1.0 / wide < 0.0 { return .None }
+    .Some(f)
 }
 
 priv fn vibration_info_tag(v: VibrationInfo) -> nbt.Tag {
@@ -111,18 +163,14 @@ priv fn vibration_info_tag(v: VibrationInfo) -> nbt.Tag {
 
 priv fn vibration_info_of(t: nbt.Tag) -> Option<VibrationInfo> {
     let .Some(c) = t.as_compound() else { return .None }
-    let .Some(id) = game_event_registry().entry_id(c.get_str("game_event") ?? "") else { return .None }
+    let .Some(name) = c.get_str("game_event") else { return .None }
+    let .Some(key) = (try core.Identifier.parse(name.to_owned())).ok() else { return .None }
+    let .Some(id) = game_event_registry().entry_id(key.text()) else { return .None }
     let .Some(d) = c.get("distance") else { return .None }
-    let .Some(distance) = d.as_f64() else { return .None }
-    if distance < 0.0 { return .None }
-    let .Some(p) = c.get_list("pos") else { return .None }
-    if p.len() != 3 { return .None }
-    let xs: Vec<f64> = []
-    for x in p {
-        let .Some(v) = x.as_f64() else { return .None }
-        xs.push(v)
-    }
-    let v = VibrationInfo { event: id, distance: distance.to_f32(), pos: core.Vec3 { x: xs[0], y: xs[1], z: xs[2] } }
+    let .Some(distance) = vibration_distance_of(d.to_owned()) else { return .None }
+    let .Some(p) = c.get("pos") else { return .None }
+    let .Some(pos) = vibration_vec3_of(p.to_owned()) else { return .None }
+    let v = VibrationInfo { event: id, distance, pos }
     if c.get("source") is .Some(s) { v.source = vibration_uuid_of(s.to_owned()) }
     if c.get("projectile_owner") is .Some(s) { v.projectile_owner = vibration_uuid_of(s.to_owned()) }
     .Some(v)
@@ -140,10 +188,13 @@ pub fn vibration_data_tag(d: VibrationData) -> nbt.Compound {
     c
 }
 
-/// Reads the `listener` tag; `.None` when vanilla's codec fails (the selector is required).
+/// Reads the `listener` tag; `.None` when vanilla's codec fails without a partial result (no
+/// selector, or a field that is not a number). A negative `event_delay` is an error that carries
+/// the value as its partial result, and TagValueInput.read keeps it.
 pub fn vibration_data_of(c: nbt.Compound) -> Option<VibrationData> {
     let .Some(s) = c.get_compound("selector") else { return .None }
-    let .Some(tick) = s.get_i64("tick") else { return .None }
+    let .Some(tick_tag) = s.get("tick") else { return .None }
+    let .Some(tick) = vibration_long_value(tick_tag.to_owned()) else { return .None }
     let selector = VibrationSelector {}
     if s.get("event") is .Some(t) {
         if vibration_info_of(t.to_owned()) is .Some(v) {
@@ -153,9 +204,10 @@ pub fn vibration_data_of(c: nbt.Compound) -> Option<VibrationData> {
     }
     let d = VibrationData { selector, reload_particle: true }
     if c.get("event") is .Some(t) { d.current = vibration_info_of(t.to_owned()) }
-    let delay = c.get_i64("event_delay") ?? 0
-    if delay < 0 { return .None }
-    d.travel_time = delay.to_i32()
+    if c.get("event_delay") is .Some(t) {
+        let .Some(delay) = component.java_int_value(t.to_owned()) else { return .None }
+        d.travel_time = delay
+    }
     .Some(d)
 }
 

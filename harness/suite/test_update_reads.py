@@ -15,7 +15,7 @@ def sample(variant):
         steps.append(dict(step=len(steps), phase=phase, kind=kind, input=command, output=reply))
 
     def clock(tick):
-        add("time query gametime", f"The game time is {tick + 50} tick(s)")
+        add("time query gametime", f"The game time is {tick + plan.FREEZE_TIME} tick(s)")
 
     def advance(n):
         add(f"tick step {n}", f"Stepping {n} tick(s)")
@@ -24,9 +24,9 @@ def sample(variant):
     def read(tick):
         clock(tick)
         if tick == 0:
-            add("tp Probe 8.5 68 8.5", "Teleported Probe to 8.500000, 68.000000, 8.500000")
+            add("tp Probe 12.5 68 8.5", "Teleported Probe to 12.500000, 68.000000, 8.500000")
         add(["Probe", 8, 65, 8], "minecraft:sand" if tick == 0 else "minecraft:air", "client_block")
-        steps[-1]["end_game_time"] = f"The game time is {tick + 50} tick(s)"
+        steps[-1]["end_game_time"] = f"The game time is {tick + plan.FREEZE_TIME} tick(s)"
         clock(tick)
 
     clock(0)
@@ -34,8 +34,8 @@ def sample(variant):
         _, key, value = command.split()
         add(command, f"Game rule {key} is now set to {value}")
     add("forceload add 8 8", "Marked chunk [0, 0] in minecraft:overworld to be force loaded")
-    add(40, None, "wait_ticks")
-    add("tick freeze", "The game is frozen")
+    add(plan.CLEAR_WEATHER, plan.CLEAR_REPLY)
+    add(plan.FREEZE_TIME, plan.frozen_reply(plan.FREEZE_TIME), "freeze_at")
     add("Probe", {"spawned": True, "whitelist": "Added Probe to the whitelist"}, "join")
     add("gamemode creative Probe", "Set Probe's game mode to Creative Mode")
     clock(0)
@@ -44,6 +44,7 @@ def sample(variant):
         add("setblock 9 64 8 minecraft:stone", "Changed the block at 9, 64, 8")
     add("setblock 8 65 8 minecraft:sand strict", "Changed the block at 8, 65, 8")
     add("execute if block 8 65 8 minecraft:sand", "Test passed")
+    add("setblock 12 67 8 minecraft:barrier", "Changed the block at 12, 67, 8")
     read(0)
     if variant == "update":
         add("setblock 9 65 8 minecraft:redstone_block", "Changed the block at 9, 65, 8")

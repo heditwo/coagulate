@@ -18,6 +18,7 @@ def scenario(probes):
     if variant not in VARIANTS or not same_input(probes, list(manifest_probes("gametests", variant))):
         raise ValueError("GameTest does not match the manifest")
     case = gametest.expected_plan(f"commands--always-pass-{VARIANTS.index(variant)}")
+    plan.freeze_suite_case(case)
     details = probe["details"]
     setup = [s["rcon"] for s in case["steps"] if s["note"][1] == "setup"]
     owners = {index: (probe, step["note"][0], "instance")
@@ -35,7 +36,6 @@ def observations(case, owners, result):
         raise ValueError("incomplete GameTest lane")
     plan.require_flat_prelude(case, result["steps"])
     replies, rotation, completion = gametest.start(case["name"])
-    base = None
     reads = {}
     for index, (action, record) in enumerate(zip(plan.steps(case), result["steps"], strict=True)):
         output = record.get("output")
@@ -44,13 +44,13 @@ def observations(case, owners, result):
         if record["phase"] == "prelude":
             continue
         tick, field = action.get("note", (None, "save"))
-        if field == "clock":
+        if field == "freeze":
+            plan.require_probe_setup([record])
+        elif field == "clock":
             clock = plan.game_time(output)
             if clock is None:
                 raise ValueError("missing GameTest clock")
-            if base is None:
-                base = clock
-            if clock != base + tick:
+            if clock != plan.FREEZE_TIME + tick:
                 raise ValueError("wrong GameTest clock")
         elif index in owners:
             probe, planned, _ = owners[index]

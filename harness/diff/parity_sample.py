@@ -20,7 +20,9 @@ def sample_digest(sample):
     return hashlib.sha256(json.dumps(sample, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def draw(plan, size, seed):
+def draw(plan, size, seed, allocation="proportional"):
+    if allocation not in ("proportional", "equal"):
+        raise ValueError(f"Unknown sample allocation: {allocation}")
     groups = defaultdict(list)
     seen = set()
     for row in plan:
@@ -29,16 +31,24 @@ def draw(plan, size, seed):
         seen.add(row["id"])
         groups[row["group"]].append(row)
     populations = {key: len(rows) for key, rows in sorted(groups.items())}
-    allocation = {key: min(2, count) for key, count in populations.items()}
+    equal = allocation == "equal"
+    quotas = {key: min(1 if equal else 2, count) for key, count in populations.items()}
     size = min(size, len(seen))
-    if not size or size < sum(allocation.values()):
+    if not size or size < sum(quotas.values()):
         raise ValueError("sample too small for all groups")
-    for _ in range(size - sum(allocation.values())):
-        eligible = (key for key in populations if allocation[key] < populations[key])
-        key = max(eligible, key=lambda k: size * populations[k] - allocation[k] * len(seen))
-        allocation[key] += 1
+    if equal:
+        # A change to map iteration order must not change a fixed smoke sample.
+        for rows in groups.values():
+            rows.sort(key=lambda row: row["id"])
+    for _ in range(size - sum(quotas.values())):
+        eligible = (key for key in populations if quotas[key] < populations[key])
+        if equal:
+            key = min(eligible, key=quotas.get)
+        else:
+            key = max(eligible, key=lambda k: size * populations[k] - quotas[k] * len(seen))
+        quotas[key] += 1
     random = Random(seed)
-    selected = [row for key, count in allocation.items() for row in random.sample(groups[key], count)]
+    selected = [row for key, count in quotas.items() for row in random.sample(groups[key], count)]
     return selected, populations
 
 

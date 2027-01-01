@@ -1,6 +1,43 @@
 // Where a player without saved data appears (vanilla's PlayerSpawnFinder.findSpawn).
 namespace coagulate.game
 
+fn World.spawn_level(w: World) -> u64 {
+    w.level_index(w.levels[OVERWORLD].spawn_dimension) ?? OVERWORLD
+}
+
+fn World.effective_spawn(mut w: World) -> (u64, i32, i32, i32) {
+    let li = w.spawn_level()
+    let border = w.levels[li].level.border
+    if border.is_within_bounds(w.core.spawn_x.to_f64(), w.core.spawn_z.to_f64()) {
+        return (li, w.core.spawn_x, w.core.spawn_y, w.core.spawn_z)
+    }
+    let x = border.center_x.floor().to_i32()
+    let z = border.center_z.floor().to_i32()
+    w.load_for_spawn_search(li, x, z)
+    (li, x, level_height(w.levels[li].level, heightmap_kind("MOTION_BLOCKING"), x, z), z)
+}
+
+fn World.default_spawn_packet(mut w: World) -> Vec<u8> {
+    let (_, x, y, z) = w.effective_spawn()
+    let data = w.levels[OVERWORLD]
+    coagulate.packets.set_default_spawn_position(data.spawn_dimension, x, y, z, data.spawn_yaw, data.spawn_pitch)
+}
+
+fn World.set_world_respawn(mut w: World, dimension: str, pos: commands.BlockPos, yaw: f32, pitch: f32) {
+    let data = w.levels[OVERWORLD]
+    if data.spawn_dimension == dimension && data.spawn_yaw == yaw && data.spawn_pitch == pitch
+        && w.core.spawn_x == pos.x && w.core.spawn_y == pos.y && w.core.spawn_z == pos.z { return }
+    w.core.spawn_x = pos.x
+    w.core.spawn_y = pos.y
+    w.core.spawn_z = pos.z
+    w.levels[OVERWORLD].spawn_dimension = dimension.clone()
+    w.levels[OVERWORLD].spawn_yaw = yaw
+    w.levels[OVERWORLD].spawn_pitch = pitch
+    // The command broadcasts the configured point even when the border adjusts later spawns.
+    let packet = coagulate.packets.set_default_spawn_position(dimension, pos.x, pos.y, pos.z, yaw, pitch)
+    for i in 0..w.players.len() { w.players[i].outbox.push(packet.clone()) }
+}
+
 priv const ABSOLUTE_MAX_ATTEMPTS: u64 = 1024
 
 /// A Java int result: the low 32 bits, as two's complement.
@@ -9,32 +46,31 @@ priv fn java_int(v: i64) -> i32 {
     (if low >= 0x80000000 { low - 0x100000000 } else { low }).to_i32()
 }
 
-priv fn World.has_fluid(w: World, state: u32) -> bool {
-    !(w.levels[OVERWORLD].blocks.data.fluid(state).kind is .Empty)
+priv fn World.has_fluid(w: World, li: u64, state: u32) -> bool {
+    !(w.levels[li].blocks.data.fluid(state).kind is .Empty)
 }
 
 /// PlayerSpawnFinder.getLevelRespawnPos: the block above the highest solid top face of the
 /// column, unless the column has water above its floor.
-priv fn World.level_respawn_pos(mut w: World, x: i32, z: i32) -> Option<(i32, i32, i32)> {
-    // PlayerSpawnFinder waits for the chunk of the column to load.
-    let _ = w.levels[OVERWORLD].level.ensure(world.chunk_coord(x), world.chunk_coord(z))
-    let min_y = w.levels[OVERWORLD].level.dimension.min_y
-    let top = level_height(w.levels[OVERWORLD].level, heightmap_kind("MOTION_BLOCKING"), x, z)
+priv fn World.level_respawn_pos(mut w: World, li: u64, x: i32, z: i32) -> Option<(i32, i32, i32)> {
+    let min_y = w.levels[li].level.dimension.min_y
+    // ChunkAccess.getHeight returns the block below Level.getHeight's first free block.
+    let top = if w.levels[li].level.dimension.has_ceiling { 64 } else { level_height(w.levels[li].level, heightmap_kind("MOTION_BLOCKING"), x, z) - 1 }
     if top < min_y {
         return .None
     }
-    let surface = level_height(w.levels[OVERWORLD].level, heightmap_kind("WORLD_SURFACE"), x, z)
-    let floor = level_height(w.levels[OVERWORLD].level, heightmap_kind("OCEAN_FLOOR"), x, z)
+    let surface = level_height(w.levels[li].level, heightmap_kind("WORLD_SURFACE"), x, z) - 1
+    let floor = level_height(w.levels[li].level, heightmap_kind("OCEAN_FLOOR"), x, z) - 1
     if surface <= top && surface > floor {
         return .None
     }
     let y = top + 1
     while y >= min_y {
-        let state = w.levels[OVERWORLD].level.block_at(x, y, z)
-        if w.has_fluid(state) {
+        let state = w.levels[li].level.block_at(x, y, z)
+        if w.has_fluid(li, state) {
             return .None
         }
-        let shape = w.levels[OVERWORLD].blocks.data.shape(state, .Collision)
+        let shape = w.levels[li].blocks.data.shape(state, .Collision)
         if blocks.boxes_face_full(shape.view_of(), blocks.UP) {
             return .Some((x, y + 1, z))
         }
@@ -44,15 +80,15 @@ priv fn World.level_respawn_pos(mut w: World, x: i32, z: i32) -> Option<(i32, i3
 }
 
 /// noCollision with liquids for a player standing at the bottom centre of the block.
-priv fn World.free_for_player(mut w: World, x: i32, y: i32, z: i32) -> bool {
+priv fn World.free_for_player(mut w: World, li: u64, x: i32, y: i32, z: i32) -> bool {
     // The player's box: 0.6 wide, 1.8 high, from the block's bottom centre.
     let (lo_x, hi_x, lo_y, hi_y, lo_z, hi_z) = (x.to_f64() + 0.2, x.to_f64() + 0.8, y.to_f64(), y.to_f64() + 1.8, z.to_f64() + 0.2, z.to_f64() + 0.8)
     for by in (y - 1)..(y + 2) {
-        let state = w.levels[OVERWORLD].level.block_at(x, by, z)
-        if by >= y && w.has_fluid(state) {
+        let state = w.levels[li].level.block_at(x, by, z)
+        if by >= y && w.has_fluid(li, state) {
             return false
         }
-        for b in w.levels[OVERWORLD].blocks.data.shape(state, .Collision) {
+        for b in w.levels[li].blocks.data.shape(state, .Collision) {
             let (ax, ay, az, bx, bby, bz) = (x.to_f64() + b.min_x, by.to_f64() + b.min_y, z.to_f64() + b.min_z, x.to_f64() + b.max_x, by.to_f64() + b.max_y, z.to_f64() + b.max_z)
             if ax < hi_x && bx > lo_x && ay < hi_y && bby > lo_y && az < hi_z && bz > lo_z {
                 return false
@@ -63,15 +99,15 @@ priv fn World.free_for_player(mut w: World, x: i32, y: i32, z: i32) -> bool {
 }
 
 /// PlayerSpawnFinder.fixupSpawnHeight: up out of blocks, then down to the ground.
-priv fn World.fixup_spawn_height(mut w: World, x: i32, y: i32, z: i32) -> (f64, f64, f64) {
-    let max_y = w.levels[OVERWORLD].level.dimension.min_y + w.levels[OVERWORLD].level.dimension.height.to_i32() - 1
-    let min_y = w.levels[OVERWORLD].level.dimension.min_y
+priv fn World.fixup_spawn_height(mut w: World, li: u64, x: i32, y: i32, z: i32) -> (f64, f64, f64) {
+    let max_y = w.levels[li].level.dimension.min_y + w.levels[li].level.dimension.height.to_i32() - 1
+    let min_y = w.levels[li].level.dimension.min_y
     let at = y
-    while !w.free_for_player(x, at, z) && at < max_y {
+    while !w.free_for_player(li, x, at, z) && at < max_y {
         at += 1
     }
     at -= 1
-    while w.free_for_player(x, at, z) && at > min_y {
+    while w.free_for_player(li, x, at, z) && at > min_y {
         at -= 1
     }
     at += 1
@@ -79,10 +115,10 @@ priv fn World.fixup_spawn_height(mut w: World, x: i32, y: i32, z: i32) -> (f64, 
 }
 
 /// Loads a chunk for the search, as the SPAWN_SEARCH ticket does.
-pub fn World.load_for_spawn_search(mut w: World, x: i32, z: i32) {
-    if !w.levels[OVERWORLD].chunks.map.is_full(x >> 4, z >> 4) {
-        w.levels[OVERWORLD].chunks.map.add_ticket(world.Ticket { kind: .Unknown, x: x >> 4, z: z >> 4, level: world.LEVEL_FULL, timed: true, ticks_left: 1, vanilla: .SpawnSearch })
-        w.apply_tickets(OVERWORLD)
+pub fn World.load_for_spawn_search(mut w: World, li: u64, x: i32, z: i32) {
+    if !w.levels[li].chunks.map.is_full(x >> 4, z >> 4) {
+        w.levels[li].chunks.map.add_ticket(world.Ticket { kind: .Unknown, x: x >> 4, z: z >> 4, level: world.LEVEL_FULL, timed: true, ticks_left: 1, vanilla: .SpawnSearch })
+        w.apply_tickets(li)
     }
 }
 
@@ -102,51 +138,69 @@ pub fn spawn_candidate_count(radius: i64) -> i64 {
     std.num.min(ABSOLUTE_MAX_ATTEMPTS.to_i64(), side * side)
 }
 
-/// The columns that PlayerSpawnFinder.scheduleNext visits, in order. The step is 17 for more than
-/// 16 candidates even when it divides the count (289 at radius 8), so vanilla then visits fewer
-/// distinct columns; this is vanilla's order, kept as it is. The radius is at most the distance to
-/// the border (below 30 000 000), so every value fits a Java int; java_int keeps vanilla's wrap.
+@derive(Copy)
+struct SpawnSearch {
+    sx: i32
+    sy: i32
+    sz: i32
+    radius: i64 = 0
+    count: i64 = 0
+    offset: i64 = 0
+    index: i64 = 0
+}
+
+priv fn SpawnSearch.column(s: SpawnSearch) -> (i32, i32) {
+    if s.index >= s.count { return (s.sx, s.sz) }
+    let step = if s.count <= 16 { s.count - 1 } else { 17 }
+    let side = s.radius * 2 + 1
+    let value = (s.offset + step * s.index) % s.count
+    (java_int(s.sx.to_i64() + value % side - s.radius), java_int(s.sz.to_i64() + value / side - s.radius))
+}
+
+/// The step stays 17 even when it divides the count (289 at radius 8).
 pub fn spawn_candidates(sx: i32, sz: i32, radius: i64, offset: i64) -> Vec<(i32, i32)> {
-    let count = spawn_candidate_count(radius)
-    let coprime = if count <= 16 { count - 1 } else { 17 }
-    let side = radius * 2 + 1
+    let s = SpawnSearch { sx, sy: 0, sz, radius, count: spawn_candidate_count(radius), offset }
     let out: Vec<(i32, i32)> = []
-    for i in 0..count {
-        let value = (offset + coprime * i) % count
-        out.push((java_int(sx.to_i64() + value % side - radius), java_int(sz.to_i64() + value / side - radius)))
+    while s.index < s.count {
+        out.push(s.column())
+        s.index += 1
     }
     out
 }
 
-/// PlayerSpawnFinder.findSpawn around the world spawn.
+priv fn World.spawn_search(mut w: World, li: u64, sx: i32, sy: i32, sz: i32) -> SpawnSearch {
+    if w.core.settings.game_mode == 2 { return SpawnSearch { sx, sy, sz } }
+    let to_border = w.levels[li].level.border.distance_to(sx.to_f64(), sz.to_f64()).floor().to_i64()
+    let radius = spawn_search_radius(w.core.rules.int("respawn_radius"), to_border)
+    let count = spawn_candidate_count(radius)
+    let pick = core.LegacyRandom.new(w.core.seeds.thread_local())
+    let offset = pick.next_int_bound(count.to_i32()).to_i64()
+    SpawnSearch { sx, sy, sz, radius, count, offset }
+}
+
+priv fn World.check_spawn_column(mut w: World, li: u64, s: SpawnSearch) -> Option<(f64, f64, f64)> {
+    if s.index == s.count { return .Some(w.fixup_spawn_height(li, s.sx, s.sy, s.sz)) }
+    let (tx, tz) = s.column()
+    let .Some((x, y, z)) = w.level_respawn_pos(li, tx, tz) else { return .None }
+    if !w.free_for_player(li, x, y, z) { return .None }
+    .Some((x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5))
+}
+
+/// Portal returns and direct joins need the position before they can continue.
 pub fn World.find_player_spawn(mut w: World) -> (f64, f64, f64) {
-    let (sx, sy, sz) = (w.core.spawn_x, w.core.spawn_y, w.core.spawn_z)
+    let (li, sx, sy, sz) = w.effective_spawn()
     if w.core.settings.game_mode == 3 {
         return (sx.to_f64() + 0.5, sy.to_f64(), sz.to_f64() + 0.5)
     }
-    if w.core.settings.game_mode == 2 {
-        w.load_for_spawn_search(sx, sz)
-        return w.fixup_spawn_height(sx, sy, sz)
+    let s = w.spawn_search(li, sx, sy, sz)
+    loop {
+        let (x, z) = s.column()
+        w.load_for_spawn_search(li, x, z)
+        if w.check_spawn_column(li, s) is .Some(pos) { return pos }
+        s.index += 1
     }
-    let to_border = w.levels[OVERWORLD].level.border.distance_to(sx.to_f64(), sz.to_f64()).floor().to_i64()
-    let radius = spawn_search_radius(w.core.rules.int("respawn_radius"), to_border)
-    let count = spawn_candidate_count(radius)
-    // RandomSource.createThreadLocalInstance().nextInt(candidateCount).
-    let pick = core.LegacyRandom.new(w.core.seeds.thread_local())
-    let offset = pick.next_int_bound(count.to_i32()).to_i64()
-    for (tx, tz) in spawn_candidates(sx, sz, radius, offset) {
-        w.load_for_spawn_search(tx, tz)
-        if w.level_respawn_pos(tx, tz) is .Some((x, y, z)) {
-            if w.free_for_player(x, y, z) {
-                return (x.to_f64() + 0.5, y.to_f64(), z.to_f64() + 0.5)
-            }
-        }
-    }
-    w.load_for_spawn_search(sx, sz)
-    w.fixup_spawn_height(sx, sy, sz)
 }
 
-/// PrepareSpawnTask.Ready: spawn position and angle until the player joins or disconnects.
 @derive(Copy)
 pub struct PreparedSpawn {
     level: u64
@@ -157,50 +211,99 @@ pub struct PreparedSpawn {
     pitch: f32
     /// Every chunk within PREPARE_CHUNK_RADIUS of the spawn chunk is full (Preparing to Ready).
     ready: bool = false
+    search: Option<SpawnSearch> = .None
 }
 
 const PREPARE_CHUNK_RADIUS: i32 = 3
-const PLAYER_SPAWN_TICKET_LEVEL: i32 = world.LEVEL_FULL - 3
-const PLAYER_SPAWN_TICKET_TICKS: i64 = 20
+// Even a fully loaded ocean can require 1024 column checks.
+priv const SPAWN_CHECKS_PER_TICK: u64 = 32
 
-priv fn World.add_spawn_ticket(mut w: World, conn: u64, li: u64, x: f64, z: f64) {
-    let owner = conn.to_i64()
-    w.levels[li].chunks.map.remove_owner(.Unknown, owner)
+priv fn World.hold_spawn_ticket(mut w: World, li: u64, x: i32, z: i32, kind: world.TicketType, owner: i64) {
+    let level = if kind == .PlayerSpawn { world.LEVEL_FULL - PREPARE_CHUNK_RADIUS } else { world.LEVEL_FULL }
+    // Removing the last ticket and adding it back changes the saved order of chunk keys.
+    for i in 0..w.levels[li].chunks.map.tickets.len() {
+        let t = w.levels[li].chunks.map.tickets[i]
+        if t.vanilla == kind && t.x == x && t.z == z && t.owner == owner {
+            w.levels[li].chunks.map.tickets[i].ticks_left = kind.timeout()
+            let _ = w.levels[li].chunks.map.storage.add(world.chunk_pos_pack(x, z), kind, level)
+            return
+        }
+    }
     w.levels[li].chunks.map.add_ticket(world.Ticket {
-        kind: .Unknown, x: chunk_of(x), z: chunk_of(z), level: PLAYER_SPAWN_TICKET_LEVEL,
-        owner, timed: true, ticks_left: PLAYER_SPAWN_TICKET_TICKS, vanilla: .PlayerSpawn,
+        kind: .Unknown, x, z, level, owner, timed: true, ticks_left: kind.timeout(), vanilla: kind,
     })
 }
 
-/// PrepareSpawnTask.start/.tick: locate the spawn from saved data or the spawn search and hold the
-/// three-chunk chunk ticket while Finish Configuration waits for the client.
-pub fn World.prepare_player_spawn(mut w: World, conn: u64, state: Option<SavedPlayer>) {
-    let (li, x, y, z, yaw, pitch) = match state {
-        .Some(s) => {
-            let li = match s.dimension { .Some(d) => w.level_index(d) ?? OVERWORLD, .None => OVERWORLD }
-            (li, s.x, s.y, s.z, s.yaw, s.pitch)
-        },
-        .None => {
-            let (x, y, z) = w.find_player_spawn()
-            (OVERWORLD, x, y, z, 0.0f32, 0.0f32)
-        },
+priv fn World.hold_prepared_spawn(mut w: World, conn: u64, p: PreparedSpawn) {
+    if p.search is .Some(s) {
+        let (x, z) = s.column()
+        if s.count == 0 {
+            // Adventure checks the suggestion directly, without a SPAWN_SEARCH ticket.
+            if !w.levels[p.level].chunks.map.is_full(x >> 4, z >> 4) {
+                w.levels[p.level].chunks.map.add_load_ticket(x >> 4, z >> 4)
+            }
+        } else {
+            w.hold_spawn_ticket(p.level, x >> 4, z >> 4, .SpawnSearch, 0)
+        }
+        return
     }
-    w.prepared_spawns.insert(conn, PreparedSpawn { level: li, x, y, z, yaw, pitch })
-    w.add_spawn_ticket(conn, li, x, z)
+    w.hold_spawn_ticket(p.level, chunk_of(p.x), chunk_of(p.z), .PlayerSpawn, conn.to_i64())
 }
 
-/// PrepareSpawnTask.Preparing.tick: the connections whose spawn area became full since the last
-/// call. The chunks load with the level ticks, so the server keeps ticking meanwhile.
+pub fn World.prepare_player_spawn(mut w: World, conn: u64, state: Option<SavedPlayer>) {
+    let p = match state {
+        .Some(s) => {
+            let level = match s.dimension { .Some(d) => w.level_index(d) ?? OVERWORLD, .None => OVERWORLD }
+            PreparedSpawn { level, x: s.x, y: s.y, z: s.z, yaw: s.yaw, pitch: s.pitch }
+        },
+        .None => {
+            // PrepareSpawnTask uses the saved respawn suggestion, before any border adjustment.
+            let level = w.spawn_level()
+            let (sx, sy, sz) = (w.core.spawn_x, w.core.spawn_y, w.core.spawn_z)
+            let search: Option<SpawnSearch> = if w.core.settings.game_mode == 3 { .None } else { .Some(w.spawn_search(level, sx, sy, sz)) }
+            PreparedSpawn {
+                level, x: sx.to_f64() + 0.5, y: sy.to_f64(), z: sz.to_f64() + 0.5,
+                yaw: w.levels[OVERWORLD].spawn_yaw, pitch: w.levels[OVERWORLD].spawn_pitch, search,
+            }
+        },
+    }
+    w.hold_prepared_spawn(conn, p)
+    w.prepared_spawns.insert(conn, p)
+}
+
+priv fn World.advance_spawn(mut w: World, conn: u64, mut p: PreparedSpawn) {
+    let .Some(search) = p.search else { return }
+    let s = search
+    for _ in 0..SPAWN_CHECKS_PER_TICK {
+        let (x, z) = s.column()
+        if !w.levels[p.level].chunks.map.is_full(x >> 4, z >> 4) { return }
+        if w.check_spawn_column(p.level, s) is .Some((px, py, pz)) {
+            p.x = px
+            p.y = py
+            p.z = pz
+            p.search = .None
+            w.hold_prepared_spawn(conn, p)
+            return
+        }
+        s.index += 1
+        p.search = .Some(s)
+        w.hold_prepared_spawn(conn, p)
+    }
+}
+
 pub fn World.ready_spawns(mut w: World) -> Vec<u64> {
     let out: Vec<u64> = []
     let conns: Vec<u64> = w.prepared_spawns.keys()
     for conn in conns {
-        let .Some(p) = (try w.prepared_spawns.get(conn)).ok() else { continue }
-        if p.ready || !w.spawn_area_full(p.level, chunk_of(p.x), chunk_of(p.z)) { continue }
-        let done = p
-        done.ready = true
-        w.prepared_spawns.insert(conn, done)
-        out.push(conn)
+        let .Some(current) = w.prepared_spawns.lookup(conn) else { continue }
+        if current.ready { continue }
+        let p = current
+        w.advance_spawn(conn, mut p)
+        if p.search.is_none() && w.spawn_area_full(p.level, chunk_of(p.x), chunk_of(p.z)) {
+            p.ready = true
+            out.push(conn)
+        }
+        w.prepared_spawns.insert(conn, p)
     }
     out
 }
@@ -218,12 +321,11 @@ pub fn World.cancel_player_spawn(mut w: World, conn: u64) {
     let _ = w.prepared_spawns.remove(conn)
 }
 
-/// PrepareSpawnTask.Ready.keepAlive: refresh the player_spawn ticket each Configuration tick.
+// ChunkMap.purge also ages unloaded tickets. Keep the current request alive until it loads.
 pub fn World.refresh_spawn_tickets(mut w: World) {
     let conns: Vec<u64> = w.prepared_spawns.keys()
     for conn in conns {
-        let .Some(p) = (try w.prepared_spawns.get(conn)).ok() else { continue }
-        let (li, x, z) = (p.level, p.x, p.z)
-        w.add_spawn_ticket(conn, li, x, z)
+        let .Some(p) = w.prepared_spawns.lookup(conn) else { continue }
+        w.hold_prepared_spawn(conn, p)
     }
 }

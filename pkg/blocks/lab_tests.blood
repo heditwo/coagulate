@@ -1,36 +1,11 @@
 namespace blocks
 
-// Golden tests against the scenario traces of the private vanilla server
-// (tools/oracles/blocks/run_scenarios.py writes them to ~/.cache/coagulate/blocks-traces; they are
-// Mojang-derived and never in Git). The scenarios run one after the other in one flat world,
-// so the replay does the same. Without the traces the tests pass with nothing to check.
-
 /// A level of air with no template chunks; the floor comes from the first scenario.
 priv fn air_level() -> world.Level {
     let level = world.Level.new(world.Dimension.overworld())
     let biomes = vanilla.Registry.by_name("worldgen/biome") ?? vanilla.Registry.BLOCK
     let plains = biomes.entry_id("minecraft:plains") ?? 0
     for _ in 0..24 {
-        level.template.push(world.Section.uniform(level.air, plains, level.air))
-    }
-    level
-}
-
-priv fn flat_level() -> world.Level {
-    let level = world.Level.new(world.Dimension.overworld())
-    let biomes = vanilla.Registry.by_name("worldgen/biome") ?? vanilla.Registry.BLOCK
-    let plains = biomes.entry_id("minecraft:plains") ?? 0
-    let bedrock = state_of("minecraft:bedrock")
-    let stone = state_of("minecraft:stone")
-    let dirt = state_of("minecraft:dirt")
-    let grass = state_of("minecraft:grass_block")
-    let levels: Vec<u32> = [bedrock, stone, stone, dirt, grass]
-    for _ in 5..16 {
-        levels.push(level.air)
-    }
-    let first = world.Section { blocks: world.Container.layered(levels, world.Format.blocks()), biomes: world.Container.single(plains), non_air: 1280 }
-    level.template = [first]
-    for _ in 1..24 {
         level.template.push(world.Section.uniform(level.air, plains, level.air))
     }
     level
@@ -134,6 +109,7 @@ priv fn select_run(traces: str, scenarios: [(str, str)]) -> Option<str> needs { 
     }
     .None
 }
+
 /// Whether any run folder exists.
 priv fn any_run(traces: str) -> bool needs { std.sys.Fs } {
     let entries = try { std.sys.Fs.list(traces)? } catch { std.sys.IoError { .. } => return false }
@@ -346,6 +322,63 @@ test "golden: heightmaps primed from vanilla chunks equal the heightmaps vanilla
         assert bad == 0
     }
 }
+
+/// The saved LastUpdate of chunk 0, 0 in the region of `dir`, and its block_ticks or
+/// fluid_ticks list as "type x y z trigger priority" lines in saved order (trigger = LastUpdate
+/// + delay), for the ticks in the scenario box (y 190 to 230; the terrain below has its own).
+/// save-all writes only chunks marked unsaved, so a chunk that did not change since the last
+/// save keeps the LastUpdate and the delays of that save.
+/// Fire and coral ticks are left out: their delays come from the level random, which the
+/// replay does not share with the vanilla world.
+priv fn random_delay(name: str) -> bool { name.contains("fire") || name.contains("coral") }
+
+priv fn saved_tick_lines(dir: str, key: str) -> Result<(i64, Vec<str>), str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read("$dir/r.0.0.mca")? } catch { std.sys.IoError { .. } => return .Err("no region file r.0.0.mca") }
+    let r = try { anvil.Region.parse(bytes)? } catch { anvil.RegionFault.HeaderTruncated { .. } => return .Err("truncated region header") }
+    let root = try { r.read(0, anvil.ReadOptions {})? } catch { _ => return .Err("chunk 0, 0 does not decode") }
+    let .Some(c) = root else { return .Err("no chunk 0, 0 in the region") }
+    let .Some(last) = c.get_i64("LastUpdate") else { return .Err("chunk 0, 0 has no LastUpdate") }
+    let out: Vec<str> = []
+    let .Some(list) = c.get_list(key) else { return .Ok((last, out)) }
+    for item in list {
+        let .Some(en) = item.as_compound() else { return .Err("$key entry is not a compound") }
+        let name = en.get_str("i") ?? "?"
+        let x = en.get_i64("x") ?? -999
+        let y = en.get_i64("y") ?? -999
+        let z = en.get_i64("z") ?? -999
+        let trigger = last + (en.get_i64("t") ?? -999)
+        let p = en.get_i64("p") ?? -999
+        if y >= 190 && y <= 230 && !random_delay(name) { out.push("$name $x $y $z $trigger $p") }
+    }
+    .Ok((last, out))
+}
+
+/// The same lines for the replay's pending ticks of chunk 0, 0 (LevelChunkTicks.pack), with
+/// triggers moved to the vanilla clock by `offset`.
+priv fn live_tick_lines(q: world.TickQueue, registry: str, now: i64, offset: i64) -> Vec<str> {
+    let reg = vanilla.Registry.by_name(registry)
+    let out: Vec<str> = []
+    for s in q.pack(0, 0, now) {
+        let name = match reg {
+            .Some(rg) => rg.entry_name(s.kind) ?? "?",
+            .None => "?",
+        }
+        let trigger = now + offset + s.delay.to_i64()
+        if random_delay(name) { continue }
+        out.push("$name ${s.x} ${s.y} ${s.z} $trigger ${s.priority}")
+    }
+    out
+}
+
+priv fn join_lines(v: Vec<str>) -> str {
+    let s: str = ""
+    for i in 0..v.len() {
+        if i > 0 { s.push("; ") }
+        s.push(v[i])
+    }
+    s
+}
+
 priv fn describe(state: u32) -> str {
     vanilla.block.state_string(state) ?? "?"
 }
@@ -360,6 +393,9 @@ test "golden: scenarios match the vanilla traces" {
         let bad: Vec<str> = []
         let compared: u64 = 0
         let heightmaps_compared: u64 = 0
+        let ticks_compared: u64 = 0
+        let clock_offset: Option<i64> = .None
+        let restarted: bool = false
         let observations: u64 = 0
         let scenarios: Vec<(str, str)> = []
         for name in scenario_names() {
@@ -399,6 +435,8 @@ test "golden: scenarios match the vanilla traces" {
                         cx.run_block_events(mut level)
                         cx.tick_block_entities(mut level, true)
                     }
+                } else if words[0] == "restart" {
+                    restarted = true
                 } else if words[0] == "observe" {
                     observations += 1
                     let want: Vec<u32> = match saved_states("$dir/$index") {
@@ -425,6 +463,23 @@ test "golden: scenarios match the vanilla traces" {
                             }
                         }
                     }
+                    for (key, registry) in [("block_ticks", "block"), ("fluid_ticks", "fluid")] {
+                        match saved_tick_lines("$dir/$index", key) {
+                            .Ok((last, vt)) => {
+                                // The first observation saves a changed chunk, so its LastUpdate is
+                                // the vanilla clock at the save.
+                                if clock_offset is .None { clock_offset = .Some(last - level.game_time) }
+                                let offset = clock_offset ?? 0
+                                // Vanilla runs the pending ticks while it restarts; the replay does not.
+                                if last == level.game_time + offset && !restarted {
+                                    ticks_compared += 1
+                                    let ours = live_tick_lines(if key == "block_ticks" { level.block_ticks } else { level.fluid_ticks }, registry, level.game_time, offset)
+                                    if ours != vt && bad.len() < 20 { bad.push("$name obs $index $key: vanilla [${join_lines(vt)}] ours [${join_lines(ours)}]") }
+                                }
+                            },
+                            .Err(why) => bad.push("$name obs $index: $key: $why"),
+                        }
+                    }
                     for i in 0..want.len() {
                         let y: i32 = (i / 256).to_i32() + 192
                         if y < 199 || y > 215 { continue }
@@ -445,6 +500,7 @@ test "golden: scenarios match the vanilla traces" {
         assert observations > 0
         assert compared == observations * 17 * 256
         assert heightmaps_compared >= observations * 4
+        assert ticks_compared > 0
     }
 }
 

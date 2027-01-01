@@ -7,7 +7,7 @@ Dependencies: `core`, `vanilla`, `nbt`, `loot`, `component`, `gameplay`, `comman
 ## Use from the server
 
 ```blood
-let found = datapack.discover_server_packs(feature_dir, world_datapacks_dir)  // log found.log
+let found = datapack.discover_server_packs_with(feature_dir, world_datapacks_dir, datapack.SymlinkPolicy.none())  // log found.log
 let repo = datapack.PackRepository.new()
 repo.reload(found.packs)
 let initial = if level_dat_exists {

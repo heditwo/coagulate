@@ -1,5 +1,7 @@
 """Check periodic reporting without starting the lab."""
 
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
@@ -32,7 +34,46 @@ class MemoryTest(unittest.TestCase):
                 self.assertTrue(cycle.ready_for_batch(60))
                 clock.sleep.assert_called_once_with(15)
 
+    def test_running_lanes_count_every_process(self):
+        with TemporaryDirectory() as locks, patch.dict("os.environ", COAGULATE_LOCK_DIR=locks):
+            self.assertEqual(cycle.running_lanes(), (0, 0))
+            with cycle.lane_lock("coagulate-harness-smoke-1"), cycle.lane_lock("coagulate-harness-cycle-2"):
+                self.assertEqual(cycle.running_lanes(), (2, 2))
+                # Another process cannot take the admission lock while this one holds it, and does not block.
+                first = cycle.try_admission()
+                self.assertIsNotNone(first)
+                self.assertIsNone(cycle.try_admission())
+                first.close()
+            self.assertEqual(cycle.running_lanes(), (0, 0))
+            # A project whose shutdown failed stays counted until a cleanup brings it down.
+            with cycle.lane_lock("coagulate-harness-cycle-1"):
+                pass
+            cycle.dirty_path("coagulate-harness-cycle-1").touch()
+            self.assertEqual(cycle.running_lanes(), (1, 0))
+            with patch.object(cycle.parity_lab, "finish_project"):
+                cycle.finish_lane(None, "coagulate-harness-cycle-1")
+            self.assertEqual(cycle.running_lanes(), (0, 0))
+
+    def test_capacity_counts_young_lanes_and_a_machine_maximum(self):
+        plenty = 20 * 1024**2
+        with (patch.object(cycle, "available_memory_kib", return_value=plenty),
+              patch.object(cycle.os, "getloadavg", return_value=(0, 0, 0))):
+            self.assertIsNone(cycle.capacity_problem(lambda: (2, 2)))
+            self.assertIn("at most", cycle.capacity_problem(lambda: (cycle.MAX_LANES, 0)))
+        need = cycle.PARALLEL_AVAILABLE_KIB + 2 * cycle.YOUNG_LANE_KIB
+        with (patch.object(cycle, "available_memory_kib", return_value=need - 1),
+              patch.object(cycle.os, "getloadavg", return_value=(0, 0, 0))):
+            self.assertIn("2 starting", cycle.capacity_problem(lambda: (2, 2)))
+            self.assertIsNone(cycle.capacity_problem(lambda: (2, 0)))
+
     def test_memory_read_cannot_extend_deadline(self):
+        # A lone lane starts with 3 GiB; beside running lanes it waits for 6 GiB.
+        with (patch.object(cycle, "available_memory_kib", return_value=cycle.MIN_AVAILABLE_KIB),
+              patch.object(cycle.time, "sleep"), patch.object(cycle.time, "time", side_effect=[0, 0, 0, 0, 5])):
+            self.assertTrue(cycle.ready_for_batch(3, lambda: (0, 0)))
+        with (patch.object(cycle, "available_memory_kib", return_value=cycle.MIN_AVAILABLE_KIB),
+              patch.object(cycle.time, "sleep"), patch.object(cycle.time, "time", side_effect=[0, 0, 5, 5, 5])):
+            self.assertFalse(cycle.ready_for_batch(3, lambda: (2, 0)))
         with (patch.object(cycle, "available_memory_kib", return_value=cycle.MIN_AVAILABLE_KIB),
               patch.object(cycle, "time") as clock):
             clock.time.side_effect = [1, 3]
@@ -49,17 +90,64 @@ class MemoryTest(unittest.TestCase):
 
 
 class CycleTest(unittest.TestCase):
+    def test_cell_score_splits_multiset_union_by_probe_count(self):
+        from harness.diff import canon, compare_runs
+
+        def trace(values):
+            return canon.Canonical([canon.Event(0, "s2c", "play", "demo", {"x": x, "y": x}, i)
+                                    for i, x in enumerate(values)])
+
+        counts = compare_runs.CellCounts()
+        diffs = compare_runs.compare_traces("demo", "bot", trace([1, 1]), trace([1, 2]), [], counts=counts)
+        report = {"scenarios": [{"cells": counts.report(diffs)}]}
+        (self.root / "report.json").write_text(json.dumps(report))
+        owners = {"A": {"owner": "one"}, "B": {"owner": "two"}}
+        with patch.object(cycle.parity_cells.class_ledger, "resolve_classes", return_value=owners):
+            batch = cycle.parity_cells.batch_counts(self.root)
+            score = cycle.parity_cells.summarize([(["A", "A", "B"], batch)], self.root)
+        cycle.parity_cells.validate(score, 3)
+        self.assertEqual((score["compared"], score["matching"]), (3, 1))
+        self.assertEqual(score["areas"]["one"]["matching"], 2 / 3)
+
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         binary = root / "coagulate/bin/coagulate"
         binary.parent.mkdir(parents=True)
         binary.write_bytes(b"test")
-        self.enterContext(patch.dict(cycle.os.environ))
-        self.enterContext(patch.object(cycle, "available_memory_kib", return_value=cycle.MIN_AVAILABLE_KIB))
-        self.enterContext(patch.object(cycle.parity_lab, "PROJECT", "test"))
+        self.enterContext(patch.dict(cycle.os.environ, COAGULATE_LOCK_DIR=str(root / "locks")))
+        self.enterContext(patch.object(cycle, "available_memory_kib", return_value=64 * 1024**2))
+        self.enterContext(patch.object(cycle.os, "getloadavg", return_value=(0, 0, 0)))
+        self.enterContext(patch.object(cycle.parity_lab.orchestrate, "lock_project"))
+        self.enterContext(patch.object(cycle.parity_lab, "finish_project"))
         self.enterContext(patch.object(cycle.parity_lab.orchestrate, "HARNESS", str(root)))
         self.enterContext(patch.object(cycle.shutil, "disk_usage", return_value=type("Disk", (), {"free": 2**40})))
         self.root = root
+
+    def test_parallel_workers_replay_the_same_smoke_sample(self):
+        from threading import Barrier
+
+        rows = [{"group": "items", "registry": "item", "id": str(i), "entry": str(i), "variant": "air",
+                 "class": "Item", "pos": [0, 0, 0], "details": {"ticks": [0]}} for i in range(10)]
+        cycle.os.environ.update(COAGULATE_CYCLE_PROJECT_PREFIX="smoke", COAGULATE_CYCLE_SEED="42",
+                                COAGULATE_CYCLE_SIZE="6", COAGULATE_CYCLE_ALLOCATION="equal")
+
+        def run(probes, folder, *, project, build, **options):
+            if build:
+                barrier.wait()
+            folder.mkdir()
+            lane = {(probes[0]["id"], "live", 0): "ok"}
+            return {"java-ref": lane, "coagulate": lane}, [], "sha256:" + "a" * 64
+
+        for n in (1, 3):
+            cycle.os.environ["COAGULATE_CYCLE_WORKERS"] = str(n)
+            barrier = Barrier(n, timeout=5)
+            with (patch.object(cycle.parity_report, "all_probes", return_value=rows),
+                  patch.object(cycle.parity_lab, "run", side_effect=run), patch.object(cycle, "verify_binary") as verify):
+                cycle.run(self.root / str(n), "12345678", float("inf"))
+            self.assertEqual(verify.call_count, n)
+            rows.reverse()
+        for name in ("selection.json", "schedule.json", "sample.json"):
+            self.assertEqual((self.root / "1" / name).read_bytes(), (self.root / "3" / name).read_bytes())
 
     def test_unsafe_trace_root_stops_before_sampling(self):
         out = self.root / ".cache/coagulate/parity/cycles/run/results"
@@ -103,7 +191,7 @@ class CycleTest(unittest.TestCase):
         plan = [row("a", "blocks"), row("unrun", "portals")]
         image = "sha256:" + "a" * 64
 
-        def run(probes, folder):
+        def run(probes, folder, **options):
             folder.mkdir()
             lane = {("a", "live", 0): "stone"}
             return {"java-ref": lane, "coagulate": lane}, [], image
@@ -119,7 +207,7 @@ class CycleTest(unittest.TestCase):
         self.assertEqual(json.loads((out / "missing.json").read_text()),
                          {"a": {"reason": "batch_error", "batch": 0}, "unrun": {"reason": "unsupported"}})
         with (patch.object(cycle, "verify_binary"),
-              patch.object(cycle.parity_lab, "run", side_effect=lambda probes, folder: (folder.mkdir() or {}, [], image)),
+              patch.object(cycle.parity_lab, "run", side_effect=lambda probes, folder, **options: (folder.mkdir() or {}, [], image)),
               self.assertRaisesRegex(RuntimeError, "no candidate evidence")):
             cycle.run(out.with_name("missing"), "12345678", float("inf"))
         out = out.with_name("retry")
@@ -149,7 +237,7 @@ class CycleTest(unittest.TestCase):
         original = {row["id"]: row["pos"].copy() for row in rows}
         out = self.root / "results"
 
-        def run(probes, folder, *, compact):
+        def run(probes, folder, *, compact, **options):
             self.assertTrue(compact)
             folder.mkdir()
             lane = {key: p["entry"] for p in probes for key in cycle.parity_map.planned_reads(p)}
@@ -187,6 +275,7 @@ class CycleTest(unittest.TestCase):
         self.assertIs(type(rows[0]["details"]["ticks"][0]), int)
 
     def test_deadline_during_disk_check_leaves_batch_unstarted(self):
+        cycle.os.environ["COAGULATE_CYCLE_WORKERS"] = "1"
         rows = [{"group": "items", "registry": "item", "id": key, "entry": key,
                  "variant": "air", "class": "Item", "pos": [0, 0, 0], "details": {"ticks": [0]}}
                 for key in ("a", "b")]
@@ -204,7 +293,7 @@ class CycleTest(unittest.TestCase):
                     clock.time.return_value = 3
                 return disk
 
-            def run(probes, folder):
+            def run(probes, folder, **options):
                 folder.mkdir()
                 lane = {(probes[0]["id"], "live", 0): "stone"}
                 return {"java-ref": lane, "coagulate": lane}, [], "sha256:" + "a" * 64
@@ -219,12 +308,13 @@ class CycleTest(unittest.TestCase):
         self.assertFalse((out / "0001").exists())
 
     def test_deadline_separates_unstarted_from_incomplete_evidence(self):
+        cycle.os.environ["COAGULATE_CYCLE_WORKERS"] = "1"
         rows = [{"group": "items", "registry": "item", "id": key, "entry": key,
                  "variant": "air", "class": "Item", "pos": [0, 0, 0], "details": {"ticks": [0]}}
                 for key in ("a", "b", "c")]
         out = self.root / "results"
 
-        def run(probes, folder):
+        def run(probes, folder, **options):
             folder.mkdir()
             lane = {(probes[0]["id"], "live", 0): "stone"}
             lanes = {"java-ref": lane, "coagulate": lane} if folder.name == "0000" else {}
@@ -233,7 +323,8 @@ class CycleTest(unittest.TestCase):
         with (patch.object(cycle.parity_report, "all_probes", return_value=rows),
               patch.object(cycle.parity_lab, "run", side_effect=run),
               patch.object(cycle, "verify_binary"),
-              patch.object(cycle, "available_memory_kib", side_effect=[cycle.MIN_AVAILABLE_KIB] * 2 + [OSError()]),
+              # Each started batch reads the memory twice: while waiting and again under the admission lock.
+              patch.object(cycle, "available_memory_kib", side_effect=[cycle.MIN_AVAILABLE_KIB] * 4 + [OSError()]),
               patch.object(cycle, "time") as clock):
             clock.time.side_effect = [1, 1, 1, 2, 2, 2, 2.5, 2.5, 3]
             cycle.run(out, "12345678", 3)
@@ -292,7 +383,7 @@ class CycleTest(unittest.TestCase):
         error = {"kind": "run", "server": "coagulate", "phase": "live",
                  "probe_id": "affected", "error": "saved value differs from final read"}
 
-        def run(probes, folder):
+        def run(probes, folder, **options):
             folder.mkdir()
             key = probes[0]["id"]
             lane = {(key, "live", 0): "ok"}
@@ -371,7 +462,7 @@ class CycleTest(unittest.TestCase):
                   {"server": "coagulate", "key": "coagulate/plan", "detail": "169 planned steps did not run"},
                   {"error": "expected one running candidate container"}]
 
-        def run(probes, folder):
+        def run(probes, folder, **options):
             folder.mkdir()
             lane = {(probes[0]["id"], "live", 0): "stone"}
             lanes = {"java-ref": lane, "coagulate": lane}
@@ -400,7 +491,7 @@ class CycleTest(unittest.TestCase):
                 for key in ("pos", "entry", "id", "details", "control")]
         out = self.root / "results"
 
-        def run(probes, folder):
+        def run(probes, folder, **options):
             folder.mkdir()
             probe = probes[0]
             key = probe["id"]
@@ -481,6 +572,51 @@ class CycleTest(unittest.TestCase):
                         self.assertEqual(json.loads((folder / "rejected-batch.json").read_text()), report)
                         self.assertEqual(json.loads((folder / "rejected-parity.json").read_text()), report["parity"])
 
+    def test_failed_rename_and_link_keep_evidence_outside_results(self):
+        original = Path.replace
+        report = {"parity": [{"id": "example"}]}
+        for name in ("batch.json", "parity.json"):
+            for after in (False, True):
+                with self.subTest(name=name, after=after):
+                    base = self.root / "link" / name / str(after)
+                    folder = base / "results" / "0000"
+                    folder.mkdir(parents=True)
+
+                    def interrupt(source, target):
+                        if target == folder / name:
+                            if after:
+                                original(source, target)
+                            raise OSError("publication failed")
+                        if target.name.startswith("rejected-"):
+                            raise PermissionError("recovery failed")
+                        return original(source, target)
+
+                    with (patch.object(cycle.batch_reads, "check_roster"), patch.object(Path, "replace", interrupt),
+                          patch.object(Path, "hardlink_to", side_effect=PermissionError("no links")),
+                          self.assertRaisesRegex(OSError, "^publication failed$")):
+                        cycle.write_checked_batch(folder, report, [], "image")
+                    self.assertFalse((folder / "parity.json").exists())
+                    kept = {p.name for d in base.glob(".pending-batch-*") for p in d.iterdir()}
+                    published = {p.name for p in folder.iterdir()}
+                    self.assertTrue({"batch.json", "rejected-batch.json"} & (kept | published))
+                    self.assertEqual(list((base / "results").glob(".pending-batch-*")), [])
+
+    def test_cleanup_errors_never_replace_the_outcome(self):
+        report = {"parity": [{"id": "example"}]}
+        folder = self.root / "clean" / "results" / "0000"
+        folder.mkdir(parents=True)
+        with (patch.object(cycle.batch_reads, "check_roster"),
+              patch.object(cycle.shutil, "rmtree", side_effect=OSError("busy")), redirect_stdout(io.StringIO())):
+            cycle.write_checked_batch(folder, report, [], "image")
+        self.assertEqual({p.name for p in folder.iterdir()}, {"batch.json", "parity.json"})
+        folder = self.root / "reject" / "results" / "0000"
+        folder.mkdir(parents=True)
+        with (patch.object(cycle.batch_reads, "check_roster", side_effect=ValueError("roster")),
+              patch.object(Path, "rmdir", side_effect=OSError("busy")),
+              self.assertRaisesRegex(ValueError, "^roster$") as caught):
+            cycle.write_checked_batch(folder, report, [], "image")
+        self.assertTrue(any("Cannot clean up" in note for note in caught.exception.__notes__))
+
     def test_batch_recovery_leaves_an_unrelated_replacement_alone(self):
         folder = self.root / "0000"
         folder.mkdir()
@@ -508,7 +644,7 @@ class CycleTest(unittest.TestCase):
         out = self.root / "results"
         image = "sha256:" + "a" * 64
 
-        def run(probes, folder):
+        def run(probes, folder, **options):
             folder.mkdir()
             lane = {(probes[0]["id"], "live", 0): "ok"}
             return {"java-ref": lane, "coagulate": lane}, [], image
@@ -543,7 +679,7 @@ class CycleTest(unittest.TestCase):
                 for key in ("first", "timeout", "invalid", "malformed", "short", "last")]
         self.enterContext(patch.object(cycle.parity_report, "all_probes", return_value=rows))
 
-        def run(probes, folder):
+        def run(probes, folder, **options):
             folder.mkdir()
             key = probes[0]["id"]
             if key == "timeout":

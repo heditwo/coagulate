@@ -23,6 +23,7 @@ pub fn Param.span(min: f32, max: f32) -> Param { Param { min: quantize_coord(min
 pub fn Param.join(a: Param, b: Param) -> Param { Param { min: a.min, max: b.max } }
 
 /// The `+ 1` makes the upper bound exclusive, as in vanilla.
+@inline(always)
 @overflow(wrap)
 pub fn Param.distance(p: Param, target: i64) -> i64 {
     let above = target - p.max + 1
@@ -74,8 +75,10 @@ pub fn ParamPoint.fitness(p: ParamPoint, t: TargetPoint) -> i64 {
     total + o * o
 }
 
+// Each search reads all seven intervals. Keep them in the node so the search
+// does not follow a separate allocation for each child.
 priv struct RNode {
-    space: Vec<Param>
+    space: [Param; 7]
     children: Vec<u32>
     value: u32
     leaf: bool
@@ -87,6 +90,7 @@ pub struct ClimateList {
     pub values: Vec<u32>
     priv nodes: Vec<RNode>
     priv root: u32
+    priv bounded: bool = true
     /// `RTree.lastResult`: the search starts from the previous leaf, so on equal distances the result depends on the previous query, as in vanilla.
     priv last: i64
 }
@@ -98,7 +102,13 @@ pub fn ClimateList.new(move points: Vec<ParamPoint>, move values: Vec<u32>) -> C
     if list.points.is_empty() { return list }
     let leaves: Vec<u32> = []
     for i in 0..list.points.len() {
-        list.nodes.push(RNode { space: list.points[i].space.clone(), children: [], value: list.values[i], leaf: true })
+        let space: [Param; 7] = [Param { min: 0, max: 0 }; 7]
+        for d in 0..CLIMATE_DIMENSIONS {
+            let p = list.points[i].space[d]
+            if p.min > p.max || p.min < -500000000 || p.max > 500000000 { list.bounded = false }
+            space[d] = p
+        }
+        list.nodes.push(RNode { space, children: [], value: list.values[i], leaf: true })
         leaves.push(i.to_u32())
     }
     list.root = list.build(move leaves)
@@ -115,14 +125,14 @@ priv fn center(p: Param) -> i64 { (p.min + p.max) / 2 }
 priv fn abs_i64(v: i64) -> i64 { if v < 0 { -v } else { v } }
 
 priv fn ClimateList.add_subtree(mut l: ClimateList, move children: Vec<u32>) -> u32 {
-    let space: Vec<Param> = []
+    let space: [Param; 7] = [Param { min: 0, max: 0 }; 7]
     for d in 0..CLIMATE_DIMENSIONS {
         let p = l.nodes[children[0].to_u64()].space[d]
         for c in children {
             let q = l.nodes[c.to_u64()].space[d]
             p = Param { min: std.num.min(q.min, p.min), max: std.num.max(q.max, p.max) }
         }
-        space.push(p)
+        space[d] = p
     }
     let id = l.nodes.len().to_u32()
     l.nodes.push(RNode { space, children, value: 0, leaf: false })
@@ -252,51 +262,52 @@ priv fn stable_sort(mut items: Vec<u32>, keys: Vec<Vec<i64>>) {
 }
 
 @overflow(wrap)
-priv fn ClimateList.distance(l: ClimateList, node: u32, target: Vec<i64>) -> i64 {
-    let space = l.nodes[node.to_u64()].space
+priv fn RNode.distance(node: RNode, target: [i64; 7]) -> i64 {
     let total: i64 = 0
     for i in 0..CLIMATE_DIMENSIONS {
-        let d = space[i].distance(target[i])
+        let d = node.space[i].distance(target[i])
         total += d * d
     }
     total
 }
 
-priv fn ClimateList.search(l: ClimateList, node: u32, target: Vec<i64>, candidate: i64) -> u32 {
-    if l.nodes[node.to_u64()].leaf { return node }
-    let min_distance = if candidate < 0 { std.i64.MAX } else { l.distance(candidate.to_u32(), target) }
-    let closest = candidate
+// The root encloses every leaf. With both bounds checked, even the exclusive
+// upper endpoint gives at most 7 * 1000000001², which fits in i64. Otherwise
+// only the minimum signed value is a guaranteed lower bound.
+priv fn ClimateList.lower_bound(l: ClimateList, target: [i64; 7]) -> i64 {
+    if !l.bounded { return std.i64.MIN }
+    for i in 0..CLIMATE_DIMENSIONS {
+        if target[i] < -500000000 || target[i] > 500000000 { return std.i64.MIN }
+    }
+    l.nodes[l.root.to_u64()].distance(target)
+}
+
+priv fn ClimateList.search(l: ClimateList, node: u32, target: [i64; 7], bound: i64, mut closest: i64, mut min_distance: i64) {
     for child in l.nodes[node.to_u64()].children {
-        let child_distance = l.distance(child, target)
+        let child_distance = l.nodes[child.to_u64()].distance(target)
         if min_distance > child_distance {
-            let leaf = l.search(child, target, closest)
-            let leaf_distance = if child == leaf { child_distance } else { l.distance(leaf, target) }
-            if min_distance > leaf_distance {
-                min_distance = leaf_distance
-                closest = leaf.to_i64()
+            if l.nodes[child.to_u64()].leaf {
+                min_distance = child_distance
+                closest = child.to_i64()
+            } else {
+                l.search(child, target, bound, mut closest, mut min_distance)
             }
+            if min_distance == bound { return }
         }
     }
-    closest.to_u32()
 }
 
 /// `ParameterList.findValue`.
 pub fn ClimateList.find(mut l: ClimateList, t: TargetPoint) -> u32 {
-    let leaf = l.search(l.root, t.to_array(), l.last)
-    l.last = leaf.to_i64()
-    l.nodes[leaf.to_u64()].value
-}
-
-/// `ParameterList.findValueBruteForce`.
-pub fn ClimateList.find_brute_force(l: ClimateList, t: TargetPoint) -> u32 {
-    let best = l.points[0].fitness(t)
-    let value = l.values[0]
-    for i in 1..l.points.len() {
-        let f = l.points[i].fitness(t)
-        if f < best {
-            best = f
-            value = l.values[i]
-        }
+    let target: [i64; 7] = [t.temperature, t.humidity, t.continentalness, t.erosion, t.depth, t.weirdness, 0]
+    let closest = l.last
+    let min_distance = if closest < 0 { std.i64.MAX } else { l.nodes[closest.to_u64()].distance(target) }
+    if l.nodes[l.root.to_u64()].leaf {
+        closest = l.root.to_i64()
+    } else {
+        let bound = l.lower_bound(target)
+        if min_distance != bound { l.search(l.root, target, bound, mut closest, mut min_distance) }
     }
-    value
+    l.last = closest
+    l.nodes[closest.to_u64()].value
 }

@@ -173,6 +173,37 @@ class SummaryTest(unittest.TestCase):
                 trace.write_text("\n".join(map(json.dumps, [*records, end])))
                 self.assertIsNone(summary.positions_after_join(trace, "smoke", "java-ref", True))
 
+    def test_walk_self_comparison_and_movement(self):
+        from harness.vanilla_client.test_placement import frame, session
+
+        labels = ["java-ref", "java-ref-2"]
+        for data in (self.report, self.lane("java-ref-2")):
+            folder = self.root / data["server"]
+            data.update(session="walk", address="proxy-java-ref:25565",
+                        steps=[data["steps"][0]] + [{"step": name, "ok": True} for name in summary.WALK_STEPS])
+            (folder / "report.json").write_text(json.dumps(data))
+            (folder / "server.log").write_text("smoke moved wrongly!\nsmoke moved too quickly!\n")
+            (folder / "traces").mkdir()
+            frames = list(session().values())[:9] + [frame("player_position", bytes(61))] * 2
+            for number, name in ((34, "move_vehicle"), (35, "paddle_boat"), (42, "player_command")):
+                frames.append(dict(type="frame", state="play", dir="c2s", name=name, id=number, len=1, hex=f"{number:02x}"))
+            records = [dict(type="header", protocol=779, format=1, server="java-ref", version="26.4.1")]
+            records.extend(f | {"seq": i} for i, f in enumerate(frames))
+            records.append(dict(type="end", frames=len(frames), errors=[], encryption={"authenticated": True}))
+            trace = folder / "traces/walk.jsonl"
+            trace.write_text("\n".join(map(json.dumps, records)))
+        for suffix in ("", "-no-hud"):
+            (self.root / f"compare-fixed-start{suffix}.json").write_text(COMPARISON)
+        result = summary.summarize(self.root, labels, 0, session="walk")
+        self.assertTrue(result["ok"], result)
+        for lane in result["servers"].values():
+            self.assertEqual(lane["steps"], self.report["steps"])
+            self.assertEqual(lane["movement"], {"moved_wrongly": 1, "moved_too_quickly": 1,
+                                                "player_position_after_join": 1})
+        self.assertFalse(summary.summarize(self.root, labels, 0)["ok"])
+        trace.write_text("{}")
+        self.assertFalse(summary.summarize(self.root, labels, 0, session="walk")["ok"])
+
     def test_exact_step_order_and_flags(self):
         steps = self.report["steps"]
         with patch.dict(steps[0], status=403):

@@ -36,7 +36,7 @@ def scenario(probes):
         raise ValueError("expected distinct brewing stands")
     parity_map.check_inputs(probes)
     steps = [{"rcon": f"forceload add {x} {z}"} for x, _, z in (p["pos"] for p in probes)]
-    steps.extend([{"wait_ticks": 40}, {"rcon": "tick freeze", "expect": "The game is frozen"},
+    steps.extend([*plan.freeze_steps(),
                   {"rcon": "time query gametime"}])
     for probe in probes:
         x, y, z = probe["pos"]

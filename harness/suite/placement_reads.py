@@ -107,12 +107,12 @@ def saved_cells(folder, rows):
         raise ValueError(f"{folder.name}: invalid saved block data: {error}") from error
 
 
-def check_saved_cells(folder, rows):
+def check_saved_cells(folder, rows, failed=()):
     cells = saved_cells(folder, rows)
     for row in rows:
         key = row["id"]
         expected = row["details"]["state"]
-        if cells[key] != expected:
+        if key not in failed and cells[key] != expected:
             raise ValueError(f"{folder.name}: {key} at {row['pos']}: expected {expected}, saved {cells[key]}")
 
 
@@ -128,9 +128,10 @@ def check_batch(folder, rows, image, *, compact=False, saved_cells=False):
         if variant in TIMED_BLOCK_VARIANTS:
             check_update_lane(rows, lane, result, folder / variant / lane / "traces/Probe.jsonl", compact=compact)
         else:
-            check_lane(rows, lane, result, variant)
+            failed = set()
+            check_lane(rows, lane, result, variant, failed=failed)
             if saved_cells:
-                check_saved_cells(folder / variant / lane, rows)
+                check_saved_cells(folder / variant / lane, rows, failed)
 
 
 def check_lane(rows, lane, result, variant="placement", *, failed=None):
@@ -150,14 +151,9 @@ def check_lane(rows, lane, result, variant="placement", *, failed=None):
         if (not isinstance(record, dict) or record.get("error") or record.get("errors")
                 or not same_input({k: record.get(k) for k in expected}, expected)):
             raise ValueError(f"{lane} step {index}: expected {command}")
-        if kind == "wait_ticks":
-            if "output" not in record or record["output"] is not None or "expect" in record:
-                raise ValueError(f"{lane} step {index}: invalid wait")
-            index += 1
-            return
         output = record.get("output")
         if (probe is not None and failed is not None and variant == "placement"
-                and output == "Test failed" and record.get("expect") == "Test passed"):
+                and output == "Test failed" and "expect" not in record):
             if not isinstance(probe, str) or not probe:
                 raise ValueError(f"{lane} step {index}: invalid probe ID")
             negatives.add(probe)
@@ -184,18 +180,30 @@ def check_lane(rows, lane, result, variant="placement", *, failed=None):
         forced.add(chunk)
         take(f"forceload add {x} {z}", f"Marked chunk [{x // 16}, {z // 16}] in minecraft:overworld to be force loaded")
     if variant == "debug":
-        take(40, None, kind="wait_ticks")
-    take("tick freeze", "The game is frozen")
-    frozen = take(clock, None)
+        take("tick freeze", "The game is frozen")
+        frozen = take(clock, None)
+    else:
+        take(plan.CLEAR_WEATHER, plan.CLEAR_REPLY)
+        take(plan.FREEZE_TIME, plan.frozen_reply(plan.FREEZE_TIME), kind="freeze_at")
+        frozen = take(clock, f"The game time is {plan.FREEZE_TIME} tick(s)")
     if variant == "placement":
         for row in rows:
             pos = " ".join(map(str, row["pos"]))
-            reply = "Could not set the block" if row["entry"] == "minecraft:air" else "Changed the block at " + pos.replace(" ", ", ")
+            # Vanilla refuses air and void_air over the air of the pad (archive 20261230T023900Z 0101).
+            unchanged = row["entry"] in ("minecraft:air", "minecraft:void_air")
+            reply = "Could not set the block" if unchanged else "Changed the block at " + pos.replace(" ", ", ")
             take(f"setblock {pos} {row['details']['state']}", reply)
     for row in rows:
         pos = " ".join(map(str, row["pos"]))
         take(f"execute if block {pos} {row['details']['state']}", "Test passed", probe=row.get("id"))
     take(clock, frozen)
+    wait = next(records, None)
+    expected = {"step": index, "phase": "steps", "kind": "sleep", "input": 3, "output": None}
+    if (not isinstance(wait, dict) or wait.get("error") or wait.get("errors") or "expect" in wait
+            or "output" not in wait
+            or not same_input({k: wait.get(k) for k in expected}, expected)):
+        raise ValueError(f"{lane} step {index}: expected the light wait before the save")
+    index += 1
     take(True, "Saving the game (this may take a moment!)Saved the game", kind="save")
     if list(records):
         raise ValueError(f"Unexpected steps in {lane}")

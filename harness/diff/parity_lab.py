@@ -1,5 +1,6 @@
 """Run one parity batch on both lab servers and collect the evidence."""
 
+from contextlib import nullcontext
 import json
 import math
 import os
@@ -18,6 +19,9 @@ PROJECT = "coagulate-parity"
 CYCLE_PROJECT = "coagulate-harness-cycle"
 LAB_ERRORS = (OSError, RuntimeError, ValueError, KeyError, IndexError, anvil.AnvilError, subprocess.CalledProcessError)
 STATE = re.compile(r"minecraft:[a-z0-9_]+(?:\[[a-z0-9_]+=[a-z0-9_]+(?:,[a-z0-9_]+=[a-z0-9_]+)*\])?")
+
+
+DEBUG_FREEZE = {"rcon": "tick freeze", "expect": "The game is frozen"}
 
 
 def placement(probes):
@@ -44,9 +48,8 @@ def placement(probes):
         if (x >> 4, z >> 4) not in chunks:
             chunks.add((x >> 4, z >> 4))
             steps.append({"rcon": f"forceload add {x} {z}"})
-    if debug:
-        steps.append({"wait_ticks": 40})
-    steps.append({"rcon": "tick freeze", "expect": "The game is frozen"})
+    # A debug world never advances its game time in vanilla, so it cannot step to FREEZE_TIME.
+    steps.extend([DEBUG_FREEZE] if debug else plan.freeze_steps())
     steps.append({"rcon": "time query gametime"})
     prelude_size = len(plan.steps(scenario)) - len(steps)
     commands = ("execute if block",) if debug else ("setblock", "execute if block")
@@ -55,10 +58,13 @@ def placement(probes):
             pos = " ".join(map(str, probe["pos"]))
             owners[prelude_size + len(steps)] = probe["id"]
             step = {"rcon": f"{command} {pos} {probe['details']['state']}"}
-            if command == "execute if block":
+            if command == "execute if block" and debug:
                 step["expect"] = "Test passed"
             steps.append(step)
     steps.append({"rcon": "time query gametime"})
+    # Vanilla's light worker finishes the setblocks after the generation of the far force-loads; a save
+    # before that keeps the neighbour chunks of their earlier save (light #6974).
+    steps.append({"sleep": 3})
     steps.append({"save": True, "expect": "Saving the game (this may take a moment!)Saved the game"})
     return scenario, owners
 
@@ -69,15 +75,19 @@ def observations(scenario, owners, result):
     steps = result["steps"]
     start = steps[min(owners) - 1].get("output")
     end = steps[max(owners) + 1].get("output")
-    if (steps[min(owners) - 2].get("output") != "The game is frozen"
-            or plan.game_time(start) is None or end != start):
+    plan.require_probe_setup(steps)
+    origin = None if scenario["name"] == "debug" else plan.FREEZE_TIME
+    if plan.game_time(start) is None or origin not in (None, plan.game_time(start)) or end != start:
         raise ValueError("placement clock was not frozen across the reads")
     reads = {}
     for index, step in enumerate(result["steps"]):
         if step.get("error") or step.get("errors"):
             raise ValueError(f"failed step {index}")
+        if step["kind"] == "sleep" and ("output" not in step or step["output"] is not None):
+            raise ValueError(f"invalid wait at step {index}")
         if index in owners and step["input"].startswith("execute if block "):
-            if step.get("output") == "Test passed":
+            # A placed state that the game does not keep is vanilla's result too; the save shows what stays.
+            if step.get("output") == "Test passed" or (scenario["name"] == "placement" and step.get("output") == "Test failed"):
                 reads[owners[index], "live", 0] = step["output"]
     return reads
 
@@ -94,6 +104,9 @@ def saved_state(chunks, pos):
         return None
     states = anvil.unpack_palette(sections[0]["block_states"], 4096, 4)
     return worlddiff.full_state(states[(y & 15) * 256 + (z & 15) * 16 + (x & 15)], resolve_defaults=True)
+
+
+ANY_STATE = object()
 
 
 def verify_save(folder, probes, server, diffs, reads=None):
@@ -114,6 +127,8 @@ def verify_save(folder, probes, server, diffs, reads=None):
                 saved[key] = state
             else:
                 saved[key][field] = state
+            if wanted is ANY_STATE:
+                continue
             if state is None or state != wanted:
                 diffs.append({"kind": "world", "key": "saved block", "probe_id": key, "server": server,
                               "pos": pos, "tick": tick, "expected": wanted, "actual": state})
@@ -264,11 +279,14 @@ def verify_block_lane(folder, probes, result, server, diffs, reads, *, compact=F
         verify_save(folder, probes, server, diffs, reads)
         check_update_lane(probes, server, result, folder / "traces/Probe.jsonl", compact=compact)
     else:
-        verify_save(folder, probes, server, diffs)
+        kept = {(row["id"], "live", 0): ANY_STATE if reads.get((row["id"], "live", 0)) == "Test failed"
+                else row["details"]["state"] for row in probes}
+        verify_save(folder, probes, server, diffs, kept)
         failed = set()
         check_lane(probes, server, result, variant, failed=failed)
         missing = {row["id"] for row in probes if (row["id"], "live", 0) not in reads}
-        if missing != failed:
+        negative = {row["id"] for row in probes if reads.get((row["id"], "live", 0)) == "Test failed"}
+        if (missing, negative) != ((set(), failed) if variant == "placement" else (failed, set())):
             raise ValueError(f"{server}: placement replies disagree with recorded reads")
 
 
@@ -322,8 +340,7 @@ class ShutdownError(RuntimeError):
         self.differences = differences
 
 
-def shutdown(out, env, differences):
-    cycle = env["COMPOSE_PROJECT_NAME"] == CYCLE_PROJECT
+def shutdown(out, env, differences, *, cycle=False):
     # Only final disposal can use a short grace period. Restart checks need a normal save.
     options = ("--timeout", "5") if cycle else ()
     start = time.monotonic()
@@ -335,7 +352,16 @@ def shutdown(out, env, differences):
         print(f"{out.name} final shutdown: {time.monotonic() - start:.3f}s", flush=True)
 
 
-def run(probes, out, *, compact=False):
+def finish_project(out, project):
+    # A failed batch shutdown can leave services behind. Retry before releasing the project lock.
+    env = dict(os.environ, COMPOSE_PROJECT_NAME=project, COMPOSE_FILE=str(Path(orchestrate.HARNESS) / "compose.yaml"))
+    shutdown(out, env, [], cycle=True)
+
+
+def run(probes, out, *, compact=False, project=None, build=True):
+    """Cycle callers hold the named project's lock until all its batches finish."""
+    cycle = project is not None
+    project = project if cycle else PROJECT
     if compact:
         scenario, owners = parity_updates.scenario(probes, compact=True)
         observe = parity_updates.observations
@@ -346,7 +372,7 @@ def run(probes, out, *, compact=False):
     if problem:
         raise ValueError(problem)
     out.mkdir(parents=True, exist_ok=True)
-    lock = orchestrate.lock_project(PROJECT)
+    lock = nullcontext() if cycle else orchestrate.lock_project(project)
     if lock is None:
         raise RuntimeError("parity project is busy")
     lanes, diffs, image = {}, [], None
@@ -359,24 +385,31 @@ def run(probes, out, *, compact=False):
         target = "/scenarios/" + os.path.relpath(cases, Path(orchestrate.HARNESS) / "scenarios")
         services = {
             "diff-runner": {"volumes": [f"{cases}:{os.path.normpath(target)}:ro"]},
-            "coagulate": {"image": f"{PROJECT}/coagulate:local"},
+            "coagulate": {"image": f"{project}/coagulate:local"},
         }
+        mounted_packs = False
         if probes and probes[0]["registry"] == "data_pack":
             from harness.diff import parity_packs
-            parity_packs.mount_packs(services, out, probes[0])
+            mounted_packs = parity_packs.mount_packs(services, out, probes[0])
         override.write_text(json.dumps({"services": services}))
         harness = Path(orchestrate.HARNESS)
-        env = dict(os.environ, COMPOSE_PROJECT_NAME=PROJECT, COAGULATE_DIFF_OUT=str(out),
+        env = dict(os.environ, COMPOSE_PROJECT_NAME=project, COAGULATE_DIFF_OUT=str(out),
                    COMPOSE_FILE=f"{harness}/compose.yaml:{override}",
                    HOST_UID=str(os.getuid()), HOST_GID=str(os.getgid()))
         args = SimpleNamespace(scenarios=[str(path)], servers="java-ref,coagulate",
                                self=False, verbose=False, lab_profile=None, current_services=set())
         try:
             pack_restart = bool(probes) and probes[0]["registry"] == "data_pack" and probes[0]["variant"] == "restart"
-            if name in block_entities.VARIANTS or pack_restart:
+            dimension_reload = bool(probes) and probes[0]["registry"] == "dimension" and probes[0]["variant"] == "reload"
+            if name in block_entities.VARIANTS or pack_restart or dimension_reload or mounted_packs:
                 from harness.suite.restart import persistent_data
                 env["COMPOSE_FILE"] += ":" + str(persistent_data(out))
-            orchestrate.compose("build", "coagulate", env=env)
+            if cycle:
+                env["COAGULATE_MOCKSESSION_DIR"] = str(out.parent / "mocksession" / project)
+                env["COAGULATE_PARALLEL_LANES"] = "1"
+                args.cycle_root = out.parent
+            if build:
+                orchestrate.compose("build", "coagulate", env=env)
             code = orchestrate.run_locked(args, str(out), env)
             diffs = comparison_differences(out / "report.json", name, code)
             if code and not diffs:
@@ -461,6 +494,9 @@ def run(probes, out, *, compact=False):
                     block_entities.reload_batch(probes, out, env, lanes, diffs)
                 elif pack_restart:
                     parity_packs.restart_batch(probes, out, env, lanes, diffs)
+                elif dimension_reload:
+                    from harness.diff import parity_dimensions
+                    parity_dimensions.restart_batch(probes, out, env, lanes, diffs)
             if "coagulate" in args.current_services:
                 image = candidate_image_id(env)
         except subprocess.TimeoutExpired as error:
@@ -472,5 +508,5 @@ def run(probes, out, *, compact=False):
             try:
                 capture_failures(out / name, image, diffs, env, args.current_services)
             finally:
-                shutdown(out, env, diffs)
+                shutdown(out, env, diffs, cycle=cycle)
     return lanes, diffs, image

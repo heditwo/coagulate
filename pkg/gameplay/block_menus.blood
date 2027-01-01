@@ -31,6 +31,8 @@ pub struct MenuExtra {
     pub selection_hint: i32 = 0
     pub active_offer: Option<u64> = .None
     pub future_xp: i32 = 0
+    /// The mount of a mount menu (mount_inventory.blood).
+    pub mount: Option<MountMenu> = .None
 }
 
 // The roles of Rule slots.
@@ -54,8 +56,10 @@ pub const ROLE_LECTERN: u8 = 17
 
 /// A change to the world that a menu makes outside the block entity phase.
 pub enum BlockAction {
+    ContainerChanged { x: i32, y: i32, z: i32 }
     LevelEvent { event: i32, x: i32, y: i32, z: i32, data: i32 }
     Sound { x: i32, y: i32, z: i32, sound: str, volume: f32, pitch: f32 }
+    EnchantSound { x: i32, y: i32, z: i32 }
     /// AnvilMenu.onTake: the anvil gets damaged (or breaks), else only the use event.
     DamageAnvil { x: i32, y: i32, z: i32, damage: bool }
     /// LecternBlock.resetBookState.
@@ -83,6 +87,8 @@ pub fn Menu.block_xyz(m: Menu) -> (i32, i32, i32) { m.block_pos ?? (0, 0, 0) }
 pub fn Game.apply_block_actions(mut g: Game, mut cx: blocks.Context, mut level: world.Level) needs { blocks.Host } {
     let queued = std.mem.take(mut g.block_actions)
     if queued.is_empty() { return }
+    // Player ticks can reach this point before the usual end-of-call cache flush.
+    if (queued.any { q => q.action is .ContainerChanged { .. } }) { g.save_block_containers(mut level) }
     let before = std.mem.take(mut g.events)
     let merged: Vec<Event> = []
     let next: u64 = 0
@@ -103,31 +109,22 @@ pub fn Game.apply_block_actions(mut g: Game, mut cx: blocks.Context, mut level: 
 
 priv fn Game.apply_block_action(mut g: Game, mut cx: blocks.Context, mut level: world.Level, move a: BlockAction) needs { blocks.Host } {
     match a {
+        .ContainerChanged { x, y, z } => block_entity_changed(mut cx, mut level, x, y, z),
         .LevelEvent { event, x, y, z, data } => g.emit_world(.Level { event, x, y, z, data, global: false, except: 0 }),
-        .Sound { x, y, z, sound, volume, pitch } => g.block_sound(0, x, y, z, sound, volume, pitch),
+        .Sound { x, y, z, sound, volume, pitch } => g.block_sound(mut level, 0, x, y, z, sound, volume, pitch),
+        .EnchantSound { x, y, z } => g.enchant_sound(mut level, x, y, z),
         .DamageAnvil { x, y, z, damage } => g.apply_anvil_damage(mut cx, mut level, x, y, z, damage),
         .LecternBook { x, y, z, has_book } => {
             let state = level.block_at(x, y, z)
-            let powered = vanilla.block.with_value(state, "powered", "false") ?? state
-            let next = vanilla.block.with_value(powered, "has_book", if has_book { "true" } else { "false" }) ?? powered
-            lectern_set(mut cx, mut level, x, y, z, next)
+            cx.lectern_reset_book_state(mut level, state, x, y, z, has_book, -1)
         },
         .LecternPage { x, y, z } => {
             let state = level.block_at(x, y, z)
-            let next = vanilla.block.with_value(state, "powered", "true") ?? state
-            lectern_set(mut cx, mut level, x, y, z, next)
-            level.schedule_block_tick(x, y, z, vanilla.block.block_of(state) ?? 0, 2, 0)
-            g.emit_world(.Level { event: 1043, x, y, z, data: 0, global: false, except: 0 })
+            cx.lectern_signal_page_change(mut level, state, x, y, z)
         },
         .StartOpen { x, y, z, player, spectator, range } => g.start_open(mut cx, mut level, x, y, z, player, spectator, range),
         .StopOpen { x, y, z, player, spectator } => g.stop_open(mut cx, mut level, x, y, z, player, spectator),
     }
-}
-
-/// LecternBlock.setBlockAndUpdate and updateBelow: the block below gets a neighbour update too.
-pub fn lectern_set(mut cx: blocks.Context, mut level: world.Level, x: i32, y: i32, z: i32, state: u32) needs { blocks.Host } {
-    let _ = cx.set(mut level, x, y, z, state, blocks.UPDATE_ALL)
-    cx.update_neighbors_at(mut level, x, y - 1, z, vanilla.block.block_of(state) ?? 0)
 }
 
 /// AnvilBlock.damage: anvil, chipped, damaged, then gone.
@@ -287,6 +284,7 @@ pub fn Game.slot_remove_from(mut g: Game, mut p: PlayerState, mut m: Menu, i: u6
                 return
             }
             g.set_block_stack(key, slot.index, rest)
+            if m.kind != .Hopper { g.mark_block_changed(key) }
         },
         .Input => {
             if slot.index < m.input.len() { m.input[slot.index] = rest }
@@ -304,10 +302,13 @@ pub fn Game.block_set_item(mut g: Game, key: i64, index: u64, move st: component
     }
     let old = g.block_stack(key, index)
     g.set_block_stack(key, index, st.clone())
-    if index == 0 {
-        let same = !st.is_empty() && component.same_item_same_components(old, st)
-        if !same { g.furnace_input_changed(key) }
+    let .Some(b) = g.blocks.get_view(key) else { return }
+    if b.kind == "minecraft:hopper" { return }
+    if world.is_furnace_kind(b.kind) {
+        if index != 0 || (!st.is_empty() && component.same_item_same_components(old, st)) { return }
+        g.furnace_input_changed(key)
     }
+    g.mark_block_changed(key)
 }
 
 /// Slot.setChanged: Container.setChanged for the menus whose containers tell the menu.
@@ -367,7 +368,7 @@ pub fn Game.menu_removed(mut g: Game, mut p: PlayerState, mut m: Menu) {
         },
         .Beacon => {
             let payment = std.mem.replace(mut m.input[0], component.Stack.empty())
-            g.drop_item(mut p, payment, false)
+            g.drop_item_server_only(mut p, payment, false)
         },
         .Merchant => g.merchant_removed(mut p, mut m),
         _ => {},
@@ -401,7 +402,7 @@ pub fn Game.check_menu_blocks(mut g: Game, mut level: world.Level) {
             if m.block_pos is .Some((x, y, z)) {
                 let block = vanilla.block.block_of(level.block_at(x, y, z)) ?? 0
                 if m.block_id != 0 && !same_menu_block(m.kind, m.block_id, block) { m.extra.gone = true }
-                if m.kind == .Enchantment { m.extra.bookshelves = count_bookshelves_in(g.loot_registries.clone(), mut level, x, y, z) }
+                if m.kind == .Enchantment { m.extra.bookshelves = count_bookshelves_in(g.loot_registries, mut level, x, y, z) }
             }
             p.open_menu = .Some(m)
         }
@@ -420,6 +421,7 @@ pub fn Game.recheck_menu_block(mut g: Game, id: u64, mut level: world.Level) {
             if m.block_pos is .Some((x, y, z)) {
                 let block = vanilla.block.block_of(level.block_at(x, y, z)) ?? 0
                 if m.block_id != 0 && !same_menu_block(m.kind, m.block_id, block) { m.extra.gone = true }
+                if m.kind == .Enchantment && !m.extra.gone { m.extra.bookshelves = count_bookshelves_in(g.loot_registries, mut level, x, y, z) }
             }
             if !g.menu_containers_present(mut level, m) { m.extra.gone = true }
             p.open_menu = .Some(m)
@@ -513,7 +515,6 @@ pub fn Game.sync_menu_data(mut g: Game, mut m: Menu) {
         .Some(mc) => machine_data(mc),
         .None => [],
     }
-    if m.kind == .Crafter3x3 { g.crafter_refresh_result(mut m) }
     if values.len() != m.data.len() { return }
     for k in 0..values.len() { m.data[k] = values[k] }
 }
@@ -586,6 +587,12 @@ pub fn translatable(key: str) -> nbt.Tag {
     nbt.Tag.compound(c)
 }
 
+priv fn has_menu_entity(level: world.Level, x: i32, y: i32, z: i32, kind: str) -> bool {
+    let .Some(chunk) = level.chunks.get_view(world.chunk_key(x >> 4, z >> 4)) else { return false }
+    let .Some(be) = chunk.block_entities.get_view(world.block_entity_key(x, y, z)) else { return false }
+    be.kind == kind
+}
+
 /// The menus of blocks that open one, beside chests and the crafting table. Answers false when
 /// the block has no menu.
 pub fn Game.open_other_block(mut g: Game, mut cx: blocks.Context, mut level: world.Level, mut p: PlayerState, x: i32, y: i32, z: i32, state: u32) -> bool needs { blocks.Host } {
@@ -615,17 +622,18 @@ pub fn Game.open_other_block(mut g: Game, mut cx: blocks.Context, mut level: wor
         return true
     }
     if name == "minecraft:enchanting_table" {
+        if !has_block_entity_kind(mut level, x, y, z, name) { return no_menu(p) }
         let m = enchanting_menu(p.enchantment_seed)
-        m.extra.bookshelves = count_bookshelves_in(g.loot_registries.clone(), mut level, x, y, z)
+        m.extra.bookshelves = count_bookshelves_in(g.loot_registries, mut level, x, y, z)
         m.block_pos = .Some((x, y, z))
         m.block_id = block
-        g.open_menu(mut p, m, container_title(mut level, x, y, z, "container.enchant"))
+        g.open_menu(mut p, m, container_title(g.items, level, x, y, z, "container.enchant"))
         return true
     }
     let kind = world.kind_of(name) ?? ""
     if container_menu_title(kind) is .Some(title_key) {
-        if kind == "minecraft:shulker_box" && !g.shulker_can_open(mut level, x, y, z, state) { return true }
-        let display = container_title(mut level, x, y, z, title_key)
+        if kind == "minecraft:shulker_box" && !g.shulker_can_open(cx, mut level, p, x, y, z, state) { return no_menu(p) }
+        let display = container_title(g.items, level, x, y, z, title_key)
         let center = (x.to_f64() + 0.5, y.to_f64() + 0.5, z.to_f64() + 0.5)
         if !g.create_container_menu(mut cx, mut level, mut p, [(x, y, z)], display, center) {
             if open_stat(kind) is .Some(stat) { g.award_interaction(mut p, stat) }
@@ -635,34 +643,39 @@ pub fn Game.open_other_block(mut g: Game, mut cx: blocks.Context, mut level: wor
     }
     let opened: Option<(Menu, str)> = if kind == "minecraft:furnace" || kind == "minecraft:blast_furnace" || kind == "minecraft:smoker" {
         g.load_machine(mut level, x, y, z)
-        let key = g.load_block_container(mut level, x, y, z) ?? return true
+        let key = g.load_block_container(mut level, x, y, z) ?? return no_menu(p)
         let title = if kind == "minecraft:furnace" { "container.furnace" } else if kind == "minecraft:smoker" { "container.smoker" } else { "container.blast_furnace" }
         .Some((furnace_menu(kind, key), title))
     } else if kind == "minecraft:brewing_stand" {
         g.load_machine(mut level, x, y, z)
-        let key = g.load_block_container(mut level, x, y, z) ?? return true
+        let key = g.load_block_container(mut level, x, y, z) ?? return no_menu(p)
         .Some((brewing_menu(key), "container.brewing"))
     } else if kind == "minecraft:hopper" {
-        let key = g.load_block_container(mut level, x, y, z) ?? return true
+        let key = g.load_block_container(mut level, x, y, z) ?? return no_menu(p)
         .Some((hopper_menu(key), "container.hopper"))
     } else if kind == "minecraft:dispenser" || kind == "minecraft:dropper" {
-        let key = g.load_block_container(mut level, x, y, z) ?? return true
+        let key = g.load_block_container(mut level, x, y, z) ?? return no_menu(p)
         .Some((dispenser_menu(key), if kind == "minecraft:dropper" { "container.dropper" } else { "container.dispenser" }))
     } else if kind == "minecraft:shulker_box" {
-        if !g.shulker_can_open(mut level, x, y, z, state) { return true }
-        let key = g.load_block_container(mut level, x, y, z) ?? return true
+        if !g.shulker_can_open(cx, mut level, p, x, y, z, state) { return no_menu(p) }
+        let key = g.load_block_container(mut level, x, y, z) ?? return no_menu(p)
         .Some((shulker_menu(key), "container.shulkerBox"))
     } else if kind == "minecraft:crafter" {
         g.load_machine(mut level, x, y, z)
-        let key = g.load_block_container(mut level, x, y, z) ?? return true
-        .Some((crafter_menu(key), "container.crafter"))
+        let key = g.load_block_container(mut level, x, y, z) ?? return no_menu(p)
+        let menu = crafter_menu(key)
+        g.crafter_refresh_result(mut menu)
+        .Some((menu, "container.crafter"))
     } else if kind == "minecraft:beacon" {
+        if !has_block_entity_kind(mut level, x, y, z, name) { return no_menu(p) }
         g.load_machine(mut level, x, y, z)
         .Some((beacon_menu(), "container.beacon"))
     } else if kind == "minecraft:lectern" {
         if vanilla.block.value(state, "has_book") != .Some("true") { return false }
+        let .Some(be) = level.block_entity(x, y, z) else { return false }
+        if be.kind != kind { return false }
         g.load_machine(mut level, x, y, z)
-        let key = g.load_block_container(mut level, x, y, z) ?? return true
+        let key = g.load_block_container(mut level, x, y, z) ?? return no_menu(p)
         .Some((lectern_menu(key), "container.lectern"))
     } else {
         .None
@@ -671,7 +684,7 @@ pub fn Game.open_other_block(mut g: Game, mut cx: blocks.Context, mut level: wor
     let m = menu
     m.block_pos = .Some((x, y, z))
     m.block_id = block
-    let title = container_title(mut level, x, y, z, title_key)
+    let title = if m.kind == .Lectern { translatable(title_key) } else { container_title(g.items, level, x, y, z, title_key) }
     g.open_block_menu(mut p, m, title)
     if open_stat(kind) is .Some(stat) { g.award_interaction(mut p, stat) }
     if kind == "minecraft:shulker_box" { anger_piglins_on_open(mut level, p) }

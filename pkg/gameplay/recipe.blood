@@ -92,36 +92,127 @@ priv fn ingredient_of(t: nbt.Tag, data: loot.RegistryData) -> Option<Ingredient>
     let out = Ingredient {}
     if t.as_str() is .Some(text) {
         if text.starts_with("#") {
-            out.tag = .Some(component.full_id(text[1..].clone()))
-            out.items = item_tag_with(data, text[1..].clone())
+            let name = component.parse_identifier(text[1..].clone())?
+            if vanilla.config.tag_index(vanilla.Registry.ITEM, name).is_none() && data.tag("minecraft:item", name).is_none() { return .None }
+            out.items = item_tag_with(data, name)
+            out.tag = .Some(name)
         } else {
-            out.items.push(component.registry_id("minecraft:item", text.to_owned())?)
+            out.items.push(recipe_item(text.to_owned())?)
         }
         return .Some(out)
     }
     let .Some(list) = t.as_list() else { return .None }
+    if list.is_empty() { return .None }
     for x in list {
         let .Some(name) = x.as_str() else { return .None }
-        out.items.push(component.registry_id("minecraft:item", name.to_owned())?)
+        out.items.push(recipe_item(name.to_owned())?)
     }
     .Some(out)
 }
 
-priv fn template_of(s: component.Schemas, t: nbt.Tag) -> Option<Template> {
+priv fn recipe_item(name: str) -> Option<u32> {
+    let id = component.registry_id("minecraft:item", component.parse_identifier(name)?)?
+    if id == 0 { return .None }
+    .Some(id)
+}
+
+priv fn recipe_number(t: nbt.Tag) -> Option<i32> {
+    if t is .Byte { .. } { return .None }
+    component.java_int_value(t)
+}
+
+priv fn recipe_flag(c: nbt.Compound, key: str, fallback: bool) -> Option<bool> {
+    let .Some(v) = c.get(key) else { return .Some(fallback) }
+    let .Byte { value } = v else { return .None }
+    .Some(value != 0)
+}
+
+// Open bounds cannot be contained in the finite ranges used by these codecs.
+priv fn recipe_bounds(t: nbt.Tag, low: i32, high: i32) -> Option<(i32, i32)> {
+    let (min, max) = if t.as_compound() is .Some(c) {
+        (recipe_number(c.get("min")?)?, recipe_number(c.get("max")?)?)
+    } else {
+        let n = recipe_number(t)?
+        (n, n)
+    }
+    if min < low || max > high || min > max { return .None }
+    .Some((min, max))
+}
+
+// Only transmutation can defer the choice of result item until the input is known.
+priv fn template_of(s: component.Schemas, t: nbt.Tag, keep_input: bool) -> Option<Template> {
     if t.as_str() is .Some(name) {
-        return .Some(Template { item: component.registry_id("minecraft:item", name.to_owned())? })
+        return .Some(Template { item: recipe_item(name.to_owned())? })
     }
     let c = t.as_compound()?
-    let id = component.registry_id("minecraft:item", c.get_str("id")?.to_owned())?
-    let count = (c.get_i64("count") ?? 1).to_i32()
-    let patch: Vec<component.PatchEntry> = if c.get_compound("components") is .Some(p) { (try s.patch_from_codec(p)).ok() ?? [] } else { [] }
+    let id: u32 = if keep_input && !c.contains("id") { 0 } else { recipe_item(c.get_str("id")?.to_owned())? }
+    let count = if c.get("count") is .Some(n) { recipe_number(n)? } else { 1 }
+    if count < 1 || count > 99 { return .None }
+    let patch: Vec<component.PatchEntry> = if c.contains("components") {
+        let components = c.get_compound("components")?
+        (try s.patch_from_codec(components)).ok()?
+    } else { [] }
     .Some(Template { item: id, count, patch })
+}
+
+priv fn contained_stack(s: component.Schemas, kind: u32, entry: nbt.Tag) -> Option<component.Stack> {
+    let nested = if kind == vanilla.id.data_component_type.CONTAINER {
+        entry.as_compound()?.get("item")?.to_owned()
+    } else { entry.clone() }
+    let t = template_of(s, nested, false)?
+    .Some(component.Stack { item: t.item, count: t.count, patch: t.patch.clone() })
+}
+
+// The reference uses signed 32-bit fractions. A bundle can exceed one unit of
+// weight in a component patch, but an arithmetic overflow invalidates the stack.
+priv fn checked_weight(weight: Frac) -> Option<Frac> {
+    if weight.n > 2147483647 || weight.d > 2147483647 { return .None }
+    .Some(weight)
+}
+
+priv fn recipe_bundle_weight(s: component.Schemas, entries: view Vec<nbt.Tag>, check_sizes: bool) -> Option<Frac> {
+    let total = frac(0, 1)
+    for entry in entries {
+        let st = contained_stack(s, vanilla.id.data_component_type.BUNDLE_CONTENTS, entry)?
+        let limit = item.max_stack_size(s, st)
+        if limit < 1 || (check_sizes && st.count > limit) { return .None }
+        let weight = frac(1, limit.to_i64())
+        if s.get(st, vanilla.id.data_component_type.BUNDLE_CONTENTS) is .Some(inner) {
+            let nested = recipe_bundle_weight(s, inner.as_list()?, false)?
+            weight = checked_weight(frac_add(nested, frac(1, 16)))?
+        } else if s.get(st, vanilla.id.data_component_type.BEES) is .Some(bees) && !bees.as_list()?.is_empty() {
+            weight = frac(1, 1)
+        }
+        let contribution = checked_weight(frac_mul(weight, st.count.to_i64()))?
+        total = checked_weight(frac_add(total, contribution))?
+    }
+    .Some(total)
+}
+
+priv fn checked_result(s: component.Schemas, st: component.Stack) -> component.Stack {
+    let limit = item.max_stack_size(s, st)
+    if st.is_empty() || st.count > limit { return component.Stack.empty() }
+    if limit > 1 && s.has(st, vanilla.id.data_component_type.MAX_DAMAGE) { return component.Stack.empty() }
+    if item.is_damageable(s, st) && item.damage(s, st) >= item.max_damage(s, st) { return component.Stack.empty() }
+    for kind in [vanilla.id.data_component_type.CONTAINER, vanilla.id.data_component_type.BUNDLE_CONTENTS, vanilla.id.data_component_type.CHARGED_PROJECTILES] {
+        let .Some(contents) = s.get(st, kind) else { continue }
+        let .Some(entries) = contents.as_list() else { return component.Stack.empty() }
+        if kind == vanilla.id.data_component_type.BUNDLE_CONTENTS {
+            if recipe_bundle_weight(s, entries, true).is_none() { return component.Stack.empty() }
+            continue
+        }
+        for entry in entries {
+            let .Some(child) = contained_stack(s, kind, entry) else { return component.Stack.empty() }
+            if child.count > item.max_stack_size(s, child) { return component.Stack.empty() }
+        }
+    }
+    st.clone()
 }
 
 pub fn Template.create(t: Template, s: component.Schemas) -> component.Stack {
     let st = component.Stack { item: t.item, count: t.count, patch: t.patch.clone() }
     s.clean_patch(mut st)
-    st
+    checked_result(s, st)
 }
 
 /// ItemStackTemplate.apply: the input's patch, then the template's components on top.
@@ -139,7 +230,7 @@ pub fn Template.apply(t: Template, s: component.Schemas, count: i32, input: [com
             .None => s.remove(mut st, e.kind),
         }
     }
-    st
+    checked_result(s, st)
 }
 
 priv fn row_symmetrical(cells: [Option<Ingredient>], width: u64, height: u64) -> bool {
@@ -160,13 +251,17 @@ priv fn row_symmetrical(cells: [Option<Ingredient>], width: u64, height: u64) ->
 
 priv fn parse_recipe(s: component.Schemas, id: str, t: nbt.Tag, data: loot.RegistryData) -> Option<Recipe> {
     let c = t.as_compound()?
-    let kind_name = component.full_id(c.get_str("type")?.to_owned())
+    let kind_name = component.parse_identifier(c.get_str("type")?.to_owned())?
     let group = (c.get_str("group") ?? "").to_owned()
     let category = (c.get_str("category") ?? "misc").to_owned()
     let show = (c.get_i64("show_notification") ?? 1) != 0
-    let result = if kind_name == "minecraft:crafting_special_mapextending" {
-        transmute_template_of(s, c.get("result")?)?
-    } else if c.get("result") is .Some(r) { template_of(s, r) ?? Template {} } else if c.get("output") is .Some(r) { template_of(s, r) ?? Template {} } else { Template {} }
+    let result = if kind_name == "minecraft:crafting_special_mapextending" || kind_name == "minecraft:crafting_transmute" {
+        template_of(s, c.get("result")?, true)?
+    } else if kind_name == "minecraft:crafting_special_repairitem" {
+        Template {}
+    } else if kind_name.starts_with("minecraft:crafting_") {
+        template_of(s, c.get("result")?, false)?
+    } else if c.get("result") is .Some(r) { template_of(s, r, false) ?? Template {} } else if c.get("output") is .Some(r) { template_of(s, r, false) ?? Template {} } else { Template {} }
     let kind: RecipeKind = if kind_name == "minecraft:crafting_shaped" {
         let pattern = c.get_list("pattern")?
         let key = c.get_compound("key")?
@@ -218,19 +313,16 @@ priv fn parse_recipe(s: component.Schemas, id: str, t: nbt.Tag, data: loot.Regis
         .Shaped { width, height, cells, symmetrical }
     } else if kind_name == "minecraft:crafting_shapeless" {
         let ingredients: Vec<Ingredient> = []
-        for x in c.get_list("ingredients")? { ingredients.push(ingredient_of(x, data)?) }
+        let entries = c.get_list("ingredients")?
+        if entries.is_empty() || entries.len() > 9 { return .None }
+        for x in entries { ingredients.push(ingredient_of(x, data)?) }
         .Shapeless { ingredients }
     } else if kind_name == "minecraft:crafting_transmute" {
         let input = ingredient_of(c.get("input")?.clone(), data)?
         let material = ingredient_of(c.get("material")?.clone(), data)?
-        let (min, max) = bounds_of(c.get("material_count"))
-        let r = c.get("result")?
-        let result_item: Option<u32> = if r.as_str() is .Some(name) {
-            component.registry_id("minecraft:item", name.to_owned())
-        } else if r.as_compound() is .Some(rc) {
-            if rc.get_str("id") is .Some(name) { component.registry_id("minecraft:item", name.to_owned()) } else { .None }
-        } else { .None }
-        .Transmute { input, material, min, max, result_item, add_material_count: (c.get_i64("add_material_count_to_result") ?? 0) != 0 }
+        let (min, max): (i32, i32) = if c.get("material_count") is .Some(v) { recipe_bounds(v, 1, 8)? } else { (1, 1) }
+        let result_item: Option<u32> = if result.item == 0 { .None } else { .Some(result.item) }
+        .Transmute { input, material, min, max, result_item, add_material_count: recipe_flag(c, "add_material_count_to_result", false)? }
     } else if kind_name == "minecraft:smelting" || kind_name == "minecraft:blasting" || kind_name == "minecraft:smoking" || kind_name == "minecraft:campfire_cooking" {
         let default_time: i32 = if kind_name == "minecraft:smelting" { 200 } else if kind_name == "minecraft:campfire_cooking" { 100 } else { 100 }
         .Cooking {
@@ -269,26 +361,13 @@ priv fn parse_recipe(s: component.Schemas, id: str, t: nbt.Tag, data: loot.Regis
         let fixed_category = if custom { "misc" } else { category }
         return .Some(Recipe { id: id.clone(), kind_name, kind, result, group: "", category: fixed_category, show_notification: false })
     }
-    .Some(Recipe { id: id.clone(), kind_name, kind, result, group, category, show_notification: show })
-}
-
-/// TransmuteResult: an optional item (0 when absent), a count and a component patch.
-priv fn transmute_template_of(s: component.Schemas, t: nbt.Tag) -> Option<Template> {
-    if t.as_str() is .Some(name) {
-        return .Some(Template { item: component.registry_id("minecraft:item", name.to_owned())? })
+    if kind_name.starts_with("minecraft:crafting_") {
+        if c.contains("group") && c.get_str("group").is_none() { return .None }
+        if c.contains("category") && c.get_str("category").is_none() { return .None }
+        if category != "misc" && category != "equipment" && category != "building" && category != "redstone" { return .None }
+        show = recipe_flag(c, "show_notification", true)?
     }
-    let c = t.as_compound()?
-    let item: u32 = if c.get_str("id") is .Some(name) { component.registry_id("minecraft:item", name.to_owned())? } else { 0 }
-    let count = (c.get_i64("count") ?? 1).to_i32()
-    let patch: Vec<component.PatchEntry> = if c.get_compound("components") is .Some(p) { (try s.patch_from_codec(p)).ok() ?? [] } else { [] }
-    .Some(Template { item, count, patch })
-}
-
-priv fn bounds_of(t: Option<view nbt.Tag>) -> (i32, i32) {
-    let .Some(b) = t else { return (1, 1) }
-    if b.as_i64() is .Some(n) { return (n.to_i32(), n.to_i32()) }
-    let .Some(c) = b.as_compound() else { return (1, 1) }
-    ((c.get_i64("min") ?? 1).to_i32(), (c.get_i64("max") ?? 8).to_i32())
+    .Some(Recipe { id: id.clone(), kind_name, kind, result, group, category, show_notification: show })
 }
 
 /// Loads every recipe of the vanilla data pack. Answers the recipes and the ids that did not
@@ -363,11 +442,13 @@ pub struct CraftingInput {
 }
 
 pub fn CraftingInput.positioned(width: u64, height: u64, grid: [component.Stack]) -> CraftingInput {
+    if width == 0 || height == 0 || height > grid.len() / width {
+        return CraftingInput { width: 0, height: 0, items: [], left: 0, top: 0 }
+    }
     let left = width - 1
     let right: u64 = 0
     let top = height - 1
     let bottom: u64 = 0
-    let any = false
     for y in 0..height {
         let row_empty = true
         for x in 0..width {
@@ -378,12 +459,11 @@ pub fn CraftingInput.positioned(width: u64, height: u64, grid: [component.Stack]
             }
         }
         if !row_empty {
-            any = true
             top = std.num.min(top, y)
             bottom = std.num.max(bottom, y)
         }
     }
-    if !any { return CraftingInput { width: 0, height: 0, items: [], left: 0, top: 0 } }
+    if left > right || top > bottom { return CraftingInput { width: 0, height: 0, items: [], left: 0, top: 0 } }
     let w = right - left + 1
     let h = bottom - top + 1
     let items: Vec<component.Stack> = []
@@ -500,9 +580,13 @@ pub fn assemble_recipe_in(data: loot.RegistryData, s: component.Schemas, r: Reci
             let materials: i32 = 0
             for st in c.items {
                 if st.is_empty() { continue }
-                if input.test(st) { base = st.clone() } else if material.test(st) { materials += 1 }
+                if input.test(st) {
+                    if !add_material_count { return transmute_result(s, r, result_item, st, 0) }
+                    base = st.clone()
+                } else if material.test(st) { materials += 1 }
             }
-            transmute_result(s, r, result_item, base, if add_material_count { materials } else { 0 })
+            if !add_material_count { return component.Stack.empty() }
+            transmute_result(s, r, result_item, base, materials)
         },
         _ => special_assemble_in(data.clone(), s, r, c) ?? r.result.create(s),
     }

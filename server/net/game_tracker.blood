@@ -10,6 +10,8 @@ pub const PLAYER_UPDATE_INTERVAL: i32 = 2
 
 /// The tracking state of one player as an entity that others see.
 pub struct Tracking {
+    /// A respawned player's new tracker: unlike the join, its first data goes to the player too.
+    respawned: bool = false
     tick: i32 = 0
     steps_since: i32 = -1
     steps: Vec<coagulate.packets.PathStep> = []
@@ -21,12 +23,17 @@ pub struct Tracking {
     head: u8 = 0
     was_on_ground: bool = false
     teleport_delay: i32 = 0
+    /// ServerEntity.wasRiding: the first move after riding is a full position sync.
+    was_riding: bool = false
     /// Connections of the players who see this player.
     seen_by: Vec<u64> = []
     data_dirty: bool = true
     /// Only the skin parts changed (Client Information in play).
     skin_dirty: bool = false
     main_hand_dirty: bool = false
+    /// The shoulder parrot entity data changed.
+    shoulder_left_dirty: bool = false
+    shoulder_right_dirty: bool = false
     /// The Update Attributes of the join tick, which the player gets with its first-tick packets.
     first_attributes: Vec<u8> = []
     /// Ticks since the join.
@@ -90,7 +97,7 @@ priv fn World.pairing(mut w: World, target: u64) -> Vec<Vec<u8>> {
     let t = w.players[target]
     let out: Vec<Vec<u8>> = [coagulate.packets.bundle_delimiter()]
     out.push(coagulate.packets.add_player_entity(t.entity_id, t.uuid, t.x, t.y, t.z, t.tracking.yaw, t.tracking.pitch, t.tracking.head))
-    out.push(coagulate.packets.player_entity_data(t.entity_id, 20.0, t.main_hand, t.skin_parts))
+    out.push(coagulate.packets.player_entity_data_with(t.entity_id, 20.0, t.main_hand, t.skin_parts, shoulder_parrot_variant(t.shoulder_left.clone()), shoulder_parrot_variant(t.shoulder_right.clone())))
     if w.gameplay_pairing_attributes(target) is .Some(payload) { out.push(payload) }
     let shown: Vec<(protocol.EquipmentSlot, component.Stack)> = []
     let now = w.worn(target)
@@ -157,16 +164,45 @@ priv fn World.player_ages(mut w: World, t: u64) {
 }
 
 priv fn World.send_changes(mut w: World, t: u64, mut out: Vec<Outgoing>) {
+    w.send_changes_before_velocity(t, mut out)
+    w.send_player_velocity(t, mut out)
+}
+
+priv fn World.send_changes_before_velocity(mut w: World, t: u64, mut out: Vec<Outgoing>) {
     w.player_ages(t)
     let id = w.players[t].entity_id
     let (x, y, z) = (w.players[t].x, w.players[t].y, w.players[t].z)
     // SteppedInterpolationTracker.updateTracking
     w.players[t].tracking.steps_since += 1
     let tr = w.players[t].tracking.clone()
-    if tr.tick % PLAYER_UPDATE_INTERVAL == 0 || tr.data_dirty || tr.skin_dirty || tr.main_hand_dirty || w.gameplay.sleep_data_dirty(coagulate.game.gp_id(w, t)) {
+    if tr.tick % PLAYER_UPDATE_INTERVAL == 0 || !w.players[t].pending_data.is_empty() || tr.data_dirty || tr.skin_dirty || tr.main_hand_dirty || tr.shoulder_left_dirty || tr.shoulder_right_dirty || w.gameplay.sleep_data_dirty(coagulate.game.gp_id(w, t)) {
         let yaw = pack_degrees(w.players[t].yaw)
         let pitch = pack_degrees(w.players[t].pitch)
         let rot_changed = (signed(yaw) - signed(tr.yaw)).abs() >= 1 || (signed(pitch) - signed(tr.pitch)).abs() >= 1
+        let li = w.players[t].level
+        if w.levels[li].entities.player_ride(id).is_some() {
+            // ServerEntity.sendChanges for a passenger: rotation only, the client seats it.
+            if rot_changed {
+                w.to_viewers(t, mut out, coagulate.packets.move_entity_rot(id, yaw, pitch, w.players[t].on_ground))
+                w.players[t].tracking.yaw = yaw
+                w.players[t].tracking.pitch = pitch
+            }
+            w.players[t].tracking.steps.clear()
+            w.players[t].tracking.steps_since = 0
+            w.players[t].tracking.base_x = x
+            w.players[t].tracking.base_y = y
+            w.players[t].tracking.base_z = z
+            w.send_dirty_data(t, mut out)
+            w.players[t].tracking.was_riding = true
+            let head = yaw
+            if (signed(head) - signed(w.players[t].tracking.head)).abs() >= 1 {
+                w.to_viewers(t, mut out, coagulate.packets.rotate_head(id, head))
+                w.players[t].tracking.head = head
+            }
+            w.players[t].tracking.tick += 1
+            w.players[t].tracking.age += 1
+            return
+        }
         w.players[t].tracking.teleport_delay += 1
         // getPositionPath: a step when ticks passed since the last one.
         if w.players[t].tracking.steps_since > 0 {
@@ -183,8 +219,9 @@ priv fn World.send_changes(mut w: World, t: u64, mut out: Vec<Outgoing>) {
         let send_pos = moved || tr.tick % 60 == 0
         let on_ground = w.players[t].on_ground
         let head = yaw
-        let packet: Option<(Vec<u8>, bool, bool)> = if w.players[t].tracking.teleport_delay > 400 || tr.was_on_ground != on_ground {
+        let packet: Option<(Vec<u8>, bool, bool)> = if w.players[t].tracking.teleport_delay > 400 || tr.was_riding || tr.was_on_ground != on_ground {
             w.players[t].tracking.was_on_ground = on_ground
+            w.players[t].tracking.was_riding = false
             w.players[t].tracking.teleport_delay = 0
             .Some((coagulate.packets.entity_position_sync(id, steps, (x, y, z), w.players[t].yaw, w.players[t].pitch, w.players[t].yaw, on_ground), true, true))
         } else if send_pos {
@@ -250,20 +287,27 @@ priv fn World.send_changes(mut w: World, t: u64, mut out: Vec<Outgoing>) {
 priv fn World.send_dirty_data(mut w: World, t: u64, mut out: Vec<Outgoing>) {
     let id = w.players[t].entity_id
     let own = w.players[t].conn
-    let first = w.players[t].tracking.age == 0
+    let first = w.players[t].tracking.age == 0 && !w.players[t].tracking.respawned
     let packets: Vec<Vec<u8>> = []
+    if w.take_held_entity_data(t) is .Some(held) { packets.push(held) }
     if w.players[t].tracking.data_dirty {
         w.players[t].tracking.data_dirty = false
         w.players[t].tracking.skin_dirty = false
         w.players[t].tracking.main_hand_dirty = false
-        packets.push(coagulate.packets.player_entity_data(id, 20.0, w.players[t].main_hand, w.players[t].skin_parts))
-    } else if w.players[t].tracking.skin_dirty || w.players[t].tracking.main_hand_dirty {
+        w.players[t].tracking.shoulder_left_dirty = false
+        w.players[t].tracking.shoulder_right_dirty = false
+        packets.push(coagulate.packets.player_entity_data_with(id, 20.0, w.players[t].main_hand, w.players[t].skin_parts, shoulder_parrot_variant(w.players[t].shoulder_left.clone()), shoulder_parrot_variant(w.players[t].shoulder_right.clone())))
+    } else if w.players[t].tracking.skin_dirty || w.players[t].tracking.main_hand_dirty || w.players[t].tracking.shoulder_left_dirty || w.players[t].tracking.shoulder_right_dirty {
         // packDirty: only the changed values go out, in data index order.
         let main_hand: Option<protocol.MainHand> = if w.players[t].tracking.main_hand_dirty { .Some(w.players[t].main_hand) } else { .None }
         let skin: Option<u8> = if w.players[t].tracking.skin_dirty { .Some(w.players[t].skin_parts) } else { .None }
+        let left: Option<Option<i32>> = if w.players[t].tracking.shoulder_left_dirty { .Some(shoulder_parrot_variant(w.players[t].shoulder_left.clone())) } else { .None }
+        let right: Option<Option<i32>> = if w.players[t].tracking.shoulder_right_dirty { .Some(shoulder_parrot_variant(w.players[t].shoulder_right.clone())) } else { .None }
         w.players[t].tracking.skin_dirty = false
         w.players[t].tracking.main_hand_dirty = false
-        packets.push(coagulate.packets.player_data_changes(id, main_hand, skin))
+        w.players[t].tracking.shoulder_left_dirty = false
+        w.players[t].tracking.shoulder_right_dirty = false
+        packets.push(coagulate.packets.player_data_changes_with(id, main_hand, skin, left, right))
     }
     if w.gameplay_sleep_data(t) is .Some(payload) {
         packets.push(payload)

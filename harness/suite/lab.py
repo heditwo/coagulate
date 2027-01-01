@@ -6,9 +6,11 @@ import os
 import secrets
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 
 from harness.config import render
+from harness.diff.parity_cycle import available_memory_kib
 from harness.project_lock import lock_project
 from .records import read_json
 from .coverage.recording import check_sessions, session
@@ -17,7 +19,12 @@ from .results import EVIDENCE_VERSION, same_input, suite_comparison
 from .scenario import CACHE, HARNESS, HERE
 
 AGENTS = CACHE / "suite"
+# Under scratch, which x570-run does not sync: a synced copy would bring back the marker of a run that left.
+WAITING = CACHE / "scratch/testsuite/suite-waiting"
 PROJECT = "coagulate-testsuite"
+# One queue held ten and more lead runs for hours; a second lab runs only when its two servers fit in memory.
+SLOTS = ((PROJECT, "lab.lock"), (PROJECT + "-2", "lab-2.lock"))
+SECOND_SLOT_KIB = 5 * 1024**2
 REQUIRED_SEED_SITES = frozenset({
     "net/minecraft/world/level/levelgen/RandomSupport",
     "net/minecraft/world/level/Level",
@@ -55,24 +62,79 @@ def require_lock(name):
     return lock
 
 
+def fast_waiting():
+    """The fast runs that wait for the suite lock now (their marker names a live process)."""
+    waiting = []
+    for marker in WAITING.glob("*"):
+        try:
+            os.kill(int(marker.name), 0)
+        except (ValueError, ProcessLookupError):
+            marker.unlink(missing_ok=True)
+            continue
+        except PermissionError:
+            pass
+        waiting.append(marker)
+    return waiting
+
+
+# A background shard yields to waiting fast runs, but not longer than this; steady fast runs starved it.
+MAX_YIELD_SECONDS = 1800
+
+
+def free_slot(background, yielding=False):
+    if background and yielding and fast_waiting():
+        return None
+    for index, (name, path) in enumerate(SLOTS):
+        if index:
+            try:
+                if available_memory_kib() < SECOND_SLOT_KIB:
+                    break
+            except (OSError, ValueError):
+                break
+        lock = (AGENTS / path).open("a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            continue
+        return name, lock
+    return None
+
+
+def acquire(background):
+    # flock does not queue fairly: a background shard lets every waiting fast run go first.
+    marker = None if background else WAITING / str(os.getpid())
+    if marker:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    try:
+        start = time.monotonic()
+        while (slot := free_slot(background, time.monotonic() - start < MAX_YIELD_SECONDS)) is None:
+            time.sleep(5 if background else 2)
+        return slot
+    finally:
+        if marker:
+            marker.unlink(missing_ok=True)
+
+
 @contextmanager
-def lab(out, coverage, self_test, image=None, real_client=False):
-    with (AGENTS / "lab.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+def lab(out, coverage, self_test, image=None, real_client=False, background=False):
+    name, lock = acquire(background)
+    with lock:
         # Older checkouts use lab.lock, but a cache sync can replace its inode.
-        with require_lock(PROJECT + "-suite"), project(out, coverage, self_test, image, real_client) as env:
+        with require_lock(name + "-suite"), project(name, out, coverage, self_test, image, real_client) as env:
             yield env
 
 
 @contextmanager
-def project(out, coverage, self_test, image, real_client):
-    with require_lock(PROJECT):
-        env, compose = prepare_project(out, coverage, self_test, image, real_client)
+def project(name, out, coverage, self_test, image, real_client):
+    with require_lock(name):
+        env, compose = prepare_project(name, out, coverage, self_test, image, real_client)
     try:
         # Each orchestrator takes the project lock for its own scenario.
         yield env
     finally:
-        with require_lock(PROJECT):
+        with require_lock(name):
             subprocess.run([*compose, "down", "-v"], env=env, check=True)
     if coverage:
         check_recordings(out / "record")
@@ -80,7 +142,7 @@ def project(out, coverage, self_test, image, real_client):
         check_coverage(out / "record", EVIDENCE_VERSION)
 
 
-def prepare_project(out, coverage, self_test, image, real_client):
+def prepare_project(name, out, coverage, self_test, image, real_client):
     secret = HARNESS / ".secrets/rcon_password"
     secret.parent.mkdir(mode=0o700, exist_ok=True)
     if not secret.exists() or not secret.stat().st_size:
@@ -116,10 +178,10 @@ def prepare_project(out, coverage, self_test, image, real_client):
         "diff-proxy-java-ref": {"mem_limit": "256m"},
         "diff-proxy-coagulate": {"mem_limit": "256m"},
         "mocksession": {"mem_limit": "128m"},
-        "coagulate": {"image": image or f"{PROJECT}/coagulate:local", "environment": {"COAGULATE_TEST_SEED": "1"}},
+        "coagulate": {"image": image or f"{name}/coagulate:local", "environment": {"COAGULATE_TEST_SEED": "1"}},
         "diff-runner": runner,
     }}))
-    env = dict(os.environ, COAGULATE_LAB_CONFIG=render.render("default"), COMPOSE_PROJECT_NAME=PROJECT,
+    env = dict(os.environ, COAGULATE_LAB_CONFIG=render.render("default"), COMPOSE_PROJECT_NAME=name,
                COAGULATE_SUITE_EVIDENCE=str(out),
                COAGULATE_JAVA_EXTRA_OPTS=" ".join(opts),
                COMPOSE_FILE=f"{HARNESS}/compose.yaml:{override}")
@@ -129,7 +191,7 @@ def prepare_project(out, coverage, self_test, image, real_client):
             subprocess.run([*compose, "build", "coagulate"], env=env, check=True)
         if not self_test:
             identity = subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}",
-                                                image or f"{PROJECT}/coagulate:local"], text=True)
+                                                image or f"{name}/coagulate:local"], text=True)
             (out / "candidate.txt").write_text(identity)
             print("Coagulate:", identity.strip())
         return env, compose
@@ -171,14 +233,14 @@ def check_coverage(directory, evidence_version=4):
 
 def agent_sites(folder, self_test, verify_agent, restart=False, *, joined=False):
     sites = {p.name: p.read_text().splitlines() for p in (folder / "evidence").glob("sites-*.txt")}
-    required = REQUIRED_SEED_SITES
-    if joined:
-        required = required | {"net/minecraft/server/level/PlayerSpawnFinder"}
-    expected = 2 if self_test and not verify_agent else 1
-    if restart:
-        expected *= 2
+    spawn = "net/minecraft/server/level/PlayerSpawnFinder"
+    runs = 2 if self_test and not verify_agent else 1
+    expected = runs * 2 if restart else runs
     if len(sites) != expected or not all(
-            required.issubset(run) and len(set(run)) == len(run) for run in sites.values()):
+            REQUIRED_SEED_SITES.issubset(run) and len(set(run)) == len(run) for run in sites.values()):
+        raise ValueError(f"Missing seed agent evidence in {folder}")
+    # A restarted JVM only repeats the queries, so no player joins it and it never loads the spawn finder.
+    if joined and sum(spawn in run for run in sites.values()) != (runs if restart else expected):
         raise ValueError(f"Missing seed agent evidence in {folder}")
     if verify_agent:
         stock, seeded = (read_json((folder / name).read_text()) for name in ("stock.json", "seeded.json"))
@@ -191,6 +253,8 @@ def lane_seconds(scenario):
     steps = scenario["steps"]
     base = 600 if scenario.get("client") == "vanilla" else 300
     delays = sum(step.get("settle", 0) + step.get("sleep", 0) + step.get("wait_ticks", 0) / 20 for step in steps)
+    delays += sum(30 + step["freeze_at"] * 0.1 for step in steps if "freeze_at" in step)
+    delays += sum(step["wait_until"][2] for step in steps if "wait_until" in step)
     return base + 2 * len(steps) + math.ceil(delays)
 
 
@@ -211,12 +275,21 @@ def execute(out, scenario, env, self_test, verify_agent=False, coverage=False):
     evidence.mkdir()
     env = dict(env, COAGULATE_SUITE_EVIDENCE=str(evidence), COAGULATE_SUITE_LANE_SECONDS=str(lane_seconds(scenario)))
     with (out / "lab.log").open("a") as log:
+        start = log.tell()
         result = subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)
         evidence.rename(folder / "evidence")
         driver_record = {"exit_code": result.returncode}
         if EVIDENCE_VERSION >= 10:
             driver_record["barrier"] = "suite" if scenario.get("client") == "vanilla" else "harness"
         (folder / "driver.json").write_text(json.dumps(driver_record))
+        if not any((folder / scenario["name"]).glob("*/result.json")):
+            # Without a lane the missing seed evidence would hide the driver's own setup error.
+            log.flush()
+            with (out / "lab.log").open() as text:
+                text.seek(start)
+                errors = [line.strip() for line in text if "Error" in line]
+            detail = errors[-1] if errors else "no error line"
+            raise ValueError(f"No lane result in {folder} (driver exit {result.returncode}): {detail}")
         sites = agent_sites(folder, self_test, verify_agent, scenario.get("restart", False),
                             joined=any("join" in step for step in scenario["steps"]))
         (folder / "agent-sites.json").write_text(json.dumps(sites))

@@ -18,7 +18,8 @@ priv fn dist_sqr(info: EntityInfo, p: Vec3) -> f64 {
 }
 
 priv fn cmp_f64(a: f64, b: f64) -> Ordering {
-    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    if a.is_nan() { return if b.is_nan() { .Equal } else { .Greater } }
+    if b.is_nan() || a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
 priv fn rotation_ok(min: f32, max: f32, value: f32) -> bool {
@@ -26,13 +27,13 @@ priv fn rotation_ok(min: f32, max: f32, value: f32) -> bool {
     if min > max { r >= min || r <= max } else { r >= min && r <= max }
 }
 
-pub fn test_pred<H: Host>(h: H, st: State, p: Pred, e: u64, info: EntityInfo) -> bool {
+pub fn test_pred<H: Host>(mut h: H, mut st: State, p: Pred, e: u64, info: EntityInfo) -> bool {
     match p {
         .Alive => info.alive,
         .Name { name, inverted } => (info.name == name) != inverted,
         .Gamemode { mode, inverted } => info.player && ((info.gamemode == mode) != inverted),
         .Team { name, inverted } => {
-            let current: str = match st.team_of(holder_name(info)) {
+            let current: str = match st.team_of_entity(info) {
                 .Some(t) => t.name.clone(),
                 .None => "",
             }
@@ -81,7 +82,27 @@ pub fn test_pred<H: Host>(h: H, st: State, p: Pred, e: u64, info: EntityInfo) ->
             }
             true
         },
-        .Predicate { .. } => false,
+        .Predicate { id, inverted } => {
+            let data = h.loot_registries()
+            let .Some(tree) = loot.data_tag_in(data, "predicate", id) else { return false }
+            st.ensure_schemas()
+            let src = Source {
+                origin: .Silent, pos: info.pos, dimension: info.dimension.clone(),
+                level: 0, name: info.name.clone(), display: info.display.clone(), entity: .Some(e),
+            }
+            let ctx = loot.Context {
+                data, origin: .Some(loot.Pos3 { x: info.pos.x, y: info.pos.y, z: info.pos.z }),
+                dimension: info.dimension.clone(), this_entity: loot_entity(h, e),
+                visited: [id.clone()],
+            }
+            add_world_facts(h, st, mut ctx, src)
+            add_tree_locations(mut h, mut ctx, src, tree)
+            ctx.random = loot.Random.from_legacy(h.take_level_random(info.dimension))
+            let passed = loot.condition(st.schemas, tree, mut ctx)
+            h.give_level_random(info.dimension, ctx.random.legacy)
+            touch_storage_reads(mut st, ctx)
+            passed != inverted
+        },
         .XRotation { min, max } => rotation_ok(min, max, info.x_rot),
         .YRotation { min, max } => rotation_ok(min, max, info.y_rot),
         .Level(range) => info.player && range.matches(info.xp_level),
@@ -98,9 +119,9 @@ priv fn abs_aabb(sel: Selector, p: Vec3) -> Option<Aabb> {
     .Some(Aabb { min_x: a.min_x + p.x, min_y: a.min_y + p.y, min_z: a.min_z + p.z, max_x: a.max_x + p.x, max_y: a.max_y + p.y, max_z: a.max_z + p.z })
 }
 
-priv fn matches_all<H: Host>(h: H, st: State, sel: Selector, e: u64, info: EntityInfo, p: Vec3, aabb: Option<Aabb>) -> bool {
+priv fn matches_all<H: Host>(mut h: H, mut st: State, sel: Selector, e: u64, info: EntityInfo, p: Vec3, aabb: Option<Aabb>) -> bool {
     for pr in sel.preds {
-        if !test_pred(h, st, pr, e, info) { return false }
+        if !test_pred(mut h, mut st, pr, e, info) { return false }
     }
     if aabb is .Some(a) {
         if !aabb_intersects(a, info.bbox) { return false }
@@ -123,18 +144,22 @@ priv fn sort_and_limit<H: Host>(h: H, mut st: State, sel: Selector, p: Vec3, mov
     if list.len() > 1 {
         match sel.order {
             .Nearest | .Furthest => {
-                let keyed: Vec<(f64, u64)> = []
+                let keyed: Vec<(f64, u64, u64)> = []
                 for e in list {
                     let d = match h.entity(e) {
                         .Some(info) => dist_sqr(info, p),
                         .None => 0.0,
                     }
-                    keyed.push((d, e))
+                    let index = keyed.len()
+                    keyed.push((d, index, e))
                 }
                 let far = sel.order == .Furthest
-                keyed.sort_by { a, b => if far { cmp_f64(b.0, a.0) } else { cmp_f64(a.0, b.0) } }
+                keyed.sort_by { a, b =>
+                    let order = if far { cmp_f64(b.0, a.0) } else { cmp_f64(a.0, b.0) }
+                    if order == .Equal { a.1.cmp(b.1) } else { order }
+                }
                 list = []
-                for k in keyed { list.push(k.1) }
+                for k in keyed { list.push(k.2) }
             },
             .Random => shuffle(mut st, mut list),
             .Arbitrary => {},
@@ -147,26 +172,32 @@ priv fn sort_and_limit<H: Host>(h: H, mut st: State, sel: Selector, p: Vec3, mov
     list
 }
 
-@overflow(wrap)
+priv fn save_random(mut st: State, random: core.RandomSource) {
+    // RandomSource.legacy applies the Java seed scramble when it resumes.
+    let seed = (random.state().lo ^ 25214903917).to_u64()
+    if seed != (st.rng & 0xFFFFFFFFFFFF) { st.rng = seed }
+}
+
 priv fn shuffle(mut st: State, mut list: Vec<u64>) {
     let n = list.len()
-    if n < 2 { return }
+    if n < 2 || n > std.i32.MAX.to_u64() { return }
+    let random = core.RandomSource.legacy(signed64(st.rng))
     let i = n - 1
     while i > 0 {
-        st.rng = st.rng * 6364136223846793005 + 1442695040888963407
-        let j = (st.rng >> 33) % (i + 1)
+        let j = random.next_int_bound((i + 1).to_i32()).to_u64()
         let t = list[i]
         list[i] = list[j]
         list[j] = t
         i -= 1
     }
+    save_random(mut st, random)
 }
 
 priv fn result_limit(sel: Selector) -> u64 {
     if sel.order == .Arbitrary { std.num.max(sel.max_results, 0).to_u64() } else { std.u64.MAX }
 }
 
-pub fn find_players<H: Host>(h: H, mut st: State, sel: Selector, src: Source) -> Result<Vec<u64>, Fail> {
+pub fn find_players<H: Host>(mut h: H, mut st: State, sel: Selector, src: Source) -> Result<Vec<u64>, Fail> {
     check_permission(sel, src)?
     if sel.player_name is .Some(name) {
         return .Ok(match h.player_by_name(name) { .Some(p) => [p], .None => [] })
@@ -179,7 +210,7 @@ pub fn find_players<H: Host>(h: H, mut st: State, sel: Selector, src: Source) ->
     if sel.current_entity {
         let .Some(e) = src.entity else { return .Ok([]) }
         let .Some(info) = h.entity(e) else { return .Ok([]) }
-        if info.player && matches_all(h, st, sel, e, info, p, aabb) { return .Ok([e]) }
+        if info.player && matches_all(mut h, mut st, sel, e, info, p, aabb) { return .Ok([e]) }
         return .Ok([])
     }
     let limit = result_limit(sel)
@@ -187,7 +218,7 @@ pub fn find_players<H: Host>(h: H, mut st: State, sel: Selector, src: Source) ->
     for pl in h.players() {
         let .Some(info) = h.entity(pl) else { continue }
         if sel.world_limited && info.dimension != src.dimension { continue }
-        if matches_all(h, st, sel, pl, info, p, aabb) {
+        if matches_all(mut h, mut st, sel, pl, info, p, aabb) {
             found.push(pl)
             if found.len() >= limit { break }
         }
@@ -195,10 +226,39 @@ pub fn find_players<H: Host>(h: H, mut st: State, sel: Selector, src: Source) ->
     .Ok(sort_and_limit(h, mut st, sel, p, found))
 }
 
-pub fn find_entities<H: Host>(h: H, mut st: State, sel: Selector, src: Source) -> Result<Vec<u64>, Fail> {
+// Section IDs sort by signed X, then the unsigned bit fields for Z and Y.
+// Within a section the query must preserve the host's insertion order.
+priv fn boxed_candidates<H: Host>(h: H, sel: Selector, dimension: str, box: Aabb) -> Vec<u64> {
+    let x0 = core.floor(box.min_x - 2.0) >> 4
+    let y0 = core.floor(box.min_y - 4.0) >> 4
+    let z0 = core.floor(box.min_z - 2.0) >> 4
+    let x1 = core.floor(box.max_x + 2.0) >> 4
+    let y1 = core.floor(box.max_y) >> 4
+    let z1 = core.floor(box.max_z + 2.0) >> 4
+    let keyed: Vec<(i64, u64, u64)> = []
+    for e in h.entities_in(dimension) {
+        let .Some(info) = h.entity(e) else { continue }
+        if sel.type_limit is .Some(t) && info.kind != t { continue }
+        if !aabb_intersects(box, info.bbox) { continue }
+        let x = core.floor(info.pos.x) >> 4
+        let y = core.floor(info.pos.y) >> 4
+        let z = core.floor(info.pos.z) >> 4
+        if x < x0 || x > x1 || y < y0 || y > y1 || z < z0 || z > z1 { continue }
+        let section = core.SectionPos { x, y, z }
+        let .Ok(key) = (try section.pack()) else { continue }
+        let index = keyed.len()
+        keyed.push((key, index, e))
+    }
+    keyed.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out: Vec<u64> = []
+    for k in keyed { out.push(k.2) }
+    out
+}
+
+pub fn find_entities<H: Host>(mut h: H, mut st: State, sel: Selector, src: Source) -> Result<Vec<u64>, Fail> {
     check_permission(sel, src)?
     if !sel.includes_entities {
-        return find_players(h, mut st, sel, src)
+        return find_players(mut h, mut st, sel, src)
     }
     if sel.player_name is .Some(name) {
         return .Ok(match h.player_by_name(name) { .Some(p) => [p], .None => [] })
@@ -211,7 +271,7 @@ pub fn find_entities<H: Host>(h: H, mut st: State, sel: Selector, src: Source) -
     if sel.current_entity {
         let .Some(e) = src.entity else { return .Ok([]) }
         let .Some(info) = h.entity(e) else { return .Ok([]) }
-        if matches_all(h, st, sel, e, info, p, aabb) { return .Ok([e]) }
+        if matches_all(mut h, mut st, sel, e, info, p, aabb) { return .Ok([e]) }
         return .Ok([])
     }
     let limit = result_limit(sel)
@@ -219,12 +279,16 @@ pub fn find_entities<H: Host>(h: H, mut st: State, sel: Selector, src: Source) -
     let dims: Vec<str> = if sel.world_limited { [src.dimension.clone()] } else { h.dimensions() }
     for d in dims {
         if found.len() >= limit { break }
-        for e in h.entities_in(d) {
+        let candidates = match aabb {
+            .Some(box) => boxed_candidates(h, sel, d, box),
+            .None => h.entities_in(d),
+        }
+        for e in candidates {
             let .Some(info) = h.entity(e) else { continue }
             if sel.type_limit is .Some(t) {
                 if info.kind != t { continue }
             }
-            if matches_all(h, st, sel, e, info, p, aabb) {
+            if matches_all(mut h, mut st, sel, e, info, p, aabb) {
                 found.push(e)
                 if found.len() >= limit { break }
             }
@@ -233,15 +297,15 @@ pub fn find_entities<H: Host>(h: H, mut st: State, sel: Selector, src: Source) -
     .Ok(sort_and_limit(h, mut st, sel, p, found))
 }
 
-pub fn find_single_entity<H: Host>(h: H, mut st: State, sel: Selector, src: Source) -> Result<u64, Fail> {
-    let list = find_entities(h, mut st, sel, src)?
+pub fn find_single_entity<H: Host>(mut h: H, mut st: State, sel: Selector, src: Source) -> Result<u64, Fail> {
+    let list = find_entities(mut h, mut st, sel, src)?
     if list.is_empty() { return .Err(fail_tr("argument.entity.notfound.entity", [])) }
     if list.len() > 1 { return .Err(fail_tr("argument.entity.toomany", [])) }
     .Ok(list[0])
 }
 
-pub fn find_single_player<H: Host>(h: H, mut st: State, sel: Selector, src: Source) -> Result<u64, Fail> {
-    let list = find_players(h, mut st, sel, src)?
+pub fn find_single_player<H: Host>(mut h: H, mut st: State, sel: Selector, src: Source) -> Result<u64, Fail> {
+    let list = find_players(mut h, mut st, sel, src)?
     if list.len() != 1 { return .Err(fail_tr("argument.entity.notfound.player", [])) }
     .Ok(list[0])
 }
@@ -256,28 +320,28 @@ priv fn selector_arg(ctx: Context, name: str) -> Selector {
 }
 
 /// EntityArgument.getEntities: at least one entity.
-pub fn arg_entities<H: Host>(h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<Vec<u64>, Fail> {
-    let list = find_entities(h, mut st, selector_arg(ctx, name), src)?
+pub fn arg_entities<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<Vec<u64>, Fail> {
+    let list = find_entities(mut h, mut st, selector_arg(ctx, name), src)?
     if list.is_empty() { return .Err(fail_tr("argument.entity.notfound.entity", [])) }
     .Ok(list)
 }
 
-pub fn arg_optional_entities<H: Host>(h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<Vec<u64>, Fail> {
-    find_entities(h, mut st, selector_arg(ctx, name), src)
+pub fn arg_optional_entities<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<Vec<u64>, Fail> {
+    find_entities(mut h, mut st, selector_arg(ctx, name), src)
 }
 
-pub fn arg_entity<H: Host>(h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<u64, Fail> {
-    find_single_entity(h, mut st, selector_arg(ctx, name), src)
+pub fn arg_entity<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<u64, Fail> {
+    find_single_entity(mut h, mut st, selector_arg(ctx, name), src)
 }
 
-pub fn arg_players<H: Host>(h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<Vec<u64>, Fail> {
-    let list = find_players(h, mut st, selector_arg(ctx, name), src)?
+pub fn arg_players<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<Vec<u64>, Fail> {
+    let list = find_players(mut h, mut st, selector_arg(ctx, name), src)?
     if list.is_empty() { return .Err(fail_tr("argument.entity.notfound.player", [])) }
     .Ok(list)
 }
 
-pub fn arg_player<H: Host>(h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<u64, Fail> {
-    find_single_player(h, mut st, selector_arg(ctx, name), src)
+pub fn arg_player<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source, name: str) -> Result<u64, Fail> {
+    find_single_player(mut h, mut st, selector_arg(ctx, name), src)
 }
 
 pub fn arg_int(ctx: Context, name: str) -> i32 {

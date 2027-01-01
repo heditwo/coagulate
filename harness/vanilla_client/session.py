@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke session for an unmodified vanilla client in the lab.
+"""Smoke or walk session for an unmodified vanilla client in the lab.
 
 Starts Xvfb, starts the client with --quickPlayMultiplayer, waits until the server lists the
 player, fixes time, weather and camera with RCON, takes a comparison screenshot, then sends real
@@ -22,6 +22,7 @@ import urllib.request
 from pathlib import Path
 
 from harness.diff.rcon import Rcon
+from harness.vanilla_client.walk import walk
 
 HERE = Path(__file__).resolve().parent
 
@@ -126,6 +127,7 @@ class Session:
         self.shots = self.out / "screenshots"
         self.log_path = self.out / "client.log"
         self.report: dict = {
+            "session": getattr(args, "session", "smoke"),
             "server": args.label,
             "address": args.server,
             "online_mode": bool(args.discovery_url),
@@ -466,13 +468,16 @@ class Session:
             if self.wait_join() and self.find_window():
                 self.fix_world()
                 self.comparison_view()
-                for action in (self.smoke_walk, self.smoke_look, self.smoke_inventory, self.smoke_chat,
-                               self.smoke_break_and_place):
-                    if not self.client_alive():
-                        self.step(action.__name__, False, reason="client exited")
-                        break
-                    action()
-                    self.fixed_view(action.__name__.removeprefix("smoke_"))
+                if self.report["session"] == "walk":
+                    walk(self)
+                else:
+                    for action in (self.smoke_walk, self.smoke_look, self.smoke_inventory, self.smoke_chat,
+                                   self.smoke_break_and_place):
+                        if not self.client_alive():
+                            self.step(action.__name__, False, reason="client exited")
+                            break
+                        action()
+                        self.fixed_view(action.__name__.removeprefix("smoke_"))
                 self.step("final", self.client_alive(), screenshot=self.screenshot("final"),
                           list=self.rcon_command("list"))
         except Exception as error:  # noqa: BLE001 - the report must be written for every failure
@@ -492,6 +497,7 @@ class Session:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--session", choices=("smoke", "walk"), default="smoke")
     parser.add_argument("--server", required=True, help="host:port that the client joins")
     parser.add_argument("--rcon", required=True, help="host:port of the server RCON")
     parser.add_argument("--rcon-password-file", default="/run/secrets/rcon_password")

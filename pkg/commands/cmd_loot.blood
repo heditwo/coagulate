@@ -47,18 +47,47 @@ priv fn run_loot_table<H: Host>(mut h: H, mut st: State, table: ResourceArg, mov
         .Some(key) => ctx.random = h.take_random_sequence(key),
         .None => ctx.random = loot.Random.from_legacy(h.take_level_random(dimension)),
     }
-    let out = match table {
-        .Ref(id) => loot.get_table_items(st.schemas, id, mut ctx),
-        .Inline(t) => loot.table_items(st.schemas, t, "", mut ctx),
+    // exploration_map searches the level: a first run with a copy of the random finds the
+    // searches, the host answers them, and the real run uses the answers (loot.Context.explore_maps).
+    ctx.explore_maps = true
+    let trial = ctx.clone()
+    let out = table_drops(st, table, mut trial)
+    if trial.map_requests.is_empty() {
+        ctx = trial
+    } else {
+        ctx.map_results = h.find_exploration_maps(dimension, trial.map_requests.clone())
+        out = table_drops(st, table, mut ctx)
     }
     match sequence {
         .Some(key) => h.give_random_sequence(key, ctx.random),
         .None => h.give_level_random(dimension, ctx.random.legacy),
     }
+    touch_storage_reads(mut st, ctx)
     out
 }
 
+priv fn table_drops(st: State, table: ResourceArg, mut ctx: loot.Context) -> Vec<component.Stack> {
+    match table {
+        .Ref(id) => loot.get_table_items(st.schemas, id, mut ctx),
+        .Inline(t) => loot.table_items(st.schemas, t, "", mut ctx),
+    }
+}
+
+priv fn table_tree<H: Host>(h: H, table: ResourceArg) -> nbt.Tag {
+    match table {
+        .Ref(id) => loot.data_tag_in(h.loot_registries(), "loot_table", id) ?? nbt.Tag.string(""),
+        .Inline(t) => t.clone(),
+    }
+}
+
 priv fn center(p: BlockPos) -> loot.Pos3 { loot.Pos3 { x: p.x.to_f64() + 0.5, y: p.y.to_f64() + 0.5, z: p.z.to_f64() + 0.5 } }
+
+/// location_check reads the level at the origin, which fish and mine put at the block's centre.
+priv fn add_origin_locations<H: Host>(mut h: H, mut base: loot.Context, src: Source, p: BlockPos, tree: nbt.Tag) {
+    let at = src.clone()
+    at.pos = Vec3 { x: p.x.to_f64() + 0.5, y: p.y.to_f64() + 0.5, z: p.z.to_f64() + 0.5 }
+    add_tree_locations(mut h, mut base, at, tree)
+}
 
 priv fn loot_source<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> Result<LootDrops, Fail> {
     let at = loot_index(ctx)
@@ -68,18 +97,25 @@ priv fn loot_source<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source)
     match kind {
         "loot" => {
             let .Some(table) = arg_resource(ctx, "loot_table") else { return .Err(fail_tr("command.failed", [])) }
+            add_world_facts(h, st, mut base, src)
+            check_loot_params(table_tree(h, table), h.loot_registries(), ["origin", "this_entity"])?
+            add_tree_locations(mut h, mut base, src, table_tree(h, table))
             .Ok(LootDrops { drops: run_loot_table(mut h, mut st, table, base, src.dimension), table: .None })
         },
         "fish" => {
             let .Some(table) = arg_resource(ctx, "loot_table") else { return .Err(fail_tr("command.failed", [])) }
-            let p = arg_block_pos(h, ctx, src, "pos")
+            let p = arg_loaded_pos(h, ctx, src, "pos")?
             base.origin = .Some(center(p))
             base.tool = .Some(loot_tool(h, mut st, ctx, src)? ?? component.Stack.empty())
+            check_loot_params(table_tree(h, table), h.loot_registries(), ["origin", "tool", "this_entity"])?
+            add_world_facts(h, st, mut base, src)
+            add_origin_locations(mut h, mut base, src, p, table_tree(h, table))
             .Ok(LootDrops { drops: run_loot_table(mut h, mut st, table, base, src.dimension), table: .None })
         },
         "mine" => {
             let p = arg_loaded_pos(h, ctx, src, "pos")?
-            let state = h.block(src.dimension, p.x, p.y, p.z)
+            let tool = loot_tool(h, mut st, ctx, src)?
+            let state = read_block(mut h, src.dimension, p.x, p.y, p.z)
             let block = vanilla.block.block_of(state) ?? 0
             let name = vanilla.block.name(block) ?? "minecraft:air"
             let .Some(id) = loot.block_loot_table(block) else {
@@ -88,23 +124,26 @@ priv fn loot_source<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source)
             }
             base.origin = .Some(center(p))
             base.block_state = .Some(state)
-            if h.block_entity(src.dimension, p.x, p.y, p.z) is .Some(be) {
+            if read_block_entity(mut h, src.dimension, p.x, p.y, p.z) is .Some(be) {
                 let k: str = (be.get_str("id") ?? "").to_owned()
                 base.block_entity = .Some(loot.BlockEntityInfo { kind: k, data: be.clone() })
             }
-            base.tool = .Some(loot_tool(h, mut st, ctx, src)? ?? component.Stack.empty())
+            base.tool = .Some(tool ?? component.Stack.empty())
+            add_world_facts(h, st, mut base, src)
+            add_origin_locations(mut h, mut base, src, p, table_tree(h, .Ref(id.clone())))
             .Ok(LootDrops { drops: run_loot_table(mut h, mut st, .Ref(id.clone()), base, src.dimension), table: .Some(id) })
         },
         _ => {
-            let target = arg_entity(h, mut st, ctx, src, "target")?
+            let target = arg_entity(mut h, mut st, ctx, src, "target")?
             let kind_id = match h.entity(target) { .Some(i) => i.kind.clone(), .None => "" }
             let colon = kind_id.find(":") ?? 0
-            let id = "${kind_id[0..colon]}:entities/${kind_id[colon + 1..]}"
+            let id = h.entity_loot_table(target) ?? "${kind_id[0..colon]}:entities/${kind_id[colon + 1..]}"
             if loot.data_tag_in(h.loot_registries(), "loot_table", id.clone()).is_none() {
                 return .Err(fail_tr("commands.drop.no_loot_table.entity", [.Text(display_of(h, st, target))]))
             }
             // LootCommand.dropKillLoot: magic damage, the source entity as killer.
             base.this_entity = loot_entity(h, target)
+            add_world_facts(h, st, mut base, src)
             base.damage_source = .Some(loot.DamageSourceInfo { kind: "minecraft:magic" })
             if src.entity is .Some(k) {
                 let killer = loot_entity(h, k)
@@ -112,6 +151,7 @@ priv fn loot_source<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source)
                 base.direct_attacking_entity = killer.clone()
                 if h.entity(k) is .Some(info) { if info.player { base.last_damage_player = killer } }
             }
+            add_tree_locations(mut h, mut base, src, table_tree(h, .Ref(id.clone())))
             .Ok(LootDrops { drops: run_loot_table(mut h, mut st, .Ref(id.clone()), base, src.dimension), table: .Some(id) })
         },
     }
@@ -139,7 +179,7 @@ priv fn distribute<H: Host>(mut h: H, st: State, dimension: str, p: BlockPos, mo
             let space = item.max_stack_size(st.schemas, rest) - current.count
             let n = std.num.min(rest.count, space)
             rest = rest.with_count(rest.count - n)
-            h.set_container_item(dimension, p, slot, current.with_count(current.count + n))
+            h.put_container_item(dimension, p, slot, current.with_count(current.count + n))
             changed = true
         }
     }
@@ -155,7 +195,7 @@ pub fn cmd_loot<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> 
     let tracked: Vec<component.Stack> = []
     match target {
         "give" => {
-            let players = arg_players(h, mut st, ctx, src, "players")?
+            let players = arg_players(mut h, mut st, ctx, src, "players")?
             for d in found.drops {
                 for pl in players {
                     if h.inventory_add(pl, d.clone()) { tracked.push(d.clone()) }
@@ -168,7 +208,10 @@ pub fn cmd_loot<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> 
                 return .Err(fail_tr("commands.item.target.not_a_container", [.Int(p.x.to_i64()), .Int(p.y.to_i64()), .Int(p.z.to_i64())]))
             }
             for d in found.drops {
-                if distribute(mut h, st, src.dimension, p, d.clone()) { tracked.push(d.clone()) }
+                if distribute(mut h, st, src.dimension, p, d.clone()) {
+                    h.container_changed(src.dimension, p)
+                    tracked.push(d.clone())
+                }
             }
         },
         "spawn" => {
@@ -214,7 +257,7 @@ pub fn cmd_loot<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> 
                     }
                 }
                 slots.sort()
-                for e in arg_entities(h, mut st, ctx, src, "entities")? {
+                for e in arg_entities(mut h, mut st, ctx, src, "entities")? {
                     for s in slots {
                         let add = found.drops.get_cloned((s.to_i64() - slot.to_i64()).to_u64()) ?? component.Stack.empty()
                         if h.set_entity_slot(e, s, add.clone()) { tracked.push(add) }
@@ -226,7 +269,8 @@ pub fn cmd_loot<H: Host>(mut h: H, mut st: State, ctx: Context, src: Source) -> 
     // CommandResponseTracker over the tracked stacks, without an error for none.
     let n = tracked.len().to_i64()
     let msg = if tracked.len() == 1 {
-        let d = tracked[0].clone()
+        // ItemStack.getCount and getItem of an empty stack are 0 and air.
+        let d = if tracked[0].is_empty() { component.Stack.empty() } else { tracked[0].clone() }
         let shown = stack_display(st.schemas, d)
         match found.table {
             .Some(id) => translatable("commands.drop.success.single_with_table", [.Int(d.count.to_i64()), .Text(shown), .Text(literal(id))]),

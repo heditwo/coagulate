@@ -5,10 +5,16 @@ namespace coagulate.game
 
 /// A routed serverbound play packet (coagulate.inbound.routed) from player `i`.
 pub fn World.systems_packet(mut w: World, i: u64, id: i32, body: [u8], now_ms: u64, mut out: Vec<Outgoing>) {
+    let who = w.players[i].entity_id
     w.chat_packet(i, id, body, mut out)
-    w.entity_packet(i, id, body, now_ms, mut out)
+    // A handler that kicks the player removes it from the list, so `i` no longer names it.
+    if !w.still_player(i, who) { return }
     w.command_suggestion_packet(i, id, body, mut out)
+    if !w.still_player(i, who) { return }
+    w.entity_packet(i, id, body, now_ms, mut out)
 }
+
+priv fn World.still_player(w: World, i: u64, who: i32) -> bool { i < w.players.len() && w.players[i].entity_id == who }
 
 /// MinecraftServer.tickChildren before the levels tick: ServerFunctionManager.tick (#tick and
 /// #load functions). `runs_normally` is TickRateManager.runsNormally.
@@ -19,8 +25,9 @@ pub fn World.systems_server_tick(mut w: World, runs_normally: bool, mut out: Vec
 }
 
 /// ServerLevel.tick after the fluid ticks and before the chunk source ticks: Raids.tick.
-pub fn World.systems_after_fluid_ticks(mut w: World, mut out: Vec<Outgoing>) {
-    let _ = (w.players.len(), out.len())
+pub fn World.systems_after_fluid_ticks(mut w: World, li: u64, mut out: Vec<Outgoing>) {
+    let _ = out.len()
+    w.raids_tick(li)
 }
 
 /// ServerChunkCache.tickChunks before the spawning chunks: NaturalSpawner.createState (the
@@ -62,27 +69,50 @@ pub fn World.systems_entity_management(mut w: World, advanced: bool, mut out: Ve
     w.entity_management(mut out)
 }
 
+fn World.acknowledge_blocks(mut w: World, i: u64, mut out: Vec<Outgoing>) {
+    let id = gp_id(w, i)
+    let .Some(view) = w.gameplay.players.get_view(id) else { return }
+    if view.ack_up_to < 0 { return }
+    let .Some(found) = w.gameplay.take_player(id) else { return }
+    let p = found
+    w.gameplay.send_block_ack(mut p)
+    w.gameplay.put_player(p)
+    w.gameplay_flush(mut out)
+}
+
 /// The connection tick of player `i` (vanilla's ServerGamePacketListenerImpl.tick and
 /// ServerPlayer.doTick).
 pub fn World.systems_player_tick(mut w: World, i: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
-    // tickPlayer: resetPosition, then the move packet count of this tick is known.
-    w.players[i].reset_good_position()
-    w.players[i].known_moves = w.players[i].received_moves
+    w.gameplay_connection_tick(i, mut out)
+    if w.players[i].dead { w.finish_player_death(i, false, mut out) }
     w.players[i].connection_ticks += 1
-    if w.players[i].pending_teleport == 0 { w.players[i].awaiting_since = w.players[i].connection_ticks }
-    w.players[i].chat.tick()
-    w.suggestion_tick(i, mut out)
-    if w.players[i].won_game { return }
-    w.entity_player_touch(i, mut out)
-    w.player_combat_tick(i, mut out)
-    w.entity_player_ride_tick(i, mut out)
-    w.spectator_camera_tick(i, mut out)
+    w.players[i].known_moves = w.players[i].received_moves
 }
 
-/// Client Information sent in play (settings changed: chat mode, skin parts, main hand); the
-/// view distance is already applied.
+fn World.tick_player_body(mut w: World, i: u64, mut out: Vec<Outgoing>) needs { blocks.Host } {
+    let from = core.Vec3 { x: w.players[i].x, y: w.players[i].y, z: w.players[i].z }
+    let moved = w.player_server_travel(i)
+    w.players[i].x = moved.x
+    w.players[i].y = moved.y
+    w.players[i].z = moved.z
+    // Entity.move of the travel records its movement too; LivingEntity.aiStep then applies the
+    // block effects of the tick's moves.
+    if moved.x != from.x || moved.y != from.y || moved.z != from.z { w.record_player_movement(i, from, core.Vec3 { x: moved.x, y: moved.y, z: moved.z }) }
+    w.player_block_effects(i, mut out)
+    // A player that died in its travel picks up nothing (Player.aiStep needs health above 0).
+    if !w.players[i].dead && w.players[i].game_mode != gameplay.SPECTATOR {
+        w.entity_player_touch(i, mut out)
+    }
+    w.player_combat_tick(i, mut out)
+    w.entity_player_ride_tick(i, mut out)
+    w.players[i].x = std.f64.clamp(w.players[i].x, -29999999.0, 29999999.0)
+    w.players[i].z = std.f64.clamp(w.players[i].z, -29999999.0, 29999999.0)
+    w.player_handle_shoulder_entities(i, mut out)
+}
+
+/// Client Information sent in play (ServerPlayer.updateOptions); the requested view distance
+/// is applied by ChunkMap.tick.
 pub fn World.systems_client_info(mut w: World, i: u64, info: protocol.ClientInformation, mut out: Vec<Outgoing>) {
-    // ServerPlayer.updateOptions; a changed hat layer also changes every tab list.
     let hat = 0x40u8
     let before = w.players[i].skin_parts
     if info.skin_parts != before {
@@ -93,12 +123,16 @@ pub fn World.systems_client_info(mut w: World, i: u64, info: protocol.ClientInfo
         w.players[i].main_hand = info.main_hand
         w.players[i].tracking.main_hand_dirty = true
     }
+    w.players[i].chat.mode = coagulate.chat_wire.visibility(info.chat_mode)
+    w.players[i].chat_colors = info.chat_colors
+    w.players[i].text_filtering = info.text_filtering
+    w.players[i].allow_listing = info.allow_server_listings
+    w.players[i].particle_status = info.particle_status
+    w.players[i].language = info.locale.clone()
+    // handleClientInformation broadcasts UPDATE_HAT after updateOptions when the hat changed.
     if (info.skin_parts & hat) != (before & hat) {
         broadcast(w, mut out, coagulate.packets.player_info_hat(w.players[i].uuid, (info.skin_parts & hat) != 0))
     }
-    w.players[i].chat.mode = coagulate.chat_wire.visibility(info.chat_mode)
-    w.players[i].text_filtering = info.text_filtering
-    w.players[i].allow_listing = info.allow_server_listings
 }
 
 
@@ -130,6 +164,9 @@ pub enum Generation {
     /// The generator failed and changed no chunk: the chunk keeps its status and is not saved
     /// again, and the server stops.
     Failed
+    /// The generator did a part of the work in the tick's generation time: the chunk keeps its
+    /// status and its holder waits for the next raise.
+    Deferred
 }
 
 /// Whether the level's world generator runs SPAWN and FULL after the light pass (two
@@ -218,8 +255,9 @@ pub fn World.systems_save(mut w: World, dir: str) needs { std.sys.Fs } fails { s
     w.save_end_fight(dir)?
     w.save_scoreboard(dir)?
     w.save_command_state(dir)?
-    w.save_maps(dir)?
+    w.save_maps(dir)
     w.save_random_sequences(dir)?
+    w.save_wandering_trader(dir)?
     w.save_level_data(dir)?
 }
 
@@ -236,5 +274,6 @@ pub fn World.systems_load(mut w: World, dir: str) needs { std.sys.Fs } fails { c
     w.load_command_state(dir)?
     w.load_maps(dir)?
     w.load_random_sequences(dir)?
+    w.load_wandering_trader(dir)?
     w.load_level_data(dir)?
 }

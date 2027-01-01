@@ -13,6 +13,7 @@ pub struct Services {
     priv verify_url: str
     priv keys_url: str
     priv profile_url: Option<str> = .None
+    priv profile_by_id_url: Option<str> = .None
 }
 
 pub struct Profile {
@@ -36,7 +37,7 @@ fn request(url: str) -> std.sys.Command {
     let cmd = std.sys.command("curl")
     let proto = if url.starts_with("http://") { "=http" } else { "=https" }
     cmd.args = ["-q", "--silent", "--globoff", "--noproxy", "*", "--proto", proto, "--connect-timeout", "5",
-        "--max-time", "10", "--max-filesize", "$MAX_BODY", "--write-out", "\n%{http_code}", "--url", url.clone()]
+        "--max-time", "10", "--max-filesize", "$MAX_BODY", "-L", "--max-redirs", "20", "--write-out", "\n%{http_code}", "--url", url.clone()]
     std.sys.timeout(mut cmd, 12000000000)
     cmd
 }
@@ -62,7 +63,7 @@ priv fn parse_services(body: str, allow_http: bool) -> Option<Services> {
     let auth = doc.get_view("authentication")?.get_view("endpoints")?.get_view("getPublicKeys")?
     let verify_url = endpoint(session.get_view("uri")?.as_str()?, allow_http)?
     let keys_url = endpoint(auth.get_view("uri")?.as_str()?, allow_http)?
-    .Some(Services { verify_url, keys_url, profile_url: profile_endpoint(doc, allow_http) })
+    .Some(Services { verify_url, keys_url, profile_url: profile_endpoint(doc, allow_http), profile_by_id_url: profile_by_id_endpoint(doc, allow_http) })
 }
 
 fn select_discovery(environment: str, host: Option<str>) -> Option<str> {
@@ -80,39 +81,55 @@ pub fn discovery_environment() -> str needs { std.sys.Env } {
     "Environment: Environment[discoveryUrl=${url}, name=${name}]"
 }
 
-pub fn discover() -> Option<Services> needs { std.sys.Process, std.sys.Env } {
-    discover_at(discovery_override())
-}
-
 pub fn discover_at(custom: Option<str>) -> Option<Services> needs { std.sys.Process } {
     let url = endpoint(custom ?? DISCOVERY_URL, custom.is_some())?
     let .Ok(.Some(body)) = try get(request(url)) else { return .None }
-    let service = parse_services(body, url.starts_with("http://"))?
-    if (try get(request(service.keys_url))) is .Ok(.Some(keys)) {
-        service.keys = parse_keys(keys) ?? ServiceKeys {}
-    }
-    .Some(service)
+    parse_services(body, url.starts_with("http://"))
 }
 
-priv fn key_list(root: std.json.Value, field_name: str) -> Vec<crypto.RsaPublicKey> {
+pub enum KeyFetch {
+    Loaded(ServiceKeys)
+    NoServices
+    Failed
+    Malformed
+    Empty
+}
+
+pub fn fetch_keys(services: Option<Services>) -> KeyFetch needs { std.sys.Process } {
+    let .Some(service) = services else { return .NoServices }
+    let output: Option<std.sys.Output> = try std.sys.Process.run(request(service.keys_url))
+    let .Some(out) = output else { return .Failed }
+    if out.stdout.ends_with("\n204") || out.stdout.ends_with("\n304") { return .Empty }
+    let .Ok(.Some(body)) = try response(out.stdout) else { return .Failed }
+    parse_keys(body)
+}
+
+priv fn parse_keys(body: str) -> KeyFetch {
+    if body == "" { return .Empty }
+    let .Ok(root) = try std.json.Value.parse(body) else { return .Failed }
+    if root.is_null() { return .Empty }
+    let .Some(keys) = parse_key_set(root) else { return .Malformed }
+    .Loaded(keys)
+}
+
+// A malformed entry invalidates the response, so a partial set cannot replace cached keys.
+priv fn key_list(root: std.json.Value, field_name: str) -> Option<Vec<crypto.RsaPublicKey>> {
     let keys: Vec<crypto.RsaPublicKey> = []
-    let .Some(entries) = root.get_view(field_name) else { return keys }
-    if !entries.is_array() { return keys }
+    let .Some(entries) = root.get_view(field_name) else { return .Some(keys) }
+    if entries.is_null() { return .Some(keys) }
+    if !entries.is_array() { return .None }
     for i in 0..entries.len() {
-        let .Some(entry) = entries.at_view(i) else { continue }
-        let .Some(field) = entry.get_view("publicKey") else { continue }
-        let .Some(text) = field.as_str() else { continue }
-        let .Ok(der) = try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) else { continue }
-        if (try crypto.RsaPublicKey.from_spki(der)) is .Ok(key) { keys.push(key) }
+        let text = entries.at_view(i)?.get_view("publicKey")?.as_str()?
+        let der = (try std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)).ok()?
+        keys.push((try crypto.RsaPublicKey.from_spki(der)).ok()?)
     }
-    keys
+    .Some(keys)
 }
 
-priv fn parse_keys(body: str) -> Option<ServiceKeys> {
-    let root = (try std.json.Value.parse(body)).ok()?
-    let properties = key_list(root, "profilePropertyKeys")
-    let certificates = key_list(root, "playerCertificateKeys")
-    if properties.is_empty() && certificates.is_empty() { return .None }
+priv fn parse_key_set(root: std.json.Value) -> Option<ServiceKeys> {
+    if !root.is_object() { return .None }
+    let properties = key_list(root, "profilePropertyKeys")?
+    let certificates = key_list(root, "playerCertificateKeys")?
     .Some(ServiceKeys { profile_properties: properties, player_certificates: certificates })
 }
 
@@ -165,6 +182,6 @@ priv fn verification(s: Services, name: str, digest: str, ip: str) -> std.sys.Co
 pub fn Services.verify(s: Services, name: str, digest: str, ip: str) -> Option<Profile> needs { std.sys.Process } fails { Unavailable } {
     let .Some(body) = get(verification(s, name, digest, ip))? else { return .None }
     if body.trim() == "" { return .None }
-    let .Ok(doc) = try std.json.Value.parse(body) else { fail Unavailable {} }
+    let .Ok(doc) = try std.json.Value.parse(body) else { return .None }
     parse_profile(doc, name)
 }

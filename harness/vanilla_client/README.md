@@ -32,7 +32,20 @@ Output: `~/.cache/coagulate/scratch/harness/client-runs/<UTC time>/` (`latest` i
 
 The client connects through the recording proxy (`harness/joinkit/proxy.py`, service `proxy-<server>`), which also ends the encryption in online mode. So `traces/` holds every packet in both directions, in the format of the differential traces, including the serverbound packets that only a real client sends. `CLIENT_TRACE=0` connects the client directly. A lane without a trace fails the run.
 
-## Session steps
+## Walk session
+
+```sh
+x570-run env CLIENT_SESSION=walk harness/vanilla_client/run.sh
+x570-run env CLIENT_SESSION=walk CLIENT_SELF=1 harness/vanilla_client/run.sh
+```
+
+The default session is `smoke`. The `walk` session uses the same join and fixed start views. It then builds a lane at x 8 with the floor at y 238. The player walks south over stairs and a slab, jumps over a closed fence gate, opens a door and crosses snow, farmland and soul sand. The player climbs a ladder, walks down to an oak boat, rides for 2 seconds on stone and dismounts.
+
+The slab gives the player enough height to jump over the gate. The lane is one block wide until the boat, where it is three blocks wide to fit the hull. Temporary barriers keep the stops at fixed positions. The client uses the same keys and waits in each lane, even if a position check fails.
+
+The run report gives the steps and the RCON positions for each lane. The `movement` values count server warnings and all player position packets after the join teleport. This includes the camera and course teleports. Only the fixed start views are compared. The walk does not reset the camera between steps.
+
+## Smoke session steps
 
 | Step | Input | Check |
 |---|---|---|

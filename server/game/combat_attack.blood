@@ -7,7 +7,8 @@ namespace coagulate.game
 pub fn source_of_entity(e: entity.Entity, items: component.Schemas) -> gameplay.SourceEntity {
     let hand = e.item_in_slot(entity.SLOT_MAINHAND)
     // LivingEntity.getSecondsToDisableBlocking: the weapon's value while it is the active item.
-    let disable = if e.mob.using_item { 0.0 } else {
+    let using_offhand = e.is_living() && (e.data.byte(entity.data_living_flags()).to_u8() & 3) == 3
+    let disable = if using_offhand { 0.0 } else {
         match component.weapon_of(items, hand) {
             .Some(wp) => wp.disable_blocking_for_seconds,
             .None => 0.0,
@@ -16,8 +17,27 @@ pub fn source_of_entity(e: entity.Entity, items: component.Schemas) -> gameplay.
     gameplay.SourceEntity {
         id: e.id, kind: entity.type_name(e.type_id), x: e.pos.x, y: e.pos.y, z: e.pos.z,
         living: e.is_living(), name: entity.wither_display_name(e), main_hand: hand.clone(), weapon: hand,
+        pierce_level: if entity.is_arrow(e) { entity.pierce_level(e).to_i32() } else { 0 },
         disable_blocking_seconds: disable, motion_x: e.delta.x, motion_z: e.delta.z,
     }
+}
+
+/// source_of_entity with the name of Entity.getDisplayName for an entity in a team: the team's
+/// prefix, suffix and color around the name, with the hover and insertion on the outside.
+pub fn World.team_source_of_entity(w: World, e: entity.Entity) -> gameplay.SourceEntity {
+    let s = source_of_entity(e, w.gameplay.items)
+    if w.commands.state_out { return s }
+    let .Some(t) = w.commands.state.team_of(e.uuid.text()) else { return s }
+    let .Some(base) = commands.component_from_tag(s.name.clone()).ok() else { return s }
+    let inner = base.clone()
+    inner.style.hover_event = .None
+    inner.style.insertion = .None
+    let out = t.format_name(inner)
+    out.style.hover_event = base.style.hover_event.clone()
+    out.style.insertion = base.style.insertion.clone()
+    let named = s
+    named.name = out.to_tag()
+    named
 }
 
 priv fn is_type(e: entity.Entity, name: str) -> bool { entity.type_name(e.type_id) == name }
@@ -71,25 +91,33 @@ priv fn player_damage_source(src: gameplay.DamageSource, player_entity: i32) -> 
 }
 
 /// The attack target of an entity of the level: what it is, its health, height and the living
-/// entities a sweep can reach (players of the level and entities in the box inflated 1, 0.25, 1).
-priv fn World.attack_target_of(w: World, li: u64, attacker: u64, e: entity.Entity) -> gameplay.AttackTarget {
+/// entities a sweep can reach (players of the level and entities in the box inflated 1, 0.25, 1)
+/// that are not allied to the attacker (Player.doSweepAttack's isAlliedTo).
+priv fn World.attack_target_of(mut w: World, li: u64, attacker: u64, e: entity.Entity) -> gameplay.AttackTarget {
     let nearby: Vec<gameplay.SourceEntity> = []
     let sweep_box = e.bb.inflate(1.0, 0.25, 1.0)
+    let attacker_id = w.players[attacker].entity_id
+    let attacker_team = w.levels[li].entities.team_by_id(attacker_id)
     for id in w.levels[li].entities.entities_in(sweep_box, e.id) {
-        let .Some(n) = w.levels[li].entities.get(id) else { continue }
+        let .Some(found) = w.levels[li].entities.get(id) else { continue }
+        let n = found.to_owned()
         if !n.is_living() || n.is_removed() { continue }
-        if entity.armor_stand_marker(n.to_owned()) { continue }
-        nearby.push(source_of_entity(n.to_owned(), w.gameplay.items))
+        if entity.armor_stand_marker(n) { continue }
+        if w.levels[li].entities.is_allied_to(n, attacker_id) { continue }
+        nearby.push(source_of_entity(n, w.gameplay.items))
     }
     for j in 0..w.players.len() {
         if j == attacker || w.players[j].level != li { continue }
+        if attacker_team.is_some() && w.levels[li].entities.team_by_id(w.players[j].entity_id) == attacker_team { continue }
         let .Some(info) = w.levels[li].entities.player_by_id(w.players[j].entity_id) else { continue }
         let .Some(s) = w.gameplay.player_source(gp_id(w, j)) else { continue }
         if info.bb.intersects(sweep_box) { nearby.push(s) }
     }
     gameplay.AttackTarget {
         entity: source_of_entity(e, w.gameplay.items), health: if e.is_living() { e.health() } else { 0.0 },
-        height: e.height.to_f64(), attackable: !not_attackable(e), invalid: invalid_attack_target(e), nearby,
+        height: e.height.to_f64(), attackable: !not_attackable(e),
+        parent_living: !e.is_living() && w.levels[li].entities.is_dragon_part(e.id),
+        invalid: invalid_attack_target(e), nearby,
     }
 }
 
@@ -124,12 +152,15 @@ pub fn World.entity_attack(mut w: World, i: u64, target_id: i32, mut out: Vec<Ou
             return
         }
         let .Some(s) = w.gameplay.player_source(gp_id(w, j)) else { return }
-        let target = gameplay.AttackTarget { entity: s, health: 0.0, height: 1.8 }
+        let target = gameplay.AttackTarget { entity: s, health: 0.0, height: w.player_target_height(j) }
         let _ = w.gameplay.attack(mut w.levels[li].level, gp, target)
-        w.gameplay_flush(mut out)
+        w.gameplay_flush_in(.Some(li), mut out)
         return
     }
-    let .Some(found) = w.levels[li].entities.get(target_id) else { return }
+    let .Some(found) = w.levels[li].entities.get(target_id) else {
+        w.entity_attack_part(i, li, target_id, weapon, mut out)
+        return
+    }
     let e = found.to_owned()
     if e.is_removed() { return }
     if !w.levels[li].level.border.is_within_bounds(core.floor(e.pos.x).to_f64(), core.floor(e.pos.z).to_f64()) { return }
@@ -140,6 +171,16 @@ pub fn World.entity_attack(mut w: World, i: u64, target_id: i32, mut out: Vec<Ou
         return
     }
     w.player_attacks_entity(i, li, target_id, e, mut out)
+}
+
+/// handleAttack for the id of an EnderDragonPart (ServerLevel.getEntityOrPart): the border and
+/// reach checks use the position and the box of the part, and Player.attack then runs on the part.
+priv fn World.entity_attack_part(mut w: World, i: u64, li: u64, part_id: i32, weapon: component.Stack, mut out: Vec<Outgoing>) {
+    let .Some(part) = w.levels[li].entities.take_or_part(part_id) else { return }
+    if !w.levels[li].level.border.is_within_bounds(core.floor(part.pos.x).to_f64(), core.floor(part.pos.z).to_f64()) { return }
+    if !w.within_attack_range(i, weapon, part.bb) { return }
+    if w.held_component(weapon, "minecraft:piercing_weapon").is_some() { return }
+    w.player_attacks_entity(i, li, part_id, part, mut out)
 }
 
 /// Player.attack on an entity of the level after handleAttack's checks (also the riptide touch,
@@ -169,17 +210,28 @@ priv fn World.player_attacks_entity(mut w: World, i: u64, li: u64, target_id: i3
         w.flush_entity_out(li, mut out)
         return
     }
+    // Player.deflectProjectile: a redirectable projectile flies back along the player's look.
+    if !not_attackable(e) && w.levels[li].entities.tags.has(vanilla.Registry.ENTITY_TYPE, "redirectable_projectile", e.type_id) {
+        if w.gameplay.attack_deflect(gp) {
+            let info = w.entity_player_info(i)
+            let _ = w.levels[li].entities.deflect_aim(mut w.levels[li].level, target_id, info)
+        }
+        w.give_entity_ids(li)
+        w.flush_entity_out(li, mut out)
+        w.gameplay_flush(mut out)
+        return
+    }
     let target = w.attack_target_of(li, i, e)
     let .Some(plan) = w.gameplay.attack(mut w.levels[li].level, gp, target) else {
         w.give_entity_ids(li)
-        w.gameplay_flush(mut out)
+        w.gameplay_flush_in(.Some(li), mut out)
         return
     }
     let src = player_damage_source(plan.hit.source, me)
     let hurt = w.levels[li].entities.hurt_entity(mut w.levels[li].level, target_id, src, plan.hit.damage)
     let rng = core.LegacyRandom.new(0)
     let after: f32 = 0.0
-    if w.levels[li].entities.take(target_id) is .Some(taken) {
+    if w.levels[li].entities.take_or_part(target_id) is .Some(taken) {
         let t = taken
         // Player.causeExtraKnockback.
         if hurt && plan.hit.knockback > 0.0 {
@@ -203,7 +255,7 @@ priv fn World.player_attacks_entity(mut w: World, i: u64, li: u64, target_id: i3
     w.give_entity_ids(li)
     w.levels[li].entities.publish_boxes(mut w.levels[li].level)
     w.flush_entity_out(li, mut out)
-    w.gameplay_flush(mut out)
+    w.gameplay_flush_in(.Some(li), mut out)
 }
 
 /// The sweep hits and post-attack effects that gameplay gives back for entities of the level.
@@ -259,8 +311,14 @@ pub fn World.player_combat_tick(mut w: World, i: u64, mut out: Vec<Outgoing>) ne
     w.player_spin_touch(i, mut out)
     let effects = w.gameplay.take_world_effects()
     if effects.is_empty() { return }
-    let li = w.players[i].level
+    // The queue holds the effects of every player tick: each runs in its target's level.
+    let levels: Vec<u64> = []
     for te in effects {
+        let li = match player_with_entity(w, te.target) {
+            .Some(j) => w.players[j].level,
+            .None => w.players[i].level,
+        }
+        if !levels.contains(li) { levels.push(li) }
         if te.effect is .Data { effect, level } {
             let kind = effect_type(effect)
             if kind == "minecraft:replace_disk" {
@@ -274,7 +332,7 @@ pub fn World.player_combat_tick(mut w: World, i: u64, mut out: Vec<Outgoing>) ne
         }
         w.apply_target_effects(li, [te.clone()])
     }
-    w.flush_entity_out(li, mut out)
+    for li in levels { w.flush_entity_out(li, mut out) }
 }
 
 priv fn effect_type(effect: nbt.Tag) -> str {
@@ -352,14 +410,18 @@ priv fn World.block_predicate(w: World, li: u64, p: nbt.Compound, x: i32, y: i32
     let (ox, oy, oz) = int_triple(p, "offset")
     let (bx, by, bz) = (x + ox, y + oy, z + oz)
     if kind == "minecraft:unobstructed" {
-        let b = core.Aabb { min_x: bx.to_f64(), min_y: by.to_f64(), min_z: bz.to_f64(), max_x: bx.to_f64() + 1.0, max_y: by.to_f64() + 1.0, max_z: bz.to_f64() + 1.0 }
+        // UnobstructedPredicate tests the position itself (no offset): EntityGetter.isUnobstructed
+        // with the entities that block building, spectators left out. Dying entities still block
+        // until they are removed.
+        let b = core.Aabb { min_x: x.to_f64(), min_y: y.to_f64(), min_z: z.to_f64(), max_x: x.to_f64() + 1.0, max_y: y.to_f64() + 1.0, max_z: z.to_f64() + 1.0 }
         for id in w.levels[li].entities.entities_in(b, 0) {
             if w.levels[li].entities.get(id) is .Some(e) {
-                if e.is_living() && !e.is_removed() { return false }
+                if !e.is_removed() && entity.blocks_building(e.to_owned()) { return false }
             }
         }
         for k in 0..w.players.len() {
-            if w.players[k].level != li { continue }
+            if w.players[k].level != li || w.players[k].game_mode == 3 { continue }
+            if w.players[k].dead && w.player_removed_after_death(k) { continue }
             if w.levels[li].entities.player_by_id(w.players[k].entity_id) is .Some(info) {
                 if info.bb.intersects(b) { return false }
             }
@@ -393,6 +455,11 @@ priv fn World.block_predicate(w: World, li: u64, p: nbt.Compound, x: i32, y: i32
 }
 
 /// A holder set in codec form (an id, a #tag or a list of ids) contains `name`.
+/// LivingEntity.tickDeath removes a dying player when its death time reaches 20.
+fn World.player_removed_after_death(w: World, k: u64) -> bool {
+    match w.gameplay.players.get_view(gp_id(w, k)) { .Some(p) => p.removed, .None => true }
+}
+
 priv fn holder_matches(t: Option<view nbt.Tag>, name: str, in_tag: str -> bool) -> bool {
     let .Some(v) = t else { return false }
     if v.as_str() is .Some(s) {
@@ -448,21 +515,24 @@ pub fn World.player_spin_touch(mut w: World, i: u64, mut out: Vec<Outgoing>) {
         if !e.is_living() || e.is_removed() { continue }
         w.player_attacks_entity(i, li, id, e, mut out)
         w.gameplay.end_auto_spin(gp)
-        w.gameplay_flush(mut out)
+        w.gameplay_flush_in(.Some(li), mut out)
         return
     }
 }
 
 /// The world effects of one enchantment entity effect on an entity or a player of the level.
-/// Coagulate gaps: replace_block, set_block_properties and run_function; the lightning cause and
-/// join_team of summon_entity; immune_blocks other than #blocks_wind_charge_explosions.
+/// Coagulate gaps: replace_block, set_block_properties and run_function; the lightning cause of
+/// summon_entity and the team of a tame target's owner; immune_blocks other than #blocks_wind_charge_explosions.
 priv fn World.enchantment_world_effect(mut w: World, li: u64, target: i32, effect: nbt.Tag, level: i32) {
     let player = player_with_entity(w, target)
     let (x, y, z, x_rot, y_rot): (f64, f64, f64, f32, f32) = match player {
         .Some(j) => (w.players[j].x, w.players[j].y, w.players[j].z, w.players[j].pitch, w.players[j].yaw),
         .None => match w.levels[li].entities.get(target) {
             .Some(e) => (e.pos.x, e.pos.y, e.pos.z, e.x_rot, e.y_rot),
-            .None => return,
+            .None => match w.levels[li].entities.dragon_part_pos(target) {
+                .Some(p) => (p.x, p.y, p.z, 0.0, 0.0),
+                .None => return,
+            },
         },
     }
     let r = loot.Random.from_legacy(w.levels[li].entities.random)
@@ -473,6 +543,8 @@ priv fn World.enchantment_world_effect(mut w: World, li: u64, target: i32, effec
             .Impulse { dx, dy, dz } => {
                 if player is .Some(j) {
                     w.push_player(gp_id(w, j), core.Vec3 { x: dx, y: dy, z: dz })
+                    // ApplyEntityImpulse: a living target gets 10 ticks of post impulse grace.
+                    w.gameplay.apply_post_impulse_grace(gp_id(w, j), 10)
                 } else if w.levels[li].entities.take(target) is .Some(taken) {
                     let t = taken
                     t.delta = t.delta.add(entity.v3(dx, dy, dz))
@@ -497,10 +569,29 @@ priv fn World.enchantment_world_effect(mut w: World, li: u64, target: i32, effec
                 w.levels[li].entities.pending_explosions.push(xp)
             },
             .Summon { entity_type, x: sx, y: sy, z: sz, join_team } => {
-                let _ = join_team
                 let c = nbt.Compound.new()
                 c.put_string("id", entity_type)
-                let _ = w.entity_summon(li, c, core.Vec3 { x: sx, y: sy, z: sz }, false)
+                let made = w.entity_summon(li, c, core.Vec3 { x: sx, y: sy, z: sz }, false)
+                // join_team: the summoned entity joins the team of the affected entity.
+                if join_team && made is .Ok(handle) && !w.commands.state_out {
+                    let holder = match player {
+                        .Some(j) => w.players[j].name.clone(),
+                        .None => match w.levels[li].entities.get(target) {
+                            .Some(t) => t.uuid.text(),
+                            .None => "",
+                        },
+                    }
+                    let team: Option<str> = match w.commands.state.team_of(holder) {
+                        .Some(t) => .Some(t.name.clone()),
+                        .None => .None,
+                    }
+                    if team is .Some(name) && handle_id(handle) is .Some(sid) {
+                        if w.levels[li].entities.get(sid) is .Some(spawned) {
+                            let u = spawned.uuid.text()
+                            w.levels[li].entities.team_joins.push(entity.TeamJoin { team: name, holder: u, previous: .None })
+                        }
+                    }
+                }
             },
             _ => {},
         }
@@ -536,4 +627,214 @@ priv fn sound_event_of(t: Option<nbt.Tag>) -> Option<u32> {
     let .Some(v) = t else { return .None }
     let name = if v.as_str() is .Some(s) { s.to_owned() } else { (v.as_compound()?.get_str("sound_id")?).to_owned() }
     vanilla.Registry.SOUND_EVENT.entry_id(name)
+}
+
+/// handlePlayerAction STAB: PiercingWeapon.attack with ProjectileUtil.getHitEntitiesAlong.
+/// Coagulate gaps: projectile deflection, dismounting, the same entity graph check and players
+/// after the entities in the hit order.
+pub fn World.player_stab(mut w: World, i: u64, mut out: Vec<Outgoing>) {
+    w.gameplay_sync(i)
+    w.sync_entity_boxes()
+    let gp = gp_id(w, i)
+    let .Some(stab0) = w.gameplay.stab_start(gp) else { return }
+    let stab = stab0
+    let li = w.players[i].level
+    let hits = w.hit_entities_along(i, li, stab)
+    w.take_entity_ids(li)
+    for id in hits { w.stab_one(i, li, mut stab, id) }
+    let effects = w.gameplay.stab_end(mut w.levels[li].level, stab)
+    w.apply_target_effects(li, effects)
+    w.give_entity_ids(li)
+    w.levels[li].entities.publish_boxes(mut w.levels[li].level)
+    w.flush_entity_out(li, mut out)
+    w.gameplay_flush_in(.Some(li), mut out)
+}
+
+/// ProjectileUtil.getHitEntitiesAlong for a player: the entity ids and players that the look ray
+/// hits, with the attack range of `stab` and PiercingWeapon.canHitEntity, in the hit order.
+priv fn World.hit_entities_along(mut w: World, i: u64, li: u64, stab: gameplay.Stab) -> Vec<i32> {
+    let gp = gp_id(w, i)
+    let me = w.players[i].entity_id
+    let (eye_h, mx, my, mz): (f64, f64, f64, f64) = match w.gameplay.players.get_view(gp) {
+        .Some(p) => (p.eye_height(), p.combat.known_motion_x, p.combat.known_motion_y, p.combat.known_motion_z),
+        .None => (1.62f32.to_f64(), 0.0, 0.0, 0.0),
+    }
+    let eye = core.Vec3 { x: w.players[i].x, y: w.players[i].y + eye_h, z: w.players[i].z }
+    let (lx, ly, lz) = combat.view_vector(w.players[i].pitch, w.players[i].yaw)
+    let along = mx * lx + my * ly + mz * lz
+    let from = core.Vec3 { x: eye.x + lx * stab.min_range.to_f64(), y: eye.y + ly * stab.min_range.to_f64(), z: eye.z + lz * stab.min_range.to_f64() }
+    let reach = stab.max_range.to_f64() + std.f64.max(0.0, along)
+    let to = core.Vec3 { x: eye.x + lx * reach, y: eye.y + ly * reach, z: eye.z + lz * reach }
+    let hits: Vec<i32> = []
+    let block = w.levels[li].entities.clip(mut w.levels[li].level, eye, to, .Collider, .None)
+    let blocked_before = !block.miss && eye.distance_to_sqr(block.location) < eye.distance_to_sqr(from)
+    if !block.miss { to = block.location }
+    if !blocked_before {
+        let m = stab.hitbox_margin.to_f64()
+        let start = core.Aabb { min_x: from.x - m / 2.0, min_y: from.y - m / 2.0, min_z: from.z - m / 2.0, max_x: from.x + m / 2.0, max_y: from.y + m / 2.0, max_z: from.z + m / 2.0 }
+        let area = start.expand_towards(to.x - from.x, to.y - from.y, to.z - from.z).inflate_all(1.0)
+        let candidates: Vec<(i32, core.Aabb)> = []
+        for id in w.levels[li].entities.entities_in(area, me) {
+            let .Some(e) = w.levels[li].entities.get(id) else { continue }
+            if e.permanently_invulnerable || !e.is_alive() { continue }
+            if !(e.kind is .Interaction(_)) && !entity.can_be_hit_by_projectile(e.to_owned()) { continue }
+            candidates.push((id, e.bb))
+        }
+        if stab.can_harm_players {
+            for k in 0..w.players.len() {
+                if k == i || w.players[k].level != li || w.players[k].game_mode == 3 || w.players[k].dead { continue }
+                let .Some(info) = w.levels[li].entities.player_by_id(w.players[k].entity_id) else { continue }
+                if info.bb.intersects(area) { candidates.push((w.players[k].entity_id, info.bb)) }
+            }
+        }
+        // Level.getEntities gives the parts of ender dragons after the other entities.
+        for part in w.levels[li].entities.dragon_parts_in(area, me) { candidates.push(part) }
+        for (id, bb) in candidates {
+            if bb.contains(from.x, from.y, from.z) || bb.clip(from, to).is_some() {
+                hits.push(id)
+                continue
+            }
+            if !(stab.hitbox_margin <= 0.0) {
+                if bb.inflate_all(m).clip(from, to) is .Some(outside) {
+                    let towards = bb.center()
+                    let h = w.levels[li].entities.clip(mut w.levels[li].level, outside, towards, .Collider, .None)
+                    if !h.miss { towards = h.location }
+                    if bb.clip(outside, towards).is_some() { hits.push(id) }
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// KineticWeapon.getMotion: the known speed of the entity (of its root vehicle for a passenger
+/// that is not a player) in blocks per second. A vehicle with a player in control takes the known
+/// speed of the player.
+priv fn World.kinetic_motion(w: World, li: u64, id: i32) -> (f64, f64, f64) {
+    if player_with_entity(w, id) is .Some(j) { return w.player_known_speed(j) }
+    let .Some(found) = w.levels[li].entities.get(id) else { return (0.0, 0.0, 0.0) }
+    let root = found.to_owned()
+    let guard: i32 = 0
+    while root.vehicle is .Some(v) && guard < 64 {
+        let .Some(o) = w.levels[li].entities.get(v) else { break }
+        root = o.to_owned()
+        guard += 1
+    }
+    if root.is_alive() {
+        if w.levels[li].entities.controlling_player(root) is .Some(controller) {
+            if player_with_entity(w, controller) is .Some(j) { return w.player_known_speed(j) }
+        }
+    }
+    (root.last_known_speed.x * 20.0, root.last_known_speed.y * 20.0, root.last_known_speed.z * 20.0)
+}
+
+/// Player.getKnownSpeed times 20. Coagulate gap: a passenger that does not steer takes the known
+/// speed of its vehicle in vanilla.
+priv fn World.player_known_speed(w: World, j: u64) -> (f64, f64, f64) {
+    match w.gameplay.players.get_view(gp_id(w, j)) {
+        .Some(p) => (p.combat.known_motion_x * 20.0, p.combat.known_motion_y * 20.0, p.combat.known_motion_z * 20.0),
+        .None => (0.0, 0.0, 0.0),
+    }
+}
+
+/// KineticWeapon.damageEntities for the charges that gameplay asked for during the tick of the
+/// players: each hit entity gets Player.stabAttack with the conditions of the weapon.
+pub fn World.run_kinetic_passes(mut w: World, mut out: Vec<Outgoing>) {
+    for req in w.gameplay.take_kinetic_requests() {
+        let .Some(i) = player_with_entity(w, req.player.to_i32()) else { continue }
+        w.kinetic_pass(i, req, mut out)
+    }
+}
+
+priv fn World.kinetic_living(w: World, li: u64, id: i32) -> bool {
+    if player_with_entity(w, id).is_some() { return true }
+    match w.levels[li].entities.get(id) {
+        .Some(e) => e.is_living(),
+        .None => false,
+    }
+}
+
+priv fn World.kinetic_pass(mut w: World, i: u64, req: gameplay.KineticRequest, mut out: Vec<Outgoing>) {
+    w.sync_entity_boxes()
+    let li = w.players[i].level
+    let look = combat.view_vector(w.players[i].pitch, w.players[i].yaw)
+    let player = req.player
+    let .Some(pass) = w.gameplay.kinetic_begin(req, look) else { return }
+    let hits = w.hit_entities_along(i, li, pass.stab)
+    let now = w.levels[li].level.game_time
+    let affected = false
+    w.take_entity_ids(li)
+    for hit_id in hits {
+        let id = match w.levels[li].entities.dragon_part_owner(hit_id) { .Some((parent, _)) => parent, .None => hit_id }
+        let living = w.kinetic_living(li, id)
+        let motion = w.kinetic_motion(li, id)
+        if w.gameplay.kinetic_target(pass, id, living, motion, now) is .Some(hit) {
+            let stab = hit
+            w.stab_one(i, li, mut stab, id)
+            affected = affected || stab.hit_something
+        }
+    }
+    w.give_entity_ids(li)
+    w.levels[li].entities.publish_boxes(mut w.levels[li].level)
+    if affected { w.gameplay.kinetic_finish(player) }
+    w.flush_entity_out(li, mut out)
+}
+
+/// Player.stabAttack on one hit entity or player.
+priv fn World.stab_one(mut w: World, i: u64, li: u64, mut stab: gameplay.Stab, id: i32) {
+    let gp = gp_id(w, i)
+    let me = w.players[i].entity_id
+    if player_with_entity(w, id) is .Some(j) {
+        let .Some(s) = w.gameplay.player_source(gp_id(w, j)) else { return }
+        let st = gameplay.StabTarget { target: gameplay.AttackTarget { entity: s, health: 0.0, height: w.player_target_height(j) } }
+        let rng = core.LegacyRandom.new(0)
+        if w.gameplay.stab_target(mut w.levels[li].level, mut stab, st, mut rng) is .Done { effects, .. } { w.apply_target_effects(li, effects) }
+        w.sync_dead(j)
+        return
+    }
+    let e = if w.levels[li].entities.get(id) is .Some(found) { found.to_owned() } else {
+        let .Some(part) = w.levels[li].entities.take_or_part(id) else { return }
+        part
+    }
+    let st = gameplay.StabTarget { target: w.attack_target_of(li, i, e) }
+    let rng = e.random
+    let step = w.gameplay.stab_target(mut w.levels[li].level, mut stab, st, mut rng)
+    if w.levels[li].entities.take_or_part(id) is .Some(taken) {
+        let t = taken
+        t.random = rng
+        w.levels[li].entities.put(t)
+    }
+    match step {
+        .Done { effects, .. } => w.apply_target_effects(li, effects),
+        .Hurt { plan } => {
+            let src = player_damage_source(plan.hit.source, me)
+            let hurt = stab.deals_damage && w.levels[li].entities.hurt_entity(mut w.levels[li].level, id, src, plan.hit.damage)
+            let .Some(taken) = w.levels[li].entities.take_or_part(id) else { return }
+            let t = taken
+            for power in plan.knockbacks {
+                if !(power > 0.0) { continue }
+                let k = power.to_f64()
+                if t.is_living() {
+                    entity.knockback(mut t, k, plan.hit.dir_x, plan.hit.dir_z)
+                } else {
+                    t.delta = t.delta.add(entity.v3(0.0 - plan.hit.dir_x * k, 0.1, 0.0 - plan.hit.dir_z * k))
+                    t.needs_sync = true
+                }
+            }
+            let after = if t.is_living() { t.health() } else { 0.0 }
+            let r = t.random
+            let outcome = w.gameplay.stab_target_finish(mut w.levels[li].level, mut stab, plan, gameplay.StabResult { was_hurt: hurt, health_after: after, dismounted: false }, mut r)
+            t.random = r
+            w.levels[li].entities.put(t)
+            w.apply_attack_outcome(li, gp, me, outcome)
+        },
+    }
+}
+
+/// The player's getBbHeight (the float height of its pose) for getY(0.5).
+priv fn World.player_target_height(w: World, j: u64) -> f64 {
+    match w.gameplay.players.get_view(gp_id(w, j)) {
+        .Some(p) => p.bb_height(),
+        .None => 1.8f32.to_f64(),
+    }
 }

@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from harness.diff import plan
 from harness.diff.parity_fixtures import flat_steps
 from harness.diff import parity_items as items, parity_lab, parity_map
 
@@ -23,7 +24,7 @@ class ItemTest(unittest.TestCase):
     def lane(self):
         scenario, owners, observe = parity_lab.prepare([self.row])
         steps = flat_steps(scenario)
-        clock = 77
+        clock = plan.FREEZE_TIME
         for step in steps:
             command = str(step["input"])
             if command.startswith("tick step "):

@@ -4,32 +4,35 @@ namespace gameplay
 
 priv const SOUND_SOURCE_PLAYERS: u32 = 7
 
-/// The id of a sound event holder in codec form (an id string, or an inline {sound_id, range}).
-priv fn sound_id(t: nbt.Tag) -> Option<u32> {
-    let name = if t.as_str() is .Some(s) { s.to_owned() } else { (t.as_compound()?.get_str("sound_id")?).to_owned() }
-    component.registry_id("minecraft:sound_event", name)
-}
-
 /// Player.playSound: a sound at the player for everyone but the player.
 pub fn Game.player_sound(mut g: Game, p: PlayerState, sound: u32, volume: f32, pitch: f32) {
-    let seed = g.random.next_long()
-    g.emit_world(.Sound { sound, category: SOUND_SOURCE_PLAYERS, x: p.x, y: p.y, z: p.z, volume, pitch, seed, except: p.id })
+    g.sound_at_player(p, sound, volume, pitch, p.id)
 }
 
 /// Player.canEat.
 pub fn PlayerState.can_eat(p: PlayerState, always: bool) -> bool {
-    p.game_mode == CREATIVE || p.game_mode == SPECTATOR || always || p.food < 20
+    p.abilities_invulnerable() || always || p.food < 20
+}
+
+priv fn Game.consume_vibration(g: Game, mut level: world.Level, p: PlayerState, st: component.Stack, event: str) {
+    let .Some(t) = g.items.get(st, vanilla.id.data_component_type.USE_EFFECTS) else { return }
+    let .Some(c) = t.as_compound() else { return }
+    if (c.get_i64("interact_vibrations") ?? 1) != 0 {
+        level.request_entity(.GameEventAt { event: event.clone(), x: p.x, y: p.y, z: p.z, source: p.id.to_i32() })
+    }
 }
 
 /// Consumable.startConsuming.
 pub fn Game.start_consuming(mut g: Game, mut level: world.Level, mut p: PlayerState, slot: u64, main_hand: bool) -> Interaction {
     let st = p.inventory.get(slot)
-    if g.items.get(st, vanilla.id.data_component_type.FOOD) is .Some(food) {
-        let always = if food.as_compound() is .Some(c) { (c.get_i64("can_always_eat") ?? 0) != 0 } else { false }
-        if !p.can_eat(always) { return .Fail }
+    if component.food_of(g.items, st) is .Some(food) {
+        if !p.can_eat(food.can_always_eat) { return .Fail }
     }
-    if g.use_duration(st) > 0 {
-        g.start_using_item(mut p, main_hand)
+    if g.consume_ticks(st) > 0 {
+        if !p.using_item {
+            g.start_using_item(mut p, main_hand)
+            g.consume_vibration(mut level, p, st, "minecraft:item_interact_start")
+        }
         return .Consume
     }
     g.finish_consuming(mut level, mut p, slot)
@@ -45,23 +48,30 @@ pub fn Game.start_using_item(mut g: Game, mut p: PlayerState, main_hand: bool) {
     p.using_main_hand = main_hand
     p.use_item = st.clone()
     p.use_remaining = g.use_duration(st)
+    let hand = equipment_wire_slot(if main_hand { .MainHand } else { .OffHand })
+    g.emit(.SetEquipment { player: p.id, slots: [(hand, st.clone())] })
     g.emit(.LivingFlags { player: p.id, using_item: true, offhand: !main_hand, spin: p.auto_spin_ticks > 0 })
+    if component.kinetic_weapon_of(g.items, st).is_some() { p.recent_kinetic = .Some([]) }
 }
 
 /// LivingEntity.stopUsingItem.
 pub fn Game.stop_using_item(mut g: Game, mut p: PlayerState) {
     if p.using_item { g.emit(.LivingFlags { player: p.id, using_item: false, offhand: !p.using_main_hand, spin: p.auto_spin_ticks > 0 }) }
+    p.recent_kinetic = .None
     p.using_item = false
     p.use_item = component.Stack.empty()
     p.use_remaining = 0
 }
 
 /// LivingEntity.updatingUsingItem, every tick of the player.
-pub fn Game.tick_using_item(mut g: Game, mut level: world.Level, mut p: PlayerState) {
+pub fn Game.tick_active_item(mut g: Game, mut level: world.Level, mut p: PlayerState) {
     if !p.using_item { return }
     let slot = if p.using_main_hand { p.inventory.selected } else { SLOT_OFFHAND }
     let held = p.inventory.get(slot)
     if held.item != p.use_item.item || held.is_empty() {
+        if g.items.has(p.use_item, vanilla.id.data_component_type.CONSUMABLE) {
+            g.consume_vibration(mut level, p, p.use_item, "minecraft:item_interact_finish")
+        }
         g.stop_using_item(mut p)
         return
     }
@@ -70,15 +80,20 @@ pub fn Game.tick_using_item(mut g: Game, mut level: world.Level, mut p: PlayerSt
         g.brush_use_tick(mut level, mut p, p.use_remaining)
         if !p.using_item { return }
     }
-    if g.update_using_item(mut p, slot) { g.complete_using_item(mut level, mut p) }
+    if g.update_using_item(mut level, mut p, slot) { g.complete_using_item(mut level, mut p) }
 }
 
 /// ServerPlayer.updateUsingItem and LivingEntity.updateUsingItem: the trigger, Item.onUseTick,
 /// then the countdown. True when the use completes.
-priv fn Game.update_using_item(mut g: Game, mut p: PlayerState, slot: u64) -> bool {
+priv fn Game.update_using_item(mut g: Game, mut level: world.Level, mut p: PlayerState, slot: u64) -> bool {
     g.fire(mut p, "minecraft:using_item", .Item { stack: p.use_item.clone() })
-    if is_crossbow(p.use_item) { g.crossbow_use_tick(mut p, slot, p.use_remaining) }
-    if is_bundle(p.use_item) { g.bundle_use_tick(mut p, slot, p.use_remaining) }
+    g.consumable_use_tick(mut p, p.use_remaining)
+    if component.kinetic_weapon_of(g.items, p.use_item) is .Some(weapon) {
+        g.kinetic_use_tick(p, weapon)
+    } else {
+        if is_crossbow(p.use_item) { g.crossbow_use_tick(mut level, mut p, slot, p.use_remaining) }
+        if is_bundle(p.use_item) { g.bundle_use_tick(mut level, mut p, slot, p.use_remaining) }
+    }
     p.use_remaining -= 1
     // Item.useOnRelease: a crossbow never completes its use.
     p.use_remaining == 0 && !is_crossbow(p.use_item)
@@ -92,7 +107,7 @@ pub fn Game.complete_using_item(mut g: Game, mut level: world.Level, mut p: Play
     let slot = if p.using_main_hand { p.inventory.selected } else { SLOT_OFFHAND }
     let held = p.inventory.get(slot)
     if !component.stacks_match(held, p.use_item) {
-        g.release_using_item(mut p)
+        g.release_using_item(mut level, mut p)
         return
     }
     if is_spyglass(held) { g.spyglass_stop(p) }
@@ -101,76 +116,100 @@ pub fn Game.complete_using_item(mut g: Game, mut level: world.Level, mut p: Play
     if !component.same_item_same_components(held, result) {
         g.on_equip(mut p, if p.using_main_hand { .MainHand } else { .OffHand }, held, result)
     }
+    // The last consumed item has no components left, even if a remainder replaced it.
+    if (held.count > 1 || p.has_infinite_materials()) && g.items.has(held, vanilla.id.data_component_type.CONSUMABLE) {
+        g.consume_vibration(mut level, p, held, "minecraft:item_interact_finish")
+    }
     g.stop_using_item(mut p)
 }
 
 /// LivingEntity.releaseUsingItem.
-pub fn Game.release_using_item(mut g: Game, mut p: PlayerState) {
+pub fn Game.release_using_item(mut g: Game, mut level: world.Level, mut p: PlayerState) {
     let slot = if p.using_main_hand { p.inventory.selected } else { SLOT_OFFHAND }
     let held = p.inventory.get(slot)
     if !p.use_item.is_empty() && held.item == p.use_item.item {
         p.use_item = held.clone()
-        g.ranged_weapon_release(mut p, p.using_main_hand, p.use_remaining)
-        g.trident_release(mut p, p.using_main_hand, p.use_remaining)
+        g.ranged_weapon_release(mut level, mut p, p.using_main_hand, p.use_remaining)
+        g.trident_release(mut level, mut p, p.using_main_hand, p.use_remaining)
         if is_spyglass(p.use_item) { g.spyglass_stop(p) }
         // Item.useOnRelease (crossbows): one more use tick; the use cannot complete there.
         if is_crossbow(p.use_item) && p.using_item {
             p.use_item = p.inventory.get(slot)
-            let _ = g.update_using_item(mut p, slot)
+            let _ = g.update_using_item(mut level, mut p, slot)
         }
     }
     g.stop_using_item(mut p)
+}
+
+/// Consumable.emitParticlesAndSounds with user.getRandom(). The item particles of
+/// LivingEntity.spawnItemParticles go to Level.addParticle, which does nothing on the server, but
+/// they still draw four floats each from the entity random.
+priv fn Game.emit_particles_and_sounds(mut g: Game, mut p: PlayerState, st: component.Stack, cc: component.Consumable, count: i32) {
+    if cc.has_consume_particles && !st.is_empty() {
+        for _ in 0..count {
+            for _ in 0..4 { let _ = p.random.next_float() }
+        }
+    }
+    let .Some(sd) = cc.sound else { return }
+    let sid = sound_holder_id(sd)
+    let (volume, pitch): (f32, f32) = if cc.animation == "drink" {
+        (0.5, p.random.float_between(0.9, 1.0))
+    } else {
+        let v: f32 = if p.random.next_bool() { 0.5 } else { 1.0 }
+        (v, p.random.triangle_f32(1.0, 0.2))
+    }
+    if sid is .Some(id) { g.player_sound(p, id, volume, pitch) }
+}
+
+/// ItemStack.onUseTick for a consumable: Consumable.shouldEmitParticlesAndSounds.
+priv fn Game.consumable_use_tick(mut g: Game, mut p: PlayerState, remaining: i32) {
+    if remaining % 4 != 0 { return }
+    let st = p.use_item.clone()
+    let .Some(cc) = component.consumable_of(g.items, st) else { return }
+    let ticks = core.java_f2i(cc.consume_seconds * 20.0)
+    let used = ticks - remaining
+    let wait = core.java_f2i(ticks.to_f32() * 0.21875)
+    if used > wait { g.emit_particles_and_sounds(mut p, st, cc, 5) }
 }
 
 /// ItemStack.finishUsingItem for a consumable: Consumable.onConsume, then use_remainder.
 pub fn Game.finish_consuming(mut g: Game, mut level: world.Level, mut p: PlayerState, slot: u64) {
     let st = p.inventory.get(slot)
     let before = st.count
-    let .Some(cons) = g.items.get(st, vanilla.id.data_component_type.CONSUMABLE) else { return }
-    let cc = (cons.as_compound() ?? return).to_owned()
-    // Consumable.emitParticlesAndSounds. Coagulate gap: the item particles are not sent.
-    let drink = (cc.get_str("animation") ?? "eat") == "drink"
-    let sound = if cc.get("sound") is .Some(sd) { sound_id(sd.to_owned()) } else { component.registry_id("minecraft:sound_event", "minecraft:entity.generic.eat") }
-    if sound is .Some(sid) {
-        // Consumable.onConsume passes user.getRandom().
-        let (volume, pitch): (f32, f32) = if drink {
-            (0.5, 0.9 + p.random.next_float() * 0.1)
-        } else {
-            let v: f32 = if p.random.next_bool() { 0.5 } else { 1.0 }
-            (v, p.random.triangle_f32(1.0, 0.2))
-        }
-        g.player_sound(p, sid, volume, pitch)
-    }
+    let .Some(cc) = component.consumable_of(g.items, st) else { return }
+    g.emit_particles_and_sounds(mut p, st, cc, 16)
     g.award_used(mut p, st)
     g.fire(mut p, "minecraft:consume_item", .Item { stack: st.clone() })
     // ConsumableListener: the food component.
-    if g.items.get(st, vanilla.id.data_component_type.FOOD) is .Some(food) {
-        let fc = (food.as_compound() ?? return).to_owned()
-        let nutrition = (fc.get_i64("nutrition") ?? 0).to_i32()
-        let saturation = (if fc.get("saturation") is .Some(t) { t.as_f64() ?? 0.0 } else { 0.0 }).to_f32()
-        if cc.get("sound") is .Some(sd) {
-            if sound_id(sd.to_owned()) is .Some(sid) {
-                let pitch = p.random.triangle_f32(1.0, 0.4)
+    if component.food_of(g.items, st) is .Some(food) {
+        if cc.sound is .Some(sd) {
+            let pitch = p.random.triangle_f32(1.0, 0.4)
+            if sound_holder_id(sd) is .Some(sid) {
                 g.player_sound(p, sid, 1.0, pitch)
             }
         }
-        p.food = std.num.clamp(p.food + nutrition, 0, 20)
-        p.saturation = std.f32.clamp(saturation + p.saturation, 0.0, p.food.to_f32())
+        p.eat_food(food.nutrition, food.saturation)
         if component.registry_id("minecraft:sound_event", "minecraft:entity.player.burp") is .Some(burp) {
-            let pitch = p.random.next_float() * 0.1 + 0.9
+            let pitch = p.random.float_between(0.9, 1.0)
             g.player_sound(p, burp, 0.5, pitch)
         }
     }
     g.consume_effect_listeners(mut level, mut p, st)
-    let on_consume: Vec<nbt.Tag> = []
-    if cc.get_list("on_consume_effects") is .Some(list) { for e in list { on_consume.push(e.clone()) } }
-    for e in on_consume { let _ = g.apply_consume_effect(mut level, mut p, e) }
+    for e in cc.on_consume_effects { let _ = g.apply_consume_effect(mut level, mut p, e) }
+    let event = if cc.animation == "drink" { "minecraft:drink" } else { "minecraft:eat" }
+    level.request_entity(.GameEventAt { event, x: p.x, y: p.y, z: p.z, source: p.id.to_i32() })
     let used = if p.has_infinite_materials() { st.clone() } else { st.with_count(st.count - 1) }
-    let result = g.use_remainder(mut p, used, before)
-    p.inventory.set(slot, if result.count <= 0 { component.Stack.empty() } else { result })
+    // Inventory.add can merge a custom remainder into the stack in the hand.
+    if used.is_empty() {
+        let result = g.use_remainder(mut p, used, before)
+        p.inventory.set(slot, if result.is_empty() { component.Stack.empty() } else { result })
+    } else if used.count < before {
+        p.inventory.set(slot, used.clone())
+        let _ = g.use_remainder(mut p, used, before)
+    }
     // applyAfterUseComponentSideEffects: UseCooldown.apply with the stack before the use.
     if component.use_cooldown_of(g.items, st) is .Some(u) {
-        g.add_cooldown(mut p, cooldown_group(g.items, st), (u.seconds * 20.0).to_i32())
+        g.add_cooldown(mut p, cooldown_group(g.items, st), core.java_f2i(u.seconds * 20.0))
     }
 }
 
@@ -178,11 +217,12 @@ pub fn Game.finish_consuming(mut g: Game, mut level: world.Level, mut p: PlayerS
 pub fn Game.use_remainder(mut g: Game, mut p: PlayerState, move used: component.Stack, before: i32) -> component.Stack {
     let .Some(rem) = g.items.get(used, vanilla.id.data_component_type.USE_REMAINDER) else { return used }
     if p.has_infinite_materials() || used.count >= before { return used }
-    let .Some(rc) = rem.as_compound() else { return used }
-    // ItemStackTemplate.create: the template's item, count and components.
-    let tc = rc.to_owned()
-    if !tc.contains("count") { tc.put_int("count", 1) }
-    let remainder = compound_stack(g.items, tc)
+    let remainder = if rem.as_str() is .Some(name) {
+        component.Stack.of(g.items.item_id(loot.with_ns(name.to_owned())) ?? 0, 1)
+    } else {
+        let .Some(rc) = rem.as_compound() else { return used }
+        compound_stack(g.items, rc.to_owned())
+    }
     if remainder.is_empty() { return used }
     if used.count <= 0 { return remainder }
     let rest = remainder

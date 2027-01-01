@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from harness.diff.compare_runs import compare_steps
-from harness.suite.results import block_states, verify
+from harness.suite.results import block_states, has_change, verify
 from harness.suite.scenario import CONTROL_REPLIES, compile_case
 from harness.suite.verify_agent import start_lanes
 
@@ -483,3 +483,24 @@ class ComparatorControls(unittest.TestCase):
         for _ in range(2):
             start("java-ref", env)
         self.assertEqual(observed, ["-Dmax.bg.threads=1", opts])
+
+
+class ChangeChecks(unittest.TestCase):
+    def test_absent_path_then_present_is_a_change(self):
+        # farm-name-tag (#7807): CustomName is missing before the name tag is used.
+        def read(output):
+            return dict(kind="rcon", input="data get entity @e[tag=pig,limit=1] CustomName", output=output)
+        named = "Pig has the following entity data: \"Rover\""
+        missing = "Found no elements matching CustomName"
+        self.assertTrue(has_change([read(missing), read(named), read(named)], [0, 1, 2]))
+        self.assertFalse(has_change([read(missing), read(missing)], [0, 1]))
+        self.assertFalse(has_change([read("No entity was found"), read(named)], [0, 1]))
+
+    def test_missing_parent_of_a_nested_path_is_absent(self):
+        # travel rides (#7812): vanilla names the first missing node.
+        def read(output):
+            return dict(kind="rcon", input="data get entity Probe RootVehicle.Attach", output=output)
+        self.assertTrue(has_change([read("Found no elements matching RootVehicle"),
+                                    read("Probe has the following entity data: [I; 21, 1, 1, 1]")], [0, 1]))
+        self.assertFalse(has_change([read("Found no elements matching Root"),
+                                     read("Probe has the following entity data: [I; 21, 1, 1, 1]")], [0, 1]))

@@ -6,6 +6,8 @@ import time
 
 RCON_CONNECT_WAIT = 60.0
 SAVE_REPLY_TIMEOUT = 120.0
+# forceload add generates the chunks before it replies; a loaded lab took more than 15 s (#7073).
+FORCELOAD_REPLY_TIMEOUT = 60.0
 # Vanilla splits replies at 4096 Java UTF-16 code units. Each unit needs at most three UTF-8 bytes.
 CHUNK_UNITS = 4096
 MAX_REPLY_LENGTH = 10 + CHUNK_UNITS * 3
@@ -94,9 +96,11 @@ class Rcon:
             raise ConnectionError(f"RCON connection unusable: {self.broken}")
         try:
             request_id = self._send(2, text)
-            if text == "save-all flush":
+            slow = (SAVE_REPLY_TIMEOUT if text == "save-all flush"
+                    else FORCELOAD_REPLY_TIMEOUT if "forceload add " in text else None)
+            if slow is not None:
                 timeout = self.sock.gettimeout()
-                self.sock.settimeout(SAVE_REPLY_TIMEOUT)
+                self.sock.settimeout(slow)
                 try:
                     return self._reply(request_id)
                 finally:

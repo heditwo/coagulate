@@ -20,6 +20,14 @@ def stage_counts(text):
     return counts
 
 
+def achieved_rate(samples):
+    """Ticks per second between the first and the last sample with a game time, or None."""
+    clocked = [s for s in samples if type(s.get("game_time")) is int]
+    if len(clocked) < 2 or clocked[-1]["t"] <= clocked[0]["t"] or clocked[-1]["game_time"] < clocked[0]["game_time"]:
+        return None
+    return round((clocked[-1]["game_time"] - clocked[0]["game_time"]) / (clocked[-1]["t"] - clocked[0]["t"]), 2)
+
+
 def validate(data, server, counts):
     if data["server"] != server:
         raise ValueError(f"Expected a report for {server}")
@@ -68,9 +76,15 @@ def validate(data, server, counts):
     joins = data["joins"]
     if not isinstance(joins, list) or len(joins) != counts[-1]:
         raise ValueError(f"Expected {counts[-1]} successful joins")
-    names = [join["bot"] for join in joins]
-    if not all(isinstance(name, str) and name for name in names) or len(set(names)) != len(names):
-        raise ValueError("Expected distinct bot names in the join report")
+    names = set()
+    for join in joins:
+        name = join.get("bot") if isinstance(join, dict) else None
+        if not isinstance(name, str) or not name.strip() or name in names:
+            raise ValueError("Expected distinct bot names in the join report")
+        names.add(name)
+        duration = join.get("ms")
+        if type(duration) is not int or duration < 0:
+            raise ValueError(f"Invalid join duration for {name}")
 
 
 def summarize(out, servers, counts, *, require_exit=False):
@@ -81,6 +95,8 @@ def summarize(out, servers, counts, *, require_exit=False):
     failed = False
     for server in servers:
         errors = []
+        if (out / f"{server}.log.incomplete").exists():
+            errors.append(f"Incomplete server log: {server}.log")
         path = out / f"{server}.exit"
         if require_exit or path.exists():
             try:
@@ -89,21 +105,23 @@ def summarize(out, servers, counts, *, require_exit=False):
                     raise ValueError("Invalid runner exit code")
                 if code:
                     errors.append(f"Load runner exited with code {code}")
-            except (OSError, ValueError) as error:
-                errors.append(str(error))
+            except (OSError, ValueError, RecursionError) as error:
+                errors.append(f"{path.name}: {error}")
+        path = out / f"{server}.json"
         try:
-            data = read_json((out / f"{server}.json").read_text())
+            data = read_json(path.read_text())
             validate(data, server, counts)
             summary[server] = [
                 {"bots": stage["bots"],
                  "mean_ms": [s["tick"]["mean_ms"] for s in stage["samples"] if s["tick"]],
                  "p99_ms": [s["tick"]["p99_ms"] for s in stage["samples"] if s["tick"]],
                  "alive": [s["alive"] for s in stage["samples"]],
+                 "tps": achieved_rate(stage["samples"]),
                  "moves": stage["samples"][-1]["moves"],
                  "late_ticks": stage["samples"][-1]["late_ticks"]}
                 for stage in data["stages"]]
-        except (OSError, ValueError, TypeError, KeyError, OverflowError) as error:
-            errors.append(str(error))
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError) as error:
+            errors.append(f"{path.name}: {error}")
         summary[server + "_errors"] = errors
         for error in errors:
             failed = True

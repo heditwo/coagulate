@@ -373,6 +373,9 @@ pub fn PlaceContext.pos(c: PlaceContext) -> (i32, i32, i32) {
     if c.directional || c.replace_clicked { (c.hx, c.hy, c.hz) } else { rel(c.hx, c.hy, c.hz, c.face) }
 }
 
+/// Whether a player places the block (the dispenser and the GameTest helper place with none).
+pub fn PlaceContext.has_player(c: PlaceContext) -> bool { !c.directional && c.looking.is_none() }
+
 /// UseOnContext.getHorizontalDirection: the player's facing, or DirectionalPlaceContext's
 /// direction (north when it is vertical).
 pub fn PlaceContext.horizontal(c: PlaceContext) -> u8 {
@@ -573,13 +576,29 @@ pub fn attachment_direction(kind: PlacerKind) -> u8 { if kind == .HangingSign { 
 
 // ---- Placement ----
 
-/// ItemStack.useOn for a block item: the adventure mode check, then BlockItem.useOn.
+/// ItemStack.useOn for a block item: the adventure mode check, BlockItem.useOn, then the
+/// use_remainder and use_cooldown of the stack that the placement used.
 pub fn Game.place_block_item(mut g: Game, mut cx: blocks.Context, mut level: world.Level, mut p: PlayerState, u: UseOn, slot: u64, env: PlaceEnv) -> Interaction needs { blocks.Host } {
     let held = p.inventory.get(slot)
-    let .Some(block) = vanilla.item.block(held.item) else { return .Pass }
-    let kind = placer_kind(held.item)
-    if kind == .OnFluid { return .Pass }
-    g.block_item_use_on(mut cx, mut level, mut p, u, slot, env)
+    if vanilla.item.block(held.item).is_none() { return .Pass }
+    if !p.may_build() && !g.can_place_on_in_adventure(held, mut level, u.x, u.y, u.z) { return .Pass }
+    if placer_kind(held.item) == .OnFluid { return .Pass }
+    let result = g.block_item_use_on(mut cx, mut level, mut p, u, slot, env)
+    if result.consumes() { g.apply_after_use_components(mut p, slot, held) }
+    result
+}
+
+/// ItemStack.transformAfterSuccessfulInteraction: use_remainder, then use_cooldown.
+priv fn Game.apply_after_use_components(mut g: Game, mut p: PlayerState, slot: u64, held: component.Stack) {
+    let remainder = g.items.has(held, vanilla.id.data_component_type.USE_REMAINDER)
+    let cooldown = component.use_cooldown_of(g.items, held)
+    if !remainder && cooldown.is_none() { return }
+    if remainder {
+        let now = p.inventory.get(slot)
+        let after = if now.is_empty() || now.item == held.item { g.use_remainder(mut p, if now.is_empty() { held.with_count(0) } else { now }, held.count) } else { now }
+        p.inventory.set(slot, if after.count <= 0 { component.Stack.empty() } else { after })
+    }
+    if cooldown is .Some(c) { g.add_cooldown(mut p, cooldown_group(g.items, held), (c.seconds * 20.0).to_i32()) }
 }
 
 /// BlockPlaceContext.canPlace for a player's use of a block item on a block.
@@ -595,12 +614,13 @@ pub fn Game.block_place_context_can_place(g: Game, mut level: world.Level, p: Pl
     can_be_replaced(mut level, level.block_at(x, y, z), c)
 }
 
-/// BlockItem.useOn (also the super call of PlaceOnFluidBlockItem.use).
+/// BlockItem.useOn (also the super call of PlaceOnFluidBlockItem.use): the placement, then
+/// Item.useOn (the block_transformer component) when the block did not go in. Coagulate gap: a block
+/// item with a consumable component does not fall back to Item.use.
 pub fn Game.block_item_use_on(mut g: Game, mut cx: blocks.Context, mut level: world.Level, mut p: PlayerState, u: UseOn, slot: u64, env: PlaceEnv) -> Interaction needs { blocks.Host } {
     let held = p.inventory.get(slot)
     let .Some(block) = vanilla.item.block(held.item) else { return .Pass }
     let kind = placer_kind(held.item)
-    if p.game_mode == ADVENTURE && !g.can_place_on_in_adventure(held, level.block_at(u.x, u.y, u.z)) { return .Pass }
     let c = PlaceContext {
         hx: u.x, hy: u.y, hz: u.z, face: u.face,
         lx: u.x.to_f64() + u.cx.to_f64(), ly: u.y.to_f64() + u.cy.to_f64(), lz: u.z.to_f64() + u.cz.to_f64(),
@@ -609,30 +629,16 @@ pub fn Game.block_item_use_on(mut g: Game, mut cx: blocks.Context, mut level: wo
     }
     c.replace_clicked = can_be_replaced(mut level, level.block_at(u.x, u.y, u.z), c)
     let result = g.place(mut cx, mut level, mut p, slot, block, kind, c, env)
-    if result == .Success { g.award_used(mut p, held) }
-    result
+    if result == .Success {
+        g.award_used(mut p, held)
+        return result
+    }
+    let transformed = g.transform_block(mut cx, mut level, mut p, u, slot)
+    if transformed.consumes() { transformed } else { result }
 }
 
-/// AdventureModePredicate for can_place_on: a block set and state properties per entry.
-pub fn Game.can_place_on_in_adventure(g: Game, st: component.Stack, state: u32) -> bool {
-    let .Some(t) = g.items.get(st, vanilla.id.data_component_type.CAN_PLACE_ON) else { return false }
-    let block = st_block(state)
-    let entries: Vec<nbt.Tag> = if t.as_list() is .Some(items) { items.to_owned() } else { [t.to_owned()] }
-    for e in entries {
-        let .Some(ec) = e.as_compound() else { continue }
-        let .Some(blocks) = ec.get("blocks") else { continue }
-        if !block_in_set_in(g.loot_registries.clone(), blocks.clone(), block) { continue }
-        if ec.get_compound("state") is .Some(props) {
-            let ok = true
-            for en in props.entries() {
-                let .Some(v) = en.value.as_str() else { ok = false; break }
-                if st_prop(state, en.key) != v { ok = false }
-            }
-            if !ok { continue }
-        }
-        return true
-    }
-    false
+pub fn Game.can_place_on_in_adventure(g: Game, st: component.Stack, mut level: world.Level, x: i32, y: i32, z: i32) -> bool {
+    g.adventure_predicate(st, vanilla.id.data_component_type.CAN_PLACE_ON, mut level, x, y, z)
 }
 
 /// BlockItem.place.
@@ -652,12 +658,12 @@ pub fn Game.place(mut g: Game, mut cx: blocks.Context, mut level: world.Level, m
     let held = c.stack
     if st_block(placed) == st_block(state) {
         placed = g.update_state_from_tag(mut cx, mut level, x, y, z, held, placed)
-        g.apply_block_entity_data(mut level, p.can_use_game_master_blocks(), x, y, z, held)
-        g.apply_block_entity_components(mut level, x, y, z, held)
+        g.apply_block_entity_data(mut cx, mut level, p.can_use_game_master_blocks(), x, y, z, held)
+        g.apply_block_entity_components(mut cx, mut level, x, y, z, held)
         g.set_placed_by(mut cx, mut level, mut p, x, y, z, placed, held)
         g.fire_block_use(cx, mut level, mut p, "minecraft:placed_block", x, y, z, held)
     }
-    g.play_place_sound(p, x, y, z, placed, kind)
+    g.play_place_sound(mut level, p, x, y, z, placed, kind)
     blocks.EntityHost.game_event_with_state(mut level, "minecraft:block_place", x, y, z, p.id.to_i32(), placed)
     if !p.has_infinite_materials() {
         let now = p.inventory.get(slot)
@@ -686,32 +692,30 @@ pub fn dispenser_place_block(s: component.Schemas, mut cx: blocks.Context, mut l
 /// BlockItem.place with no player (UseOnContext with a null player).
 priv fn playerless_place(s: component.Schemas, mut cx: blocks.Context, mut level: world.Level, block: u32, kind: PlacerKind, c0: PlaceContext) -> Option<component.Stack> needs { blocks.Host } {
     let g = Game { items: s.clone() }
-    g.random = level.rng
     let dummy = PlayerState { id: 0 }
     let (cx0, cy0, cz0) = c0.pos()
-    if !c0.replace_clicked && !can_be_replaced(mut level, level.block_at(cx0, cy0, cz0), c0) { level.rng = g.random; return .None }
-    let .Some(c) = g.update_placement_context(mut level, mut dummy, block, kind, c0) else { level.rng = g.random; return .None }
-    let .Some(state) = g.placement_state(cx, mut level, dummy, block, kind, c, PlaceEnv {}) else { level.rng = g.random; return .None }
+    if !c0.replace_clicked && !can_be_replaced(mut level, level.block_at(cx0, cy0, cz0), c0) { return .None }
+    let .Some(c) = g.update_placement_context(mut level, mut dummy, block, kind, c0) else { return .None }
+    let .Some(state) = g.placement_state(cx, mut level, dummy, block, kind, c, PlaceEnv {}) else { return .None }
     let (px, py, pz) = c.pos()
     if kind == .DoubleHigh {
         let above = level.block_at(px, py + 1, pz)
         let fill = if is_water_fluid(above) { default_state_of("minecraft:water") } else { level.air }
         let _ = cx.set(mut level, px, py + 1, pz, fill, blocks.UPDATE_ALL_IMMEDIATE | blocks.UPDATE_KNOWN_SHAPE)
     }
-    if !cx.set(mut level, px, py, pz, state, blocks.UPDATE_ALL_IMMEDIATE) { level.rng = g.random; return .None }
+    if !cx.set(mut level, px, py, pz, state, blocks.UPDATE_ALL_IMMEDIATE) { return .None }
     let placed = level.block_at(px, py, pz)
     let stack = c0.stack.clone()
     if st_block(placed) == st_block(state) {
         placed = g.update_state_from_tag(mut cx, mut level, px, py, pz, stack.clone(), placed)
-        g.apply_block_entity_data(mut level, false, px, py, pz, stack.clone())
-        g.apply_block_entity_components(mut level, px, py, pz, stack.clone())
+        g.apply_block_entity_data(mut cx, mut level, false, px, py, pz, stack.clone())
+        g.apply_block_entity_components(mut cx, mut level, px, py, pz, stack.clone())
         g.set_placed_by(mut cx, mut level, mut dummy, px, py, pz, placed, stack.clone())
     }
     dispenser_place_sound(mut level, px, py, pz, placed, kind)
     blocks.EntityHost.game_event_with_state(mut level, "minecraft:block_place", px, py, pz, -1, placed)
     stack = stack.with_count(stack.count - 1)
     if kind == .SolidBucket { stack = component.Stack.of(item_id("minecraft:bucket"), 1) }
-    level.rng = g.random
     .Some(stack)
 }
 
@@ -775,6 +779,8 @@ pub fn Game.update_placement_context(mut g: Game, mut level: world.Level, mut p:
                 next.ly = my.to_f64() + 0.5 + dy.to_f64() * 0.5
                 next.lz = mz.to_f64() + 0.5 + dz.to_f64() * 0.5
                 next.inside = false
+                // The new context starts with replaceClicked true: the constructor decides with it.
+                next.replace_clicked = true
                 next.replace_clicked = can_be_replaced(mut level, s, next)
                 return .Some(next)
             }
@@ -789,11 +795,11 @@ pub fn Game.update_placement_context(mut g: Game, mut level: world.Level, mut p:
     .None
 }
 
-/// ServerPlayer.sendBuildLimitMessage: the overlay message build.tooHigh.
 /// BlockItem.getPlacementState with the item overrides.
-pub fn Game.placement_state(mut g: Game, cx: blocks.Context, mut level: world.Level, p: PlayerState, block: u32, kind: PlacerKind, c: PlaceContext, env: PlaceEnv) -> Option<u32> {
+pub fn Game.placement_state(mut g: Game, cx: blocks.Context, mut level: world.Level, p: PlayerState, block: u32, kind: PlacerKind, c: PlaceContext, given: PlaceEnv) -> Option<u32> {
     let (x, y, z) = c.pos()
-    if kind == .GameMaster && !c.game_master { return .None }
+    let env = env_with_light(cx, given, x, y, z)
+    if kind == .GameMaster && c.has_player() && !c.game_master { return .None }
     if kind == .StandingAndWall || kind == .HangingSign {
         let wall = wall_block_of(block) ?? block
         let wall_state = g.state_for_placement(cx, mut level, wall, c, env)
@@ -819,6 +825,15 @@ pub fn Game.placement_state(mut g: Game, cx: blocks.Context, mut level: world.Le
     .Some(s)
 }
 
+/// PlaceEnv with the raw brightness of the placement position, which CropBlock.canSurvive reads.
+priv fn env_with_light(cx: blocks.Context, env: PlaceEnv, x: i32, y: i32, z: i32) -> PlaceEnv {
+    let key = block_key(x, y, z)
+    if env.brightness.lookup(key).is_some() { return env.clone() }
+    let lit = env.brightness.clone()
+    lit.insert(key, cx.raw_brightness(x, y, z))
+    PlaceEnv { boxes: env.boxes.clone(), brightness: lit }
+}
+
 /// CollisionGetter.isUnobstructed: the collision shape at the position must not overlap an
 /// entity that blocks building.
 pub fn is_unobstructed(state: u32, x: i32, y: i32, z: i32, env: PlaceEnv, placement: bool) -> bool {
@@ -830,8 +845,9 @@ pub fn is_unobstructed(state: u32, x: i32, y: i32, z: i32, env: PlaceEnv, placem
     let oz = z.to_f64()
     for b in vanilla.shape.boxes(shape) {
         for e in env.boxes {
-            if b.min_x + ox < e.max_x && b.max_x + ox > e.min_x && b.min_y + oy < e.max_y && b.max_y + oy > e.min_y
-                && b.min_z + oz < e.max_z && b.max_z + oz > e.min_z {
+            if overlap_width(b.min_x + ox, b.max_x + ox, e.min_x, e.max_x) > SHAPE_EPSILON
+                && overlap_width(b.min_y + oy, b.max_y + oy, e.min_y, e.max_y) > SHAPE_EPSILON
+                && overlap_width(b.min_z + oz, b.max_z + oz, e.min_z, e.max_z) > SHAPE_EPSILON {
                 return false
             }
         }
@@ -839,22 +855,29 @@ pub fn is_unobstructed(state: u32, x: i32, y: i32, z: i32, env: PlaceEnv, placem
     true
 }
 
-/// The entity boxes that block building: players that are not spectators and the level's living
-/// entities, vehicles, primed TNT, falling blocks and end crystals.
+/// Shapes.joinIsNotEmpty merges coordinates closer than this, so boxes that overlap by less do not
+/// collide.
+priv const SHAPE_EPSILON: f64 = 0.0000001
+
+priv fn overlap_width(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> f64 {
+    std.num.min(a_max, b_max) - std.num.max(a_min, b_min)
+}
+
+/// The boxes of the entities that block building (Entity.blocksBuilding, spectators left out),
+/// from the entity boxes that the entity world published into the level. A player that the entity
+/// world does not know (GameTest) counts with the box from its position.
 pub fn Game.building_blockers(g: Game, mut level: world.Level, placer: PlayerState) -> Vec<vanilla.block.Aabb> {
     let out: Vec<vanilla.block.Aabb> = []
-    if !placer.is_spectator() && !placer.is_dead() { out.push(player_box(placer)) }
+    let players: Vec<i32> = []
+    for b in level.entity_boxes {
+        if b.type_id == vanilla.id.entity_type.PLAYER { players.push(b.id) }
+        if !box_blocks_building(b) { continue }
+        out.push(vanilla.block.Aabb { min_x: b.bounds.min_x, min_y: b.bounds.min_y, min_z: b.bounds.min_z, max_x: b.bounds.max_x, max_y: b.bounds.max_y, max_z: b.bounds.max_z })
+    }
+    if !placer.is_spectator() && !players.contains(placer.id.to_i32()) { out.push(player_box(placer)) }
     for id in g.players.keys_view() {
         let .Some(pl) = g.players.get_view(id) else { continue }
-        if !pl.is_spectator() && !pl.is_dead() { out.push(player_box(pl)) }
-    }
-    for id in level.entities.ids() {
-        let .Some(e) = level.entities.get(id) else { continue }
-        if e.removed || !blocks_building(e) { continue }
-        let .Some(t) = vanilla.Registry.ENTITY_TYPE.entry_id(e.kind) else { continue }
-        let w = (vanilla.entity.width(t) ?? 0.0).to_f64()
-        let h = (vanilla.entity.height(t) ?? 0.0).to_f64()
-        out.push(vanilla.block.Aabb { min_x: e.x - w / 2.0, min_y: e.y, min_z: e.z - w / 2.0, max_x: e.x + w / 2.0, max_y: e.y + h, max_z: e.z + w / 2.0 })
+        if !pl.is_spectator() && !players.contains(pl.id.to_i32()) { out.push(player_box(pl)) }
     }
     out
 }
@@ -864,18 +887,14 @@ pub fn player_box(p: PlayerState) -> vanilla.block.Aabb {
     vanilla.block.Aabb { min_x: p.x - 0.3, min_y: p.y, min_z: p.z - 0.3, max_x: p.x + 0.3, max_y: p.y + h, max_z: p.z + 0.3 }
 }
 
-/// Entity.blocksBuilding: living entities (they have attributes), except marker armor stands,
-/// and boats, minecarts, primed TNT, falling blocks and end crystals.
-pub fn blocks_building(e: world.Entity) -> bool {
-    let n = e.kind
-    if n == "minecraft:armor_stand" { return !(e.data.get_i64("Marker") == .Some(1)) }
-    if n.ends_with("boat") || n.ends_with("raft") || n.ends_with("minecart") || n == "minecraft:tnt"
-        || n == "minecraft:falling_block" || n == "minecraft:end_crystal" {
-        return true
-    }
-    let .Some(t) = vanilla.Registry.ENTITY_TYPE.entry_id(n) else { return false }
-    let health = vanilla.Registry.ATTRIBUTE.entry_id("minecraft:max_health") ?? 0
-    vanilla.entity.default_attribute(t, health).is_some()
+/// Entity.blocksBuilding: living entities (a marker armor stand has an empty box), boats,
+/// minecarts, primed TNT, falling blocks and end crystals.
+priv fn box_blocks_building(b: world.EntityBox) -> bool {
+    if b.living || b.minecart { return true }
+    let t = b.type_id
+    if t == vanilla.id.entity_type.TNT || t == vanilla.id.entity_type.FALLING_BLOCK || t == vanilla.id.entity_type.END_CRYSTAL { return true }
+    let name = vanilla.Registry.ENTITY_TYPE.entry_name(t) ?? ""
+    name.ends_with("boat") || name.ends_with("raft")
 }
 
 /// BlockItem.updateBlockStateFromTag: the block_state component.
@@ -894,23 +913,39 @@ pub fn Game.update_state_from_tag(mut g: Game, mut cx: blocks.Context, mut level
 /// BlockItem.updateCustomBlockEntityTag: the block_entity_data component, when its type is the
 /// type of the block entity and an operator (can_game_master) places a type that only operators
 /// may set.
-pub fn Game.apply_block_entity_data(mut g: Game, mut level: world.Level, can_game_master: bool, x: i32, y: i32, z: i32, st: component.Stack) {
+pub fn Game.apply_block_entity_data(mut g: Game, mut cx: blocks.Context, mut level: world.Level, can_game_master: bool, x: i32, y: i32, z: i32, st: component.Stack) needs { blocks.Host } {
     let .Some(t) = g.items.get(st, vanilla.id.data_component_type.BLOCK_ENTITY_DATA) else { return }
-    let .Some(data) = t.as_compound() else { return }
+    let .Some(id) = component.typed_data_id(t) else { return }
     let .Some(be) = level.block_entity(x, y, z) else { return }
-    let id = data.get_str("id") ?? ""
     if id != be.kind { return }
     let op_only = be.kind == "minecraft:command_block" || be.kind == "minecraft:lectern" || be.kind == "minecraft:sign"
         || be.kind == "minecraft:hanging_sign" || be.kind == "minecraft:mob_spawner" || be.kind == "minecraft:trial_spawner"
     if op_only && !can_game_master { return }
-    level.merge_block_entity(x, y, z, data.clone())
+    // TypedEntityData keeps the type outside the custom tag. loadCustomOnly leaves
+    // the block entity's component map alone until applyComponentsFromItemStack.
+    let extra = component.typed_data_body(t)
+    let custom = be.data.clone()
+    let components = custom.remove("components")
+    let merged = custom.clone()
+    loot.merge_compound(mut merged, extra)
+    if merged == custom { return }
+    let _ = merged.remove("components")
+    if components is .Some(previous) { merged.put("components", previous) }
+    let loaded = world.load_block_entity_data(g.items, be.kind.clone(), level.block_at(x, y, z), be.data, merged, level.game_time)
+    if be.kind == "minecraft:structure_block" { cx.structure_block_loaded(mut level, x, y, z, mut loaded) }
+    level.store_block_entity_quietly(x, y, z, world.BlockEntity { kind: be.kind.clone(), data: loaded.clone() })
+    if be.kind == "minecraft:creaking_heart" { cx.heart_loaded(mut level, x, y, z, loaded) }
+    if be.kind == "minecraft:trial_spawner" {
+        cx.mark_block_entity_changed(mut level, x, y, z)
+        level.send_block_updated(x, y, z)
+    }
+    cx.mark_block_entity_changed(mut level, x, y, z)
 }
 
 /// BlockEntity.applyComponentsFromItemStack: the components that the block entity type reads go
 /// into its fields; the other added components are kept under "components".
-pub fn Game.apply_block_entity_components(mut g: Game, mut level: world.Level, x: i32, y: i32, z: i32, st: component.Stack) {
-    let .Some(found) = level.remove_block_entity(x, y, z) else { return }
-    let be = found
+pub fn Game.apply_block_entity_components(mut g: Game, mut cx: blocks.Context, mut level: world.Level, x: i32, y: i32, z: i32, st: component.Stack) needs { blocks.Host } {
+    let .Some(be) = level.block_entity(x, y, z) else { return }
     let kind = be.kind.clone()
     let container = kind == "minecraft:chest" || kind == "minecraft:trapped_chest" || kind == "minecraft:barrel"
         || kind == "minecraft:furnace" || kind == "minecraft:blast_furnace" || kind == "minecraft:smoker"
@@ -926,23 +961,32 @@ pub fn Game.apply_block_entity_components(mut g: Game, mut level: world.Level, x
         put_or_remove(mut data, "CustomName", component_of(g.items, st, vanilla.id.data_component_type.CUSTOM_NAME))
         put_or_remove(mut data, "lock", component_of(g.items, st, vanilla.id.data_component_type.LOCK))
     }
+    if kind == "minecraft:crafter" {
+        world.load_typed_fields(g.items, kind, mut data)
+    }
     if container || kind == "minecraft:campfire" || kind == "minecraft:chiseled_bookshelf" || kind == "minecraft:shelf" {
         implicit.push(vanilla.id.data_component_type.CONTAINER)
+        // The implicit container defaults to EMPTY even after a custom tag supplied Items.
+        data.put("Items", nbt.Tag.empty_list(.End))
         if component_of(g.items, st, vanilla.id.data_component_type.CONTAINER) is .Some(contents) { copy_container_into(mut data, contents) }
+        if kind == "minecraft:shulker_box" && data.get_list("Items") is .Some(items) && items.is_empty() { let _ = data.remove("Items") }
     }
     if randomizable {
         implicit.push(vanilla.id.data_component_type.CONTAINER_LOOT)
         if component_of(g.items, st, vanilla.id.data_component_type.CONTAINER_LOOT) is .Some(loot) {
             if loot.as_compound() is .Some(lc) {
                 if lc.get("loot_table") is .Some(table) { data.put("LootTable", table.to_owned()) }
+                let _ = data.remove("LootTableSeed")
                 if lc.get_i64("seed") is .Some(seed) { if seed != 0 { data.put_long("LootTableSeed", seed) } }
             }
         }
     }
+    if randomizable && data.contains("LootTable") { let _ = data.remove("Items") }
     if kind == "minecraft:banner" {
         implicit.push(vanilla.id.data_component_type.BANNER_PATTERNS)
         implicit.push(vanilla.id.data_component_type.CUSTOM_NAME)
         put_or_remove(mut data, "patterns", component_of(g.items, st, vanilla.id.data_component_type.BANNER_PATTERNS))
+        if data.get_list("patterns") is .Some(layers) && layers.is_empty() { let _ = data.remove("patterns") }
         put_or_remove(mut data, "CustomName", component_of(g.items, st, vanilla.id.data_component_type.CUSTOM_NAME))
     }
     if kind == "minecraft:enchanting_table" {
@@ -951,7 +995,7 @@ pub fn Game.apply_block_entity_components(mut g: Game, mut level: world.Level, x
     }
     if kind == "minecraft:command_block" {
         implicit.push(vanilla.id.data_component_type.CUSTOM_NAME)
-        if component_of(g.items, st, vanilla.id.data_component_type.CUSTOM_NAME) is .Some(name) { data.put("CustomName", name.clone()) }
+        put_or_remove(mut data, "CustomName", component_of(g.items, st, vanilla.id.data_component_type.CUSTOM_NAME))
     }
     if kind == "minecraft:beehive" {
         implicit.push(vanilla.id.data_component_type.BEES)
@@ -961,7 +1005,8 @@ pub fn Game.apply_block_entity_components(mut g: Game, mut level: world.Level, x
         implicit.push(vanilla.id.data_component_type.POT_DECORATIONS)
         implicit.push(vanilla.id.data_component_type.CONTAINER)
         put_or_remove(mut data, "sherds", component_of(g.items, st, vanilla.id.data_component_type.POT_DECORATIONS))
-        if component_of(g.items, st, vanilla.id.data_component_type.CONTAINER) is .Some(contents) {
+        let _ = data.remove("item")
+        if !data.contains("LootTable") && component_of(g.items, st, vanilla.id.data_component_type.CONTAINER) is .Some(contents) {
             if first_container_item(contents) is .Some(one) { data.put("item", one) }
         }
     }
@@ -969,6 +1014,10 @@ pub fn Game.apply_block_entity_components(mut g: Game, mut level: world.Level, x
         implicit.push(vanilla.id.data_component_type.SIGN_TEXT_FRONT)
         implicit.push(vanilla.id.data_component_type.SIGN_TEXT_BACK)
         implicit.push(vanilla.id.data_component_type.WAXED)
+        let defaults = world.default_data(kind, level.game_time)
+        for side in ["front_text", "back_text"] {
+            if defaults.get(side) is .Some(text) { data.put(side, text.to_owned()) }
+        }
         if component_of(g.items, st, vanilla.id.data_component_type.SIGN_TEXT_FRONT) is .Some(front) { data.put("front_text", front.clone()) }
         if component_of(g.items, st, vanilla.id.data_component_type.SIGN_TEXT_BACK) is .Some(back) { data.put("back_text", back.clone()) }
         data.put_bool("is_waxed", component_of(g.items, st, vanilla.id.data_component_type.WAXED).is_some())
@@ -990,7 +1039,7 @@ pub fn Game.apply_block_entity_components(mut g: Game, mut level: world.Level, x
         kept.put(def.name, v.clone())
     }
     data.put("components", nbt.Tag.compound(kept))
-    level.put_block_entity(x, y, z, world.BlockEntity { kind, data })
+    cx.block_entity_set_changed(mut level, x, y, z, data)
 }
 
 priv fn component_of(s: component.Schemas, st: component.Stack, kind: u32) -> Option<nbt.Tag> {
@@ -1042,23 +1091,23 @@ priv fn first_container_item(contents: nbt.Tag) -> Option<nbt.Tag> {
 pub const SOUND_BLOCKS: u32 = 4
 
 /// Level.playSound(except, pos, sound, BLOCKS, volume, pitch) at the block center.
-pub fn Game.block_sound(mut g: Game, except: u64, x: i32, y: i32, z: i32, sound: str, volume: f32, pitch: f32) {
+pub fn Game.block_sound(mut g: Game, mut level: world.Level, except: u64, x: i32, y: i32, z: i32, sound: str, volume: f32, pitch: f32) {
     let .Some(id) = vanilla.Registry.SOUND_EVENT.entry_id(sound) else { return }
-    g.block_sound_event(except, x, y, z, id, volume, pitch)
+    g.block_sound_event(mut level, except, x, y, z, id, volume, pitch)
 }
 
 /// Game.block_sound with a minecraft:sound_event entry id.
-pub fn Game.block_sound_event(mut g: Game, except: u64, x: i32, y: i32, z: i32, id: u32, volume: f32, pitch: f32) {
-    let seed = (g.random.next(32).to_i64() << 32) + g.random.next(32).to_i64()
+pub fn Game.block_sound_event(mut g: Game, mut level: world.Level, except: u64, x: i32, y: i32, z: i32, id: u32, volume: f32, pitch: f32) {
+    let seed = level.sound_seeds.next_long()
     g.emit_world(.Sound { sound: id, category: SOUND_BLOCKS, x: x.to_f64() + 0.5, y: y.to_f64() + 0.5, z: z.to_f64() + 0.5, volume, pitch, seed, except })
 }
 
 /// The place sound of BlockItem.place: the sound set of the placed state, at (volume + 1) / 2
 /// and pitch * 0.8, for the other players. A solid bucket plays its own sound.
-pub fn Game.play_place_sound(mut g: Game, p: PlayerState, x: i32, y: i32, z: i32, placed: u32, kind: PlacerKind) {
+pub fn Game.play_place_sound(mut g: Game, mut level: world.Level, p: PlayerState, x: i32, y: i32, z: i32, placed: u32, kind: PlacerKind) {
     let .Some(sounds) = vanilla.block.sound_type(placed) else { return }
     let place: Option<u32> = if sounds.place_sound is .Some(s) { s.event } else { .None }
     let sound: Option<u32> = if kind == .SolidBucket { .Some(vanilla.id.sound_event.ITEM_BUCKET_EMPTY_POWDER_SNOW) } else { place }
     let .Some(id) = sound else { return }
-    g.block_sound_event(p.id, x, y, z, id, (sounds.volume + 1.0) / 2.0, sounds.pitch * 0.8)
+    g.block_sound_event(mut level, p.id, x, y, z, id, (sounds.volume + 1.0) / 2.0, sounds.pitch * 0.8)
 }

@@ -1,7 +1,7 @@
 namespace coagulate.reactor
 
 priv fn login_frame(r: Reactor, mut auth: coagulate.online.Auth, mut login: coagulate.online.Login, token: u64, mut c: Conn, body: [u8]) -> coagulate.session.Outcome {
-    let packet = protocol.decode_login_serverbound(body) catch { e => return coagulate.session.login_decode_error(c.game, body, e, mut c.outbox) }
+    let packet = protocol.decode_login_serverbound(body) catch { e => return coagulate.session.login_decode_error(mut c.game, body, e, mut c.outbox) }
     match login.stage {
         .Hello => {
             let .Start(start) = packet else {
@@ -10,7 +10,7 @@ priv fn login_frame(r: Reactor, mut auth: coagulate.online.Auth, mut login: coag
             }
             if !coagulate.offline.valid_name(start.name) {
                 coagulate.session.note_disconnect(mut c.game, "Internal Exception: java.lang.IllegalStateException: Invalid characters in username")
-                return coagulate.session.login_state_error(c.game, mut c.outbox, "Invalid characters in username")
+                return coagulate.session.login_state_error(mut c.game, mut c.outbox, "Invalid characters in username")
             }
             c.game.requested_name = .Some(start.name.clone())
             c.game.name = start.name.clone()
@@ -25,12 +25,10 @@ priv fn login_frame(r: Reactor, mut auth: coagulate.online.Auth, mut login: coag
             }
             let .Some(digest) = login.exchange(c.game.name, response) else {
                 coagulate.session.note_disconnect(mut c.game, "Internal Exception: java.lang.IllegalStateException: Protocol error")
-                return coagulate.session.login_state_error(c.game, mut c.outbox, "Protocol error")
+                return coagulate.session.login_state_error(mut c.game, mut c.outbox, "Protocol error")
             }
-            if auth.prevent_proxy && c.peer_ip.is_empty() {
-                coagulate.session.note_explicit_disconnect(mut c.game, vanilla.lang.format("multiplayer.disconnect.unverified_username", []))
-                return coagulate.online.refuse(mut c.outbox, "multiplayer.disconnect.unverified_username")
-            }
+            auth.next_auth_thread += 1
+            login.auth_thread = auth.next_auth_thread
             let ip = if auth.prevent_proxy { c.peer_ip.clone() } else { "" }
             auth.pending.push(coagulate.online.Request { token, name: c.game.name.clone(), digest, ip })
             .Open
@@ -74,7 +72,7 @@ pub fn feed_game(r: Reactor, mut auth: coagulate.online.Auth, token: u64, mut c:
             }
             return result
         }
-        let split = protocol.split_frame_bounded(c.inbox, coagulate.session.MAX_PRE_LOGIN_PACKET) catch { e => return coagulate.session.frame_error(c.game, e, mut c.outbox) }
+        let split = protocol.split_frame_bounded(c.inbox, coagulate.session.MAX_PRE_LOGIN_PACKET) catch { e => return coagulate.session.frame_error(mut c.game, e, mut c.outbox) }
         let .Frame { start: from, end } = split else { return .Open }
         let payload = protocol.decode_frame_body(c.inbox.view_of()[from..end], c.game.compression) ?? { return .Drop }
         c.inbox.consume(end)
@@ -94,11 +92,15 @@ priv struct Answer {
 priv enum AuthJob {
     Verify(coagulate.online.Request, coagulate.online.Services)
     Refresh
+    RefreshKeys(Option<coagulate.online.Services>)
+    FetchProfile(coagulate.online.ProfileFetch, coagulate.online.Services)
 }
 
 priv enum AuthResult {
     Checked(Answer)
+    Keys(coagulate.online.KeyFetch)
     Refreshed(Option<coagulate.online.Services>)
+    Fetched(coagulate.online.FetchedProfile)
 }
 
 priv struct Worker {
@@ -120,6 +122,7 @@ priv fn work(move w: Worker) needs { std.sys.Process } {
     loop {
         let .Ok(job) = try w.jobs.recv() else { break }
         let result: AuthResult = match job {
+            .RefreshKeys(services) => .Keys(coagulate.online.fetch_keys(services)),
             .Refresh => .Refreshed(coagulate.online.discover_at(w.discovery)),
             .Verify(request, service) => {
                 let answer = Answer { token: request.token, profile: .None, unavailable: true }
@@ -129,6 +132,7 @@ priv fn work(move w: Worker) needs { std.sys.Process } {
                 }
                 .Checked(answer)
             },
+            .FetchProfile(fetch, service) => .Fetched(service.fetch_profile(fetch)),
         }
         if w.results.send(move result).is_err() { break }
         w.waker.wake()
@@ -195,11 +199,28 @@ priv fn complete_auth(mut auth: coagulate.online.Auth, mut r: Reactor, mut poll:
     }
     let login = auth.logins.remove(answer.token) ?? coagulate.online.Login {}
     let c = conn
+    let worker = "User Authenticator #${login.auth_thread}"
+    let has_profile = answer.profile.is_some()
+    let unavailable = answer.unavailable
     if !c.finishing {
+        if answer.profile is .Some(profile) {
+            note_info(mut r, worker.clone(), "UUID of player ${profile.name} is ${profile.uuid.text()}")
+        }
         match accept_answer(mut login, mut c, answer) {
             .Drop => c.closed = true,
             .Finish => c.finishing = true,
             .Open => {},
+        }
+        if !has_profile {
+            if server_disconnect_log(c) is .Some(line) {
+                note_info(mut r, worker.clone(), line)
+                c.game.disconnect_announced = true
+            }
+            if unavailable {
+                note_error(mut r, worker.clone(), "Couldn't verify username because servers are unavailable")
+            } else {
+                note_error(mut r, worker, "Username '${c.game.name}' tried to join with an invalid session")
+            }
         }
     }
     auth.logins.insert(answer.token, move login)
@@ -212,6 +233,42 @@ fn publish_services(mut auth: coagulate.online.Auth, mut r: Reactor, requests: s
     // Token zero has no socket. A key refresh must wait behind packets signed under the previous keys.
     if r.backlog.send(requests, 0, .Services(update.clone())) {
         auth.pending_services = .None
+    }
+}
+
+/// A lookup that the job queue cannot take now waits for the next pump; without session
+/// services the profile is unknown.
+priv fn queue_profile_fetches(mut auth: coagulate.online.Auth, pool: Pool) {
+    let waiting: Vec<coagulate.online.ProfileFetch> = []
+    for fetch in move std.mem.take(mut auth.profile_fetches) {
+        let .Some(service) = auth.discovery.services else {
+            auth.fetched_profiles.push(coagulate.online.FetchedProfile { id: fetch.id })
+            continue
+        }
+        if pool.threads.is_empty() {
+            auth.fetched_profiles.push(coagulate.online.FetchedProfile { id: fetch.id })
+            continue
+        }
+        if !waiting.is_empty() {
+            waiting.push(fetch)
+            continue
+        }
+        match pool.jobs.try_send(AuthJob.FetchProfile(fetch.clone(), service.clone())) {
+            .Ok(()) => {},
+            .Err(_) => waiting.push(fetch),
+        }
+    }
+    auth.profile_fetches = waiting
+}
+
+priv fn publish_fetched_profiles(mut auth: coagulate.online.Auth, mut r: Reactor, requests: std.sync.Channel<coagulate.tick.Request>) {
+    if r.shutting_down { return }
+    loop {
+        if auth.fetched_profiles.is_empty() { break }
+        let next = auth.fetched_profiles[0].clone()
+        if !r.backlog.send(requests, 0, .FetchedProfile(next)) { break }
+        let _ = try auth.fetched_profiles.remove(0)
+        continue
     }
 }
 
@@ -239,18 +296,33 @@ pub fn pump_auth(mut auth: coagulate.online.Auth, mut r: Reactor, mut poll: std.
         let .Ok(result) = pool.results.try_recv() else { break }
         match result {
             .Checked(answer) => complete_auth(mut auth, mut r, mut poll, answer),
+            .Keys(result) => {
+                auth.discovery.update_keys(result, now)
+                if result is .Loaded(_) { auth.pending_services = auth.discovery.services.clone() }
+            },
             .Refreshed(service) => {
                 auth.discovery.update(service, now)
                 if service.is_some() && auth.discovery.services is .Some(s) {
                     auth.pending_services = .Some(s.clone())
                 }
             },
+            .Fetched(fetched) => auth.fetched_profiles.push(fetched),
         }
         continue
     }
+    for warning in move std.mem.take(mut auth.discovery.warnings) {
+        note_warn(mut r, coagulate.online.DISCOVERY_THREAD, warning)
+    }
+    if std.mem.take(mut auth.discovery.error) is .Some(message) {
+        note_error(mut r, coagulate.online.DISCOVERY_THREAD, message)
+    }
     publish_services(mut auth, mut r, requests)
+    queue_profile_fetches(mut auth, pool)
+    publish_fetched_profiles(mut auth, mut r, requests)
     if !pool.threads.is_empty() && auth.discovery.due(now) {
         auth.discovery.refreshing = pool.jobs.try_send(AuthJob.Refresh).is_ok()
+    } else if !pool.threads.is_empty() && auth.discovery.keys_due(now) {
+        auth.discovery.refreshing = pool.jobs.try_send(AuthJob.RefreshKeys(auth.discovery.services.clone())).is_ok()
     }
     for job in move std.mem.take(mut auth.pending) {
         let token = job.token

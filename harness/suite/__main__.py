@@ -50,8 +50,10 @@ def main():
     parser.add_argument("--coverage", action="store_true")
     parser.add_argument("--real-client", action="store_true")
     parser.add_argument("--image", help="Use an existing local Coagulate image")
-    parser.add_argument("--shards", type=int, default=1)
+    parser.add_argument("--shards", type=int, default=None)
     parser.add_argument("--shard", type=int, default=0)
+    parser.add_argument("--sweep-shards", type=int, default=None,
+                        help="Run the selection as N shards, one suite lock each (default 16 for nightly and exhaustive)")
     args = parser.parse_args()
     if args.restart and (args.verify_agent or args.coverage or args.real_client):
         parser.error("--restart requires a separate joinkit run without coverage or agent verification")
@@ -59,8 +61,16 @@ def main():
         if args.coverage or args.self or args.image:
             parser.error("--verify-agent requires separate lanes without coverage, --self or --image")
         args.self = True
+    explicit = args.shards is not None
+    if args.shards is None:
+        args.shards = 1
     if not 0 <= args.shard < args.shards:
         parser.error("Check the shard index.")
+    sweep = args.sweep_shards
+    if sweep is None:
+        sweep = 16 if args.tier in ("nightly", "exhaustive") and not explicit else 1
+    if sweep < 1 or (sweep > 1 and explicit):
+        parser.error("Use either --shards or --sweep-shards.")
     stream = cases(args)
     first = next(stream, None)
     if not first:
@@ -70,12 +80,26 @@ def main():
         for area, name, _ in selected:
             print(area, name)
         return 0
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    with run_folder(stamp) as out:
-        return run(args, selected, out)
+    if sweep == 1:
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        with run_folder(stamp) as out:
+            return run(args, selected, out)
+    # A long sweep takes the suite lock once per shard, so fast runs go between its shards.
+    status = 0
+    args.shards = sweep
+    for shard in range(sweep):
+        args.shard = shard
+        stream = cases(args)
+        first = next(stream, None)
+        if first is None:
+            continue
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        with run_folder(stamp) as out:
+            status = max(status, run(args, itertools.chain([first], stream), out, background=True))
+    return status
 
 
-def run(args, selected, out):
+def run(args, selected, out, background=False):
     selection = json.dumps(dict(vars(args), evidence_version=EVIDENCE_VERSION), indent=2).encode()
     (out / "selection.json").write_bytes(selection)
     totals = collections.defaultdict(collections.Counter)
@@ -94,7 +118,7 @@ def run(args, selected, out):
 
     failures = (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, subprocess.SubprocessError)
     try:
-        with lab(out, args.coverage, args.self, args.image, args.real_client) as env:
+        with lab(out, args.coverage, args.self, args.image, args.real_client, background) as env:
             for area, name, case in selected:
                 scenario = compile_case(area, name, case)
                 if getattr(args, "restart", False):

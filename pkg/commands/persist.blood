@@ -16,20 +16,26 @@ priv fn one_of(names: [str], v: str) -> bool {
     false
 }
 
-// ---- Java number conversions of NbtOps (NumericTag.longValue, intValue, byteValue) ----
+// ---- Java number conversions of the codecs (Codec.LONG and Codec.INT: Number.longValue, intValue) ----
 
-priv fn floor_long(x: f64) -> i64 {
+// The codecs read the boxed Float or Double of NumericTag.box(), so the conversion is the Java cast
+// (toward zero, saturating), not the floor of FloatTag.longValue.
+priv fn trunc(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - (0.0 - x).floor() } else { x.floor() }
+}
+
+priv fn trunc_long(x: f64) -> i64 {
     if x != x { return 0 }
     if x >= 9223372036854775807.0 { return std.i64.MAX }
     if x <= -9223372036854775808.0 { return std.i64.MIN }
-    x.floor().to_i64()
+    trunc(x).to_i64()
 }
 
-priv fn floor_int(x: f64) -> i32 {
+priv fn trunc_int(x: f64) -> i32 {
     if x != x { return 0 }
     if x >= 2147483647.0 { return std.i32.MAX }
     if x <= -2147483648.0 { return std.i32.MIN }
-    x.floor().to_i32()
+    trunc(x).to_i32()
 }
 
 priv fn low_int(v: i64) -> i32 {
@@ -44,17 +50,17 @@ priv fn tag_long(t: nbt.Tag) -> Option<i64> {
         .Short { value } => .Some(value.to_i64()),
         .Int { value } => .Some(value.to_i64()),
         .Long { value } => .Some(value),
-        .Float { value } => .Some(floor_long(value.to_f64())),
-        .Double { value } => .Some(floor_long(value)),
+        .Float { value } => .Some(trunc_long(value.to_f64())),
+        .Double { value } => .Some(trunc_long(value)),
         _ => .None,
     }
 }
 
-/// Codec.INT: intValue, which wraps a long and floors a float.
+/// Codec.INT: intValue, which wraps a long and truncates a float.
 priv fn tag_int(t: nbt.Tag) -> Option<i32> {
     match t {
-        .Float { value } => .Some(floor_int(value.to_f64())),
-        .Double { value } => .Some(floor_int(value)),
+        .Float { value } => .Some(trunc_int(value.to_f64())),
+        .Double { value } => .Some(trunc_int(value)),
         _ => match tag_long(t) {
             .Some(v) => .Some(low_int(v)),
             .None => .None,
@@ -97,6 +103,21 @@ priv fn opt_component(c: nbt.Compound, key: str) -> Option<Option<Component>> {
     }
 }
 
+/// A list field of a record as DFU's ListCodec reads it. An absent field is empty. A list, or an
+/// array tag (a CollectionTag whose numbers never decode as elements, so it reads as empty) gives
+/// the items. Any other tag fails the field without a partial result, which fails the record that
+/// holds it.
+priv fn collection(c: nbt.Compound, key: str) -> Option<Vec<nbt.Tag>> {
+    let .Some(t) = c.get(key) else { return .Some([]) }
+    match t {
+        .List { items, .. } => .Some(items.clone()),
+        .ByteArray { .. } => .Some([]),
+        .IntArray { .. } => .Some([]),
+        .LongArray { .. } => .Some([]),
+        _ => .None,
+    }
+}
+
 // ---- Number formats ----
 
 /// NumberFormatTypes.CODEC: the in-memory format keeps the type without its namespace.
@@ -112,24 +133,28 @@ priv fn saved_number_format(f: nbt.Tag) -> nbt.Tag {
     nbt.Tag.compound(move out)
 }
 
+/// NumberFormatTypes.CODEC. Each type's map codec reads its own fields and drops the others, so the
+/// format is kept as it encodes again: blank has no field, fixed has the component and styled the
+/// style.
 priv fn loaded_number_format(t: nbt.Tag) -> Option<nbt.Tag> {
     let .Some(c) = t.as_compound() else { return .None }
     let .Some(raw) = c.get_str("type") else { return .None }
     let .Some(id) = parse_identifier(raw) else { return .None }
-    let kind: str = match id {
-        "minecraft:blank" => "blank",
-        "minecraft:fixed" => "fixed",
-        "minecraft:styled" => "styled",
-        _ => return .None,
-    }
     let out = nbt.Compound.new()
-    out.put_string("type", kind)
-    if kind == "fixed" {
-        let .Some(value) = c.get("value") else { return .None }
-        if component_from_tag(value.to_owned()).is_err() { return .None }
-    }
-    for e in c.entries() {
-        if e.key != "type" { out.put(e.key, e.value.clone()) }
+    match id {
+        "minecraft:blank" => out.put_string("type", "blank"),
+        "minecraft:fixed" => {
+            let .Some(value) = c.get("value") else { return .None }
+            let .Ok(text) = component_from_tag(value.to_owned()) else { return .None }
+            out.put_string("type", "fixed")
+            out.put("value", text.to_tag())
+        },
+        "minecraft:styled" => {
+            let .Ok(style) = style_from(c.to_owned()) else { return .None }
+            out.put_string("type", "styled")
+            push_style(mut out, style)
+        },
+        _ => return .None,
     }
     .Some(nbt.Tag.compound(move out))
 }
@@ -282,13 +307,10 @@ priv fn team_from_nbt(c: nbt.Compound) -> Option<Team> {
     let nametag_visibility = opt_name(c, "NameTagVisibility", VISIBILITIES, "always")?
     let death_message_visibility = opt_name(c, "DeathMessageVisibility", VISIBILITIES, "always")?
     let collision_rule = opt_name(c, "CollisionRule", COLLISION_RULES, "always")?
+    // Codec.STRING.listOf() keeps the strings of a list that has other tags, as a partial result.
     let members: Vec<str> = []
-    if c.get("Players") is .Some(t) {
-        let .Some(list) = t.as_list() else { return .None }
-        for p in list {
-            let .Some(s) = p.as_str() else { return .None }
-            members.push(s.to_owned())
-        }
+    for p in collection(c, "Players")? {
+        if p.as_str() is .Some(s) { members.push(s.to_owned()) }
     }
     .Some(Team {
         name, display, color, prefix, suffix, friendly_fire, see_friendly_invisibles,
@@ -298,8 +320,25 @@ priv fn team_from_nbt(c: nbt.Compound) -> Option<Team> {
 
 /// Loads the content of data/minecraft/scoreboard.dat (ServerScoreboard.load) in place of the
 /// current scoreboard. As in vanilla, the hash maps get the entries in file order, entries that
-/// do not decode are skipped, and a score of an unknown objective is ignored.
-pub fn State.load_scoreboard(mut st: State, data: nbt.Compound) {
+/// do not decode are skipped, and a score of an unknown objective is ignored. A section of the
+/// wrong type (ScoreboardSaveData.Packed has no partial result then) makes the whole file fail to
+/// decode: the answer is false and the scoreboard stays as it was (vanilla logs the error and starts
+/// with an empty scoreboard, which is dirty, so the next save replaces the file).
+///
+/// A loaded file is not dirty. ServerScoreboard.load marks the scoreboard changed for each objective,
+/// display slot and team that it sets, and the next store marks the file dirty only when the
+/// scoreboard gives other content than the file had.
+pub fn State.load_scoreboard(mut st: State, data: nbt.Compound) -> bool {
+    let .Some(objective_list) = collection(data, "Objectives") else { return false }
+    let .Some(score_list) = collection(data, "PlayerScores") else { return false }
+    let .Some(team_list) = collection(data, "Teams") else { return false }
+    let slots: nbt.Compound = match data.get("DisplaySlots") {
+        .Some(t) => {
+            let .Some(c) = t.as_compound() else { return false }
+            c.to_owned()
+        },
+        .None => nbt.Compound.new(),
+    }
     st.objectives = []
     st.objective_order = FastOrder.new(16, 0.5)
     st.holders = FastOrder.new(16, 0.5)
@@ -307,77 +346,115 @@ pub fn State.load_scoreboard(mut st: State, data: nbt.Compound) {
     st.display = Map.new()
     st.teams = []
     st.team_order = FastOrder.new(16, 0.75)
-    if data.get_list("Objectives") is .Some(list) {
-        for t in list {
-            let .Some(c) = t.as_compound() else { continue }
-            let .Some(o) = objective_from_nbt(c) else { continue }
-            if st.objective(o.name).is_some() { continue }
-            st.objective_order.insert(o.name)
-            st.objectives.push(o)
+    // Whether the decoded lists equal what the next store gives: an entry that the load ignores
+    // or merges stays in vanilla's packed data, so that the next store differs from it.
+    let exact = true
+    let touched = false
+    for t in objective_list {
+        let .Some(c) = t.as_compound() else { continue }
+        let .Some(o) = objective_from_nbt(c) else { continue }
+        if st.objective(o.name).is_some() {
+            exact = false
+            continue
+        }
+        st.objective_order.insert(o.name)
+        st.objectives.push(o)
+        touched = true
+    }
+    for t in score_list {
+        let .Some(c) = t.as_compound() else { continue }
+        let .Some((holder, score)) = score_from_nbt(c) else { continue }
+        if st.objective(score.objective).is_none() {
+            exact = false
+            continue
+        }
+        let (i, created) = st.score_entry(holder, score.objective)
+        if !created { exact = false }
+        st.put_score(holder, i, score)
+    }
+    for slot in DISPLAY_SLOTS {
+        let .Some(name) = slots.get_str(slot) else { continue }
+        touched = true
+        if st.objective(name).is_some() {
+            st.display.insert(slot.clone(), name.to_owned())
+            // ServerScoreboard.load: setDisplayObjective starts tracking (no player is online yet).
+            if !st.tracked.contains(name) { st.tracked.push(name.to_owned()) }
+        } else {
+            exact = false
         }
     }
-    if data.get_list("PlayerScores") is .Some(list) {
-        for t in list {
-            let .Some(c) = t.as_compound() else { continue }
-            let .Some((holder, score)) = score_from_nbt(c) else { continue }
-            if st.objective(score.objective).is_none() { continue }
-            let (i, _) = st.score_entry(holder, score.objective)
-            st.put_score(holder, i, score)
+    for t in team_list {
+        let .Some(c) = t.as_compound() else { continue }
+        let .Some(team) = team_from_nbt(c) else { continue }
+        let members = std.mem.take(mut team.members)
+        // Scoreboard.loadPlayerTeam: a second record of a name reuses the team, takes its
+        // properties (the display name only when present) and adds its players.
+        touched = true
+        let index = match st.team_index(team.name) {
+            .Some(j) => {
+                exact = false
+                let old = st.teams[j].clone()
+                if !c.contains("DisplayName") { team.display = old.display.clone() }
+                team.members = old.members.clone()
+                team.table = old.table
+                st.teams[j] = team
+                j
+            },
+            .None => {
+                st.team_order.insert(team.name)
+                st.teams.push(team)
+                st.teams.len() - 1
+            },
         }
-    }
-    if data.get_compound("DisplaySlots") is .Some(slots) {
-        for slot in DISPLAY_SLOTS {
-            let .Some(name) = slots.get_str(slot) else { continue }
-            if st.objective(name).is_some() {
-                st.display.insert(slot.clone(), name.to_owned())
-                // ServerScoreboard.load: setDisplayObjective starts tracking (no player is online yet).
-                if !st.tracked.contains(name) { st.tracked.push(name.to_owned()) }
+        for m in members {
+            if st.team_of(m).is_some() { exact = false }
+            for i in 0..st.teams.len() {
+                st.teams[i].members.retain { x => x != m }
             }
+            st.teams[index].add_member(m)
         }
     }
-    if data.get_list("Teams") is .Some(list) {
-        for t in list {
-            let .Some(c) = t.as_compound() else { continue }
-            let .Some(team) = team_from_nbt(c) else { continue }
-            if st.team(team.name).is_some() { continue }
-            let members = std.mem.take(mut team.members)
-            st.team_order.insert(team.name)
-            st.teams.push(team)
-            let index = st.teams.len() - 1
-            for m in members {
-                for i in 0..st.teams.len() {
-                    st.teams[i].members.retain { x => x != m }
-                }
-                st.teams[index].members.push(m.clone())
-            }
-        }
-    }
+    st.scoreboard_file_dirty = false
+    st.scoreboard_changed = touched
+    st.scoreboard_saved = if exact { .Some(st.scoreboard_to_nbt()) } else { .None }
+    true
 }
 
 // ---- Command storage (CommandStorage.Container) ----
 
-/// The command storage files: for each namespace, the namespace (the file is
-/// data/<namespace>/command_storage.dat) and the file's `data` content. Empty storages are left
-/// out of `contents`, as Container.put removes them, but their namespace still gets a file.
-pub fn State.storage_files(st: State) -> Vec<(str, nbt.Compound)> {
-    let namespaces: Vec<str> = st.storage_namespaces.clone()
+/// The namespace of a storage id: CommandStorage looks a container up by it.
+priv fn storage_namespace(id: str) -> str {
+    let colon = id.find(":") ?? 0
+    id[0..colon].clone()
+}
+
+/// The `contents` compound of each of these namespaces, in the order of `namespaces`.
+priv fn storage_contents(st: State, namespaces: Vec<str>) -> Vec<nbt.Compound> {
     let contents: Vec<nbt.Compound> = []
     for _ in 0..namespaces.len() { contents.push(nbt.Compound.new()) }
     for id in st.storage.keys_view() {
         let colon = id.find(":") ?? continue
         let ns: str = id[0..colon].clone()
         let path: str = id[colon + 1..].clone()
-        let i = match (namespaces.find_index { n => n == ns }) {
-            .Some(i) => i,
-            .None => {
-                namespaces.push(ns.clone())
-                contents.push(nbt.Compound.new())
-                namespaces.len() - 1
-            },
-        }
+        let i = namespaces.find_index { n => n == ns } ?? continue
         let .Some(value) = st.storage.get_view(id) else { continue }
-        if !value.is_empty() { contents[i].put(path, nbt.Tag.compound(value.to_owned())) }
+        contents[i].put(path, nbt.Tag.compound(value.to_owned()))
     }
+    contents
+}
+
+/// The command storage files that a save writes: for each touched namespace with unsaved changes,
+/// the namespace (the file is data/<namespace>/command_storage.dat) and the file's `data`
+/// content. SavedDataStorage writes only dirty data, and Container.put is the only thing that
+/// makes a container dirty; a file that was only read keeps its bytes. The save clears the flag.
+/// Container.put removes an empty storage, so only a loaded empty compound stays in `contents`,
+/// as in vanilla. A namespace without storages still gets a file.
+pub fn State.storage_files(st: State) -> Vec<(str, nbt.Compound)> {
+    let namespaces: Vec<str> = []
+    for ns in st.storage_touched {
+        if st.storage_dirty.contains(ns) { namespaces.push(ns.clone()) }
+    }
+    let contents = storage_contents(st, namespaces.clone())
     let out: Vec<(str, nbt.Compound)> = []
     for i in 0..namespaces.len() {
         let data = nbt.Compound.new()
@@ -387,12 +464,48 @@ pub fn State.storage_files(st: State) -> Vec<(str, nbt.Compound)> {
     out
 }
 
+/// SavedData.setDirty(false) for one namespace once its file is written; a namespace whose write
+/// failed stays pending for the next save.
+pub fn State.storage_saved(mut st: State, ns: str) {
+    st.storage_dirty.retain { x => x != ns }
+}
+
+/// CommandStorage.keys: the ids of the namespaces that have a container in CommandStorage, that
+/// is the ones that a get or set touched since the start. Namespaces come in the order of their
+/// HashMap (String keys, put in the order of the first touch), the ids of a namespace in the
+/// order of its storage HashMap.
+pub fn State.storage_suggestions(st: State) -> Vec<str> {
+    let touched: Vec<str> = st.storage_touched.clone()
+    let contents = storage_contents(st, touched.clone())
+    let out: Vec<str> = []
+    for i in core.java_string_order(touched) {
+        let ns: str = touched[i].clone()
+        let ordered = component.java_order(contents[i].clone())
+        for e in ordered.entries() { out.push("$ns:${e.key}") }
+    }
+    out
+}
+
+/// CommandStorage.getContainer: a namespace that has a saved file gets its container at the
+/// first get or set. A namespace without a file gets none from a get.
+pub fn State.touch_storage(mut st: State, id: str) {
+    let ns = storage_namespace(id)
+    if st.storage_namespaces.contains(ns) && !st.storage_touched.contains(ns) { st.storage_touched.push(ns) }
+}
+
+/// CommandStorage.get.
+pub fn State.read_storage(mut st: State, id: str) -> nbt.Compound {
+    st.touch_storage(id)
+    st.storage.get_cloned(id) ?? nbt.Compound.new()
+}
+
 /// CommandStorage.set: the namespace gets a container, and an empty compound removes the
-/// storage (Container.put).
+/// storage (Container.put). The container is dirty after a put.
 pub fn State.set_storage(mut st: State, id: str, data: nbt.Compound) {
-    let colon = id.find(":") ?? 0
-    let ns: str = id[0..colon].clone()
-    if !st.storage_namespaces.contains(ns) { st.storage_namespaces.push(ns) }
+    let ns = storage_namespace(id)
+    if !st.storage_namespaces.contains(ns) { st.storage_namespaces.push(ns.clone()) }
+    if !st.storage_touched.contains(ns) { st.storage_touched.push(ns.clone()) }
+    if !st.storage_dirty.contains(ns) { st.storage_dirty.push(ns) }
     if data.is_empty() {
         let _ = st.storage.remove(id)
     } else {
@@ -400,20 +513,20 @@ pub fn State.set_storage(mut st: State, id: str, data: nbt.Compound) {
     }
 }
 
-/// Loads the `data` content of data/<namespace>/command_storage.dat. A file whose contents are
-/// not a compound of valid resource paths to compounds fails, so the caller does not replace it.
+/// Loads the `data` content of data/<namespace>/command_storage.dat (CommandStorage.Container.CODEC).
+/// The `contents` map keeps the entries with a valid resource path and a compound, as the partial
+/// result of Codec.unboundedMap. A file without a `contents` compound does not decode and gives no
+/// container: this returns false and the caller keeps the namespace out. A directory whose name is
+/// no namespace is never read by vanilla, so it is ignored.
 pub fn State.load_storage(mut st: State, ns: str, data: nbt.Compound) -> bool {
+    if parse_identifier("$ns:x") != .Some("$ns:x") { return true }
     let .Some(contents) = data.get_compound("contents") else { return false }
-    let entries = contents.entries()
-    for e in entries {
-        let id = "$ns:${e.key}"
-        if e.value.as_compound().is_none() || parse_identifier(id) != .Some(id.clone()) { return false }
-    }
     if !st.storage_namespaces.contains(ns) { st.storage_namespaces.push(ns.clone()) }
-    for e in entries {
-        let id = "$ns:${e.key}"
+    for e in contents.entries() {
+        let key: str = e.key.clone()
+        if parse_identifier("minecraft:$key") != .Some("minecraft:$key") { continue }
         let .Some(value) = e.value.as_compound() else { continue }
-        st.storage.insert(id, value.to_owned())
+        st.storage.insert("$ns:$key", value.to_owned())
     }
     true
 }
@@ -461,15 +574,19 @@ priv fn timer_from_nbt(c: nbt.Compound) -> Option<TimerEvent> {
 }
 
 /// Loads the content of data/minecraft/scheduled_events.dat in place of the current queue. The
-/// events are scheduled again in file order, as the TimerQueue constructor does.
-pub fn State.load_timers(mut st: State, data: nbt.Compound) {
+/// events are scheduled again in file order, as the TimerQueue constructor does, and a queue with
+/// events is dirty. A file without an `events` list does not decode: the answer is false and the
+/// queue is the new, dirty one that SavedDataStorage makes.
+pub fn State.load_timers(mut st: State, data: nbt.Compound) -> bool {
     st.timers = Timers {}
-    let .Some(list) = data.get_list("events") else { return }
+    let .Some(list) = data.get_list("events") else { return false }
     for t in list {
         let .Some(c) = t.as_compound() else { continue }
         let .Some(ev) = timer_from_nbt(c) else { continue }
         st.timers.schedule(ev.id, ev.trigger, ev.tag, ev.name)
     }
+    st.timers.dirty = !st.timers.events.is_empty()
+    true
 }
 
 // ---- Stopwatches (Stopwatches) ----
@@ -505,15 +622,64 @@ pub fn State.stopwatches_to_nbt(st: State, now: i64) -> nbt.Compound {
 }
 
 /// Loads data/minecraft/stopwatches.dat (Stopwatches.unpack): each saved elapsed time starts anew
-/// at `now`. Invalid ids and values are skipped.
-pub fn State.load_stopwatches(mut st: State, data: nbt.Compound, now: i64) {
+/// at `now`. Invalid ids and values are skipped. A file without a `stopwatches` compound does not
+/// decode: the answer is false and the data is the new, dirty one.
+pub fn State.load_stopwatches(mut st: State, data: nbt.Compound, now: i64) -> bool {
     st.stopwatches = Map.new()
     st.stopwatch_order = FastOrder.new(16, 0.75)
-    let .Some(watches) = data.get_compound("stopwatches") else { return }
+    let .Some(watches) = data.get_compound("stopwatches") else { return false }
     for e in watches.entries() {
         let .Some(id) = parse_identifier(e.key.clone()) else { continue }
         let .Some(elapsed) = tag_long(e.value.clone()) else { continue }
         st.stopwatches.insert(id.clone(), (now, elapsed))
         st.stopwatch_order.insert(id)
+    }
+    st.stopwatches_dirty = false
+    true
+}
+
+// ---- Dirty flags ----
+
+/// The saved data files that a save must write, and the flags cleared. SavedDataStorage writes only
+/// dirty data. The scoreboard file is dirty when ServerScoreboard changed and the stored content
+/// differs from the last one (ScoreboardSaveData.setData); the stopwatches are dirty while there is
+/// one (Stopwatches.isDirty); the other two are dirty after the changes that call setDirty.
+pub fn State.take_dirty_files(mut st: State) -> Vec<str> {
+    if st.scoreboard_changed {
+        st.scoreboard_changed = false
+        let now = st.scoreboard_to_nbt()
+        if st.scoreboard_saved != .Some(now.clone()) {
+            st.scoreboard_saved = .Some(now)
+            st.scoreboard_file_dirty = true
+        }
+    }
+    let files: Vec<str> = []
+    if st.scoreboard_file_dirty {
+        st.scoreboard_file_dirty = false
+        files.push("scoreboard")
+    }
+    if st.bossbars.dirty {
+        st.bossbars.dirty = false
+        files.push("custom_boss_events")
+    }
+    if st.timers.dirty {
+        st.timers.dirty = false
+        files.push("scheduled_events")
+    }
+    if st.stopwatches_dirty || !st.stopwatches.is_empty() {
+        st.stopwatches_dirty = false
+        files.push("stopwatches")
+    }
+    files
+}
+
+/// Marks a file from take_dirty_files as dirty again: a file that was not written stays pending.
+pub fn State.mark_dirty_file(mut st: State, name: str) {
+    match name {
+        "scoreboard" => st.scoreboard_file_dirty = true,
+        "custom_boss_events" => st.bossbars.dirty = true,
+        "scheduled_events" => st.timers.dirty = true,
+        "stopwatches" => st.stopwatches_dirty = true,
+        _ => {},
     }
 }

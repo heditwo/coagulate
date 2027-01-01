@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from harness.diff import parity_block_entities as entities, parity_brewing as brewing, parity_lab, parity_map, snbt
+from harness.diff import plan
 from harness.diff.parity_fixtures import flat_steps
 from harness.suite import saved
 
@@ -22,7 +23,7 @@ class BrewingTest(unittest.TestCase):
         self.case, self.owners, self.observe = parity_lab.prepare([self.row])
         self.steps = flat_steps(self.case)
         self.result = {"server": "java-ref", "scenario": self.case["name"], "steps": self.steps, "bots": {}}
-        clock = 60
+        clock = plan.FREEZE_TIME
         self.reads = {}
         for step in self.steps:
             command = str(step["input"])

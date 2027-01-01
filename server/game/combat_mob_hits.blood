@@ -7,20 +7,34 @@ namespace coagulate.game
 /// the attacker as it was recorded.
 priv fn World.entity_as_gameplay_source(w: World, li: u64, id: i32, recorded: Option<entity.AttackerInfo>) -> Option<gameplay.SourceEntity> {
     if w.players.find_index({ q => q.entity_id == id }).is_some() { return w.gameplay.player_source(id.to_u64()) }
-    if w.levels[li].entities.get(id) is .Some(e) { return .Some(source_of_entity(e.to_owned(), w.gameplay.items)) }
+    if w.levels[li].entities.get(id) is .Some(e) { return .Some(w.team_source_of_entity(e.to_owned())) }
     let .Some(a) = recorded else { return .None }
     if a.id != id { return .None }
-    .Some(gameplay.SourceEntity { id, kind: entity.type_name(a.type_id), living: a.living })
+    // Entity.getDisplayName without the custom name, which the record does not keep.
+    let name = entity.wither_display_name(entity.Entity { id, uuid: a.uuid, type_id: a.type_id, random: core.LegacyRandom.new(0) })
+    .Some(gameplay.SourceEntity { id, kind: entity.type_name(a.type_id), living: a.living, name })
+}
+
+/// The direct entity of a source while it is out of its slot (a projectile in its own tick): its
+/// type from the source.
+priv fn out_of_slot_direct(src: entity.DamageSource, id: i32) -> Option<gameplay.SourceEntity> {
+    if src.direct != .Some(id) || src.direct_type == 0 { return .None }
+    .Some(gameplay.SourceEntity { id, kind: entity.type_name(src.direct_type), living: false })
+}
+
+priv fn either(move a: Option<gameplay.SourceEntity>, move b: Option<gameplay.SourceEntity>) -> Option<gameplay.SourceEntity> {
+    if a.is_some() { a } else { b }
 }
 
 /// An entity damage source as gameplay's damage source.
 pub fn World.gameplay_damage_source(w: World, li: u64, src: entity.DamageSource) -> gameplay.DamageSource {
     let causing: Option<gameplay.SourceEntity> = match src.entity {
-        .Some(id) => w.entity_as_gameplay_source(li, id, src.attacker),
+        .Some(id) => either(w.entity_as_gameplay_source(li, id, src.attacker), out_of_slot_direct(src, id)),
         .None => .None,
     }
     let direct: Option<gameplay.SourceEntity> = match src.direct {
-        .Some(id) => w.entity_as_gameplay_source(li, id, .None),
+        // An exploding creeper is out of its slot while it is the direct entity too.
+        .Some(id) => either(w.entity_as_gameplay_source(li, id, if src.entity == .Some(id) { src.attacker } else { .None }), out_of_slot_direct(src, id)),
         .None => .None,
     }
     gameplay.DamageSource {
@@ -30,7 +44,7 @@ pub fn World.gameplay_damage_source(w: World, li: u64, src: entity.DamageSource)
 }
 
 
-priv fn World.player_index_by_entity(w: World, id: i32) -> Option<u64> {
+fn World.player_index_by_entity(w: World, id: i32) -> Option<u64> {
     for j in 0..w.players.len() {
         if w.players[j].entity_id == id { return .Some(j) }
     }
@@ -38,7 +52,7 @@ priv fn World.player_index_by_entity(w: World, id: i32) -> Option<u64> {
 }
 
 /// The server's dead flag follows gameplay's health after a hurt, as after a command hurt.
-priv fn World.sync_dead(mut w: World, j: u64) {
+pub fn World.sync_dead(mut w: World, j: u64) {
     let dead = match w.gameplay.players.get_view(gp_id(w, j)) {
         .Some(p) => p.is_dead(),
         .None => false,
@@ -75,6 +89,18 @@ pub fn World.push_player(mut w: World, gp: u64, d: core.Vec3) {
 /// mob effect (Husk, CaveSpider, Bee) after the hit as if it succeeded, and vanilla only applies it
 /// when the hit hurt.
 pub fn World.apply_player_out(mut w: World, li: u64, o: entity.Out, mut failed: Vec<(i32, i32)>, mut deliveries: Vec<(u64, Vec<u8>)>) -> Option<entity.Out> {
+    let rest = w.apply_player_out_now(li, o, mut failed, mut deliveries)
+    // The packets of the player's hurt go out in the entity output's order (an arrow's hit sound
+    // follows the damage event).
+    if rest.is_none() {
+        for e in w.gameplay.take_events() {
+            for d in w.gameplay_event_deliveries(.Some(li), e) { deliveries.push(d.clone()) }
+        }
+    }
+    rest
+}
+
+priv fn World.apply_player_out_now(mut w: World, li: u64, o: entity.Out, mut failed: Vec<(i32, i32)>, mut deliveries: Vec<(u64, Vec<u8>)>) -> Option<entity.Out> {
     match o {
         .PlayerAttacked { player, attacker, kind, amount, knockback, kx, kz, throw_power } => {
             let .Some(j) = w.player_index_by_entity(player) else { return .None }
@@ -93,6 +119,12 @@ pub fn World.apply_player_out(mut w: World, li: u64, o: entity.Out, mut failed: 
                 return .None
             }
             w.sync_dead(j)
+            // AbstractCubeMob.dealDamage: the attack sound after the hurt, before the post-attack effects.
+            if w.levels[li].entities.take(attacker) is .Some(cube) {
+                let c = cube
+                if entity.is_cube_type(c.type_id) { w.levels[li].entities.cube_attack_sound(mut c) }
+                w.levels[li].entities.put(c)
+            }
             // Mob.causeExtraKnockback with LivingEntity.getKnockback: modifyKnockback of the
             // attack knockback, halved (the event carries the half).
             let knock = if enchanted { w.gameplay.weapon_value_on_player(gp, src, weapon, "minecraft:knockback", knockback * 2.0) / 2.0 } else { knockback }
@@ -124,10 +156,55 @@ pub fn World.apply_player_out(mut w: World, li: u64, o: entity.Out, mut failed: 
                 return .None
             }
             w.sync_dead(j)
+            // WitherSkull.onHitEntity: a skull whose hurt killed the player heals its living owner.
+            if source.kind == .WitherSkull && w.players[j].dead {
+                if source.entity is .Some(owner) {
+                    if w.levels[li].entities.take(owner) is .Some(taken) {
+                        let o = taken
+                        if o.is_living() { o.heal(5.0) }
+                        w.levels[li].entities.put(o)
+                    }
+                }
+            }
             let scale = if resisted { 1.0 - w.gameplay.attribute_value(gp, "minecraft:knockback_resistance") } else { 1.0 }
             if push.x != 0.0 || push.y != 0.0 || push.z != 0.0 {
                 w.push_player(gp, core.Vec3 { x: push.x * scale, y: push.y * scale, z: push.z * scale })
             }
+            .None
+        },
+        .PlayerHurtThenEffect { player, source, amount, effect, game_event } => {
+            // Pufferfish.playerTouch: the game event packet and the effect only after a hurt.
+            let .Some(j) = w.player_index_by_entity(player) else { return .None }
+            let gp = gp_id(w, j)
+            let src = w.gameplay_damage_source(li, source)
+            if !w.gameplay.hurt(mut w.levels[li].level, gp, src, amount) { return .None }
+            w.sync_dead(j)
+            if game_event is .Some((kind, value)) {
+                for e in w.gameplay.take_events() {
+                    for d in w.gameplay_event_deliveries(.Some(li), e) { deliveries.push(d.clone()) }
+                }
+                deliveries.push((w.players[j].conn, coagulate.packets.game_event(kind, value)))
+            }
+            let name = vanilla.Registry.MOB_EFFECT.entry_name(effect.effect) ?? ""
+            if name.is_empty() { return .None }
+            let .Some(taken) = w.gameplay.take_player(gp) else { return .None }
+            let p = taken
+            let by = source.entity ?? 0
+            let from: Option<loot.EntityInfo> = if by != 0 { w.loot_entity_info(by.to_u64()) } else { .None }
+            let _ = w.gameplay.add_player_effect_from(mut p, combat.visible_effect(name, effect.duration, effect.amplifier), from)
+            w.gameplay.flush_living(mut p)
+            w.gameplay.put_player(p)
+            .None
+        },
+        .PlayerArrowStuck { player, by } => {
+            if failed.contains((by, player)) { return .None }
+            if w.player_index_by_entity(player) is .Some(j) { w.gameplay.add_stuck_arrow(gp_id(w, j)) }
+            .None
+        },
+        .PlayerLavaHurt { player } => {
+            let .Some(j) = w.player_index_by_entity(player) else { return .None }
+            let _ = w.gameplay.lava_hurt(mut w.levels[li].level, gp_id(w, j))
+            w.sync_dead(j)
             .None
         },
         .PlayerHurtUnlessRecentlyHurt { player, source, amount, ticks } => {
@@ -142,6 +219,44 @@ pub fn World.apply_player_out(mut w: World, li: u64, o: entity.Out, mut failed: 
                 let _ = w.gameplay.hurt(mut w.levels[li].level, gp, src, amount)
                 w.sync_dead(j)
             }
+            .None
+        },
+        .PlayerRammed { player, attacker, amount, strength, dx, dz } => {
+            let .Some(j) = w.player_index_by_entity(player) else { return .None }
+            let gp = gp_id(w, j)
+            let src = w.gameplay_damage_source(li, entity.DamageSource { kind: .MobAttackNoAggro, entity: .Some(attacker), direct: .Some(attacker) })
+            if w.gameplay.hurt(mut w.levels[li].level, gp, src, amount) {
+                w.sync_dead(j)
+                let effects: Vec<gameplay.TargetEffect> = []
+                if w.levels[li].entities.take(attacker) is .Some(taken) {
+                    let m = taken
+                    let r = m.random
+                    effects = w.gameplay.post_attack_on_player(mut w.levels[li].level, gp, src, mut r)
+                    m.random = r
+                    w.levels[li].entities.put(m)
+                }
+                w.apply_target_effects(li, effects)
+            }
+            // The second block check uses normal mob damage and can wear the shield again.
+            let .Some(taken) = w.gameplay.take_player(gp) else { return .None }
+            let p = taken
+            let ram = w.gameplay_damage_source(li, entity.DamageSource { kind: .MobAttack, entity: .Some(attacker), direct: .Some(attacker) })
+            let blocked = w.gameplay.apply_item_blocking(mut w.levels[li].level, mut p, ram, amount)
+            let f = if blocked.is_some() { 0.5 } else { 1.0 }
+            w.gameplay.knockback(mut p, f * strength, dx, dz)
+            w.gameplay.flush_living(mut p)
+            w.gameplay.put_player(p)
+            .None
+        },
+        .PlayerFall { player, distance, multiplier } => {
+            let .Some(j) = w.player_index_by_entity(player) else { return .None }
+            // propagateFallToPassengers calls causeFallDamage directly: no landing particles.
+            let .Some(found) = w.gameplay.take_player(gp_id(w, j)) else { return .None }
+            let p = found
+            let hurt = w.gameplay.player_fall_damage(mut w.levels[li].level, mut p, distance, multiplier, gameplay.damage_of("minecraft:fall"))
+            w.gameplay.flush_living(mut p)
+            w.gameplay.put_player(p)
+            if hurt { w.sync_dead(j) }
             .None
         },
         .PlayerPushed { player, delta } => {
@@ -166,10 +281,13 @@ pub fn World.apply_player_out(mut w: World, li: u64, o: entity.Out, mut failed: 
             // ThrownEnderpearl.onHit: ServerPlayer.teleport keeping the rotation (Relative.ROTATION),
             // then resetFallDistance; the ender pearl hurt follows as PlayerHurt.
             let .Some(j) = w.player_index_by_entity(player) else { return .None }
-            let rotation = commands.REL_Y_ROT | commands.REL_X_ROT
-            if !w.teleport_player_in_level(j, li, commands.Vec3 { x: pos.x, y: pos.y, z: pos.z }, 0.0, 0.0, rotation) { return .None }
+            let to = LevelArrival { x: pos.x, y: pos.y, z: pos.z, yaw: w.players[j].yaw, pitch: w.players[j].pitch, relative: RELATIVE_Y_ROT | RELATIVE_X_ROT }
+            w.entity_player_stop_riding(j)
+            let packets: Vec<Vec<u8>> = []
+            w.transition_teleport(j, to, mut packets)
+            for packet in move packets { deliveries.push((w.players[j].conn, packet)) }
             w.gameplay_sync(j)
-            w.gameplay.set_fall_distance(gp_id(w, j), 0.0)
+            w.reset_pearl_motion(j)
             .None
         },
         .PlayerIgnite { player, attacker, seconds, chance } => {
@@ -189,7 +307,7 @@ pub fn World.apply_player_out(mut w: World, li: u64, o: entity.Out, mut failed: 
             // the Update Mob Effect that addEffect sent at once.
             if game_event is .Some((kind, value)) {
                 for e in w.gameplay.take_events() {
-                    for d in w.gameplay_event_deliveries(e) { deliveries.push(d.clone()) }
+                    for d in w.gameplay_event_deliveries(.Some(li), e) { deliveries.push(d.clone()) }
                 }
                 for conn in affected { deliveries.push((conn, coagulate.packets.game_event(kind, value))) }
             }
@@ -273,7 +391,7 @@ priv fn World.throw_player(mut w: World, li: u64, gp: u64, attacker: i32, power:
     if effective <= 0.0 { return }
     let xd = px - ax
     let zd = pz - az
-    let r = w.levels[li].entities.random
+    let r = w.levels[li].level.rng
     let angle = (r.next_int_bound(21) - 10).to_f32()
     let horizontal = effective * (r.next_float() * 0.5 + 0.2).to_f64()
     let dist = std.f64.sqrt(xd * xd + zd * zd)
@@ -282,6 +400,6 @@ priv fn World.throw_player(mut w: World, li: u64, gp: u64, attacker: i32, power:
     let cos = core.mth_cos(angle.to_f64()).to_f64()
     let sin = core.mth_sin(angle.to_f64()).to_f64()
     let vertical = effective * r.next_float().to_f64() * 0.5
-    w.levels[li].entities.random = r
+    w.levels[li].level.rng = r
     w.push_player(gp, core.Vec3 { x: nx * cos + nz * sin, y: vertical, z: nz * cos - nx * sin })
 }

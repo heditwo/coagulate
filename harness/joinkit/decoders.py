@@ -693,26 +693,56 @@ def forget_level_chunk(r: Reader, w: World):
         del w.sections[key]
 
 
+def stack_component(r: Reader, name: str):
+    if name in ("minecraft:damage", "minecraft:repair_cost"):
+        return name, r.count(0x7fffffff)
+    if name == "minecraft:custom_name":
+        if r.data[r.pos:r.pos + 1] not in (b"\x08", b"\x09", b"\x0a"):
+            raise DecodeError("invalid custom name tag")
+        return name, text_component(r)
+    if name in ("minecraft:enchantments", "minecraft:stored_enchantments"):
+        # The received order stays; vanilla's map order is not stable between runs (harness #7277).
+        levels, seen = [], set()
+        for _ in range(r.count(1024)):
+            enchantment, level = r.count(0x7fffffff), r.count(255)
+            if not level or enchantment in seen:
+                raise DecodeError("invalid or duplicate enchantment")
+            seen.add(enchantment)
+            levels.append((enchantment, level))
+        return name, tuple(levels)
+    if name == "minecraft:trim":
+        material, pattern = r.varint(), r.varint()
+        if material <= 0 or pattern <= 0:
+            raise Unsupported("inline or invalid armor trim holder")
+        return name, material - 1, pattern - 1
+    if name == "minecraft:base_color":
+        return name, r.count(15)
+    raise Unsupported(f"unsupported stack component {name}")
+
+
 def item_stack(r: Reader):
     """Optional stack with the component patch when present."""
-    count = r.varint()
-    if count <= 0:
+    count = r.count(0x7fffffff)
+    if not count:
         return None
-    item = r.varint()
+    item = r.count(0x7fffffff)
     added, removed = r.count(256), r.count(256)
-    if added == 1 and not removed:
+    if not (added or removed):
+        return item, count
+    names = extra._component_types()
+    seen = set()
+
+    def component_id():
         kind = r.varint()
-        names = extra._component_types()
-        if 0 <= kind < len(names) and names[kind] == "minecraft:base_color":
-            color = r.varint()
-            if not 0 <= color < 16:
-                raise DecodeError("invalid base color")
-            return item, count, ("minecraft:base_color", color)
-    if added:
-        raise Unsupported("item stack with data components (not supported by the harness)")
+        if not 0 <= kind < len(names) or kind in seen:
+            raise DecodeError(f"unknown or duplicate component id {kind}")
+        seen.add(kind)
+        return kind
+
+    patch = [stack_component(r, names[component_id()]) for _ in range(added)]
     if removed:
-        return item, count, ("removed", tuple(r.varint() for _ in range(removed)))
-    return (item, count)
+        patch.append(("removed", tuple(component_id() for _ in range(removed))))
+    return item, count, *patch
 
 
 def container_set_content(r: Reader, w: World) -> dict:

@@ -16,10 +16,32 @@ PRELUDE = [
     "gamerule advance_weather false",
     "gamerule random_tick_speed 0",
 ]
+# Far above the first game time of a loaded lab (784 seen with a cycle and the smoke set at once); sprinted.
+FREEZE_TIME = 1200
+CLEAR_WEATHER = "weather clear 1000000"
+# A block change made between ticks reaches the players at the next tick's chunk broadcast; the step
+# must last past it, or the packets fall into whichever later step is running at that tick.
+BROADCAST_SETTLE = 0.11
+CLEAR_REPLY = "Set the weather to clear"
 OPTIONS = ("expect", "settle", "note", "phase")
 
 # The runner and trace reader must use the same step identifiers for chat markers and ping replies.
 BARRIER_PING = 0x7A100000
+
+
+def freeze_steps():
+    return [{"rcon": CLEAR_WEATHER, "expect": CLEAR_REPLY}, {"freeze_at": FREEZE_TIME}]
+
+
+def freeze_suite_case(case):
+    # Both actions must stay outside the suite's observation indices.
+    if case["steps"][:1] != [{"rcon": "tick freeze", "note": [0, "freeze"]}]:
+        raise ValueError("expected the initial suite freeze")
+    case["steps"][:1] = [dict(step, note=[0, "freeze"]) for step in freeze_steps()]
+
+
+def frozen_reply(target):
+    return f"The game is frozen at game time {target}"
 
 
 def game_time(output) -> int | None:
@@ -58,6 +80,10 @@ def require_probe_setup(records):
                      and output.get("whitelist") == "Added Probe to the whitelist")
         elif kind == "leave":
             valid = output == "left"
+        elif kind == "freeze_at":
+            valid = command == FREEZE_TIME and output == frozen_reply(command)
+        elif kind == "rcon" and command == CLEAR_WEATHER:
+            valid = output == CLEAR_REPLY
         elif kind == "wait_ticks":
             valid = "output" in step and output is None
         elif kind == "rcon" and command.startswith("forceload add "):
@@ -71,6 +97,8 @@ def require_probe_setup(records):
 
 def require_frozen_barriers(records, origin):
     joined = next(i for i, step in enumerate(records) if step["kind"] == "join")
+    if any(step["kind"] == "freeze_at" for step in records) and origin != FREEZE_TIME:
+        raise ValueError("wrong frozen clock origin")
     target = origin
     for step in records[joined:]:
         earliest = target
@@ -107,6 +135,13 @@ def validate_scenario(scenario: dict) -> None:
             raise ValueError(f"step {index}: expected one action")
         if "phase" in step:
             raise ValueError(f"step {index}: phase is reserved for the harness")
+        if "freeze_at" in step and (type(step["freeze_at"]) is not int or not 1 <= step["freeze_at"] <= 1_000_000):
+            raise ValueError(f"step {index}: freeze_at must be an integer from 1 to 1000000")
+        if "wait_until" in step:
+            value = step["wait_until"]
+            if (not isinstance(value, list) or len(value) != 3 or not all(isinstance(v, str) for v in value[:2])
+                    or type(value[2]) not in (int, float) or not 0 < value[2] <= TIMEOUT_MAX):
+                raise ValueError(f"step {index}: wait_until must be [command, reply, seconds]")
         settle = step.get("settle", 0)
         if type(settle) not in (int, float) or not 0 <= settle <= TIMEOUT_MAX:
             raise ValueError(f"step {index}: invalid settle time")

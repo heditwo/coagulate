@@ -20,7 +20,7 @@ pub enum Callback {
 }
 
 pub enum StoreTarget {
-    Score { holders: Vec<str>, objective: str }
+    Score { holders: Vec<Holder>, objective: str }
     Bossbar { id: str, value: bool }
     /// Block, entity or storage NBT: the target, the path, the number type and the scale.
     Data { target: DataTarget, path: NbtPath, kind: str, scale: f64 }
@@ -56,6 +56,8 @@ pub enum Action {
     Flush { slot: u64, callback: Vec<Callback> }
     /// BuildContexts.Continuation with the sources that a filter slot collected.
     BuildFiltered { input: str, chain: Vec<Context>, stage: u64, original: Source, slot: u64, mods: u8 }
+    /// A queued lambda that sends a success message (the feedback of debug function).
+    Notice { source: Source, message: Component }
 }
 
 /// One line of an instantiated function: a parsed command.
@@ -67,6 +69,13 @@ pub struct FunctionLine {
 pub struct Entry {
     pub frame: Frame
     pub action: Action
+}
+
+/// The state of DebugCommand's Tracer while it is set on the execution (ExecutionContext.tracer).
+pub struct DebugTracer {
+    pub name: str
+    /// The source of the debug command: it gets the trace failure message.
+    pub owner: Source
 }
 
 pub struct Engine {
@@ -83,6 +92,14 @@ pub struct Engine {
     pub sums: Vec<(bool, i32)> = []
     /// Sources kept by Filter callbacks.
     pub filters: Vec<Vec<Source>> = []
+    /// The uncaught runtime exception that aborts the queue.
+    pub fault: Option<Fail> = .None
+    /// The original source of the top-level command, which receives command.failed.
+    pub root: Option<Source> = .None
+    /// A runtime failure stopped the last run.
+    pub faulted: bool = false
+    /// Set by `debug function` until the run ends: every command of the execution is traced.
+    pub tracer: Option<DebugTracer> = .None
 }
 
 pub fn Engine.new(command_limit: i64, fork_limit: i64) -> Engine {
@@ -138,19 +155,41 @@ pub fn Engine.top_frame(e: Engine, move ret: Vec<Callback>) -> Frame {
 pub fn Engine.run<H: Host>(mut e: Engine, mut h: H, mut st: State, tree: Tree) {
     e.push_new()
     loop {
+        if e.fault.is_some() { break }
         if e.quota <= 0 { break }
         let .Some(entry) = (try e.queue.pop()).ok() else { break }
         e.current_depth = entry.frame.depth
         run_entry(mut e, mut h, mut st, tree, entry)
+        if e.fault.is_some() { break }
         if e.overflow { break }
         e.push_new()
     }
     e.current_depth = 0
+    match std.mem.take(mut e.fault) {
+        .Some(f) => {
+            e.faulted = true
+            e.queue.clear()
+            e.new_top.clear()
+            if e.root is .Some(root) {
+                root.send_failure(mut h, f.message)
+            }
+        },
+        .None => {},
+    }
+    close_debug_trace(mut e, mut h)
 }
 
-/// Fires the callbacks of a result.
+/// ExecutionCommandSource.handleError: the execution's tracer sees every error.
+pub fn Engine.handle_error<H: Host>(e: Engine, s: Source, mut h: H, f: Fail, forked: bool) {
+    // A traced source reports its own error in Source.handle_error.
+    if e.tracer.is_some() && !s.trace { h.debug_trace_event(.Error(f.message.plain())) }
+    s.handle_error(mut h, f, forked)
+}
+
+/// Fires the callbacks of a result until one throws a runtime failure.
 pub fn fire<H: Host>(mut e: Engine, mut h: H, mut st: State, cbs: Vec<Callback>, success: bool, result: i32) {
     for cb in cbs {
+        if e.fault.is_some() { return }
         match cb {
             .Slot(i) => {
                 if i < e.slots.len() {
@@ -159,7 +198,10 @@ pub fn fire<H: Host>(mut e: Engine, mut h: H, mut st: State, cbs: Vec<Callback>,
             },
             .Store { target, result: takes_result } => {
                 let value: i32 = if takes_result { result } else { if success { 1 } else { 0 } }
-                store_value(mut h, mut st, target, value)
+                if store_value(mut h, mut st, target, value) is .Some(f) {
+                    e.fault = .Some(f)
+                    return
+                }
             },
             .FunctionResult { source, id } => {
                 source.success(mut h, translatable("commands.function.result", [.Text(literal(id)), .Int(result.to_i64())]), true)
@@ -183,12 +225,14 @@ priv fn run_entry<H: Host>(mut e: Engine, mut h: H, mut st: State, tree: Tree, m
     let frame = entry.frame
     match move entry.action {
         .Build { input, chain, stage, original, sources, mods } => {
-            if stage == 0 && original.trace {
+            if e.root.is_none() { e.root = .Some(original.clone()) }
+            if stage == 0 && e.tracer.is_some() {
                 h.debug_trace_event(.Command { depth: frame.depth.to_i32(), command: input.clone() })
             }
             build(mut e, mut h, mut st, tree, frame, input, chain, stage, original, sources, mods)
         },
         .Exec { input, mods, ctx, source } => {
+            if e.root.is_none() { e.root = .Some(source.clone()) }
             e.quota -= 1
             let forked = mods & FORKED != 0
             let depth = frame.depth.to_i32()
@@ -200,20 +244,32 @@ priv fn run_entry<H: Host>(mut e: Engine, mut h: H, mut st: State, tree: Tree, m
                     } else {
                         fire(mut e, mut h, mut st, source.callback.clone(), true, v)
                     }
-                    if source.trace {
-                        h.debug_trace_event(.Return { depth, command: input.clone(), result: v })
+                    if e.fault.is_none() && e.tracer.is_some() {
+                        h.debug_trace_event(.Return { depth, command: input.clone(), result: if forked { 1 } else { v } })
                     }
                 },
                 .Err(f) => {
+                    if f.runtime {
+                        e.fault = .Some(f)
+                        return
+                    }
                     fire(mut e, mut h, mut st, source.callback.clone(), false, 0)
-                    source.handle_error(mut h, f, forked)
+                    if e.fault.is_none() {
+                        if forked {
+                            if e.tracer.is_some() {
+                                h.debug_trace_event(.Return { depth, command: input.clone(), result: 0 })
+                            }
+                        } else {
+                            e.handle_error(source, mut h, f, false)
+                        }
+                    }
                 },
             }
             let _ = input
         },
         .Fallthrough => {
             fire(mut e, mut h, mut st, frame.ret.clone(), false, 0)
-            e.discard(frame)
+            if e.fault.is_none() { e.discard(frame) }
         },
         .Seq { items, index } => {
             let n = items.len()
@@ -240,12 +296,17 @@ priv fn run_entry<H: Host>(mut e: Engine, mut h: H, mut st: State, tree: Tree, m
             }
         },
         .BuildFiltered { input, chain, stage, original, slot, mods } => {
+            if e.root.is_none() { e.root = .Some(original.clone()) }
             let sources = if slot < e.filters.len() { std.mem.take(mut e.filters[slot]) } else { [] }
             build(mut e, mut h, mut st, tree, frame, input, chain, stage, original, sources, mods)
         },
+        .Notice { source, message } => {
+            source.success(mut h, message, true)
+        },
         .Call { lines, source, callback, return_parent, id, header } => {
+            if e.root.is_none() { e.root = .Some(source.clone()) }
             e.quota -= 1
-            if source.trace {
+            if e.tracer.is_some() {
                 if header { h.debug_trace_event(.RawLine(id.clone())) }
                 h.debug_trace_event(.Call { depth: frame.depth.to_i32(), function: id.clone(), size: lines.len().to_i32() })
             }
@@ -313,7 +374,7 @@ priv fn build<H: Host>(mut e: Engine, mut h: H, mut st: State, tree: Tree, frame
                 match apply_modifier(mut h, mut st, tree, ctx, s, forked) {
                     .Ok(list) => {
                         if (next.len() + list.len()).to_i64() >= e.fork_limit {
-                            original.handle_error(mut h, fail_tr("command.forkLimit", [.Int(e.fork_limit)]), forked)
+                            e.handle_error(original, mut h, fail_tr("command.forkLimit", [.Int(e.fork_limit)]), forked)
                             return
                         }
                         for x in move list {
@@ -321,12 +382,19 @@ priv fn build<H: Host>(mut e: Engine, mut h: H, mut st: State, tree: Tree, frame
                         }
                     },
                     .Err(f) => {
-                        s.handle_error(mut h, f, forked)
-                        if !forked { return }
+                        if f.runtime {
+                            e.fault = .Some(f)
+                            return
+                        }
+                        if !forked {
+                            e.handle_error(s, mut h, f, false)
+                            return
+                        }
                     },
                 }
             }
             current = next
+            if e.fault.is_some() { return }
         }
         stage += 1
     }
@@ -339,7 +407,8 @@ priv fn build<H: Host>(mut e: Engine, mut h: H, mut st: State, tree: Tree, frame
     let exec_ctx = chain[last].clone()
     if is_custom_executor(exec_ctx) {
         for s in current {
-            run_custom(mut e, mut h, mut st, tree, frame, exec_ctx, s, mods)
+            run_custom(mut e, mut h, mut st, tree, frame.clone(), exec_ctx.clone(), s, mods)
+            if e.fault.is_some() { return }
         }
         return
     }

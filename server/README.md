@@ -69,7 +69,7 @@ Each package owner writes the wiring for its package in its own file (`server/ga
 | `coagulate.inbound.routed(name)` (`net/routes.blood`) | before the protocol decode of every serverbound play packet | the packet names it handles itself (`"minecraft:container_click"`); such packets arrive as `PlayIn.Raw { id, body }` |
 | `World.systems_packet(i, id, body, now_ms, out)` (`game/systems.blood`) | `World.play` for `PlayIn.Raw` | a call to its packet handler for its ids |
 | `World.systems_server_tick(runs_normally, out)` | `World.tick`, first, before the level advances (MinecraftServer.tickChildren) | server functions (#tick, #load) |
-| `World.systems_after_fluid_ticks(out)` | `World.advance`, after the fluid ticks and before the chunk tick | raids |
+| `World.systems_after_fluid_ticks(li, out)` | `World.advance`, after the fluid ticks and before the chunk tick | raids |
 | `World.systems_spawn_state(li)` | `World.tick_chunks`, before the spawning chunks | natural spawning state and categories (`World.natural_spawn_chunk_count`) |
 | `World.systems_spawn_for_chunk(li, cx, cz)` | each spawning chunk, after its thunder, in the shuffled order | NaturalSpawner.spawnForChunk |
 | `World.systems_custom_spawners(li)` | after the ticking chunks, while spawn_mobs is on | phantoms, patrols, cats, wandering traders |

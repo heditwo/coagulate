@@ -1,0 +1,133 @@
+namespace coagulate.game
+
+// handlePlayerPositionChange's collision check: the server moves the player from its last good
+// position with collision. A player that ends up far from where the client says ("moved wrongly")
+// out of a free box, or into a block or entity it did not touch before, goes back.
+
+/// Farther than the view of loaded chunks around a player (32 chunks).
+priv const MAX_CHECKED_MOVE: f64 = 512.0
+
+/// Player.getDesiredPose as an Avatar.POSES box height.
+priv fn desired_height(p: gameplay.PlayerState, flying: bool) -> f64 {
+    if p.is_sleeping() { return 0.2 }
+    if p.swimming || p.fall_flying || p.auto_spin_ticks > 0 { return 0.6 }
+    if p.crouching && !flying { return 1.5 }
+    1.8
+}
+
+/// Player.updatePlayerPose in Player.tick: the desired pose when it fits, else crouching, else
+/// swimming. When not even the swimming box fits, the pose stays as it was.
+pub fn World.update_player_pose(mut w: World, i: u64) {
+    let id = gp_id(w, i)
+    let .Some(p) = w.gameplay.players.get_view(id) else { return }
+    let li = w.players[i].level
+    let (x, y, z) = (w.players[i].x, w.players[i].y, w.players[i].z)
+    let body = entity.Entity {
+        id: w.players[i].entity_id, uuid: w.players[i].uuid, type_id: vanilla.id.entity_type.PLAYER, random: core.LegacyRandom.new(0),
+        pos: core.Vec3 { x, y, z }, on_ground: w.players[i].on_ground, bb: player_box(x, y, z, 1.8),
+    }
+    let desired = desired_height(p, w.players[i].flying)
+    let spectator = p.is_spectator()
+    if !w.fits_pose(i, li, body, 0.6) { return }
+    let riding = w.levels[li].entities.player_ride(w.players[i].entity_id).is_some()
+    w.players[i].pose_height = if spectator || riding || w.fits_pose(i, li, body, desired) { desired } else if w.fits_pose(i, li, body, 1.5) { 1.5 } else { 0.6 }
+}
+
+/// Player.canPlayerFitWithinBlocksAndEntitiesWhen.
+priv fn World.fits_pose(mut w: World, i: u64, li: u64, body: entity.Entity, height: f64) -> bool {
+    let b = player_box(w.players[i].x, w.players[i].y, w.players[i].z, height).deflate_all(0.0000001)
+    w.levels[li].entities.no_collision(mut w.levels[li].level, body, b)
+}
+
+fn player_box(x: f64, y: f64, z: f64, height: f64) -> core.Aabb {
+    let r = 0.6f32.to_f64() / 2.0
+    core.Aabb { min_x: x - r, min_y: y, min_z: z - r, max_x: x + r, max_y: y + height.to_f32().to_f64(), max_z: z + r }
+}
+
+/// isEntityCollidingWithAnythingNew: a block or entity shape at the target box (deflated by
+/// 1.0E-5) that does not overlap the old box anywhere (Shapes.joinIsNotEmpty of the whole shape).
+priv fn World.colliding_with_anything_new(mut w: World, li: u64, body: entity.Entity, old_box: core.Aabb, x: f64, y: f64, z: f64, height: f64) -> bool {
+    let new_box = player_box(x, y, z, height).deflate_all(0.00001f32.to_f64())
+    let before = old_box.deflate_all(0.00001f32.to_f64())
+    let collider = w.levels[li].entities.use_collider(body)
+    let shapes = w.levels[li].entities.block_collisions(mut w.levels[li].level, new_box)
+    w.levels[li].entities.restore_collider(collider)
+    for s in w.levels[li].entities.entity_collisions(body, new_box) { shapes.push(s) }
+    for s in shapes {
+        let boxes = w.levels[li].entities.shapes.boxes(s)
+        let at_target = boxes.any { b => b.intersects(new_box) }
+        let at_start = boxes.any { b => b.intersects(before) }
+        if at_target && !at_start { return true }
+    }
+    false
+}
+
+/// True when the move to (x, y, z) is refused: the player is sent back to where it is now.
+pub fn World.moved_wrongly(mut w: World, i: u64, x: f64, y: f64, z: f64, support: bool, mut payloads: Vec<Vec<u8>>) -> bool {
+    let id = gp_id(w, i)
+    let .Some(p) = w.gameplay.players.get_view(id) else { return false }
+    let spectator = p.is_spectator()
+    let sleeping = p.is_sleeping()
+    let creative = w.players[i].game_mode == gameplay.CREATIVE
+    let grace = p.in_post_impulse_grace()
+    if sleeping { return false }
+    let li = w.players[i].level
+    let (sx, sy, sz) = (w.players[i].x, w.players[i].y, w.players[i].z)
+    let height = w.players[i].pose_height
+    let old_box = player_box(sx, sy, sz, height)
+    let body = entity.Entity {
+        id: w.players[i].entity_id, uuid: w.players[i].uuid, type_id: vanilla.id.entity_type.PLAYER, random: core.LegacyRandom.new(0),
+        pos: core.Vec3 { x: sx, y: sy, z: sz }, on_ground: w.players[i].on_ground, bb: old_box, height: height.to_f32(),
+    }
+    let wanted = core.Vec3 { x: x - w.players[i].last_good_x, y: y - w.players[i].last_good_y, z: z - w.players[i].last_good_z }
+    if spectator {
+        w.players[i].collision_below = false
+        if support { w.send_support_blocks(i, player_box(x, y, z, height), mut payloads) }
+        return false
+    }
+    // A plain entity cannot step up. Only the step height affects the collision search.
+    body.living.active = true
+    body.living.attributes.supplier = [(gameplay.ATTR_STEP_HEIGHT, p.attribute("minecraft:step_height"))]
+    // A long move with movement checks disabled can cross unloaded chunks. Bound the scan.
+    let moved = if wanted.length_sqr() > MAX_CHECKED_MOVE * MAX_CHECKED_MOVE { wanted } else { w.levels[li].entities.collide(mut w.levels[li].level, body, wanted) }
+    if wanted.y != 0.0 { w.players[i].collision_below = moved.y != wanted.y && wanted.y < 0.0 }
+    if moved.length_sqr() <= 0.0000001 && wanted.length_sqr() - moved.length_sqr() >= 0.0000001 {
+        moved = entity.v3(0.0, 0.0, 0.0)
+    }
+    if support { w.send_support_blocks(i, player_box(sx + moved.x, sy + moved.y, sz + moved.z, height), mut payloads) }
+    let (dx, dz) = (x - (sx + moved.x), z - (sz + moved.z))
+    // Vanilla's test `yDist > -0.5 || yDist < 0.5` holds for every value: the height never counts.
+    let wrong = (dx * dx + dz * dz > 0.0625) && !creative && !grace
+    if wrong {
+        w.core.warnings.push("${w.players[i].name} moved wrongly!")
+    }
+    let free_before = w.levels[li].entities.no_collision(mut w.levels[li].level, body, old_box)
+    (wrong && free_before) || w.colliding_with_anything_new(li, body, old_box, x, y, z, height)
+}
+/// handlePlayerPositionChange: an accepted move on the ground, in a liquid, on a ladder, as a
+/// spectator, gliding or spinning ends the impulse context once its grace time is over.
+pub fn World.reset_impulse_after_move(mut w: World, i: u64, on_ground: bool) {
+    let id = gp_id(w, i)
+    let .Some(p) = w.gameplay.players.get_view(id) else { return }
+    let li = w.players[i].level
+    let (x, y, z) = (w.players[i].x, w.players[i].y, w.players[i].z)
+    let in_liquid = w.motion_y(i) < 0.00001f32.to_f64() && (w.players[i].in_water || w.players[i].in_lava)
+    let state = peek_block(w.levels[li].level, std.f64.floor(x).to_i32(), std.f64.floor(y).to_i32(), std.f64.floor(z).to_i32())
+    let climbing = w.levels[li].blocks.tags.has("minecraft:climbable", state)
+    if on_ground || in_liquid || climbing || p.is_spectator() || p.fall_flying || p.auto_spin_ticks > 0 { w.gameplay.try_reset_impulse(id) }
+}
+
+priv fn World.send_support_blocks(mut w: World, i: u64, b: core.Aabb, mut payloads: Vec<Vec<u8>>) {
+    if w.players[i].connection_ticks - w.players[i].last_support_send < 200 { return }
+    w.players[i].last_support_send = w.players[i].connection_ticks
+    w.core.logs.push("Player ${w.players[i].name} standing on air - force-sending blocks below")
+    let li = w.players[i].level
+    let y = (b.min_y - 0.00001f32.to_f64()).floor().to_i32()
+    for z in b.min_z.floor().to_i32()..=b.max_z.floor().to_i32() {
+        for x in b.min_x.floor().to_i32()..=b.max_x.floor().to_i32() {
+            let state = peek_block(w.levels[li].level, x, y, z)
+            payloads.push(coagulate.packets.block_update(x, y, z, state))
+            append_block_entity_update(w.levels[li].level, x, y, z, state, mut payloads)
+        }
+    }
+}

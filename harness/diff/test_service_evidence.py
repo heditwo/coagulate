@@ -1,6 +1,7 @@
 """Keep stopped-service evidence without granting credit for a failed lane."""
 
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -31,6 +32,28 @@ class ServiceEvidenceTest(unittest.TestCase):
         options["stderr"].write(b"fatal\n")
         return subprocess.CompletedProcess(args, 0)
 
+    def test_directory_pack_launch_uses_host_owned_data_for_every_variant(self):
+        for variant in ("load", "reload", "restart"):
+            row = {"registry": "data_pack", "entry": "file/fixture", "variant": variant,
+                   "details": {"files": {"fixture/test": "fixture"}}}
+            with (self.subTest(variant=variant), TemporaryDirectory() as directory,
+                  patch.object(lab, "prepare", return_value=({"name": "fixture", "steps": []}, {}, None)),
+                  patch.object(lab.orchestrate, "lock_project"),
+                  patch.object(lab.orchestrate, "run_locked", side_effect=RuntimeError("stop before startup")) as run):
+                out = Path(directory) / "batch"
+                lab.run([row], out)
+                env = run.call_args.args[2]
+                _, mounts, override = map(Path, env["COMPOSE_FILE"].split(":"))
+                config = json.loads(mounts.read_text())["services"]
+                self.assertIn(f'user: "{os.getuid()}:{os.getgid()}"', override.read_text())
+                self.assertIn("tmpfs: !reset []", override.read_text())
+                self.assertEqual((out / "data").stat().st_uid, os.getuid())
+                for server in lab.orchestrate.SERVERS:
+                    world = out / "worlds" / server
+                    self.assertIn(f"{world}:/data/world", config[server]["volumes"])
+                    self.assertEqual(world.stat().st_uid, os.getuid())
+                    (world / "session.lock").touch(exist_ok=False)
+
     def test_exit_and_separate_streams(self):
         lab.capture_service(self.root, "coagulate", {})
         self.compose.assert_called_once_with("ps", "--all", "-q", "coagulate", capture=True, env={})
@@ -52,12 +75,11 @@ class ServiceEvidenceTest(unittest.TestCase):
         scenario = {"name": "debug", "steps": []}
         calls = []
         self.compose.side_effect = lambda *args, **kwargs: calls.append(args)
-        with (patch.object(lab, "PROJECT", lab.CYCLE_PROJECT),
-              patch.object(lab, "prepare", return_value=(scenario, {}, None)),
+        with (patch.object(lab, "prepare", return_value=(scenario, {}, None)),
               patch.object(lab.orchestrate, "lock_project"),
               patch.object(lab.orchestrate, "run_locked", side_effect=RuntimeError("service stopped")),
               patch.object(lab, "capture_failures", side_effect=lambda *args: calls.append("diagnostics"))):
-            lab.run([], self.root / "batch")
+            lab.run([], self.root / "batch", project=lab.CYCLE_PROJECT + "-1")
         self.assertEqual(calls, [("build", "coagulate"), "diagnostics",
                                  ("--profile", "diff", "down", "-v", "--timeout", "5")])
 

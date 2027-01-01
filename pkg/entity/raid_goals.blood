@@ -30,7 +30,7 @@ pub fn EntityWorld.raider_raid(w: EntityWorld, e: Entity) -> Option<Raid> {
 }
 
 /// `Raider.hasRaid`.
-pub fn EntityWorld.raider_has_raid(w: EntityWorld, e: Entity) -> bool { w.raider_raid(e).is_some() || w.raids.raid_at(block_pos_of(e)).is_some() }
+pub fn EntityWorld.raider_has_raid(w: EntityWorld, e: Entity) -> bool { raider_state_view(e).raid.is_some() || w.raids.raid_at(block_pos_of(e)).is_some() }
 
 pub fn EntityWorld.has_active_raid(w: EntityWorld, e: Entity) -> bool {
     match w.raider_raid(e) {
@@ -45,14 +45,39 @@ priv fn EntityWorld.cannot_pick_up_banner(w: EntityWorld, e: Entity) -> bool {
     if !r.active || r.is_over() || !raider_can_be_leader(e) { return true }
     if w.is_ominous_banner(e.item_in_slot(SLOT_HEAD)) { return true }
     match r.leader(raider_state_view(e).wave) {
-        .Some(l) => match w.get(l) {
+        .Some(l) => if l == e.id { e.is_alive() } else { match w.get(l) {
             .Some(o) => o.is_alive(),
             .None => false,
-        },
+        } },
         .None => false,
     }
 }
 
+
+/// The banners that a path did not reach (`unreachableBannerCache`) are kept in `WrappedGoal.types` as
+/// triples: the entity id and the low and high half of the game time until which they are skipped.
+priv fn banner_unreachable_until(cache: Vec<u32>, id: i32) -> Option<i64> {
+    let i: u64 = 0
+    while i + 2 < cache.len() {
+        if cache[i] == id.to_u32() { return .Some(((cache[i + 2].to_u64() << 32) | cache[i + 1].to_u64()).to_i64()) }
+        i += 3
+    }
+    .None
+}
+
+priv fn banner_cache_put(mut cache: Vec<u32>, id: i32, until: i64) {
+    let bits = until.to_u64()
+    cache.push(id.to_u32())
+    cache.push((bits & 0xFFFFFFFF).to_u32())
+    cache.push((bits >> 32).to_u32())
+}
+
+priv fn poi_visited(visited: Vec<core.BlockPos>, p: core.BlockPos) -> bool {
+    for v in visited {
+        if v.x == p.x && v.y == p.y && v.z == p.z { return true }
+    }
+    false
+}
 
 pub fn EntityWorld.raid_goal_can_use(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut g: WrappedGoal) -> bool {
     if is_raid_door_goal(g) { return w.raid_door_goal_can_use(mut lvl, mut e, mut g) }
@@ -66,17 +91,22 @@ pub fn EntityWorld.raid_goal_can_use(mut w: EntityWorld, mut lvl: world.Level, m
     if n == "raid.patrol" {
         if w.game_time < g.last_check { return false }
         let s = raider_state_view(e)
-        return s.patrolling && e.mob.target.is_none() && e.passengers.is_empty() && s.patrol_target.is_some()
+        return s.patrolling && e.mob.target.is_none() && !w.has_controlling_passenger(e) && s.patrol_target.is_some()
     }
     if n == "raid.obtain_banner" {
         if w.cannot_pick_up_banner(e) { return false }
         let r = e.attribute(gameplay.ATTR_FOLLOW_RANGE)
+        let next: Vec<u32> = []
         for id in w.entities_in(e.bb.inflate(r, 8.0, r), e.id) {
             let .Some(o) = w.get(id) else { continue }
             if !(o.kind is .Item(_)) || !o.is_alive() || item_state(o.to_owned()).pickup_delay > 0 || !w.is_ominous_banner(item_stack(o.to_owned())) { continue }
+            if banner_unreachable_until(g.types, id) is .Some(until) {
+                if w.game_time < until {
+                    banner_cache_put(mut next, id, until)
+                    continue
+                }
+            }
             let target = (o.block_x(), o.block_y(), o.block_z())
-            let cached = g.timestamp == id && w.game_time < g.last_check
-            if cached { continue }
             if w.nav_create_path(mut lvl, mut e, target, 1) is .Some(p) {
                 if p.reached {
                     g.other = .Some(id)
@@ -84,29 +114,23 @@ pub fn EntityWorld.raid_goal_can_use(mut w: EntityWorld, mut lvl: world.Level, m
                     return true
                 }
             }
-            g.timestamp = id
-            g.last_check = w.game_time + 600
+            banner_cache_put(mut next, id, w.game_time + 600)
         }
+        g.types = next
         return false
     }
     if n == "raid.pathfind_to_raid" {
-        return e.mob.target.is_none() && e.passengers.is_empty() && w.has_active_raid(e) && !(w.raider_raid(e) is .Some(r) && r.is_over()) && !lvl.poi.is_village(block_pos_of(e))
+        return e.mob.target.is_none() && !w.has_controlling_passenger(e) && w.has_active_raid(e) && !(w.raider_raid(e) is .Some(r) && r.is_over()) && !lvl.poi.is_village(block_pos_of(e))
     }
     if n == "raid.move_through_village" {
-        if g.types.len() > 2 { let _ = g.types.remove(0) catch { std.NotFound { .. } => return false } }
+        if g.visited.len() > 2 { let _ = g.visited.remove(0) catch { std.NotFound { .. } => return false } }
         let valid = match w.raider_raid(e) {
             .Some(r) => r.active && !r.is_over(),
             .None => false,
         }
-        if !valid || e.mob.target.is_some() { return false }
-        let homes = lvl.poi.in_range([world.poi_type("home")], block_pos_of(e), 48, .Any)
-        let visited = g.types.clone()
-        let pool: Vec<world.PoiRecord> = []
-        for h in homes {
-            if !visited.contains(block_pos_key(h.pos).to_u32()) { pool.push(h) }
-        }
-        if pool.is_empty() { return false }
-        // `PoiManager.getRandom`: the list shuffled with the mob random, then the first.
+        if !valid { return false }
+        // `PoiManager.getRandom` shuffles every home in range with the mob random before it drops the visited ones.
+        let pool = lvl.poi.in_range([world.poi_type("home")], block_pos_of(e), 48, .Any)
         let i = pool.len()
         while i > 1 {
             let j = e.random.next_int_bound(i.to_i32()).to_u64()
@@ -115,8 +139,16 @@ pub fn EntityWorld.raid_goal_can_use(mut w: EntityWorld, mut lvl: world.Level, m
             pool[j] = tmp
             i -= 1
         }
-        g.wanted = v3(pool[0].pos.x.to_f64(), pool[0].pos.y.to_f64(), pool[0].pos.z.to_f64())
-        return true
+        let chosen: Option<core.BlockPos> = .None
+        for h in pool {
+            if !poi_visited(g.visited, h.pos) {
+                chosen = .Some(h.pos)
+                break
+            }
+        }
+        let .Some(home) = chosen else { return false }
+        g.wanted = v3(home.x.to_f64(), home.y.to_f64(), home.z.to_f64())
+        return e.mob.target.is_none()
     }
     if n == "raid.celebrate" {
         return e.is_alive() && e.mob.target.is_none() && (match w.raider_raid(e) {
@@ -172,7 +204,7 @@ pub fn EntityWorld.raid_goal_can_continue(mut w: EntityWorld, mut lvl: world.Lev
     if n == "raid.move_through_village" {
         if nav_is_done(e) { return false }
         let p = core.BlockPos { x: floor(g.wanted.x), y: floor(g.wanted.y), z: floor(g.wanted.z) }
-        return e.mob.target.is_none() && !block_closer_to_center(p, e.pos, e.width.to_f64() + g.distance.to_f64()) && !g.flag1
+        return e.mob.target.is_none() && !block_closer_to_center(p, e.pos, (e.width + g.distance).to_f64()) && !g.flag1
     }
     if n == "raid.celebrate" { return w.raid_goal_can_use(mut lvl, mut e, mut g) }
     if n == "raid.hold_ground" { return w.raid_goal_can_use(mut lvl, mut e, mut g) }
@@ -206,7 +238,7 @@ pub fn EntityWorld.raid_goal_start(mut w: EntityWorld, mut lvl: world.Level, mut
     }
     if n == "raid.obtain_banner" {
         let path = std.mem.take(mut g.path)
-        let _ = w.nav_move_to_path(mut lvl, mut e, path.clone(), 1.15)
+        let _ = w.nav_move_to_path(mut lvl, mut e, path.clone(), 1.15f32.to_f64())
         g.path = path
     } else if n == "raid.move_through_village" {
         e.living.no_action_time = 0
@@ -218,8 +250,6 @@ pub fn EntityWorld.raid_goal_start(mut w: EntityWorld, mut lvl: world.Level, mut
         nav_stop(mut e)
         let target = e.mob.target
         for id in w.raiders_near(e) { w.with_entity(id, { o => o.mob.target = target }) }
-    } else if n == "raid.crossbow" {
-        e.set_aggressive(true)
     }
 }
 
@@ -244,7 +274,7 @@ pub fn EntityWorld.raid_goal_stop(mut w: EntityWorld, mut lvl: world.Level, mut 
         g.other = .None
     } else if n == "raid.move_through_village" {
         let p = core.BlockPos { x: floor(g.wanted.x), y: floor(g.wanted.y), z: floor(g.wanted.z) }
-        if block_closer_to_center(p, e.pos, g.distance.to_f64()) { g.types.push(block_pos_key(p).to_u32()) }
+        if block_closer_to_center(p, e.pos, g.distance.to_f64()) { g.visited.push(p) }
     } else if n == "raid.celebrate" {
         set_raider_celebrating(mut e, false)
     } else if n == "raid.hold_ground" {
@@ -264,9 +294,7 @@ pub fn EntityWorld.raid_goal_stop(mut w: EntityWorld, mut lvl: world.Level, mut 
         if e.mob.using_item {
             stop_using_item(mut e)
             set_crossbow_charging(mut e, false)
-            let s = raider_state(mut e)
-            s.crossbow_charged = false
-            put_raider_state(mut e, s)
+            // getUseItem() is empty after stopUsingItem, so vanilla's reset of its charge does nothing.
         }
     }
 }
@@ -372,12 +400,16 @@ pub fn EntityWorld.raid_goal_tick(mut w: EntityWorld, mut lvl: world.Level, mut 
     if n == "raid.move_through_village" {
         if !nav_is_done(e) { return }
         let c = v3(floor(g.wanted.x).to_f64() + 0.5, floor(g.wanted.y).to_f64(), floor(g.wanted.z).to_f64() + 0.5)
-        let next = w.default_pos_towards(mut lvl, mut e, 16, 7, c, 0.31415927) ?? (w.default_pos_towards(mut lvl, mut e, 8, 7, c, 1.5707964) ?? v3(std.f64.NAN, 0.0, 0.0))
-        if std.f64.is_nan(next.x) {
+        let near = w.default_pos_towards(mut lvl, mut e, 16, 7, c, 0.31415927)
+        let next: Option<core.Vec3> = match near {
+            .Some(p) => .Some(p),
+            .None => w.default_pos_towards(mut lvl, mut e, 8, 7, c, 1.5707964),
+        }
+        let .Some(p) = next else {
             g.flag1 = true
             return
         }
-        let _ = w.nav_move_to(mut lvl, mut e, next.x, next.y, next.z, g.speed)
+        let _ = w.nav_move_to(mut lvl, mut e, p.x, p.y, p.z, g.speed)
         return
     }
     if n == "raid.celebrate" {
@@ -390,7 +422,7 @@ pub fn EntityWorld.raid_goal_tick(mut w: EntityWorld, mut lvl: world.Level, mut 
     }
     if n == "raid.hold_ground" {
         let .Some(t) = w.mob_target(e) else { return }
-        if e.pos.distance_to_sqr(t.pos) > g.radius.to_f64() {
+        if e.pos.distance_to_sqr(t.pos) > (g.radius * g.radius).to_f64() {
             look_at_with(mut e, t.pos.x, t.eye_y, t.pos.z, 30.0, 30.0)
             if e.random.next_int_bound(50) == 0 { w.play_ambient_sound(mut e) }
         } else {
@@ -453,11 +485,12 @@ priv fn EntityWorld.recruit_nearby(mut w: EntityWorld, mut lvl: world.Level, e: 
         if is_raider_type(o.type_id) && !w.has_active_raid(o.to_owned()) && can_join_raid(o.to_owned()) { ids.push(id) }
     }
     let .Some(i) = w.raids.index(r.id) else { return }
+    let leader_health = e.health()
     for id in ids {
         let raid = w.raids.list[i].clone()
         let .Some(ov) = w.take(id) else { continue }
         let o = ov
-        w.raid_join(mut lvl, mut raid, raid.groups_spawned, o, .None, true)
+        w.raid_join_with(mut lvl, mut raid, raid.groups_spawned, o, .None, true, .Some((e.id, leader_health)))
         w.raids.list[i] = raid
     }
 }
@@ -476,7 +509,7 @@ pub fn find_patrol_target(mut e: Entity) {
 pub fn EntityWorld.raider_pick_up_banner(mut w: EntityWorld, mut e: Entity, item_id: i32) {
     let .Some(r) = w.raider_raid(e) else { return }
     let wave = raider_state_view(e).wave
-    if r.leader(wave).is_some() { return }
+    if !r.active || r.leader(wave).is_some() { return }
     let .Some(iv) = w.take(item_id) else { return }
     let item = iv
     let st = item_stack(item)
@@ -486,9 +519,10 @@ pub fn EntityWorld.raider_pick_up_banner(mut w: EntityWorld, mut e: Entity, item
         let chance = e.mob.equipment.drop_chances[SLOT_HEAD]
         if std.f32.max(e.random.next_float() - 0.1f32, 0.0) < chance { w.spawn_at_location(e, current, 0.0) }
     }
-    w.item_picked_up_by_entity(world_st.thrower, st, w.loot_info_of(e))
-    w.out.push(.ToTrackers { entity: item.id, and_self: false, event: .TakeItem { item: item.id, collector: e.id, amount: st.count } })
+    w.item_picked_up_by_entity(world_st.thrower, st.clone(), w.loot_info_of(e))
+    let amount = st.count
     e.set_item_slot(SLOT_HEAD, st)
+    w.out.push(.ToTrackers { entity: item.id, and_self: false, event: .TakeItem { item: item.id, collector: e.id, amount } })
     item.discard()
     w.put(item)
     if w.raids.index(r.id) is .Some(i) {
@@ -520,7 +554,7 @@ priv fn EntityWorld.crossbow_attack_tick(mut w: EntityWorld, mut lvl: world.Leve
     if sees != saw { g.time = 0 }
     if sees { g.time += 1 } else { g.time -= 1 }
     let dist = e.pos.distance_to_sqr(t.pos)
-    let move_needed = (dist > g.radius.to_f64() || g.time < 5) && g.time2 == 0
+    let move_needed = (dist > (g.radius * g.radius).to_f64() || g.time < 5) && g.time2 == 0
     if move_needed {
         g.time3 -= 1
         if g.time3 <= 0 {
@@ -536,21 +570,16 @@ priv fn EntityWorld.crossbow_attack_tick(mut w: EntityWorld, mut lvl: world.Leve
     look_at_with(mut e, t.pos.x, t.eye_y, t.pos.z, 30.0, 30.0)
     if g.variant == 0 {
         if !move_needed {
-            e.mob.using_item = true
-            e.mob.use_ticks = 0
-            e.queued_game_events.push(vanilla.id.game_event.ITEM_INTERACT_START)
+            w.start_using_item(mut e, weapon_in_offhand(e, vanilla.id.item.CROSSBOW))
             g.variant = 1
             set_crossbow_charging(mut e, true)
         }
     } else if g.variant == 1 {
         if !e.mob.using_item { g.variant = 0 }
-        // `CrossbowItem.getChargeDuration` without Quick Charge: 25 ticks.
-        if e.mob.use_ticks >= 25 {
+        // getTicksUsingItem is 0 and getUseItem empty (25 ticks) while not using.
+        if e.mob.using_item && e.mob.use_ticks >= w.mob_crossbow_charge_duration(mut e) {
+            w.mob_crossbow_release_tick(mut e)
             stop_using_item(mut e)
-            w.crossbow_loaded_sound(e)
-            let s = raider_state(mut e)
-            s.crossbow_charged = true
-            put_raider_state(mut e, s)
             g.variant = 2
             g.time2 = 20 + e.random.next_int_bound(20)
             set_crossbow_charging(mut e, false)
@@ -559,42 +588,9 @@ priv fn EntityWorld.crossbow_attack_tick(mut w: EntityWorld, mut lvl: world.Leve
         g.time2 -= 1
         if g.time2 == 0 { g.variant = 3 }
     } else if g.variant == 3 && sees {
-        w.pillager_shoot(mut lvl, mut e, t)
+        w.mob_crossbow_attack(mut e, t)
         g.variant = 0
     }
 }
 
-/// `CrossbowAttackMob.performCrossbowAttack` with one arrow (`CrossbowItem.shootProjectile`).
-priv fn EntityWorld.pillager_shoot(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, t: TargetInfo) {
-    let s = raider_state(mut e)
-    let charged = s.crossbow_charged
-    s.crossbow_charged = false
-    put_raider_state(mut e, s)
-    if charged { w.crossbow_shoot(mut e, t) }
-    e.living.no_action_time = 0
-}
-
-/// The shot of `CrossbowAttackMob.performCrossbowAttack` with one arrow (`CrossbowItem.shootProjectile`)
-/// from a charged crossbow.
-pub fn EntityWorld.crossbow_shoot(mut w: EntityWorld, mut e: Entity, t: TargetInfo) {
-    let a = w.new_arrow(vanilla.id.entity_type.ARROW, e.pos.x, e.eye_y() - 0.1f32.to_f64(), e.pos.z, component.Stack.of(vanilla.id.item.ARROW, 1), .Some(e.item_in_slot(SLOT_MAINHAND)))
-    set_projectile_owner(mut a, e.id, e.uuid, false)
-    // `CrossbowItem.createProjectile`.
-    let st = arrow_state(a)
-    st.sound_event = "minecraft:item.crossbow.hit"
-    set_arrow_state(mut a, st)
-    let xd = t.pos.x - e.pos.x
-    let zd = t.pos.z - e.pos.z
-    let d = std.f64.sqrt(xd * xd + zd * zd)
-    let yd = t.pos.y + (t.bb.max_y - t.bb.min_y) * 0.3333333333333333 - a.pos.y + d * 0.2f32.to_f64()
-    // `Vector3f.normalize` in float.
-    let fx = xd.to_f32()
-    let fy = yd.to_f32()
-    let fz = zd.to_f32()
-    let inv = 1.0f32 / std.f32.sqrt(fx * fx + fy * fy + fz * fz)
-    let uncertainty = (14 - w.env.difficulty * 4).to_f32()
-    shoot(mut a, (fx * inv).to_f64(), (fy * inv).to_f64(), (fz * inv).to_f64(), 1.6, uncertainty)
-    w.add(a)
-    w.out.push(.Near { x: e.pos.x, y: e.pos.y, z: e.pos.z, range: 16.0, except: 0, event: .Sound { sound: sound_named("minecraft:item.crossbow.shoot"), source: sound_source("hostile"), pos: e.pos, volume: 1.0, pitch: 1.0, seed: .None } })
-}
 

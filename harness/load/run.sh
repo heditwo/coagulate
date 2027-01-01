@@ -81,8 +81,20 @@ for server in "${servers[@]}"; do
   kill "$sampler" 2>/dev/null || true
   printf '%s\n' "$runner_status" > "$out/$server.exit"
   if (( runner_status != 0 )); then status=1; fi
-  compose logs --no-color "$server" > "$out/$server.log" 2>&1 || true
-  compose stop "$server" >/dev/null
+  stop_status=0
+  touch "$out/$server.log.incomplete"
+  compose stop "$server" >/dev/null || stop_status=$?
+  if compose logs --no-color "$server" > "$out/$server.log" 2>&1 &&
+      (( stop_status == 0 )) &&
+      python3 -m harness.compose_log "$out/$server.log" "$server"; then
+    rm "$out/$server.log.incomplete"
+  fi
+  if (( stop_status != 0 )); then
+    status=$stop_status
+    break
+  fi
 done
-python3 -m harness.load.report "$out" "$stages" "${servers[@]}" || status=1
+if ! python3 -m harness.load.report "$out" "$stages" "${servers[@]}" && (( status == 0 )); then
+  status=1
+fi
 exit "$status"

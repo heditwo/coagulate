@@ -35,8 +35,7 @@ def summon(probes):
             steps.append({"rcon": f"forceload add {x} {z}"})
             chunks.add((x >> 4, z >> 4))
     # Newly forced chunks can accept summons before their entities are visible to selectors.
-    steps.append({"wait_ticks": 40})
-    steps.append({"rcon": "tick freeze", "expect": "The game is frozen"})
+    steps.extend(plan.freeze_steps())
     steps.append({"rcon": "time query gametime"})
     for probe in probes:
         coords = " ".join(map(str, probe["pos"]))
@@ -81,8 +80,6 @@ def observations(scenario, owners, result):
         command, output = step["input"], step.get("output")
         if command.startswith("tick step ") and output != f"Stepping {command.split()[-1]} tick(s)":
             raise ValueError(f"invalid tick step reply at step {index}")
-        if command == "tick freeze" and output != "The game is frozen":
-            raise ValueError("summon clock did not freeze")
         if command.startswith("summon "):
             prefix = "Summoned new "
             if not isinstance(output, str) or not output.startswith(prefix) or not output[len(prefix):].strip():
@@ -97,7 +94,7 @@ def observations(scenario, owners, result):
                 raise ValueError(f"unreadable clock at step {index}")
             if base is None:
                 base = clock
-            if clock != base + tick:
+            if base != plan.FREEZE_TIME or clock != base + tick:
                 raise ValueError(f"wrong clock at step {index}, expected tick {tick}")
         if index not in owners or not command.startswith("data get entity "):
             continue

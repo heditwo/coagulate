@@ -17,11 +17,13 @@ class SummonReads(unittest.TestCase):
                                   "tag": "parity_0", "nbt": '{Tags:["parity_0"]}'}}]
         self.steps = plan.expected(parity_summon.summon(self.rows)[0])
         self.result = dict(server="java-ref", scenario="summon", bots={}, steps=self.steps)
-        tick = 91
+        tick = plan.FREEZE_TIME
         for step in self.steps:
             command = str(step["input"])
             reply = step.get("expect")
-            if command.startswith("gamerule "):
+            if step["kind"] == "freeze_at":
+                reply = plan.frozen_reply(tick)
+            elif command.startswith("gamerule "):
                 _, key, value = command.split()
                 reply = f"Game rule {key} is now set to {value}"
             elif command.startswith("forceload"):

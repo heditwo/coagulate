@@ -6,6 +6,7 @@ namespace entity
 
 @derive(Copy, Eq, Show)
 pub enum VillageBehavior {
+    ValidateLocalPoi { memory: u32 }
     AcquirePoi { filter: PoiFilter, memory: u32, validate: u32, adult_only: bool, event: i8 }
     AssignProfession
     ResetProfession
@@ -38,11 +39,11 @@ priv fn RetryMarker.mark(mut m: RetryMarker, mut random: core.LegacyRandom, time
     m.next = time + m.delay.to_i64()
 }
 
-priv fn poi_filter_test(f: PoiFilter, kind: u32) -> bool {
+priv fn poi_filter_test(data: loot.RegistryData, f: PoiFilter, kind: u32) -> bool {
     match f {
         .Home => kind == world.poi_type("home"),
         .Meeting => kind == world.poi_type("meeting"),
-        .AcquirableBy(prof) => profession_can_acquire(prof, kind),
+        .AcquirableBy(prof) => profession_can_acquire_in(data, prof, kind),
     }
 }
 
@@ -54,11 +55,13 @@ priv fn EntityWorld.valid_bed(mut w: EntityWorld, mut lvl: world.Level, p: core.
 
 pub fn global(p: core.BlockPos) -> MemoryValue { .Global(GlobalPos { dimension: "minecraft:overworld", pos: p }) }
 
+pub fn EntityWorld.local_poi(w: EntityWorld, p: core.BlockPos) -> MemoryValue { .Global(GlobalPos { dimension: w.env.dimension.clone(), pos: p }) }
+
 priv fn dist_sqr_i(a: core.BlockPos, b: core.BlockPos) -> f64 { core.Vec3i { x: a.x, y: a.y, z: a.z }.dist_sqr(core.Vec3i { x: b.x, y: b.y, z: b.z }) }
 
 /// `Vec3i.hashCode` spread and masked as in a `HashMap` of 16 buckets.
 priv fn block_pos_bucket(p: (i32, i32, i32)) -> u32 {
-    let h = (p.1 + p.2 * 31) * 31 + p.0
+    let h = core.block_pos_hash(p)
     (h ^ (h.to_u32() >> 16).to_i32()).to_u32() & 15
 }
 
@@ -128,7 +131,7 @@ priv fn EntityWorld.acquire_poi(mut w: EntityWorld, mut lvl: world.Level, mut e:
     let center = block_pos_of(e)
     let found: Vec<world.PoiRecord> = []
     for r in lvl.poi.in_range([], center, 48, .HasSpace) {
-        if !poi_filter_test(filter, r.kind) { continue }
+        if !poi_filter_test(w.loot_registries, filter, r.kind) { continue }
         let cached: Option<u64> = .None
         for i in 0..n.retries.len() {
             if n.retries[i].pos == r.pos { cached = .Some(i) }
@@ -149,16 +152,11 @@ priv fn EntityWorld.acquire_poi(mut w: EntityWorld, mut lvl: world.Level, mut e:
         sorted.insert(at, r) catch { std.NotFound { .. } => continue }
     }
     let candidates: Vec<world.PoiRecord> = []
-    for r in sorted {
-        if candidates.len() >= 5 { break }
-        if filter == .Home && !w.valid_bed(mut lvl, r.pos) {
-            candidates.push(world.PoiRecord { pos: r.pos, kind: r.kind, free_tickets: -1 })
-            continue
-        }
-        candidates.push(r)
+    // Occupied beds count against the five nearest POIs.
+    for i in 0..std.num.min(sorted.len(), 5) {
+        let r = sorted[i]
+        if filter != .Home || w.valid_bed(mut lvl, r.pos) { candidates.push(r) }
     }
-    // The bed filter of vanilla runs after `limit(5)`; the marked records only count for the limit.
-    candidates.retain { r => r.free_tickets >= 0 }
     let path = w.path_to_pois(mut lvl, mut e, candidates)
     let reached = match path {
         .Some(p) => p.reached,
@@ -168,7 +166,7 @@ priv fn EntityWorld.acquire_poi(mut w: EntityWorld, mut lvl: world.Level, mut e:
         let t = core.BlockPos { x: p.target.0, y: p.target.1, z: p.target.2 }
         if lvl.poi.type_at(t).is_some() {
             let _ = lvl.poi.acquire(t)
-            b.memories.set(memory, global(t))
+            b.memories.set(memory, w.local_poi(t))
             if event != 0 { w.entity_event(e, event) }
             n.retries.clear()
         }
@@ -204,6 +202,13 @@ pub fn block_pos_key(p: core.BlockPos) -> i64 { ((p.x.to_i64() & 67108863) << 38
 /// The triggers of the village one-shot behaviors.
 pub fn EntityWorld.village_one_shot(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut b: Brain, mut n: BehaviorNode, k: VillageBehavior, time: i64) -> bool {
     match k {
+        .ValidateLocalPoi { memory } => {
+            let .Some(g) = global_pos_memory(b, memory) else { return false }
+            // The shared validator can only inspect the current level's POI storage.
+            if g.dimension != w.env.dimension { return false }
+            let local = one_shot(.ValidateNearbyPoi { memory }, [])
+            w.behavior_try_start(mut lvl, mut e, mut b, mut local, time)
+        },
         .AcquirePoi { filter, memory, adult_only, event, .. } => w.acquire_poi(mut lvl, mut e, mut b, mut n, time, filter, memory, adult_only, event),
         .AssignProfession => {
             let .Some(g) = global_pos_memory(b, mem("potential_job_site")) else { return false }
@@ -212,7 +217,7 @@ pub fn EntityWorld.village_one_shot(mut w: EntityWorld, mut lvl: world.Level, mu
             b.memories.set(mem("job_site"), .Global(g.clone()))
             w.entity_event(e, vanilla.entity_event.VILLAGER_HAPPY)
             let d = villager_data(e)
-            if d.profession != profession("none") { return true }
+            if d.profession != profession("none") || g.dimension != w.env.dimension { return true }
             if lvl.poi.type_at(g.pos) is .Some(kind) {
                 if profession_for_job_site(kind) is .Some(p) {
                     set_villager_data(mut e, VillagerData { kind: d.kind, profession: p, level: d.level })
@@ -242,7 +247,7 @@ pub fn EntityWorld.village_one_shot(mut w: EntityWorld, mut lvl: world.Level, mu
                 if !is_villager(o) || !o.is_alive() { continue }
                 let .Some(ob) = o.brain else { continue }
                 let .Some(og) = global_pos_memory(ob, mem("job_site")) else { continue }
-                if og.pos != g.pos || !profession_holds_job_site(villager_data(o).profession, kind) { continue }
+                if og != g || !profession_holds_job_site(villager_data(o).profession, kind) { continue }
                 let other_xp = villager_state_view(o).xp
                 // `selectWinner`: the first one wins only with strictly more XP.
                 if winner_xp > other_xp {
@@ -270,8 +275,10 @@ pub fn EntityWorld.village_one_shot(mut w: EntityWorld, mut lvl: world.Level, mu
                 let .Some(ov) = w.take(id) else { break }
                 let o = ov
                 let ob = std.mem.take(mut o.brain) ?? Brain {}
-                if !ob.memories.has(mem("job_site")) { set_walk_and_look_block(mut ob, g.pos, speed, 1) }
-                ob.memories.set(mem("potential_job_site"), global(g.pos))
+                if !ob.memories.has(mem("job_site")) {
+                    set_walk_and_look_block(mut ob, g.pos, speed, 1)
+                    ob.memories.set(mem("potential_job_site"), w.local_poi(g.pos))
+                }
                 o.brain = .Some(ob)
                 w.put(o)
                 break
@@ -364,9 +371,10 @@ pub fn EntityWorld.section_closest_to_village(w: EntityWorld, poi: world.PoiStor
     let best = s
     let best_d = dist
     let found = false
-    for x in s.0 - radius..s.0 + radius + 1 {
+    // `Cursor3D` walks x fastest, then y, then z; the first minimum wins.
+    for z in s.2 - radius..s.2 + radius + 1 {
         for y in s.1 - radius..s.1 + radius + 1 {
-            for z in s.2 - radius..s.2 + radius + 1 {
+            for x in s.0 - radius..s.0 + radius + 1 {
                 let d = poi.sections_to_village(x, y, z)
                 if d < dist && (!found || d < best_d) {
                     best = (x, y, z)
@@ -448,7 +456,7 @@ pub fn EntityWorld.village_stop(mut w: EntityWorld, mut lvl: world.Level, mut e:
     match k {
         .GoToPotentialJobSite { .. } => {
             if global_pos_memory(b, mem("potential_job_site")) is .Some(g) {
-                if lvl.poi.exists_at(g.pos) { let _ = lvl.poi.release(g.pos) }
+                if g.dimension == w.env.dimension && lvl.poi.exists_at(g.pos) { let _ = lvl.poi.release(g.pos) }
             }
             b.memories.erase(mem("potential_job_site"))
         },

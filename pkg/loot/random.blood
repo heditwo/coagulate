@@ -203,18 +203,38 @@ pub struct RandomSequences {
     pub include_world_seed: bool = true
     pub include_sequence_id: bool = true
     pub sequences: Map<str, Random> = Map.new()
+    /// SavedData.isDirty: only a draw from a sequence (DirtyMarkingRandomSource) sets it; reset,
+    /// clear and new defaults do not. A new RandomSequences is dirty (SavedDataStorage.set).
+    pub dirty: bool = true
+    /// The state of each taken sequence, to see at `put` whether it drew.
+    lent: Map<str, Random> = Map.new()
+}
+
+priv fn same_state(a: Random, b: Random) -> bool {
+    a.legacy == b.legacy && a.xoroshiro == b.xoroshiro && a.lo == b.lo && a.hi == b.hi
+        && a.have_gaussian == b.have_gaussian && a.next_gaussian == b.next_gaussian
 }
 
 /// RandomSequences.get: takes the sequence of a key out, made from the world seed on first use.
 /// Put it back with `put` after use.
 pub fn RandomSequences.take(mut s: RandomSequences, key: str, world_seed: i64) -> Random {
-    if s.sequences.remove(key) is .Some(r) { return r }
-    let seed = (if s.include_world_seed { world_seed } else { 0 }) ^ s.salt.to_i64()
-    if s.include_sequence_id { return Random.for_sequence(seed, key) }
-    Random.for_sequence_without_key(seed)
+    let r = match s.sequences.remove(key) {
+        .Some(found) => found,
+        .None => {
+            let seed = (if s.include_world_seed { world_seed } else { 0 }) ^ s.salt.to_i64()
+            if s.include_sequence_id { Random.for_sequence(seed, key) } else { Random.for_sequence_without_key(seed) }
+        },
+    }
+    s.lent.insert(key.clone(), r)
+    r
 }
 
 pub fn RandomSequences.put(mut s: RandomSequences, key: str, move r: Random) {
+    let drew = match s.lent.remove(key) {
+        .Some(before) => !same_state(before, r),
+        .None => true,
+    }
+    if drew { s.dirty = true }
     s.sequences.insert(key.clone(), r)
 }
 
@@ -254,37 +274,50 @@ priv fn optional_bool(c: nbt.Compound, key: str, fallback: bool) -> Option<bool>
     }
 }
 
-priv fn source_seed_pair(t: nbt.Tag) -> Option<(i64, i64)> {
+/// Codec.LONG on an NBT number: Number.longValue, where a float or double goes through the (long)
+/// cast.
+priv fn codec_long(t: nbt.Tag) -> Option<i64> {
     match t {
-        .LongArray { value } => if value.len() == 2 { .Some((value[0], value[1])) } else { .None },
-        .List { items, .. } => {
-            if items.len() != 2 { return .None }
-            let .Some(lo) = items[0].as_i64() else { return .None }
-            let .Some(hi) = items[1].as_i64() else { return .None }
-            .Some((lo, hi))
-        },
-        _ => .None,
+        .Float { value } => .Some(core.java_d2l(value.to_f64())),
+        .Double { value } => .Some(core.java_d2l(value)),
+        _ => t.as_i64(),
     }
 }
 
-/// Reads the content of data/minecraft/random_sequences.dat as vanilla's RandomSequences.CODEC
-/// does; an invalid record answers .None.
-pub fn RandomSequences.from_nbt(data: nbt.Compound) -> Option<RandomSequences> {
-    let salt: i32 = match data.get("salt") {
-        .Some(.Int { value }) => value,
+/// Xoroshiro128PlusPlus.CODEC: Codec.LONG_STREAM with exactly two longs, from a long array or any
+/// collection of numbers (NbtOps.getStream).
+priv fn source_seed_pair(t: nbt.Tag) -> Option<(i64, i64)> {
+    let items: Vec<nbt.Tag> = match t {
+        .List { items, .. } => items.clone(),
+        .LongArray { value } => value.map { v => nbt.Tag.Long { value: v } },
+        .IntArray { value } => value.map { v => nbt.Tag.Int { value: v } },
+        .ByteArray { value } => value.map { v => nbt.Tag.Byte { value: v.to_i8() } },
         _ => return .None,
     }
+    if items.len() != 2 { return .None }
+    let lo = codec_long(items[0].clone())?
+    let hi = codec_long(items[1].clone())?
+    .Some((lo, hi))
+}
+
+/// Reads the content of data/minecraft/random_sequences.dat as vanilla's RandomSequences.CODEC
+/// does; an invalid record answers .None. A bad entry of "sequences" is skipped, and a later entry
+/// with the same identifier replaces the earlier one, in the order of vanilla's CompoundTag.
+pub fn RandomSequences.from_nbt(data: nbt.Compound) -> Option<RandomSequences> {
+    let .Some(salt_tag) = data.get("salt") else { return .None }
+    let .Some(salt) = component.java_int_value(salt_tag.to_owned()) else { return .None }
     let .Some(include_world_seed) = optional_bool(data, "include_world_seed", true) else { return .None }
     let .Some(include_sequence_id) = optional_bool(data, "include_sequence_id", true) else { return .None }
     let .Some(contents) = data.get_compound("sequences") else { return .None }
     let sequences: Map<str, Random> = Map.new()
-    for e in contents.entries() {
-        let .Some(id) = component.parse_identifier(e.key) else { return .None }
-        let .Some(seq) = e.value.as_compound() else { return .None }
-        let .Some(source) = seq.get("source") else { return .None }
-        let .Some((lo, hi)) = source_seed_pair(source) else { return .None }
-        if sequences.get_view(id).is_some() { return .None }
+    let entries = contents.entries()
+    for n in component.java_key_order(contents.clone()) {
+        let e = entries[n].clone()
+        let .Some(id) = component.parse_identifier(e.key) else { continue }
+        let .Some(seq) = e.value.as_compound() else { continue }
+        let .Some(source) = seq.get("source") else { continue }
+        let .Some((lo, hi)) = source_seed_pair(source.to_owned()) else { continue }
         sequences.insert(id, Random.from_xoroshiro(lo, hi))
     }
-    .Some(RandomSequences { salt, include_world_seed, include_sequence_id, sequences })
+    .Some(RandomSequences { salt, include_world_seed, include_sequence_id, sequences, dirty: false })
 }

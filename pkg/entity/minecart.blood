@@ -14,6 +14,8 @@ pub struct MinecartState {
     pub push: core.Vec3 = ZERO
     /// MinecartTNT; -1 when it is not primed.
     pub tnt_fuse: i32 = -1
+    /// `MinecartTNT.ignitionSource`: who set the cart off (not saved).
+    pub ignition: Option<AttackerInfo> = .None
     pub explosion_power: f32 = 4.0
     pub explosion_speed_factor: f32 = 1.0
     /// MinecartHopper.
@@ -28,6 +30,12 @@ pub struct MinecartState {
 
 pub fn is_minecart_class(cls: str) -> bool { cls.starts_with("Minecart") }
 
+/// `AbstractMinecart.getDefaultDisplayOffset`: 6, with the chest (8) and hopper (1) overrides.
+pub fn default_display_offset(type_id: u32) -> i32 {
+    let cls = vanilla.entity.entity_class(type_id) ?? ""
+    if cls == "MinecartChest" { 8 } else if cls == "MinecartHopper" { 1 } else { 6 }
+}
+
 /// `new Minecart...(type, level)`.
 pub fn EntityWorld.new_minecart(mut w: EntityWorld, type_id: u32) -> Entity {
     let e = w.new_entity(type_id)
@@ -36,8 +44,7 @@ pub fn EntityWorld.new_minecart(mut w: EntityWorld, type_id: u32) -> Entity {
     e.data.define(vanilla_data_id(type_id, "DATA_ID_DAMAGE"), DataValue.Float(0.0))
     e.data.define(vanilla_data_id(type_id, "DATA_ID_CUSTOM_DISPLAY_BLOCK"), DataValue.OptionalBlockState(0))
     let cls = vanilla.entity.entity_class(type_id) ?? ""
-    let offset: i32 = if cls == "MinecartTNT" || cls == "MinecartSpawner" || cls == "MinecartChest" || cls == "MinecartFurnace" || cls == "MinecartCommandBlock" { 8 } else if cls == "MinecartHopper" { 1 } else { 6 }
-    e.data.define(vanilla_data_id(type_id, "DATA_ID_DISPLAY_OFFSET"), DataValue.Int(offset))
+    e.data.define(vanilla_data_id(type_id, "DATA_ID_DISPLAY_OFFSET"), DataValue.Int(default_display_offset(type_id)))
     if cls == "MinecartFurnace" {
         e.data.define(vanilla_data_id(type_id, "DATA_ID_FUEL"), DataValue.Boolean(false))
     }
@@ -197,6 +204,16 @@ priv fn EntityWorld.move_along_track(mut w: EntityWorld, mut lvl: world.Level, m
     }
     let pow = jmin(2.0, m.horizontal_distance())
     e.delta = v3(pow * xd / length, m.y, pow * zd / length)
+    // A riding player's keys nudge a slow cart and release the brake of an unpowered rail.
+    if e.passengers.get_cloned(0) is .Some(first) {
+        if w.player_ride(first) is .Some(ride) && w.player_by_id(first) is .Some(p) {
+            let intent = ride.input.move_intent(p.y_rot)
+            if intent.length_sqr() > 0.0 && intent.normalize().length_sqr() > 0.0 && e.delta.horizontal_distance_sqr() < 0.01 {
+                e.delta = e.delta.add3(intent.x * 0.001, 0.0, intent.z * 0.001)
+                halt = false
+            }
+        }
+    }
     if halt {
         if e.delta.horizontal_distance() < 0.03 { e.delta = ZERO } else { e.delta = e.delta.multiply3(0.5, 0.0, 0.5) }
     }
@@ -275,6 +292,14 @@ priv fn EntityWorld.minecart_move(mut w: EntityWorld, mut lvl: world.Level, mut 
     if dy < 0.0 { e.fall_distance -= dy }
     e.fall_distance = e.fall_distance * fall_distance_multiplier(e).to_f64()
     w.minecart_fall(mut lvl, mut bcx, mut e)
+    // `checkFallDamage`: the block under the cart takes the landing (riders fall with the cart).
+    if e.on_ground && e.fall_distance > 0.0 {
+        let at = w.on_pos(mut lvl, e, 0.2f32)
+        let state = block(mut lvl, at.0, at.1, at.2)
+        let fd = e.fall_distance
+        w.block_fall_on(mut lvl, mut bcx, mut e, state, at, fd)
+        w.hit_ground_game_event(mut lvl, e, state)
+    }
     check_fall_damage(mut e)
 }
 
@@ -356,13 +381,43 @@ pub fn EntityWorld.tick_minecart(mut w: EntityWorld, mut lvl: world.Level, mut b
     if e.type_id == vanilla.id.entity_type.SPAWNER_MINECART { w.spawner_minecart_tick(mut lvl, mut e) }
 }
 
-/// `OldMinecartBehavior.pushAndPickupEntities` without riding (entities that ride start
-/// riding when players and mobs exist in pkg/entity).
+/// `OldMinecartBehavior.pushAndPickupEntities`: a fast rideable cart picks up the mobs it meets
+/// (not iron golems or carts) while it is empty, and pushes the others; a slow or other cart only
+/// pushes carts. TODO(server): players are pushed by the fast cart too.
 priv fn EntityWorld.minecart_push_entities(mut w: EntityWorld, mut e: Entity) {
+    let pickup = e.type_id == vanilla.id.entity_type.MINECART && e.delta.horizontal_distance_sqr() >= 0.01
     let hitbox = e.bb.inflate(0.2f32.to_f64(), 0.0, 0.2f32.to_f64())
+    if e.type_id == vanilla.id.entity_type.MINECART && e.delta.horizontal_distance_sqr() >= 0.01 {
+        for id in w.entities_in(hitbox, e.id) {
+            let .Some(o) = w.take(id) else { continue }
+            let other = o
+            if is_pushable(other) {
+                let picks = other.type_id != vanilla.id.entity_type.IRON_GOLEM && !(other.kind is .Minecart(_)) && e.passengers.is_empty() && other.vehicle.is_none()
+                if picks {
+                    // `startRiding(cart)`: the rider stands and joins the cart's passengers, unless
+                    // its boarding cooldown runs.
+                    if can_ride(other) {
+                        other.data.set(data_pose(), DataValue.Pose(POSE_STANDING))
+                        other.vehicle = .Some(e.id)
+                        e.passengers.push(other.id)
+                        w.leash_after_start_riding(mut other)
+                        w.game_event_by(vanilla.id.game_event.ENTITY_MOUNT, e.pos, .Some(other.id), .None)
+                    }
+                } else if other.kind is .Minecart(_) {
+                    minecart_push(mut other, mut e)
+                } else if other.kind is .Boat(_) {
+                    boat_push(mut other, mut e)
+                } else {
+                    push_entities(mut other, mut e)
+                }
+            }
+            w.put(other)
+        }
+        return
+    }
     for id in w.entities_in(hitbox, e.id) {
         let .Some(o) = w.take(id) else { continue }
-        if !e.passengers.contains(id) && is_pushable(o) && o.kind is .Minecart(_) {
+        if !e.passengers.contains(id) && is_pushable(o) && o.kind is .Minecart(_) && (!pickup || w.teams_allow_push(e, o)) {
             minecart_push(mut o, mut e)
         }
         w.put(o)

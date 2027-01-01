@@ -28,8 +28,7 @@ def scenario(probes):
     seed = probe["details"]["loot_seed"]
     source, sink = f"{x} {y} {z}", f"{x + 3} {y} {z}"
     query = f"data get block {sink}"
-    steps = [{"rcon": f"forceload add {x} {z}"}, {"wait_ticks": 40},
-             {"rcon": "tick freeze", "expect": "The game is frozen"},
+    steps = [{"rcon": f"forceload add {x} {z}"}, *plan.freeze_steps(),
              {"rcon": "time query gametime"}, placement(x, y, z, block), placement(x + 3, y, z, "minecraft:barrel"),
              {"rcon": f"execute if block {source} {block}", "expect": "Test passed"},
              {"rcon": query, "note": "before"},
@@ -68,7 +67,7 @@ def observations(case, owners, result):
             raise ValueError(f"wrong loot reply at step {record['step']}")
         if record["phase"] != "prelude" and record["input"] == "time query gametime":
             clocks.append(plan.game_time(record.get("output")))
-    if len(clocks) != 2 or clocks[0] is None or clocks[0] != clocks[1]:
+    if clocks != [plan.FREEZE_TIME, plan.FREEZE_TIME]:
         raise ValueError("loot roll outside frozen window")
     fields = {field: records[i] for i, (_, _, field) in owners.items()}
     probe, tick, _ = next(iter(owners.values()))

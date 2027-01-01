@@ -73,6 +73,8 @@ pub enum Deferred {
 
 pub struct Reactor {
     auth: coagulate.online.Auth = coagulate.online.Auth {}
+    /// The disconnect reason of a joined connection that closed, for the game's lost-connection log.
+    leave_reasons: Map<u64, str> = Map.new()
     settings: Settings
     status: coagulate.session.StatusInfo
     conns: Map<u64, Conn> = Map.new()
@@ -96,6 +98,8 @@ pub struct Reactor {
     packet_errors: Vec<str> = []
     handler_errors: Vec<str> = []
     warnings: Vec<(str, str)> = []
+    /// All log lines in the order they were written: level (0 info, 1 warn, 2 error), thread, message.
+    log_entries: Vec<(u8, str, str)> = []
     /// Vanilla numbers its threads; the RCON listener is #1.
     next_thread: u64 = 2
     /// DedicatedServer's console handler: stdin lines waiting for the game thread.
@@ -130,6 +134,20 @@ pub fn close_fd(fd: i32) needs { std.sys.Net } {
 /// same timeout is 600 * 50 ms of monotonic time.
 pub const LOGIN_TIMEOUT_NS: u64 = 600 * 50_000_000
 
+fn note_info(mut r: Reactor, thread: str, message: str) {
+    r.log_entries.push((0, thread.clone(), message.clone()))
+    r.logs.push((thread.clone(), message.clone()))
+}
+
+fn note_warn(mut r: Reactor, thread: str, message: str) {
+    r.log_entries.push((1, thread.clone(), message.clone()))
+    r.warnings.push((thread.clone(), message.clone()))
+}
+
+fn note_error(mut r: Reactor, thread: str, message: str) {
+    r.log_entries.push((2, thread.clone(), message.clone()))
+}
+
 pub fn loggable_address(c: Conn) -> str {
     if c.peer_ip.is_empty() { return "local" }
     if c.log_ips { "/${c.peer_ip}:${c.peer_port}" } else { "IP hidden" }
@@ -160,6 +178,10 @@ pub fn server_disconnect_log(c: Conn) -> Option<str> {
     if c.game.disconnect_announced || !c.game.disconnect_explicit || !login_phase(c.game) { return .None }
     let .Some(reason) = c.game.disconnect_reason else { return .None }
     .Some("Disconnecting ${login_user_name(c)}: ${reason}")
+}
+
+fn note_leave(mut r: Reactor, token: u64, c: Conn) {
+    if c.game.disconnect_reason is .Some(text) { r.leave_reasons.insert(token, text.clone()) }
 }
 
 pub fn lost_connection_log(c: Conn) -> Option<str> {
@@ -302,10 +324,10 @@ fn Reactor.close_game(mut r: Reactor) {
 /// Closes the socket. The caller has removed `c` from the table, so this runs once per socket.
 priv fn hang_up(mut r: Reactor, mut poll: std.sys.Poller, c: Conn) needs { std.sys.Poll, std.sys.Net } {
     if c.kind == .Rcon {
-        r.logs.push(("RCON Client /${c.peer_ip} #${c.thread_no}", "Thread RCON Client /${c.peer_ip} shutting down"))
+        note_info(mut r, "RCON Client /${c.peer_ip} #${c.thread_no}", "Thread RCON Client /${c.peer_ip} shutting down")
     } else {
         if lost_connection_log(c) is .Some(line) {
-            r.logs.push(("Server thread", line))
+            note_info(mut r, "Server thread", line)
         }
         r.close_game()
     }
@@ -454,12 +476,12 @@ priv fn process_rcon(mut r: Reactor, token: u64, mut c: Conn, requests: std.sync
 fn settle(mut r: Reactor, mut poll: std.sys.Poller, token: u64, move c: Conn) needs { std.sys.Poll, std.sys.Net } {
     let conn = c
     if !conn.game.failed_packet.is_empty() {
-        r.packet_errors.push(std.mem.take(mut conn.game.failed_packet))
+        note_error(mut r, "Netty Server IO", "Error sending packet clientbound/${std.mem.take(mut conn.game.failed_packet)}")
     }
-    for line in move std.mem.take(mut conn.game.handler_errors) { r.handler_errors.push(line) }
-    for line in move std.mem.take(mut conn.game.info_logs) { r.logs.push(("Server thread", line)) }
+    for line in move std.mem.take(mut conn.game.handler_errors) { note_error(mut r, "Server thread", line) }
+    for line in move std.mem.take(mut conn.game.info_logs) { note_info(mut r, "Server thread", line) }
     if server_disconnect_log(conn) is .Some(line) {
-        r.logs.push(("Server thread", line))
+        note_info(mut r, "Server thread", line)
         conn.game.disconnect_announced = true
     }
     if !conn.closed && conn.outbox.len() > 0 {
@@ -472,7 +494,7 @@ fn settle(mut r: Reactor, mut poll: std.sys.Poller, token: u64, move c: Conn) ne
     }
     if conn.closed {
         if conn.joined {
-            if conn.kicked { r.deferred.push_back(.Kick { conn: token }) } else { r.deferred.push_back(.Leave { conn: token }) }
+            if conn.kicked { r.deferred.push_back(.Kick { conn: token }) } else { note_leave(mut r, token, conn); r.deferred.push_back(.Leave { conn: token }) }
         } else if conn.preparing_spawn {
             r.deferred.push_back(.CancelSpawn { conn: token })
         }
@@ -497,7 +519,7 @@ fn settle(mut r: Reactor, mut poll: std.sys.Poller, token: u64, move c: Conn) ne
         }
         if !ok {
             if conn.joined {
-                if conn.kicked { r.deferred.push_back(.Kick { conn: token }) } else { r.deferred.push_back(.Leave { conn: token }) }
+                if conn.kicked { r.deferred.push_back(.Kick { conn: token }) } else { note_leave(mut r, token, conn); r.deferred.push_back(.Leave { conn: token }) }
             } else if conn.preparing_spawn {
                 r.deferred.push_back(.CancelSpawn { conn: token })
             }
@@ -570,7 +592,7 @@ fn register_client(mut r: Reactor, mut poll: std.sys.Poller, fd: i32, kind: Kind
     r.accepted += 1
     let thread_no = if kind == .Rcon {
         r.next_thread += 1
-        r.logs.push(("RCON Listener #1", "Thread RCON Client /${peer_ip} started"))
+        note_info(mut r, "RCON Listener #1", "Thread RCON Client /${peer_ip} started")
         r.next_thread - 1
     } else {
         0
@@ -642,6 +664,7 @@ priv fn on_reply(mut r: Reactor, mut poll: std.sys.Poller, move reply: coagulate
             }
             settle(mut r, mut poll, conn, move held)
         },
+        .FetchProfile(fetch) => r.auth.profile_fetches.push(fetch),
         .BanChange(change) => r.policy.bans.apply(change),
         .LoginAccess(access) => r.policy.access = access,
         .Packs(packs) => r.policy.packs = packs,
@@ -649,13 +672,15 @@ priv fn on_reply(mut r: Reactor, mut poll: std.sys.Poller, move reply: coagulate
             let compression = if r.policy.compression_threshold >= 0 { protocol.Compression.with_threshold(r.policy.compression_threshold) } else { protocol.Compression.disabled() }
             let _ = coagulate.session.build_assets(compression, body, mut r.assets)
         },
-        .Status { secure, sample } => {
+        .Status { online, secure, sample } => {
+            r.status.snapshot_online = .Some(online.to_i32())
             r.status.secure = secure
             r.status.sample = sample.clone()
         },
         .Players { online, max } => {
-            r.status.sample.clear()
-            r.status.online_players = online
+            // Login and legacy ping use live counts. Modern ping keeps the last complete status.
+            if r.status.snapshot_online.is_none() { r.status.snapshot_online = .Some(r.status.online_players) }
+            r.status.online_players = online.to_i32()
             r.status.max_players = max
         },
         .Send { conn, bytes, close } => {
@@ -711,7 +736,7 @@ priv fn kick_rate_limited(mut r: Reactor, mut poll: std.sys.Poller) needs { std.
             continue
         }
         let average = conn.game.rate.average_received()
-        r.warnings.push(("Server thread", "Player exceeded rate-limit (sent ${average} packets per second)"))
+        note_warn(mut r, "Server thread", "Player exceeded rate-limit (sent ${average} packets per second)")
         let reason = coagulate.game.translated("disconnect.exceeded_packet_rate")
         conn.game.disconnect_reason = .Some(coagulate.session.component_text(reason.tag))
         let state = conn.game.state
@@ -779,7 +804,13 @@ fn sweep(mut r: Reactor, mut poll: std.sys.Poller, now: u64) needs { std.sys.Pol
     for token in expired {
         if r.conns.remove(token) is .Some(c) {
             let conn = c
+            if conn.kind == .Game && conn.game.disconnect_reason.is_none() {
+                // Netty's ReadTimeoutHandler fires Connection.exceptionCaught, which disconnects
+                // with the timeout reason without sending a packet.
+                conn.game.disconnect_reason = .Some(vanilla.lang.format("disconnect.timeout", []))
+            }
             if conn.joined {
+                note_leave(mut r, token, conn)
                 r.deferred.push_back(.Leave { conn: token })
             } else if conn.preparing_spawn {
                 r.deferred.push_back(.CancelSpawn { conn: token })
@@ -802,7 +833,7 @@ fn flush_requests(mut r: Reactor, requests: std.sync.Channel<coagulate.tick.Requ
                     r.deferred.push_front(next)
                     return
                 }
-                let request = if next is .Kick { coagulate.tick.Request.Kick { conn } } else if next is .CancelSpawn { coagulate.tick.Request.CancelSpawn { conn } } else { coagulate.tick.Request.Leave { conn } }
+                let request = if next is .Kick { coagulate.tick.Request.Kick { conn } } else if next is .CancelSpawn { coagulate.tick.Request.CancelSpawn { conn } } else { coagulate.tick.Request.Leave { conn, reason: r.leave_reasons.remove(conn) } }
                 match requests.try_send(request) {
                     .Ok(()) => continue,
                     .Err(.Full { item: _ }) => {
@@ -999,18 +1030,11 @@ pub fn run(
         }
         flush_requests(mut r, requests)
         resume_reads(mut r, mut poll)
-        for name in move std.mem.take(mut r.packet_errors) {
-            coagulate.log.error("Netty Server IO", "Error sending packet clientbound/${name}")
-        }
-        for line in move std.mem.take(mut r.handler_errors) {
-            coagulate.log.error("Server thread", line)
-        }
-        for (thread, message) in move std.mem.take(mut r.logs) {
-            coagulate.log.info(thread, message)
-        }
-        for (thread, message) in move std.mem.take(mut r.warnings) {
-            coagulate.log.warn(thread, message)
-        }
+        flush_log_entries(mut r)
+        let _ = std.mem.take(mut r.logs)
+        let _ = std.mem.take(mut r.warnings)
+        let _ = std.mem.take(mut r.packet_errors)
+        let _ = std.mem.take(mut r.handler_errors)
     }
     if r.stdin_watching {
         std.sys.Poll.deregister(mut poll, 0) ?? ()
@@ -1019,10 +1043,21 @@ pub fn run(
     let completion = std.sys.Thread.join(move tick_thread)
     finish_tick(mut r, mut poll, replies, requests, move completion)
     close_all(mut r, mut poll)
-    for (thread, message) in move std.mem.take(mut r.logs) {
-        coagulate.log.info(thread, message)
-    }
-    for (thread, message) in move std.mem.take(mut r.warnings) {
-        coagulate.log.warn(thread, message)
+    flush_log_entries(mut r)
+    let _ = std.mem.take(mut r.logs)
+    let _ = std.mem.take(mut r.warnings)
+    let _ = std.mem.take(mut r.packet_errors)
+    let _ = std.mem.take(mut r.handler_errors)
+}
+
+priv fn flush_log_entries(mut r: Reactor) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    for (level, thread, message) in move std.mem.take(mut r.log_entries) {
+        if level == 0 {
+            coagulate.log.info(thread, message)
+        } else if level == 1 {
+            coagulate.log.warn(thread, message)
+        } else {
+            coagulate.log.error(thread, message)
+        }
     }
 }

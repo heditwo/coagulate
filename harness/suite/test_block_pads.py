@@ -39,7 +39,10 @@ def compact_lane(rows):
                 for y, spec in ((64, "stone"), (65, "sand strict")):
                     add(record, input=f"setblock {x} {y} {z} minecraft:{spec}", output=f"Changed the block at {x}, {y}, {z}")
                 add(record, input=f"execute if block {x} 65 {z} minecraft:sand", output="Test passed")
-        elif record["input"] not in ("setblock 8 65 8 minecraft:sand strict", "execute if block 8 65 8 minecraft:sand"):
+                add(record, input=f"setblock {x + 4} 67 {z} minecraft:barrier",
+                    output=f"Changed the block at {x + 4}, 67, {z}")
+        elif record["input"] not in ("setblock 8 65 8 minecraft:sand strict", "execute if block 8 65 8 minecraft:sand",
+                                     "setblock 12 67 8 minecraft:barrier"):
             add(record)
     return result | {"steps": steps}
 

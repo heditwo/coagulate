@@ -51,6 +51,12 @@ exit 44
         for value in ("0", "1"):
             self.launch(42, **dict.fromkeys(switches, value))
 
+    def test_session_is_validated_before_fetch(self):
+        for value in ("smoke", "walk"):
+            self.launch(42, CLIENT_SESSION=value, CLIENT_SELF="1")
+        for value in ("Walk", "walk ", "0", "walk smoke"):
+            self.launch(2, CLIENT_SESSION=value)
+
     def test_project_lock_precedes_fetch_and_releases_on_failure(self):
         with lock_project("client-test", self.root):
             self.launch(75)
@@ -63,13 +69,16 @@ exit 44
 
     def test_failed_setup_and_cleanup(self):
         for failure, expected in (("render", 11), ("rm", 12), ("volume", 13), ("down", 1),
-                                  ("volume down", 13), ("", 0), ("proxy", 0), ("proxy-stop", 1),
+                                  ("volume down", 13), ("", 0), ("warning", 1), ("blank", 1),
+                                  ("other", 1), ("stderr", 0), ("proxy", 0), ("proxy-stop", 1),
                                   ("proxy-log", 1), ("proxy-rm", 1), ("proxy-move", 1), ("proxy-extra", 1)):
             with self.subTest(failure=failure), TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 script = root / "harness/vanilla_client/run.sh"
                 script.parent.mkdir(parents=True)
                 script.write_bytes(Path(__file__).with_name("run.sh").read_bytes())
+                helper = Path(__file__).parents[1] / "compose_log.py"
+                (root / "harness/compose_log.py").write_bytes(helper.read_bytes())
                 (root / "server.properties").write_text("online-mode=false\n")
                 traced = failure.startswith("proxy")
                 if failure == "proxy-move":
@@ -83,6 +92,7 @@ python3() {
     case "$*" in
         *lock_folder*) echo "$HOME" ;;
         *config.render*) echo "$HOME"; if [[ $FAIL == render ]]; then return 11; fi ;;
+        *harness.compose_log*) command python3 "$@" ;;
         *vanilla_client.summary*) echo "summary $4" >> "$HOME/calls"; return "$4" ;;
         *) echo fixture ;;
     esac
@@ -100,7 +110,14 @@ docker() {
         *" stop "*" proxy-java-ref") if [[ $FAIL == proxy-stop ]]; then return 16; fi ;;
         *" logs "*" proxy-java-ref") if [[ $FAIL == proxy-log ]]; then return 17; fi ;;
         *" rm -sf proxy-java-ref") if [[ $FAIL == proxy-rm ]]; then return 18; fi ;;
-        *" logs "*) echo log ;;
+        *" logs "*)
+            case "$FAIL" in
+                warning) echo "WARN[0000] Compose warning" >&2 ;;
+                blank) echo "java-ref-1  |  " ;;
+                other) echo "coagulate-1  | output" ;;
+                stderr) echo "java-ref-1  | output" >&2 ;;
+                *) echo "java-ref-1  | output" ;;
+            esac ;;
     esac
 }
 export -f python3 docker
@@ -113,13 +130,14 @@ bash "$1"
                     continue
                 text = calls.read_text()
                 self.assertEqual(text.count(" down -v"), 1)
-                started = traced or failure in ("", "down")
+                started = failure not in ("rm", "volume", "volume down")
                 self.assertEqual(" up " in text, started)
                 self.assertEqual("summary" in text, started)
                 if started:
                     self.assertTrue(text.endswith(f"summary {expected}\n"))
-                if traced:
                     lane = root / "scratch/harness/client-runs/latest/java-ref"
+                    self.assertEqual((lane / "server-log-error.txt").exists(), failure in ("warning", "blank", "other"))
+                if traced:
                     folder = "proxy/java-ref" if failure == "proxy-move" else "traces"
                     self.assertEqual((lane / folder / "session.jsonl").read_text(), "recording\n")
                     if failure == "proxy-extra":

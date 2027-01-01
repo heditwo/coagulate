@@ -11,8 +11,9 @@ from .records import read_json
 from .scenario import CACHE
 from .trace import step_frames
 
+MENU_SEND = {"container_button_click", "rename_item"}
 ACTION_PACKETS = {"attack", "interact", "punch", "use_item", "use_item_on", "player_action",
-                  "set_creative_mode_slot", "set_carried_item", "container_click", "container_close"}
+                  "set_creative_mode_slot", "set_carried_item", "container_click", "container_close"} | MENU_SEND
 
 
 @cache
@@ -33,6 +34,8 @@ def expected_actions(kind, args, sequence):
         return [("punch", None)]
     if kind == "use_item":
         return [("use_item", (0, sequence))]
+    if kind == "send":
+        return [(args[0], args[1])]
     if kind == "click":
         return [("container_click", tuple(args))]
     if kind == "dig":
@@ -82,7 +85,7 @@ def click_windows(path):
                     world.containers.pop(world.open_window, None)
             elif frame["dir"] == "c2s" and name == "container_close":
                 world.open_window = 0
-            elif frame["dir"] == "c2s" and name == "container_click":
+            elif frame["dir"] == "c2s" and (name == "container_click" or name in MENU_SEND):
                 window = world.open_window
                 menu = world.containers.get(window)
                 if menu and menu["slots"]:
@@ -159,10 +162,17 @@ def interaction_targets(path, target_uuid=None):
     return targets
 
 
+@cache
+def menu_packet_id(name):
+    path = CACHE / "datagen/26.4.1/generated/reports/packets.json"
+    return read_json(path.read_text())["play"]["serverbound"]["minecraft:" + name]["protocol_id"]
+
+
 def action(frame, windows=None):
     name = frame["name"]
     reader = Reader(bytes.fromhex(frame["hex"]))
-    if reader.varint() != SB["play", name]:
+    packet_id = menu_packet_id(name) if name in MENU_SEND else SB["play", name]
+    if reader.varint() != packet_id:
         raise DecodeError("Wrong packet ID")
     if name == "container_click":
         window, state = reader.varint(), reader.varint()
@@ -171,6 +181,16 @@ def action(frame, windows=None):
         value = window, reader.short(), reader.byte(), reader.varint()
         if reader.varint() != 0 or reader.ubyte() != 0:
             raise DecodeError("Unexpected joinkit slot or cursor prediction")
+    elif name in MENU_SEND:
+        window, _ = (windows or {}).get(frame["seq"], (0, 0))
+        if not window:
+            raise DecodeError("Expected an open menu")
+        if name == "rename_item":
+            value = [["string", reader.string()]]
+        else:
+            if reader.varint() != window:
+                raise DecodeError("Wrong button menu")
+            value = [["varint", window], ["varint", reader.varint()]]
     elif name == "set_carried_item":
         value = reader.short()
     elif name == "set_creative_mode_slot":
@@ -221,7 +241,8 @@ def missing_actions(path, records, player, *, target_uuid=None):
         kind = row["kind"]
         if kind in ("swap_hands", "release_use", "punch", "use_item"):
             name, args = row["input"], []
-        elif kind in ("click", "dig", "drop", "close", "slot", "hold", "place", "use_on", "interact", "attack"):
+        elif (kind in ("click", "dig", "drop", "close", "slot", "hold", "place", "use_on", "interact", "attack")
+              or kind == "send" and row["input"][1] in MENU_SEND):
             name, *args = row["input"]
         else:
             continue
@@ -234,9 +255,9 @@ def missing_actions(path, records, player, *, target_uuid=None):
     if names.intersection(("attack", "interact")):
         names.update(("attack", "interact"))
     try:
-        windows = click_windows(path) if "container_click" in names else None
+        windows = click_windows(path) if "container_click" in names or names & MENU_SEND else None
     except DecodeError:
-        return [index for index in expected if records[index]["kind"] == "click"]
+        return [index for index in expected if records[index]["kind"] in ("click", "send")]
     try:
         targets = interaction_targets(path, target_uuid) if "interact" in names else {}
     except (DecodeError, ValueError, KeyError):

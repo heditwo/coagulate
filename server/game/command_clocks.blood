@@ -1,0 +1,140 @@
+// The world clocks and timelines that commands read: a dimension type's default clock, a
+// timeline's ticks and period count, and the time markers that timelines register on a clock
+// (ServerClockManager, Timeline, ClockTimeMarker).
+namespace coagulate.game
+
+/// One time marker registered on a clock by a timeline.
+priv struct ClockTimeMarker {
+    id: str
+    ticks: i64
+    /// The timeline's period in ticks; without one, a marker is an absolute time.
+    period: Option<i64>
+    show_in_commands: bool
+}
+
+priv fn is_known_clock(clock: str) -> bool {
+    clock == OVERWORLD_NAME || clock == END_CLOCK_NAME
+}
+
+priv fn World.clock_total_ticks(w: World, clock: str) -> i64 {
+    if clock == OVERWORLD_NAME { w.core.clock } else if clock == END_CLOCK_NAME { w.core.end_clock.ticks } else { 0 }
+}
+
+/// ServerClockInstance.setTotalTicks: replace the ticks, clear the partial tick and broadcast.
+priv fn World.store_clock_total(mut w: World, clock: str, ticks: i64) {
+    if clock == OVERWORLD_NAME {
+        w.core.clock = ticks
+        w.core.clock_partial = 0.0
+    } else if clock == END_CLOCK_NAME {
+        w.core.end_clock.ticks = ticks
+        w.core.end_clock.partial = 0.0
+    } else { return }
+    w.broadcast_clock_change(clock)
+}
+
+/// ClockTimeMarker.resolveTimeToMoveTo for a timeline with a period: the next tick that has
+/// the marker, in the period that starts at totalTicks (wrapping at the long range as Java).
+@overflow(wrap)
+priv fn resolve_marker_forward(total: i64, period: i64, ticks: i64) -> i64 {
+    let from = total % period
+    let duration = ticks - from
+    if duration > 0 { total + duration } else { total + period + duration }
+}
+
+/// Every marker that the timelines on a clock register, as Timeline.registerTimeMarkers does.
+priv fn clock_markers(data: loot.RegistryData, clock: str) -> Vec<ClockTimeMarker> {
+    let out: Vec<ClockTimeMarker> = []
+    for timeline_id in loot.registry_ids_in(data.clone(), "timeline") {
+        let .Some(tag) = loot.data_tag_in(data.clone(), "timeline", timeline_id.clone()) else { continue }
+        let .Some(root) = tag.as_compound() else { continue }
+        let .Some(tl_clock) = root.get_str("clock") else { continue }
+        if tl_clock != clock { continue }
+        let raw_period = root.get_i64("period_ticks")
+        let period: Option<i64> = if raw_period is .Some(p) && p > 0 { .Some(p) } else { .None }
+        let .Some(markers) = root.get_compound("time_markers") else { continue }
+        for e in markers.entries() {
+            let ticks: i64 = if e.value.as_i64() is .Some(v) { v } else if e.value.as_compound() is .Some(c) { c.get_i64("ticks") ?? 0 } else { continue }
+            let show = false
+            if e.value.as_compound() is .Some(c) {
+                if c.get("show_in_commands") is .Some(flag) && (flag.as_i64() ?? 0) != 0 { show = true }
+            }
+            out.push(ClockTimeMarker { id: e.key.clone(), ticks, period: period.clone(), show_in_commands: show })
+        }
+    }
+    out
+}
+
+/// DimensionType.defaultClock: the default world clock of the level's dimension type.
+pub fn World.default_clock_of(w: World, dimension: str) -> Option<str> {
+    let .Some(li) = w.level_index(dimension) else { return .None }
+    let type_name = w.levels[li].level.dimension.type_name.clone()
+    let data = w.gameplay.loot_registries.clone()
+    let .Some(tag) = loot.data_tag_in(data, "dimension_type", type_name) else { return .None }
+    let .Some(root) = tag.as_compound() else { return .None }
+    if root.get_str("default_clock") is .Some(clock) { return .Some(clock.to_owned()) }
+    .None
+}
+
+/// Timeline.getCurrentTicks, getPeriodCount and clock of one timeline.
+pub fn World.clock_timeline(w: World, id: str) -> Option<(str, i64, i64)> {
+    let data = w.gameplay.loot_registries.clone()
+    let .Some(tag) = loot.data_tag_in(data, "timeline", loot.with_ns(id)) else { return .None }
+    let .Some(root) = tag.as_compound() else { return .None }
+    let .Some(clock_name) = root.get_str("clock") else { return .None }
+    let clock = clock_name.to_owned()
+    let total = w.clock_total_ticks(clock.clone())
+    let raw_period = root.get_i64("period_ticks")
+    if raw_period is .Some(period) && period > 0 {
+        let current = total % period
+        let repetitions: i64 = (total / period).to_i32().to_i64()
+        return .Some((clock, current, repetitions))
+    }
+    .Some((clock, total, 0))
+}
+
+/// ServerClockManager.commandTimeMarkersForClock: the ids of the markers on the clock that
+/// show in commands.
+pub fn World.clock_command_markers(w: World, clock: str) -> Vec<str> {
+    let data = w.gameplay.loot_registries.clone()
+    let out: Vec<str> = []
+    for marker in clock_markers(data, clock) {
+        if !marker.show_in_commands { continue }
+        if out.contains(marker.id.clone()) { continue }
+        out.push(marker.id.clone())
+    }
+    out.sort()
+    out
+}
+
+/// ServerClockManager.moveToTimeMarker: 0 no such marker, 1 already there, 2 moved.
+pub fn World.move_to_clock_marker(mut w: World, clock: str, marker: str) -> u8 {
+    if !is_known_clock(clock) { return 0 }
+    let data = w.gameplay.loot_registries.clone()
+    let wanted = loot.with_ns(marker)
+    let found: Option<ClockTimeMarker> = .None
+    for m in clock_markers(data, clock) {
+        if m.id == wanted {
+            found = .Some(m.clone())
+            break
+        }
+    }
+    let .Some(m) = found else {
+        w.broadcast_clock_change(clock)
+        return 0
+    }
+    let total = w.clock_total_ticks(clock.clone())
+    let occurs = match m.period {
+        .None => m.ticks == total,
+        .Some(period) => m.ticks == total % period,
+    }
+    if occurs {
+        w.broadcast_clock_change(clock)
+        return 1
+    }
+    let target = match m.period {
+        .None => m.ticks,
+        .Some(period) => resolve_marker_forward(total, period, m.ticks),
+    }
+    w.store_clock_total(clock, target)
+    2
+}

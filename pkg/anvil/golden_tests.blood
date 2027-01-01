@@ -34,7 +34,7 @@ priv fn overworld(world: str) -> str {
 /// new region and a read again.
 priv fn check_region_file(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, RegionFault, ChunkFault, nbt.Error, nbt.EncodeError, CompressFault } {
     let r = read_region(path)?
-    assert r.faults().len() == 0
+    assert region_faults(r).len() == 0
     let copy = Region.new()
     let count: u64 = 0
     for i in r.chunks() {
@@ -45,12 +45,12 @@ priv fn check_region_file(path: str) -> u64 needs { std.sys.Fs } fails { std.sys
         assert nbt.encode_named(d.name, d.tag)? == plain
         let root = r.read(i, ReadOptions {})?
         let .Some(c) = root else { continue }
-        let _ = copy.write(i, c, .Zlib, r.timestamp(i))?
+        let _ = copy.write(i, c, .Zlib, region_timestamp(r, i))?
         let back = copy.read(i, ReadOptions {})?
         assert back == root
         count += 1
     }
-    let reopened = Region.parse(copy.into_bytes())?
+    let reopened = Region.parse(region_bytes(copy))?
     assert reopened.chunks() == r.chunks()
     count
 }
@@ -73,6 +73,7 @@ test "golden: the typed chunk model keeps every field" {
         let .Some(world) = world_dir("java-ref") else { return }
         let checked: u64 = 0
         let full: u64 = 0
+        let same_order_missed: u64 = 0
         for path in mca_files("${overworld(world)}/region") {
             let r = read_region(path)?
             for i in r.chunks() {
@@ -86,11 +87,17 @@ test "golden: the typed chunk model keeps every field" {
                     full += 1
                 }
                 assert chunk.to_nbt().equivalent(root)
+                // The written chunk has vanilla's key order too (HashMap buckets and put order).
+                let ours = nbt.encode_named("", component.java_ordered(nbt.Tag.Compound { value: chunk.to_nbt() }))?
+                let theirs = nbt.encode_named("", nbt.Tag.Compound { value: root.clone() })?
+                if ours != theirs { same_order_missed += 1 }
                 checked += 1
             }
         }
         assert checked == 1024
         assert full >= 36
+        if same_order_missed > 0 { let _ = dbg("chunks not in vanilla key order: $same_order_missed") }
+        assert same_order_missed == 0
     }
 }
 
@@ -157,7 +164,7 @@ test "golden: blocks, biomes, light and heightmaps of the lab chunks" {
     }
 }
 
-test "golden: entities and points of interest" {
+test "golden: entities" {
     provide { std.sys.Host } {
         let .Some(world) = world_dir("java-ref") else { return }
         let er = read_region("${overworld(world)}/entities/r.0.0.mca")?
@@ -165,24 +172,45 @@ test "golden: entities and points of interest" {
             std.test.fail_msg("no entity chunk")
             return
         }
-        let ec = EntityChunk.from_nbt(root.clone())?
-        assert ec.x == 0 && ec.z == 0
-        assert ec.entities.len() == 2
-        assert ec.entities[0].get_str("id") == .Some("minecraft:armor_stand")
-        assert ec.to_nbt().equivalent(root)
+        assert root.get_i64("DataVersion") == .Some(DATA_VERSION.to_i64())
+        let .Some(pos) = root.get("Position") else { fail missing("Position") }
+        assert pos.to_owned() == nbt.Tag.IntArray { value: [0, 0] }
+        let entities = take_compounds(mut root, "Entities", "")?
+        assert entities.len() == 2
+        assert entities[0].get_str("id") == .Some("minecraft:armor_stand")
+    }
+}
 
-        let pr = read_region("${overworld(world)}/poi/r.0.0.mca")?
-        let .Some(proot) = pr.read(0, ReadOptions {})? else {
-            std.test.fail_msg("no poi chunk")
-            return
+test "golden: saved data of the lab world" {
+    provide { std.sys.Host } {
+        let .Some(world) = world_dir("java-ref") else { return }
+        for name in ["world_gen_settings", "weather", "world_clocks", "chunk_tickets", "game_rules"] {
+            let dir = if name == "chunk_tickets" { overworld(world) } else { world.clone() }
+            let bytes = std.sys.Fs.read("$dir/data/minecraft/$name.dat")?
+            let file = read_gzip_nbt(bytes, nbt.Options.file())?
+            let back = read_gzip_nbt(write_gzip_nbt(file.name, file.tag)?, nbt.Options.file())?
+            assert back.name == file.name
+            assert back.tag == file.tag
+            let .Some(root) = file.tag.as_compound() else { fail missing(name) }
+            let .Some(data) = root.get_compound("data") else { fail missing("data") }
+            if name == "world_gen_settings" {
+                assert data.get_i64("seed") == .Some(123456789)
+                assert data.get_i64("generate_structures") == .Some(0)
+            } else if name == "world_clocks" {
+                let .Some(clock) = data.get_compound("minecraft:overworld") else { fail missing("minecraft:overworld") }
+                assert clock.get_i64("total_ticks").is_some()
+            } else if name == "chunk_tickets" {
+                let .Some(tickets) = data.get_list("tickets") else { fail missing("tickets") }
+                let forced: u64 = 0
+                for ticket in tickets {
+                    let .Some(t) = ticket.as_compound() else { fail missing("ticket") }
+                    if t.get_str("type") == .Some("minecraft:forced") { forced += 1 }
+                }
+                assert forced == 36
+            } else if name == "game_rules" {
+                assert data.get_i64("minecraft:random_tick_speed") == .Some(3)
+            }
         }
-        let poi = PoiChunk.from_nbt(proot.clone())?
-        assert poi.sections.len() == 1
-        assert poi.sections[0].y == -4
-        assert poi.sections[0].records.len() == 2
-        assert poi.sections[0].records[0].kind == "minecraft:meeting"
-        assert poi.sections[0].records[0].free_tickets == 32
-        assert poi.to_nbt().equivalent(proot)
     }
 }
 
@@ -207,6 +235,9 @@ test "golden: level.dat" {
             return
         }
         assert level.to_nbt().equivalent(data)
+        let ours = nbt.encode_named("", component.java_ordered(nbt.Tag.Compound { value: level.to_nbt() }))?
+        let theirs = nbt.encode_named("", nbt.Tag.Compound { value: data.to_owned() })?
+        assert ours == theirs
     }
 }
 
@@ -258,15 +289,13 @@ test "export: rewrite java-ref through anvil" {
                             chunk.set_block(8, -59, 8, BlockState.new("minecraft:diamond_block"))
                         }
                         chunk.to_nbt()
-                    } else if folder == "entities" {
-                        EntityChunk.from_nbt(root)?.to_nbt()
                     } else {
-                        PoiChunk.from_nbt(root)?.to_nbt()
+                        root
                     }
                     let kind: Compression = if i % 2 == 1 && !zlib_only { .Lz4 } else { .Zlib }
-                    let _ = fresh.write(i, rewritten, kind, r.timestamp(i))?
+                    let _ = fresh.write(i, rewritten, kind, region_timestamp(r, i))?
                 }
-                std.sys.Fs.write(path, fresh.into_bytes())?
+                std.sys.Fs.write(path, region_bytes(fresh))?
             }
         }
         let level = read_level_dat(std.sys.Fs.read("$out/level.dat")?)?

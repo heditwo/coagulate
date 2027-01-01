@@ -20,7 +20,7 @@ class SummonTest(unittest.TestCase):
 
     def responses(self, scenario):
         steps = flat_steps(scenario)
-        tick = 42
+        tick = plan.FREEZE_TIME
         for step in steps:
             command = str(step["input"])
             if command.startswith("tick step"):
@@ -28,8 +28,6 @@ class SummonTest(unittest.TestCase):
                 step["output"] = f"Stepping {command.split()[-1]} tick(s)"
             if command == "time query gametime":
                 step["output"] = f"The game time is {tick} tick(s)"
-            if command == "tick freeze":
-                step["output"] = "The game is frozen"
             if command.startswith("summon "):
                 step["output"] = "Summoned new Pig"
             if command.startswith("execute if entity"):

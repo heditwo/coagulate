@@ -51,7 +51,8 @@ def check_comparison(batch, row, case, owners, results, observations):
     if not isinstance(differences, list) or not all(isinstance(d, dict) for d in differences):
         raise ValueError("Invalid command differences")
     observed = [d for d in differences if d.get("kind") == "observation"]
-    expected = [d for d in compare_runs.compare_steps(case["name"], results) if d["kind"] == "observation"]
+    expected = [compare_runs._brief(d) for d in compare_runs.compare_steps(case["name"], results)
+                if d["kind"] == "observation"]
     for diff in expected:
         if diff["key"].startswith(f"step {index} "):
             diff.update(probe_id=row["id"], phase="live", tick=0, observation=owners[index][2])

@@ -50,7 +50,7 @@ priv enum Direct {
 priv const CONDITION_TYPES: [str; 20] = [
     "inverted|!term:c", "any_of|!terms:cs", "all_of|!terms:cs", "random_chance|!chance:fp",
     "random_chance_with_enchanted_bonus|!unenchanted_chance:f !enchanted_chance !enchantment",
-    "entity_properties|?predicate !entity", "killed_by_player|", "entity_scores|!scores !entity",
+    "entity_properties|?predicate:ep !entity", "killed_by_player|", "entity_scores|!scores !entity",
     "match_block|", "match_tool|?predicate", "table_bonus|!enchantment !chances", "survives_explosion|",
     "damage_source_properties|?predicate", "location_check|?predicate", "weather_check|?raining:b ?thundering:b",
     "time_check|!clock ?period:i !value", "int_value_check|!value:ip !test", "float_value_check|!value:fp !test",
@@ -73,7 +73,7 @@ priv const INT_TYPES: [str; 23] = [
     "max|!inputs:ips", "min|!inputs:ips", "floor_mod|!left:ip !right:ip", "floor_div|!left:ip !right:ip",
     "mod|!left:ip !right:ip", "div|!left:ip !right:ip", "negate|!input:ip", "number_dispatcher|!cases ?default:ip",
     "pow|!base:ip !exponent:ip", "mul|!inputs:ips", "score|!target !score:s ?fallback:ip",
-    "storage|{!storage:id !path} ?fallback:fp", "add|!inputs:ips", "uniform|!min:ip !max:ip", "weighted_list|!distribution",
+    "storage|{!storage:id !path} ?fallback:ip", "add|!inputs:ips", "uniform|!min:ip !max:ip", "weighted_list|!distribution",
 ]
 
 priv const FUNCTION_TYPES: [str; 42] = [
@@ -180,8 +180,81 @@ pub fn particle_option_fields(particle: str) -> str {
     type_spec(PARTICLE_OPTION_FIELDS, class) ?? ""
 }
 
+/// LootPoolEntries: uniformFields are weight, quality, condition and modifier; expandable
+/// entries put expand first; composites have children and commonFields.
+priv const ENTRY_TYPES: [str; 9] = [
+    "empty|?weight:i ?quality:i ?condition:c ?modifier:lf",
+    "item|!name:id ?weight:i ?quality:i ?condition:c ?modifier:lf",
+    "loot_table|!value ?expand:b ?weight:i ?quality:i ?condition:c ?modifier:lf",
+    "dynamic|!name:id ?weight:i ?quality:i ?condition:c ?modifier:lf",
+    "tag|!items ?expand:b ?weight:i ?quality:i ?condition:c ?modifier:lf",
+    "slots|!slot_source:ss ?weight:i ?quality:i ?condition:c ?modifier:lf",
+    "alternatives|?children:entries ?condition:c ?modifier:lf",
+    "sequence|?children:entries ?condition:c ?modifier:lf",
+    "group|?children:entries ?condition:c ?modifier:lf",
+]
+
+/// EntitySubPredicates: the keys of an EntityPredicate (a dispatched map).
+priv const ENTITY_SUB_PREDICATES: [str; 25] = [
+    "entity_type", "location", "stepping_on", "movement_affected_by", "distance", "movement", "effects", "nbt",
+    "flags", "equipment", "periodic_tick", "vehicle", "passenger", "targeted_entity", "team", "slots", "components",
+    "predicates", "entity_tags", "type_specific/lightning", "type_specific/fishing_hook", "type_specific/player",
+    "type_specific/cube_mob", "type_specific/raider", "type_specific/sheep",
+]
+
+priv struct PredicateFrame {
+    map: nbt.Compound
+    order: Vec<u64>
+    next: u64 = 0
+}
+
+/// EntityPredicate.CODEC, Codec.dispatchedMap over minecraft:entity_sub_predicate_type: the first
+/// unknown key in decode order, also in the nested vehicle, passenger and targeted_entity
+/// predicates, with DFU's "missed input" text for each map around it. Iterative, so any SNBT
+/// depth works.
+priv fn entity_predicate(t: nbt.Tag) -> Result<(), DfuError> {
+    let .Some(root) = t.as_compound() else { return not_map(t) }
+    let frames: Vec<PredicateFrame> = [PredicateFrame { map: root.to_owned(), order: component.java_key_order(root.to_owned()) }]
+    while !frames.is_empty() {
+        let top = frames.len() - 1
+        if frames[top].next >= frames[top].order.len() {
+            let _ = try frames.pop()
+            continue
+        }
+        let entry = frames[top].map.entries()[frames[top].order[frames[top].next]].clone()
+        frames[top].next += 1
+        let id = parse_identifier(entry.key) ?? entry.key.clone()
+        let known = id.starts_with("minecraft:") && (ENTITY_SUB_PREDICATES.any { k => k == id[10..] })
+        if !known {
+            let m = "Unknown registry key in ResourceKey[minecraft:root / minecraft:entity_sub_predicate_type]: $id"
+            let msg = "$m; $m"
+            let i = frames.len()
+            while i > 0 {
+                i -= 1
+                msg.push(" missed input: ${nbt.snbt_text(nbt.Tag.compound(frames[i].map.clone()))}")
+            }
+            return bad(msg)
+        }
+        if id == "minecraft:vehicle" || id == "minecraft:passenger" || id == "minecraft:targeted_entity" {
+            match entry.value.as_compound() {
+                .Some(inner) => frames.push(PredicateFrame { map: inner.to_owned(), order: component.java_key_order(inner.to_owned()) }),
+                .None => {
+                    let msg = match not_map(entry.value.clone()) { .Err(e) => e.msg.clone(), .Ok(_) => "" }
+                    let i = frames.len()
+                    while i > 0 {
+                        i -= 1
+                        msg.push(" missed input: ${nbt.snbt_text(nbt.Tag.compound(frames[i].map.clone()))}")
+                    }
+                    return bad(msg)
+                },
+            }
+        }
+    }
+    .Ok(())
+}
+
 priv const TABLE_FIELDS: str = "?type ?random_sequence:id ?pools:pools ?modifier:lf"
-priv const POOL_FIELDS: str = "!entries:list ?condition:c ?modifier:lf !rolls:ip ?bonus_rolls:fp"
+priv const POOL_FIELDS: str = "!entries:entries ?condition:c ?modifier:lf !rolls:ip ?bonus_rolls:fp"
 
 // ---- Parsing ----
 
@@ -254,12 +327,17 @@ priv fn Reader.read_particle(mut r: Reader) -> Result<ParticleArg, Fail> {
 priv fn Reader.read_style(mut r: Reader) -> Result<Style, Fail> {
     let start = r.cursor
     let tag = r.read_tag_argument()?
+    // ParserBasedArgument.withCodec puts the reader back at the value before it fails.
     let .Some(c) = tag.as_compound() else {
+        r.cursor = start
         return .Err(r.fail_at(start, "argument.style.invalid", [.Str("Not a map: ${nbt.snbt_text(tag)}")]))
     }
     match style_from(c) {
         .Ok(s) => .Ok(s),
-        .Err(msg) => .Err(r.fail_at(start, "argument.style.invalid", [.Str(msg)])),
+        .Err(msg) => {
+            r.cursor = start
+            .Err(r.fail_at(start, "argument.style.invalid", [.Str(msg)]))
+        },
     }
 }
 
@@ -491,6 +569,16 @@ priv fn list_of(t: nbt.Tag, element_spec: str) -> Result<(), DfuError> {
     mark_partial(combined(errs))
 }
 
+/// LootPoolEntries.CODEC.listOf().
+priv fn entry_list(t: nbt.Tag) -> Result<(), DfuError> {
+    let .Some(items) = t.as_list() else { return not_list(t) }
+    let errs: Vec<DfuError> = []
+    for raw in items {
+        if dispatch(raw, "minecraft:loot_pool_entry_type", ENTRY_TYPES) is .Err(e) { errs.push(e) }
+    }
+    mark_partial(combined(errs))
+}
+
 priv fn decode_direct(t: nbt.Tag, codec: Direct) -> Result<(), DfuError> {
     match codec {
         .Table => {
@@ -576,6 +664,8 @@ priv fn field(v: nbt.Tag, kind: str) -> Result<(), DfuError> {
         "map" => if v.as_compound().is_some() { .Ok(()) } else { not_map(v) },
         "list" => if v.as_list().is_some() { .Ok(()) } else { not_list(v) },
         "pools" => list_of(v, POOL_FIELDS),
+        "entries" => entry_list(v),
+        "ep" => entity_predicate(v),
         _ => .Ok(()),
     }
 }

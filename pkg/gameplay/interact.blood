@@ -153,10 +153,11 @@ pub fn Game.use_item_on(mut g: Game, mut cx: blocks.Context, mut level: world.Le
     let count = held.count
     let result = g.item_use_on(mut cx, mut level, mut p, u, slot)
     if p.has_infinite_materials() {
+        // ServerPlayerGameMode.useItemOn: setCount on the same stack object, so a stack that the
+        // use shrank to nothing comes back too.
         let after = p.inventory.get(slot)
-        if !after.is_empty() || held.count > 0 {
-            p.inventory.set(slot, if after.item == held.item { after.with_count(count) } else { after })
-        }
+        let restored = if after.is_empty() { held.with_count(count) } else if after.item == held.item { after.with_count(count) } else { after }
+        p.inventory.set(slot, restored)
     }
     if result.consumes() { g.fire_block_use(cx, mut level, mut p, "minecraft:item_used_on_block", u.x, u.y, u.z, held) }
     result
@@ -180,15 +181,27 @@ pub fn Game.block_use_item_on(mut g: Game, mut cx: blocks.Context, mut level: wo
 /// BlockBehaviour.useWithoutItem: the blocks that open a menu, then the blocks that change on use.
 pub fn Game.block_use_without_item(mut g: Game, mut cx: blocks.Context, mut level: world.Level, mut p: PlayerState, u: UseOn, state: u32) -> Interaction needs { blocks.Host } {
     if cx.is_sign(state) { return g.sign_use_without_item(mut cx, mut level, mut p, u, state) }
+    if has_block_class(state, "LecternBlock") && vanilla.block.value(state, "has_book") != .Some("true") { return .Consume }
     if g.open_block(mut cx, mut level, mut p, u.x, u.y, u.z, state) { return .Success }
     if is_bed_block(state) { return g.use_bed(mut cx, mut level, mut p, u.x, u.y, u.z, state) }
     if has_block_class(state, "RespawnAnchorBlock") { return g.respawn_anchor_use_without_item(mut cx, mut level, mut p, u, state) }
-    if has_block_class(state, "CommandBlock") {
-        if level.block_entity(u.x, u.y, u.z).is_none() || !p.can_use_game_master_blocks() { return .Pass }
-        g.emit(.OpenCommandBlock { player: p.id, x: u.x, y: u.y, z: u.z })
+    let name = st_name(state)
+    if is_game_master_block(name) {
+        if !p.can_use_game_master_blocks() || !has_menu_entity(level, u.x, u.y, u.z, world.kind_of(name) ?? "") { return .Pass }
+        // Only the command editor needs private data beyond the client's update tag.
+        if has_block_class(state, "CommandBlock") {
+            g.emit(.OpenCommandBlock { player: p.id, x: u.x, y: u.y, z: u.z })
+        }
+        return .Success
+    }
+    if is_game_master_screen_block(state) {
+        // The screens open on the client only: the server sends nothing and answers SUCCESS.
+        let name = vanilla.block.name(vanilla.block.block_of(state) ?? 0) ?? ""
+        if !has_block_entity_kind(mut level, u.x, u.y, u.z, name) || !p.can_use_game_master_blocks() { return .Pass }
         return .Success
     }
     if has_block_class(state, "LightBlock") { return g.light_block_use(mut cx, mut level, p, u, state) }
+    if has_block_class(state, "FenceBlock") { return g.bind_player_mobs(mut level, p, u.x, u.y, u.z) }
     if g.block_entity_use_without_item(mut cx, mut level, mut p, u, state) is .Some(r) { return r }
     if g.food_block_use_without_item(mut cx, mut level, mut p, u, state) is .Some(r) { return r }
     if g.berry_use_without_item(mut cx, mut level, mut p, u, state) is .Some(r) { return r }
@@ -212,6 +225,10 @@ pub fn Game.block_use_without_item(mut g: Game, mut cx: blocks.Context, mut leve
     result
 }
 
+priv fn is_game_master_screen_block(state: u32) -> bool {
+    has_block_class(state, "StructureBlock") || has_block_class(state, "JigsawBlock") || has_block_class(state, "TestBlock") || has_block_class(state, "TestInstanceBlock")
+}
+
 /// Opens the menu of a block. Answers false when the block has no menu.
 pub fn Game.open_block(mut g: Game, mut cx: blocks.Context, mut level: world.Level, mut p: PlayerState, x: i32, y: i32, z: i32, state: u32) -> bool needs { blocks.Host } {
     let block = vanilla.block.block_of(state) ?? 0
@@ -227,19 +244,20 @@ pub fn Game.open_block(mut g: Game, mut cx: blocks.Context, mut level: world.Lev
         return true
     }
     if name == "minecraft:chest" || name == "minecraft:trapped_chest" || name.ends_with("copper_chest") {
-        // ChestBlock.getMenuProvider: a blocked half closes both.
-        let _ = level.block_entity(x, y, z)
-        if chest_halves(level, state, x, y, z, true).is_none() { return true }
-        let (parts, display, sound_at) = chest_open_parts(mut level, x, y, z, state)
+        // ChestBlock.getMenuProvider: no chest block entity, or a blocked half, gives no menu.
+        if !has_block_entity_kind(mut level, x, y, z, name) { return no_menu(p) }
+        if chest_halves(level, state, x, y, z, true).is_none() { return no_menu(p) }
+        let (parts, display, sound_at) = chest_open_parts(g.items, level, x, y, z, state)
         if g.create_container_menu(mut cx, mut level, mut p, parts, display, sound_at) {
-            if g.chest_menu_for(mut level, x, y, z) is .Some((m, title)) { g.open_block_menu(mut p, m, title) }
+            if chest_menu_parts(mut g, mut level, x, y, z, state, parts) is .Some(m) { g.open_block_menu(mut p, m, display) }
         }
         g.award_interaction(mut p, if name == "minecraft:trapped_chest" { "trigger_trapped_chest" } else { "open_chest" })
         anger_piglins_on_open(mut level, p)
         return true
     }
     if name == "minecraft:barrel" {
-        let (parts, display, sound_at) = chest_open_parts(mut level, x, y, z, state)
+        if !has_block_entity_kind(mut level, x, y, z, name) { return no_menu(p) }
+        let (parts, display, sound_at) = chest_open_parts(g.items, level, x, y, z, state)
         if g.create_container_menu(mut cx, mut level, mut p, parts, display, sound_at) {
             if g.chest_menu_for(mut level, x, y, z) is .Some((m, title)) { g.open_block_menu(mut p, m, title) }
         }
@@ -248,6 +266,8 @@ pub fn Game.open_block(mut g: Game, mut cx: blocks.Context, mut level: world.Lev
         return true
     }
     if name == "minecraft:ender_chest" {
+        // The ender chest has no MenuProvider: spectators cannot open it.
+        if p.game_mode == SPECTATOR || !has_block_entity_kind(mut level, x, y, z, name) { return no_menu(p) }
         if is_redstone_conductor(level.block_at(x, y + 1, z)) { return true }
         let m = chest_menu(0, 3, .EnderChest)
         m.block_pos = .Some((x, y, z))
@@ -260,6 +280,17 @@ pub fn Game.open_block(mut g: Game, mut cx: blocks.Context, mut level: world.Lev
         return true
     }
     g.open_other_block(mut cx, mut level, mut p, x, y, z, state)
+}
+
+/// A block that gives no menu: useWithoutItem still answers SUCCESS, the spectator path in
+/// ServerPlayerGameMode.useItemOn answers PASS.
+pub fn no_menu(p: PlayerState) -> bool { p.game_mode != SPECTATOR }
+
+/// Whether the block entity at a position is the one of the block `name` (the instanceof check
+/// in the useWithoutItem of menu blocks).
+pub fn has_block_entity_kind(mut level: world.Level, x: i32, y: i32, z: i32, name: str) -> bool {
+    let .Some(be) = level.block_entity(x, y, z) else { return false }
+    be.kind == (world.kind_of(name) ?? "")
 }
 
 /// The statistic of a block whose menu opened. Spectators open menus in

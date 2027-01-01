@@ -1,0 +1,131 @@
+namespace coagulate.game
+
+/// Block.fallOn of the block the player lands on: the distance and the multiplier for
+/// causeFallDamage.
+priv fn World.player_fall_on(w: World, li: u64, state: u32, fall: f64, crouching: bool) -> (f64, f32) {
+    let cx = w.levels[li].blocks
+    match cx.kind(state) {
+        .Hay | .Honey => (fall, 0.2),
+        // isSuppressingBounce: a crouching player takes the normal damage.
+        .Slime => (fall, if crouching { 1.0 } else { 0.0 }),
+        .PowderSnow => (fall, 0.0),
+        .PointedDripstone | .Icicle => {
+            let up = (vanilla.block.value(state, "vertical_direction") ?? "") == "up"
+            if up && (vanilla.block.value(state, "thickness") ?? "") == "tip" { (fall + 2.5, 2.0) } else { (fall, 1.0) }
+        },
+        _ => {
+            let reduction: f32 = if cx.tags.has("minecraft:beds", state) || entity.block_of(state) == vanilla.id.block.SHELF_MUSHROOM { 0.5 } else { 0.0 }
+            (fall * (1.0f32 - reduction).to_f64(), 1.0)
+        },
+    }
+}
+
+priv fn World.fall_path(w: World, i: u64, start: core.Vec3, end: core.Vec3) -> (bool, f64) {
+    let multiplier: f64 = if w.players[i].in_water { 0.0 } else if w.players[i].in_lava { 0.5 } else { 1.0 }
+    if end.y >= start.y { return (false, multiplier) }
+    let li = w.players[i].level
+    let height = w.players[i].pose_height
+    let body = entity.Entity {
+        id: w.players[i].entity_id, uuid: w.players[i].uuid, type_id: vanilla.id.entity_type.PLAYER,
+        random: core.LegacyRandom.new(0), pos: end, width: 0.6, height: height.to_f32(),
+        bb: player_box(end.x, end.y, end.z, height),
+    }
+    // With movement checks disabled, a packet can cross millions of unloaded blocks.
+    let from = if end.subtract(start).length_sqr() > 512.0 * 512.0 { end } else { start }
+    let reset = false
+    let cx = w.levels[li].blocks
+    for (x, y, z, _) in entity.blocks_between(from, end, body.bb) {
+        let state = peek_block(w.levels[li].level, x, y, z)
+        if world.is_air_state(state) { continue }
+        let block = entity.block_of(state)
+        let box = core.Aabb.from_block(x, y, z)
+        if block == vanilla.id.block.END_PORTAL || block == vanilla.id.block.END_GATEWAY
+            || (block == vanilla.id.block.NETHER_PORTAL && w.core.rules.int("players_nether_portal_default_delay") == 0) {
+            reset = true
+        } else if cx.tags.has("minecraft:fall_damage_resetting", state) {
+            if box.contains(from.x, from.y, from.z) || box.clip(from, end).is_some() { reset = true }
+        }
+        let f = cx.data.fluid(state)
+        if f.kind is .Water {
+            let wet = box
+            wet.max_y = y.to_f64() + cx.fluid_height(w.levels[li].level, f, x, y, z).to_f64()
+            if entity.collided_moving(body, from, end, [wet]) { multiplier = 0.0 }
+        }
+    }
+    (reset, multiplier)
+}
+
+fn World.update_player_fall(mut w: World, i: u64, start: core.Vec3, ground: bool) needs { blocks.Host } {
+    let li = w.players[i].level
+    let id = gp_id(w, i)
+    let end = entity.v3(w.players[i].x, w.players[i].y, w.players[i].z)
+    let (reset, factor) = w.fall_path(i, start, end)
+    if reset { w.gameplay.set_fall_distance(id, 0.0) }
+    let .Some(view) = w.gameplay.players.get_view(id) else { return }
+    if view.touching_unloaded_chunk { return }
+    let fall = (view.fall_distance + std.num.max(0.0, start.y - end.y)) * factor
+    let crouching = view.crouching
+    if ground && fall > 0.0 {
+        let body = entity.Entity {
+            id: w.players[i].entity_id, uuid: w.players[i].uuid, type_id: vanilla.id.entity_type.PLAYER,
+            random: core.LegacyRandom.new(0), pos: end, on_ground: true,
+            bb: player_box(end.x, end.y, end.z, w.players[i].pose_height),
+        }
+        w.levels[li].entities.check_supporting_block(mut w.levels[li].level, mut body, true, .Some(end.subtract(start)))
+        let (x, y, z) = w.levels[li].entities.on_pos(mut w.levels[li].level, body, 0.2f32)
+        let state = peek_block(w.levels[li].level, x, y, z)
+        let kind = w.levels[li].blocks.kind(state)
+        w.player_landing_particles(i, li, state, x, z, fall)
+        if kind is .Farmland {
+            let can = !w.levels[li].entities.under_spawn_protection(w.entity_player_info(i), x, z)
+            w.levels[li].blocks.farmland_fall_on(mut w.levels[li].level, state, x, y, z, body.id, fall, can, 0.6, w.players[i].pose_height.to_f32())
+        } else if kind is .TurtleEgg {
+            w.levels[li].blocks.turtle_egg_fall_on(mut w.levels[li].level, state, x, y, z, true)
+        }
+        if kind is .PowderSnow {
+            if fall >= 4.0 {
+                let sound = if fall < 7.0 { "minecraft:entity.player.small_fall" } else { "minecraft:entity.player.big_fall" }
+                if gameplay.sound_id_of(sound) is .Some(sid) && w.gameplay.players.get_view(id) is .Some(p) {
+                    w.gameplay.player_sound(p, sid, 1.0, 1.0)
+                }
+            }
+        } else {
+            let (distance, multiplier) = w.player_fall_on(li, state, fall, crouching)
+            let src = gameplay.damage_of(if multiplier == 2.0f32 { "minecraft:stalagmite" } else { "minecraft:fall" })
+            w.gameplay.set_fall_distance(id, fall)
+            let _ = w.gameplay.cause_fall_damage_from(mut w.levels[li].level, id, fall, distance, multiplier, src)
+        }
+        w.sync_dead(i)
+        w.levels[li].entities.hit_ground_game_event(mut w.levels[li].level, body, state)
+    }
+    w.gameplay.set_fall_distance(id, if ground { 0.0 } else { fall })
+}
+
+/// LivingEntity.checkFallDamage for a player: the landing dust, BLOCK particles of the state below,
+/// at the edge of that block when it is not the one under the feet.
+priv fn World.player_landing_particles(mut w: World, i: u64, li: u64, state: u32, bx: i32, bz: i32, fall: f64) {
+    if vanilla.block.flag(state, .Air) { return }
+    let .Some(view) = w.gameplay.players.get_view(gp_id(w, i)) else { return }
+    let power = std.num.max(0.0, (fall + 1.0E-6 - view.attribute("minecraft:safe_fall_distance")).floor())
+    if power <= 0.0 { return }
+    let (px, py, pz) = (w.players[i].x, w.players[i].y, w.players[i].z)
+    let (x, z) = if bx != px.floor().to_i32() || bz != pz.floor().to_i32() {
+        let xd = px - bx.to_f64() - 0.5
+        let zd = pz - bz.to_f64() - 0.5
+        let m = std.num.max(xd.abs(), zd.abs())
+        (bx.to_f64() + 0.5 + xd / m * 0.5, bz.to_f64() + 0.5 + zd / m * 0.5)
+    } else { (px, pz) }
+    let scale = std.num.min(0.2f32.to_f64() + power / 15.0, 2.5)
+    let count = (150.0 * scale).to_i32()
+    let deliveries: Vec<(u64, Vec<u8>)> = []
+    let particle = protocol.Particle { kind: vanilla.id.particle_type.BLOCK, options: .BlockState(state) }
+    w.entity_particles(li, mut deliveries, particle, core.Vec3 { x, y: py, z }, count, core.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 0.15f32.to_f64(), false)
+    for (conn, payload) in deliveries {
+        for k in 0..w.players.len() {
+            if w.players[k].conn == conn {
+                w.players[k].outbox.push(payload.clone())
+                break
+            }
+        }
+    }
+}

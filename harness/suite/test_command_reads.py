@@ -4,8 +4,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from harness.diff import compare_runs, parity_commands, parity_map
-from harness.diff.parity_fixtures import flat_steps
+from harness.diff import compare_runs, parity_commands, parity_map, plan
+from harness.diff.parity_fixtures import command_steps
 from .command_reads import check_command
 
 
@@ -25,14 +25,7 @@ class CommandReads(unittest.TestCase):
         self.index, = owners
         self.write("cases/command-redirect.json", self.case)
         self.write("command-redirect/scenario.json", self.case)
-        self.steps = flat_steps(self.case)
-        for step in self.steps:
-            clock = "The game time is 50 tick(s)"
-            if step["input"] == "time query gametime":
-                step["output"] = clock
-            if step["kind"] == "join":
-                step["output"] = {"spawned": True, "whitelist": "Added Probe to the whitelist"}
-            step["end_game_time"] = clock
+        self.steps = command_steps(self.case)
         self.record("java-ref", "")
         self.record("coagulate", "")
 
@@ -84,20 +77,34 @@ class CommandReads(unittest.TestCase):
             with self.subTest(servers=value), self.assertRaisesRegex(ValueError, "Stored command pass"):
                 self.replay("pass", False, missing_reads_by_server=value)
 
-    def test_pass_uses_frozen_clock_offsets_but_returns_raw_replies(self):
+    def test_frozen_command_requires_the_target_time_in_both_lanes(self):
         self.row["details"]["command"] = "time query gametime"
-        self.case, _ = parity_commands.scenario([self.row])
+        self.case, owners = parity_commands.scenario([self.row])
+        self.index, = owners
         self.write("cases/command-redirect.json", self.case)
         self.write("command-redirect/scenario.json", self.case)
-        self.steps[self.index]["input"] = "time query gametime"
-        replies = {"java-ref": "The game time is 50 tick(s)", "coagulate": "The game time is 75 tick(s)"}
+        self.steps = command_steps(self.case)
+        replies = {lane: f"The game time is {plan.FREEZE_TIME} tick(s)" for lane in ("java-ref", "coagulate")}
         for lane, clock in replies.items():
-            for step in self.steps:
-                step["end_game_time"] = clock
-                if step["input"] == "time query gametime":
-                    step["output"] = clock
             self.record(lane, clock)
         self.assertEqual(self.replay("pass", False)["replies"], replies)
+        shifted = f"The game time is {plan.FREEZE_TIME + 1} tick(s)"
+        for step in self.steps:
+            if "end_game_time" in step:
+                step["end_game_time"] = shifted
+            if step["phase"] == "steps" and step["input"] == "time query gametime":
+                step["output"] = shifted
+        self.record("coagulate", shifted)
+        with self.assertRaisesRegex(ValueError, "wrong frozen clock origin"):
+            self.replay("pass", False)
+
+    def test_stone_placement_requires_exact_reply(self):
+        place, = [step for step in self.steps if step["input"] == parity_commands.PLACE]
+        self.assertEqual(place["expect"], "Changed the block at 8, 65, 8")
+        place["output"] = "Could not set the block"
+        self.record("java-ref", "")
+        with self.assertRaisesRegex(ValueError, "failed command step"):
+            self.replay()
 
     def test_empty_reference_stays_missing_and_requires_both_traces(self):
         report = self.replay()
@@ -148,7 +155,8 @@ class CommandReads(unittest.TestCase):
         results = {lane: json.loads((self.folder / f"command-redirect/{lane}/result.json").read_text())
                    for lane in ("java-ref", "coagulate")}
         diff, = compare_runs.compare_steps(self.case["name"], results)
-        return dict(diff, probe_id=self.row["id"], phase="live", tick=0, observation="reply")
+        # Archived batches store the report form, which adds cell_count (#6032).
+        return dict(compare_runs._brief(diff), probe_id=self.row["id"], phase="live", tick=0, observation="reply")
 
     def test_failure_requires_the_exact_step_difference_and_both_replies(self):
         self.record("java-ref", "one")

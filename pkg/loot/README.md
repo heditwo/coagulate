@@ -23,13 +23,13 @@ Dependencies: `nbt`, `vanilla`, `component`, `item`. Caps: none. The engine read
 | `enchantment_value(sch, tool, component, value, mut ctx)`, `value_effect(...)` | enchantment value effects (`minecraft:block_experience` and others) |
 | `entity_enchantment_level`, `item_enchantment_level`, `select_enchantments`, `enchant_item` | `EnchantmentHelper` |
 | `block_loot_table(block)` | `BlockBehaviour.Properties.drops` (own table, `dropsLike` for wall blocks, `noLootTable`) |
-| `validate_table`, `validate_condition`, `validate_number` | codec checks |
+| `validate_table_in`, `validate_condition_in`, `validate_number_in`, `validate_modifier_in` | codec checks |
 | `provide_slots(sch, source, ctx, host)` | `SlotSource.provide` and `SlotCollection.itemCopies`: the slots (`SlotRef`) and stack copies, in order (`execute if items`, `execute if slots`) |
 | `replace_slots(sch, source, mut items, ctx, mut host)`, `modify_slots(sch, source, modifier, ctx, mut modifier_ctx, mut host)` | `replaceSlotItems` and `modifySlots` with a `TrackingSlotSelector` (`item replace/fill/override`, `item modify`), for one target; `SlotChanges` has the selected and changed slot counts |
 | `check_slot_source(source)` | `SlotSourceArgument` decode and `ValidationWrapper.validateAndGet(COMMAND_SLOT_SOURCE)` (`SlotSourceError`: `Invalid` or `ValidationFailed`) |
 | `SlotHost` (trait), `SlotOwner`, `SlotProviders` (`Context.slot_providers`), `SlotTarget` | `SlotProvider.getSlot` and `SlotAccess` of the server's entities and block entities; the `LootContextArg` targets of `RangeSlotSource` |
 | `ItemProvider` (`replace`, `fill`, `override`) | `ItemProvider.of`, `cycle`, `orElseProvide(EMPTY)` |
-| `slot_ranges()`, `slot_range(name)`, `slot_range_names()`, `single_slot_names()` | `SlotRanges` (the one slot name table) |
+| `slot_ranges()`, `slot_range(name)` | `SlotRanges` (the one slot name table) |
 | `component_items(sch, stack, kind)`, `container_component(name)` | `ContainerComponent.itemCopies`, `ContainerComponentManipulators` |
 | `Random` | `LegacyRandomSource` and `XoroshiroRandomSource` (`RandomSequence.createSequence`) |
 | `RandomSequences` | `RandomSequences` (`random_sequences.dat`) |

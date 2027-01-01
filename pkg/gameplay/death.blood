@@ -17,8 +17,7 @@ pub fn PlayerState.kill_credit(p: PlayerState) -> Option<SourceEntity> {
     .None
 }
 
-/// ItemStack.getDisplayName: the hover name in square brackets with the rarity colour and the
-/// item tooltip. Coagulate gap: the rarity is the rarity component without the enchantment bump.
+/// ItemStack.getDisplayName for the weapon in a death message.
 pub fn item_display_name(s: component.Schemas, st: component.Stack) -> nbt.Tag {
     let inner = nbt.Compound.new()
     inner.put_string("text", "")
@@ -26,19 +25,24 @@ pub fn item_display_name(s: component.Schemas, st: component.Stack) -> nbt.Tag {
         if s.get(st, d.id) is .Some(v) { v.to_owned() } else { translate(item_description_id(st), []) }
     } else { translate(item_description_id(st), []) }
     inner.put("extra", nbt.Tag.list([name]))
-    inner.put_bool("italic", true)
+    if has_custom_name(s, st) { inner.put_bool("italic", true) }
     let out = nbt.Compound.new()
     out.put_string("translate", "chat.square_brackets")
     out.put("with", nbt.Tag.list([nbt.Tag.compound(inner)]))
     let rarity: str = if s.component_by_name("minecraft:rarity") is .Some(d) {
         if s.get(st, d.id) is .Some(v) { (v.as_str() ?? "common").to_owned() } else { "common" }
     } else { "common" }
+    if !levels_in(s, st, vanilla.id.data_component_type.ENCHANTMENTS).is_empty() {
+        rarity = if rarity == "common" || rarity == "uncommon" { "rare" } else { "epic" }
+    }
     let color = if rarity == "uncommon" { "yellow" } else if rarity == "rare" { "aqua" } else if rarity == "epic" { "light_purple" } else { "white" }
     out.put_string("color", color)
     let hover = nbt.Compound.new()
     hover.put_string("action", "show_item")
     hover.put_string("id", vanilla.Registry.ITEM.entry_name(st.item) ?? "minecraft:air")
     if st.count != 1 { hover.put_int("count", st.count) }
+    let patch = s.patch_to_codec(st.patch)
+    if !patch.is_empty() { hover.put("components", nbt.Tag.compound(patch)) }
     out.put("hover_event", nbt.Tag.compound(hover))
     nbt.Tag.compound(out)
 }
@@ -146,7 +150,40 @@ pub fn Game.death_message(g: Game, p: PlayerState) -> nbt.Tag {
     g.localized_death_message(p, killing.source)
 }
 
-/// ServerPlayer.die.
+pub fn PlayerState.short_death_message(p: PlayerState, message: nbt.Tag) -> nbt.Tag {
+    let text = ""
+    let left: u32 = 256
+    for c in nbt.java_chars(plain_text(message)) {
+        if left == 0 { break }
+        match c {
+            .Lone(unit) => nbt.push_java_lone(mut text, unit),
+            .Scalar(v) => {
+                if v > 0xffff {
+                    if left == 1 {
+                        nbt.push_java_lone(mut text, 0xd800 + ((v - 0x10000) >> 10))
+                        break
+                    }
+                    left -= 1
+                }
+                nbt.push_java_scalar(mut text, v)
+            },
+        }
+        left -= 1
+    }
+    let literal = nbt.Compound.new()
+    literal.put_string("text", text)
+    literal.put_string("color", "yellow")
+    let hover = nbt.Compound.new()
+    hover.put_string("action", "show_text")
+    hover.put("value", translate("death.attack.message_too_long", [nbt.Tag.compound(literal)]))
+    let result = nbt.Compound.new()
+    result.put_string("translate", "death.attack.even_more_magic")
+    result.put("with", nbt.Tag.list([p.display_name()]))
+    result.put("hover_event", nbt.Tag.compound(hover))
+    nbt.Tag.compound(result)
+}
+
+/// ServerPlayer.die bypasses LivingEntity.die, so the server does not set Pose.DYING.
 pub fn Game.die(mut g: Game, mut level: world.Level, mut p: PlayerState, src: DamageSource) {
     if g.rules.show_death_messages {
         let message = g.death_message(p)
@@ -160,6 +197,7 @@ pub fn Game.die(mut g: Game, mut level: world.Level, mut p: PlayerState, src: Da
     } else {
         g.emit(.PlayerCombatKill { player: p.id, message: nbt.Tag.string("") })
     }
+    g.emit(.RemoveShoulder { player: p.id })
     if !p.is_spectator() { g.drop_all_death_loot(mut level, mut p, src) }
     g.emit(.StatScore { player: p.id, criterion: "deathCount", add: .Some(1) })
     if p.kill_credit() is .Some(killer) {
@@ -170,6 +208,8 @@ pub fn Game.die(mut g: Game, mut level: world.Level, mut p: PlayerState, src: Da
     g.award_stat(mut p, Stat.custom("deaths"), 1)
     g.reset_stat(mut p, Stat.custom("time_since_death"))
     g.reset_stat(mut p, Stat.custom("time_since_rest"))
+    p.clear_fire()
+    g.sync_shared_flags(mut p)
     g.recheck_combat(mut p)
     p.combat.last_death = .Some((level.dimension.name.clone(), p.x.floor().to_i32(), p.y.floor().to_i32(), p.z.floor().to_i32()))
 }
@@ -180,16 +220,13 @@ pub fn Game.drop_all_death_loot(mut g: Game, mut level: world.Level, mut p: Play
     if !g.rules.keep_inventory {
         for i in 0..CONTAINER_SIZE {
             let st = p.inventory.get(i)
-            if !st.is_empty() && has_enchantment_effect(g.items, st, "minecraft:prevent_equipment_drop") { p.inventory.set(i, component.Stack.empty()) }
+            if !st.is_empty() && has_enchantment_effect(g.loot_registries, g.items, st, "minecraft:prevent_equipment_drop") { p.inventory.set(i, component.Stack.empty()) }
         }
-        for i in 0..CONTAINER_SIZE {
-            let st = p.inventory.get(i)
-            if st.is_empty() { continue }
-            g.drops.push(Drop { player: p.id, stack: st, thrown: false, randomly: true })
-            p.inventory.set(i, component.Stack.empty())
+        for st in p.inventory.take_all_for_drop() {
+            g.drops.push(Drop { player: p.id, stack: st.clone(), thrown: false, randomly: true })
         }
     }
-    let base = if !g.rules.keep_inventory && !p.is_spectator() { std.num.min(p.xp_level.saturating_mul(7), 100) } else { 0 }
+    let base = if !g.rules.keep_inventory && !p.is_spectator() { std.num.min(p.xp_level.wrapping_mul(7), 100) } else { 0 }
     let amount = base
     if src.causing is .Some(k) {
         if k.player is .Some(kid) {

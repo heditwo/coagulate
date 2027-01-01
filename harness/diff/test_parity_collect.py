@@ -16,7 +16,8 @@ class LauncherTest(unittest.TestCase):
         for archived, busy in ((False, ""), (True, ""), ("old", ""), (True, "edge"), (True, "spawn"),
                                (True, "upload"), (True, "retry"), (True, "killed"), (True, "compile"),
                                (True, "expired"), (True, "unsuffixed"), (True, "missing_archive_dir"),
-                               (True, "worktree")):
+                               (True, "worktree"), (True, "empty"), (True, "not_executable"), (True, "symlink"),
+                               (True, "wrapper_update"), (True, "invalid_wrapper")):
             with self.subTest(archived=archived, busy=busy), TemporaryDirectory() as directory:
                 root = Path(directory)
                 tools = root / ".local/share/coagulate/bin"
@@ -34,9 +35,18 @@ class LauncherTest(unittest.TestCase):
                             exit 137
                         fi
                         test ! -e "$4"
-                        touch "$4"
+                        echo candidate > "$4"
+                        if [[ "$BUSY" == empty ]]; then : > "$4"; fi
+                        if [[ "$BUSY" != not_executable ]]; then chmod +x "$4"; fi
+                        if [[ "$BUSY" == symlink ]]; then
+                            mv "$4" "$HOME/external"
+                            ln -s "$HOME/external" "$4"
+                        fi
                         printf 'exit 99\n' >> "$HOME/launcher.sh"
                         echo 'raise SystemExit(98)' > "$HOME/harness/diff/parity_collect.py"
+                        if [[ "$BUSY" == wrapper_update ]]; then
+                            echo 'exit 97' > "$HOME/.local/share/coagulate/bin/x570-run"
+                        fi
                     """,
                     "date": """
                         if [[ "$BUSY" == expired && -e "$HOME/first" && "$1" == +%s ]]; then
@@ -87,14 +97,23 @@ class LauncherTest(unittest.TestCase):
                 elif archived:
                     shutil.copyfile(parity_collect.__file__, source / helper)
                 script = root / "launcher.sh"
+                if busy == "invalid_wrapper":
+                    (tools / "x570-run").write_text('echo "unterminated')
+                wrapper = (tools / "x570-run").read_bytes()
                 shutil.copyfile(Path(parity_collect.__file__).with_name("parity_cycle.sh"), script)
                 result = subprocess.run(["bash", script], cwd=root, timeout=10,
                                         env={"HOME": str(root), "PATH": "/usr/bin:/bin", "MISE_QUIET": "1", "BUSY": busy})
                 run, = (root / ".cache/coagulate/scratch/harness/parity-cycle").glob("*-12345678")
+                if busy == "invalid_wrapper":
+                    self.assertEqual(result.returncode, 2)
+                    for name in ("builds", "transfers", "started"):
+                        self.assertFalse((root / name).exists())
+                    continue
                 attempts = 2 if busy in ("retry", "killed") else 1
                 self.assertEqual((root / "builds").read_text().splitlines(), [str(run / "source")] * attempts)
                 expected = {"upload": 23, "edge": 75, "spawn": 75, "killed": 137, "compile": 1, "expired": 124,
-                            "unsuffixed": 1, "missing_archive_dir": 1, "worktree": 1}
+                            "unsuffixed": 1, "missing_archive_dir": 1, "worktree": 1,
+                            "empty": 1, "not_executable": 1, "symlink": 1}
                 self.assertEqual(result.returncode, expected.get(busy, 0))
                 mirrors = root / "Work/worktrees/coagulate"
                 isolated = mirrors / f"harness-cycle-{run.name}"
@@ -105,7 +124,10 @@ class LauncherTest(unittest.TestCase):
                 if busy == "unsuffixed":
                     self.assertTrue((mirrors / "harness/marker").exists())
                 self.assertEqual((root / "started").exists(), busy not in expected)
-                if busy in ("killed", "compile", "expired"):
+                if busy in ("empty", "not_executable", "symlink"):
+                    self.assertIn("Expected a nonempty executable file", (run / "build.log").read_text())
+                    self.assertFalse((run / "source.tar").exists())
+                if busy in ("killed", "compile", "expired", "empty", "not_executable", "symlink"):
                     self.assertFalse((root / "transfers").exists())
                     self.assertFalse((run / "published").exists())
                     continue
@@ -114,6 +136,9 @@ class LauncherTest(unittest.TestCase):
                     self.assertEqual(len((root / "transfers").read_text().splitlines()), 1)
                     continue
                 self.assertTrue((run / "published").exists())
+                if busy == "wrapper_update":
+                    self.assertEqual((run / "x570-run").read_bytes(), wrapper)
+                    self.assertFalse((run / "source/x570-run").exists())
                 self.assertEqual((run / "source" / helper).exists(), bool(archived))
                 self.assertEqual((run / helper.name).exists(), archived is not True)
                 if archived == "old":
@@ -142,8 +167,12 @@ class TransferContentsTest(unittest.TestCase):
             codes.append(result.returncode)
             return result
 
+        sleep = parity_collect.time.sleep
+
         def finish_report(seconds):
-            self.assertEqual(seconds, 60)
+            # The patch replaces time.sleep for subprocess.run's own wait loop too.
+            if seconds != 60:
+                return sleep(seconds)
             self.assertEqual(codes, [23])
             self.assertEqual((local / "latest.json").read_text(), "old")
             (results / "latest.json").write_text("new")

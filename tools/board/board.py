@@ -129,10 +129,11 @@ def sync_agents(db: sqlite3.Connection) -> None:
     if LEADS_JSON.exists():
         for lead in json.loads(LEADS_JSON.read_text()):
             worktree = lead.get("worktree", "")
-            name = Path(worktree).name if "/worktrees/" in worktree else slug_of(lead["title"])
+            name = lead.get("name") or (Path(worktree).name if "/worktrees/" in worktree else slug_of(lead["title"]))
             agents.append((name, lead["id"], lead["title"], worktree))
-    agents.append(("orchestrator", "ses_d4c16586dffe4Y24Q0UahK0fou", "Orchestrator",
-                   str(Path.home() / "Work" / "personal" / "coagulate")))
+    if not any(name == "orchestrator" for name, *_ in agents):
+        agents.append(("orchestrator", "ses_d4c16586dffe4Y24Q0UahK0fou", "Orchestrator",
+                       str(Path.home() / "Work" / "personal" / "coagulate")))
     for name, session, title, worktree in agents:
         db.execute("INSERT INTO agents(name, session, title, worktree) VALUES(?,?,?,?) "
                    "ON CONFLICT(name) DO UPDATE SET session=excluded.session, title=excluded.title, worktree=excluded.worktree",

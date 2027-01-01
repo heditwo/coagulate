@@ -1,0 +1,108 @@
+namespace coagulate.game
+
+fn World.packet_handler_error(mut w: World, i: u64) {
+    w.disconnect_player(i, translated("disconnect.packetError"), vanilla.lang.format("disconnect.packetError", []))
+}
+
+// Rejected requests still retire the client's predictions on the next connection tick.
+priv fn World.ack_interaction(mut w: World, i: u64, sequence: i32) {
+    if sequence < 0 {
+        w.packet_handler_error(i)
+        return
+    }
+    let .Some(found) = w.gameplay.take_player(gp_id(w, i)) else { return }
+    let p = found
+    p.ack_up_to = std.num.max(sequence, p.ack_up_to)
+    w.gameplay.put_player(p)
+}
+
+priv fn World.correct_block(mut w: World, i: u64, x: i32, y: i32, z: i32) {
+    let li = w.players[i].level
+    let state = w.levels[li].level.block_at(x, y, z)
+    w.gameplay.emit(.BlockUpdate { player: gp_id(w, i), x, y, z, state })
+}
+
+fn World.block_action_packet(mut w: World, i: u64, a: protocol.PlayerAction) needs { blocks.Host } {
+    let li = w.players[i].level
+    let player = gp_id(w, i)
+    let pos = a.pos
+    if a.status == .StartDestroy && !w.levels[li].level.border.is_within_bounds(pos.x.to_f64(), pos.z.to_f64()) {
+        let .Some(p) = w.gameplay.players.get_view(player) else { return }
+        let dim = w.levels[li].level.dimension
+        if p.within_block_range(pos.x, pos.y, pos.z, 1.0) && pos.y < dim.min_y + dim.height.to_i32()
+            && !w.gameplay.under_spawn_protection(w.levels[li].level, p, pos.x, pos.z) {
+            w.correct_block(i, pos.x, pos.y, pos.z)
+            w.ack_interaction(i, a.sequence)
+            return
+        }
+    }
+    if a.status == .AbortDestroy {
+        let .Some(p) = w.gameplay.players.get_view(player) else { return }
+        let (x, y, z) = p.dig.pos
+        let dim = w.levels[li].level.dimension
+        let abort = if p.within_block_range(pos.x, pos.y, pos.z, 1.0) { pos.y < dim.min_y + dim.height.to_i32() } else { p.dig.destroying }
+        if abort && p.dig.pos != (pos.x, pos.y, pos.z) {
+            w.core.warnings.push("Mismatch in destroy block pos: BlockPos{x=${x}, y=${y}, z=${z}} BlockPos{x=${pos.x}, y=${pos.y}, z=${pos.z}}")
+        }
+    }
+    w.gameplay.player_action(mut w.levels[li].blocks, mut w.levels[li].level, player, a.status.id(), pos.x, pos.y, pos.z, a.face.id().to_u8(), a.sequence)
+}
+
+// Vanilla reconstructs the hit in doubles before subtracting the block centre.
+priv fn hit_in_bounds(block: i32, offset: f32) -> bool {
+    let at = block.to_f64()
+    std.f64.abs((at + offset.to_f64()) - (at + 0.5)) < 1.0000001
+}
+
+fn World.use_on_packet(mut w: World, i: u64, u: gameplay.UseOn) needs { blocks.Host } {
+    let li = w.players[i].level
+    let player = gp_id(w, i)
+    w.ack_interaction(i, u.sequence)
+    if u.sequence < 0 { return }
+    let .Some(p) = w.gameplay.players.get_view(player) else { return }
+    if !p.within_block_range(u.x, u.y, u.z, 1.0) { return }
+    if !hit_in_bounds(u.x, u.cx) || !hit_in_bounds(u.y, u.cy) || !hit_in_bounds(u.z, u.cz) {
+        let x = core.java_double(u.x.to_f64() + u.cx.to_f64())
+        let y = core.java_double(u.y.to_f64() + u.cy.to_f64())
+        let z = core.java_double(u.z.to_f64() + u.cz.to_f64())
+        w.core.warnings.push("Rejecting UseItemOnPacket from ${w.players[i].name}: Location (${x}, ${y}, ${z}) too far away from hit block BlockPos{x=${u.x}, y=${u.y}, z=${u.z}}.")
+        return
+    }
+    w.players[i].last_action_ms = w.players[i].packet_ms
+    if (w.players[i].awaiting_teleport() || !w.levels[li].level.border.is_within_bounds(u.x.to_f64(), u.z.to_f64()))
+        && w.levels[li].level.in_height(u.y) && !w.gameplay.under_spawn_protection(w.levels[li].level, p, u.x, u.z) {
+        let dim = w.levels[li].level.dimension
+        let text = gameplay.build_limit_text(true, dim.min_y + dim.height.to_i32() - 1)
+        w.gameplay.emit(.SystemMessage { player, text, overlay: true })
+        let (dx, dy, dz) = gameplay.face_step(u.face)
+        w.correct_block(i, u.x, u.y, u.z)
+        w.correct_block(i, u.x + dx, u.y + dy, u.z + dz)
+        return
+    }
+    w.gameplay.handle_use_item_on(mut w.levels[li].blocks, mut w.levels[li].level, player, u)
+    w.resolve_lectern(li, u.x, u.y, u.z)
+    let (lx, ly, lz) = gameplay.face_step(u.face)
+    w.resolve_lectern(li, u.x + lx, u.y + ly, u.z + lz)
+}
+
+fn World.prepare_item_use(mut w: World, i: u64, u: gameplay.UseItem) -> Option<gameplay.UseItem> {
+    w.ack_interaction(i, u.sequence)
+    if u.sequence < 0 { return .None }
+    w.players[i].last_action_ms = w.players[i].packet_ms
+    let p = w.gameplay.players.get_view(gp_id(w, i))?
+    let held = p.inventory.get(if u.main_hand { p.inventory.selected } else { gameplay.SLOT_OFFHAND })
+    if held.is_empty() { return .None }
+    let used = u.clone()
+    used.yaw = if u.yaw.to_f64().is_finite() { core.wrap_degrees(u.yaw) } else { w.players[i].yaw }
+    used.pitch = if u.pitch.to_f64().is_finite() { std.f32.clamp(core.wrap_degrees(u.pitch), -90.0, 90.0) } else { w.players[i].pitch }
+    // The next gameplay sync takes rotation from the connection.
+    w.players[i].yaw = used.yaw
+    w.players[i].pitch = used.pitch
+    .Some(used)
+}
+
+fn World.creative_drop_throttled(w: World, player: u64, slot: i16, st: component.Stack) -> bool {
+    if slot >= 0 { return false }
+    let .Some(p) = w.gameplay.players.get_view(player) else { return false }
+    p.has_infinite_materials() && p.drop_spam >= 1480 && (st.is_empty() || st.count <= item.max_stack_size(w.gameplay.items, st))
+}

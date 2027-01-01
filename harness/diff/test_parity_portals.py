@@ -47,14 +47,20 @@ class PortalTest(unittest.TestCase):
                     row["output"] = f"Game rule {name} is now set to {value}"
                 continue
             tick, field = step["note"]
-            if field in scenario.CONTROL_REPLIES:
+            if field == "freeze":
+                if "freeze_at" in step:
+                    row["output"] = plan.frozen_reply(plan.FREEZE_TIME)
+                else:
+                    field = "weather"
+                    row["output"] = plan.CLEAR_REPLY
+            elif field in scenario.CONTROL_REPLIES:
                 row["output"] = scenario.CONTROL_REPLIES[field]
             elif field == "setup":
                 index, row["output"] = next(setup)
                 records[index, field] = row
                 continue
             elif field == "clock":
-                row["output"] = f"The game time is {42 + tick} tick(s)"
+                row["output"] = f"The game time is {plan.FREEZE_TIME + tick} tick(s)"
             else:
                 arrived = tick >= arrival
                 pos = "[100.5d, 50.0d, 0.5d]" if destination == "the_end" else "[-11.5d, 37.0d, 9.5d]"
@@ -73,6 +79,24 @@ class PortalTest(unittest.TestCase):
             records[tick, field] = row
         self.assertEqual([key[2] for key in expected], probe["details"]["ticks"])
         return records, expected, lambda: parity_portals.observations(case, owners, result)
+
+    def test_transfer_steps_match_the_authored_cases(self):
+        for probe in self.probes.values():
+            area, name = probe["details"]["case"].split("--")
+            source = next(c for a, n, c in scenario.authored("fast") if (a, n) == (area, name))
+            original = scenario.compile_case(area, name, source)
+            with patch.object(parity_portals, "manifest_probes", return_value=[probe]):
+                case, _ = parity_portals.scenario([probe])
+            self.assertEqual(case["steps"][2:], original["steps"][1:])
+
+    def test_shifted_origin_rejects_the_transfer(self):
+        for destination in SETUP:
+            records, _, observe = self.lane(destination)
+            for (tick, field), record in records.items():
+                if field == "clock":
+                    record["output"] = f"The game time is {plan.FREEZE_TIME + tick + 1} tick(s)"
+            with self.assertRaisesRegex(ValueError, "wrong portal clock"):
+                observe()
 
     def test_complete_transfers(self):
         for destination in SETUP:
@@ -107,7 +131,8 @@ class PortalTest(unittest.TestCase):
                 with (self.subTest(destination=destination, setup=index),
                       patch.dict(records[index, "setup"], output="Unknown command"), self.assertRaises(ValueError)):
                     observe()
-            for tick, field, output in ((0, "freeze", "Unknown command"), (0, "arena", "No chunks were marked"),
+            for tick, field, output in ((0, "freeze", "The game is frozen"), (0, "weather", ""),
+                                        (0, "arena", "No chunks were marked"),
                                         (1, "advance", "Stepping 2 tick(s)"),
                                         (2, "clock", "The game time is 43 tick(s)"),
                                         (2, "clock", "The game time is 044 tick(s)")):

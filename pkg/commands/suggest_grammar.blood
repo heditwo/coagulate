@@ -1,0 +1,197 @@
+// Component and style codecs delegate completion to NbtTagArgument's grammar.
+// CompoundTagArgument and NbtPathArgument use Brigadier's empty default provider.
+namespace commands
+
+/// read_snbt retains the first error at the furthest cursor. A successful scalar
+/// can still have failed optional terms there. An unclosed list exposes these
+/// errors. Its first element rules out the typed array alternative.
+priv fn grammar_error(text: str) -> Option<nbt.SnbtError> {
+    match nbt.read_snbt(text, 0) {
+        .Err(e) => return .Some(e),
+        .Ok((_, end)) => {
+            if end == 0 { return .None }
+            let last = text.byte(end - 1)
+            if is_quote(last) || last == '}' || last == ']' || last == ')' { return .None }
+            let rest = Reader { s: text.clone(), cursor: end }
+            rest.skip_whitespace()
+            if rest.peek() == ',' { return .None }
+        },
+    }
+    let .Err(e) = nbt.read_snbt("[0,$text", 0) else { return .None }
+    if e.at < 3 { return .None }
+    e.at -= 3
+    .Some(e)
+}
+
+/// The innermost delimiter and last token distinguish terminals tied at the
+/// same cursor. The NBT parser has already validated the prefix.
+priv struct GrammarTail {
+    close: str
+    token: str
+    array: bool
+    empty_key: bool
+}
+
+priv fn grammar_tail(text: str) -> GrammarTail {
+    let stack: Vec<(u8, bool)> = []
+    let token: str = ""
+    let quote: u8 = 0
+    let escaped = false
+    let empty_key = false
+    let empty_quote = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if quote != 0 {
+            if escaped {
+                if !is_java_whitespace(c) { escaped = false }
+            } else if c == '\\' {
+                escaped = true
+                empty_quote = false
+            } else if c == quote {
+                quote = 0
+            } else {
+                empty_quote = false
+            }
+        } else if is_quote(c) {
+            quote = c
+            empty_quote = true
+        } else if c == '{' || c == '[' || c == '(' {
+            // An empty map key fails after its entire value, including a nested list or map.
+            stack.push((c, empty_key))
+            token = ""
+            empty_key = false
+        } else if c == '}' || c == ']' || c == ')' {
+            if (try stack.pop()) is .Ok(frame) { empty_key = frame.1 }
+            token = ""
+        } else if c == ';' {
+            if (try stack.pop()) is .Ok(frame) { stack.push((';', frame.1)) }
+            token = ""
+        } else if c == ',' || c == ':' {
+            empty_key = c == ':' && empty_quote
+            empty_quote = false
+            token = ""
+        } else if is_unquoted_char(c) {
+            token.push(text[i..i + 1])
+        }
+    }
+    let parent: u8 = if stack.is_empty() { 0 } else { stack[stack.len() - 1].0 }
+    let close: str = match parent {
+        '{' => "}",
+        '[' | ';' => "]",
+        '(' => ")",
+        _ => "",
+    }
+    GrammarTail { close, token, array: parent == ';', empty_key }
+}
+
+priv fn grammar_chars(chars: str, mut b: SugBuilder) {
+    for i in 0..chars.len() {
+        let name: str = chars[i..i + 1].clone()
+        suggest_names([name], mut b)
+    }
+}
+
+priv fn grammar_separator(tail: GrammarTail, mut b: SugBuilder) {
+    if tail.close.is_empty() || tail.empty_key || !b.remaining.is_empty() { return }
+    suggest_names([",", tail.close.clone()], mut b)
+}
+
+priv fn grammar_builtin(mut b: SugBuilder) {
+    suggest_names(["bool", "false", "true", "uuid"], mut b)
+}
+
+/// Number lookahead is silent. Only a failed number that falls back to
+/// unquotedStringOrBuiltIn can reach the built-in name supplier.
+priv fn grammar_number(tail: GrammarTail, first: str, mut b: SugBuilder) {
+    let word = ascii_lower(tail.token)
+    let digits: str = if word.starts_with("+") || word.starts_with("-") { word[1..].clone() } else { word.clone() }
+    let complete = true
+    if first == "." {
+        grammar_chars(".eEfFdD", mut b)
+        if digits.len() > 1 && digits.starts_with("0") {
+            complete = false
+        } else {
+            if digits == "0" { grammar_chars("xX", mut b) }
+            grammar_chars("uUbBsSiIlL", mut b)
+        }
+    } else if first == "x|X" || first == "u|U" {
+        if first == "x|X" { grammar_chars("xX", mut b) }
+        grammar_chars("uUbBsSiIlL", mut b)
+    } else if first == "b|B" {
+        grammar_chars("bBsSiIlL", mut b)
+        if !word.ends_with("s") { return }
+    } else if first == "e|E" || first == "f|F" {
+        if first == "e|E" { grammar_chars("eE", mut b) }
+        grammar_chars("fFdD", mut b)
+    } else if first == "+" {
+        grammar_chars(if word.is_empty() { "+-0]" } else { "+-" }, mut b)
+        return
+    } else if first == "decimal" {
+        if digits.is_empty() {
+            if !tail.array { grammar_chars(".", mut b) }
+            grammar_chars("0", mut b)
+        } else if digits.ends_with(".") && digits != "." {
+            grammar_chars("eEfFdD", mut b)
+        } else if digits != "." {
+            return
+        }
+        complete = !digits.is_empty() && digits != "."
+    } else if first == "hex" || first == "leading_zero" {
+        complete = false
+    } else if first != "binary" {
+        return
+    }
+    if !complete {
+        if !tail.array {
+            grammar_chars("(", mut b)
+            grammar_builtin(mut b)
+        }
+        return
+    }
+    if !tail.array && nbt.read_snbt(tail.token, 0).is_err() { return }
+    grammar_separator(tail, mut b)
+}
+
+priv fn grammar_terms(e: nbt.SnbtError, prefix: str, mut b: SugBuilder) {
+    let first: str = match e.key {
+        "argument.literal.incorrect" => e.arg.clone(),
+        "snbt.parser.expected_decimal_numeral" => "decimal",
+        "snbt.parser.expected_hex_numeral" => "hex",
+        "snbt.parser.expected_binary_numeral" => "binary",
+        "snbt.parser.leading_zero_not_allowed" => "leading_zero",
+        "snbt.parser.invalid_string_contents" => {
+            grammar_chars("\"'\\", mut b)
+            return
+        },
+        "snbt.parser.invalid_unquoted_start" => {
+            grammar_builtin(mut b)
+            return
+        },
+        "snbt.parser.expected_unquoted_string" => {
+            let tail = grammar_tail(prefix)
+            if tail.close == "]" || tail.close == ")" { grammar_chars(tail.close, mut b) }
+            return
+        },
+        _ => return,
+    }
+    match first {
+        "\"" => grammar_chars("\"'}", mut b),
+        "B" => grammar_chars("BIL]", mut b),
+        "b" => grammar_chars("bstnfr\\'\"xuUN", mut b),
+        ":" | "{" | "}" | "0" => grammar_chars(first, mut b),
+        _ => {
+            let tail = grammar_tail(prefix)
+            if first == "(" || first == ";" || first == "," {
+                if first == ";" { grammar_chars(";", mut b) }
+                if first != "," { grammar_chars("(", mut b) }
+                if first == "(" && !tail.token.is_empty() && (is_allowed_number(tail.token.byte(0)) || tail.token.byte(0) == '+') {
+                    grammar_builtin(mut b)
+                } else {
+                    grammar_separator(tail, mut b)
+                }
+            } else {
+                grammar_number(tail, first, mut b)
+            }
+        },
+    }
+}

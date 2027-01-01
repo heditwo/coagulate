@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from harness.diff import compare_runs, parity_lab, parity_map
-from harness.diff.parity_fixtures import flat_steps
+from harness.diff.parity_fixtures import placement_steps
 from harness.joinkit.wire import Tag
 from .parity_map import probe
 from .placement_failures import item_locations, replay
@@ -34,29 +34,20 @@ class PlacementFailures(unittest.TestCase):
         results = {}
         reads = {}
         cells = {}
-        saved = []
         for lane in ("java-ref", "coagulate"):
-            steps = flat_steps(self.case)
-            for step in steps:
-                command = step["input"]
-                if command == "time query gametime":
-                    step["output"] = "The game time is 20 tick(s)"
-                elif step["kind"] == "rcon" and command.startswith("setblock "):
-                    step["output"] = "Changed the block at " + ", ".join(command.split()[1:4])
+            steps = placement_steps(self.case)
             cells[lane] = {r["id"]: r["entry"] for r in self.rows}
             if lane in failures:
                 steps[max(self.owners)]["output"] = "Test failed"
                 cells[lane][self.key] = "minecraft:air"
-                saved.append(dict(kind="world", key="saved block", server=lane, probe_id=self.key,
-                                  pos=self.rows[-1]["pos"], tick=0, expected="minecraft:wire", actual="minecraft:air"))
             result = dict(steps=steps, bots={}, server=lane, scenario="placement")
             results[lane] = result
             self.write(f"placement/{lane}/result.json", result)
             reads[lane] = parity_lab.observations(self.case, self.owners, result)
-        diffs = compare_runs.compare_steps("placement", results)
+        diffs = [compare_runs._brief(d) for d in compare_runs.compare_steps("placement", results)]
         for diff in diffs:
             diff["probe_id"] = self.key
-        batch = parity_map.batch_report(self.rows, reads, diffs + saved)
+        batch = parity_map.batch_report(self.rows, reads, diffs)
         batch["candidate_image_id"] = self.image
         self.write("batch.json", batch)
         self.write("parity.json", batch["parity"])
@@ -71,7 +62,10 @@ class PlacementFailures(unittest.TestCase):
         for lanes in (("java-ref",), ("coagulate",), ("java-ref", "coagulate")):
             batch = self.record(lanes)
             entry, = self.check()
-            self.assertEqual((entry["id"], entry["status"]), (self.key, "missing"))
+            status = "pass" if len(lanes) == 2 else "fail"
+            self.assertEqual((entry["id"], entry["status"]), (self.key, status))
+            self.assertEqual(batch["missing_reads"], [])
+            self.assertEqual([row["status"] for row in batch["parity"]], ["pass", status])
             for lane in self.cells:
                 self.assertIs(entry[lane]["failed"], lane in lanes)
                 self.assertEqual(entry[lane]["saved"], self.cells[lane][self.key])
@@ -79,18 +73,28 @@ class PlacementFailures(unittest.TestCase):
             self.write("batch.json", batch)
             self.assertEqual(self.check(), [entry])
 
+    def test_saved_cells_still_need_consistent_evidence(self):
+        self.record(("java-ref", "coagulate"))
+        self.cells["coagulate"][self.key] = "minecraft:stone"
+        with self.assertRaisesRegex(ValueError, "saved cells"):
+            self.check()
+        self.record(("java-ref",))
+        self.cells["coagulate"][self.key] = "minecraft:air"
+        with self.assertRaisesRegex(ValueError, "saved cells"):
+            self.check()
+
     def test_stale_diagnostics_and_wrong_failure_lane_are_rejected(self):
         batch = self.record(("java-ref",))
-        for diff, change in ((batch["differences"][0], {"step": 0}), (batch["differences"][-1], {"actual": "other"})):
+        for diff, change in ((batch["differences"][0], {"java": "Test passed"}), (batch["differences"][-1], {"java-ref": "other"})):
             with patch.dict(diff, change), self.assertRaises(ValueError):
                 self.write("batch.json", batch)
                 self.check()
-        batch["missing_reads_by_server"] = {"java-ref": [], "coagulate": batch["missing_reads"]}
+        batch["missing_reads_by_server"] = {"java-ref": [], "coagulate": [[self.key, "live", 0]]}
         self.write("batch.json", batch)
         with self.assertRaisesRegex(ValueError, "lanes"):
             self.check()
         self.record(())
-        with self.assertRaisesRegex(ValueError, "missing placement"):
+        with self.assertRaisesRegex(ValueError, "negative placement"):
             self.check()
 
 

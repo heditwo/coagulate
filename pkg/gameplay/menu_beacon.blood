@@ -1,16 +1,22 @@
 // Beacons: BeaconMenu and BeaconBlockEntity (the beam check, the pyramid levels and the effects).
 namespace gameplay
 
+@derive(Copy)
+pub struct BeamSection {
+    pub color: i32
+    pub height: i32 = 1
+}
+
 pub struct BeaconState {
+    pub generation: i64 = -1
     pub levels: i32 = 0
     /// Effect ids, empty for none.
     pub primary: str = ""
     pub secondary: str = ""
     /// lastCheckY; i32 MIN until the first tick sets it below the world.
     pub last_check_y: i32 = -2147483648
-    /// Whether checkingBeamSections and beamSections have a section.
-    pub checking: bool = false
-    pub beam: bool = false
+    pub checking: Vec<BeamSection> = []
+    pub beam: Vec<BeamSection> = []
 }
 
 priv fn beacon_effect_level(id: str) -> i32 {
@@ -27,8 +33,9 @@ priv fn valid_effect(id: str) -> str {
 }
 
 pub fn load_beacon(data: nbt.Compound) -> BeaconState {
+    // BeaconBlockEntity.loadAdditional does not read "Levels": the pyramid is measured again on
+    // the first tick that is a multiple of 80.
     BeaconState {
-        levels: get_int_or(data, "Levels", 0),
         primary: valid_effect(component.full_id((data.get_str("primary_effect") ?? "").to_owned())),
         secondary: valid_effect(component.full_id((data.get_str("secondary_effect") ?? "").to_owned())),
     }
@@ -76,13 +83,28 @@ priv fn effect_name(id: Option<u32>) -> str {
     vanilla.Registry.MOB_EFFECT.entry_name(n) ?? ""
 }
 
+/// BeaconMenu.getLevels: the data slot reads the block entity, not the last synchronised value.
+priv fn Game.beacon_levels(g: Game, m: Menu) -> i32 {
+    let (x, y, z) = m.block_xyz()
+    if g.machines.get_view(block_key(x, y, z)) is .Some(e) {
+        if e.state is .Beacon(b) { return b.levels }
+    }
+    m.data[0]
+}
+
 /// BeaconMenu.updateEffects.
 pub fn Game.beacon_update_effects(mut g: Game, mut p: PlayerState, mut m: Menu, primary: Option<u32>, secondary: Option<u32>) -> bool {
     if m.input[0].is_empty() { return false }
-    let levels = m.data[0]
+    let levels = g.beacon_levels(m)
     let pe = effect_name(primary)
     let se = effect_name(secondary)
     if (primary.is_some() && pe == "") || (secondary.is_some() && se == "") { return false }
+    // validateEffects calls primary.equals(secondary) on a null primary when a secondary of a lower
+    // tier than the highest is sent: the NullPointerException ends in the packet error disconnect.
+    if pe == "" && se != "" && levels >= 4 && beacon_effect_level(se) < 4 {
+        p.kick_requested = true
+        return true
+    }
     if !validate_beacon_effects(pe, se, levels) { return false }
     let (x, y, z) = m.block_xyz()
     let key = block_key(x, y, z)
@@ -90,7 +112,7 @@ pub fn Game.beacon_update_effects(mut g: Game, mut p: PlayerState, mut m: Menu, 
         let e = entry
         if e.state is .Beacon(b) {
             let st = b.clone()
-            if st.beam { g.queue_action(.Sound { x, y, z, sound: "minecraft:block.beacon.power_select", volume: 1.0, pitch: 1.0 }) }
+            if !st.beam.is_empty() { g.queue_action(.Sound { x, y, z, sound: "minecraft:block.beacon.power_select", volume: 1.0, pitch: 1.0 }) }
             st.primary = valid_effect(pe)
             st.secondary = valid_effect(se)
             e.state = .Beacon(st)
@@ -102,22 +124,29 @@ pub fn Game.beacon_update_effects(mut g: Game, mut p: PlayerState, mut m: Menu, 
     true
 }
 
-priv fn is_beam_block(state: u32) -> bool {
+priv fn beam_color(state: u32) -> Option<i32> {
     let name = vanilla.block.name(vanilla.block.block_of(state) ?? 0) ?? ""
-    name == "minecraft:beacon" || name.ends_with("_stained_glass") || name.ends_with("_stained_glass_pane")
+    if name == "minecraft:beacon" { return .Some(texture_tint(0)) }
+    if !name.ends_with("_stained_glass") && !name.ends_with("_stained_glass_pane") { return .None }
+    let dyes = dye_names()
+    for i in 0..dyes.len() {
+        if name == "minecraft:${dyes[i]}_stained_glass" || name == "minecraft:${dyes[i]}_stained_glass_pane" { return .Some(texture_tint(i)) }
+    }
+    .None
 }
 
-/// Heightmap WORLD_SURFACE: one above the highest block that is not air.
-pub fn world_surface(mut level: world.Level, x: i32, z: i32) -> i32 {
-    let min = level.dimension.min_y
-    let top = min + level.dimension.height.to_i32() - 1
-    let y = top
-    while y >= min {
-        let state = level.block_at(x, y, z)
-        if !vanilla.block.flag(state, .Air) { return y + 1 }
-        y -= 1
+priv fn add_beam_color(mut sections: Vec<BeamSection>, color: i32) {
+    let n = sections.len()
+    if n <= 1 {
+        sections.push(BeamSection { color })
+    } else if sections[n - 1].color == color {
+        sections[n - 1].height += 1
+    } else {
+        // Both tints are opaque. Mask the low bits before shifting to avoid channel carries.
+        let previous = sections[n - 1].color
+        let mixed = (previous & color) + (((previous ^ color) & 0xFEFEFE) >> 1)
+        sections.push(BeamSection { color: mixed })
     }
-    min
 }
 
 /// BeaconBlockEntity.updateBase.
@@ -131,7 +160,7 @@ priv fn beacon_base(data: loot.RegistryData, mut level: world.Level, x: i32, y: 
         for lx in (x - step)..(x + step + 1) {
             if !ok { break }
             for lz in (z - step)..(z + step + 1) {
-                if !block_tag_has_in(data.clone(), "minecraft:beacon_base_blocks", vanilla.block.block_of(level.block_at(lx, ly, lz)) ?? 0) {
+                if !block_tag_has_in(data, "minecraft:beacon_base_blocks", vanilla.block.block_of(level.block_at(lx, ly, lz)) ?? 0) {
                     ok = false
                     break
                 }
@@ -144,74 +173,88 @@ priv fn beacon_base(data: loot.RegistryData, mut level: world.Level, x: i32, y: 
 }
 
 /// BeaconBlockEntity.tick. Answers whether the saved fields changed.
-pub fn Game.tick_beacon(mut g: Game, mut level: world.Level, x: i32, y: i32, z: i32, mut b: BeaconState) -> bool {
+pub fn Game.tick_beacon(mut g: Game, mut cx: blocks.Context, mut level: world.Level, x: i32, y: i32, z: i32, mut b: BeaconState) -> bool {
     let min_y = level.dimension.min_y
     if b.last_check_y == -2147483648 { b.last_check_y = min_y - 1 }
     let check: i32 = 0
     if b.last_check_y < y {
         check = y
-        b.checking = false
+        b.checking.clear()
         b.last_check_y = y - 1
     } else {
         check = b.last_check_y + 1
     }
-    let has_last = b.checking
-    let last_set = world_surface(mut level, x, z)
+    let last_set = level.height(world.HM_WORLD_SURFACE, x, z)
     for _ in 0..10 {
         if check > last_set { break }
         let state = level.block_at(x, check, z)
-        if is_beam_block(state) {
-            b.checking = true
-            has_last = true
+        if beam_color(state) is .Some(color) {
+            add_beam_color(mut b.checking, color)
         } else {
             let bedrock = vanilla.block.name(vanilla.block.block_of(state) ?? 0) == .Some("minecraft:bedrock")
-            if !has_last || (vanilla.block.light_dampening(state) >= 15 && !bedrock) {
-                b.checking = false
+            let n = b.checking.len()
+            if n == 0 || (vanilla.block.light_dampening(state) >= 15 && !bedrock) {
+                b.checking.clear()
                 b.last_check_y = last_set
                 break
             }
+            b.checking[n - 1].height += 1
         }
         check += 1
         b.last_check_y += 1
     }
     let previous = b.levels
     if level.game_time % 80 == 0 {
-        if b.beam { b.levels = beacon_base(g.loot_registries.clone(), mut level, x, y, z) }
-        if b.levels > 0 && b.beam {
+        if !b.beam.is_empty() { b.levels = beacon_base(g.loot_registries, mut level, x, y, z) }
+        if b.levels > 0 && !b.beam.is_empty() {
+            g.collect_beacon_events(mut level)
             g.beacon_effects(mut level, x, y, z, b)
-            g.block_sound(0, x, y, z, "minecraft:block.beacon.ambient", 1.0, 1.0)
+            g.block_sound(mut level, 0, x, y, z, "minecraft:block.beacon.ambient", 1.0, 1.0)
         }
     }
     if b.last_check_y >= last_set {
         b.last_check_y = min_y - 1
         let was_active = previous > 0
-        b.beam = b.checking
+        b.beam = std.mem.take(mut b.checking)
         let active = b.levels > 0
         if !was_active && active {
-            g.block_sound(0, x, y, z, "minecraft:block.beacon.activate", 1.0, 1.0)
-            g.fire_construct_beacon(x, y, z, b.levels)
+            g.block_sound(mut level, 0, x, y, z, "minecraft:block.beacon.activate", 1.0, 1.0)
+            g.fire_construct_beacon(level.dimension.name, x, y, z, b.levels)
         } else if was_active && !active {
-            g.block_sound(0, x, y, z, "minecraft:block.beacon.deactivate", 1.0, 1.0)
+            g.block_sound(mut level, 0, x, y, z, "minecraft:block.beacon.deactivate", 1.0, 1.0)
         }
     }
     b.levels != previous
 }
 
+// Effects and advancement packets share the gameplay queue. Earlier block sounds must precede them.
+priv fn Game.collect_beacon_events(mut g: Game, mut level: world.Level) {
+    for event in level.take_events() { g.emit_world(event) }
+}
+
 /// CriteriaTriggers.CONSTRUCT_BEACON for the players whose box touches
 /// AABB(x, y, z, x, y - 4, z).inflate(10, 5, 10).
-priv fn Game.fire_construct_beacon(mut g: Game, x: i32, y: i32, z: i32, levels: i32) {
+priv fn Game.fire_construct_beacon(mut g: Game, dimension: str, x: i32, y: i32, z: i32, levels: i32) {
     let (x0, y0, z0) = (x.to_f64() - 10.0, (y - 4).to_f64() - 5.0, z.to_f64() - 10.0)
     let (x1, y1, z1) = (x.to_f64() + 10.0, y.to_f64() + 5.0, z.to_f64() + 10.0)
-    let ids: Vec<u64> = []
-    for id in g.players.keys_view() { ids.push(id) }
-    for id in ids {
-        let .Some(found) = g.take_player(id) else { continue }
-        let p = found
-        let h = if p.crouching { 1.5 } else { 1.8 }
-        let inside = p.x + 0.3 > x0 && p.x - 0.3 < x1 && p.y + h > y0 && p.y < y1 && p.z + 0.3 > z0 && p.z - 0.3 < z1
-        if inside { g.fire(mut p, "minecraft:construct_beacon", progress.Fired.Beacon { levels }) }
-        g.put_player(p)
+    for id in g.beacon_players(dimension, x0, y0, z0, x1, y1, z1) {
+        g.fire_player(id, "minecraft:construct_beacon", progress.Fired.Beacon { levels })
     }
+}
+
+priv fn Game.beacon_players(g: Game, dimension: str, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for id in g.player_list(0) {
+        let .Some(p) = g.players.get_view(id) else { continue }
+        if p.dimension != dimension || p.is_spectator() { continue }
+        let small = p.sleeping_pos.is_some() || p.is_dead()
+        let width: f32 = if small { 0.2 } else { 0.6 }
+        let height: f32 = if small { 0.2 } else if p.swimming || p.fall_flying || p.auto_spin_ticks > 0 { 0.6 } else if p.crouching { 1.5 } else { 1.8 }
+        let scale: f32 = if small { 1.0 } else { p.attribute("minecraft:scale").to_f32() }
+        let half = (width * scale).to_f64() / 2.0
+        if p.x + half > x0 && p.x - half < x1 && p.y + (height * scale).to_f64() > y0 && p.y < y1 && p.z + half > z0 && p.z - half < z1 { ids.push(id) }
+    }
+    ids
 }
 
 /// BeaconBlockEntity.applyEffects on the players in the box.
@@ -226,14 +269,7 @@ priv fn Game.beacon_effects(mut g: Game, mut level: world.Level, x: i32, y: i32,
     let max_x = x.to_f64() + 1.0 + range
     let max_y = y.to_f64() + 1.0 + range + level.dimension.height.to_f64()
     let max_z = z.to_f64() + 1.0 + range
-    let inside: Vec<u64> = []
-    let ids: Vec<u64> = g.players.keys()
-    for id in ids {
-        let .Some(p) = g.players.get_view(id) else { continue }
-        if p.x - 0.3 < max_x && p.x + 0.3 > min_x && p.y < max_y && p.y + 1.8 > min_y && p.z - 0.3 < max_z && p.z + 0.3 > min_z {
-            inside.push(id)
-        }
-    }
+    let inside = g.beacon_players(level.dimension.name, min_x, min_y, min_z, max_x, max_y, max_z)
     for id in inside { let _ = g.add_effect(id, b.primary, amp, duration, true, true) }
     if b.levels >= 4 && b.primary != b.secondary && b.secondary != "" {
         for id in inside { let _ = g.add_effect(id, b.secondary, 0, duration, true, true) }

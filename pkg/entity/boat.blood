@@ -218,14 +218,17 @@ priv fn EntityWorld.float_boat(mut w: EntityWorld, mut lvl: world.Level, mut e: 
     }
 }
 
-/// `AbstractBoat.tick` on the server. TODO(entity): the paddle sounds of a paddling player, and
-/// the passengers that get off after 60 ticks under water (`ejectPassengers`).
+/// `AbstractBoat.tick` on the server.
 pub fn EntityWorld.tick_boat(mut w: EntityWorld, mut lvl: world.Level, mut bcx: blocks.Context, mut e: Entity) needs { blocks.Host } {
     let st = boat_state(e)
     st.old_status = st.status
     st.status = .Some(w.boat_status(mut lvl, e, mut st))
     let s = st.status ?? .InAir
     if s != .UnderWater && s != .UnderFlowingWater { st.out_of_control_ticks = 0.0 } else { st.out_of_control_ticks = st.out_of_control_ticks + 1.0f32 }
+    if st.out_of_control_ticks >= 60.0f32 {
+        e.kind = .Boat(st.clone())
+        w.eject_passengers(mut lvl, mut e)
+    }
     let hurt_id = did(e.type_id, "DATA_ID_HURT")
     let dmg_id = did(e.type_id, "DATA_ID_DAMAGE")
     let hurt = e.data.int(hurt_id)
@@ -253,20 +256,63 @@ pub fn EntityWorld.tick_boat(mut w: EntityWorld, mut lvl: world.Level, mut bcx: 
     let tail: Vec<Movement> = [Movement { from: e.old_position(), to: e.pos }]
     w.apply_effects_from_blocks_list(mut lvl, mut bcx, mut e, tail, false)
     let st2 = boat_state(e)
-    w.tick_bubble_column(mut e, mut st2)
-    st2.paddle = [0.0, 0.0]
+    w.tick_bubble_column(mut lvl, mut e, mut st2)
+    // The paddle sounds at each stroke of the paddles that the rider moves.
+    let pi_f = 3.1415927f32
+    for i in 0u64..2 {
+        let on = e.data.boolean(did(e.type_id, if i == 0 { "DATA_ID_PADDLE_LEFT" } else { "DATA_ID_PADDLE_RIGHT" }))
+        if on {
+            let pos = st2.paddle[i]
+            if !e.is_silent() && pos % (pi_f * 2.0f32) <= pi_f / 4.0f32 && (pos + pi_f / 8.0f32) % (pi_f * 2.0f32) >= pi_f / 4.0f32 {
+                let status = w.boat_status(mut lvl, e, mut st2)
+                let sound: Option<str> = match status {
+                    .InWater | .UnderWater | .UnderFlowingWater => .Some("minecraft:entity.boat.paddle_water"),
+                    .OnLand => .Some("minecraft:entity.boat.paddle_land"),
+                    _ => .None,
+                }
+                if sound is .Some(name) {
+                    let view = view_vector(e.x_rot, e.y_rot)
+                    let dx = if i == 1 { -view.z } else { view.z }
+                    let dz = if i == 1 { view.x } else { -view.x }
+                    let at = v3(e.pos.x + dx, e.pos.y, e.pos.z + dz)
+                    let pitch = 0.8f32 + 0.4f32 * e.random.next_float()
+                    w.out.push(.Near { x: at.x, y: at.y, z: at.z, range: 16.0, except: 0, event: .Sound { sound: sound_named(name), source: entity_sound_source(e), pos: at, volume: 1.0, pitch, seed: .None } })
+                }
+            }
+            st2.paddle[i] = pos + pi_f / 8.0f32
+        } else {
+            st2.paddle[i] = 0.0
+        }
+    }
     e.kind = .Boat(st2)
     let area = e.bb.inflate(0.2f32.to_f64(), -0.01f32.to_f64(), 0.2f32.to_f64())
+    let add_new = w.controlling_player(e).is_none()
+    let max: u64 = if boat_state(e).chest { 1 } else { 2 }
     for id in w.entities_in(area, e.id) {
         let .Some(o) = w.take(id) else { continue }
-        if is_pushable(o) && !o.passengers.contains(e.id) {
-            boat_push(mut e, mut o)
+        let other = o
+        if is_pushable(other) && w.teams_allow_push(e, other) && !other.passengers.contains(e.id) {
+            // A mob that fits tries to get in; `startRiding` refuses it during its boarding cooldown
+            // and while the boat's eyes are in water, and then it is not pushed either.
+            let tries = add_new && e.passengers.len() < max && other.vehicle.is_none() && other.width < e.width && other.is_living()
+                && !w.type_is(other, "cannot_be_pushed_onto_boats")
+            if tries {
+                if can_ride(other) && !e.is_eye_in_water() {
+                    other.data.set(data_pose(), DataValue.Pose(POSE_STANDING))
+                    other.vehicle = .Some(e.id)
+                    e.passengers.push(other.id)
+                    w.leash_after_start_riding(mut other)
+                    w.game_event_by(vanilla.id.game_event.ENTITY_MOUNT, e.pos, .Some(other.id), .None)
+                }
+            } else {
+                boat_push(mut e, mut other)
+            }
         }
-        w.put(o)
+        w.put(other)
     }
 }
 
-priv fn EntityWorld.tick_bubble_column(mut w: EntityWorld, mut e: Entity, mut st: BoatState) {
+priv fn EntityWorld.tick_bubble_column(mut w: EntityWorld, mut lvl: world.Level, mut e: Entity, mut st: BoatState) {
     let id = did(e.type_id, "DATA_ID_BUBBLE_TIME")
     if !st.above_bubble_column { e.data.set(id, DataValue.Int(0)) }
     let t = e.data.int(id)
@@ -276,10 +322,21 @@ priv fn EntityWorld.tick_bubble_column(mut w: EntityWorld, mut e: Entity, mut st
         let diff = 60 - t2 - 1
         if diff > 0 && t2 == 0 {
             e.data.set(id, DataValue.Int(0))
+            // The riders get off a downward column; entity events 71 and 72 let the clients move
+            // the boat as well.
             if st.bubble_down {
-                add_delta(mut e, v3(0.0, -0.7, 0.0))
+                w.eject_passengers(mut lvl, mut e)
+                w.entity_event(e, 71)
             } else {
-                e.delta = v3(e.delta.x, 0.6, e.delta.z)
+                w.entity_event(e, 72)
+            }
+            // `handleBubbleColumnEffect`: a boat that a player steers moves on its client.
+            if w.controlling_player(e).is_none() {
+                if st.bubble_down {
+                    add_delta(mut e, v3(0.0, -0.7, 0.0))
+                } else {
+                    e.delta = v3(e.delta.x, 0.6, e.delta.z)
+                }
             }
         }
         st.above_bubble_column = false
@@ -298,7 +355,7 @@ pub fn is_pushable(e: Entity) -> bool {
 
 /// `AbstractBoat.push`: boats push boats below their top, and other entities at or below their
 /// bottom.
-priv fn boat_push(mut boat: Entity, mut o: Entity) {
+pub fn boat_push(mut boat: Entity, mut o: Entity) {
     if o.kind is .Boat(_) {
         if o.bb.min_y < boat.bb.max_y { push_entities(mut boat, mut o) }
     } else if o.bb.min_y <= boat.bb.min_y {
@@ -329,6 +386,8 @@ pub fn push_entities(mut a: Entity, mut b: Entity) {
 
 /// `Entity.push(double, double, double)`.
 pub fn push_velocity(mut e: Entity, x: f64, y: f64, z: f64) {
+    // `Creaking.push`: a frozen creaking takes no push.
+    if is_creaking_type(e.type_id) && !creaking_can_move(e) { return }
     if is_finite(x) && is_finite(y) && is_finite(z) {
         add_delta(mut e, v3(x, y, z))
         e.needs_sync = true

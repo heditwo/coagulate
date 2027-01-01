@@ -2,53 +2,125 @@
 // stopwatches and each namespace's command storage.
 namespace coagulate.game
 
-priv fn command_state_file_exists(path: str) -> bool needs { std.sys.Fs } fails { coagulate.persist.WorldDataError } {
-    let present: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => fail coagulate.persist.WorldDataError { message: "${path}: cannot be read" } }
-    present
+/// SavedDataStorage.readSavedData for a file that is present but cannot be used: the error is
+/// queued for the log and the data is the new one that computeIfAbsent makes. `ty` is the id of the
+/// saved data type. The load functions cannot log themselves (they hold no Stdio), so the server
+/// logs State.take_load_errors.
+pub fn World.note_saved_data_unreadable(mut w: World, ty: str, cause: str) {
+    w.commands.state.load_errors.push("Error loading saved data: SavedDataType[${ty}]")
+    w.commands.state.load_errors.push(cause.clone())
 }
 
-/// Writes data/minecraft/{custom_boss_events,scheduled_events,stopwatches}.dat and
-/// data/<namespace>/command_storage.dat for the namespaces the state has.
+/// SavedDataStorage.readSavedData for a file that is read but does not decode.
+pub fn World.note_saved_data_invalid(mut w: World, ty: str) {
+    w.commands.state.load_errors.push("Failed to parse saved data for 'SavedDataType[${ty}]': Failed to decode")
+}
+
+/// The saved data file at `path`, or none when it is absent or cannot be read: vanilla does not stop
+/// the start for a bad file, it logs the error and takes the default data.
+pub fn World.read_saved_data_or_default(mut w: World, ty: str, path: str) -> Option<nbt.Compound> needs { std.sys.Fs } {
+    let read = try coagulate.persist.read_saved_data(path)
+    match read {
+        .Ok(data) => data,
+        .Err(e) => {
+            w.note_saved_data_unreadable(ty, e.message)
+            .None
+        },
+    }
+}
+
+/// SavedDataStorage.collectDirtyTagsToSave for the files of one saver: the dirty files among
+/// `owned`. The dirty flags of the other files stay set for the saver that owns them.
+pub fn World.take_dirty_saved_data(mut w: World, owned: [str]) -> Vec<str> {
+    let mine: Vec<str> = []
+    for name in w.commands.state.take_dirty_files() {
+        if (owned.find_index { n => n == name }).is_some() {
+            mine.push(name.clone())
+        } else {
+            w.commands.state.mark_dirty_file(name)
+        }
+    }
+    mine
+}
+
+priv fn command_state_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// Writes the dirty ones of data/minecraft/{custom_boss_events,scheduled_events,stopwatches}.dat and
+/// data/<namespace>/command_storage.dat for the namespaces the state has. A file that fails to be
+/// written, and the ones after it, stay dirty.
 pub fn World.save_command_state(mut w: World, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirty = w.take_dirty_saved_data(["custom_boss_events", "scheduled_events", "stopwatches"])
     let base = coagulate.persist.data_dir(dir)
-    coagulate.persist.write_saved_data(std.path.join(base, "custom_boss_events.dat"), w.commands.state.bossbars_to_nbt())?
-    coagulate.persist.write_saved_data(std.path.join(base, "scheduled_events.dat"), w.commands.state.timers_to_nbt())?
-    coagulate.persist.write_saved_data(std.path.join(base, "stopwatches.dat"), w.commands.state.stopwatches_to_nbt(w.core.wall_ms))?
+    for i in 0..dirty.len() {
+        let name: str = dirty[i].clone()
+        let data = match name {
+            "custom_boss_events" => w.commands.state.bossbars_to_nbt(),
+            "scheduled_events" => w.commands.state.timers_to_nbt(),
+            _ => w.commands.state.stopwatches_to_nbt(w.core.wall_ms),
+        }
+        let written = try coagulate.persist.write_saved_data(std.path.join(base, "${name}.dat"), data)
+        if written is .Err(e) {
+            for j in i..dirty.len() { w.commands.state.mark_dirty_file(dirty[j]) }
+            fail e
+        }
+    }
     let files = w.commands.state.storage_files()
     let root = std.path.join(dir, "data")
     for (ns, data) in files {
         let path = std.path.join(std.path.join(root, ns), "command_storage.dat")
         coagulate.persist.write_saved_data(path, data.clone())?
+        w.commands.state.storage_saved(ns)
     }
 }
 
-/// Reads the command state files when present. An unreadable file or status error fails the start
-/// so that the next save does not replace it.
+/// Reads the command state files when present. As in vanilla's SavedDataStorage, a file that
+/// cannot be read or does not decode is logged and gives the default data, which is dirty, so the
+/// next save replaces the file.
 pub fn World.load_command_state(mut w: World, dir: str) needs { std.sys.Fs } fails { coagulate.persist.WorldDataError } {
     let base = coagulate.persist.data_dir(dir)
-    if coagulate.persist.read_saved_data(std.path.join(base, "custom_boss_events.dat"))? is .Some(data) {
+    if w.read_saved_data_or_default("minecraft:custom_boss_events", std.path.join(base, "custom_boss_events.dat")) is .Some(data) {
         w.commands.state.load_bossbars(data)
+    } else {
+        w.commands.state.mark_dirty_file("custom_boss_events")
     }
-    if coagulate.persist.read_saved_data(std.path.join(base, "scheduled_events.dat"))? is .Some(data) {
-        w.commands.state.load_timers(data)
+    if w.read_saved_data_or_default("minecraft:scheduled_events", std.path.join(base, "scheduled_events.dat")) is .Some(data) {
+        if !w.commands.state.load_timers(data) {
+            w.note_saved_data_invalid("minecraft:scheduled_events")
+            w.commands.state.mark_dirty_file("scheduled_events")
+        }
+    } else {
+        w.commands.state.mark_dirty_file("scheduled_events")
     }
-    if coagulate.persist.read_saved_data(std.path.join(base, "stopwatches.dat"))? is .Some(data) {
-        w.commands.state.load_stopwatches(data, w.core.wall_ms)
+    if w.read_saved_data_or_default("minecraft:stopwatches", std.path.join(base, "stopwatches.dat")) is .Some(data) {
+        if !w.commands.state.load_stopwatches(data, w.core.wall_ms) {
+            w.note_saved_data_invalid("minecraft:stopwatches")
+            w.commands.state.mark_dirty_file("stopwatches")
+        }
+    } else {
+        w.commands.state.mark_dirty_file("stopwatches")
     }
     let root = std.path.join(dir, "data")
-    if command_state_file_exists(root)? {
-        let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => fail coagulate.persist.WorldDataError { message: "${root}: cannot be read" } }
+    if command_state_file_exists(root) {
+        let entries = match try std.sys.Fs.list(root) {
+            .Ok(list) => list,
+            .Err(_) => [],
+        }
         for e in entries {
             if !(e.kind is .Dir) { continue }
             let ns = e.name.clone()
             let path = std.path.join(std.path.join(root, ns), "command_storage.dat")
-            if command_state_file_exists(path)? {
-                if coagulate.persist.read_saved_data(path)? is .Some(data) {
-                    if !w.commands.state.load_storage(ns, data) {
-                        fail coagulate.persist.WorldDataError { message: "${path} is not a valid command storage" }
-                    }
-                }
+            if !command_state_file_exists(path) { continue }
+            let ty = "${ns}:command_storage"
+            if w.read_saved_data_or_default(ty, path) is .Some(data) {
+                if !w.commands.state.load_storage(ns, data) { w.note_saved_data_invalid(ty) }
             }
         }
     }
+}
+
+/// SavedDataStorage.readSavedData: the errors of saved data files that loaded their defaults.
+pub fn World.log_saved_data_errors(mut w: World) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    for line in w.commands.state.take_load_errors() { coagulate.log.error("Server thread", line) }
 }

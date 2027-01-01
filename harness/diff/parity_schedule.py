@@ -20,7 +20,7 @@ def partition(group, probe):
     if group == "loot" and variant in getattr(parity_map, "LOOT_VARIANTS", ()):
         from harness.diff import parity_loot, parity_shearing
         return (variant, ()) if parity_loot.supported(probe) or parity_shearing.supported(probe) else None
-    if group == "dimensions" and variant in getattr(parity_map, "DIMENSION_VARIANTS", ()):
+    if group == "dimensions" and variant in (*getattr(parity_map, "DIMENSION_VARIANTS", ()), "reload"):
         from harness.diff import parity_dimensions
         return (variant, ()) if parity_dimensions.supported(probe) else None
     if group == "commands" and variant in getattr(parity_map, "COMMAND_VARIANTS", ()):
@@ -50,6 +50,15 @@ def partition(group, probe):
     if group in ("blocks", "entities", "block_entities", "items", "gametests"):
         return variant, ()
     return None
+
+
+def runnable(row):
+    try:
+        return partition(row["group"], row) is not None
+    except (ValueError, KeyError, TypeError, AttributeError):
+        if row["group"] != "advancements":
+            raise
+        return False
 
 
 def spaced_batches(rows, limit):

@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from harness.diff import parity_advancements as criteria, parity_adventure as adventure, parity_lab, parity_map
+from harness.diff import plan
 from harness.diff.parity_fixtures import flat_steps
 
 
@@ -23,7 +24,7 @@ class AdventureTest(unittest.TestCase):
         self.steps = flat_steps(self.case)
         self.result = {"steps": self.steps, "server": "java-ref", "scenario": self.case["name"],
                        "bots": {"Probe": {"errors": [], "disconnect_reason": None}}}
-        clock = 40
+        clock = plan.FREEZE_TIME
         for step in self.steps:
             if step["kind"] == "join":
                 step["output"] = {"whitelist": "Added Probe to the whitelist", "spawned": True}

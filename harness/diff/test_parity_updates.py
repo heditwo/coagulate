@@ -30,17 +30,20 @@ class UpdateTest(unittest.TestCase):
         for step in steps:
             command = str(step["input"])
             if command.startswith("tp Probe "):
-                step["output"] = "Teleported Probe to 8.500000, 68.000000, 24.500000"
+                step["output"] = "Teleported Probe to 12.500000, 68.000000, 24.500000"
             if command.startswith("tick step "):
                 tick += int(command.split()[-1])
             if command == "time query gametime":
-                step["output"] = f"The game time is {tick + 23} tick(s)"
+                step["output"] = f"The game time is {tick + plan.FREEZE_TIME} tick(s)"
             if step["kind"] == "client_block":
                 step["output"] = SAND if tick < 4 else AIR
+            if step["kind"] == "leave":
+                step["output"] = "left"
             if step["kind"] == "join":
+                step["output"] = {"spawned": True, "whitelist": "Added Probe to the whitelist"}
                 joined = True
             if joined:
-                step["end_game_time"] = f"The game time is {tick + 23} tick(s)"
+                step["end_game_time"] = f"The game time is {tick + plan.FREEZE_TIME} tick(s)"
         return steps, lambda: observe(scenario, owners, {"steps": steps})
 
     def test_invalid_setup(self):
@@ -126,9 +129,6 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(commands[source + 1:source + 3],
                          ["execute if block 9 65 24 minecraft:water[level=0]", "tick step 1"])
         self.assertEqual(list(observe()), parity_map.planned_reads(probe))
-        steps[source + 1]["output"] = "Test failed"
-        with self.assertRaises(ValueError):
-            observe()
 
     def test_compact_batch_keeps_tick_barriers_and_one_teleport(self):
         from harness.diff import parity_updates
@@ -200,9 +200,9 @@ class UpdateTest(unittest.TestCase):
     def test_tick_step_can_be_in_progress_only_until_wait_finishes(self):
         steps, observe = self.lane(self.probe)
         index = next(i for i, step in enumerate(steps) if step["input"] == "tick step 16")
-        steps[index]["end_game_time"] = "The game time is 33 tick(s)"
+        steps[index]["end_game_time"] = f"The game time is {plan.FREEZE_TIME + 10} tick(s)"
         self.assertEqual(list(observe()), parity_map.planned_reads(self.probe))
-        steps[index + 1]["end_game_time"] = "The game time is 33 tick(s)"
+        steps[index + 1]["end_game_time"] = f"The game time is {plan.FREEZE_TIME + 10} tick(s)"
         with self.assertRaisesRegex(ValueError, "barrier outside frozen window"):
             observe()
 

@@ -1,0 +1,85 @@
+namespace coagulate.game
+
+priv fn vehicle_name(v: entity.Entity) -> str {
+    if entity.entity_custom_name(v) is .Some(tag) && commands.component_from_tag(tag).ok() is .Some(name) {
+        return name.plain()
+    }
+    commands.tr("entity.${entity.type_name(v.type_id).replace(":", ".")}").plain()
+}
+
+priv fn World.correct_vehicle(mut w: World, i: u64, v: entity.Entity, mut out: Vec<Outgoing>) {
+    let pw = protocol.Writer.new()
+    pw.var_int(vanilla.packet.play.clientbound.MOVE_VEHICLE.to_i32())
+    protocol.MoveVehicleClientbound { x: v.pos.x, y: v.pos.y, z: v.pos.z, yaw: v.y_rot, pitch: v.x_rot }.encode(mut pw)
+    send(w.core, mut out, w.players[i].conn, [pw.view_of().to_vec()])
+}
+
+fn World.entity_move_vehicle(mut w: World, i: u64, m: protocol.MoveVehicleServerbound, now_ms: u64, mut out: Vec<Outgoing>) {
+    if invalid_movement(m.x, m.y, m.z, m.yaw, m.pitch) {
+        w.kick(w.players[i].conn, translated("multiplayer.disconnect.invalid_vehicle_movement"), mut out)
+        return
+    }
+    let payloads: Vec<Vec<u8>> = []
+    if w.update_awaiting_teleport(i, mut payloads) {
+        if !payloads.is_empty() { send(w.core, mut out, w.players[i].conn, payloads) }
+        return
+    }
+    if !w.players[i].client_loaded() { return }
+    let li = w.players[i].level
+    let id = w.players[i].entity_id
+    let .Some(old) = w.root_vehicle(i) else { return }
+    let raw = entity.v3(m.x, m.y, m.z)
+    if w.levels[li].entities.controlling_player(old) != .Some(id) {
+        if w.players[i].connection_ticks - w.players[i].vehicle_reset_at > 20 || old.pos.subtract(raw).length_sqr() > 1.0 {
+            w.core.warnings.push("${w.players[i].name} was expected to be controlling vehicle ${vehicle_name(old)} but was not. Resetting vehicle position.")
+            w.correct_vehicle(i, old, mut out)
+            w.players[i].vehicle_reset_at = w.players[i].connection_ticks
+        }
+        return
+    }
+    if w.players[i].last_vehicle != .Some(old.id) { return }
+    let .Some(ride) = w.levels[li].entities.player_ride(id) else { return }
+    if ride.vehicle != old.id { return }
+    let target = entity.v3(std.f64.clamp(m.x, -3.0e7, 3.0e7), std.f64.clamp(m.y, -2.0e7, 2.0e7), std.f64.clamp(m.z, -3.0e7, 3.0e7))
+    let d = target.subtract(ride.first_good)
+    if d.length_sqr() - old.delta.length_sqr() > 100.0 {
+        w.core.warnings.push("${vehicle_name(old)} (vehicle of ${w.players[i].name}) moved too quickly! ${core.java_double(d.x)},${core.java_double(d.y)},${core.java_double(d.z)}")
+        w.correct_vehicle(i, old, mut out)
+        return
+    }
+    let refused = w.levels[li].entities.player_move_vehicle(mut w.levels[li].level, id, target, m.yaw, m.pitch, m.on_ground).is_some()
+    let .Some(found) = w.levels[li].entities.take(old.id) else { return }
+    let v = found
+    let count = v.movement_this_tick.len()
+    let recorded = count > old.movement_this_tick.len()
+    let actual = if recorded { v.movement_this_tick[count - 1].to } else { old.pos }
+    let dx = target.x - actual.x
+    let dz = target.z - actual.z
+    let error = dx * dx + dz * dz
+    if error > 0.0625 {
+        w.core.warnings.push("${vehicle_name(old)} (vehicle of ${w.players[i].name}) moved wrongly! ${core.java_double(std.f64.sqrt(error))}")
+    }
+    v.x_rot = std.f32.clamp(v.x_rot, -90.0, 90.0)
+    if refused {
+        w.correct_vehicle(i, v, mut out)
+        w.levels[li].entities.put(v)
+        return
+    }
+    let moved = v.pos.subtract(old.pos)
+    w.known_movement(i, moved, now_ms)
+    w.levels[li].entities.check_supporting_block(mut w.levels[li].level, mut v, m.on_ground, .Some(moved))
+    if v.is_living() {
+        // The generic vehicle move clears the distance on landing before the block can use it.
+        let climbing = w.levels[li].entities.on_climbable(mut w.levels[li].level, old)
+        v.fall_distance = (if climbing { 0.0 } else { old.fall_distance }) + std.num.max(0.0, -moved.y)
+        if v.is_in_water() { v.fall_distance = 0.0 } else if v.is_in_lava() { v.fall_distance = v.fall_distance * 0.5 }
+        let pos = w.levels[li].entities.on_pos(mut w.levels[li].level, v, 0.2f32)
+        let state = peek_block(w.levels[li].level, pos.0, pos.1, pos.2)
+        provide { coagulate.game.EntityHost } {
+            w.levels[li].entities.living_fall_check(mut w.levels[li].level, mut w.levels[li].blocks, mut v, state, pos)
+        }
+    }
+    w.levels[li].entities.put(v)
+    w.entity_player_moved(i, mut out)
+    w.update_vehicle_floating(i, old.vertical_collision_below)
+}

@@ -33,15 +33,8 @@ pub fn allay_can_duplicate(e: Entity) -> bool { e.data.boolean(data_of(e, "DATA_
 
 /// `setDancing`: not when panicking (a panicking allay stops dancing).
 pub fn set_allay_dancing(mut e: Entity, v: bool) {
-    if !is_effective_ai(e) || v && allay_panicking(e) { return }
+    if !is_effective_ai(e) || v && mob_is_panicking(e) { return }
     e.data.set(data_of(e, "DATA_DANCING"), DataValue.Boolean(v))
-}
-
-priv fn allay_panicking(e: Entity) -> bool {
-    match e.brain {
-        .Some(b) => b.memories.has(mem("is_panicking")),
-        .None => false,
-    }
 }
 
 /// `setDuplicationCooldown` with the `DATA_CAN_DUPLICATE` flag.
@@ -94,7 +87,7 @@ pub fn EntityWorld.allay_brain(mut w: EntityWorld, mut e: Entity, packed: nbt.Co
         count_down_cooldown("liked_noteblock_cooldown_ticks"),
         count_down_cooldown("item_pickup_cooldown_ticks"),
     ]), [], [])
-    let wander = run_one([(random_fly(1.0), 2), (walk_target_from_look_target(1.0, 3), 2), (idle_for(30, 60), 1)], mut w.seed_source)
+    let wander = run_one([(random_fly(1.0), 2), (walk_target_from_look_target(1.0, 3), 2), (idle_for(30, 60), 1)], mut w.seeds)
     b.add_activity(activity("idle"), priority_pairs(0, [
         one_shot(.Social(.GoToWantedItem { speed: 1.75, interrupt: true, max_dist: 32 }), [(mem("look_target"), .Registered), (mem("walk_target"), .Registered), (mem("nearest_visible_wanted_item"), .ValuePresent), (mem("item_pickup_cooldown_ticks"), .Registered)]),
         behavior(.Allay(.GiveItems { speed: 2.25 }), [(mem("look_target"), .Registered), (mem("walk_target"), .Registered), (mem("item_pickup_cooldown_ticks"), .Registered)], 20, 20),
@@ -214,7 +207,7 @@ priv fn EntityWorld.allay_throw_item(mut w: EntityWorld, mut lvl: world.Level, m
     if w.game_time % 7 == 0 && w.random.next_double() < 0.9 {
         let pitches: [f32; 16] = [0.5625, 0.625, 0.75, 0.9375, 1.0, 1.0, 1.125, 1.25, 1.5, 1.875, 2.0, 2.25, 2.5, 3.0, 3.75, 4.0]
         let pitch = pitches[w.random.next_int_bound(16).to_u64()]
-        w.entity_sound_at(e, "minecraft:entity.allay.item_thrown", 1.0, pitch)
+        w.sound_from_entity(e, sound_named("minecraft:entity.allay.item_thrown"), sound_source("neutral"), 1.0, pitch)
     }
 }
 
@@ -240,18 +233,27 @@ pub fn EntityWorld.allay_wants_item(mut w: EntityWorld, e: Entity, st: component
 /// `allayConsidersItemEqual`: the same item and the same potion contents.
 priv fn EntityWorld.allay_same_item(mut w: EntityWorld, a: component.Stack, b: component.Stack) -> bool {
     if a.item != b.item { return false }
-    let kind = vanilla.Registry.DATA_COMPONENT_TYPE.entry_id("potion_contents") ?? 0
     let sch = w.take_schemas()
-    let pa = match sch.get(a, kind) {
-        .Some(t) => nbt.to_snbt(t),
-        .None => "",
-    }
-    let pb = match sch.get(b, kind) {
-        .Some(t) => nbt.to_snbt(t),
-        .None => "",
-    }
+    let same = allay_potion(sch, a) == allay_potion(sch, b)
     w.put_schemas(sch)
-    pa == pb
+    same
+}
+
+priv fn allay_potion(sch: component.Schemas, st: component.Stack) -> Option<PotionContents> {
+    let .Some(tag) = sch.get(st, vanilla.id.data_component_type.POTION_CONTENTS) else { return .None }
+    let contents = potion_contents_of_tag(tag.to_owned())
+    if contents.potion is .Some(name) { contents.potion = component.parse_identifier(name) }
+    .Some(contents)
+}
+
+priv fn allay_add_item(mut inventory: Vec<component.Stack>, move stack: component.Stack) -> component.Stack {
+    // SimpleContainer.setItem limits the stored count after the source stack has been cleared.
+    let rest = inventory_add(mut inventory, stack)
+    for slot in 0..inventory.len() {
+        let limit = std.num.min(99, stack_max_size(inventory[slot]))
+        if inventory[slot].count > limit { inventory[slot].count = limit }
+    }
+    rest
 }
 
 /// `Mob.aiStep` pickup with `InventoryCarrier.pickUpItem` (reach 1, 1, 1).
@@ -266,12 +268,12 @@ pub fn EntityWorld.allay_pick_up_loot(mut w: EntityWorld, mut e: Entity) {
             if !item.is_removed() && !stack.is_empty() && st.pickup_delay <= 0 && w.allay_wants_item(e, stack) {
                 let s = allay_state(e)
                 let count = stack.count
-                let rest = inventory_add(mut s.inventory, stack.clone())
+                w.item_picked_up_by_entity(st.thrower, stack, w.loot_info_of(e))
+                let rest = allay_add_item(mut s.inventory, stack.clone())
                 set_allay_state(mut e, s)
                 let taken = count - rest.count
-                if taken > 0 { w.item_picked_up_by_entity(st.thrower, stack, w.loot_info_of(e)) }
                 w.out.push(.ToTrackers { entity: item.id, and_self: false, event: .TakeItem { item: item.id, collector: e.id, amount: taken } })
-                if rest.is_empty() { item.discard() } else { item.data.set(item_data_item(), DataValue.ItemStack(rest)) }
+                if rest.is_empty() { item.discard() } else { item.data.set_unsynced(item_data_item(), DataValue.ItemStack(rest)) }
             }
         }
         w.put(item)
@@ -287,13 +289,30 @@ pub fn EntityWorld.allay_drop_items(mut w: EntityWorld, mut e: Entity) {
     s.inventory = [component.Stack.empty()]
     set_allay_state(mut e, s)
     let held = e.item_in_slot(SLOT_MAINHAND)
-    if !held.is_empty() {
+    if !held.is_empty() && !w.prevents_equipment_drop(held) {
         w.spawn_at_location(e, held, 0.0)
         e.set_item_slot(SLOT_MAINHAND, component.Stack.empty())
     }
 }
 
 // ---- Interaction ----
+
+priv fn EntityWorld.allay_interaction_sound(mut w: EntityWorld, e: Entity, player: i32, sound: str) {
+    w.out.push(.Near { x: e.pos.x, y: e.pos.y, z: e.pos.z, range: 32.0, except: player, event: .SoundEntity { sound: sound_named(sound), source: sound_source("neutral"), entity: e.id, volume: 2.0, pitch: 1.0, seed: .None } })
+}
+
+priv fn EntityWorld.allay_interact_animation(mut w: EntityWorld, held: component.Stack) -> SwingAnimation {
+    let sch = w.take_schemas()
+    let animation = SwingAnimation {}
+    if sch.get(held, vanilla.id.data_component_type.INTERACT_ANIMATION) is .Some(t) {
+        if t.as_compound() is .Some(c) {
+            animation.kind = swing_kind_of(c.get_str("type") ?? "whack")
+            animation.duration = (c.get_i64("duration") ?? 6).to_i32()
+        }
+    }
+    w.put_schemas(sch)
+    animation
+}
 
 /// `mobInteract`: amethyst copies a dancing allay; an empty allay takes one item and likes the
 /// player; an empty hand takes the item back with the inventory thrown out. The stacks with their
@@ -304,12 +323,12 @@ pub fn EntityWorld.allay_interact(mut w: EntityWorld, mut lvl: world.Level, mut 
     if allay_dancing(e) && w.item_matches(held, "#minecraft:duplicates_allays") && allay_can_duplicate(e) {
         w.allay_duplicate(mut lvl, mut e)
         w.entity_event(e, vanilla.entity_event.IN_LOVE_HEARTS)
-        w.out.push(.Near { x: e.pos.x, y: e.pos.y, z: e.pos.z, range: 32.0, except: p.id, event: .Sound { sound: sound_named("minecraft:block.amethyst_block.chime"), source: entity_sound_source(e), pos: e.pos, volume: 2.0, pitch: 1.0, seed: .None } })
+        w.allay_interaction_sound(e, p.id, "minecraft:block.amethyst_block.chime")
         return .Some(Interaction { result: .Success, consume: use_one })
     }
     if in_hand.is_empty() && held != 0 {
         e.set_item_slot(SLOT_MAINHAND, component.Stack.of(held, 1))
-        w.out.push(.Near { x: e.pos.x, y: e.pos.y, z: e.pos.z, range: 32.0, except: p.id, event: .Sound { sound: sound_named("minecraft:entity.allay.item_given"), source: entity_sound_source(e), pos: e.pos, volume: 2.0, pitch: 1.0, seed: .None } })
+        w.allay_interaction_sound(e, p.id, "minecraft:entity.allay.item_given")
         if std.mem.take(mut e.brain) is .Some(br) {
             let b = br
             b.memories.set(mem("liked_player"), .Uuid(p.uuid))
@@ -318,8 +337,9 @@ pub fn EntityWorld.allay_interact(mut w: EntityWorld, mut lvl: world.Level, mut 
         return .Some(Interaction { result: .Success, consume: use_one, hand_to_target: true })
     }
     if !in_hand.is_empty() && hand == 0 && held == 0 {
-        w.out.push(.Near { x: e.pos.x, y: e.pos.y, z: e.pos.z, range: 32.0, except: p.id, event: .Sound { sound: sound_named("minecraft:entity.allay.item_taken"), source: entity_sound_source(e), pos: e.pos, volume: 2.0, pitch: 1.0, seed: .None } })
-        let _ = w.swing(mut e, false, SwingAnimation {}, false)
+        w.allay_interaction_sound(e, p.id, "minecraft:entity.allay.item_taken")
+        let animation = w.allay_interact_animation(in_hand)
+        let _ = w.swing(mut e, false, animation, false)
         let s = allay_state(e)
         for st in s.inventory {
             if !st.is_empty() { w.throw_item(e, st.clone(), e.pos) }
@@ -352,7 +372,7 @@ pub fn allay_ignores_damage(e: Entity, src: DamageSource) -> bool {
     let .Some(a) = src.attacker else { return false }
     let .Some(b) = e.brain else { return false }
     let .Some(.Uuid(u)) = b.memories.get(mem("liked_player")) else { return false }
-    a.uuid == u
+    a.player && a.uuid == u
 }
 
 // ---- Ticks ----
@@ -367,7 +387,7 @@ pub fn EntityWorld.allay_post_tick(mut w: EntityWorld, mut lvl: world.Level, mut
     if received is .Some(v) {
         if v.event == blocks.game_event("note_block_play") { w.allay_hear_noteblock(mut e, core.BlockPos { x: floor(v.pos.x), y: floor(v.pos.y), z: floor(v.pos.z) }) }
     }
-    if allay_panicking(e) { set_allay_dancing(mut e, false) }
+    if mob_is_panicking(e) { set_allay_dancing(mut e, false) }
 }
 
 /// `Allay.aiStep` after `super.aiStep`: healing every 10 ticks, the end of a dance away from the
@@ -484,14 +504,11 @@ pub fn EntityWorld.load_allay(mut w: EntityWorld, mut e: Entity, c: nbt.Compound
     }
     e.brain = .Some(w.allay_brain(mut e, packed))
     let s = allay_state(e)
-    s.inventory = match c.get("Inventory") {
-        .Some(t) => {
-            let inv = inventory_of(t.to_owned())
-            let one = [component.Stack.empty()]
-            if !inv.is_empty() { one[0] = inv[0].clone() }
-            one
-        },
-        .None => [component.Stack.empty()],
+    s.inventory = [component.Stack.empty()]
+    if c.get_list("Inventory") is .Some(items) {
+        for item in items {
+            if item_stack_of_tag(item) is .Some(st) { let _ = allay_add_item(mut s.inventory, st) }
+        }
     }
     s.vibration = match c.get_compound("listener") {
         .Some(l) => blocks.vibration_data_of(l.to_owned()) ?? blocks.VibrationData {},

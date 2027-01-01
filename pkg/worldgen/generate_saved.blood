@@ -83,18 +83,31 @@ pub fn ChunkPipeline.generation_nbt(p: ChunkPipeline, cx: i32, cz: i32) -> nbt.C
             fluid_ticks.push(saved_tick(vanilla.Registry.FLUID.entry_name(f) ?? "minecraft:empty", unpack_x(pp), unpack_y(pp), unpack_z(pp)))
         }
         for e in c.entities { entities.push(e.clone()) }
-        for e in c.block_entity_data {
-            let (pp, tag) = e
-            let .Some(fields) = tag.as_compound() else { continue }
-            if fields.get_str("id") != .Some("DUMMY") { continue }
-            // Filling a hive reads its block entity (`BeehiveDecorator`), so it is not pending.
-            if c.hive_bees.any({ h => h.0 == pp }) { continue }
-            let d = nbt.Compound.new()
-            d.put("x", nbt.Tag.Int { value: unpack_x(pp) })
-            d.put("y", nbt.Tag.Int { value: unpack_y(pp) })
-            d.put("z", nbt.Tag.Int { value: unpack_z(pp) })
-            d.put("id", nbt.Tag.string("DUMMY"))
-            pending.push(nbt.Tag.compound(move d))
+        for (x, y, z) in c.block_entity_order.pending_order() {
+            let pp = pack_block_pos(x, y, z)
+            let found: Option<nbt.Tag> = loop (j: u64 = 0) {
+                if j >= c.block_entity_data.len() { break .None }
+                if c.block_entity_data[j].0 == pp { break .Some(c.block_entity_data[j].1.clone()) }
+                continue(j + 1)
+            }
+            let out_tag: Option<nbt.Tag> = .None
+            if found is .Some(t) {
+                if t.as_compound() is .Some(fields) {
+                    if fields.get_str("id") != .Some("DUMMY") { out_tag = .Some(t.clone()) }
+                }
+            }
+            if out_tag is .None {
+                // Filling a hive reads its block entity (`BeehiveDecorator`), so it is not pending.
+                if !c.hive_bees.any({ h => h.0 == pp }) {
+                    let d = nbt.Compound.new()
+                    d.put("x", nbt.Tag.Int { value: unpack_x(pp) })
+                    d.put("y", nbt.Tag.Int { value: unpack_y(pp) })
+                    d.put("z", nbt.Tag.Int { value: unpack_z(pp) })
+                    d.put("id", nbt.Tag.string("DUMMY"))
+                    out_tag = .Some(nbt.Tag.compound(move d))
+                }
+            }
+            if out_tag is .Some(t) { pending.push(t) }
         }
     }
     out.put("Heightmaps", nbt.Tag.compound(move heightmaps))
@@ -260,10 +273,13 @@ pub fn ChunkPipeline.load_structures(mut p: ChunkPipeline, cx: i32, cz: i32, sta
     if p.refused.remove(world.chunk_key(cx, cz)) is .Some(_) { fail DataError { fault: .BadField, detail: "the restore of chunk ${cx} ${cz} was refused" } }
     if status < world.STATUS_STRUCTURE_STARTS { return }
     if status < world.STATUS_STRUCTURE_REFERENCES {
-        p.wg.restore_starts(cx, cz, tag)?
-        return
+        p.wg.restore_starts(cx, cz, tag)
+    } else {
+        p.restore_structures(cx, cz, tag)?
     }
-    p.restore_structures(cx, cz, tag)?
+    // OceanMonumentStructure.regeneratePiecesAfterLoad: one unique seed per restored monument.
+    for _ in 0..p.wg.restore_draws { let _ = p.seeds.unique() }
+    p.wg.restore_draws = 0
 }
 
 /// Makes the next `load_structures` of (cx, cz) fail, so that callers can test the path of a saved
@@ -372,16 +388,21 @@ pub fn ChunkPipeline.load_proto(mut p: ChunkPipeline, chunk: world.Chunk, genera
     let sections = (height / 16).to_u64()
     if chunk.sections.len() != sections { fail DataError { fault: .BadField, detail: "chunk $cx $cz has ${chunk.sections.len()} sections, expected $sections" } }
     let c = ProtoChunk.new(cx, cz, min_y, height)
+    // A saved section comes back as vanilla reads it: the palette holds the saved values only.
+    let block_format = world.Format.blocks()
+    let biome_format = world.Format.biomes()
     for s in 0..sections {
         let base = s * 4096
+        let non_air: i32 = 0
         for i in 0..4096u64 {
-            let x = cx * 16 + (i % 16).to_i32()
-            let z = cz * 16 + ((i / 16) % 16).to_i32()
-            let y = min_y + (s * 16).to_i32() + (i / 256).to_i32()
             let state = chunk.sections[s].blocks.get(i)
-            if state != AIR { let _ = c.put(x, y, z, state) }
+            c.blocks[base + i] = state
+            if !is_air(state) { non_air += 1 }
             c.biomes[base + i] = chunk.sections[s].biomes.get(i)
         }
+        c.section_non_air[s] = non_air
+        c.block_sections[s] = chunk.sections[s].blocks.as_saved(block_format)
+        c.biome_sections.push(chunk.sections[s].biomes.as_saved(biome_format))
     }
     c.status = std.num.min(chunk.status, world.STATUS_FEATURES).to_i32()
     let saved = read_generation(generation, cx, cz, min_y, height)?
@@ -399,21 +420,22 @@ pub fn ChunkPipeline.load_proto(mut p: ChunkPipeline, chunk: world.Chunk, genera
     c.block_ticks = saved.block_ticks.clone()
     c.fluid_ticks = saved.fluid_ticks.clone()
     c.entities = saved.entities.clone()
-    for k in chunk.block_entities.keys() {
-        let .Some(be) = chunk.block_entities.get_view(k) else { continue }
-        let pp = pack_block_pos(cx * 16 + (k & 15).to_i32(), (k >> 8).to_i32(), cz * 16 + ((k >> 4) & 15).to_i32())
+    // SerializableChunkData.read of a proto chunk calls ProtoChunk.setBlockEntityNbt for every
+    // saved block entity: all of them go into pendingBlockEntities in file order, and a live map
+    // stays empty. A proto chunk made from a world chunk without its file list keeps those entries.
+    let seen: Set<i64> = Set.new()
+    for (pp, raw) in saved.block_entities.clone() {
+        let x = unpack_x(pp)
+        let y = unpack_y(pp)
+        let z = unpack_z(pp)
         c.block_entities.push(pp)
-        let saved_tag: Option<nbt.Tag> = loop (j: u64 = 0) {
-            if j >= saved.block_entities.len() { break .None }
-            if saved.block_entities[j].0 == pp { break .Some(saved.block_entities[j].1.clone()) }
-            continue(j + 1)
+        c.block_entity_order.set_nbt((x, y, z))
+        let data: nbt.Compound = match raw.as_compound() {
+            .Some(fields) => fields.to_owned(),
+            .None => nbt.Compound.new(),
         }
-        let data = be.data.clone()
-        data.put("id", nbt.Tag.string(be.kind.clone()))
-        if saved_tag is .Some(t) {
-            if t.as_compound() is .Some(fields) { data = fields.to_owned() }
-        }
-        if data.get_str("id") != .Some("DUMMY") && (be.kind == "minecraft:beehive" || be.kind == "minecraft:bee_nest") {
+        let id = data.get_str("id") ?? ""
+        if id != "DUMMY" && (id == "minecraft:beehive" || id == "minecraft:bee_nest") {
             if data.get_list("bees") is .Some(bees) {
                 let ticks: Vec<i32> = []
                 for b in bees {
@@ -423,6 +445,31 @@ pub fn ChunkPipeline.load_proto(mut p: ChunkPipeline, chunk: world.Chunk, genera
             }
             data.put("bees", nbt.Tag.list([]))
         }
+        seen.insert(pp)
+        c.block_entity_data.push((pp, nbt.Tag.compound(move data)))
+    }
+    for k in chunk.block_entities.keys() {
+        let .Some(be) = chunk.block_entities.get_view(k) else { continue }
+        let x = cx * 16 + (k & 15).to_i32()
+        let y = (k >> 8).to_i32()
+        let z = cz * 16 + ((k >> 4) & 15).to_i32()
+        let pp = pack_block_pos(x, y, z)
+        if seen.contains(pp) { continue }
+        c.block_entities.push(pp)
+        c.block_entity_order.set_nbt((x, y, z))
+        let data = be.data.clone()
+        data.put("id", nbt.Tag.string(be.kind.clone()))
+        if be.kind == "minecraft:beehive" || be.kind == "minecraft:bee_nest" {
+            if data.get_list("bees") is .Some(bees) {
+                let ticks: Vec<i32> = []
+                for b in bees {
+                    if b.as_compound() is .Some(bc) { ticks.push(saved_int(bc.to_owned(), "ticks_in_hive") ?? 0) }
+                }
+                if !ticks.is_empty() { c.hive_bees.push((pp, ticks)) }
+            }
+            data.put("bees", nbt.Tag.list([]))
+        }
+        seen.insert(pp)
         c.block_entity_data.push((pp, nbt.Tag.compound(move data)))
     }
     p.protos.insert(key, c)

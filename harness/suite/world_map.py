@@ -66,6 +66,36 @@ def packs():
         yield name, ["vanilla", name]
 
 
+def registry_pack(version):
+    """A pack whose world-start registry entries sort before the vanilla ones, so that every network id shifts."""
+    def asset(path):
+        return {"angry": f"demo:entity/wolf/{path}_angry", "tame": f"demo:entity/wolf/{path}_tame",
+                "wild": f"demo:entity/wolf/{path}"}
+
+    data = {
+        "wolf_variant/aaa": {"assets": asset("aaa"), "baby_assets": asset("aaa_baby"),
+                             "spawn_conditions": [{"priority": 0}]},
+        "enchantment/zap": {
+            "anvil_cost": 2, "description": {"text": "Zap"},
+            "effects": {"minecraft:item_damage": [{
+                "effect": {"type": "minecraft:remove_binomial", "chance": {
+                    "type": "minecraft:fraction",
+                    "denominator": {"type": "minecraft:linear", "base": 2.0, "per_level_above_first": 1.0},
+                    "numerator": {"type": "minecraft:linear", "base": 1.0, "per_level_above_first": 1.0}}}}]},
+            "max_cost": {"base": 55, "per_level_above_first": 8}, "max_level": 3,
+            "min_cost": {"base": 5, "per_level_above_first": 8}, "slots": ["any"],
+            "supported_items": "#minecraft:enchantable/durability", "weight": 5},
+        "trim_pattern/zap": {"asset_id": "demo:zap", "decal": False, "description": {"text": "Zap"}},
+        "trim_material/zap": {"description": {"color": "#9A5CC6", "text": "Zap"}, "palette_id": "demo:trim/zap"}}
+    files = {f"registries/data/demo/{name}.json": json.dumps(value, sort_keys=True) for name, value in data.items()}
+    files["registries/data/minecraft/loot_table/blocks/dirt.json"] = json.dumps({
+        "type": "minecraft:block", "random_sequence": "minecraft:blocks/dirt",
+        "pools": [{"rolls": 1.0, "bonus_rolls": 0.0, "entries": [{"type": "minecraft:item", "name": "minecraft:diamond"}]}]},
+        sort_keys=True)
+    files["registries/pack.mcmeta"] = json.dumps(data_map.pack_metadata("registries", version), sort_keys=True)
+    return files
+
+
 def directory_packs():
     version = data_map.pack_format()
     future = [version[0] + 1, 0]
@@ -89,3 +119,7 @@ def directory_packs():
             "commands": ["data remove storage suite:probe source", "function suite:source",
                          "data get storage suite:probe source"],
             "source": last}
+    yield "registries", "PackRepository", {
+        "files": registry_pack(version), "enabled": ["vanilla", "file/registries"],
+        "discovered": ["file/registries"],
+        "registries": {"wolf_variant": "demo:aaa", "enchantment": "demo:zap"}}

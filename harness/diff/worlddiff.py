@@ -84,6 +84,8 @@ def canonical_chunk(chunk: dict) -> dict:
         elif key in CHUNK_LISTS:
             if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
                 raise anvil.AnvilError(f"expected {key} to be a list of compounds")
+            if key == "block_ticks" and on("random_place_delay"):
+                value = [dict(v, t="<random>") if v.get("i") in RANDOM_DELAY_BLOCKS else v for v in value]
             items = [json.dumps(v, sort_keys=True) for v in value]
             out[key] = sorted(items) if on("unordered_chunk_lists") else items
         elif key == "Heightmaps":
@@ -97,6 +99,18 @@ def canonical_chunk(chunk: dict) -> dict:
 
 
 CHUNK_LISTS = ("block_entities", "block_ticks", "fluid_ticks")
+# FireBlock.onPlace schedules its tick 30 + Level.random.nextInt(10) ticks later; Level.random is unseeded.
+RANDOM_DELAY_BLOCKS = frozenset({"minecraft:fire"})
+
+
+def _random_delays(flat: dict) -> dict:
+    out = dict(flat)
+    for path, value in flat.items():
+        if (len(path) == 3 and path[0] == "block_ticks" and path[2] == "i"
+                and value in {f'string:"{name}"' for name in RANDOM_DELAY_BLOCKS}
+                and str(flat.get(path[:2] + ("t",), "")).startswith("int:")):
+            out[path[:2] + ("t",)] = "int:<random>"
+    return out
 
 
 def tag_types(tag) -> dict:
@@ -104,6 +118,8 @@ def tag_types(tag) -> dict:
     chunk. With rule unordered_chunk_lists the entries of the block entity and tick lists are first put in
     the order of their typed content, as the value comparison does."""
     flat = worldfiles.flatten_chunk(tag)
+    if on("random_place_delay"):
+        flat = _random_delays(flat)
     if on("unordered_chunk_lists"):
         for name in CHUNK_LISTS:
             flat = worldfiles.sorted_list(flat, (name,))
@@ -111,6 +127,8 @@ def tag_types(tag) -> dict:
     for path, value in flat.items():
         if path and path[-1] == worldfiles.ELEMENT:
             out[path] = ("list of " + value, flat.get(path[:-1] + (worldfiles.LENGTH,), 0))
+        elif path and path[-1] == worldfiles.KEYS:
+            out[path] = "keys:" + json.dumps(value)
         elif isinstance(value, str) and ":" in value:
             out[path] = value
     return out
@@ -178,7 +196,7 @@ def _compare_bottom_padding(scenario, typed, plain):
     return []
 
 
-def compare_types(scenario: str, typed, keys: set) -> list:
+def compare_types(scenario: str, typed, keys: set, *, counts=None) -> list:
     """The typed value of every exact path where the two chunks differ in type or value. The value
     comparison (canonical_chunk) reads numbers without their width; these cells keep type and value
     together, so a vanilla run can mask a place only with the exact typed value that it wrote (reviewer
@@ -190,7 +208,10 @@ def compare_types(scenario: str, typed, keys: set) -> list:
         a, b = tag_types(typed[0][key]), tag_types(typed[1][key])
         # A path that only one side has counts too, with None for the other side: a new field must carry its
         # own typed value into the mask evidence.
-        for path in sorted(set(a) | set(b), key=repr):
+        paths = a.keys() | b.keys()
+        if counts is not None:
+            counts.world += len(paths)
+        for path in sorted(paths, key=repr):
             if a.get(path) != b.get(path):
                 place = worldfiles.json_path(path)
                 general = "/".join("*" if isinstance(c, int) else c if isinstance(c, str) else c[0] for c in path)
@@ -222,7 +243,7 @@ def _cells(field: str, a, b, chunk: tuple) -> list:
     return [cell([chunk[0], chunk[1], field], a, b)]
 
 
-def compare_worlds(scenario: str, reference: str, candidate: str, dimension: str = "minecraft:overworld") -> list:
+def compare_worlds(scenario: str, reference: str, candidate: str, dimension: str = "minecraft:overworld", *, counts=None) -> list:
     files, diffs = worldfiles.scan_worlds(scenario, reference, candidate)
     if diffs:
         return diffs
@@ -250,12 +271,16 @@ def compare_worlds(scenario: str, reference: str, candidate: str, dimension: str
     else:
         full = set(ref_chunks) | set(cand_chunks)
     if dimension == "minecraft:overworld":
+        if counts is not None:
+            counts.world += 1
         diffs += _compare_bottom_padding(scenario, typed, (ref_chunks, cand_chunks))
     full -= invalid
-    typed_diffs = compare_types(scenario, typed, full)
+    typed_diffs = compare_types(scenario, typed, full, counts=counts)
     del typed
     for key in sorted(full):
         if key not in ref_chunks or key not in cand_chunks:
+            if counts is not None:
+                counts.world += 1
             grouped[("chunks", "missing in " + ("coagulate" if key not in cand_chunks else "java-ref"))].append(
                 (key, f"{key[0]},{key[1]}", [cell(list(key), key in ref_chunks, key in cand_chunks)]))
             continue
@@ -268,7 +293,10 @@ def compare_worlds(scenario: str, reference: str, candidate: str, dimension: str
         if len(decoded) != 2:
             continue
         a, b = decoded
-        for field_name in sorted(set(a) | set(b)):
+        fields = a.keys() | b.keys()
+        if counts is not None:
+            counts.world += len(fields)
+        for field_name in sorted(fields):
             if a.get(field_name) != b.get(field_name):
                 grouped_fields = ("blocks/", "block_encoding/", "biomes/", "biome_encoding/", "sections/", "light/")
                 general = field_name.split("/")[0] if field_name.startswith(grouped_fields) else field_name
@@ -282,12 +310,12 @@ def compare_worlds(scenario: str, reference: str, candidate: str, dimension: str
                           examples=[e for _, e, _ in items[:3]], chunks=[list(c) for c in chunks],
                           cells=[c for _, _, cells in items for c in cells]))
     diffs += typed_diffs
-    diffs += compare_level(scenario, reference, candidate)
-    diffs += worldfiles.compare_world_files(scenario, reference, candidate, files=files)
+    diffs += compare_level(scenario, reference, candidate, counts=counts)
+    diffs += worldfiles.compare_world_files(scenario, reference, candidate, files=files, counts=counts)
     return diffs
 
 
-def compare_level(scenario: str, reference: str, candidate: str) -> list:
+def compare_level(scenario: str, reference: str, candidate: str, *, counts=None) -> list:
     levels = []
     for server, folder in (("java-ref", reference), ("coagulate", candidate)):
         try:
@@ -297,7 +325,10 @@ def compare_level(scenario: str, reference: str, candidate: str) -> list:
             return [diff(scenario, "world", "level.dat", field=field, server=server, detail=str(error))]
     a, b = levels
     diffs = []
-    for key in sorted(a.keys() | b.keys(), key=json.dumps):
+    keys = a.keys() | b.keys()
+    if counts is not None:
+        counts.world += len(keys)
+    for key in sorted(keys, key=json.dumps):
         if a.get(key) != b.get(key):
             diffs.append(diff(scenario, "world", "level.dat", field=json.dumps(key),
                               java=str(a.get(key))[:200], coagulate=str(b.get(key))[:200],

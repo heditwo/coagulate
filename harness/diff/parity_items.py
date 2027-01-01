@@ -29,8 +29,7 @@ def scenario(probes):
     x, y, z = probe["pos"]
     feet = " ".join(map(str, details["feet"]))
     destination = ", ".join(f"{coord:.6f}" for coord in details["feet"])
-    steps = [{"rcon": f"forceload add {x} {z}"}, {"wait_ticks": 40},
-             {"rcon": "tick freeze", "expect": "The game is frozen"}, {"join": "Probe"},
+    steps = [{"rcon": f"forceload add {x} {z}"}, *plan.freeze_steps(), {"join": "Probe"},
              {"rcon": "gamemode creative Probe", "expect": "Set Probe's game mode to Creative Mode"},
              {"rcon": f"fill {x-2} {y-1} {z-2} {x+2} {y-1} {z+4} minecraft:stone"},
              {"rcon": f"tp Probe {feet}", "expect": f"Teleported Probe to {destination}", "settle": 2},

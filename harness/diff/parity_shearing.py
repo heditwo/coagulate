@@ -30,8 +30,7 @@ def scenario(probes):
     item = f'{{Item:{{id:"minecraft:{color}_mushroom",count:1}}}}'
     feet = (x + 0.5, y, z + 2.5)
     destination = ", ".join(f"{coord:.6f}" for coord in feet)
-    steps = [{"rcon": f"forceload add {x} {z}"}, {"wait_ticks": 40},
-             {"rcon": "tick freeze", "expect": "The game is frozen"}, {"join": "Probe"},
+    steps = [{"rcon": f"forceload add {x} {z}"}, *plan.freeze_steps(), {"join": "Probe"},
              {"rcon": "gamemode creative Probe", "expect": "Set Probe's game mode to Creative Mode"},
              {"rcon": f"fill {x-1} {y-1} {z-1} {x+1} {y-1} {z+3} minecraft:stone",
               "expect": "Successfully filled 15 block(s)"},

@@ -246,6 +246,22 @@ class RestartControls(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "seed agent evidence"):
                             agent_sites(self.folder, self_test, False, restart=True)
 
+    def test_joined_restart_needs_the_spawn_finder_only_in_the_first_starts(self):
+        # A restarted JVM has no player join (#7622).
+        evidence = self.folder / "evidence"
+        evidence.mkdir()
+        spawn = "net/minecraft/server/level/PlayerSpawnFinder"
+        for with_spawn, ok in ((2, True), (4, False), (1, False), (0, False)):
+            for index in range(4):
+                sites = sorted(REQUIRED_SEED_SITES | ({spawn} if index < with_spawn else set()))
+                (evidence / f"sites-{index}.txt").write_text("\n".join(sites))
+            with self.subTest(with_spawn=with_spawn):
+                if ok:
+                    self.assertEqual(len(agent_sites(self.folder, True, False, restart=True, joined=True)), 4)
+                else:
+                    with self.assertRaisesRegex(ValueError, "seed agent evidence"):
+                        agent_sites(self.folder, True, False, restart=True, joined=True)
+
     def test_wrong_restart(self):
         for change in ({"container": "new"}, self.starts["before"], {"started": ""},
                        {"started": "2026-11-30T23:59:59Z"}):

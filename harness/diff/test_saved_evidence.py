@@ -44,7 +44,7 @@ class SavedEvidenceTest(unittest.TestCase):
             self.assertEqual(self.compare(valid, later), [])
             for tag in (b"", named(3, name, struct.pack(">i", 222)), named(8, name, b"\x00\x01x")):
                 with self.subTest(name=name, tag=tag):
-                    diff, = self.compare(valid, compound("Data", sibling, tag))
+                    diff, = [d for d in self.compare(valid, compound("Data", sibling, tag)) if "keys" not in d["field"]]
                     self.assertEqual(diff["field"], f'["Data", "{name}"]')
                     self.assertNotEqual(diff["java"], diff["coagulate"])
 

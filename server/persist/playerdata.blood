@@ -10,12 +10,14 @@ pub struct SavedPlayer {
     yaw: f32
     pitch: f32
     game_mode: u8
+    /// "previousPlayerGameType"; -1 when the file has none.
+    previous_game_mode: i32 = -1
     on_ground: bool
     selected: u64
     /// The whole file, for the fields that pkg/gameplay reads.
     data: nbt.Compound
-    /// The warden spawn tracker's ticks since the last warning.
-    stats_ticks: u64
+    /// ServerPlayer.wardenSpawnTracker.
+    warden: entity.WardenSpawnTracker = entity.WardenSpawnTracker {}
     /// The level the player was in (ServerPlayer.SavedPosition.dimension).
     dimension: Option<str> = .None
     /// ServerPlayer.seenCredits.
@@ -71,7 +73,9 @@ priv fn put_attribute(mut list: Vec<nbt.Tag>, id: str, base: f64) {
 /// `dimension` is the key of the player's level.
 pub fn player_nbt(p: Player, dimension: str, fields: nbt.Compound) -> nbt.Compound {
     let c = nbt.Compound.new()
-    c.put("Brain", nbt.Tag.compound(nbt.Compound.new()))
+    let brain = nbt.Compound.new()
+    brain.put("memories", nbt.Tag.compound(nbt.Compound.new()))
+    c.put("Brain", nbt.Tag.compound(move brain))
     let effects: Vec<nbt.Tag> = []
     for id in p.post_effects { effects.push(nbt.Tag.string(id)) }
     c.put("post_effects", nbt.Tag.list(effects))
@@ -99,9 +103,10 @@ pub fn player_nbt(p: Player, dimension: str, fields: nbt.Compound) -> nbt.Compou
     c.put_int("XpTotal", 0)
     c.put("UUID", .IntArray { value: [(p.uuid.hi >> 32).to_u32().to_i32(), p.uuid.hi.to_u32().to_i32(), (p.uuid.lo >> 32).to_u32().to_i32(), p.uuid.lo.to_u32().to_i32()] })
     c.put_int("playerGameType", p.game_mode.to_i32())
+    if p.previous_game_mode >= 0 { c.put_int("previousPlayerGameType", p.previous_game_mode) }
     c.put_byte("seenCredits", if p.seen_credits { 1 } else { 0 })
     if p.entered_nether is .Some((nx, ny, nz)) { c.put("entered_nether_pos", floats([nx, ny, nz])) }
-    c.put("Motion", floats([0.0, if p.on_ground { -0.0784000015258789 } else { 0.0 }, 0.0]))
+    c.put("Motion", floats([0.0, 0.0, 0.0]))
     c.put_float("Health", 20.0)
     c.put_float("foodSaturationLevel", 5.0)
     c.put_double("fall_distance", 0.0)
@@ -111,11 +116,7 @@ pub fn player_nbt(p: Player, dimension: str, fields: nbt.Compound) -> nbt.Compou
     c.put("Rotation", nbt.Tag.list([.Float { value: p.yaw }, .Float { value: p.pitch }]))
     c.put_int("XpLevel", 0)
     c.put_int("current_impulse_context_reset_grace_time", 0)
-    let warden = nbt.Compound.new()
-    warden.put_int("warning_level", 0)
-    warden.put_int("ticks_since_last_warning", p.stats_ticks.to_i32())
-    warden.put_int("cooldown_ticks", 0)
-    c.put("warden_spawn_tracker", nbt.Tag.compound(move warden))
+    c.put("warden_spawn_tracker", nbt.Tag.compound(entity.save_warden_spawn_tracker(p.warden)))
     c.put_int("Score", 0)
     c.put("Pos", floats([p.x, p.y, p.z]))
     c.put_short("Fire", -20)
@@ -135,6 +136,8 @@ pub fn player_nbt(p: Player, dimension: str, fields: nbt.Compound) -> nbt.Compou
     c.put_int("SelectedItemSlot", 0)
     c.put("Inventory", nbt.Tag.empty_list(.End))
     c.put_int("foodTickTimer", 0)
+    if !p.shoulder_left.is_empty() { c.put("ShoulderEntityLeft", nbt.Tag.compound(p.shoulder_left.clone())) }
+    if !p.shoulder_right.is_empty() { c.put("ShoulderEntityRight", nbt.Tag.compound(p.shoulder_right.clone())) }
     for e in p.kept_fields.entries() {
         c.put(e.key, e.value.clone())
     }
@@ -147,6 +150,9 @@ pub fn player_nbt(p: Player, dimension: str, fields: nbt.Compound) -> nbt.Compou
 priv fn finite(v: f64) -> bool { v == v && v != std.f64.INFINITY && v != std.f64.NEG_INFINITY }
 
 /// Reads a player file. `.None` when it is missing or not valid.
+/// GameType.byId: an unknown id is survival.
+priv fn legacy_game_type(id: i64) -> i32 { if id >= 0 && id <= 3 { id.to_i32() } else { 0 } }
+
 pub fn read_player(data: [u8]) -> Option<SavedPlayer> {
     let decoded = (try anvil.read_gzip_nbt(data, nbt.Options.file())).ok()?
     let root = decoded.tag.as_compound()?
@@ -162,9 +168,9 @@ pub fn read_player(data: [u8]) -> Option<SavedPlayer> {
     let yaw = rot[0].as_f64()?.to_f32()
     let pitch = rot[1].as_f64()?.to_f32()
     if !finite(yaw.to_f64()) || !finite(pitch.to_f64()) { return .None }
-    let warden_ticks = match root.get_compound("warden_spawn_tracker") {
-        .Some(t) => std.num.max(0i64, t.get_i64("ticks_since_last_warning") ?? 0).to_u64(),
-        .None => 0,
+    let warden = match root.get_compound("warden_spawn_tracker") {
+        .Some(t) => entity.load_warden_spawn_tracker(t.to_owned()),
+        .None => entity.WardenSpawnTracker {},
     }
     let post_effects: Vec<str> = []
     if root.get_list("post_effects") is .Some(list) {
@@ -188,11 +194,12 @@ pub fn read_player(data: [u8]) -> Option<SavedPlayer> {
     .Some(SavedPlayer {
         x: px, y: py, z: pz,
         yaw, pitch,
-        game_mode: std.num.clamp(root.get_i64("playerGameType") ?? 0, 0, 3).to_u8(),
+        game_mode: legacy_game_type(root.get_i64("playerGameType") ?? 0).to_u8(),
+        previous_game_mode: match root.get_i64("previousPlayerGameType") { .Some(id) => legacy_game_type(id), .None => -1 },
         on_ground: (root.get_i64("OnGround") ?? 0) != 0,
         selected: std.num.clamp(root.get_i64("SelectedItemSlot") ?? 0, 0, 8).to_u64(),
         data: root.to_owned(),
-        stats_ticks: warden_ticks,
+        warden,
         dimension: match root.get_str("Dimension") { .Some(d) => .Some(d.to_owned()), .None => .None },
         seen_credits: (root.get_i64("seenCredits") ?? 0) != 0,
         portal_cooldown: (root.get_i64("PortalCooldown") ?? 0).to_i32(),

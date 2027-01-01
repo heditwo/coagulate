@@ -112,19 +112,10 @@ pub fn section_index(x: u64, y: u64, z: u64) -> u64 {
 
 /// The 4-bit value at `index` of a light array.
 pub fn nibble(light: [u8], index: u64) -> u8 {
-    let b: u8 = light[index >> 1]
+    let at: u64 = (index & 4095) >> 1
+    if at >= light.len() { return 0 }
+    let b: u8 = light[at]
     if (index & 1) == 0 { b & 0x0F } else { b >> 4 }
-}
-
-/// Sets the 4-bit value at `index` of a light array.
-pub fn set_nibble(mut light: Vec<u8>, index: u64, value: u8) {
-    let at: u64 = index >> 1
-    let v: u8 = value & 0x0F
-    if (index & 1) == 0 {
-        light[at] = (light[at] & 0xF0) | v
-    } else {
-        light[at] = (light[at] & 0x0F) | (v << 4)
-    }
 }
 
 /// The bits per column of a heightmap for a world of `height` blocks: 9 for 384.
@@ -142,36 +133,23 @@ pub fn Heightmap.from_values(name: str, values: [u16], bits: u64) -> Heightmap {
     Heightmap { name: name.clone(), data: pack(values, bits) }
 }
 
-priv fn block_state_from_tag(t: nbt.Tag, path: str) -> BlockState fails { ModelError } {
+/// BlockState.CODEC: a block name, or {id, properties}. As PalettedContainer's orElsePartial and
+/// StateDefinition's orElseGet do, an entry that does not decode is air and a property value that
+/// is not a string is left out (the block's default).
+priv fn block_state_from_tag(t: nbt.Tag) -> BlockState {
     match t {
         .String { value } => BlockState.new(value),
         .Compound { value } => {
-            let name: str = if value.get_str("") is .Some(n) {
-                n.to_owned()
-            } else if value.get_str("id") is .Some(n) {
-                n.to_owned()
-            } else if value.get_str("Name") is .Some(n) {
-                n.to_owned()
-            } else {
-                fail ModelError { field: "$path.id", fault: .Missing }
-            }
-            let props: Option<view nbt.Compound> = if value.get_compound("properties") is .Some(p) {
-                .Some(p)
-            } else {
-                value.get_compound("Properties")
-            }
-            let out: BlockState = BlockState.new(name)
-            if props is .Some(p) {
+            let .Some(name) = value.get_str("id") else { return BlockState.new("minecraft:air") }
+            let out: BlockState = BlockState.new(name.to_owned())
+            if value.get_compound("properties") is .Some(p) {
                 for e in p.entries() {
-                    let .Some(v) = e.value.as_str() else {
-                        fail ModelError { field: "$path.properties.${e.key}", fault: .WrongType { expected: .String, found: e.value.kind() } }
-                    }
-                    out.properties.push(Property { key: e.key.clone(), value: v.to_owned() })
+                    if e.value.as_str() is .Some(v) { out.properties.push(Property { key: e.key.clone(), value: v.to_owned() }) }
                 }
             }
             out
         },
-        _ => fail wrong(path, .Compound, t),
+        _ => BlockState.new("minecraft:air"),
     }
 }
 
@@ -182,8 +160,13 @@ priv fn block_state_tag(s: BlockState) -> nbt.Tag {
     let c: nbt.Compound = nbt.Compound.new()
     {
         c.put_string("id", s.name)
+        // StateDefinition's codec is a fold of Codec.mapPair over the properties sorted by name, and
+        // mapPair encodes its second part first: the properties go in in reverse name order, which
+        // decides the order inside a HashMap bucket.
         let props: nbt.Compound = nbt.Compound.new()
-        for p in s.properties {
+        let sorted: Vec<Property> = s.properties.clone()
+        sorted.sort_by({ a, b => b.key.cmp(a.key) })
+        for p in sorted {
             props.put_string(p.key, p.value)
         }
         c.put("properties", .Compound { value: props })
@@ -191,11 +174,21 @@ priv fn block_state_tag(s: BlockState) -> nbt.Tag {
     .Compound { value: c }
 }
 
-priv fn take_data(mut c: nbt.Compound, path: str) -> Option<Vec<i64>> fails { ModelError } {
+/// Codec.LONG_STREAM.lenientOptionalFieldOf("data"): a long array, or a list of numbers; any
+/// other tag counts as absent.
+priv fn take_data(mut c: nbt.Compound) -> Option<Vec<i64>> {
     let .Some(t) = c.remove("data") else { return .None }
     match move t {
         .LongArray { value } => .Some(value),
-        other => fail wrong("${path}data", .LongArray, other),
+        .List { items, .. } => {
+            let out: Vec<i64> = []
+            for item in items {
+                let .Some(v) = java_long(item) else { return .None }
+                out.push(v)
+            }
+            .Some(out)
+        },
+        _ => .None,
     }
 }
 
@@ -204,11 +197,11 @@ priv fn palette_error(path: str, f: PaletteFault) -> ModelError {
 }
 
 priv fn block_states_from(move c: nbt.Compound, path: str) -> Paletted<BlockState> fails { ModelError } {
-    let data: Option<Vec<i64>> = take_data(mut c, path)?
+    let data: Option<Vec<i64>> = take_data(mut c)
     let entries: Vec<nbt.Tag> = take_list(mut c, "palette", path)?
     let palette: Vec<BlockState> = []
     for i in 0..entries.len() {
-        palette.push(block_state_from_tag(entries[i], "${path}palette[$i]")?)
+        palette.push(block_state_from_tag(entries[i]))
     }
     Paletted.from_packed(palette, data, .Blocks) catch {
         f => fail palette_error(path, f)
@@ -216,16 +209,15 @@ priv fn block_states_from(move c: nbt.Compound, path: str) -> Paletted<BlockStat
 }
 
 priv fn biomes_from(move c: nbt.Compound, path: str) -> Paletted<str> fails { ModelError } {
-    let data: Option<Vec<i64>> = take_data(mut c, path)?
+    let data: Option<Vec<i64>> = take_data(mut c)
     let entries: Vec<nbt.Tag> = take_list(mut c, "palette", path)?
     let palette: Vec<str> = []
-    let i: u64 = 0
     for e in move entries {
+        // An entry that does not decode is the default biome (orElsePartial).
         match move e {
             .String { value } => palette.push(value),
-            other => fail wrong("${path}palette[$i]", .String, other),
+            _ => palette.push("minecraft:plains"),
         }
-        i += 1
     }
     Paletted.from_packed(palette, data, .Biomes) catch {
         f => fail palette_error(path, f)
@@ -250,6 +242,8 @@ priv fn biomes_tag(p: Paletted<str>) -> nbt.Tag {
     .Compound { value: c }
 }
 
+/// getByteArray(key).map(DataLayer::new): another tag type counts as absent; a wrong length
+/// fails (the DataLayer constructor throws).
 priv fn take_light(mut c: nbt.Compound, key: str, path: str) -> Option<Vec<u8>> fails { ModelError } {
     let .Some(t) = c.remove(key) else { return .None }
     match move t {
@@ -259,18 +253,19 @@ priv fn take_light(mut c: nbt.Compound, key: str, path: str) -> Option<Vec<u8>> 
             }
             .Some(value)
         },
-        other => fail wrong("$path$key", .ByteArray, other),
+        _ => .None,
     }
 }
 
 /// A section from its NBT compound.
 pub fn Section.from_nbt(move c: nbt.Compound, path: str) -> Section fails { ModelError } {
-    let yt: nbt.Tag = take_tag(mut c, "Y", path)?
-    let .Byte { value: y } = yt else { fail wrong("${path}Y", .Byte, yt) }
+    // getByteOr("Y", 0): any number through byteValue, 0 when it is absent.
+    let y: i8 = if c.remove("Y") is .Some(t) { byte_value(int_value(t) ?? 0) } else { 0 }
+    // getCompound: another tag type counts as absent (air, the default biome).
     let block_states: Option<Paletted<BlockState>> = if c.remove("block_states") is .Some(t) {
         match move t {
             .Compound { value } => .Some(block_states_from(value, "${path}block_states.")?),
-            other => fail wrong("${path}block_states", .Compound, other),
+            _ => .None,
         }
     } else {
         .None
@@ -278,7 +273,7 @@ pub fn Section.from_nbt(move c: nbt.Compound, path: str) -> Section fails { Mode
     let biomes: Option<Paletted<str>> = if c.remove("biomes") is .Some(t) {
         match move t {
             .Compound { value } => .Some(biomes_from(value, "${path}biomes.")?),
-            other => fail wrong("${path}biomes", .Compound, other),
+            _ => .None,
         }
     } else {
         .None
@@ -290,12 +285,15 @@ pub fn Section.from_nbt(move c: nbt.Compound, path: str) -> Section fails { Mode
 
 /// The NBT compound of a section.
 pub fn Section.to_nbt(s: Section) -> nbt.Compound {
+    // SerializableChunkData.write puts them in this order (Y last); the put order decides the
+    // order inside a HashMap bucket of the written compound.
     let c: nbt.Compound = nbt.Compound.new()
-    c.put_byte("Y", s.y)
     if s.block_states is .Some(b) { c.put("block_states", block_states_tag(b)) }
     if s.biomes is .Some(b) { c.put("biomes", biomes_tag(b)) }
+    if s.rest.get("noise_biomes") is .Some(n) { c.put("noise_biomes", n.to_owned()) }
     if s.block_light is .Some(l) { c.put("BlockLight", .ByteArray { value: l.clone() }) }
     if s.sky_light is .Some(l) { c.put("SkyLight", .ByteArray { value: l.clone() }) }
+    c.put_byte("Y", s.y)
     append_rest(mut c, s.rest.clone())
     c
 }
@@ -315,53 +313,93 @@ pub fn Section.empty(y: i8, biome: str) -> Section {
 /// A chunk from its NBT root.
 pub fn Chunk.from_nbt(move root: nbt.Compound) -> Chunk fails { ModelError } {
     let c: nbt.Compound = root
-    let data_version: i32 = take_int(mut c, "DataVersion", "")?
-    let x: i32 = take_int(mut c, "xPos", "")?
-    let z: i32 = take_int(mut c, "zPos", "")?
-    let y_pos: i32 = take_int(mut c, "yPos", "")?
+    // SerializableChunkData.parse reads the numbers with getIntOr / getLongOr / getBooleanOr
+    // (any number, a default when absent) and does not read DataVersion or yPos; status is the
+    // only field it needs.
+    let data_version: i32 = take_number_or(mut c, "DataVersion", -1)
+    let x: i32 = take_number_or(mut c, "xPos", 0)
+    let z: i32 = take_number_or(mut c, "zPos", 0)
+    let y_pos: i32 = take_number_or(mut c, "yPos", 0)
     let status: str = take_string(mut c, "status", "")?
-    let last_update: i64 = take_long_or(mut c, "LastUpdate", "", 0)?
-    let inhabited_time: i64 = take_long_or(mut c, "InhabitedTime", "", 0)?
-    let is_light_on: bool = take_bool_or(mut c, "isLightOn", "", false)?
-    let section_tags: Vec<nbt.Compound> = take_compounds(mut c, "sections", "")?
+    let last_update: i64 = if c.remove("LastUpdate") is .Some(t) { java_long(t) ?? 0 } else { 0 }
+    let inhabited_time: i64 = if c.remove("InhabitedTime") is .Some(t) { java_long(t) ?? 0 } else { 0 }
+    let is_light_on: bool = if c.remove("isLightOn") is .Some(t) { (int_value(t) ?? 0) != 0 } else { false }
     let sections: Vec<Section> = []
     let i: u64 = 0
-    for s in move section_tags {
+    for s in move lenient_compounds(mut c, "sections") {
         sections.push(Section.from_nbt(s, "sections[$i].")?)
         i += 1
     }
-    let hm: nbt.Compound = take_compound_or_empty(mut c, "Heightmaps", "")?
+    // Only long array entries are heightmaps; anything else is ignored.
     let heightmaps: Vec<Heightmap> = []
-    for e in move hm.into_entries() {
-        match move e.value {
-            .LongArray { value } => heightmaps.push(Heightmap { name: e.key, data: value }),
-            other => fail wrong("Heightmaps.${e.key}", .LongArray, other),
+    if c.remove("Heightmaps") is .Some(ht) {
+        if ht is .Compound { value: hm } {
+            for e in hm.entries() {
+                if e.value is .LongArray { value } { heightmaps.push(Heightmap { name: e.key.clone(), data: value.clone() }) }
+            }
         }
     }
-    let block_entities: Vec<nbt.Compound> = take_compounds(mut c, "block_entities", "")?
+    let block_entities: Vec<nbt.Compound> = lenient_compounds(mut c, "block_entities")
     Chunk { data_version, x, z, y_pos, status, last_update, inhabited_time, is_light_on, sections, heightmaps, block_entities, rest: c }
+}
+
+/// Number.byteValue: the low 8 bits, signed.
+priv fn byte_value(v: i32) -> i8 {
+    let b: i32 = v & 0xFF
+    (if b >= 128 { b - 256 } else { b }).to_i8()
+}
+
+/// A number field read with getIntOr: any numeric tag, else `fallback`.
+priv fn take_number_or(mut c: nbt.Compound, key: str, fallback: i32) -> i32 {
+    let .Some(t) = c.remove(key) else { return fallback }
+    int_value(t) ?? fallback
+}
+
+/// getListOrEmpty(key).compoundStream(): the compounds of a list; other entries and other tag
+/// types are left out.
+priv fn lenient_compounds(mut c: nbt.Compound, key: str) -> Vec<nbt.Compound> {
+    let out: Vec<nbt.Compound> = []
+    let .Some(t) = c.remove(key) else { return out }
+    if t is .List { items, .. } {
+        for item in items {
+            if item is .Compound { value } { out.push(value.clone()) }
+        }
+    }
+    out
 }
 
 /// The NBT root of a chunk.
 pub fn Chunk.to_nbt(ch: Chunk) -> nbt.Compound {
+    // The fields go in in SerializableChunkData.write's order, the ones this model keeps in
+    // `rest` at their place among them; the put order decides the order inside a HashMap bucket.
     let c: nbt.Compound = nbt.Compound.new()
+    let rest: nbt.Compound = ch.rest.clone()
     c.put_int("DataVersion", ch.data_version)
     c.put_int("xPos", ch.x)
     c.put_int("yPos", ch.y_pos)
     c.put_int("zPos", ch.z)
-    c.put_string("status", ch.status)
     c.put_long("LastUpdate", ch.last_update)
     c.put_long("InhabitedTime", ch.inhabited_time)
-    if ch.is_light_on { c.put_bool("isLightOn", true) }
+    c.put_string("status", ch.status)
+    for k in ["blending_data", "retrogen", "UpgradeData"] { take_into(mut c, mut rest, k) }
     let sections: Vec<nbt.Tag> = [nbt.Tag.Compound { value: s.to_nbt() } for s in ch.sections]
     c.put("sections", if sections.is_empty() { nbt.Tag.empty_list(.End) } else { nbt.Tag.list(sections) })
+    if ch.is_light_on { c.put_bool("isLightOn", true) }
+    c.put("block_entities", compounds_tag(ch.block_entities.clone()))
+    for k in ["entities", "PostProcessing"] { take_into(mut c, mut rest, k) }
+    // Heightmap.Types order (the EnumMap that write iterates).
     let hm: nbt.Compound = nbt.Compound.new()
+    for name in ["WORLD_SURFACE_WG", "WORLD_SURFACE", "OCEAN_FLOOR_WG", "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"] {
+        for h in ch.heightmaps {
+            if h.name == name { hm.put(h.name, .LongArray { value: h.data.clone() }) }
+        }
+    }
     for h in ch.heightmaps {
-        hm.put(h.name, .LongArray { value: h.data.clone() })
+        if !hm.contains(h.name) { hm.put(h.name, .LongArray { value: h.data.clone() }) }
     }
     c.put("Heightmaps", .Compound { value: hm })
-    c.put("block_entities", compounds_tag(ch.block_entities.clone()))
-    append_rest(mut c, ch.rest.clone())
+    for k in ["structures", "block_ticks", "fluid_ticks"] { take_into(mut c, mut rest, k) }
+    append_rest(mut c, rest)
     c
 }
 
@@ -387,7 +425,10 @@ pub fn Chunk.new(x: i32, z: i32, y_pos: i32, count: u64, biome: str) -> Chunk {
 /// The position in `sections` of the section that holds block y, or `.None`.
 pub fn Chunk.section_at(ch: Chunk, block_y: i32) -> Option<u64> {
     let sy: i32 = block_y >> 4
-    for i in 0..ch.sections.len() {
+    // With two sections of the same Y, vanilla keeps the last one it reads.
+    let i: u64 = ch.sections.len()
+    while i > 0 {
+        i -= 1
         if ch.sections[i].y.to_i32() == sy { return .Some(i) }
     }
     .None

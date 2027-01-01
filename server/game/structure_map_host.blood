@@ -1,0 +1,129 @@
+// Server side of exploration maps: ChunkGenerator.findNearestMapStructure with createReference
+// on the level's generator, and StructureManager.addReference on the starts that the level holds.
+namespace coagulate.game
+
+/// The StructureCheck view of the level's chunks with starts: the status and "structures"
+/// compound of each full loaded chunk, else of each saved chunk after STRUCTURE_STARTS. A chunk that
+/// the pipeline holds answers from the pipeline.
+priv fn World.structure_check_view(w: World, li: u64) -> Map<i64, (u8, nbt.Compound)> {
+    let view: Map<i64, (u8, nbt.Compound)> = Map.new()
+    for key in w.levels[li].chunks.disk.keys_view() {
+        let .Some(c) = w.levels[li].chunks.disk.get_view(key) else { continue }
+        if c.status <= world.STATUS_STRUCTURE_STARTS { continue }
+        view.insert(key, (c.status, c.structures.clone() ?? nbt.Compound.new()))
+    }
+    for key in w.levels[li].level.chunks.keys_view() {
+        let .Some(c) = w.levels[li].level.chunks.get_view(key) else { continue }
+        if c.status < world.STATUS_FULL {
+            let _ = view.remove(key)
+            continue
+        }
+        view.insert(key, (c.status, c.structures.clone() ?? nbt.Compound.new()))
+    }
+    view
+}
+
+/// StructureStart.canBeReferenced and addReference on the start of `structure` in a chunk that the
+/// level holds: a full loaded chunk (marked changed), else a saved chunk. None when neither holds
+/// it (the pipeline does).
+priv fn World.add_level_start_reference(mut w: World, li: u64, structure: str, cx: i32, cz: i32) -> Option<bool> {
+    let key = world.chunk_key(cx, cz)
+    if w.levels[li].level.chunks.remove(key) is .Some(stored) {
+        let c = stored
+        let full = c.status >= world.STATUS_FULL
+        let added: Option<bool> = if full { add_start_reference_in(mut c.structures, structure) } else { .None }
+        if added == .Some(true) {
+            c.dirty = true
+            c.version += 1
+        }
+        w.levels[li].level.chunks.insert(key, c)
+        if full { return .Some(added ?? false) }
+        return .None
+    }
+    if w.levels[li].chunks.disk.remove(key) is .Some(stored) {
+        let c = stored
+        // Vanilla loads the chunk for the reference and saves it when it unloads: the saved copy
+        // gets the reference and is written again.
+        let added = add_start_reference_in(mut c.structures, structure)
+        if added == .Some(true) { w.levels[li].chunks.writes.push((c.clone(), w.core.game_time)) }
+        w.levels[li].chunks.disk.insert(key, c)
+        return .Some(added ?? false)
+    }
+    .None
+}
+
+/// The start of `structure` in a "structures" compound: whether its reference count was below
+/// StructureStart.getMaxReferences (1) and is now one higher; None without such a start.
+priv fn add_start_reference_in(mut structures: Option<nbt.Compound>, structure: str) -> Option<bool> {
+    let .Some(s) = structures else { return .None }
+    let all = s.clone()
+    let .Some(starts) = all.get_compound("starts") else { return .None }
+    let starts_now = starts.to_owned()
+    let key: Option<str> = .None
+    for e in starts_now.entries() {
+        if key.is_none() && worldgen.full_id(e.key) == structure { key = .Some(e.key.clone()) }
+    }
+    let .Some(k) = key else { return .None }
+    let .Some(start) = starts_now.get_compound(k) else { return .None }
+    let start_now = start.to_owned()
+    let refs = (start_now.get_i64("references") ?? 0).to_i32()
+    if refs >= 1 { return .Some(false) }
+    start_now.put_int("references", refs + 1)
+    starts_now.put(k, nbt.Tag.compound(start_now))
+    all.put("starts", nbt.Tag.compound(starts_now))
+    structures = .Some(all)
+    .Some(true)
+}
+
+/// ServerLevel.findNearestMapStructure(structures, pos, search radius, createReference) for
+/// ExplorationMapFunction: the locate position of the nearest start, or None. With
+/// `create_reference` only starts without a reference count and the accepted start gets one.
+/// `structures` are structure ids in holder set order.
+pub fn World.find_map_structure(mut w: World, li: u64, structures: Vec<str>, x: i32, y: i32, z: i32, radius: i32, create_reference: bool) -> Option<(i32, i32, i32)> {
+    let dim = w.levels[li].key.clone()
+    let .Some(held) = w.take_pipeline(dim.clone()) else { return .None }
+    let p = held
+    let view = w.structure_check_view(li)
+    let names = p.wg.structures.reg.structures.map({ s => s.id.clone() })
+    let hit = p.find_nearest_map_structure(structures, x, y, z, radius, create_reference, { (cx: i32, cz: i32) -> Option<(u8, nbt.Compound)> =>
+        match view.get_view(world.chunk_key(cx, cz)) {
+            .Some(entry) => .Some((entry.0, entry.1.clone())),
+            .None => .None,
+        }
+    }, { (s: u32, cx: i32, cz: i32) -> Option<bool> =>
+        w.add_level_start_reference(li, names.get_cloned(s.to_u64()) ?? "", cx, cz)
+    })
+    w.put_pipeline(dim, move p)
+    let (_, bx, by, bz) = hit?
+    .Some((bx, by, bz))
+}
+
+/// ExplorationMapFunction.claimStructureAt: StructureManager.getStructureAt(pos, structures), the
+/// first start that the chunk of (x, z) references whose box holds the position, takes a
+/// reference when it can (so the map leads to another one).
+pub fn World.claim_structure_at(mut w: World, li: u64, structures: Vec<str>, x: i32, y: i32, z: i32) {
+    let dim = w.levels[li].key.clone()
+    let .Some(held) = w.take_pipeline(dim.clone()) else { return }
+    let p = held
+    let found: Option<(u32, i32, i32)> = .None
+    for si in 0..p.wg.structures.reg.structures.len() {
+        if found.is_some() { break }
+        if !structures.contains(p.wg.structures.reg.structures[si].id) { continue }
+        for source in p.wg.referenced_sources(si.to_u32(), x >> 4, z >> 4) {
+            if found.is_some() { break }
+            for st in p.wg.starts(source.0, source.1) {
+                if st.structure != si.to_u32() { continue }
+                let b = st.bbox(p.wg.structures.reg)
+                if x >= b.min_x && x <= b.max_x && y >= b.min_y && y <= b.max_y && z >= b.min_z && z <= b.max_z {
+                    found = .Some((si.to_u32(), source.0, source.1))
+                    break
+                }
+            }
+        }
+    }
+    if found is .Some((si, sx, sz)) {
+        let id = p.wg.structures.reg.structures[si.to_u64()].id.clone()
+        if w.add_level_start_reference(li, id, sx, sz) is .None { let _ = p.add_start_reference(si, sx, sz) }
+    }
+    w.put_pipeline(dim, move p)
+}

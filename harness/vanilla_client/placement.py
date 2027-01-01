@@ -20,6 +20,9 @@ SERVERBOUND = {
     ("play", "move_player_pos"): 0x1E,
     ("play", "move_player_rot"): 0x20,
     ("play", "move_player_status_only"): 0x21,
+    ("play", "move_vehicle"): 0x22,
+    ("play", "paddle_boat"): 0x23,
+    ("play", "player_command"): 0x2A,
     ("play", "player_input"): 0x2B,
 }
 
@@ -29,7 +32,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def packets(stream, name, server, online):
+def packets(stream, name, server, online, *, world=None):
     records = map(read_json, stream)
     header = next(records, {})
     require(header["type"] == "header" and header["protocol"] == 779, "Wrong smoke trace header")
@@ -79,6 +82,8 @@ def packets(stream, name, server, online):
             require(hello and r.remaining() > 0, "Invalid login key exchange")
             keys.append(direction)
             continue
+        elif state == "configuration" and packet == "registry_data" and world is not None:
+            decoders.registry_data(r, world)
         elif packet in ("login_acknowledged", "finish_configuration"):
             require(states["s2c"] == states["c2s"] or direction == "s2c", "Premature client acknowledgement")
         elif state == "play":
@@ -111,7 +116,7 @@ def check_session(stream, name, server, online, steps):
     broken = air = placed = acknowledged = False
     dirt_drop = taken = removed = False
     counts = []
-    events = packets(stream, name, server, online)
+    events = packets(stream, name, server, online, world=world)
     if steps is not None:
         events = verify_motion(events, steps)
     for packet, r in events:
@@ -141,9 +146,11 @@ def check_session(stream, name, server, online, steps):
             if update["slot"] == 36 + selected:
                 if not counts:
                     expected = 4
+                elif counts == [4] and taken and sequence is None:
+                    expected = 5
                 elif counts == [4] and sequence is not None:
                     expected = 3
-                elif counts == [4, 3] and taken:
+                elif (counts == [4, 3] and taken) or (counts == [4, 5] and sequence is not None):
                     expected = 4
                 else:
                     raise ValueError("Unexpected selected slot change")
@@ -161,7 +168,7 @@ def check_session(stream, name, server, online, steps):
             raise ValueError("Competing inventory action")
         elif packet == "player_action":
             action, pos, face, seq = r.varint(), r.position(), r.ubyte(), r.varint()
-            require(counts == [4] and sequence is None, "Unexpected digging time")
+            require(counts in ([4], [4, 5]) and sequence is None, "Unexpected digging time")
             if not broken:
                 require(pos == TARGET and face == 1 and seq > dig_sequence and action == (3 if dig_sequence else 0),
                         "Wrong smoke break")
@@ -192,12 +199,17 @@ def check_session(stream, name, server, online, steps):
         elif packet == "remove_entities":
             for entity in r.array(r.varint, 65536):
                 require(entity != player and entity in world.entities, "Unknown entity removal")
-                del world.entities[entity]
+                kind, _ = world.entities.pop(entity)
+                # Out of tracking range, vanilla pairs a mob again with its id when the player comes back.
+                # An item id must stay new, or the given stack could stand in for the block drop.
+                if kind != ITEM_ENTITY:
+                    spawned.discard(entity)
                 if entity == drop:
                     require(taken, "Dirt disappeared before pickup")
                     removed = True
         elif packet == "use_item_on":
-            require(sequence is None and counts == [4] and air and dirt_drop and not wall_dig and not pending_digs,
+            require(sequence is None and counts == ([4, 5] if taken else [4])
+                    and air and dirt_drop and not wall_dig and not pending_digs,
                     "Unattributed placement")
             sequence = hit(r)
             require(sequence > dig_sequence, "Invalid placement sequence")
@@ -214,25 +226,37 @@ def check_session(stream, name, server, online, steps):
         elif counts and packet == "section_blocks_update":
             changes = decoders.section_blocks_update(r, world)
             require(all(pos not in (TARGET, WALL) for pos, _ in changes), "Ambiguous smoke block updates")
-        elif counts and packet in ("level_chunk_with_light", "forget_level_chunk"):
-            require((r.int(), r.int()) != (0, 0), "Smoke platform chunk replaced")
+        elif packet in ("level_chunk_with_light", "forget_level_chunk"):
+            # A section update can refer to a chunk loaded before the first inventory change.
+            if packet == "level_chunk_with_light":
+                chunk = (r.int(), r.int())
+                world.chunks.add(chunk)
+            else:
+                z, x = r.int(), r.int()
+                chunk = (x, z)
+                world.chunks.discard(chunk)
+                r.end(packet)
+            require(not counts or chunk != (0, 0), "Smoke platform chunk replaced")
             continue
         elif packet == "block_changed_ack":
             ack = decoders.block_changed_ack(r, world)
             if sequence is None:
                 require(pending_digs and ack == pending_digs.pop(0), "Wrong digging acknowledgement")
             else:
-                require(not acknowledged and ack == sequence and placed and counts == [4, 3],
+                require(not acknowledged and ack == sequence and placed and counts == ([4, 5, 4] if taken else [4, 3]),
                         "Wrong placement acknowledgement")
                 acknowledged = True
         elif packet == "take_item_entity":
-            require(acknowledged and not taken and (r.varint(), r.varint(), r.varint()) == (drop, player, 1),
+            # A high drop can still touch the player when the ten-tick pickup delay expires.
+            before_use = sequence is None and air and dirt_drop and counts == [4]
+            require((before_use or acknowledged) and not taken
+                    and (r.varint(), r.varint(), r.varint()) == (drop, player, 1),
                     "Wrong dirt pickup")
             taken = True
         else:
             continue
         r.end(packet)
-    require(acknowledged and removed == taken and counts == ([4, 3, 4] if taken else [4, 3]),
+    require(acknowledged and removed == taken and (counts in ([4, 5, 4], [4, 3, 4]) if taken else counts == [4, 3]),
             "Incomplete smoke placement")
     if steps is not None:
         rows = {row["step"]: row for row in steps}

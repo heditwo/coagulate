@@ -11,6 +11,7 @@ The `nbt` package reads and writes Minecraft NBT (Named Binary Tag) data. It is 
 | `options.blood` | `Options` (limits), `Error`, `Fault`, `EncodeError`, `EncodeFault` |
 | `decode.blood` | Binary decoder, file form and network form |
 | `encode.blood` | Binary encoder, file form and network form |
+| `path.blood` | `Path`, `PathNode`, `PathError`: read paths and select or change tags |
 | `snbt_write.blood` | SNBT writer |
 | `snbt_grammar.blood` | SNBT parser (vanilla `SnbtGrammar`), `SnbtError` |
 | `snbt_strings.blood` | SNBT quoted strings, escapes, `uuid(..)` text |
@@ -55,7 +56,7 @@ The `write_*` functions append to `out`. If they fail, `out` keeps its old lengt
 |---|---|---|
 | `max_depth` | 512 | Nested compounds and lists. The root container is level 1. 512 levels are accepted, 513 are refused. |
 | `quota` | 2,097,152 | Approximate memory, counted as vanilla `NbtAccounter` counts it. |
-| `surrogates` | `.Replace` | What to do with a lone UTF-16 surrogate in a string. |
+| `surrogates` | `.Keep` | What to do with a lone UTF-16 surrogate in a string. |
 
 Presets: `Options.network()` (2 MiB), `Options.uncompressed()` (100 MiB), `Options.file()` (no quota). The decoder always checks a length against the remaining input before it allocates, also with no quota.
 
@@ -98,13 +99,14 @@ Notes:
 
 - A Blood `str` cannot hold a lone UTF-16 surrogate. A lone `\uD800` escape becomes U+FFFD.
 - The parser refuses values that nest deeper than 512 levels, so that hostile text cannot use all of the stack. Vanilla has no limit.
-- The writer gives `NaNf`, `Infinityd`, `-0.0d`, empty keys as `""` and `END` for `Tag.End`. Vanilla SNBT does not read these forms back: `NaNf` is read as a string, and `-0.0d` as `0.0d`.
+- The writer gives `NaNf`, `Infinityd`, empty keys as `""` and `END` for `Tag.End`. Vanilla SNBT does not read these forms back: `NaNf` is read as a string.
+- A float or double of -0.0 is 0.0 in every reader and writer, and in `Compound.put` (also inside float and double lists) and the visitor collector, as `FloatTag.valueOf` and `DoubleTag.valueOf` give the shared `ZERO`. So vanilla NBT never holds -0.0.
 
 ## Decisions
 
 - Duplicate compound keys: the last value wins, at the position of the first key. The decoder finds duplicates with a sort when the compound ends, so hostile input cannot make it slow. Then it counts the 36 entry units for each distinct key. Vanilla counts them after each new key, but the count only grows, so the same inputs exceed the quota.
 - A list with an element type that is not 0 to 12 is accepted when its length is 0, as in vanilla. It becomes an empty list.
-- The root name of a file tag is read and checked as modified UTF-8, but it is not counted in the quota, as in vanilla.
+- The root name of a file tag is not counted in the quota, as in vanilla. A name that is not valid modified UTF-8 reads as "" (vanilla skips the name bytes without decoding them). `read_named` leaves bytes after the root tag unread, as NbtIo.read does; `decode_named` refuses them. Floats and doubles are written with Java's canonical NaN.
 - A lone surrogate is replaced by default, because vanilla accepts such strings.
 - Recursion depth is the nesting depth, which `max_depth` limits.
 

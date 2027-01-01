@@ -29,6 +29,8 @@ pub struct PackSystem {
     /// The resource manager of the selected packs, replaced by a successful reload
     /// (StructureTemplateManager.onResourceManagerReload).
     resources: Option<datapack.ResourceManager> = .None
+    /// The worldgen registries of the selected packs, built once at start (not changed on /reload).
+    worldgen_pack: Option<worldgen.DataPack> = .None
 }
 
 /// What the start needs to select the packs.
@@ -130,9 +132,83 @@ pub fn load_server_packs(world_dir: str, player_dir: str, start: PackStart) -> P
     load.tags = tags
     let recipe_files = data.recipe_files.clone()
     load.advancements = gameplay.Advancements.node_count(data.advancements.clone())
-    load.system = PackSystem { repo, config: .Some(configured.config), function_level: start.function_level, pending_functions: .None, pending: [], tags: load.tags.clone(), recipe_files, loot_data, world_registries, recipes_dirty: true, resources: .Some(resources) }
+    let worldgen_pack = build_worldgen_pack(resources)
+    load.system = PackSystem { repo, config: .Some(configured.config), function_level: start.function_level, pending_functions: .None, pending: [], tags: load.tags.clone(), recipe_files, loot_data, world_registries, recipes_dirty: true, resources: .Some(resources), worldgen_pack: .Some(worldgen_pack) }
     load.data = .Some(data)
     load
+}
+
+priv fn worldgen_data_dirs() -> Vec<str> {
+    [
+        "dimension_type", "worldgen/biome", "worldgen/block_state_provider", "worldgen/carver",
+        "worldgen/density_function", "worldgen/feature", "worldgen/flat_level_generator_preset",
+        "worldgen/material_condition", "worldgen/material_rule",
+        "worldgen/multi_noise_biome_source_parameter_list", "worldgen/noise", "worldgen/noise_settings",
+        "worldgen/placed_feature", "worldgen/processor_list", "worldgen/structure",
+        "worldgen/structure_set", "worldgen/template_pool", "worldgen/world_preset",
+    ]
+}
+
+priv fn source_is_builtin(s: datapack.Source) -> bool {
+    if s is .Builtin { .. } { true } else { false }
+}
+
+/// The worldgen files and tags of the selected packs as pkg/worldgen reads them. Files of the
+/// built-in pack stay in vanilla.data, so a world without other packs keeps the vanilla path.
+priv fn build_worldgen_pack(resources: datapack.ResourceManager) -> worldgen.DataPack needs { std.sys.Fs } {
+    let pack = worldgen.DataPack.vanilla()
+    for dir in worldgen_data_dirs() {
+        for r in resources.list_resources(dir, ".json") {
+            if source_is_builtin(r.1.source) { continue }
+            if datapack.read_source(r.1.source) is .Some(text) {
+                pack.files.insert("${r.0.0}/${r.0.1}", text)
+            }
+        }
+    }
+    add_worldgen_tag_dir(mut pack, resources, "tags/block")
+    add_worldgen_tag_dir(mut pack, resources, "tags/fluid")
+    for dir in worldgen_data_dirs() {
+        add_worldgen_tag_dir(mut pack, resources, "tags/${dir}")
+    }
+    pack
+}
+
+/// Merges a tag's resource stack the way TagLoader.load does: later files extend earlier ones,
+/// and replace=true clears them. A tag without another pack's file keeps the vanilla fallback.
+priv fn add_worldgen_tag_dir(mut pack: worldgen.DataPack, resources: datapack.ResourceManager, dir: str) needs { std.sys.Fs } {
+    for stack in resources.list_resource_stacks(dir, ".json") {
+        let ns = stack.0.0.clone()
+        let path = stack.0.1.clone()
+        let list = stack.1
+        let external = false
+        for r in list {
+            if !source_is_builtin(r.source) { external = true }
+        }
+        if !external { continue }
+        let entries: Vec<datapack.TagEntry> = []
+        for r in list {
+            let .Some(text) = datapack.read_source(r.source) else { continue }
+            let .Some(v) = datapack.parse_strict_json(text) else { continue }
+            let parsed: Option<(Vec<datapack.TagEntry>, bool)> = try { .Some(datapack.parse_tag_file(v)?) } catch { datapack.MetaError { .. } => .None }
+            let .Some(parsed_tag) = parsed else { continue }
+            let (file_entries, replace) = parsed_tag
+            if replace { entries.clear() }
+            for e in move file_entries { entries.push(e) }
+        }
+        pack.files.insert("${ns}/${path}", tag_file_text(entries))
+    }
+}
+
+priv fn tag_file_text(entries: [datapack.TagEntry]) -> str {
+    let out = "{\"values\":["
+    let first = true
+    for e in entries {
+        let name = if e.tag { "#${e.id}" } else { e.id.clone() }
+        let item = if e.required { "\"${name}\"" } else { "{\"id\":\"${name}\",\"required\":false}" }
+        out = if first { "${out}${item}" } else { "${out},${item}" }
+        first = false
+    }
+    "${out}]}"
 }
 
 priv fn decode_world_registry(registry: str, id: str, value: std.json.Value) -> Option<str> {
@@ -184,6 +260,24 @@ priv fn merge_registry_data(move base: loot.RegistryData, extra: loot.RegistryDa
     d
 }
 
+/// The worldgen data of the level: its pipeline's pack, else the pack loaded with the world.
+pub fn World.worldgen_data_pack(w: World, li: u64) -> worldgen.DataPack {
+    let dim = w.levels[li].key.clone()
+    if w.worldgen.get_view(dim) is .Some(p) { return p.wg.pack.clone() }
+    match w.packs.worldgen_pack {
+        .Some(pack) => pack.clone(),
+        .None => worldgen.DataPack.from_level(w.levels[li].level),
+    }
+}
+
+/// The worldgen data pack of a successful pack load.
+pub fn PackLoad.worldgen_pack(l: PackLoad) -> Option<worldgen.DataPack> {
+    match l.system.worldgen_pack {
+        .Some(pack) => .Some(pack.clone()),
+        .None => .None,
+    }
+}
+
 /// The structure template `id` from the selected packs (`StructureTemplateManager.loadFromResource`),
 /// as gzip-compressed NBT. The world's generated folder comes first; the caller reads it.
 pub fn World.pack_structure_template(mut w: World, id: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
@@ -206,13 +300,16 @@ pub fn World.pack_structure_template_ids(w: World) -> Vec<str> needs { std.sys.F
 /// Puts the loaded packs into the world: the functions, recipes and advancements.
 pub fn World.apply_server_packs(mut w: World, move load: PackLoad) {
     w.packs = load.system
+    for li in 0..w.levels.len() {
+        let pack = w.worldgen_data_pack(li)
+        w.levels[li].level.generation_files = pack.files.clone()
+        w.levels[li].level.generation_vanilla = pack.vanilla
+    }
     w.test_registries = load.test_registries
     w.test_ticker = w.test_registries.ticker()
     let .Some(data) = load.data else { return }
     w.commands.state.functions = data.functions
-    w.gameplay.recipes = data.recipes
-    let displays = gameplay.build_recipe_displays(w.gameplay.recipes)
-    w.gameplay.displays = displays
+    w.gameplay.apply_recipes(data.recipes.all)
     w.gameplay.loot_registries = w.packs.loot_data.clone()
     for li in 0..w.levels.len() {
         w.levels[li].blocks.set_loot_registries(w.gameplay.loot_registries.clone())
@@ -236,6 +333,7 @@ pub fn World.datapack_server_tick(mut w: World, runs_normally: bool) {
     w.apply_pending_functions()
     w.run_pending_reward_functions()
     w.flush_command_packets()
+    w.settle_forced_tickets()
 }
 // ---- /datapack and /reload (DataPackCommand, ReloadCommand, MinecraftServer.reloadResources) ----
 
@@ -412,9 +510,7 @@ pub fn World.reload_packs(mut w: World, selection: Vec<str>) -> bool needs { std
     w.packs.loot_data = loot_data.clone()
     blocks.GameplayHost.reload_data(data.recipe_files, loot_data)
     w.packs.recipes_dirty = false
-    w.gameplay.recipes = data.recipes
-    let displays = gameplay.build_recipe_displays(w.gameplay.recipes)
-    w.gameplay.displays = displays
+    w.gameplay.apply_recipes(data.recipes.all)
     w.gameplay.loot_registries = loot_data
     for li in 0..w.levels.len() {
         w.levels[li].blocks.set_loot_registries(w.gameplay.loot_registries.clone())
